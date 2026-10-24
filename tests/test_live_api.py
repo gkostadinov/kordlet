@@ -136,6 +136,14 @@ class LiveControllerTests(unittest.TestCase):
         self.assertIn("3 passed", text)
         self.assertIn("All green.", live.transcript_markdown(self.c, job_id=job["id"]))
 
+    def test_session_started_event_links_the_running_session(self):
+        job = self.running_job()
+        self.c.worker_event("alpha", {"job_id": job["id"], "lease_token": job["lease_token"], "kind": "session.started",
+                                      "data": {"harness": "codex", "session_id": "01a1702a-c9e0-7652-ae39-fb17e73494c2"}})
+        view = live.job_view(self.c, self.c.store.get("jobs", job["id"]))
+        self.assertEqual(view["links"]["app_url"], "codex://threads/01a1702a-c9e0-7652-ae39-fb17e73494c2")
+        self.assertEqual(view["links"]["resume_command"], "codex resume 01a1702a-c9e0-7652-ae39-fb17e73494c2")
+
     def test_live_payload(self):
         job = self.running_job()
         payload = live.live(self.c)

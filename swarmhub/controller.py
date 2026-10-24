@@ -2233,6 +2233,11 @@ class Controller(Management):
             if not isinstance(data, dict) or len(json.dumps(data, allow_nan=False)) > 12000:
                 raise ValueError("Progress event too large")
             self.store.event("worker." + kind, {**redact(data), "job_id": job["id"], "worker_id": worker_id}, job["run_id"])
+            from .session_links import valid_session_id
+            if kind == "session.started" and valid_session_id(data.get("session_id")) and job.get("session_id") != data["session_id"]:
+                # Live views link to the provider session (app deep links, resume commands) while the job runs.
+                job["session_id"] = data["session_id"]
+                self.store.put("jobs", job)
             if kind == "session.started" and job.get("brainstorm_followup_id") and not job.get("provider_started_at"):
                 job["provider_started_at"] = now()
                 self.store.put("jobs", job)

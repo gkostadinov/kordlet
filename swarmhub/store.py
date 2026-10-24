@@ -141,7 +141,7 @@ class Store:
             if kind == "tool":
                 counts["tools"] += 1
                 if str(data or "").lower() in {"edit", "write", "multiedit", "notebookedit", "apply_patch"}: counts["edits"] += 1
-            if kind == "error" or status == "error": counts["errors"] += 1
+            if kind == "error" or kind == "tool" and status == "error": counts["errors"] += 1
         return counts
 
     def transcript_seq(self) -> int:
