@@ -40,6 +40,10 @@ LaunchAgents and Windows InteractiveToken tasks require a logged-in user. An
 always-on Linux controller is the natural durable coordinator for sleeping
 laptops or logged-out worker machines.
 
+A replacement worker waits up to five seconds for the prior process to release
+its private state lock. Stop cancels that wait before registration or execution.
+An active owner keeps the lock; the replacement never removes or takes it.
+
 Service state and append logs live in a private per-service directory:
 
 | Platform | Location |

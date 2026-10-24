@@ -9,9 +9,11 @@ from __future__ import annotations
 import base64
 from copy import deepcopy
 from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import queue
@@ -336,21 +338,42 @@ class Worker:
         self._heartbeat_hub()
         return result
 
-    def _lock_runtime(self):
+    def _lock_runtime(self, wait_s=0):
         """One daemon incarnation owns a worker state/registration receipt at a time."""
+        if isinstance(wait_s, bool) or not isinstance(wait_s, (int, float)) or not math.isfinite(wait_s):
+            raise ValueError("Invalid worker startup lock wait")
+        deadline = time.monotonic() + min(5, max(0, wait_s))
+        if self.stop.is_set():
+            return None
         fd = os.open(self.state / ".worker-runtime.lock", os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            if os.name == "nt":
-                import msvcrt
-                os.write(fd, b"0"); os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+            while not self.stop.is_set():
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        if os.fstat(fd).st_size == 0:
+                            os.write(fd, b"0")
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if not self.stop.is_set():
+                        return fd
+                    break
+                except OSError as exc:
+                    contention = exc.errno in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK} or getattr(exc, "winerror", None) in {32, 33}
+                    if not contention:
+                        raise WorkerError("Worker private state lock is unavailable", reason="permission_denied") from None
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise WorkerError("Another worker process owns this private state; do not reuse its session") from None
+                    self.stop.wait(min(0.1, remaining))
+        except BaseException:
             os.close(fd)
-            raise WorkerError("Another worker process owns this private state; do not reuse its session") from None
-        return fd
+            raise
+        os.close(fd)
+        return None
 
     def _git(self, root: Path, *args, timeout=45, check=True):
         command = ["git", "-c", "commit.gpgsign=false", "-c", "user.name=Swarm Hub",
@@ -1157,7 +1180,7 @@ class Worker:
 
     def run(self, once=False):
         """Run until stopped, or process at most one lease for --once."""
-        runtime_lock = self._lock_runtime()
+        runtime_lock = None
         poll_s = min(60, max(1, float(self.config.get("poll_s", 3))))
         prior_handlers = {}
         telemetry_done = threading.Event()
@@ -1166,6 +1189,9 @@ class Worker:
             for sig in (signal.SIGTERM, signal.SIGINT):
                 prior_handlers[sig] = signal.signal(sig, lambda *_: self.stop.set())
         try:
+            runtime_lock = self._lock_runtime(wait_s=5)
+            if runtime_lock is None or self.stop.is_set():
+                return
             self.register()
             self.managed_projects.sync()
             if self.config.get("usage", {}).get("enabled", True):
@@ -1197,11 +1223,12 @@ class Worker:
             telemetry_done.set()
             if telemetry:
                 telemetry.join(timeout=1)
-            if self._hub:
+            if runtime_lock is not None and self._hub:
                 try:
                     self._heartbeat_hub("offline")
                 except Exception:
                     LOG.warning("Hub offline status requires later inspection")
             for sig, handler in prior_handlers.items():
                 signal.signal(sig, handler)
-            os.close(runtime_lock)
+            if runtime_lock is not None:
+                os.close(runtime_lock)
