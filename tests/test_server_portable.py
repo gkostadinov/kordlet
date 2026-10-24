@@ -49,9 +49,9 @@ class ServerTests(unittest.TestCase):
 
     def test_private_api_and_worker_scope(self):
         self.assertEqual(self.call("/health").status, 200)
-        with self.call("/conversation.js") as response:
+        with self.call("/hub/app.js") as response:
             self.assertEqual(response.headers.get_content_type(), "text/javascript")
-            self.assertIn(b"KordletConversation", response.read())
+            self.assertIn(b"Mission control entry point", response.read())
         with self.assertRaises(urllib.error.HTTPError) as error:
             self.call("/api/v1/snapshot")
         self.assertEqual(error.exception.code, 403)

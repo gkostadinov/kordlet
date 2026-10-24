@@ -21,7 +21,7 @@ Passkeys are the primary sign-in mechanism. The collapsed setup-token form boots
 
 Normal access uses an HttpOnly same-origin session cookie. JavaScript neither reads nor stores that cookie. Temporary token access remains supported in sessionStorage for controllers without configured passkeys; it is never placed in a URL. Logout revokes the server session where present and clears private DOM, drafts, cached image object URLs and the temporary token.
 
-The PWA caches only `/`, `/style.css`, `/app.js`, `/manifest.webmanifest`, `/icon.svg` and the public Inter font. API requests, conversations, images, account observations and credentials never enter Cache Storage. An offline interface explicitly distinguishes last-observed state from a live controller. Authenticated captures use same-origin cookie requests or an Authorization-bearing fetch followed by a temporary object URL.
+The PWA caches only `/`, the `/hub/` shell modules and stylesheet, `/manifest.webmanifest`, `/icon.svg` and the public Inter font. API requests, conversations, images, account observations and credentials never enter Cache Storage. An offline interface explicitly distinguishes last-observed state from a live controller. Authenticated captures use same-origin cookie requests or an Authorization-bearing fetch followed by a temporary object URL.
 
 ## Architecture findings addressed during implementation
 

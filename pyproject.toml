@@ -18,7 +18,7 @@ swarmhub = "swarmhub.__main__:main"
 kordlet = "swarmhub.__main__:main"
 
 [tool.setuptools.package-data]
-swarmhub = ["static/*", "static/fonts/*"]
+swarmhub = ["static/*", "static/fonts/*", "static/hub/*"]
 
 [tool.setuptools.packages.find]
 include = ["swarmhub*"]

@@ -1,7 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import vm from "node:vm";
 import { ApiClient } from "../src/lib/api.ts";
 import { followupState } from "../src/lib/conversation.ts";
 import { acceptFollowup, actionAvailable, actionBlocked, actionTitle, beginFollowup, completionText, editFollowup, failFollowup, followupDraft, subscribeFollowup } from "../src/lib/followups.ts";
@@ -77,19 +75,17 @@ test("question/task/merge bodies are explicit and mutating requests never auto r
   assert.deepEqual(bodies.map(body=>body.kind),["auto","question","task","merge"]);
   for(const body of bodies) assert.deepEqual(Object.keys(body).sort(),["idempotency_key","kind","text"]);
 });
-test("native and web completion and automatic answer recovery agree without inferred merging", () => {
-  const source=fs.readFileSync(new URL("../../swarmhub/static/app.js",import.meta.url),"utf8");
-  const names=["completionText","waitingAnswer"];
-  const web=vm.runInNewContext(names.map(name=>source.slice(source.indexOf("function "+name+"("),source.indexOf("\nfunction ",source.indexOf("function "+name+"(")+1))).join("\n")+"\n({"+names.join(",")+"})");
-  for(const receipt of [{action:"verify"},{action:"merge"},{action:"merge",target_branch:"trunk"},{action:"deploy"}]) assert.equal(completionText(receipt),web.completionText({completion:receipt,target_branch:"not-a-receipt"}));
+test("native completion and automatic answer recovery never infer merging", () => {
+  assert.equal(completionText({action:"verify"}),"Verified only · not merged");
+  assert.equal(completionText({action:"deploy"}),"Deployed");
+  assert.equal(completionText({action:"merge",target_branch:"trunk"}),"Merged into trunk");
   for(const publication of [{status:"merged",target_branch:"trunk",run_id:"merge-child",source_head:"original",integrated_head:"actual-merged"},{status:"queued",target_branch:"not-yet-merged"},{status:"failed",target_branch:"not-merged"}]) {
-    assert.equal(completionText({action:"verify"},publication),web.completionText({completion:{action:"verify"},publication}));
     assert.equal(completionText({action:"verify"},publication),publication.status === "merged" ? "Merged into trunk" : "Verified only · not merged");
   }
   assert.doesNotMatch(completionText(),/Merged/);
   for(const status of ["queued","running","failed","blocked","lost"]){
     const job={stage:"answer",status,dispatch:{reason:"automatic_recovery_waiting",message:"Waiting for an authorized worker to recover the answer."}};
-    assert.equal(web.waitingAnswer(job),true);assert.equal(followupState(job).error,false);assert.equal(followupState(job).detail,job.dispatch.message);
+    assert.equal(followupState(job).error,false);assert.equal(followupState(job).detail,job.dispatch.message);
   }
   assert.equal(followupState({stage:"answer",status:"succeeded",dispatch:{reason:"automatic_recovery_waiting"}}),null);
 });

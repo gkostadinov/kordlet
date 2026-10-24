@@ -1,0 +1,307 @@
+// Owner actions. Each one is server-authoritative: the UI renders the controller's response
+// (never an optimistic lane move) and keeps the idempotency key until a response confirms it,
+// so retrying after an uncertain failure cannot duplicate work.
+
+import { post, get, api, idemKey, settleKey, ApiError } from './api.js';
+import { state, emit, putCard, loadBoard, loadRun, loadSnapshot, putDraft, loadNodes, applyTranscript } from './store.js';
+import { toast, uid, short } from './ui.js';
+import { laneLabel, transitionLabel } from './model.js';
+
+async function keyed(scope, signature, run) {
+  const key = idemKey(scope, signature);
+  const result = await run(key);
+  settleKey(scope, signature);
+  return result;
+}
+
+// ---------------------------------------------------------------- tasks
+/** mode: 'auto' (start now) · 'todo' (Add to To do, manual) */
+export async function createTask({ project, text, mode = 'auto', harness = null, ciAutofix = null, title = null, targetBranch = null }) {
+  const description = text.trim();
+  const body = {
+    project, description,
+    title: title || short(description.split('\n')[0], 180),
+    autopilot: mode === 'auto', start_immediately: mode === 'auto', lane: 'backlog',
+  };
+  if (harness) body.assignee = { harness };
+  if (typeof ciAutofix === 'boolean') body.ci_autofix = ciAutofix;
+  if (targetBranch) body.target_branch = targetBranch;
+  const card = await keyed('card', JSON.stringify(body), (idempotency_key) => post('/cards', { ...body, idempotency_key }));
+  const value = card.card || card;
+  putCard(value);
+  loadBoard();
+  return value;
+}
+
+export async function moveCard(card, lane) {
+  if (!(card.available_transitions || []).includes(lane)) {
+    const reason = card.transition_blocked?.[lane] || card.mutation_blocked || 'That move is not available right now.';
+    toast(reason, 'warn');
+    return null;
+  }
+  try {
+    const result = await post('/cards/' + encodeURIComponent(card.id) + '/move', { lane });
+    const value = result.card || result;
+    putCard(value);
+    if (value.run_id) loadRun(value.run_id);
+    toast(lane === card.lane ? transitionLabel(lane, card) + ' requested' : 'Moved to ' + laneLabel(value.lane || lane), 'success');
+    return value;
+  } catch (error) {
+    toast(error.message, 'error');
+    loadBoard();
+    return null;
+  }
+}
+
+export async function updateCard(card, fields) {
+  try {
+    const result = await post('/cards/' + encodeURIComponent(card.id), fields);
+    putCard(result.card || result);
+    return result.card || result;
+  } catch (error) { toast(error.message, 'error'); return null; }
+}
+
+export async function retryStage(card, retry = card.retry) {
+  const runId = card.run_id;
+  if (!runId || !retry?.job_id) return null;
+  try {
+    const result = await keyed('retry', runId + ':' + retry.job_id, (idempotency_key) =>
+      post('/runs/' + encodeURIComponent(runId) + '/retry', { job_id: retry.job_id, idempotency_key }));
+    if (result.ok !== true) throw new ApiError('The controller did not confirm the retry.');
+    toast('Retry accepted for ' + laneLabel(retry.stage || card.lane) + '. Follow its progress live.', 'success');
+    loadBoard(); loadRun(runId);
+    return result;
+  } catch (error) {
+    toast(error.message + ' Retrying reuses the same request and will not duplicate work.', 'error');
+    return null;
+  }
+}
+
+export async function repairStage(runId, jobId) {
+  try {
+    const result = await keyed('repair', runId + ':' + jobId, (idempotency_key) =>
+      post('/runs/' + encodeURIComponent(runId) + '/repair', { job_id: jobId, idempotency_key }));
+    toast('Repair in Implement accepted.', 'success');
+    loadBoard(); loadRun(runId);
+    return result;
+  } catch (error) { toast(error.message, 'error'); return null; }
+}
+
+/** Approve or decline a pending deploy approval. decision: 'approve' | 'reject' */
+export async function decideApproval(runId, approval, decision) {
+  try {
+    const result = await post('/runs/' + encodeURIComponent(runId) + '/approvals/' + encodeURIComponent(approval.id), { decision });
+    toast(decision === 'approve' ? 'Approved. Deploying to ' + approval.environment + '.' : 'Declined the ' + approval.environment + ' deploy.', 'success');
+    loadBoard(); loadRun(runId);
+    return result;
+  } catch (error) { toast(error.message, 'error'); return null; }
+}
+
+export async function cancelRun(runId) {
+  try {
+    await post('/runs/' + encodeURIComponent(runId) + '/cancel', {});
+    toast('Stop requested. Queued jobs are cancelled; running agents stop when they receive it.', 'success');
+    loadBoard(); loadRun(runId);
+    return true;
+  } catch (error) { toast(error.message, 'error'); return false; }
+}
+
+export async function deleteCard(card) {
+  try {
+    const result = await keyed('delete', card.id, (idempotency_key) => post('/cards/' + encodeURIComponent(card.id) + '/delete', { idempotency_key }));
+    const value = result.card || result;
+    state.cards.delete(card.id);
+    emit('board'); emit('needs');
+    toast(value.deletion?.status === 'cancellation_requested' ? 'Moved to Trash. Running agents were asked to stop.' : 'Moved to Trash. Evidence is kept.', 'success',
+      { action: { label: 'Undo', run: () => restoreCard(value) } });
+    return value;
+  } catch (error) { toast(error.message, 'error'); return null; }
+}
+
+export async function restoreCard(card) {
+  try {
+    const result = await keyed('restore', card.id, (idempotency_key) => post('/cards/' + encodeURIComponent(card.id) + '/restore', { idempotency_key }));
+    const value = result.card || result;
+    putCard(value);
+    toast('Restored (paused). Restart it with a new Plan when ready.', 'success');
+    loadBoard();
+    return value;
+  } catch (error) { toast(error.message, 'error'); return null; }
+}
+
+// ---------------------------------------------------------------- conversation
+/**
+ * Send a follow-up on a run. The message renders at once as pending, then reconciles
+ * with the controller response (instant controller_live reply, or a queued answer job).
+ */
+export async function sendMessage(runId, text, kind = 'auto') {
+  const value = text.trim();
+  if (!value) return null;
+  const list = state.pendingMessages.get(runId) || [];
+  let item = list.find((entry) => entry.text === value && entry.status === 'failed');
+  if (!item) { item = { localId: uid('msg'), text: value, status: 'sending', at: Date.now(), kind }; list.push(item); }
+  item.status = 'sending'; item.error = null;
+  state.pendingMessages.set(runId, list);
+  emit('run:' + runId, state.runs.get(runId));
+  try {
+    const result = await keyed('message:' + runId, kind + '\u0000' + value, (idempotency_key) =>
+      post('/runs/' + encodeURIComponent(runId) + '/messages', { text: value, kind, idempotency_key }));
+    item.status = 'sent'; item.reply = result.message || null; item.job = result.job || null;
+    const action = result.message?.action;
+    if (action) toast(action.reason || (action.kind === 'merge' ? 'Merge request recorded.' : 'Follow-up task recorded.'), action.status === 'blocked' ? 'warn' : 'success');
+    await loadRun(runId);
+    return result;
+  } catch (error) {
+    item.status = 'failed'; item.error = error.message;
+    emit('run:' + runId, state.runs.get(runId));
+    return null;
+  }
+}
+
+export function discardPending(runId, localId) {
+  state.pendingMessages.set(runId, (state.pendingMessages.get(runId) || []).filter((item) => item.localId !== localId));
+  emit('run:' + runId, state.runs.get(runId));
+}
+
+/** Steer a running agent. mode: 'queue' (after the current turn) · 'interrupt' (stop and redirect). */
+export async function steerJob(jobId, text, mode = 'queue') {
+  const value = text.trim();
+  if (!value) return null;
+  const list = state.localSteers.get(jobId) || [];
+  let item = list.find((entry) => entry.text === value && entry.mode === mode && entry.status === 'failed');
+  if (!item) { item = { localId: uid('steer'), text: value, mode, status: 'sending', at: Date.now() / 1000 }; list.push(item); }
+  item.status = 'sending'; item.error = null;
+  state.localSteers.set(jobId, list);
+  emit('steers:' + jobId);
+  try {
+    const result = await keyed('steer:' + jobId, mode + '\u0000' + value, (idempotency_key) =>
+      post('/jobs/' + encodeURIComponent(jobId) + '/steer', { text: value, mode, idempotency_key }));
+    const steer = result.steer || {};
+    // The controller records a pending bubble in the transcript; show it now (seq 0 lets the real entry win).
+    applyTranscript([{ id: 'steer-' + steer.id, kind: 'user', job_id: jobId, steer_id: steer.id, text: steer.text || value, mode: steer.mode || mode,
+      status: steer.status || 'pending', ts: item.at, seq: 0 }]);
+    state.localSteers.set(jobId, (state.localSteers.get(jobId) || []).filter((entry) => entry !== item));
+    emit('steers:' + jobId);
+    return result;
+  } catch (error) {
+    item.status = 'failed';
+    item.error = error.notFound ? 'Steering is not available on this controller yet.' : error.message;
+    emit('steers:' + jobId);
+    return null;
+  }
+}
+
+export function discardSteer(jobId, localId) {
+  state.localSteers.set(jobId, (state.localSteers.get(jobId) || []).filter((item) => item.localId !== localId));
+  emit('steers:' + jobId);
+}
+
+/** Workspace-wide question with an instant controller answer. */
+export async function askHub(text, project = null) {
+  const body = { text: text.trim() };
+  if (project) body.project = project;
+  return keyed('ask', JSON.stringify(body) + '\u0000' + Math.floor(Date.now() / 600000), (idempotency_key) => post('/ask', { ...body, idempotency_key }));
+}
+
+// ---------------------------------------------------------------- dispatch
+export async function setPaused(paused) {
+  try {
+    await post('/control', { paused });
+    state.snapshot.paused = paused;
+    emit('snapshot');
+    toast(paused ? 'Dispatch paused. Running agents can finish; new jobs wait.' : 'Dispatch resumed.', 'success');
+    loadSnapshot();
+    return true;
+  } catch (error) { toast(error.message, 'error'); return false; }
+}
+
+// ---------------------------------------------------------------- brainstorms
+export async function createBrainstorm({ project, idea, harness = null }) {
+  const body = { project, idea: idea.trim() };
+  if (harness) body.brain_harness = harness;
+  const draft = await keyed('brainstorm', JSON.stringify(body), (idempotency_key) => post('/brainstorms', { ...body, idempotency_key }));
+  putDraft(draft);
+  loadBoard();
+  return draft;
+}
+
+export async function brainstormMessage(draft, { text = '', answers = {} }) {
+  const body = { text, revision: draft.revision };
+  if (Object.keys(answers).length) body.answers = answers;
+  const result = await keyed('bs-message:' + draft.id, JSON.stringify(body), (idempotency_key) =>
+    post('/brainstorms/' + encodeURIComponent(draft.id) + '/messages', { ...body, idempotency_key }));
+  putDraft(result);
+  loadBoard();
+  return result;
+}
+
+export async function brainstormUpdate(draft, fields) {
+  const body = { ...fields, revision: draft.revision };
+  const result = await keyed('bs-update:' + draft.id, JSON.stringify(body), (idempotency_key) =>
+    post('/brainstorms/' + encodeURIComponent(draft.id), { ...body, idempotency_key }));
+  putDraft(result);
+  return result;
+}
+
+export async function brainstormRetry(draft) {
+  const body = { revision: draft.revision };
+  const result = await keyed('bs-retry:' + draft.id, JSON.stringify(body), (idempotency_key) =>
+    post('/brainstorms/' + encodeURIComponent(draft.id) + '/retry', { ...body, idempotency_key }));
+  putDraft(result.draft || result);
+  return result;
+}
+
+export async function brainstormCommit(draft) {
+  const body = { revision: draft.revision };
+  const result = await keyed('bs-commit:' + draft.id, JSON.stringify(body), (idempotency_key) =>
+    post('/brainstorms/' + encodeURIComponent(draft.id) + '/commit', { ...body, idempotency_key }));
+  putDraft(result.draft);
+  for (const card of result.created_cards || []) putCard(card);
+  loadBoard();
+  return result;
+}
+
+// ---------------------------------------------------------------- machines & settings
+export async function setNodeEnabled(node, enabled) {
+  try {
+    await post('/nodes/' + encodeURIComponent(node.id), { enabled });
+    toast(enabled ? 'New work allowed on ' + (node.machine || node.id) + '.' : (node.machine || node.id) + ' will stop taking new work; running jobs can finish.', 'success');
+    loadNodes();
+    return true;
+  } catch (error) { toast(error.message, 'error'); return false; }
+}
+
+export async function removeNode(node) {
+  try {
+    await api('/nodes/' + encodeURIComponent(node.id), { method: 'DELETE' });
+    toast('Enrollment revoked for ' + (node.machine || node.id) + '. Its history stays recorded.', 'success');
+    loadNodes();
+    return true;
+  } catch (error) { toast(error.message, 'error'); return false; }
+}
+
+export async function enrollNode({ id, machine, projects }) {
+  const body = { id, machine, projects };
+  return post('/nodes', body);
+}
+
+export async function saveNodeProfile(node, { modes, profiles }) {
+  const body = { modes, profiles };
+  return keyed('node-profile:' + node.id, JSON.stringify(body), (idempotency_key) =>
+    post('/nodes/' + encodeURIComponent(node.id) + '/permissions', { ...body, idempotency_key }));
+}
+
+export async function saveExecutionDefaults(defaults) {
+  return keyed('exec-defaults', JSON.stringify(defaults), (idempotency_key) => post('/execution/defaults', { defaults, idempotency_key }));
+}
+
+export const loadExecutionDefaults = () => get('/execution/defaults');
+
+export async function previewProject(repository) { return post('/projects/preview', { github_repo: repository }); }
+
+export async function saveProject(existing, body) {
+  const path = existing ? '/projects/' + encodeURIComponent(existing.id) : '/projects';
+  return keyed('project:' + (existing?.id || 'new'), JSON.stringify(body), (idempotency_key) => post(path, { ...body, idempotency_key }));
+}
+
+export const loadTrash = (project) => get('/trash' + (project ? '?project=' + encodeURIComponent(project) : ''));

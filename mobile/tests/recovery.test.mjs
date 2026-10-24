@@ -1,14 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import vm from 'node:vm';
 import { recoveryActive, recoveryAction, recoveryAttempts, recoveryLabel, RecoveryRequests } from '../src/lib/recovery.ts';
 import { activityLabel, completionLabel } from '../src/lib/board.ts';
 import { ApiClient } from '../src/lib/api.ts';
 const recovery={status:'needs_owner',reason_code:'code_finding',summary:'A focused check failed.',next_action:'repair',job_id:'job-test',attempt:1,limit:3,stage:'test',requires_owner:true,updated_at:'2026-10-24T12:00:00Z'};
-const source=fs.readFileSync(new URL('../../swarmhub/static/app.js',import.meta.url),'utf8');
-const names=['recoveryLabel','recoveryActive','recoveryAttempts','recoveryAction'];
-const web=vm.runInNewContext(names.map(name=>source.slice(source.indexOf('function '+name+'('),source.indexOf('\nfunction ',source.indexOf('function '+name+'(')+1))).join('\n')+'\n({'+names.join(',')+'})');
 test('optional recovery does not change existing activity or completion labels',()=>{
  assert.equal(recoveryLabel(),null);assert.equal(recoveryAction(),null);assert.equal(recoveryActive(),false);
  assert.equal(activityLabel({status:'reviewing'}),'Waiting for worker');
@@ -16,11 +11,11 @@ test('optional recovery does not change existing activity or completion labels',
  assert.equal(activityLabel({status:'imported_history',recovery}), 'Imported history · unverified');
  assert.equal(recoveryLabel({...recovery,status:'new_unknown_state'}),null);
 });
-test('web and native agree on recorded state, exact attempts, and owner actions',()=>{
- for(const status of ['queued','running','waiting','recovered','needs_owner','unknown','toString','constructor','__proto__'])for(const next_action of ['retry','repair','settings',null])for(const stage of ['test','answer','merge','deploy','health']){
-  const value={...recovery,status,next_action,stage};
-  for(const [name,fn]of Object.entries({recoveryActive,recoveryAction,recoveryAttempts,recoveryLabel}))assert.equal(web[name](value),fn(value),name+':'+status+':'+next_action+':'+stage);
- }
+test('native reports recorded state, exact attempts, and owner actions',()=>{
+ for(const status of ['unknown','toString','constructor','__proto__']) assert.equal(recoveryLabel({...recovery,status}),null);
+ for(const stage of ['merge','deploy','health']) assert.equal(recoveryAction({...recovery,next_action:'retry',stage}),null);
+ assert.equal(recoveryAction({...recovery,next_action:'settings'}),'settings');
+ assert.equal(recoveryAction({...recovery,next_action:'repair',stage:'answer'}),null);
  assert.equal(recoveryAttempts({...recovery,attempt:0}), 'Attempts: 0 of 3');
  assert.equal(recoveryAttempts({...recovery,attempt:3}), 'Attempts: 3 of 3');
  assert.equal(recoveryAttempts({...recovery,attempt:undefined}),null);
