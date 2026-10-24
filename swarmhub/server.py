@@ -290,6 +290,9 @@ class Handler(BaseHTTPRequestHandler):
                     c.store.wait_change(1.0)
         except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             pass
+        except Exception:
+            # Headers are already sent; end this stream and let the client reconnect.
+            pass
         self.close_connection = True
 
     def _handle(self, method):
