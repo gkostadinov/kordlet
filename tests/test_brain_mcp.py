@@ -36,7 +36,7 @@ class BrainMCPTests(unittest.TestCase):
     def test_only_bounded_named_tools_are_exposed(self):
         self.initialize()
         tools = self.request("tools/list")["result"]["tools"]
-        self.assertEqual({t["name"] for t in tools}, {"submit_task", "submit_plan", "run_status", "ask_run", "list_nodes", "register_node", "set_node_enabled", "usage",
+        self.assertEqual({t["name"] for t in tools}, {"submit_task", "submit_plan", "run_status", "ask_run", "follow_up_run", "list_nodes", "register_node", "set_node_enabled", "usage",
             "list_projects", "list_cards", "create_card", "card_status", "move_card", "set_card_mode", "project_branches", "deregister_node"})
         for tool in tools:
             self.assertFalse(tool["inputSchema"]["additionalProperties"])
@@ -58,7 +58,9 @@ class BrainMCPTests(unittest.TestCase):
             ("set_card_mode", {"card_id": "card-1", "autopilot": False}, ("/api/v1/cards/card-1", {"autopilot": False})),
             ("project_branches", {"project": "demo"}, ("/api/v1/projects/demo/branches",)),
             ("run_status", {"run_id": "run-1"}, ("/api/v1/runs/run-1",)),
-            ("ask_run", {"run_id": "run-1", "text": "details"}, ("/api/v1/runs/run-1/messages", {"text": "details"})),
+            ("ask_run", {"run_id": "run-1", "text": "merge results"}, ("/api/v1/runs/run-1/messages", {"kind": "question", "text": "merge results"})),
+            ("follow_up_run", {"run_id": "run-1", "kind": "merge", "text": "merge results", "idempotency_key": "same-action"},
+             ("/api/v1/runs/run-1/messages", {"kind": "merge", "text": "merge results", "idempotency_key": "same-action"})),
             ("list_nodes", {}, ("/api/v1/nodes",)),
             ("register_node", {"id": "node-1", "machine": "ubuntu", "projects": ["demo"]}, ("/api/v1/nodes", {"id": "node-1", "machine": "ubuntu", "projects": ["demo"]})),
             ("set_node_enabled", {"id": "node-1", "enabled": False}, ("/api/v1/nodes/node-1", {"enabled": False})),

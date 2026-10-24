@@ -70,6 +70,11 @@ TOOLS = [
      "inputSchema": _schema({"run_id": ID}, ("run_id",))},
     {"name": "ask_run", "description": "Ask about an existing run. status/summary/details read stored evidence; other questions create a read-only answer job.",
      "inputSchema": _schema({"run_id": ID, "text": {"type": "string", "minLength": 1, "maxLength": 12000}}, ("run_id", "text"))},
+    {"name": "follow_up_run", "description": "Start a human-requested linked task or merge the verified result into its enrolled task branch. Reuse the same idempotency_key after an uncertain response. Server enforces create/merge scopes, exact source and publication gates.",
+     "inputSchema": _schema({"run_id": ID, "kind": {"type": "string", "enum": ["task", "merge"]},
+                             "text": {"type": "string", "minLength": 1, "maxLength": 12000},
+                             "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 160}},
+                            ("run_id", "kind", "text", "idempotency_key"))},
     {"name": "list_nodes", "description": "Read enrolled machine nodes and their enabled state.", "inputSchema": _schema({})},
     {"name": "register_node", "description": "Enroll a node only when the human requested it. Returns a private enrollment credential file path, never its token. A worker must still be installed and started on that node.",
      "inputSchema": _schema({"id": ID, "machine": {"type": "string", "minLength": 1, "maxLength": 160},
@@ -267,7 +272,10 @@ class BrainMCP:
         if name == "run_status":
             return self.client.request("/api/v1/runs/" + arguments["run_id"])
         if name == "ask_run":
-            return self.client.request("/api/v1/runs/" + arguments["run_id"] + "/messages", {"text": arguments["text"]})
+            return self.client.request("/api/v1/runs/" + arguments["run_id"] + "/messages", {"kind": "question", "text": arguments["text"]})
+        if name == "follow_up_run":
+            return self.client.request("/api/v1/runs/" + arguments["run_id"] + "/messages",
+                {key: value for key, value in arguments.items() if key != "run_id"})
         if name == "list_nodes":
             return self.client.request("/api/v1/nodes")
         if name == "register_node":

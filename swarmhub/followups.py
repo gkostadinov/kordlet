@@ -243,6 +243,7 @@ def execute(c, run_id, body, context=None):
                 raise Conflict("Follow-up key was used with a different action")
             refresh_actions(c, run_id)
             return {"message": c.store.get("messages", prior["message_id"])}
+        refresh_actions(c, run_id)
         initial_parent = c.store.get("runs", run_id)
         if not initial_parent:
             raise KeyError("Unknown run")

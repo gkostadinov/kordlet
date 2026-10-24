@@ -169,6 +169,8 @@ class FollowupTests(unittest.TestCase):
         self.c.store.put("jobs", proof)
         self.assertNotIn("publication", self.c.get_run(run["id"]))
         proof["result"]["data"]["merge"]["target_branch"] = "release"; self.c.store.put("jobs", proof)
+        self.action(run, key="after-publication-without-an-intervening-get")
+        self.assertEqual(self.c.store.get("runs", run["id"])["publication"]["integrated_head"], "d" * 40)
         state = self.c.get_run(run["id"])
         self.assertEqual(state["publication"]["target_branch"], "release")
         self.assertEqual(state["publication"]["source_head"], "b" * 40)
@@ -254,6 +256,68 @@ class FollowupTests(unittest.TestCase):
             implementation = next(job for job in self.c.store.all("jobs", child["id"]) if job["stage"] == "implement")
             self.assertIn(text, implementation["prompt"])
             self.assertEqual(self.c._workspace(implementation, child)["integration"]["head"], "b" * 40)
+
+    def merged_parent_fixture(self):
+        run, _ = self.verified()
+        parent = self.enroll_publisher(run)
+        parent["completion"] = {"action": "verify", "head": "b" * 40}
+        parent["publication"] = {"status": "merged", "target_branch": "release", "source_head": "b" * 40,
+            "integrated_head": "d" * 40, "run_id": "run-prior-merge", "pr_url": "https://github.com/owner/repo/pull/1"}
+        self.c.store.put("runs", parent)
+        return parent
+
+    def test_new_task_from_merged_parent_skips_delta_only_after_current_target_ancestry_confirmation(self):
+        parent = self.merged_parent_fixture()
+        calls = []
+        def remote(path):
+            self.assertFalse(self.c.store.db.in_transaction)
+            calls.append(path)
+            if path == "/branches/release":
+                return {"name": "release", "commit": {"sha": "e" * 40}}
+            if path == "/compare/" + "d" * 40 + "..." + "e" * 40:
+                return {"status": "ahead", "merge_base_commit": {"sha": "d" * 40}}
+            self.fail("Unexpected GitHub metadata read " + path)
+        text = "Add a NEW feature after the previously published result"
+        with patch("swarmhub.github_api.GitHubAPI._read", side_effect=remote):
+            response = self.action(parent, text=text, key="after-merged")
+        child = self.c.store.get("runs", response["message"]["action"]["run_id"])
+        self.assertEqual(child["base_commit"], "e" * 40)
+        self.assertTrue(child["continuation"]["already_integrated"])
+        self.assertEqual(child["idea"], text)
+        implementation = next(job for job in self.c.store.all("jobs", child["id"]) if job["stage"] == "implement")
+        workspace = self.c._workspace(implementation, child)
+        self.assertEqual(workspace["base_commit"], "e" * 40)
+        self.assertNotIn("integration", workspace)
+        self.assertEqual(workspace["bundles"], [])
+        self.assertIn(text, implementation["prompt"])
+        self.assertEqual(calls, ["/branches/release", "/compare/" + "d" * 40 + "..." + "e" * 40])
+        self.assertEqual(self.c.store.get("runs", parent["id"]), parent)
+
+    def test_diverged_target_retains_exact_verified_delta_despite_parent_publication_receipt(self):
+        parent = self.merged_parent_fixture()
+        calls = []
+        def remote(path):
+            self.assertFalse(self.c.store.db.in_transaction)
+            calls.append(path)
+            if path == "/branches/release":
+                return {"name": "release", "commit": {"sha": "e" * 40}}
+            if path == "/compare/" + "d" * 40 + "..." + "e" * 40:
+                return {"status": "diverged", "merge_base_commit": {"sha": "f" * 40}}
+            self.fail("Unexpected GitHub metadata read " + path)
+        text = "Add a new feature to the diverged branch"
+        with patch("swarmhub.github_api.GitHubAPI._read", side_effect=remote):
+            response = self.action(parent, text=text, key="after-diverged")
+        child = self.c.store.get("runs", response["message"]["action"]["run_id"])
+        self.assertFalse(child["continuation"]["already_integrated"])
+        self.assertEqual(child["idea"], text)
+        implementation = next(job for job in self.c.store.all("jobs", child["id"]) if job["stage"] == "implement")
+        workspace = self.c._workspace(implementation, child)
+        self.assertEqual(workspace["base_commit"], "e" * 40)
+        self.assertEqual((workspace["integration"]["base_commit"], workspace["integration"]["head"]), ("a" * 40, "b" * 40))
+        artifact = workspace["integration"]["bundle"]
+        self.assertEqual(self.c._artifact_meta(artifact["id"])["run_id"], child["id"])
+        self.assertEqual(hashlib.sha256((self.c.artifacts_dir / (artifact["id"] + ".bundle")).read_bytes()).hexdigest(), artifact["sha256"])
+        self.assertEqual(calls, ["/branches/release", "/compare/" + "d" * 40 + "..." + "e" * 40])
 
 
 if __name__ == "__main__": unittest.main()

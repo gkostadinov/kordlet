@@ -80,6 +80,7 @@ class BrainScopeTests(unittest.TestCase):
 
     def test_scoped_brain_cannot_authorize_operator_recovery(self):
         self.denied("runs/run-fixture/retry", {"job_id": "job-fixture", "idempotency_key": "brain-retry"})
+        self.denied("runs/run-fixture/reconcile-publication", {"job_id": "job-fixture", "pr_number": 7, "idempotency_key": "brain-reconcile"})
 
     def test_message_scope_cannot_create_work_or_publish_through_chat_intent(self):
         self.server.brain_tokens['brain']['scopes'] = ['runs:read', 'runs:message']
@@ -90,6 +91,16 @@ class BrainScopeTests(unittest.TestCase):
         self.assertEqual(len(self.c.store.all('jobs')), before)
         answer = self.call('runs/' + run['id'] + '/messages', {'text': 'status', 'kind': 'question', 'idempotency_key': 'question-only'})
         self.assertEqual(answer['message']['source'], 'controller_evidence')
+
+    def test_worker_publication_metadata_is_filtered_to_readable_repositories(self):
+        self.config['projects']['allowed']['github_repo'] = 'owner/allowed'
+        self.config['projects']['private']['github_repo'] = 'owner/private'
+        self.c.register_worker({'id': 'publisher', 'machine': 'fixture', 'projects': ['allowed', 'private'],
+            'harnesses': ['codex'], 'capabilities': ['github-pr-merge-v1'], 'publication_scopes': [
+                {'repo': repo, 'branches': ['main'], 'policy': 'pull_request'} for repo in ('owner/allowed', 'owner/private')]}, 'publisher')
+        snapshot = self.call('snapshot')
+        self.assertEqual(snapshot['workers'][0]['projects'], ['allowed'])
+        self.assertEqual([scope['repo'] for scope in snapshot['workers'][0]['publication_scopes']], ['owner/allowed'])
 
 
 if __name__ == "__main__":

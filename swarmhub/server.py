@@ -183,6 +183,15 @@ class Handler(BaseHTTPRequestHandler):
             if action == "deploy" and policy.get("auto_deploy"):
                 self._brain_scope(name, "runs:deploy", project)
 
+    def _action_view(self, value, role, name):
+        if role == "brain":
+            scopes = self.server.brain_tokens[name].get("scopes", [])
+            for kind, scope in (("task", "runs:create"), ("merge", "cards:merge")):
+                action = value.get("followup_actions", {}).get(kind)
+                if action is not None and scope not in scopes:
+                    action.update(available=False, reason="This caller is not authorized for this action")
+        return value
+
     def _handle(self, method):
         try:
             self._origin()
@@ -320,7 +329,7 @@ class Handler(BaseHTTPRequestHandler):
                                     allowed_projects=allowed, include_history=history == "1", search=query.get("q", [None])[0])
                 if role == "brain":
                     allowed = self.server.brain_tokens[worker].get("projects", [])
-                    value["cards"] = [card for card in value.get("cards", []) if card["project"] in allowed]
+                    value["cards"] = [self._action_view(card, role, worker) for card in value.get("cards", []) if card["project"] in allowed]
                 return self._reply(200, value)
             if method == "GET" and len(route) == 3 and route[0] == "projects" and route[2] == "branches":
                 if role == "brain":
@@ -356,7 +365,7 @@ class Handler(BaseHTTPRequestHandler):
                     card = board.card(route[1])
                     if role == "brain":
                         self._brain_scope(worker, "runs:read", card["project"])
-                    return self._reply(200, card)
+                    return self._reply(200, self._action_view(card, role, worker))
             if route[:1] == ["nodes"]:
                 if role == "brain":
                     self._brain_scope(worker, "nodes:manage")
@@ -409,9 +418,12 @@ class Handler(BaseHTTPRequestHandler):
                         snapshot["projects"] = [p for p in snapshot["projects"] if p["id"] in projects]
                         snapshot["workers"] = [{**w, "projects": [p for p in w["projects"] if p in projects]}
                                                for w in snapshot["workers"] if set(w["projects"]) & set(projects)]
+                        repositories = {str(c.config.get("projects", {}).get(project, {}).get("github_repo", "")).casefold() for project in projects}
+                        for item in snapshot["workers"]:
+                            item["publication_scopes"] = [scope for scope in item.get("publication_scopes", []) if scope.get("repo") in repositories]
                     return self._reply(200, snapshot)
                 if len(route) == 2 and route[0] == "runs":
-                    return self._reply(200, c.get_run(route[1]))
+                    return self._reply(200, self._action_view(c.get_run(route[1]), role, worker))
                 if route == ["events"]:
                     query = parse_qs(parsed.query)
                     return self._reply(200, c.events(int(query.get("after", ["0"])[0]), query.get("run_id", [None])[0]))
@@ -429,6 +441,11 @@ class Handler(BaseHTTPRequestHandler):
                         raise PermissionError("Controller credential required")
                     return self._reply(200, c.control(body))
                 if len(route) == 3 and route[0] == "runs":
+                    if route[2] == "reconcile-publication":
+                        if role != "admin":
+                            raise PermissionError("Administrator credential required for publication reconciliation")
+                        from .publication import reconcile
+                        return self._reply(200, reconcile(c, route[1], body))
                     if route[2] == "repair":
                         if role != "admin":
                             raise PermissionError("Administrator credential required for explicit repair")

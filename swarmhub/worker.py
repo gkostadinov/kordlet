@@ -713,6 +713,15 @@ class Worker:
                     or not isinstance(target, str) or target not in local.get("merge_branches", [])
                     or not target or target.startswith("-") or self._git(cwd, "check-ref-format", "--branch", target, check=False).returncode):
                 raise WorkerError("Merge destination is not authorized in local enrollment")
+            anchor = job.get("publication_pending")
+            if anchor is not None:
+                number = anchor.get("pr_number") if isinstance(anchor, dict) else None
+                if (not isinstance(anchor, dict) or anchor.get("pending") is not True or anchor.get("phase") not in ("waiting_checks", "reconciling")
+                        or isinstance(number, bool) or not isinstance(number, int) or not 0 < number < 10**12
+                        or anchor.get("head") != job.get("workspace", {}).get("expected_commit")
+                        or anchor.get("target_branch") != target
+                        or anchor.get("pr_url") != "https://github.com/" + local.get("github_repo", "") + "/pull/" + str(number)):
+                    raise WorkerError("Pending publication identity differs from the verified job", reason="reference_mismatch", category="integrity")
         result = {"ok": True, "summary": "", "data": {"commands": []}}
         if dependency_receipt is not None:
             result["data"]["dependencies"] = dependency_receipt
@@ -727,7 +736,12 @@ class Worker:
                 tail.append(redact(line, self._secrets)[:1000])
                 del tail[:-12]
             try:
-                outcome = run_process(executable_argv, cwd, env=self._command_environment(job, local, self._git(cwd, "rev-parse", "HEAD").stdout.strip()), timeout_s=max(0.1, timeout - (time.monotonic() - started)),
+                command_env = self._command_environment(job, local, self._git(cwd, "rev-parse", "HEAD").stdout.strip())
+                if stage == "merge":
+                    command_env.pop("KORDLET_PUBLICATION_PR_NUMBER", None)
+                    if job.get("publication_pending"):
+                        command_env["KORDLET_PUBLICATION_PR_NUMBER"] = str(job["publication_pending"]["pr_number"])
+                outcome = run_process(executable_argv, cwd, env=command_env, timeout_s=max(0.1, timeout - (time.monotonic() - started)),
                                       on_line=received, cancelled=cancelled)
             except FileNotFoundError:
                 tool = Path(executable_argv[0]).name
@@ -751,6 +765,36 @@ class Worker:
                 result["summary"] = f"All {len(expected)} enrolled test commands passed."
         elif stage == "merge":
             proof = self._evidence_dir(job) / "merge-result.json"
+            pending_proof = self._evidence_dir(job) / "merge-pending.json"
+            if not proof.exists() and not proof.is_symlink() and pending_proof.exists():
+                if (local.get("merge_policy") not in {"protected_pr", "pull_request"} or pending_proof.is_symlink()
+                        or not pending_proof.is_file() or pending_proof.stat().st_size > 16384):
+                    raise WorkerError("Invalid pending publication receipt", reason="artifact_invalid", category="integrity")
+                try:
+                    pending = json.loads(pending_proof.read_text())
+                except (OSError, ValueError):
+                    raise WorkerError("Invalid pending publication receipt", reason="artifact_invalid", category="integrity") from None
+                number = pending.get("pr_number") if isinstance(pending, dict) else None
+                expected_head = job.get("workspace", {}).get("expected_commit")
+                if (not isinstance(pending, dict) or set(pending) != {"pending", "pr_number", "pr_url", "head", "target_branch", "phase"}
+                        or pending.get("pending") is not True or pending.get("phase") != "waiting_checks"
+                        or isinstance(number, bool) or not isinstance(number, int) or not 0 < number <= 10**12
+                        or not isinstance(expected_head, str) or not re.fullmatch(r"[a-f0-9]{40}", expected_head)
+                        or pending.get("head") != expected_head or pending.get("target_branch") != job["target_branch"]
+                        or job.get("publication_pending") and number != job["publication_pending"]["pr_number"]
+                        or pending.get("pr_url") != "https://github.com/" + local["github_repo"] + "/pull/" + str(number)):
+                    raise WorkerError("Pending publication does not match exact verified source and destination", reason="reference_mismatch", category="integrity")
+                if (self._git(cwd, "rev-parse", "HEAD").stdout.strip() != expected_head
+                        or self._git(cwd, "status", "--porcelain", "--untracked-files=no").stdout.strip()):
+                    raise WorkerError("Publication adapter changed the verified source", reason="source_mismatch", category="integrity")
+                row = GitHubAPI(local)._read("/pulls/" + str(number))
+                if (not isinstance(row, dict) or row.get("merged") is not False or row.get("state") != "open"
+                        or not isinstance(row.get("head"), dict) or row["head"].get("sha") != expected_head
+                        or not isinstance(row.get("base"), dict) or row["base"].get("ref") != job["target_branch"]):
+                    raise WorkerError("GitHub did not confirm the exact open pending pull request", reason="reference_mismatch", category="integrity")
+                result.update(ok=False, error="publication_pending", summary="Pull request is waiting for normal repository checks or reviews; the verified result has not been marked merged.")
+                result["data"].update(publication_pending=pending, failure={"category": "publication", "reason": "checks_pending"})
+                return result
             if not proof.is_file() or proof.is_symlink() or proof.stat().st_size > 16384:
                 raise WorkerError("Trusted merge adapter did not provide a bounded merge receipt")
             merged = json.loads(proof.read_text())

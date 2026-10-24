@@ -21,6 +21,7 @@ and is reconsidered when eligible workers or other facts change.
 | Trusted tests or independent review find a code problem | In Auto mode, repair the verified checkpoint, then rerun tests and review. |
 | Invalid planning response | Request a bounded new plan before implementation starts. |
 | A fresh follow-up fails temporarily | Retry only that question; historical project results stay unchanged. |
+| An exact published PR is waiting for normal GitHub checks or reviews | Release the worker and poll the same merge job and PR within a separate bounded publication wait. |
 
 Every candidate still has to satisfy project enrollment, enabled node status,
 stage and machine restrictions, capacity, harness policy and private-history
@@ -57,8 +58,21 @@ not move a Manual card back to implementation automatically. The owner can use
 **Repair in Implement** when a verified checkpoint and remaining owner repair
 budget are available.
 
-Merge/deploy failures require publication reconciliation. Recovery never guesses
-whether an external operation succeeded. Invalid configuration, revoked scope,
+Merge/deploy failures require publication reconciliation. A validated open PR
+waiting on checks is a known pending outcome, so deferred publication can poll it
+every 120 seconds for at most 90 polls or three hours. It preserves the original
+PR, tested source, first wait and deadline across restarts; it does not spend the
+code-repair budget or start another implementation. Exhausting that wait leaves
+the task unfinished with a recorded reason. See [publication](github-publication.md)
+for adapter enrollment and exact proof requirements.
+
+Recovery never guesses whether an external operation succeeded. An owner can
+reconcile a known interrupted publication by reading its exact PR first; this is
+separate from general stage retry and cannot authorize a new PR or different
+source. After the automatic publication budget expires, a fresh controller read
+that confirms the PR is already merged permits one owner-requested verification
+attempt within 300 seconds. This does not renew the poll budget, and Done still
+requires the enrolled helper's exact merged-tree proof. Invalid configuration, revoked scope,
 unverified source, exhausted budgets and unresolved execution outcomes display
 **Needs your attention** with the recorded reason. Stop and Pause retain their
 meaning during recovery.

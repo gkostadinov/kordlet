@@ -118,6 +118,7 @@ The available tools are:
 | `submit_task` | Submit an idea for the controller's planner |
 | `run_status` | Read persisted run status, summary, jobs and bounded evidence |
 | `ask_run` | Request `status`, `summary`, `details`, or a read-only follow-up answer |
+| `follow_up_run` | Start a linked task or request a verified merge, using a stable idempotency key and the caller's create/merge scopes |
 | `list_nodes` | Inspect enrolled nodes |
 | `register_node` | Enroll a human-authorized machine and project set |
 | `set_node_enabled` | Enable or disable an enrolled node |

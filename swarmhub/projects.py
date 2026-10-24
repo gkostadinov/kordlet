@@ -625,7 +625,7 @@ def create(c, body):
 def update(c, project_id, body):
     identifier(project_id, "project")
     if not isinstance(body, dict) or not body or set(body) - _EDIT:
-        raise ValueError("Edit accepts only name, lead, verification command and selected workers; repository and publication policy are immutable")
+        raise ValueError("Edit accepts project settings and enrolled publication policy; repository identity and private commands are immutable")
     key = _text(body["idempotency_key"], "idempotency key", 200) if "idempotency_key" in body else None
     digest = hashlib.sha256(json.dumps({"project_id": project_id, **body}, sort_keys=True).encode()).hexdigest()
     with _locked(c):
