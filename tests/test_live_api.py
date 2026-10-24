@@ -79,11 +79,17 @@ class LiveControllerTests(unittest.TestCase):
         self.assertEqual(saved["steering"][0]["status"], "applied")
         entry = self.c.store.transcript_entry(job["id"], "steer-" + steer_id)
         self.assertEqual(entry["status"], "applied")
+        self.post(job, [{"id": "again", "kind": "user", "ts": time.time(), "steer_id": steer_id, "text": "Focus on the API first"}])
+        self.assertEqual(self.c.store.transcript_entry(job["id"], "steer-" + steer_id)["status"], "applied")
         rejected = live.steer(self.c, job["id"], {"text": "Second"})["steer"]["id"]
         self.post(job, [{"id": "x", "kind": "system", "ts": time.time(), "steer_id": rejected, "status": "error", "text": "Steering unavailable: no session"}])
         entry = self.c.store.transcript_entry(job["id"], "steer-" + rejected)
         self.assertEqual((entry["kind"], entry["status"], entry["text"]), ("user", "rejected", "Second"))
         self.assertIn("no session", entry["reason"])
+        late = live.steer(self.c, job["id"], {"text": "Too late"})["steer"]["id"]
+        self.c.complete("alpha", {"job_id": job["id"], "lease_token": job["lease_token"], "result": {"ok": False, "summary": "stopped"}})
+        saved = {s["id"]: s for s in self.c.store.get("jobs", job["id"])["steering"]}
+        self.assertEqual(saved[late]["status"], "rejected")
 
     def test_progress_question_answers_instantly_with_live_activity(self):
         job = self.running_job()

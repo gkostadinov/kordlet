@@ -126,12 +126,22 @@ def record(c, worker_id: str, body: dict) -> dict:
                 entry.update(kind="user", text=item["text"], status="rejected", reason=item["reason"], mode=item["mode"])
                 entry.pop("output", None)
                 changed = True
+            elif item["status"] == "rejected":
+                entry.update(kind="user", text=item["text"], reason=item.get("reason"))
             entry["id"] = "steer-" + item["id"]
+            entry.update(status=item["status"], mode=item["mode"])
         c.store.upsert_transcript(job["id"], job["run_id"], entries)
         if changed:
             c.store.put("jobs", job)
             c.store.event("job.steer_updated", {"job_id": job["id"], "steering": [_public_steer(s) for s in job["steering"]]}, job["run_id"])
         return {"ok": True, "cancelled": job["status"] == "cancelled", "steer": pending_steer(job)}
+
+
+def settle_steering(job):
+    """Steering that never reached the agent before its job finished is marked undelivered."""
+    for item in job.get("steering", []):
+        if item.get("status") == "pending":
+            item.update(status="rejected", reason="The agent finished before this message was delivered")
 
 
 def steer_block_reason(c, job) -> str | None:

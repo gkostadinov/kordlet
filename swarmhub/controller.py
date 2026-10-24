@@ -1250,6 +1250,9 @@ class Controller(Management):
                     result["data"] = {"failure": {"category": "integrity", "reason": "ci_source_progress_invalid"}}
             job.update(status="succeeded" if result["ok"] else "failed", result=result,
                        result_hash=result_hash, completed_at=now())
+            if job.get("steering"):
+                from .live import settle_steering
+                settle_steering(job)
             self.store.put("jobs", job)
             self.store.event("job.publication_pending" if publication_pending else "job." + job["status"], {"job_id": job["id"], "stage": job["stage"],
                            "summary": result["summary"][:4000], "usage": result.get("usage", {}),
