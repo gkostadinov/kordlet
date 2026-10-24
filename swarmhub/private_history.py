@@ -31,7 +31,11 @@ REF_FIELDS = {"session_key", "machine", "provider", "source_session_id", "projec
 
 
 class HistoryError(ValueError):
-    """Safe operational reason; never include response text or credentials."""
+    """Safe context failure, distinct from provider authentication/runtime errors."""
+    def __init__(self, message, *, reason="invalid_context", transient=False):
+        super().__init__(message)
+        self.reason = reason
+        self.transient = transient
 
 
 def _time(value):
@@ -105,10 +109,16 @@ class PrivateContext:
     message_count: int
     truncated: bool
     source_updated_at: str
+    project_path: str | None = None
+    cache_behind: bool = False
 
     def proof(self):
-        return {"sha256": self.sha256, "message_count": self.message_count,
-                "truncated": self.truncated, "source_updated_at": self.source_updated_at}
+        value = {"sha256": self.sha256, "message_count": self.message_count,
+                 "truncated": self.truncated, "source_updated_at": self.source_updated_at,
+                 "cache_behind": self.cache_behind}
+        if self.project_path is not None:
+            value["project_path"] = self.project_path
+        return value
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -164,8 +174,11 @@ class ArchiveReader:
                 return result
         except HistoryError:
             raise
-        except (OSError, ValueError, urllib.error.HTTPError):
-            raise HistoryError("Private history reader is unavailable") from None
+        except urllib.error.HTTPError as error:
+            error.close()
+            raise HistoryError("Private history reader is unavailable", reason="reader_unavailable", transient=True) from None
+        except (OSError, ValueError):
+            raise HistoryError("Private history reader is unavailable", reason="reader_unavailable", transient=True) from None
 
     def _metadata(self, item):
         if not isinstance(item, dict):
@@ -222,17 +235,26 @@ class ArchiveReader:
         return {"items": clean, "next_cursor": cursor, "has_more": bool(response.get("has_more")),
                 "total": response.get("total"), "limit": limit, "untrusted_context": True}
 
-    def read_context(self, ref):
+    def read_context(self, ref, *, project=None, bindings=None):
         ref = validate_ref(ref)
+        scoped = project is not None or bindings is not None
+        if scoped and (not isinstance(project, str) or not grant_allows(bindings, project, ref)):
+            raise HistoryError("Original private history path is outside the owner's granted project", reason="scope_denied")
         response = self._get("/v1/sessions/" + ref["session_key"] + "/messages", {"direction": "backward", "limit": 25})
         metadata = self._metadata(response.get("session"))
         expected = {"session_key": ref["session_key"], "machine": ref["machine"], "provider": ref["provider"],
-                    "source_session_id": ref["source_session_id"], "project": ref["project_path"]}
-        if any(metadata.get(key) != value for key, value in expected.items()) or _time(metadata["updated_at"]) < _time(ref["updated_at"]):
-            raise HistoryError("Private history session identity differs from its authorized reference")
+                    "source_session_id": ref["source_session_id"]}
+        if any(metadata.get(key) != value for key, value in expected.items()):
+            raise HistoryError("Private history session identity differs from its authorized reference", reason="identity_mismatch")
+        if metadata["project"] != ref["project_path"]:
+            current = {**ref, "project_path": metadata["project"]}
+            if not scoped or not grant_allows(bindings, project, current):
+                raise HistoryError("Current private history path is outside the owner's granted project", reason="scope_denied")
+        # updated_at describes a collector observation, not a content revision.
+        cache_behind = _time(metadata["updated_at"]) < _time(ref["updated_at"])
         messages = response.get("messages")
         if not isinstance(messages, list) or not 1 <= len(messages) <= 25:
-            raise HistoryError("Private history has no bounded visible context")
+            raise HistoryError("Private history has no bounded visible context", reason="context_missing", transient=True)
         selected = []
         previous = 0
         truncated = bool(response.get("has_more"))
@@ -258,7 +280,8 @@ class ArchiveReader:
             else:
                 selected[0]["text"] = selected[0]["text"][:len(selected[0]["text"]) // 2]
             text = encode()
-        return PrivateContext(text, hashlib.sha256(text.encode()).hexdigest(), len(selected), truncated, metadata["updated_at"])
+        return PrivateContext(text, hashlib.sha256(text.encode()).hexdigest(), len(selected), truncated,
+                              metadata["updated_at"], metadata["project"], cache_behind)
 
 
 class HistoryPaths:

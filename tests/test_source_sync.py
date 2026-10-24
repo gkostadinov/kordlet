@@ -34,7 +34,7 @@ class SourcePolicyTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             policy({**project, "source_sync": {"remote": "https://github.com/other/repo", "branches": ["main"]}})
 
-    def test_controller_freezes_source_context_and_rejects_later_branch_switch(self):
+    def test_controller_preserves_source_when_merge_destination_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             c = Controller({"data_dir": directory, "projects": {"demo": self.project()}})
             self.addCleanup(c.store.close)
@@ -46,9 +46,14 @@ class SourcePolicyTests(unittest.TestCase):
             self.assertEqual(c._workspace(job, saved)["source_context"], saved["source_context"])
             with c.store.transaction():
                 saved["target_branch"] = "preview"
-                with self.assertRaises(ConfigError):
-                    c._job(saved, "implement", "May not silently change planning source")
-            self.assertEqual(len(c.store.all("jobs", run["id"])), 1)
+                next_job = c._job(saved, "implement", "Preserve the planning source")
+            self.assertEqual(next_job["source_context"]["branch"], "main")
+            self.assertEqual(c._workspace(next_job, saved)["source_context"]["branch"], "main")
+            self.assertEqual(saved["target_branch"], "preview")
+            with self.assertRaises(ConfigError):
+                c._workspace({**next_job, "source_context": {"github_repo": "owner/repository", "branch": "preview"}}, saved)
+            with self.assertRaises(ConfigError):
+                c._workspace({**next_job, "source_context": {"github_repo": "owner/repository", "branch": "secret"}}, saved)
 
     def test_card_target_branch_becomes_the_frozen_planning_source(self):
         from swarmhub.board import get_board

@@ -195,9 +195,9 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path in {"/fonts/InterVariable.woff2", "/fonts/OFL.txt"}:
                 content_type = "font/woff2" if path.endswith(".woff2") else "text/plain; charset=utf-8"
                 return self._reply(200, Path(__file__).with_name("static").joinpath(path.lstrip("/")).read_bytes(), content_type)
-            if method == "GET" and path in {"/", "/index.html", "/style.css", "/app.js", "/manifest.webmanifest", "/sw.js", "/icon.svg"}:
+            if method == "GET" and path in {"/", "/index.html", "/style.css", "/app.js", "/markdown.js", "/manifest.webmanifest", "/sw.js", "/icon.svg"}:
                 name = path.lstrip("/") or "index.html"
-                content_type = {"index.html": "text/html; charset=utf-8", "style.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8",
+                content_type = {"index.html": "text/html; charset=utf-8", "style.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "markdown.js": "text/javascript; charset=utf-8",
                                 "manifest.webmanifest": "application/manifest+json", "sw.js": "text/javascript; charset=utf-8", "icon.svg": "image/svg+xml"}[name]
                 return self._reply(200, Path(__file__).with_name("static").joinpath(name).read_bytes(), content_type)
             role, worker = self._identity()
@@ -208,6 +208,18 @@ class Handler(BaseHTTPRequestHandler):
             c = self.server.controller
             from . import projects
             from . import session_history
+            from . import execution_settings
+            if route == ["execution", "defaults"]:
+                if role != "admin":
+                    raise PermissionError("Execution defaults require owner access")
+                if method == "GET":
+                    return self._reply(200, execution_settings.get_defaults(c))
+                if method == "POST":
+                    return self._reply(200, execution_settings.set_defaults(c, self._body()))
+            if len(route) == 3 and route[0] == "nodes" and route[2] == "permissions" and method == "POST":
+                if role != "admin":
+                    raise PermissionError("Worker execution settings require owner access")
+                return self._reply(200, execution_settings.set_node_profile(c, route[1], self._body()))
             if len(route) == 3 and route[0] == "projects" and route[2] == "directories":
                 if role != "admin":
                     raise PermissionError("Directory mappings require owner access")
@@ -351,6 +363,8 @@ class Handler(BaseHTTPRequestHandler):
                 actor = "brain:" + worker if role == "brain" else "operator"
                 if method == "GET" and len(route) == 1:
                     nodes = c.nodes()
+                    for node in nodes["nodes"]:
+                        node.update(execution_settings.node_profiles(c, node["id"]))
                     if role == "brain":
                         allowed = self.server.brain_tokens[worker].get("projects", [])
                         nodes["nodes"] = [n for n in nodes["nodes"] if set(n["projects"]) <= set(allowed)]

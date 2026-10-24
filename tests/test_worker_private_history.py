@@ -46,7 +46,7 @@ class WorkerPrivateHistoryTests(unittest.TestCase):
             self.assertIsNone(body)
             order.append("grants")
             return self.grants
-        def context(ref):
+        def context(ref, **scope):
             order.append("context")
             self.assertEqual(ref, self.ref)
             return self.context
@@ -114,7 +114,7 @@ class WorkerPrivateHistoryTests(unittest.TestCase):
 
     def test_cancellation_during_private_read_never_starts_provider(self):
         cancelled = [False]
-        def context(ref):
+        def context(ref, **scope):
             cancelled[0] = True
             return self.context
         with patch("swarmhub.worker.evidence_supported", return_value=True), patch.object(self.worker, "_request", return_value=self.grants), \
@@ -125,6 +125,51 @@ class WorkerPrivateHistoryTests(unittest.TestCase):
         self.assertIn("no provider was started", result["summary"])
         self.assertEqual(model.call_count, 0)
         self.assertNotIn(SENTINEL, json.dumps(result))
+
+    def test_worker_passes_live_scope_and_warns_about_cached_observation(self):
+        context = PrivateContext(SENTINEL, hashlib.sha256(SENTINEL.encode()).hexdigest(), 2, False,
+                                 "2026-10-23T10:00:00Z", "/approved/Acme/other-workdir", True)
+        def read(ref, *, project, bindings):
+            self.assertEqual(project, "repo-history")
+            self.assertEqual(bindings, self.grants["bindings"])
+            self.assertEqual(ref, self.ref)
+            return context
+        def model(*args):
+            self.assertIn("catalog observation is older", args[2])
+            self.assertIn("do not claim current freshness", args[2])
+            self.assertIn("infer that messages are missing", args[2])
+            return {"ok": True, "summary": "A short paraphrased answer from cached records.", "data": {}}
+        with patch("swarmhub.worker.evidence_supported", return_value=True), patch.object(self.worker, "_request", return_value=self.grants), \
+             patch.object(self.worker.private_history, "read_context", side_effect=read), patch("swarmhub.worker.run_harness", side_effect=model):
+            result = self.worker.execute(self.job)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["data"]["answer"]["private_context"]["cache_behind"])
+        self.assertEqual(result["data"]["answer"]["private_context"]["project_path"], "/approved/Acme/other-workdir")
+        self.assertNotIn(SENTINEL, json.dumps(result))
+
+    def test_unapproved_current_cwd_is_context_error_before_provider(self):
+        metadata = {"session_key": self.ref["session_key"], "machine": self.ref["machine"], "provider": self.ref["provider"],
+                    "source_session_id": self.ref["source_session_id"], "project": "/another/Project", "message_count": 1,
+                    "updated_at": self.ref["updated_at"]}
+        page = {"session": metadata, "messages": [{"role": "user", "order": 1, "text": SENTINEL}]}
+        with patch("swarmhub.worker.evidence_supported", return_value=True), patch.object(self.worker, "_request", return_value=self.grants), \
+             patch.object(self.worker.private_history, "_get", return_value=page), patch("swarmhub.worker.run_harness") as model:
+            result = self.worker.execute(self.job)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["data"]["failure"]["category"], "context")
+        self.assertEqual(result["data"]["failure"]["reason"], "scope_denied")
+        self.assertFalse(result["data"]["failure"]["transient"])
+        self.assertEqual(model.call_count, 0)
+        self.assertNotIn(SENTINEL, json.dumps(result))
+
+    def test_transient_archive_failure_is_not_classified_as_provider_auth_or_runtime(self):
+        with patch("swarmhub.worker.evidence_supported", return_value=True), patch.object(self.worker, "_request", return_value=self.grants), \
+             patch.object(self.worker.private_history, "read_context", side_effect=HistoryError("Private history reader is unavailable", reason="reader_unavailable", transient=True)), \
+             patch("swarmhub.worker.run_harness") as model:
+            result = self.worker.execute(self.job)
+        self.assertEqual(result["data"]["failure"]["category"], "context")
+        self.assertTrue(result["data"]["failure"]["transient"])
+        self.assertEqual(model.call_count, 0)
 
     def test_provider_failure_diagnostics_cannot_quote_private_context(self):
         raw = {"ok": False, "summary": SENTINEL, "error": SENTINEL, "session_id": SENTINEL,

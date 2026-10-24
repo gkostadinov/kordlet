@@ -29,6 +29,8 @@ import { useSession } from "../../lib/session";
 import { ArtifactEvidence } from "../../components/ArtifactEvidence";
 import { SessionEvidence } from "../../components/SessionEvidence";
 import { HistorySession } from "../../components/HistorySession";
+import { Markdown, RawResponse } from "../../components/Markdown";
+import { RetryAction } from "../../components/RetryAction";
 import { useResource } from "../../lib/useResource";
 import { errorMessage } from "../../lib/security";
 import { relativeTime } from "../../lib/format";
@@ -68,9 +70,7 @@ function JobDetail({ job }: { job: Job }) {
       {open && (
         <View style={{ gap: 10 }}>
           {job.result?.summary ? (
-            <Text selectable style={s.body}>
-              {job.result.summary}
-            </Text>
+            <Markdown text={job.result.summary} />
           ) : (
             <Text style={s.tiny}>No completed result has been recorded.</Text>
           )}
@@ -108,6 +108,7 @@ function JobDetail({ job }: { job: Job }) {
                 : ""}
             </Text>
           )}
+          {job.result && <RawResponse text={JSON.stringify(job.result, null, 2)} label="Raw result details" />}
         </View>
       )}
     </View>
@@ -264,6 +265,7 @@ export default function RunScreen() {
               >
                 {data.idea}
               </Text>
+              <RetryAction runId={data.id} retry={data.retry} refresh={refresh} />
               {history ? <HistorySession origin={data.origin} collapsible /> : <ScrollView
                 horizontal
                 showsHorizontalScrollIndicator={false}
@@ -321,9 +323,7 @@ export default function RunScreen() {
                     paddingLeft: 14,
                   }}
                 >
-                  <Text selectable style={s.body}>
-                    {data.summary}
-                  </Text>
+                  <Markdown text={data.summary} />
                 </View>
               )}
               {tab === "conversation" && data.artifacts?.some(item => item.kind === "image") && (
@@ -403,9 +403,8 @@ export default function RunScreen() {
                             : undefined
                         }
                       >
-                        <Text selectable style={s.body}>
-                          {message.text}
-                        </Text>
+                        {message.role === "user" ? <Text selectable style={s.body}>{message.text}</Text> : <Markdown text={message.text} />}
+                        {message.role !== "user" && message.job_id && <RetryAction runId={data.id} retry={answers.find((job)=>job.id===message.job_id)?.retry ?? (data.retry?.job_id===message.job_id ? data.retry : undefined)} refresh={refresh} />}
                       </View>
                     </View>
                   ))}
@@ -419,7 +418,7 @@ export default function RunScreen() {
                       <View key={job.id} accessibilityLiveRegion="polite" style={{ gap: 8 }}>
                         <Text style={[s.body, { fontWeight: "600", color: status.error ? colors.red : colors.ink }]}>{status.title}</Text>
                         <Note tone={status.error ? "error" : undefined}>{status.detail}</Note>
-                        {status.error && <Button title="View worker details" variant="quiet" onPress={() => setTab("details")} />}
+                        {status.error && <><RetryAction runId={data.id} retry={job.retry ?? (data.retry?.job_id === job.id ? data.retry : undefined)} refresh={refresh} /><Button title="View worker details" variant="quiet" onPress={() => setTab("details")} /></>}
                       </View>
                     ) : null;
                   })}

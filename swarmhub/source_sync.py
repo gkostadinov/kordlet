@@ -50,8 +50,9 @@ def select_source(project, run):
         return None
     if previous is not None:
         validate_context(project, previous)
-        if run.get("target_branch") and run["target_branch"] != previous["branch"]:
-            raise ConfigError("Source branch is frozen; return to To do and make a new plan to change it")
+        # The initial destination selects the planning source. Once frozen,
+        # source and merge destination are independent: changing the latter
+        # must never replace the saved base or strand an existing checkpoint.
         return dict(previous)
     branch = run.get("target_branch") or settings["default_branch"]
     if branch is None:

@@ -27,6 +27,7 @@ import { CardForm } from "../../components/CardForm";
 import { ProjectForm } from "../../components/ProjectForm";
 import { ExternalSession } from "../../components/ExternalSession";
 import { HistorySession } from "../../components/HistorySession";
+import { RetryAction } from "../../components/RetryAction";
 import { useSession } from "../../lib/session";
 import { useResource } from "../../lib/useResource";
 import { usePagedBoard } from "../../lib/usePagedBoard";
@@ -471,6 +472,7 @@ export default function BoardScreen() {
                 {card.completion_action === "verify" ? "Verification only" : card.target_branch ?? "Target pending"}
               </Text>
             </View>}
+            <RetryAction runId={card.run_id} retry={['failed','blocked'].includes(card.status) ? card.retry : undefined} refresh={board.refresh} />
           </Pressable>
         ))
       ) : (

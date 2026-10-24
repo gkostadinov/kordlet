@@ -62,11 +62,15 @@ class ManagedProjects:
         if entry.get("merge_commands") or entry.get("deploy_commands"):
             raise ValueError("Managed project cannot publish through provisioning")
         checks = commands(entry.get("test_commands", []))
+        auto_install = entry.get("auto_install_dependencies", True)
+        if not isinstance(auto_install, bool):
+            raise ValueError("Invalid managed dependency policy")
         return {"root": str(self._path(entry)), "managed": True,
                 "github_repo": settings["github_repo"], "github_metadata": True,
                 "source_sync": dict(entry["source_sync"]), "test_commands": checks,
                 "completion_action": "verify", "auto_deploy": False, "merge_policy": "never",
                 "merge_commands": [], "deploy_commands": [], "environment": {"CI": "true"},
+                "auto_install_dependencies": auto_install,
                 **({"hub_resource": "kordlet:managed:{worker_id}:{project_id}"} if self.worker.config.get("hub") else {})}
 
     def _publish(self):

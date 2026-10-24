@@ -21,6 +21,8 @@ import {
   SectionTitle,
 } from "../../components/ui";
 import { Sheet } from "../../components/Sheet";
+import { WorkerPermissions } from "../../components/WorkerPermissions";
+import { ExecutionDefaults } from "../../components/ExecutionSettings";
 import { useSession } from "../../lib/session";
 import { useResource } from "../../lib/useResource";
 import { errorMessage, safeIdentifier } from "../../lib/security";
@@ -31,6 +33,7 @@ export default function Machines() {
   const { api } = useSession();
   const resource = useResource(api?.machines);
   const snapshot = useResource(api?.snapshot);
+  const execution = useResource(api?.executionDefaults, 15000);
   const [showEnroll, setShowEnroll] = useState(false);
   const [nodeId, setNodeId] = useState("");
   const [machine, setMachine] = useState("");
@@ -163,6 +166,7 @@ export default function Machines() {
       {(error || resource.error || snapshot.error) && !showEnroll && (
         <Note tone="error">{error ?? resource.error ?? snapshot.error}</Note>
       )}
+      <ExecutionDefaults settings={execution.data} error={execution.error} refresh={execution.refresh} />
       <SectionTitle
         aside={`${nodes.filter((node) => node.online).length} online`}
       >
@@ -240,6 +244,7 @@ export default function Machines() {
             {node.status !== "revoked" && (
               <>
                 <View style={s.divider} />
+                <WorkerPermissions node={node} settings={execution.data} refresh={resource.refresh} />
                 <View style={s.spread}>
                   <View style={{ flex: 1 }}>
                     <Text style={s.body}>

@@ -209,3 +209,36 @@ test("metadata search enables history explicitly and never uses full transcript 
   assert.equal(calls[1].searchParams.has("q"),false);
   assert.equal(calls[1].searchParams.get("cursor"),"10");
 });
+
+test("permission-mode retries retain identity and never alter active-job controls", async () => {
+  const calls=[];
+  const client=new ApiClient(connection,async(url,options)=>{calls.push({url,body:JSON.parse(options.body)});if(calls.length===1)throw new Error("interrupted");return new Response(JSON.stringify({node:{id:"worker-one",active_jobs:2,permission_mode_status:"pending"}}));});
+  const modes={codex:"workspace_write",claude:"accept_edits"};
+  await assert.rejects(client.setPermissions("worker-one",modes,"same-request"));
+  await client.setPermissions("worker-one",modes,"same-request");
+  assert.deepEqual(calls[0],calls[1]);
+  assert.equal(new URL(calls[1].url).pathname,"/api/v1/nodes/worker-one/permissions");
+  assert.deepEqual(Object.keys(calls[1].body).sort(),["idempotency_key","modes"]);
+});
+
+test("workspace defaults and explicit worker inheritance keep distinct payloads", async () => {
+  const calls=[];
+  const client=new ApiClient(connection,async(url,options)=>{calls.push({url,body:options.body&&JSON.parse(options.body)});return new Response(JSON.stringify({ok:true}));});
+  const defaults={codex:{permission_mode:'full_access',model:'reported-model',reasoning_effort:'high'},claude:{permission_mode:'bypass_permissions',model:null,reasoning_effort:null}};
+  await client.setExecutionDefaults(defaults,'global-request');
+  await client.setPermissions('worker-one',{codex:null,claude:null},'inherit-request',{codex:{model:null},claude:null});
+  assert.equal(new URL(calls[0].url).pathname,'/api/v1/execution/defaults');
+  assert.deepEqual(calls[0].body.defaults,defaults);
+  assert.deepEqual(calls[1].body.profiles,{codex:{model:null},claude:null});
+  assert.equal('reasoning_effort' in calls[1].body.profiles.codex,false);
+  assert.deepEqual(calls[1].body.modes,{codex:null,claude:null});
+});
+test("stage and question retry preserve the job and durable request rather than creating messages", async () => {
+  const calls=[];
+  const client=new ApiClient(connection,async(url,options)=>{calls.push({url,body:JSON.parse(options.body)});if(calls.length===1)throw new Error('uncertain');return new Response(JSON.stringify({ok:true}));});
+  await assert.rejects(client.retry('run-one','answer-one','retry-identity'));
+  await client.retry('run-one','answer-one','retry-identity');
+  assert.deepEqual(calls[0],calls[1]);
+  assert.equal(new URL(calls[1].url).pathname,'/api/v1/runs/run-one/retry');
+  assert.deepEqual(calls[1].body,{job_id:'answer-one',idempotency_key:'retry-identity'});
+});

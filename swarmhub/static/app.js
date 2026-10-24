@@ -10,7 +10,7 @@ const state = {
   token: session.get('swarmhub.token') || '', epoch: 0, snapshot: null, selected: null,
   detail: null, view: 'runs', online: false, refreshing: null, managementRefresh: null,
   submitting: false, sending: false, controlling: false, cancelling: false, retrying: false, retryKeys: new Map(),
-  drafts: new Map(), fingerprints: new Map(), nodes: [], tab: 'work', lastSync: null,
+  drafts: new Map(), fingerprints: new Map(), nodes: [], nodePermissions: new Map(), executionSettings: null, executionDraft: null, tab: 'work', lastSync: null,
   authenticated: false, authStatus: null, signingIn: false, accessRefresh: null, passkeyAbort: null,
   projectEditing: null, projectSaving: false, projectPreviewEpoch: 0,
   cards: [], boardTotal: 0, boardHistoryTotal: 0, boardHistoryOpen: false, boardAppliedQuery: '', boardSearchTimer: null, boardSearching: false, boardVersion: 0, boardCursor: null, boardExpanded: false, boardLoadingMore: false, boardLoading: false, boardPageError: '', boardLaneLimits: {}, boardQuery: '', boardQueryProject: '', boardProject: session.get('kordlet.project') || '', boardLane: 'backlog', boardRefresh: null, card: null, cardId: null, editCard: null, branches: new Map(), moving: new Set(), dragCard: null, quickSubmitting: false, artifactURLs: new Map(), artifactRun: null
@@ -116,7 +116,8 @@ function syncControls() {
   $('submit-idea').disabled = !state.online || state.submitting || !$('project').value || !$('brain').value;
   $('submit-message').disabled = !state.online || state.sending || !state.detail;
   for (const button of document.querySelectorAll('[data-message]')) button.disabled = !state.online || state.sending || !state.detail;
-  const retry = retryCandidate(state.detail); $('retry-run').hidden = !retry; $('retry-run').disabled = !state.online || state.retrying;
+  $('retry-run').hidden = true;
+  for (const button of document.querySelectorAll('[data-retry-job]')) { button.disabled = !state.online || state.retrying; }
   $('cancel-run').hidden = !!state.detail && terminal.has(state.detail.status);
   $('cancel-run').disabled = !state.online || !state.detail || terminal.has(state.detail?.status) || state.cancelling;
   $('show-enroll').disabled = !state.online;
@@ -137,6 +138,7 @@ function syncControls() {
   $('card-mode').disabled = !state.online || !state.card || !!state.card.managed_externally || state.card.lane === 'done';
 }
 function retryCandidate(run) {
+  if (run?.retry) { const info = run.retry; const job = run.jobs?.find((item) => item.id === info.job_id); return info.available && info.job_id && ['plan','implement','test','review','answer'].includes(info.stage || job?.stage) ? { id: info.job_id, stage: info.stage || job.stage, attempt: job?.attempt || 0 } : null; }
   if (!run || isHistory(run) || !['failed','blocked'].includes(run.status)) return null;
   const jobs = run.jobs || [];
   if (jobs.some((job) => ['queued','running'].includes(job.status) || (['merge','deploy'].includes(job.stage) && job.attempt > 0))) return null;
@@ -147,6 +149,29 @@ function retryCandidate(run) {
   const candidate = candidates[0];
   if (jobs.some((job) => job.id !== candidate.id && job.stage === 'implement' && (job.cycle || 0) === (run.cycle || 0) && ['failed','lost','blocked'].includes(job.status))) return null;
   return candidate;
+}
+function retryControl(runId, info, job = null) {
+  const box = el('div', 'retry-control');
+  const stage = info?.stage || job?.stage;
+  if (runId && info?.available && info.job_id && ['plan','implement','test','review','answer'].includes(stage)) {
+    const button = el('button', 'button quiet retry-button', stage === 'answer' ? 'Retry question' : 'Retry failed stage'); button.type = 'button'; button.dataset.retryJob = info.job_id; button.disabled = !state.online || state.retrying;
+    button.addEventListener('click', (event) => { event.stopPropagation(); void requestRetry(runId, { id: info.job_id, stage, attempt: job?.attempt || 0 }); }); box.append(button);
+  } else if (info?.reason || info?.blocked_reason) box.append(el('p', 'retry-reason', info.reason || info.blocked_reason));
+  return box;
+}
+async function requestRetry(runId, job) {
+  if (!runId || !job || !state.online || state.retrying) return;
+  const identity = runId + ':' + job.id, epoch = state.epoch;
+  if (!state.retryKeys.has(identity)) state.retryKeys.set(identity, uuid());
+  state.retrying = true; syncControls(); notice('Requesting retry…');
+  try {
+    const result = await api('/runs/' + encodeURIComponent(runId) + '/retry', { method:'POST', body:{job_id:job.id,idempotency_key:state.retryKeys.get(identity)} });
+    if (state.epoch !== epoch) return;
+    if (result.ok !== true) throw new Error('The controller did not confirm the retry.');
+    state.retryKeys.delete(identity); notice('Retry accepted for ' + (job.stage === 'answer' ? 'the same question' : human(job.stage)) + '. Follow the live status for its progress.', 'success');
+    state.fingerprints.delete('messages'); state.fingerprints.delete('board'); await refreshAfterMutation();
+  } catch (error) { if (state.epoch === epoch) notice(error.message + ' The retry key is kept; retrying this request will not duplicate work.', 'error'); }
+  finally { state.retrying = false; syncControls(); }
 }
 function showLogin(reason = '') {
   $('login-error').textContent = reason;
@@ -327,20 +352,47 @@ function renderWorkers() {
   $('worker-note').textContent = workers.length ? 'Availability comes from recent worker heartbeats.' : 'Open Machines & usage to enroll your first worker.';
 }
 function messageText(item) { return typeof item === 'string' ? item : item?.text || item?.content || item?.summary || item?.message || ''; }
+function markdownInline(parts) {
+  return parts.map((part) => {
+    if (part.type === 'text') return document.createTextNode(part.text);
+    if (part.type === 'code') return el('code', '', part.text);
+    const node = el(part.type === 'strong' ? 'strong' : part.type === 'em' ? 'em' : 'a');
+    if (part.type === 'link') { const href = KordletMarkdown.safeHref(part.href); if (!href) return document.createTextNode(part.children.map((child) => child.text || '').join('')); node.href = href; node.target = '_blank'; node.rel = 'noopener noreferrer'; }
+    node.append(...markdownInline(part.children)); return node;
+  });
+}
+function markdownBlocks(blocks) {
+  return blocks.map((block) => {
+    if (block.type === 'paragraph' || block.type === 'heading') { const node = el(block.type === 'heading' ? 'h' + Math.min(6, block.level + 2) : 'p'); node.append(...markdownInline(block.children)); return node; }
+    if (block.type === 'rule') return el('hr');
+    if (block.type === 'quote') { const node = el('blockquote'); node.append(...markdownBlocks(block.blocks)); return node; }
+    if (block.type === 'list') { const node = el(block.ordered ? 'ol' : 'ul'); if (block.ordered) node.start = block.start; for (const item of block.items) { const li = el('li'); li.append(...markdownBlocks(item)); node.append(li); } return node; }
+    if (block.type === 'table') { const wrap = el('div', 'markdown-table'); wrap.tabIndex = 0; wrap.setAttribute('role', 'region'); wrap.setAttribute('aria-label', 'Response table'); const table = el('table'), head = el('thead'), row = el('tr'), body = el('tbody'); for (const cell of block.headers) { const th = el('th'); th.scope = 'col'; th.append(...markdownInline(cell)); row.append(th); } head.append(row); for (const cells of block.rows) { const tr = el('tr'); for (const cell of cells) { const td = el('td'); td.append(...markdownInline(cell)); tr.append(td); } body.append(tr); } table.append(head, body); wrap.append(table); return wrap; }
+    const node = el('div', 'markdown-code'), bar = el('div', 'markdown-code-bar'), pre = el('pre'), code = el('code', '', block.text), copy = el('button', 'text-button', 'Copy'); copy.type = 'button'; copy.setAttribute('aria-label', 'Copy code');
+    copy.addEventListener('click', async () => { try { await navigator.clipboard.writeText(block.text); copy.textContent = 'Copied'; } catch { copy.textContent = 'Select code to copy'; } });
+    bar.append(el('span', '', block.language || 'Code'), copy); pre.append(code); pre.tabIndex = 0; node.append(bar, pre); return node;
+  });
+}
+function formattedResponse(value, className = '') {
+  const content = KordletMarkdown.summaryText(value), node = el('div', 'markdown ' + className);
+  node.append(...markdownBlocks(KordletMarkdown.parseMarkdown(content.text)));
+  if (content.raw) { const raw = el('details', 'evidence'); raw.append(el('summary', '', 'Structured response details'), el('pre', '', content.raw)); node.append(raw); }
+  return node;
+}
 function message(role, body, at, evidence, key) {
   const item = el('article', 'message ' + role);
   const meta = el('div', 'message-meta');
   const avatar = el('span', 'message-avatar', role === 'user' ? 'Y' : role === 'system' ? '!' : 'K'); avatar.setAttribute('aria-hidden', 'true');
   meta.append(avatar, el('strong', '', role === 'user' ? 'You' : role === 'system' ? 'Run status' : 'Kordlet'));
   const time = el('time', '', when(at)); if (at && !Number.isNaN(date(at).getTime())) time.dateTime = date(at).toISOString();
-  meta.append(time); item.append(meta, el('p', 'message-body', body));
+  meta.append(time); item.append(meta, role === 'user' ? el('p', 'message-body', body) : formattedResponse(body, 'message-body'));
   if (evidence) item.append(details(evidence, 'Recorded evidence', key));
   return item;
 }
 function renderMessages(run) {
   const messages = [...(run.messages || [])];
   const answerJobs = (run.jobs || []).filter((job) => job.stage === 'answer');
-  if (!changed('messages', [run.id, messages, answerJobs.map((j) => [j.id, j.status, j.result, j.dispatch])])) return;
+  if (!changed('messages', [run.id, messages, run.retry, answerJobs.map((j) => [j.id, j.status, j.result, j.dispatch, j.retry])])) return;
   const previousRun = $('messages').dataset.run;
   const nearBottom = $('messages').scrollHeight - $('messages').scrollTop - $('messages').clientHeight < 90;
   const items = [];
@@ -351,13 +403,14 @@ function renderMessages(run) {
     if (body) {
       const rendered = message(item.role === 'user' || item.sender === 'user' ? 'user' : 'assistant', body, item.created_at || item.at, item.evidence, 'message-' + item.id);
       if (item.source === 'controller_evidence') rendered.querySelector('.message-meta strong').textContent = 'Recorded evidence';
+      if (item.role !== 'user' && item.job_id) { const job = answerJobs.find((candidate) => candidate.id === item.job_id); const info = job?.retry || (run.retry?.job_id === item.job_id ? run.retry : null); if (info) rendered.append(retryControl(run.id, info, job)); }
       items.push(rendered);
     }
   }
   for (const job of answerJobs) {
     if (job.status === 'succeeded' && job.result?.summary && !messages.some((item) => messageText(item) === job.result.summary)) items.push(message('assistant', job.result.summary, job.completed_at || run.updated_at, job.result.data, 'answer-' + job.id));
     if (['queued', 'running'].includes(job.status)) items.push(el('div', 'pending-message', job.dispatch?.message || (job.status === 'running' ? 'An agent is reading the run’s evidence…' : 'Follow-up queued for an agent.')));
-    if (['failed', 'blocked', 'cancelled', 'lost'].includes(job.status) && !messages.some((item) => item.job_id === job.id && item.role !== 'user')) items.push(message('system', 'Follow-up ' + human(job.status) + '. ' + (job.result?.summary || job.result?.error || 'No answer was recorded.'), job.completed_at));
+    if (['failed', 'blocked', 'cancelled', 'lost'].includes(job.status) && !messages.some((item) => item.job_id === job.id && item.role !== 'user')) { const item = message('system', 'Follow-up ' + human(job.status) + '. ' + (job.result?.summary || job.result?.error || 'No answer was recorded.'), job.completed_at); item.append(retryControl(run.id, job.retry || (run.retry?.job_id === job.id ? run.retry : null), job)); items.push(item); }
   }
   replacePreserving($('messages'), items);
   $('messages').dataset.run = run.id;
@@ -428,7 +481,7 @@ function renderJobs(run) {
     heading.append(symbol, text);
     const body = el('div', 'job-details');
     body.append(el('span', 'job-status', [job.worker_id || 'No worker assigned', job.attempt ? `attempt ${job.attempt}` : '', job.cycle ? `repair ${job.cycle}` : ''].filter(Boolean).join(' · ')));
-    body.append(el('p', '', job.result?.summary || job.result?.error || job.error || (job.status === 'running' ? 'Work is in progress. A result has not been recorded yet.' : 'No result recorded yet.')));
+    body.append(formattedResponse(job.result?.summary || job.result?.error || job.error || (job.status === 'running' ? 'Work is in progress. A result has not been recorded yet.' : 'No result recorded yet.')));
     const sessionInfo = job.result?.data?.session;
     if (sessionInfo) {
       const session = el('div', 'session-resume');
@@ -546,9 +599,11 @@ function renderDetail() {
   $('run-started').textContent = firstStarted ? 'Worker started ' + when(firstStarted, true) : 'Accepted ' + when(run.created_at, true) + ' · awaiting worker';
   $('copy-run-id').textContent = run.id;
   $('run-overview').hidden = history;
+  const candidate = retryCandidate(run), info = run.retry || (candidate ? { available:true, job_id:candidate.id, stage:candidate.stage } : null);
+  $('run-retry').replaceChildren(retryControl(run.id, info, candidate)); $('run-retry').hidden = !!state.card || (!candidate && (!['failed','blocked'].includes(run.status) || !(info?.reason || info?.blocked_reason)));
   $('chat-controls').hidden = false;
   $('run-summary').hidden = history || !run.summary || (run.messages || []).some((item) => item.role !== 'user' && messageText(item) === run.summary);
-  $('run-summary').textContent = run.summary || '';
+  if (changed('run-summary', [run.id, run.summary])) $('run-summary').replaceChildren(formattedResponse(run.summary || ''));
   $('conversation').removeAttribute('aria-busy');
   renderMessages(run); renderPipeline(run); renderJobs(run); renderTimeline(run); if (!history) { renderArtifacts(run); renderProjectFacts(p); } renderWorkers(); syncControls();
 }
@@ -574,6 +629,7 @@ function sidebar(open, focus = true) {
 }
 function saveDraft() { if (state.selected) state.drafts.set(state.selected, $('message').value); }
 function setView(view) {
+  $('run-retry').hidden = true;
   state.view = view;
   $('history-context').hidden = true;
   $('board-view').hidden = view !== 'board';
@@ -691,7 +747,7 @@ function uuid() {
 }
 function showBoard() {
   saveDraft(); state.selected = null; state.detail = null; state.cardId = null; state.card = null;
-  setView('board'); $('card-context').hidden = true; $('run-overview').hidden = true;
+  setView('board'); $('card-context').hidden = true; $('run-overview').hidden = true; $('run-retry').hidden = true;
   $('page-title').textContent = 'Board'; $('page-title').removeAttribute('title');
   $('workspace-label').textContent = findProject(state.boardProject)?.name || 'Workspace'; $('page-context').textContent = 'Tasks';
   document.title = 'Kordlet · Board'; resetBoardQuery();
@@ -803,6 +859,7 @@ function renderBoard() {
       article.addEventListener('dragstart', (event) => { state.dragCard = card.id; event.dataTransfer.setData('text/plain', card.id); event.dataTransfer.effectAllowed = 'move'; article.classList.add('dragging'); });
       article.addEventListener('dragend', () => { state.dragCard = null; article.classList.remove('dragging'); renderBoard(); for (const lane of $('kanban-board').querySelectorAll('.drop-target')) lane.classList.remove('drop-target'); });
       list.append(article);
+      if (['failed','blocked'].includes(card.status) && card.retry) article.append(retryControl(card.run_id, card.retry));
     }
     if (!items.length) list.append(el('p', 'lane-empty', state.boardSearching ? 'Searching…' : state.boardLoading && !cards.length ? 'Loading cards…' : state.boardQuery.trim() ? 'No matches in this lane' : id === 'done' && !state.boardHistoryOpen && state.boardHistoryTotal ? `${state.boardHistoryTotal} completed sessions are collapsed. Browse or search them above.` : 'No cards'));
     if (items.length > limit) {
@@ -868,6 +925,7 @@ async function moveCard(id, lane) {
 function renderCardContext() {
   const card = state.card; if (!card) return;
   syncProjectContext(card.project);
+  $('card-retry').replaceChildren(['failed','blocked'].includes(card.status) ? retryControl(card.run_id, card.retry) : document.createTextNode(''));
   $('card-context').hidden = false; $('page-title').textContent = card.title; $('page-title').title = card.title;
   $('workspace-label').textContent = findProject(card.project)?.name || card.project; $('page-context').textContent = lanes.find(([id]) => id === card.lane)?.[1] || human(card.lane);
   laneOptions($('card-lane-move'), card);
@@ -877,7 +935,7 @@ function renderCardContext() {
   $('edit-card').title = card.lane === 'done' ? 'Create a follow-up task for completed work.' : card.active_jobs?.length ? 'Task fields can be edited after the current stage finishes.' : 'Edit task details';
   $('card-transition-note').textContent = card.transition_blocked?.done || '';
   $('card-transition-note').hidden = !card.transition_blocked?.done;
-  $('card-assignment').textContent = card.managed_externally ? [isHistory(card) ? 'Session history' : 'External session', harnessName(card.origin?.provider || card.origin?.tool || card.assignee?.harness), card.origin?.machine].filter(Boolean).join(' · ') : [harnessName(card.assignee?.harness), card.assignee?.worker_id || 'Automatic machine', card.completion_action === 'verify' ? 'Verification only' : card.target_branch ? 'Target: ' + card.target_branch : 'No target branch selected', card.autopilot ? 'Automatic progression' : 'Manual stages', card.started_at ? 'Agent started ' + when(card.started_at, true) : card.dispatch_at ? 'Worker dispatched ' + when(card.dispatch_at, true) : ''].filter(Boolean).join(' · ');
+  $('card-assignment').textContent = card.managed_externally ? [isHistory(card) ? 'Session history' : 'External session', harnessName(card.origin?.provider || card.origin?.tool || card.assignee?.harness), card.origin?.machine].filter(Boolean).join(' · ') : [harnessName(card.assignee?.harness), card.assignee?.worker_id || 'Automatic machine', card.source_context?.branch ? 'Source: ' + card.source_context.branch + ' (frozen)' : '', card.completion_action === 'verify' ? 'Verification only' : card.target_branch ? 'Merge into: ' + card.target_branch : 'No merge target selected', card.autopilot ? 'Automatic progression' : 'Manual stages', card.started_at ? 'Agent started ' + when(card.started_at, true) : card.dispatch_at ? 'Worker dispatched ' + when(card.dispatch_at, true) : ''].filter(Boolean).join(' · ');
 }
 async function selectCard(id) {
   saveDraft(); state.cardId = id; state.card = null; state.selected = null; state.detail = null; setView('runs');
@@ -1066,7 +1124,8 @@ async function saveProject(event) {
 function renderNodes(nodes) {
   state.nodes = nodes;
   $('node-count').textContent = String(nodes.length);
-  if (!changed('nodes', [nodes, state.online])) return;
+  if (!changed('nodes', [nodes, state.online, state.executionSettings, [...state.nodePermissions]])) return;
+  const focusedMode = $('nodes').contains(document.activeElement) ? document.activeElement.getAttribute('aria-label') : null;
   const content = [];
   for (const node of nodes) {
     const row = el('article', 'node-row');
@@ -1075,6 +1134,7 @@ function renderNodes(nodes) {
     row.append(el('p', '', [node.harnesses?.map(harnessName).join(' + ') || 'Worker has not reported agents', node.projects?.map((id) => findProject(id)?.name || id).join(', ') || 'No projects'].join(' · ')));
     row.append(el('p', '', node.last_seen ? 'Last heartbeat ' + when(node.last_seen, true) : 'Waiting for the worker’s first heartbeat.'));
     if (node.status !== 'revoked') {
+      row.append(nodePermissionControls(node));
       const actions = el('div', 'node-actions');
       const enabled = node.status === 'enabled' || node.enabled === true;
       const toggle = el('button', 'button quiet', enabled ? 'Stop new work' : 'Allow work'); toggle.type = 'button'; toggle.disabled = !state.online;
@@ -1091,7 +1151,98 @@ function renderNodes(nodes) {
     content.push(row);
   }
   if (!content.length) content.push(el('p', 'empty', 'No machines are enrolled. Add a machine to create its private enrollment credential.'));
-  $('nodes').replaceChildren(...content);
+  replacePreserving($('nodes'), content);
+  if (focusedMode) [...$('nodes').querySelectorAll('select')].find((input) => input.getAttribute('aria-label') === focusedMode)?.focus({ preventScroll: true });
+}
+const permissionOptions = { codex: [['full_access', 'Full access'], ['workspace_write', 'Workspace write'], ['read_only', 'Read only']], claude: [['bypass_permissions', 'Bypass permissions'], ['accept_edits', 'Accept edits'], ['default', 'Standard permissions']] };
+function profileFields(profiles, options, inherit, busy, scope, onChange) {
+  const fields = el('div', 'profile-fields');
+  for (const provider of ['codex', 'claude']) {
+    const profile = profiles[provider] ||= {}, name = harnessName(provider), group = el('fieldset', 'profile-provider'); group.append(el('legend', '', name));
+    const set = (field, value) => { if (value === undefined) delete profile[field]; else profile[field] = value; onChange(); };
+    const selectField = (caption, suffix) => { const label = el('label', '', caption), select = el('select'); select.setAttribute('aria-label', name + ' ' + suffix + scope); select.disabled = busy; label.append(select); group.append(label); return select; };
+    const option = (select, value, text) => { const item = el('option', '', text); item.value = value; select.append(item); };
+    const mode = selectField('Permissions', 'permissions'); if (inherit) option(mode, 'inherit', 'Inherit workspace'); for (const [value, label] of permissionOptions[provider]) option(mode, value, label);
+    mode.value = profile.permission_mode ?? 'inherit'; mode.addEventListener('change', () => set('permission_mode', mode.value === 'inherit' ? undefined : mode.value));
+    const model = selectField('Model', 'model policy'), models = (options?.[provider]?.models || []).map((item) => typeof item === 'string' ? { id: item, name: item } : item).filter((item) => typeof item.id === 'string' && item.visibility !== 'hide');
+    if (inherit) option(model, 'inherit', 'Inherit workspace'); option(model, 'default', 'Existing worker default'); for (const item of models) option(model, 'model:' + item.id, item.name || item.label || item.id); option(model, 'custom', 'Custom model ID');
+    model.value = !Object.hasOwn(profile, 'model') && inherit ? 'inherit' : profile.model == null ? 'default' : models.some((item) => item.id === profile.model) ? 'model:' + profile.model : 'custom';
+    const custom = el('input'); custom.type = 'text'; custom.maxLength = 120; custom.autocomplete = 'off'; custom.spellcheck = false; custom.setAttribute('aria-label', name + ' custom model ID' + scope); custom.placeholder = 'Enter model ID'; custom.value = profile.model || ''; custom.disabled = busy;
+    const customVisibility = () => { custom.hidden = model.value !== 'custom'; custom.required = model.value === 'custom'; }; customVisibility(); group.append(custom);
+    model.addEventListener('change', () => { set('model', model.value === 'inherit' ? undefined : model.value === 'default' ? null : model.value === 'custom' ? custom.value.trim() : model.value.slice(6)); customVisibility(); refreshEfforts(); if (!custom.hidden) custom.focus(); });
+    custom.addEventListener('input', () => { set('model', custom.value.trim()); refreshEfforts(); });
+    if (!models.length) group.append(el('small', '', 'No model catalog reported. Custom IDs are optional.'));
+    const effort = selectField('Reasoning effort', 'reasoning');
+    const refreshEfforts = () => {
+      effort.replaceChildren(); if (inherit) option(effort, 'inherit', 'Inherit workspace'); option(effort, 'default', 'Provider default');
+      const efforts = models.find((item) => item.id === profile.model)?.reasoning_efforts || options?.[provider]?.reasoning_efforts || (provider === 'codex' ? ['low', 'medium', 'high', 'xhigh'] : ['low', 'medium', 'high', 'max']); for (const value of efforts) option(effort, value, value);
+      if (profile.reasoning_effort && !efforts.includes(profile.reasoning_effort)) option(effort, profile.reasoning_effort, profile.reasoning_effort + ' (saved)');
+      effort.value = !Object.hasOwn(profile, 'reasoning_effort') && inherit ? 'inherit' : profile.reasoning_effort ?? 'default';
+    };
+    refreshEfforts(); effort.addEventListener('change', () => set('reasoning_effort', effort.value === 'inherit' ? undefined : effort.value === 'default' ? null : effort.value));
+    fields.append(group);
+  }
+  return fields;
+}
+function rawProfiles(node) { return { codex: { ...node.execution_profiles?.codex }, claude: { ...node.execution_profiles?.claude } }; }
+function nodePermissionControls(node) {
+  let draft = state.nodePermissions.get(node.id);
+  const inherited = !Object.values(node.execution_profiles || {}).some((profile) => profile && Object.keys(profile).length);
+  if (!draft) { draft = { profiles: rawProfiles(node), inherit: inherited, dirty: false, busy: false, error: '', saved: '', key: null, signature: null }; state.nodePermissions.set(node.id, draft); }
+  if (!draft.dirty && !draft.busy) { draft.profiles = rawProfiles(node); draft.inherit = inherited; }
+  const details = el('details', 'worker-settings'); details.dataset.key = 'permissions-' + node.id;
+  details.append(el('summary', '', inherited ? 'Agent settings · workspace defaults' : 'Agent settings · customized'));
+  const form = el('form', 'permission-form'), inheritLabel = el('label', 'inherit-settings'), checkbox = el('input'); checkbox.type = 'checkbox'; checkbox.checked = draft.inherit; checkbox.disabled = draft.busy; checkbox.setAttribute('aria-label', 'Use workspace defaults on ' + (node.machine || node.id)); inheritLabel.append(checkbox, document.createTextNode('Use workspace defaults'));
+  const status = el('p', 'permission-status', draft.error || draft.saved || permissionModeStatus(node)); status.setAttribute('role', 'status'); if (draft.error) status.classList.add('permission-error');
+  const changedDraft = () => { draft.dirty = true; draft.saved = ''; draft.error = ''; status.textContent = 'Unsaved settings · applies to the next job.'; status.classList.remove('permission-error'); };
+  const fields = profileFields(draft.profiles, state.executionSettings?.options, true, draft.busy || !state.online, ' on ' + (node.machine || node.id), changedDraft); fields.hidden = draft.inherit; if (draft.inherit) for (const input of fields.querySelectorAll('input,select')) input.disabled = true;
+  checkbox.addEventListener('change', () => { draft.inherit = checkbox.checked; fields.hidden = draft.inherit; for (const input of fields.querySelectorAll('input,select')) input.disabled = draft.inherit || draft.busy || !state.online; for (const input of fields.querySelectorAll('input')) input.required = !draft.inherit && !input.hidden; changedDraft(); });
+  const save = el('button', 'button quiet', draft.busy ? 'Saving settings…' : 'Save worker settings'); save.type = 'submit'; save.disabled = !state.online || draft.busy;
+  form.append(inheritLabel, fields, el('p', 'permission-note', 'Permission changes apply to implementation jobs. Planning and review stay read-only; private history stays tool-free. Active jobs are unchanged.'), save, status); details.append(form);
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault(); if (draft.busy || !state.online) return;
+    const modes = {}, profiles = {};
+    for (const provider of ['codex', 'claude']) { const raw = draft.profiles[provider]; modes[provider] = draft.inherit ? null : raw.permission_mode ?? null; const selected = {}; for (const key of ['model', 'reasoning_effort']) if (!draft.inherit && Object.hasOwn(raw, key)) selected[key] = raw[key]; profiles[provider] = Object.keys(selected).length ? selected : null; }
+    const signature = JSON.stringify({ modes, profiles }), epoch = state.epoch;
+    if (draft.signature !== signature) { draft.signature = signature; draft.key = uuid(); }
+    const body = { modes, profiles, idempotency_key: draft.key }; draft.busy = true; draft.error = ''; draft.saved = ''; state.fingerprints.delete('nodes'); renderNodes(state.nodes);
+    try {
+      const result = await api('/nodes/' + encodeURIComponent(node.id) + '/permissions', { method: 'POST', body }); if (state.epoch !== epoch) return;
+      draft.dirty = false; draft.key = null; draft.signature = null; draft.saved = 'Saved for the next job. Active jobs are unchanged.';
+      const updated = result.node || result; if (updated?.id === node.id) state.nodes = state.nodes.map((item) => item.id === node.id ? { ...item, ...updated } : item);
+    } catch (error) { if (state.epoch === epoch) { draft.error = error.message + ' Settings are kept; retry uses the same request identity.'; draft.dirty = true; } }
+    finally { if (state.epoch === epoch) { draft.busy = false; state.fingerprints.delete('nodes'); renderNodes(state.nodes); } }
+  });
+  return details;
+}
+function renderExecutionSettings(result) {
+  state.executionSettings = result;
+  let draft = state.executionDraft;
+  if (!draft) draft = state.executionDraft = { defaults: structuredClone(result.defaults), dirty: false, busy: false, key: null, signature: null, error: '', saved: '' };
+  if (!draft.dirty && !draft.busy && JSON.stringify(draft.defaults) !== JSON.stringify(result.defaults)) draft.defaults = structuredClone(result.defaults);
+  if (!changed('execution-defaults', [result, draft, state.online])) return;
+  const form = el('form', 'execution-settings-form'), status = el('p', 'permission-status', draft.error || draft.saved || 'Changes apply to new jobs. Active jobs keep their current settings.'); status.setAttribute('role', 'status'); if (draft.error) status.classList.add('permission-error');
+  const fields = profileFields(draft.defaults, result.options, false, draft.busy || !state.online, ' workspace default', () => { draft.dirty = true; draft.error = ''; draft.saved = ''; status.textContent = 'Unsaved workspace defaults.'; status.classList.remove('permission-error'); });
+  const save = el('button', 'button quiet', draft.busy ? 'Saving defaults…' : 'Save defaults'); save.type = 'submit'; save.disabled = draft.busy || !state.online;
+  form.append(el('h3', '', 'Workspace agent defaults'), el('p', 'panel-footnote', 'Set permissions, model and reasoning once. Workers inherit these settings unless customized below. Historical questions may use the model and reasoning, while their tools stay isolated.'), fields, save, status);
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault(); if (draft.busy || !state.online) return;
+    const signature = JSON.stringify(draft.defaults), epoch = state.epoch;
+    if (draft.signature !== signature) { draft.signature = signature; draft.key = uuid(); }
+    const body = { defaults: structuredClone(draft.defaults), idempotency_key: draft.key }; draft.busy = true; draft.error = ''; state.fingerprints.delete('execution-defaults'); renderExecutionSettings(state.executionSettings);
+    try { const saved = await api('/execution/defaults', { method: 'POST', body }); if (state.epoch !== epoch) return; draft.dirty = false; draft.key = null; draft.signature = null; draft.saved = 'Workspace defaults saved for new jobs. Active jobs are unchanged.'; state.executionSettings = saved.defaults ? saved : { ...state.executionSettings, defaults: body.defaults }; }
+    catch (error) { if (state.epoch === epoch) { draft.dirty = true; draft.error = error.message + ' Settings are kept; retry uses the same request identity.'; } }
+    finally { if (state.epoch === epoch) { draft.busy = false; state.fingerprints.delete('execution-defaults'); renderExecutionSettings(state.executionSettings); state.fingerprints.delete('nodes'); renderNodes(state.nodes); } }
+  });
+  $('execution-defaults').replaceChildren(form);
+}
+function permissionModeStatus(node) {
+  const value = node.permission_mode_status;
+  const status = typeof value === 'string' ? value : value?.status;
+  if (status === 'effective') return 'Worker has applied the saved modes.';
+  if (status === 'pending') return 'Saved modes are waiting for the worker.';
+  if (value && typeof value === 'object') return ['codex', 'claude'].filter((key) => ['effective', 'pending'].includes(value[key])).map((key) => harnessName(key) + ': ' + value[key]).join(' · ') || 'Applies to the next coding job.';
+  return 'Applies to the next coding job.';
 }
 async function mutateNode(node, enabled, button) {
   button.disabled = true;
@@ -1155,8 +1306,10 @@ async function refreshManagement() {
   if (state.managementRefresh) return state.managementRefresh;
   const epoch = state.epoch;
   const task = (async () => {
-    const results = await Promise.allSettled([api('/nodes'), api('/usage')]);
+    const results = await Promise.allSettled([api('/nodes'), api('/usage'), api('/execution/defaults')]);
     if (epoch !== state.epoch) return;
+    if (results[2].status === 'fulfilled') renderExecutionSettings(results[2].value);
+    else { state.fingerprints.delete('execution-defaults'); $('execution-defaults').replaceChildren(el('p', 'nodes-error', results[2].reason.status === 404 ? 'Workspace agent defaults are not available on this controller version.' : results[2].reason.message)); }
     if (results[0].status === 'fulfilled') renderNodes(results[0].value.nodes || []);
     else { state.fingerprints.delete('nodes'); $('nodes').replaceChildren(el('p', 'nodes-error', results[0].reason.status === 404 ? 'Machine management is not available on this controller version.' : results[0].reason.message)); }
     if (results[1].status === 'fulfilled') renderUsage(results[1].value);
@@ -1374,6 +1527,7 @@ $('passkey-form').addEventListener('submit', async (event) => {
 });
 $('passkey-setup').addEventListener('close', () => state.passkeyAbort?.abort());
 function clearSession() {
+  state.nodePermissions.clear(); state.executionSettings = null; state.executionDraft = null; $('execution-defaults').replaceChildren();
   state.retryKeys.clear(); state.retrying = false;
   state.messageSignature = null; state.messageKey = null;
   state.projectPreviewEpoch += 1; state.projectEditing = null; state.projectSaving = false;
@@ -1561,20 +1715,7 @@ $('pause').addEventListener('click', async () => {
   catch (error) { notice(error.message, 'error'); }
   finally { state.controlling = false; syncControls(); }
 });
-$('retry-run').addEventListener('click', async () => {
-  const run = state.detail, job = retryCandidate(run); if (!job || !state.online || state.retrying) return;
-  const identity = run.id + ':' + job.id + ':' + job.attempt;
-  if (!state.retryKeys.has(identity)) state.retryKeys.set(identity, uuid());
-  state.retrying = true; syncControls();
-  try {
-    const result = await api('/runs/' + encodeURIComponent(run.id) + '/retry', { method:'POST', body:{job_id:job.id,idempotency_key:state.retryKeys.get(identity)} });
-    if (result.ok !== true) throw new Error('The controller did not confirm the retry.');
-    state.retryKeys.delete(identity);
-    notice('Retry accepted. ' + human(job.stage) + ' is waiting for an eligible worker, using its recorded source checkpoints.', 'success');
-    await refreshAfterMutation();
-  } catch (error) { notice(error.message + ' The retry key is kept; retrying this request will not duplicate work.', 'error'); }
-  finally { state.retrying = false; syncControls(); }
-});
+$('retry-run').addEventListener('click', () => { void requestRetry(state.detail?.id, retryCandidate(state.detail)); });
 $('cancel-run').addEventListener('click', async () => {
   const id = state.selected; if (!id || state.cancelling || !state.online) return;
   state.cancelling = true; syncControls();

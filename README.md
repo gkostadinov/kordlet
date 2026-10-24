@@ -27,7 +27,28 @@ Use **Add project** in the top bar to connect a GitHub repository, choose worker
 
 No global Codex or Claude configuration is changed. Workers use explicit local executables and existing authentication. Expired logins and unavailable models remain visible failures. Observed subscription quota is separate from job tokens; unsupported quota windows are shown as unknown.
 
+## Agent settings and recovery
+
+Open **Machines & usage → Workspace agent defaults** in the browser, or **Machines → Edit workspace defaults** in the mobile app, to choose Codex and Claude permissions, model and reasoning. Workers inherit these settings. The initial coding modes are **Full access** for Codex and **Bypass permissions** for Claude; more restrictive modes are available. Settings apply when a new job is claimed. Active jobs keep their captured settings.
+
+Open a machine’s **Agent settings** for optional overrides. **Inherit workspace** follows the workspace value; **Worker default** for model and **Provider default** for reasoning explicitly use that worker’s local configuration even when the workspace has a value. **Use workspace defaults** clears the machine’s overrides. Model suggestions come from reported, cached metadata and do not guarantee account availability; a custom model ID remains optional. These controls never change global CLI configuration or authentication. Planning, review and source questions remain read-only; private session questions remain tool-free regardless of coding permissions.
+
+**Retry failed stage** appears on eligible failed cards and runs. **Retry question** requeues an eligible failed evidence question using its original job and question, without adding a duplicate message. Fix the reported login, runtime or configuration problem first. The controller checks successful prerequisites, active jobs and remaining attempts; an unavailable retry explains its reason. Accepted retries retain source checkpoints and previous attempt evidence. An uncertain HTTP response keeps the same request identity when retried. Merge and deployment outcomes require reconciliation and cannot be replayed with this action.
+
+Owner integrations use `GET/POST /api/v1/execution/defaults`, `POST /api/v1/nodes/{id}/permissions`, and `POST /api/v1/runs/{id}/retry`. For node profiles, omitted model/reasoning fields inherit the workspace; explicit `null` selects the worker/provider default. Sending `modes: {codex: null}` and `profiles: {codex: null}` clears all Codex overrides. Mutations accept an `idempotency_key`; retry requires it together with `job_id`.
+
+## Automatic dependency setup
+
+Managed projects enable declared dependency setup by default before implementation and trusted tests. Installation stays inside each isolated job worktree and must be allowed by both project and worker enrollment. The project API’s `auto_install_dependencies` setting controls this behavior; manually enrolled projects need the matching private worker setting.
+
+Supported setup uses npm lockfiles, pinned pnpm/Yarn versions with their lockfiles, or pinned `requirements.txt` packages installed as wheels in a private Python environment. JavaScript lifecycle scripts are disabled, manifests and lockfiles must remain unchanged, and completed setup can be reused for the same manifest digest. Planning, review and private-history questions do not install dependencies. Required host runtimes and package-manager executables must already exist on the worker. Missing tools, unsupported declarations and installation errors are recorded as failures; correct the worker or project configuration, then use **Retry failed stage**.
+
 ## Durable execution
+
+The branch selected when planning starts determines the frozen source branch
+and base commit. A later change to the card's merge target changes its destination
+only; retries keep the original source and implementation checkpoints. To work
+from a different source, return the card to To do and make a new plan.
 
 Each job uses an isolated Git worktree. Immutable bundles transfer source between machines; trusted tests combine the implementation before independent read-only review. Completion policy is enrolled per project: verify only, merge the exact verified head, or merge and deploy it with a revision health check. Publication requires matching local and controller authorization. Agent text cannot supply commands or expand those permissions.
 

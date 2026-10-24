@@ -159,6 +159,7 @@ class BoardManager:
         if card["queued_for_auto"]:
             card["status"] = "queued"
         card["summary"] = run.get("summary", "") if run else ""
+        card["source_context"] = dict(run["source_context"]) if run and run.get("source_context") else None
         card["dispatch_at"] = None
         card["first_action_at"] = None
         card["current_stage_dispatched_at"] = None
@@ -209,6 +210,7 @@ class BoardManager:
             else:
                 transitions.append("done")
         card["available_transitions"] = transitions
+        card["retry"] = self.c.retry_advice(run) if run else {"available": False, "reason": "This card has not started"}
         if self.c.project(card["project"]).get("history_only"):
             card["available_transitions"] = []
             card["transition_blocked"] = {lane: "Connect source and verification checks before starting agent work" for lane in LANES}

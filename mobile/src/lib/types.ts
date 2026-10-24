@@ -47,6 +47,7 @@ export interface ProjectPreview {
   reason?: string;
 }
 export interface Run {
+  retry?: RetryInfo;
   kind?: "session_history";
   source_card_id?: string;
   origin?: SessionOrigin;
@@ -63,6 +64,7 @@ export interface Run {
   completion?: { action: "verify" | "merge" | "deploy"; head: string };
 }
 export interface Job {
+  retry?: RetryInfo;
   id: string;
   stage: string;
   title: string;
@@ -164,6 +166,19 @@ export interface Machine {
   projects: string[];
   active_jobs: number;
   last_seen?: number;
+  permission_modes?: PermissionModes;
+  permission_mode_status?: string | { status?: string; codex?: string; claude?: string };
+  execution_profiles?: Partial<Record<Harness, Partial<ExecutionProfile>>>;
+  effective_profiles?: Partial<Record<Harness, Partial<ExecutionProfile>>>;
+}
+export interface PermissionModes {
+  codex: "full_access" | "workspace_write" | "read_only";
+  claude: "bypass_permissions" | "accept_edits" | "default";
+}
+export interface ExecutionProfile { permission_mode: string; model: string | null; reasoning_effort: string | null }
+export interface ExecutionSettings {
+  defaults: Record<Harness, ExecutionProfile>;
+  options?: Partial<Record<Harness, { reasoning_efforts?: string[]; models?: (string | { id: string; name?: string; label?: string; reasoning_efforts?: string[]; visibility?: string })[] }>>;
 }
 export interface UsageLimit {
   name: string;
@@ -209,6 +224,7 @@ export type Lane =
   | "review"
   | "done";
 export interface BoardCard {
+  retry?: RetryInfo;
   id: string;
   project: string;
   title: string;
@@ -220,6 +236,7 @@ export interface BoardCard {
   completion?: { action: "verify" | "merge" | "deploy"; head: string }
     | { action: "externally_reported" | "imported_history"; verified: false; reported_at?: string };
   target_branch: string | null;
+  source_context?: { github_repo: string; branch: string } | null;
   autopilot: boolean;
   run_id: string | null;
   status: string;
@@ -288,4 +305,12 @@ export interface WorkspacePreferences {
     string,
     { harness?: Harness; target_branch?: string | null }
   >;
+}
+
+export interface RetryInfo {
+  available: boolean;
+  job_id?: string;
+  stage?: string;
+  reason?: string;
+  blocked_reason?: string;
 }

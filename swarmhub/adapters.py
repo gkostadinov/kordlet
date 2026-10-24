@@ -7,6 +7,7 @@ leave the adapter. Raw tool arguments and tool output are never published.
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -19,6 +20,9 @@ import sys
 import threading
 import time
 from typing import Callable
+
+from .worker_modes import effective_permission_mode, validate_permission_mode
+from .execution_settings import validate_model, validate_reasoning_effort
 
 MAX_STREAM_BYTES = 8 * 1024 * 1024
 MAX_LINE_BYTES = 1024 * 1024
@@ -143,30 +147,42 @@ def build_command(harness: str, settings: dict, cwd: Path, stage: str) -> list[s
         raise ValueError("Harness executor is disabled in local enrollment")
     binary = resolve_binary(harness, settings)
     args = settings.get("args", [])
-    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+    if not isinstance(args, list) or not all(isinstance(a, str) and a and "\x00" not in a for a in args):
         raise ValueError("Harness args must be an argv list")
-    forbidden = ("danger", "bypass", "permission", "sandbox", "--cd", "--config", "--output", "--tools", "--allowed", "--add-dir", "--mcp", "--settings", "--system-prompt")
-    if any(a in ("-c", "-C", "-o", "-s") or any(word in a.lower() for word in forbidden) for a in args):
-        raise ValueError("Harness args may not override isolation, permissions, output, or tools")
+    forbidden = ("danger", "bypass", "permission", "sandbox", "--full-auto", "--ask-for-approval", "--approval", "--model", "--effort", "--reasoning",
+                 "--cd", "--config", "--output", "--tools", "--allowed", "--add-dir", "--mcp", "--settings", "--system-prompt")
+    if any((a.startswith(("-c", "-C", "-o", "-s", "-a", "-m")) and not a.startswith("--"))
+           or any(word in a.lower() for word in forbidden) for a in args):
+        raise ValueError("Harness args conflict with managed execution settings or stage isolation; use permission_mode, model and reasoning_effort fields instead of override flags")
     evidence_only = stage == "evidence_answer"
     if evidence_only and not evidence_supported(harness, settings):
         raise ValueError("Installed harness cannot safely answer from evidence without tools")
     read_only = stage in ("plan", "review", "answer", "evidence_answer")
+    mode = effective_permission_mode(harness, settings.get("permission_mode"), stage)
+    model = validate_model(settings.get("model"))
+    reasoning = validate_reasoning_effort(harness, settings.get("reasoning_effort"))
     if harness == "codex":
-        command = [binary, "exec", "--json", "--color", "never", "--skip-git-repo-check",
-                   "--sandbox", "read-only" if read_only else "workspace-write",
-                   "-c", 'approval_policy="never"', "-C", str(cwd)]
+        command = [binary, "exec", "--json", "--color", "never", "--skip-git-repo-check"]
+        if mode == "full_access":
+            command += ["--dangerously-bypass-approvals-and-sandbox"]
+        else:
+            command += ["--sandbox", "read-only" if mode == "read_only" else "workspace-write",
+                        "-c", 'approval_policy="never"']
+        command += ["-C", str(cwd)]
         if evidence_only:
             command += ["--ignore-user-config", "--ignore-rules", "--ephemeral", "--strict-config"]
             for feature in EVIDENCE_CODEX_FEATURES:
                 command += ["--disable", feature]
             command += ["-c", "mcp_servers={}", "-c", 'web_search="disabled"',
                         "-c", "skills.bundled.enabled=false", "-c", "skills.include_instructions=false"]
-        if settings.get("model"):
-            command += ["--model", str(settings["model"])]
+        if model:
+            command += ["--model", model]
+        if reasoning:
+            command += ["-c", "model_reasoning_effort=" + json.dumps(reasoning)]
         return command + args + ["-"]
-    command = [binary, "-p", "--output-format", "stream-json", "--verbose",
-               "--permission-mode", "plan" if read_only else "acceptEdits"]
+    command = [binary, "-p", "--output-format", "stream-json", "--verbose"]
+    if mode != "default":
+        command += ["--permission-mode", {"plan": "plan", "bypass_permissions": "bypassPermissions", "accept_edits": "acceptEdits"}[mode]]
     if evidence_only:
         command += ["--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
                     "--safe-mode", "--restricted", "--no-chrome", "--disable-slash-commands", "--no-session-persistence"]
@@ -177,8 +193,10 @@ def build_command(harness: str, settings: dict, cwd: Path, stage: str) -> list[s
         if not isinstance(allowed, list) or not all(isinstance(a, str) for a in allowed):
             raise ValueError("allowed_tools must be an array")
         command += ["--allowedTools", ",".join(allowed)]
-    if settings.get("model"):
-        command += ["--model", str(settings["model"])]
+    if model:
+        command += ["--model", model]
+    if reasoning:
+        command += ["--effort", reasoning]
     return command + args
 
 
@@ -282,6 +300,9 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
                 timeout_s: float = 1800, on_event: Callable | None = None,
                 cancelled: Callable[[], bool] | None = None,
                 secrets: tuple[str, ...] = ()) -> dict:
+    # A UI policy update applies to the next job, never to an in-flight command
+    # or the receipt describing that command's effective permissions.
+    settings = deepcopy(settings)
     secrets = tuple(secrets) + _environment_secrets()
     final = ""
     session_id = None
@@ -294,13 +315,14 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
     diagnostic = None
     stderr_diagnostic = None
     session_announced = False
+    returned_model = None
     account_observations = []
     evidence_tool_used = False
     from .session_links import command_persistent, valid_session_id
     def line_received(channel, line):
         nonlocal final, session_id, usage, finished, failed, event_count, last_progress, structured
         nonlocal diagnostic, stderr_diagnostic, session_announced
-        nonlocal account_observations, evidence_tool_used
+        nonlocal account_observations, evidence_tool_used, returned_model
         if channel != "stdout":
             # Only recognizable runtime failures qualify as stderr diagnostics;
             # arbitrary stderr may contain tool output or private source content.
@@ -315,6 +337,14 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
         if not isinstance(event, dict):
             return
         kind = str(event.get("type", "unknown"))
+        if (harness == "claude" and kind == "system" and event.get("subtype") == "init"
+                or harness == "codex" and kind in {"thread.started", "turn.started", "turn.completed"}):
+            try:
+                candidate_model = validate_model(event.get("model"))
+                if candidate_model:
+                    returned_model = candidate_model
+            except ValueError:
+                pass
         if stage == "evidence_answer":
             item = event.get("item", {})
             contents = event.get("message", {}).get("content", []) if isinstance(event.get("message"), dict) else []
@@ -403,7 +433,16 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
     summary = redact(final, secrets)[:MAX_SUMMARY_CHARS] if final else "Agent returned no final result."
     result = {"ok": ok, "summary": summary, "session_id": session_id, "session_persistent": persistent,
               "usage": usage if isinstance(usage, dict) else {},
-              "data": {"harness": harness, "duration_s": outcome["duration_s"], "events_seen": event_count}}
+              "data": {"harness": harness, "duration_s": outcome["duration_s"], "events_seen": event_count,
+                       "permission_mode": effective_permission_mode(harness, settings.get("permission_mode"), stage)}}
+    if stage != "evidence_answer":
+        result["data"]["requested_permission_mode"] = validate_permission_mode(harness, settings.get("permission_mode"))
+    if settings.get("model") is not None:
+        result["data"]["requested_model"] = validate_model(settings["model"])
+    if settings.get("reasoning_effort") is not None:
+        result["data"]["requested_reasoning_effort"] = validate_reasoning_effort(harness, settings["reasoning_effort"])
+    if returned_model:
+        result["data"]["returned_model"] = returned_model
     if account_observations:
         result["account_observations"] = account_observations
     if not ok:

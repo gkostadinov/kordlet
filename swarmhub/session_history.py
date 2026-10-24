@@ -182,6 +182,8 @@ class SessionHistory:
 
     def _import(self, project, meta, known):
         c = self.c
+        if _match(c.config.get("projects", {}), meta) != project:
+            return False
         if (meta["provider"], meta["source_session_id"]) in known:
             return False
         identity = source_identity(meta)
@@ -195,8 +197,7 @@ class SessionHistory:
         if row:
             original = (c.store.get("runs", row["run_id"]) or {}).get("origin", {})
             if (original.get("provider") != meta["provider"] or original.get("machine") != meta["machine"]
-                    or original.get("thread_id") != meta["source_session_id"]
-                    or path_key(original.get("project_path")) != path_key(meta["project_path"])):
+                    or original.get("thread_id") != meta["source_session_id"]):
                 return False
         if row and (_date(row["updated_at"]) > meta["updated_at"]
                     or _date(row["updated_at"]) == meta["updated_at"] and row["session_key"] == meta["session_key"]):
@@ -343,3 +344,15 @@ def enqueue_question(c, run, question, receipt_key, digest):
     if receipt_key:
         c.store.set_setting(receipt_key, {"digest": digest, "message": msg, "job_id": job["id"]})
     return {"message": msg, "job": c._public_job(job)}
+
+
+def refresh_question_reference(c, run, job):
+    """A retry can adopt newer owner-approved metadata, never another session."""
+    ref = c.store.setting("history_context:" + run["id"])
+    old = job.get("private_context_ref") or {}
+    if (not isinstance(ref, dict) or any(ref.get(key) != old.get(key) for key in ("machine", "provider", "source_session_id"))
+            or _match(c.config.get("projects", {}), {"machine": ref.get("machine"), "project_path": ref.get("project_path")}) != run["project"]):
+        return False
+    from .private_history import context_ref_digest
+    job.update(private_context_ref=dict(ref), private_context_ref_sha256=context_ref_digest(ref))
+    return True

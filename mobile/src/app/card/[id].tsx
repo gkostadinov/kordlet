@@ -17,6 +17,7 @@ import { Sheet } from "../../components/Sheet";
 import { CardForm } from "../../components/CardForm";
 import { ExternalSession } from "../../components/ExternalSession";
 import { HistorySession } from "../../components/HistorySession";
+import { RetryAction } from "../../components/RetryAction";
 import { useSession } from "../../lib/session";
 import { useResource } from "../../lib/useResource";
 import { activityLabel, completionLabel, laneDescriptions, laneNames } from "../../lib/board";
@@ -139,6 +140,7 @@ export default function CardScreen() {
           >
             {card.title}
           </Text>
+          <RetryAction runId={runId} retry={card.retry ?? run.data?.retry} refresh={resource.refresh} />
           <View style={s.row}>
             <View
               style={{
@@ -240,6 +242,10 @@ export default function CardScreen() {
                 {card.assignee.worker_id ?? "Automatic routing"}
               </Text>
             </View>
+            {card.source_context?.branch && <View style={s.spread}>
+              <Text style={s.tiny}>Source · frozen</Text>
+              <Text selectable style={[s.body, { flex: 1, textAlign: "right" }]}>{card.source_context.branch}</Text>
+            </View>}
             <View style={s.spread}>
               <Text style={s.tiny}>Merge target</Text>
               <Text

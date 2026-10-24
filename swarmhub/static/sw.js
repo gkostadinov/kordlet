@@ -1,7 +1,7 @@
 'use strict';
 // Only this public shell is cached. API requests, credentials, messages and artifacts never enter Cache Storage.
-const CACHE = 'kordlet-public-shell-v5';
-const SHELL = ['/', '/style.css', '/app.js', '/manifest.webmanifest', '/icon.svg', '/fonts/InterVariable.woff2'];
+const CACHE = 'kordlet-public-shell-v7';
+const SHELL = ['/', '/style.css', '/markdown.js', '/app.js', '/manifest.webmanifest', '/icon.svg', '/fonts/InterVariable.woff2'];
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)));
   self.skipWaiting();

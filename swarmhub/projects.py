@@ -27,7 +27,7 @@ _CATALOG = "project_catalog"
 _BINDINGS = "project_history_bindings"
 _SOURCES = "project_catalog_sources"
 _HARNESS = {"codex", "claude"}
-_CREATE = {"github_repo", "name", "planner_harness", "test_command", "worker_ids", "idempotency_key"}
+_CREATE = {"github_repo", "name", "planner_harness", "test_command", "worker_ids", "idempotency_key", "auto_install_dependencies"}
 _EDIT = _CREATE - {"github_repo"}
 
 
@@ -259,11 +259,14 @@ def initialize(c):
     with _locked(c):
         definitions = c.store.setting(_KEY, {})
         for project_id, project in definitions.items():
+            project.setdefault("auto_install_dependencies", True)
             current = c.config.setdefault("projects", {}).get(project_id)
             if current is not None and not current.get("managed"):
                 raise ValueError("Managed project ID conflicts with operator configuration")
             c.config["projects"][project_id] = deepcopy(project)
             _grant(c, project_id, [], project.get("selected_workers", []))
+        if definitions:
+            c.store.set_setting(_KEY, definitions)
         for project_id, project in c.store.setting(_CATALOG, {}).items():
             current = c.config.setdefault("projects", {}).get(project_id)
             if current is not None and not current.get("catalog"):
@@ -501,6 +504,9 @@ def create(c, body):
     if not isinstance(planner, str) or planner not in _HARNESS:
         raise ValueError("Choose Codex or Claude as lead")
     command, argv = _command(body.get("test_command", ""))
+    auto_install = body.get("auto_install_dependencies", True)
+    if not isinstance(auto_install, bool):
+        raise ValueError("Automatic dependency setup must be boolean")
     project_id = _project_id(repo)
     with _locked(c):
         saved = _receipt(c, key, digest)
@@ -517,6 +523,7 @@ def create(c, body):
             "completion_action": "verify", "merge_policy": "never", "merge_enabled": False, "auto_merge": False,
             "auto_deploy": False, "authorization": "Owner connected this GitHub repository for implementation and verification only; publication is not authorized.",
             "test_command": command, "test_commands": argv, "selected_workers": selected, "github_metadata": True,
+            "auto_install_dependencies": auto_install,
             "source_sync": {"remote": "origin", "branches": branches[:100], "default_branch": metadata["default_branch"]},
             "created_at": now(), "updated_at": now()}
         definitions[project_id] = project
@@ -558,6 +565,10 @@ def update(c, project_id, body):
             project["planner_harness"] = project["review_harness"] = body["planner_harness"]
         if "test_command" in body:
             project["test_command"], project["test_commands"] = _command(body["test_command"])
+        if "auto_install_dependencies" in body:
+            if not isinstance(body["auto_install_dependencies"], bool):
+                raise ValueError("Automatic dependency setup must be boolean")
+            project["auto_install_dependencies"] = body["auto_install_dependencies"]
         old = project.get("selected_workers", [])
         if "worker_ids" in body:
             project["selected_workers"] = _selection(c, body["worker_ids"])
@@ -640,6 +651,7 @@ def _public(c, project_id, project):
         "planner_harness": project.get("planner_harness", "codex"), "allowed_harnesses": project.get("allowed_harnesses", ["codex", "claude"]),
         "completion_action": project.get("completion_action", "deploy" if project.get("auto_deploy") else "merge"),
         "auto_deploy": bool(project.get("auto_deploy")), "selected_workers": list(selected),
+        "auto_install_dependencies": bool(project.get("auto_install_dependencies", managed)),
         "test_command": project.get("test_command", ""), "readiness": {"status": status, "message": message, "workers": details}}
 
 
@@ -658,7 +670,7 @@ def manifests(c, worker_id):
         output = []
         fields = {"name", "managed", "github_repo", "default_branch", "authorization", "completion_action", "merge_policy",
                   "merge_enabled", "auto_deploy", "auto_merge", "allowed_harnesses", "planner_harness", "review_harness",
-                  "test_commands", "github_metadata", "source_sync"}
+                  "test_commands", "github_metadata", "source_sync", "auto_install_dependencies"}
         for project_id, project in c.store.setting(_KEY, {}).items():
             if worker_id in project.get("selected_workers", []) and project_id in node.get("projects", []):
                 output.append({"id": project_id, **{key: deepcopy(value) for key, value in project.items() if key in fields}})

@@ -172,7 +172,7 @@ class SessionHistoryTests(unittest.TestCase):
             {"machine": "macbook", "path": "/home/user/another-approved", "subtree": False},
             {"machine": "ubuntu-vm", "path": "/home/user/project", "subtree": False}])
         for fields in ({"provider": "claude"}, {"source_session_id": "different-source-session"},
-                       {"machine": "ubuntu-vm"}, {"project": "/home/user/another-approved"}):
+                       {"machine": "ubuntu-vm"}, {"project": "/home/user/not-approved"}):
             with self.subTest(fields=fields):
                 self.reader.items = [{**self.meta, **fields, "updated_at": "2026-01-04T00:00:00Z"}]
                 self.history.refresh()
@@ -181,6 +181,16 @@ class SessionHistoryTests(unittest.TestCase):
                 self.assertEqual([item["id"] for item in get_board(self.c).board("demo")["cards"]], [card["id"]])
                 self.assertEqual(len(self.c.store.all("jobs", run["id"])), 1)
                 self.assertEqual(self.c.store.all("messages", run["id"])[0]["text"], "Why was that decision made?")
+
+    def test_directory_can_change_only_within_the_same_approved_project(self):
+        card, run = self.imported()
+        self.c.config["projects"]["demo"]["history_directories"].append(
+            {"machine": "macbook", "path": "/home/user/project/approved-child", "subtree": False})
+        self.reader.items = [{**self.meta, "project": "/home/user/project/approved-child", "updated_at": "2026-01-05T00:00:00Z"}]
+        self.history.refresh()
+        current = self.c.get_run(run["id"])
+        self.assertEqual(current["origin"]["project_path"], "/home/user/project/approved-child")
+        self.assertEqual(get_board(self.c).board("demo")["cards"][0]["id"], card["id"])
 
     def test_same_source_identity_key_rotation_rebinds_one_durable_card_and_run(self):
         card, run = self.imported()

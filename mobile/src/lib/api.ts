@@ -15,6 +15,10 @@ import type {
   Project,
   ProjectDraft,
   ProjectPreview,
+  PermissionModes,
+  ExecutionSettings,
+  ExecutionProfile,
+  Harness,
 } from "./types";
 import { MAX_PREVIEW_BYTES, validateImageArtifact } from "./images.ts";
 
@@ -144,9 +148,14 @@ export class ApiClient {
     );
   cancel = (id: string) =>
     this.request(`/api/v1/runs/${encodeURIComponent(id)}/cancel`, "POST", {});
+  retry = (id: string, job: string, key: string) => this.request<{ ok: boolean }>(`/api/v1/runs/${encodeURIComponent(id)}/retry`, "POST", { job_id: job, idempotency_key: key });
   control = (paused: boolean) =>
     this.request("/api/v1/control", "POST", { paused });
   machines = () => this.request<{ nodes: Machine[] }>("/api/v1/nodes");
+  executionDefaults = () => this.request<ExecutionSettings>("/api/v1/execution/defaults");
+  setExecutionDefaults = (defaults: ExecutionSettings["defaults"], key: string) => this.request<ExecutionSettings>("/api/v1/execution/defaults", "POST", { defaults, idempotency_key: key });
+  setPermissions = (id: string, modes: { codex: PermissionModes["codex"] | null; claude: PermissionModes["claude"] | null }, key: string, profiles?: Partial<Record<Harness, Partial<ExecutionProfile> | null>>) =>
+    this.request<{ node: Machine } | Machine>(`/api/v1/nodes/${encodeURIComponent(id)}/permissions`, "POST", { modes, ...(profiles ? { profiles } : {}), idempotency_key: key });
   setMachine = (id: string, enabled: boolean) =>
     this.request(`/api/v1/nodes/${encodeURIComponent(id)}`, "POST", {
       enabled,

@@ -76,7 +76,7 @@ class WorkerPathTests(unittest.TestCase):
         # Every actual source creation must retain default inherited permissions.
         self.assertTrue(all(kwargs.get("mode", args[0] if args else 0o777) == 0o777
                             for args, kwargs in directories))
-        command = build_command("codex", {"binary": sys.executable}, self.worktrees, "implement")
+        command = build_command("codex", {"binary": sys.executable, "permission_mode": "workspace_write"}, self.worktrees, "implement")
         self.assertIn("workspace-write", command)
         self.assertNotIn("danger-full-access", command)
 

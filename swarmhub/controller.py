@@ -216,6 +216,7 @@ class Controller(Management):
 
     def _public_job(self, job: dict) -> dict:
         public = {k: v for k, v in job.items() if k not in {"lease_token", "private_context_ref", "private_context_ref_sha256"}}
+        public["retry"] = self.retry_advice(self.store.get("runs", job["run_id"]), job)
         if job["stage"] == "answer":
             public["dispatch"] = self._answer_dispatch(job, self.store.get("runs", job["run_id"]))
         return public
@@ -223,7 +224,7 @@ class Controller(Management):
     def _public_run(self, run: dict) -> dict:
         if not run:
             raise KeyError("Unknown run")
-        return dict(run)
+        return {**run, "retry": self.retry_advice(run)}
 
     def get_run(self, run_id: str) -> dict:
         with self.lock, self.store.transaction():
@@ -285,6 +286,11 @@ class Controller(Management):
         expected_node = self.config.get("session_history", {}).get("worker_nodes", {}).get(worker_id)
         if private_history and expected_node is not None and history_node != expected_node:
             raise PermissionError("Private history machine differs from owner enrollment")
+        local_profiles = body.get("local_harness_profiles", {})
+        from .execution_settings import validate_profile
+        if not isinstance(local_profiles, dict) or set(local_profiles) - {"codex", "claude"}:
+            raise ValueError("Invalid local harness profiles")
+        local_profiles = {h: validate_profile(h, settings) for h, settings in local_profiles.items()}
         capacity = body.get("capacity", 1)
         if isinstance(capacity, bool) or not isinstance(capacity, int) or not 1 <= capacity <= 8:
             raise ValueError("Invalid worker capacity")
@@ -292,6 +298,7 @@ class Controller(Management):
                   "harnesses": harnesses, "projects": projects, "capacity": capacity,
                   "evidence_answers": evidence_answers, "evidence_harnesses": evidence_harnesses,
                   "private_history": private_history, "private_history_node": history_node,
+                  "local_harness_profiles": local_profiles,
                   "capabilities": [str(c)[:120] for c in body.get("capabilities", [])[:12]],
                   "last_seen": time.time(), "registered_at": now()}
         with self.lock, self.store.transaction():
@@ -462,6 +469,31 @@ class Controller(Management):
 
     def claim(self, worker_id: str) -> dict:
         # External inference must never hold the state lock or SQLite writer lock.
+        def block_dispatch(job, run, error):
+            from .adapters import redact as redact_error
+            message = redact_error(str(error))[:500]
+            prior = job.get("result", {})
+            data = prior.get("data", {}) if isinstance(prior.get("data"), dict) else {}
+            job.update(status="blocked", dispatch_blocked=True, dispatch_reason="workspace_policy",
+                       dispatch_message=message, completed_at=now(), worker_id=None, lease_token=None, lease_until=None,
+                       routing={}, result={**prior, "ok": False, "error": "dispatch_blocked",
+                           "summary": "Dispatch blocked before execution: " + message,
+                           "data": {**data, "failure": {"category": "configuration", "source": "dispatch", "message": message}}})
+            job.pop("routing_pending", None)
+            self.store.put("jobs", job)
+            self.store.event("job.dispatch_blocked", {"job_id": job["id"], "stage": job["stage"],
+                "reason": "workspace_policy", "message": message, "attempt": job.get("attempt", 0)}, run["id"])
+            if job["stage"] == "answer":
+                # A new question cannot rewrite a historical workflow's result.
+                self._answer_message(run, job, job["result"]["summary"], "blocked", source="controller_evidence")
+            else:
+                self._finish_run(run, "blocked", job["result"]["summary"])
+                for pending in self.store.all("jobs", run["id"]):
+                    if pending["id"] != job["id"] and pending["status"] == "queued" and pending["stage"] != "answer":
+                        pending["status"] = "cancelled"
+                        pending.pop("routing_pending", None)
+                        self.store.put("jobs", pending)
+
         prepared = None
         with self.lock, self.store.transaction():
             self._recover()
@@ -481,6 +513,12 @@ class Controller(Management):
                     continue
                 if any(by_id[d]["status"] != "succeeded" for d in job["depends_on"]):
                     continue
+                if not job.get("evidence_only"):
+                    try:
+                        self._workspace(job, run)
+                    except (ConfigError, ValueError) as error:
+                        block_dispatch(job, run, error)
+                        continue
                 self._fallback_unavailable_harness(job, run, workers)
                 candidates = self._eligible(job, run, workers, jobs)
                 if not any(w["id"] == worker_id for w in candidates):
@@ -538,8 +576,17 @@ class Controller(Management):
             if route["worker_id"] != worker_id:
                 self.store.put("jobs", job)
                 return {"job": None}
+            try:
+                workspace = {} if job.get("evidence_only") else self._workspace(job, run)
+            except (ConfigError, ValueError) as error:
+                # Enrollment may change while the router runs outside the lock.
+                block_dispatch(job, run, error)
+                return {"job": None}
             job.update(status="running", worker_id=worker_id, machine=valid["machine"], lease_token=secrets.token_urlsafe(32),
                        lease_until=time.time() + LEASE_SECONDS, attempt=job["attempt"] + 1, started_at=now())
+            if job.get("harness"):
+                from .execution_settings import effective_profile
+                job["harness_profile"] = effective_profile(self, worker_id, job["harness"])
             self.store.put("jobs", job)
             if job["stage"] != "answer" and "dispatch_latency_ms" not in run.get("metrics", {}):
                 run.setdefault("metrics", {})["dispatch_latency_ms"] = round((time.time() - datetime.fromisoformat(run["created_at"]).timestamp()) * 1000)
@@ -547,9 +594,11 @@ class Controller(Management):
             self.store.event("job.started", {"job_id": job["id"], "worker_id": worker_id, "machine": valid["machine"],
                                             "stage": job["stage"], "attempt": job["attempt"]}, run["id"])
             claimed = dict(job)
-            claimed["workspace"] = {} if job.get("evidence_only") else self._workspace(job, run)
+            claimed["workspace"] = workspace
             claimed["project_config"] = {k: v for k, v in self.config.get("projects", {}).get(run["project"], {}).items()
-                                          if k in {"test_commands", "deploy_commands", "health_url", "auto_deploy", "authorization", "base_ref", "repo_url", "health_commit_field", "merge_commands", "auto_merge", "merge_enabled", "github_repo", "merge_policy"}}
+                                          if k in {"test_commands", "deploy_commands", "health_url", "auto_deploy", "authorization", "base_ref", "repo_url", "health_commit_field", "merge_commands", "auto_merge", "merge_enabled", "github_repo", "merge_policy", "auto_install_dependencies"}}
+            if self.config.get("projects", {}).get(run["project"], {}).get("managed"):
+                claimed["project_config"].setdefault("auto_install_dependencies", True)
             if job.get("evidence_only"):
                 claimed.update(project_config={}, context=[])
                 return {"job": claimed}
@@ -773,6 +822,15 @@ class Controller(Management):
             self.store.event("publication.reconciliation_required", {"job_id": job["id"], "stage": job["stage"]}, run["id"])
             return
         failure = job.get("result", {}).get("data", {}).get("failure", {})
+        if failure.get("category") == "dependency":
+            self._finish_run(run, "failed", "Dependency setup did not complete. " + job["result"]["summary"])
+            return
+        if job["stage"] == "answer" and failure.get("category") == "context":
+            if failure.get("transient") and job["attempt"] < job["max_attempts"]:
+                self._retry(run, job, "context_unavailable")
+            else:
+                self._answer_message(run, job, "Could not answer: " + job["result"]["summary"], "failed")
+            return
         if (job["stage"] in {"plan", "implement", "review", "answer"}
                 and failure.get("category") in {"authentication", "quota", "model", "network", "sandbox", "runtime"}):
             if job["attempt"] < job["max_attempts"]:
@@ -815,6 +873,41 @@ class Controller(Management):
                     pending["status"] = "cancelled"
                     self.store.put("jobs", pending)
 
+    def retry_advice(self, run, selected=None):
+        if not run:
+            return {"available": False, "reason": "Run is unavailable"}
+        jobs = self.store.all("jobs", run["id"])
+        candidates = [job for job in jobs if job.get("status") in {"failed", "lost", "blocked"}
+                      and job.get("stage") in {"plan", "implement", "test", "review", "answer"}]
+        job = selected or (candidates[-1] if candidates else None)
+        if not job or job.get("status") not in {"failed", "lost", "blocked"}:
+            return {"available": False}
+        advice = {"available": False, "job_id": job["id"], "stage": job["stage"]}
+        if job["stage"] != "answer" and (job["stage"] in {"merge", "deploy"} or any(
+                item["stage"] in {"merge", "deploy"} and item.get("attempt", 0) for item in jobs)):
+            return {**advice, "reason": "Publication outcomes require reconciliation before retrying"}
+        if any(item["status"] in {"running", "queued"} for item in jobs):
+            return {**advice, "reason": "Wait for active jobs to finish"}
+        if job["stage"] == "answer":
+            if not job.get("evidence_only"):
+                return {**advice, "reason": "This answer requires separate source reconciliation"}
+            limit = 5
+        else:
+            limit = 3
+            if run["status"] not in {"failed", "blocked"} or job.get("cycle", 0) != run.get("cycle", 0):
+                return {**advice, "reason": "Only the current failed stage can be retried"}
+            if any(item["id"] != job["id"] and item.get("cycle", 0) == run.get("cycle", 0)
+                   and item["stage"] == "implement" and item["status"] in {"failed", "lost", "blocked"}
+                   for item in jobs):
+                return {**advice, "reason": "Multiple failed implementation stages require a new recovery plan"}
+        unstarted_dispatch = job.get("attempt", 0) == 0 and job.get("dispatch_blocked") is True
+        if not (unstarted_dispatch or 1 <= job.get("attempt", 0) < limit):
+            return {**advice, "reason": "Attempt limit reached; create a follow-up task"}
+        by_id = {item["id"]: item for item in jobs}
+        if any(by_id.get(dep, {}).get("status") != "succeeded" for dep in job.get("depends_on", [])):
+            return {**advice, "reason": "Successful prerequisite checkpoints are required"}
+        return {**advice, "available": True}
+
     def retry(self, run_id: str, body: dict) -> dict:
         """Explicit operator recovery, retaining the same workflow/checkpoints.
 
@@ -841,6 +934,20 @@ class Controller(Management):
             if not run or not job or job["run_id"] != run_id:
                 raise KeyError("Unknown run job")
             jobs = self.store.all("jobs", run_id)
+            if job["stage"] == "answer":
+                advice = self.retry_advice(run, job)
+                if not advice["available"]:
+                    raise Conflict(advice["reason"])
+                previous = json.loads(json.dumps({field: job.get(field) for field in ("result", "status", "started_at", "completed_at")}))
+                self._retry(run, job, "operator_retry")
+                job["attempt_history"][-1].update(previous)
+                self.store.put("jobs", job)
+                self._answer_message(run, job, "Retry queued for the original question.", "queued", source="controller")
+                response = {"ok": True, "run_id": run_id, "job_id": job_id, "status": run["status"],
+                            "next_attempt": job["attempt"] + 1, "resumed_jobs": [job_id]}
+                self.store.set_setting(receipt_key, {"digest": digest, "response": response})
+                self.store.event("answer.retry_requested", {"job_id": job_id, "next_attempt": response["next_attempt"], "actor": "operator"}, run_id)
+                return response
             if job["stage"] not in {"plan", "implement", "test", "review"}:
                 raise Conflict("This stage requires separate outcome reconciliation")
             if any(j["stage"] in {"merge", "deploy"} and j.get("attempt", 0) for j in jobs):
@@ -853,7 +960,8 @@ class Controller(Management):
                 raise Conflict("Wait for all active run jobs before retrying")
             # This explicit admin action may use a third attempt after the
             # automatic budget is exhausted. It does not raise that budget.
-            if not 1 <= job.get("attempt", 0) < 3:
+            unstarted_dispatch = job.get("attempt", 0) == 0 and job.get("dispatch_blocked") is True
+            if not (unstarted_dispatch or 1 <= job.get("attempt", 0) < 3):
                 raise Conflict("Stage attempt limit is exhausted")
             by_id = {j["id"]: j for j in jobs}
             if any(by_id.get(dep, {}).get("status") != "succeeded" for dep in job.get("depends_on", [])):
@@ -904,6 +1012,9 @@ class Controller(Management):
                     "reason": reason, "summary": prior_result.get("summary", "")[:4000],
                     "session_id": prior_result.get("session_id"), "checkpoint": prior_result.get("data", {}).get("git", {})}
         job.setdefault("attempt_history", []).append(previous)
+        if run.get("kind") == "session_history":
+            from .session_history import refresh_question_reference
+            refresh_question_reference(self, run, job)
         job["failed_workers"] = sorted({worker for worker in job.get("failed_workers", []) + [job.get("worker_id")] if worker})
         project = self.config.get("projects", {}).get(run["project"], {}) if job.get("evidence_only") else self.project(run["project"])
         permitted = project.get("allowed_harnesses", ["codex", "claude"])
@@ -921,6 +1032,9 @@ class Controller(Management):
                     job["harness"] = selected
                     break
         job.update(status="queued", worker_id=None, lease_token=None, lease_until=None, routing={})
+        job.pop("dispatch_blocked", None)
+        job.pop("dispatch_reason", None)
+        job.pop("dispatch_message", None)
         job.pop("started_at", None)
         job.pop("completed_at", None)
         job.pop("routing_pending", None)

@@ -81,12 +81,52 @@ class PrivateHistoryTests(unittest.TestCase):
 
     def test_context_requires_exact_identity_and_never_uses_unrelated_session(self):
         for key, value in (("session_key", "b" * 64), ("machine", "windows"), ("provider", "claude"),
-                           ("source_session_id", "different-session"), ("project", "/unrelated"),
-                           ("updated_at", "2026-10-23T10:00:00Z")):
+                           ("source_session_id", "different-session"), ("project", "/unrelated")):
             response = self.page(); response["session"][key] = value
             if key == "machine": response["session"]["project"] = "C:\\unrelated"
             with self.subTest(key=key), patch.object(self.reader, "_get", return_value=response), self.assertRaises(HistoryError):
                 self.reader.read_context(self.ref)
+
+    def test_same_project_cwd_change_requires_both_live_approved_paths(self):
+        response = self.page()
+        response["session"]["project"] = "/approved/Acme"
+        ref = {**self.ref, "project_path": "/approved/Acme/apps/native_preview"}
+        bindings = [{"project": "repo-one", "machine": "macbook", "path": "/approved/Acme", "subtree": True}]
+        with patch.object(self.reader, "_get", return_value=response):
+            context = self.reader.read_context(ref, project="repo-one", bindings=bindings)
+            self.assertEqual(context.project_path, "/approved/Acme")
+            self.assertEqual(context.proof()["project_path"], "/approved/Acme")
+            with self.assertRaises(HistoryError): self.reader.read_context(ref)
+            with self.assertRaises(HistoryError): self.reader.read_context(ref, project="other-project", bindings=bindings)
+            only_original = [{"project": "repo-one", "machine": "macbook", "path": ref["project_path"]}]
+            with self.assertRaises(HistoryError): self.reader.read_context(ref, project="repo-one", bindings=only_original)
+            only_current = [{"project": "repo-one", "machine": "macbook", "path": response["session"]["project"]}]
+            with self.assertRaises(HistoryError): self.reader.read_context(ref, project="repo-one", bindings=only_current)
+        cross = {**response, "session": {**response["session"], "project": "/approved/Other"}}
+        with patch.object(self.reader, "_get", return_value=cross), self.assertRaises(HistoryError):
+            self.reader.read_context(ref, project="repo-one", bindings=bindings)
+
+    def test_windows_cwd_parent_move_accepts_two_exact_approved_bindings(self):
+        parent = "C:\\Users\\Person\\Acme\\build\\qa"
+        original = parent + "\\apps\\desktop\\src-tauri\\src\\native_preview"
+        ref = {**self.ref, "machine": "windows", "project_path": original}
+        response = self.page(); response["session"].update(machine="windows", project=parent)
+        bindings = [{"project": "repo-one", "machine": "windows", "path": path} for path in (original, parent)]
+        with patch.object(self.reader, "_get", return_value=response):
+            context = self.reader.read_context(ref, project="repo-one", bindings=bindings)
+        self.assertEqual(context.project_path, parent)
+        self.assertFalse(context.cache_behind)
+
+    def test_older_observation_is_labelled_without_inventing_message_loss(self):
+        response = self.page(); response["session"]["updated_at"] = "2026-10-23T10:00:00Z"
+        with patch.object(self.reader, "_get", return_value=response):
+            context = self.reader.read_context(self.ref)
+        self.assertTrue(context.cache_behind)
+        self.assertTrue(context.proof()["cache_behind"])
+        self.assertEqual(context.source_updated_at, "2026-10-23T10:00:00Z")
+        self.assertEqual(context.message_count, 2)
+        self.assertFalse(context.truncated)
+        self.assertLessEqual(len(context.text), MAX_CONTEXT)
 
     def test_context_is_latest_bounded_data_with_hash_only_public_proof(self):
         response = self.page(25, "PRIVATE_CONTEXT_SENTINEL " * 100)

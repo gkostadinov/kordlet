@@ -12,6 +12,7 @@
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <title>Kordlet · Workspace</title>
   <link rel="stylesheet" href="/style.css">
+  <script src="/markdown.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -41,6 +42,7 @@
         <div class="run-meta"><span id="run-brain"></span><span id="run-started"></span><button id="copy-run-id" class="text-button" type="button" title="Copy run ID"></button></div>
         <ol id="pipeline" class="pipeline" aria-label="Delivery stages"></ol><button id="mobile-progress" class="mobile-progress" type="button" aria-label="Open run progress and evidence"><span id="mobile-progress-track" class="mobile-progress-track" aria-hidden="true"></span><span id="mobile-progress-label">Waiting</span><span aria-hidden="true"><svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16 16 4M5 4h11v11"/></svg></span></button>
       </section>
+      <div id="run-retry" class="retry-banner" hidden></div>
       <p id="history-sync" class="history-sync" hidden role="status"></p>
       <section id="board-view" aria-label="Project board">
         <div class="board-toolbar"><div class="board-scope"><span id="project-readiness" class="project-readiness" role="status"></span><span id="board-count" class="count">0 cards</span></div><div class="board-toolbar-actions"><button id="board-health" class="text-button board-health" type="button">Connecting…</button><button id="new-card" class="button quiet" type="button">Task options</button></div></div>
@@ -54,7 +56,7 @@
       </section>
       <div id="workspace-view" class="workspace-grid">
         <div class="center-column">
-          <section id="card-context" class="card-context" hidden><div class="card-context-top"><button id="back-board" class="text-button" type="button"><svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M16 10H4M9 5l-5 5 5 5"/></svg> Board</button><div class="card-context-actions"><label class="sr-only" for="card-lane-move">Move card</label><select id="card-lane-move" aria-label="Move selected card"></select><button id="edit-card" class="button quiet" type="button">Edit card</button></div></div><div class="card-context-bottom"><div id="card-assignment" class="card-assignment"></div><label class="mode-toggle"><input id="card-mode" type="checkbox"><span>Auto</span></label></div><p id="card-transition-note" class="card-transition-note" hidden></p></section>
+          <section id="card-context" class="card-context" hidden><div class="card-context-top"><button id="back-board" class="text-button" type="button"><svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M16 10H4M9 5l-5 5 5 5"/></svg> Board</button><div class="card-context-actions"><label class="sr-only" for="card-lane-move">Move card</label><select id="card-lane-move" aria-label="Move selected card"></select><button id="edit-card" class="button quiet" type="button">Edit card</button></div></div><div class="card-context-bottom"><div id="card-assignment" class="card-assignment"></div><label class="mode-toggle"><input id="card-mode" type="checkbox"><span>Auto</span></label></div><div id="card-retry" class="retry-banner"></div><p id="card-transition-note" class="card-transition-note" hidden></p></section>
           <section id="history-context" class="history-context" hidden aria-label="Original session metadata"></section>
           <section id="intake" class="intake">
             <form id="idea-form" class="idea-composer">
@@ -88,6 +90,7 @@
       <section id="machines-view" hidden aria-label="Machines and account usage">
         <div class="machines-intro"><div><h2>Machine registry</h2><p>Enrollment, dispatch permissions and account observations.</p></div><button id="show-enroll" class="button primary" type="button">Add machine <span aria-hidden="true"><svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg></span></button></div>
         <button id="manage-access" class="text-button manage-access" type="button">Manage passkeys &amp; browser sessions <span aria-hidden="true"><svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16 16 4M5 4h11v11"/></svg></span></button>
+        <section id="execution-defaults" class="management-panel workspace-settings" aria-label="Workspace agent defaults"><p class="loading">Loading workspace defaults…</p></section>
         <section id="enroll-panel" class="enroll-panel" hidden aria-labelledby="enroll-title"><h3 id="enroll-title">Enroll a machine</h3><form id="enroll-form"><div class="enroll-fields"><div><label for="node-id">Worker ID</label><input id="node-id" name="id" required pattern="[A-Za-z0-9._-]+" maxlength="80" placeholder="ubuntu-worker" autocomplete="off"></div><div><label for="node-machine">Machine name</label><input id="node-machine" name="machine" required maxlength="80" pattern="[A-Za-z0-9._-]+" placeholder="ubuntu-controller" autocomplete="off"></div></div><fieldset><legend>Allowed projects</legend><div id="node-projects"></div></fieldset><div class="enroll-controls"><button id="submit-node" class="button primary" type="submit">Create enrollment</button><button id="close-enroll" class="button quiet" type="button">Close</button></div></form><div id="enrollment-result" class="enrollment-result" role="status" hidden></div></section>
         <div class="management-grid"><section class="management-panel"><h3>Machines <span id="node-count" class="count"></span></h3><div id="nodes"><p class="loading">Loading machine registry…</p></div></section><div><section class="management-panel"><h3>Account usage</h3><p class="panel-footnote">Limits are shown only when reported by the provider. Job token counts do not indicate your remaining account allowance.</p><div id="usage-accounts"><p class="loading">Loading account observations…</p></div></section><section class="management-panel usage-totals"><h3>Recorded job usage</h3><div id="usage-totals"></div></section></div></div>
       </section>
