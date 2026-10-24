@@ -31,6 +31,11 @@ def interactive_job(job: dict) -> bool:
     return job.get("stage") == "answer" and job.get("evidence_only") is True
 
 
+def after_completion(job: dict) -> bool:
+    """Questions and environment deploys may run on a finished task."""
+    return job.get("stage") == "answer" or bool(job.get("environment"))
+
+
 class Conflict(ValueError):
     pass
 
@@ -456,7 +461,8 @@ class Controller(Management):
                 continue
             if job.get("harness") and job["harness"] not in harnesses:
                 continue
-            if job["stage"] == "deploy" and p.get("deploy_worker") and w["id"] != p["deploy_worker"]:
+            deploy_worker = p.get("environments", {}).get(job["environment"], {}).get("deploy_worker") if job.get("environment") else p.get("deploy_worker")
+            if job["stage"] == "deploy" and deploy_worker and w["id"] != deploy_worker:
                 continue
             if w.get("interactive_lane"):
                 # Questions get their own slot so they never wait behind implementation work.
@@ -646,7 +652,7 @@ class Controller(Management):
                 if (lane == "interactive") != (interactive_job(job) and bool(caller.get("interactive_lane"))):
                     continue
                 run = self.store.get("runs", job["run_id"])
-                if run["status"] in TERMINAL and job["stage"] != "answer":
+                if run["status"] in TERMINAL and not after_completion(job):
                     continue
                 if max(job.get("recovery_not_before", 0), job.get("publication_not_before", 0)) > time.time():
                     continue
@@ -706,7 +712,7 @@ class Controller(Management):
         with self.lock, self.store.transaction():
             job = self.store.get("jobs", proposed["id"])
             run = self.store.get("runs", job["run_id"])
-            if job["status"] != "queued" or self.store.setting("paused", False) or (run["status"] in TERMINAL and job["stage"] != "answer"):
+            if job["status"] != "queued" or self.store.setting("paused", False) or (run["status"] in TERMINAL and not after_completion(job)):
                 return {"job": None}
             if recommendation_id and job.get("routing_pending", {}).get("id") != recommendation_id:
                 return {"job": None}
@@ -786,6 +792,11 @@ class Controller(Management):
                                           if k in {"test_commands", "deploy_commands", "health_url", "auto_deploy", "authorization", "base_ref", "repo_url", "health_commit_field", "merge_commands", "auto_merge", "merge_enabled", "github_repo", "merge_policy", "auto_install_dependencies"}}
             if self.config.get("projects", {}).get(run["project"], {}).get("managed"):
                 claimed["project_config"].setdefault("auto_install_dependencies", True)
+            if job.get("environment"):
+                from .environments import settings as environment_settings
+                values = environment_settings(self.project(run["project"]), job["environment"])
+                claimed["project_config"].update({key: values[key] for key in ("deploy_commands", "health_url", "health_commit_field", "auto_deploy")},
+                                                 environment=job["environment"])
             if job.get("evidence_only"):
                 claimed.update(project_config={}, context=[])
                 return {"job": claimed}
@@ -836,6 +847,11 @@ class Controller(Management):
                 if run.get("kind") == "brainstorm" and job["stage"] == "brainstorm":
                     from .brainstorm import get_brainstorms
                     get_brainstorms(self).failure(run, job)
+                    self.store.event("job.lease_expired", {"job_id": job["id"], "worker_id": expired_worker}, run["id"])
+                    continue
+                if job.get("environment"):
+                    from .environments import failed as deploy_failed
+                    deploy_failed(self, run, job, lost=True)
                     self.store.event("job.lease_expired", {"job_id": job["id"], "worker_id": expired_worker}, run["id"])
                     continue
                 if self._recover_failure(run, job):
@@ -895,6 +911,9 @@ class Controller(Management):
         if job["stage"] not in {"test", "deploy", "merge"} or not result["ok"]:
             return
         p = self.project(job["project"])
+        if job.get("environment"):
+            from .environments import settings as environment_settings
+            p = {**p, **environment_settings(p, job["environment"])}
         leased = job.get("publication_lease_context") if job["stage"] == "merge" else None
         if leased:
             p = {**p, "github_repo": leased["repo"], "merge_commands": leased["merge_commands"],
@@ -1233,7 +1252,7 @@ class Controller(Management):
             self.store.event("job.publication_pending" if publication_pending else "job." + job["status"], {"job_id": job["id"], "stage": job["stage"],
                            "summary": result["summary"][:4000], "usage": result.get("usage", {}),
                            "session_id": result.get("session_id"), "harness": job.get("harness"), "attempt": job["attempt"]}, run["id"])
-            if run["status"] in TERMINAL and job["stage"] != "answer":
+            if run["status"] in TERMINAL and not after_completion(job):
                 return {"ok": True}
             if publication_pending:
                 self._publication_wait(run, job)
@@ -1287,6 +1306,10 @@ class Controller(Management):
         if job["stage"] == "answer":
             self._answer_message(run, job, job["result"]["summary"], "answered",
                                  source="agent_evidence" if job.get("evidence_only") else "agent")
+            return
+        if job.get("environment"):
+            from .environments import finished as deploy_finished
+            deploy_finished(self, run, job)
             return
         if run.get("execution_mode") == "lane":
             from .board import advance_lane
@@ -1759,6 +1782,10 @@ class Controller(Management):
             self.store.put("runs", run)
 
     def _failure(self, run: dict, job: dict):
+        if job.get("environment"):
+            from .environments import failed as deploy_failed
+            deploy_failed(self, run, job)
+            return
         if job.get("brainstorm_followup_id"):
             failure = job.get("result", {}).get("data", {}).get("failure", {})
             if failure.get("category") in {"authentication", "quota", "model", "network", "sandbox", "runtime"} and job["attempt"] < job["max_attempts"]:
@@ -2463,6 +2490,18 @@ class Controller(Management):
             if run.get("kind") == "session_history":
                 from .session_history import enqueue_question
                 return enqueue_question(self, run, question, receipt_key, digest)
+            from .environments import deploy_intent, request as deploy_request
+            environment = deploy_intent(text) if run.get("kind") not in {"brainstorm", "session_history"} else None
+            if environment:
+                context = action_context or {}
+                if context.get("deploy") is not True and not context.get("owner"):
+                    raise PermissionError("This caller is not authorized to request deployments")
+                result = deploy_request(self, run, environment, actor=context.get("actor", "operator"), owner=context.get("owner") is True)
+                result["message"]["in_reply_to"] = question["id"]
+                self.store.put("messages", result["message"])
+                if receipt_key:
+                    self.store.set_setting(receipt_key, {"digest": digest, "message": result["message"]})
+                return result
             from .live import is_progress_question, live_activity, run_status_text
             active = run["status"] not in TERMINAL or any(j["status"] == "running" and j["stage"] != "answer" for j in self.store.all("jobs", run_id))
             if is_progress_question(text) and run.get("kind") != "brainstorm" and (active or text.strip().lower().rstrip("?!.") != "status"):

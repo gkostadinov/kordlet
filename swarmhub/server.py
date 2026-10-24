@@ -599,6 +599,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self._reply(200, c.deregister_node(route[1], actor))
             if route[:1] in (["live"], ["stream"], ["ask"]) or route[:1] == ["jobs"] or (len(route) == 3 and route[0] == "runs" and route[2] == "transcript"):
                 return self._live_route(c, method, route, parse_qs(parsed.query), role, worker)
+            if method == "POST" and len(route) == 4 and route[0] == "runs" and route[2] == "approvals":
+                if role != "admin":
+                    raise PermissionError("Only the owner can approve deployments")
+                from .environments import decide
+                return self._reply(200, decide(c, route[1], route[3], self._body(), actor="operator"))
             if route == ["usage"] and method == "GET":
                 if role == "brain":
                     self._brain_scope(worker, "usage:read")
@@ -683,7 +688,8 @@ class Handler(BaseHTTPRequestHandler):
                         scopes = self.server.brain_tokens[worker].get("scopes", []) if role == "brain" else []
                         context = {"task": role == "admin" or "runs:create" in scopes,
                                    "merge": role == "admin" or "cards:merge" in scopes,
-                                   "deploy": role == "admin" or "runs:deploy" in scopes}
+                                   "deploy": role == "admin" or "runs:deploy" in scopes,
+                                   "owner": role == "admin", "actor": "brain:" + worker if role == "brain" else "operator"}
                         return self._reply(200, c.message(route[1], body, action_context=context))
                     if route[2] == "cancel":
                         if role != "admin":

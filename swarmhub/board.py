@@ -240,6 +240,8 @@ class BoardManager:
         card.update(lane="done", completion=evidence, requested_lane=None)
         self._put(card)
         self.c.store.event("card.completed", {"card_id": card["id"], **evidence}, run["id"])
+        from .environments import after_completion
+        after_completion(self.c, run)
 
     def _verify(self, run, card):
         reason = self._completion_reason(card, run)

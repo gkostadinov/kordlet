@@ -85,6 +85,10 @@ def clean_entries(entries, worker_id=None) -> list[dict]:
             entry["steer_id"] = raw["steer_id"][:120]
         if isinstance(raw.get("mode"), str):
             entry["mode"] = raw["mode"][:16]
+        if isinstance(raw.get("session_id"), str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", raw["session_id"]):
+            entry["session_id"] = raw["session_id"]
+        if isinstance(raw.get("url"), str) and re.fullmatch(r"https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?", raw["url"][:500]):
+            entry["url"] = raw["url"][:500]
         cleaned[entry_id] = entry
     return list(cleaned.values())
 
@@ -243,9 +247,24 @@ def job_view(c, job, *, run=None, card=None, workers=None, counts=True) -> dict:
             "evidence_only": bool(job.get("evidence_only"))}
     if not view["session_id"]:
         view["session_id"] = next((e.get("session_id") for e in reversed(tail) if e.get("session_id")), None)
+    view["links"] = session_links(job, view["session_id"], next((e["url"] for e in reversed(tail) if e.get("url")), None))
     if counts:
         view["counts"] = c.store.transcript_counts(job["id"])
     return view
+
+
+def session_links(job, session_id, remote_url=None) -> dict:
+    """Ways to open a worker's provider session outside the hub (apps resolve sessions on the worker's own machine)."""
+    links = {"machine": job.get("machine")}
+    if remote_url:
+        links["remote_url"] = remote_url  # Claude Remote Control: claude.ai/code and the Claude apps on any device
+    if not session_id or job.get("evidence_only") or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", session_id):
+        return links
+    if job.get("harness") == "claude":
+        links.update(app_url="claude://resume?session=" + session_id, resume_command="claude --resume " + session_id)
+    elif job.get("harness") == "codex":
+        links.update(app_url="codex://threads/" + session_id, resume_command="codex resume " + session_id)
+    return links
 
 
 def live(c) -> dict:
