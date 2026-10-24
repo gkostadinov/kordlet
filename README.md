@@ -41,6 +41,10 @@ In **Edit project → Verification commands**, enter one executable and its argu
 
 Managed projects collect PNG screenshots and JSON receipts written directly into the job’s private `KORDLET_EVIDENCE_DIR`. Collection stays bounded to that directory; the project editor cannot supply filesystem paths or custom evidence patterns.
 
+The result chat supports questions and executable follow-ups. **Chat** recognizes the exact commands `merge`, `merge results` and `merge this`; **New task** starts linked work from the verified result. Explicit questions remain read-only. Action messages retain their request identity and link to the resulting task, including after a lost response. Imported session history remains question-only.
+
+In Add/Edit project, **Finish after → Merge into task branch** enables automatic PR merging after trusted tests and independent review. The selected publisher must be privately enrolled for that exact repository, branch and publication policy. The task's destination branch is shown separately from its source checkpoint. **Verified only · not merged** means no publication happened; **Merged into …** requires an actual GitHub merge receipt. A follow-up targeting an advanced branch applies only the verified change to its current base, then verifies the integrated result before merging. [Publication setup and guarantees](docs/github-publication.md).
+
 ## Automatic dependency setup
 
 Managed projects enable declared dependency setup by default before implementation and trusted tests. Installation stays inside each isolated job worktree and must be allowed by both project and worker enrollment. The project API’s `auto_install_dependencies` setting controls this behavior; manually enrolled projects need the matching private worker setting.

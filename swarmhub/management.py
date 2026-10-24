@@ -15,6 +15,42 @@ from .config import redact
 from .store import now
 
 
+def publication_scopes(value):
+    """Public authorization metadata only; private commands never cross this boundary."""
+    from .github_api import branch_name
+    from .projects import normalize_repo
+    if not isinstance(value, list) or len(value) > 32:
+        raise ValueError("Invalid publication scopes")
+    clean, seen = [], set()
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {"repo", "branches", "policy"}:
+            raise ValueError("Publication scopes accept only repository, branches and policy")
+        repo = item["repo"]
+        if not isinstance(repo, str) or normalize_repo(repo) != repo or len(repo) > 201:
+            raise ValueError("Invalid publication repository")
+        repo = repo.casefold()
+        branches = item["branches"]
+        if (repo in seen or not isinstance(item["policy"], str) or item["policy"] not in {"pull_request", "protected_pr"}
+                or not isinstance(branches, list) or not 1 <= len(branches) <= 100):
+            raise ValueError("Invalid publication scope")
+        branches = list(dict.fromkeys(branch_name(branch) for branch in branches))
+        clean.append({"repo": repo, "branches": branches, "policy": item["policy"]})
+        seen.add(repo)
+    return clean
+
+
+def publication_scope(worker, repo, policy=None):
+    """Return the exact repository's private enrollment, never a global capability."""
+    if "github-pr-merge-v1" not in worker.get("capabilities", []):
+        return None
+    try:
+        scopes = publication_scopes(worker.get("publication_scopes", []))
+    except (ValueError, TypeError):
+        return None
+    return next((item for item in scopes if item["repo"] == str(repo).casefold()
+                 and (policy is None or item["policy"] == policy)), None)
+
+
 class Management:
     def nodes(self) -> dict:
         with self.lock, self.store.transaction():
@@ -30,6 +66,7 @@ class Management:
                     "status": "revoked" if n.get("revoked") else "disabled" if n.get("enabled") is False else "enabled" if w else "pending",
                     "enabled": n.get("enabled", True) and not n.get("revoked", False),
                     "online": time.time() - w.get("last_seen", 0) < 45,
+                    "publication_scopes": publication_scopes(w.get("publication_scopes", [])),
                     "last_seen": w.get("last_seen"), "harnesses": w.get("harnesses", []),
                     "projects": w.get("projects", n.get("projects", self.config.get("worker_projects", {}).get(node_id, []))),
                     "active_jobs": sum(j["status"] == "running" and j["worker_id"] == node_id for j in jobs),

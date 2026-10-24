@@ -15,6 +15,31 @@ It never exports a GitHub token to the controller. Read-only branch protection
 inspection requires the appropriate repository access. Missing access blocks
 publication; it does not bypass protection.
 
+Owner-managed projects can select **Merge into task branch** in Add/Edit project.
+This is an explicit publication policy change; the existing task's completion
+receipt stays unchanged. New tasks automatically verify and merge into their
+selected destination. Existing verified results can be published with the chat
+command **merge results** or the available merge shortcut. The controller creates
+a linked integration task on the current destination base, applies the prior
+verified base-to-head delta, and runs fresh checks and independent review.
+
+Each publisher needs a private local enrollment under
+`managed_projects.publication` keyed by the exact GitHub repository. Its value
+contains `branches`, `policy` (`pull_request` or `protected_pr`), and the fixed
+local adapter `command` argv. Use `@python` plus the absolute installed
+`scripts/merge_github_pr.py` path; keep this configuration outside source. The
+controller receives only sanitized repository/branch/policy scopes, never those
+paths or commands. It cannot use a publisher's generic capability to authorize
+another repository or branch.
+
+`pull_request` follows the repository's existing PR rules, including an
+unprotected branch when the owner explicitly enrolls it. Its fixed local command
+includes `--allow-unprotected`. This never changes protection settings, invokes
+an admin bypass, overwrites an existing source ref, or force-updates the target.
+`protected_pr` retains the stricter classic-protection requirements below.
+Both modes require the destination to equal the freshly implemented/tested base,
+and independently verify the actual PR head and destination after merging.
+
 The adapter checks:
 
 - Clean tracked source and HEAD equal the verified commit.

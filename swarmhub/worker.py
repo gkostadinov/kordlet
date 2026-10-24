@@ -313,6 +313,24 @@ class Worker:
                 for harness, settings in self.harnesses.items()}
 
     def _advertise(self):
+        from .management import publication_scopes
+        scopes = []
+        private = self.managed_projects.options.get("publication", {})
+        if self.managed_projects.enabled and isinstance(private, dict) and len(private) <= 32:
+            for repo, enrollment in private.items():
+                try:
+                    if not isinstance(enrollment, dict):
+                        raise ValueError("Invalid publication enrollment")
+                    # The executable remains exclusively in the private adapter registry.
+                    commands([enrollment.get("command")])
+                    scopes.extend(publication_scopes([{"repo": repo, "branches": enrollment.get("branches"),
+                                                       "policy": enrollment.get("policy")}]))
+                except (ValueError, TypeError):
+                    LOG.warning("Invalid private publication enrollment; not advertising its scope")
+        try:
+            scopes = publication_scopes(scopes)
+        except ValueError:
+            scopes = []
         available = []
         for harness, settings in self.harnesses.items():
             if settings.get("enabled", True) is False:
@@ -330,8 +348,10 @@ class Worker:
             "private_history_node": self.private_history_node,
             "evidence_harnesses": [h for h in available if self.evidence_answers and evidence_supported(h, self.harnesses[h])],
             "project_enrollment": self.managed_projects.observations(),
+            "publication_scopes": scopes,
             "projects": [name for name, project in self.projects.items() if not project.get("hub_resource") or self._hub_ready], "capacity": 1,
-            "capabilities": ["git-bundle-v1", "trusted-commands-v1", "hub-ready" if self._hub_ready else "hub-unavailable" if self.config.get("hub") else "hub-not-configured"]})
+            "capabilities": ["git-bundle-v1", "trusted-commands-v1", "hub-ready" if self._hub_ready else "hub-unavailable" if self.config.get("hub") else "hub-not-configured"]
+                + (["github-pr-merge-v1"] if scopes else [])})
 
     def register(self):
         result = self._advertise()
@@ -531,6 +551,54 @@ class Worker:
                               "head": head, "base_commit": base}
         return evidence
 
+    def _apply_integration(self, job, cwd):
+        """Apply a verified parent's delta, never its old branch history."""
+        integration = job.get("workspace", {}).get("integration")
+        if integration is None:
+            return None
+        if job["stage"] != "implement" or not isinstance(integration, dict):
+            raise WorkerError("Integration is only available to implementation", category="integrity", reason="source_mismatch")
+        base, head = _revision(integration.get("base_commit")), _revision(integration.get("head"))
+        reference = integration.get("bundle")
+        if head == base and reference is None:
+            return {"source_base_commit": base, "source_head": head, "applied": True, "conflicts": []}
+        if (not isinstance(reference, dict) or reference.get("base_commit") != base or reference.get("head") != head
+                or not isinstance(reference.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", reference["sha256"])):
+            raise WorkerError("Invalid integration source", category="integrity", reason="source_mismatch")
+        artifact = identifier(reference.get("id"), "integration artifact")
+        response = self._request("/api/v1/artifacts/" + artifact)
+        if any(response.get(key) != value for key, value in (("id", artifact), ("run_id", job["run_id"]),
+                ("project", job["project"]), ("sha256", reference["sha256"]), ("suffix", ".bundle"))):
+            raise WorkerError("Integration source identity differs", category="integrity", reason="reference_mismatch")
+        try:
+            raw = base64.b64decode(response.get("data", ""), validate=True)
+        except (ValueError, TypeError):
+            raise WorkerError("Invalid integration bundle", category="integrity", reason="artifact_invalid") from None
+        if not 1 <= len(raw) <= MAX_BUNDLE or hashlib.sha256(raw).hexdigest() != reference["sha256"]:
+            raise WorkerError("Integration checksum differs", category="integrity", reason="checksum_mismatch")
+        directory = self.state / "integration-inputs" / self._attempt_name(job)
+        if directory.is_symlink() or directory.parent.is_symlink():
+            raise WorkerError("Integration input directory redirects", category="integrity", reason="artifact_invalid")
+        directory.mkdir(parents=True, exist_ok=False, mode=0o700)
+        bundle = directory / "source.bundle"
+        bundle.write_bytes(raw); bundle.chmod(0o600)
+        self._git(cwd, "bundle", "verify", str(bundle))
+        listed = self._git(cwd, "bundle", "list-heads", str(bundle)).stdout.splitlines()
+        if not any(line.split(" ", 1)[0] == head for line in listed):
+            raise WorkerError("Integration bundle head differs", category="integrity", reason="source_mismatch")
+        self._git(cwd, "fetch", "--no-tags", str(bundle), head)
+        if self._git(cwd, "merge-base", "--is-ancestor", base, head, check=False).returncode:
+            raise WorkerError("Integration source has unrelated history", category="integrity", reason="source_mismatch")
+        patch = directory / "verified-change.patch"
+        self._git(cwd, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--output=" + str(patch), base, head)
+        if not patch.is_file() or patch.is_symlink() or patch.stat().st_size > MAX_BUNDLE:
+            raise WorkerError("Integration patch exceeds limit", category="integrity", reason="artifact_invalid")
+        patch.chmod(0o600)
+        applied = self._git(cwd, "apply", "--3way", "--index", str(patch), check=False)
+        conflicts = self._git(cwd, "diff", "--name-only", "--diff-filter=U").stdout.splitlines()
+        return {"source_base_commit": base, "source_head": head, "applied": applied.returncode == 0,
+                "conflicts": conflicts[:100], "patch_path": str(patch)}
+
     def _expand_command(self, logical, local):
         """Resolve only an exact enrolled command; model text supplies no argv."""
         commands([logical])
@@ -637,8 +705,8 @@ class Worker:
             target = job.get("target_branch")
             if "never" in {local.get("merge_policy"), remote.get("merge_policy")}:
                 raise WorkerError("This project's isolation policy forbids merging")
-            protected = "protected_pr" in {local.get("merge_policy"), remote.get("merge_policy")}
-            if protected and (local.get("merge_policy") != "protected_pr" or remote.get("merge_policy") != "protected_pr"
+            protected = bool({"protected_pr", "pull_request"} & {local.get("merge_policy"), remote.get("merge_policy")})
+            if protected and (local.get("merge_policy") != remote.get("merge_policy")
                               or not local.get("github_repo") or local.get("github_repo") != remote.get("github_repo")):
                 raise WorkerError("Protected PR policy and repository must match both enrollments")
             if (not (local.get("merge_enabled") or local.get("auto_merge")) or not (remote.get("merge_enabled") or remote.get("auto_merge"))
@@ -688,7 +756,7 @@ class Worker:
             merged = json.loads(proof.read_text())
             if merged.get("merged") is not True or merged.get("target_branch") != job["target_branch"] or merged.get("head") != job.get("workspace", {}).get("expected_commit"):
                 raise WorkerError("Merge receipt does not match exact verified source and destination")
-            if local.get("merge_policy") == "protected_pr":
+            if local.get("merge_policy") in {"protected_pr", "pull_request"}:
                 # A helper receipt alone cannot prove a remote merge. Re-read the
                 # PR with the worker's own read credential, outside controller locks.
                 verified = GitHubAPI(local).merged_pull_request(merged.get("pr_number"), job["target_branch"], job["workspace"]["expected_commit"])
@@ -744,6 +812,8 @@ class Worker:
                    KORDLET_BASE_COMMIT=str(job.get("workspace", {}).get("base_commit") or ""),
                    KORDLET_TARGET_BRANCH=str(job.get("target_branch") or ""),
                    KORDLET_GITHUB_REPO=str(local.get("github_repo") or ""))
+        if job["stage"] == "merge":
+            env["KORDLET_TASK_TITLE"] = redact(str(job.get("publication_title", "Kordlet implementation")), self._secrets)[:180]
         return env
 
     def _gather_evidence(self, job, local):
@@ -935,6 +1005,7 @@ class Worker:
                 if git_marker.is_symlink() or not git_marker.is_file() or git_marker.stat().st_size > 8192:
                     raise WorkerError("Job must use its worker-created Git worktree metadata", reason="reference_mismatch", category="integrity")
                 expected_marker = git_marker.read_bytes()
+                integration = self._apply_integration(job, cwd)
                 emit("workspace.ready", {"base_commit": base})
                 runtime = self._prepare_runtime(job, cwd, local, cancelled)
                 if runtime and not runtime.ready:
@@ -959,6 +1030,11 @@ class Worker:
                         "Finish or cancel any background processes you started before the final response; use bounded waits. "
                         "The controller runs trusted tests and deployment separately.\n"
                         "Stage: " + job["stage"] + "\nRun base: " + base + "\n\n")
+                    if integration:
+                        preamble += ("Verified prior change integration: " + json.dumps(integration) +
+                            "\nOnly this prior base-to-head delta belongs in the current branch. Preserve newer destination work. "
+                            "If the patch needs resolution, inspect its private patch file and resolve the requested change; "
+                            "do not merge the prior branch's history. Resolve all Git conflicts before finishing.\n")
                     dependency_receipt = self._prepare_dependencies(job, cwd, local, cancelled, emit) if job["stage"] == "implement" else None
                     if job["stage"] == "implement" and local.get("evidence_globs"):
                         # Export only operational metadata, never deployment env.

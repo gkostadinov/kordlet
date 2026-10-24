@@ -44,6 +44,26 @@ class ManagedWorkerProjectsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.manager._local({**self.entry, **changed})
 
+    def test_controller_publication_needs_matching_private_repository_branch_and_policy(self):
+        entry = {**self.entry, 'completion_action': 'merge', 'merge_enabled': True, 'merge_policy': 'pull_request',
+                 'merge_commands': [['@adapter:github-merge']], 'merge_branches': ['main'],
+                 'command_adapters': {'github-merge': ['untrusted-command']}}
+        unavailable = self.manager._local(entry)
+        self.assertEqual(unavailable['merge_policy'], 'never')
+        self.assertFalse(unavailable.get('merge_enabled', False))
+        self.assertEqual(unavailable['merge_commands'], [])
+        self.manager.options['publication'] = {'OWNER/Demo': {'branches': ['main'], 'policy': 'pull_request',
+                                                             'command': ['/trusted/private-publisher']}}
+        enrolled = self.manager._local(entry)
+        self.assertTrue(enrolled['merge_enabled'])
+        self.assertEqual(enrolled['merge_branches'], ['main'])
+        self.assertEqual(enrolled['merge_commands'], [['@adapter:github-merge']])
+        self.assertEqual(enrolled['command_adapters'], {'github-merge': ['/trusted/private-publisher']})
+        mismatched = self.manager._local({**entry, 'merge_policy': 'protected_pr'})
+        self.assertFalse(mismatched.get('merge_enabled', False))
+        for changed in ({'merge_commands': [['untrusted-command']]}, {'auto_deploy': True}):
+            with self.subTest(changed=changed), self.assertRaises(ValueError): self.manager._local({**entry, **changed})
+
     def test_refuses_unowned_existing_directory(self):
         target = self.manager._path(self.entry)
         target.mkdir(parents=True)

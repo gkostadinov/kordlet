@@ -248,6 +248,7 @@ export default function BoardScreen() {
         </View>
         <Icon name="chevron" size={17} color={colors.muted} />
       </Pressable>
+      {selected?.publication?.status === "needs_worker" && selected.publication.reason && <Note>{selected.publication.reason}</Note>}
       {selected?.readiness && !["ready", "fixture"].includes(selected.readiness.status) && (
         <View style={{ gap: 8 }}><Note>{selected.readiness.message}</Note>
           {selected.managed && <Button title="Project setup" variant="quiet" onPress={editProject} />}

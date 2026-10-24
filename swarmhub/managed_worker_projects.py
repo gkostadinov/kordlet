@@ -57,10 +57,14 @@ class ManagedProjects:
             raise ValueError("Invalid project manifest")
         identifier(entry.get("id"), "project")
         settings = policy(entry)
-        if not settings or entry.get("completion_action") != "verify" or entry.get("auto_deploy"):
-            raise ValueError("Managed project must use verification policy")
-        if entry.get("merge_commands") or entry.get("deploy_commands"):
-            raise ValueError("Managed project cannot publish through provisioning")
+        if not settings or entry.get("completion_action") not in {"verify", "merge"} or entry.get("auto_deploy") or entry.get("deploy_commands"):
+            raise ValueError("Managed project requires verification or separately enrolled PR publication")
+        publishing = entry.get("completion_action") == "merge"
+        if publishing and (entry.get("merge_policy") not in {"pull_request", "protected_pr"}
+                           or entry.get("merge_commands") != [["@adapter:github-merge"]]):
+            raise ValueError("Managed publication requires the fixed PR adapter")
+        if not publishing and entry.get("merge_commands"):
+            raise ValueError("Verification enrollment cannot contain publication commands")
         checks = commands(entry.get("test_commands", []))
         auto_install = entry.get("auto_install_dependencies", True)
         if not isinstance(auto_install, bool):
@@ -68,13 +72,34 @@ class ManagedProjects:
         evidence = entry.get("evidence_globs", ["*.png", "*.json"])
         if evidence != ["*.png", "*.json"]:
             raise ValueError("Managed evidence collection accepts only private PNG and JSON outputs")
-        return {"root": str(self._path(entry)), "managed": True,
+        local = {"root": str(self._path(entry)), "managed": True,
                 "github_repo": settings["github_repo"], "github_metadata": True,
                 "source_sync": dict(entry["source_sync"]), "test_commands": checks,
                 "completion_action": "verify", "auto_deploy": False, "merge_policy": "never",
                 "merge_commands": [], "deploy_commands": [], "environment": {"CI": "true"},
                 "auto_install_dependencies": auto_install, "evidence_globs": list(evidence),
                 **({"hub_resource": "kordlet:managed:{worker_id}:{project_id}"} if self.worker.config.get("hub") else {})}
+        if publishing:
+            local["completion_action"] = "merge"
+            # Controller enrollment alone cannot authorize a local publisher.
+            registry = self.options.get("publication", {})
+            private = next((value for repo, value in (registry.items() if isinstance(registry, dict) else [])
+                            if isinstance(repo, str) and isinstance(value, dict)
+                            and repo.casefold() == settings["github_repo"].casefold()), {})
+            if private:
+                branches = private.get("branches", [])
+                if (not isinstance(branches, list) or not branches or not set(branches) <= set(settings["branches"])
+                        or private.get("policy") not in {"pull_request", "protected_pr"}):
+                    raise ValueError("Invalid private publication enrollment")
+                from .github_api import branch_name
+                branches = [branch_name(branch) for branch in branches]
+                command = commands([private.get("command")])[0]
+                if private["policy"] == entry["merge_policy"]:
+                    allowed = [branch for branch in entry.get("merge_branches", []) if branch in branches]
+                    local.update(merge_enabled=bool(allowed), merge_policy=private["policy"], merge_branches=allowed,
+                                 merge_commands=[["@adapter:github-merge"]],
+                                 command_adapters={"github-merge": list(command)})
+        return local
 
     def _publish(self):
         static = {key: value for key, value in self.worker.projects.items() if not value.get("managed")}

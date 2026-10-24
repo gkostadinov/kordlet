@@ -438,9 +438,21 @@ class Handler(BaseHTTPRequestHandler):
                             raise PermissionError("Administrator credential required for explicit retry")
                         return self._reply(200, c.retry(route[1], body))
                     if route[2] == "messages":
+                        from .followups import request_kind
+                        intent = request_kind(body)
+                        project = c.get_run(route[1])["project"]
                         if role == "brain":
-                            self._brain_scope(worker, "runs:message", c.get_run(route[1])["project"])
-                        return self._reply(200, c.message(route[1], body))
+                            self._brain_scope(worker, "runs:message", project)
+                            if intent == "task":
+                                self._brain_scope(worker, "runs:create", project)
+                                self._brain_auto(worker, project)
+                            elif intent == "merge":
+                                self._brain_scope(worker, "cards:merge", project)
+                        scopes = self.server.brain_tokens[worker].get("scopes", []) if role == "brain" else []
+                        context = {"task": role == "admin" or "runs:create" in scopes,
+                                   "merge": role == "admin" or "cards:merge" in scopes,
+                                   "deploy": role == "admin" or "runs:deploy" in scopes}
+                        return self._reply(200, c.message(route[1], body, action_context=context))
                     if route[2] == "cancel":
                         if role != "admin":
                             raise PermissionError("Controller credential required")

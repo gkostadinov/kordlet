@@ -10,7 +10,7 @@ const state = {
   token: session.get('swarmhub.token') || '', epoch: 0, snapshot: null, selected: null,
   detail: null, view: 'runs', online: false, refreshing: null, managementRefresh: null,
   submitting: false, sending: false, controlling: false, cancelling: false, retrying: false, repairing: false, retryKeys: new Map(),
-  drafts: new Map(), fingerprints: new Map(), nodes: [], nodePermissions: new Map(), executionSettings: null, executionDraft: null, tab: 'work', lastSync: null,
+  drafts: new Map(), messageKeys: new Map(), messageModes: new Map(), fingerprints: new Map(), nodes: [], nodePermissions: new Map(), executionSettings: null, executionDraft: null, tab: 'work', lastSync: null,
   authenticated: false, authStatus: null, signingIn: false, accessRefresh: null, passkeyAbort: null,
   projectEditing: null, projectSaving: false, projectPreviewEpoch: 0,
   cards: [], boardTotal: 0, boardHistoryTotal: 0, boardHistoryOpen: false, boardAppliedQuery: '', boardSearchTimer: null, boardSearching: false, boardVersion: 0, boardCursor: null, boardExpanded: false, boardLoadingMore: false, boardLoading: false, boardPageError: '', boardLaneLimits: {}, boardQuery: '', boardQueryProject: '', boardProject: session.get('kordlet.project') || '', boardLane: 'backlog', boardRefresh: null, card: null, cardId: null, editCard: null, branches: new Map(), moving: new Set(), dragCard: null, quickSubmitting: false, artifactURLs: new Map(), artifactRun: null
@@ -28,7 +28,7 @@ function el(tag, className, text) {
   return node;
 }
 const iconPaths = {
-  plus:'M10 4v12M4 10h12', board:'M3 4h14v12H3zM7.5 4v12M12.5 4v12', machines:'M3 3h14v10H3zM7 17h6M10 13v4',
+  plus:'M10 4v12M4 10h12', send:'M10 16V4M5 9l5-5 5 5', board:'M3 4h14v12H3zM7.5 4v12M12.5 4v12', machines:'M3 3h14v10H3zM7 17h6M10 13v4',
   pause:'M7 4v12M13 4v12', play:'m6 3 10 7-10 7z', branch:'M5 3v10a3 3 0 0 0 6 0V9a4 4 0 0 1 4-4M3 3h4M13 3h4v4',
   backlog:'M3 5h14v12H3zM3 10h4l1 2h4l1-2h4', plan:'M5 2h7l4 4v12H5zM12 2v5h4M8 11h5M8 14h3',
   implement:'m7 5-5 5 5 5M13 5l5 5-5 5M11 3 9 17', test:'M7 2h6M8 2v6L3 16v2h14v-2l-5-8V2M6 12h8',
@@ -43,6 +43,19 @@ function icon(name) {
 function statusIcon(status) { return icon(({queued:'waiting',planning:'running',succeeded:'done',completed:'done',cancelled:'skipped'})[status] || status); }
 function isHistory(value) { return value?.kind === 'session_history' || value?.origin?.source === 'session_history' || value?.status === 'imported_history'; }
 function needsProjectSetup(project) { return !!project?.history_only || !!project?.catalog || (!!project?.managed && project.readiness?.status !== 'ready'); }
+function completionText(value) {
+  if (value?.publication?.status === 'merged') return value.publication.target_branch ? 'Merged into ' + value.publication.target_branch : 'Merged';
+  const receipt = value?.completion;
+  if (receipt?.action === 'verify') return 'Verified only · not merged';
+  if (receipt?.action === 'merge') return receipt.target_branch ? 'Merged into ' + receipt.target_branch : 'Merged';
+  if (receipt?.action === 'deploy') return 'Deployed';
+  return 'Completed';
+}
+function followupKind(run = state.detail) {
+  const kind = state.messageModes.get(run?.id);
+  return kind === 'task' ? 'task' : isHistory(run) ? 'question' : 'auto';
+}
+function waitingAnswer(job) { return job.stage === 'answer' && job.status !== 'succeeded' && job.dispatch?.reason === 'automatic_recovery_waiting'; }
 function cardState(card) {
   if (isHistory(card)) return ['history', 'Imported history · unverified'];
   if (card.managed_externally) {
@@ -57,7 +70,7 @@ function cardState(card) {
   if (card.status === 'queued' || card.queued_for_auto) return ['waiting','Waiting for a worker'];
   if (card.status === 'blocked') return ['blocked','Blocked'];
   if (card.status === 'failed') return ['failed','Failed'];
-  if (card.status === 'completed') return ['completed',({verify:'Verified',merge:'Merged',deploy:'Deployed'})[card.completion?.action] || 'Completed'];
+  if (card.status === 'completed') return ['completed',completionText(card)];
   if (card.status === 'cancelled') return ['cancelled','Stopped'];
   return ['idle','Not started'];
 }
@@ -115,7 +128,10 @@ function connection(ok, text) {
 function syncControls() {
   $('pause').disabled = !state.online || state.controlling;
   $('submit-idea').disabled = !state.online || state.submitting || !$('project').value || !$('brain').value;
-  $('submit-message').disabled = !state.online || state.sending || !state.detail;
+  $('submit-message').disabled = !state.online || state.sending || !state.detail || (followupKind() === 'task' && state.detail.followup_actions?.task?.available !== true);
+  $('followup-mode-chat').disabled = !state.online || state.sending || !state.detail;
+  $('followup-mode-task').disabled = !state.online || state.sending || state.detail?.followup_actions?.task?.available !== true;
+  for (const button of document.querySelectorAll('[data-merge-followup]')) button.disabled = !state.online || state.sending || state.detail?.followup_actions?.merge?.available !== true;
   for (const button of document.querySelectorAll('[data-message]')) button.disabled = !state.online || state.sending || !state.detail;
   $('retry-run').hidden = true;
   for (const button of document.querySelectorAll('[data-retry-job], [data-recovery-action]')) { button.disabled = !state.online || state.retrying || state.repairing; }
@@ -349,14 +365,14 @@ function renderProjects() {
 }
 function projectNote() {
   const p = selectedProject();
-  $('project-note').textContent = !p ? 'Select an enrolled project.' : p.auto_deploy ? 'Policy: trusted tests + review required before automatic deployment.' : 'Policy: trusted tests + review. Automatic deployment off.';
+  $('project-note').textContent = !p ? 'Select an enrolled project.' : p.auto_deploy ? 'Trusted tests and independent review precede merge and deployment.' : p.publication?.mode === 'auto_merge' ? 'After trusted tests and independent review, merge into this task’s selected branch.' : p.completion_action === 'verify' ? 'Verification only. Stops after trusted tests and independent review; no merge is requested.' : 'Trusted tests and independent review precede this project’s configured completion action.';
   if (!state.selected) renderProjectFacts(p);
 }
 function renderProjectFacts(p) {
   const container = $('project-facts');
   if (!p) { container.replaceChildren(el('p', 'empty', 'Project settings define which agents can work and when deployment is allowed.')); return; }
   if (p.history_only || p.catalog) { container.replaceChildren(el('p', 'field-note', p.readiness?.message || 'History is ready. Connect a repository and verification checks before starting work.')); return; }
-  const facts = [['Project', p.name || p.id], ['Agents', p.allowed_harnesses?.map(harnessName).join(' / ') || 'Project default'], ['Deployment', p.auto_deploy ? 'Automatic after review' : 'Not configured']];
+  const facts = [['Project', p.name || p.id], ['Agents', p.allowed_harnesses?.map(harnessName).join(' / ') || 'Project default'], ['Completion', p.publication?.mode === 'auto_merge' ? 'Auto-merge into task branch' : p.completion_action === 'verify' ? 'Verify only' : 'Project policy'], ['Deployment', p.auto_deploy ? 'Automatic after review' : 'Not configured']];
   if (typeof p.health_check_configured === 'boolean') facts.push(['Health check', p.health_check_configured ? 'Configured' : 'Not configured']);
   const list = el('dl');
   for (const [label, value] of facts) { const row = el('div', 'fact'); row.append(el('dt', '', label), el('dd', '', value)); list.append(row); }
@@ -379,7 +395,8 @@ function renderRuns() {
     const symbol = el('span', 'run-marker', isHistory(run) ? '↗' : symbols[run.status] || '○'); symbol.setAttribute('aria-hidden', 'true');
     title.append(symbol, el('strong', '', short(run.idea || run.title || run.id)));
     const meta = el('small');
-    meta.append(el('span', '', findProject(run.project)?.name || run.project), el('span', '', isHistory(run) ? 'Session history' : human(run.status)));
+    const outcome = isHistory(run) ? 'Session history' : run.publication?.status === 'merged' ? 'Merged' : run.status === 'completed' ? ({verify:'Verified only',merge:'Merged',deploy:'Deployed'}[run.completion?.action] || 'Completed') : human(run.status);
+    meta.append(el('span', '', findProject(run.project)?.name || run.project), el('span', '', outcome));
     button.append(title, meta);
     button.addEventListener('click', () => navigateRun(run.id));
     content.push(button);
@@ -457,6 +474,66 @@ function message(role, body, at, evidence, key) {
   if (evidence) item.append(details(evidence, 'Recorded evidence', key));
   return item;
 }
+function actionReceipt(action) {
+  const box = el('div', 'followup-receipt');
+  if (!action || !['task','merge'].includes(action.kind)) return box;
+  const labels = {accepted:'Request accepted',queued:'Request queued',running:'Request in progress',blocked:'Request blocked',failed:'Request failed',completed:'Request completed'};
+  const label = Object.hasOwn(labels, action.status) ? labels[action.status] : 'Request recorded';
+  box.classList.toggle('blocked', ['blocked','failed'].includes(action.status));
+  box.append(el('strong', '', (action.kind === 'merge' ? 'Merge' : 'Follow-up task') + ' · ' + label));
+  if (action.reason) box.append(el('p', '', action.reason));
+  const facts = [];
+  if (/^[a-f0-9]{40}$/.test(action.source_head || '')) facts.push('Source ' + action.source_head.slice(0, 8));
+  if (action.target_branch) facts.push('Target: ' + action.target_branch);
+  if (facts.length) box.append(el('p', 'followup-facts', facts.join(' · ')));
+  const id = action.card_id || action.run_id;
+  if (typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(id)) {
+    const link = el('a', 'button quiet', 'Open ' + (action.kind === 'merge' ? 'merge task' : 'follow-up task'));
+    link.href = '#' + (action.card_id ? 'card/' : 'run/') + encodeURIComponent(id); box.append(link);
+  }
+  return box;
+}
+function renderFollowupComposer(run) {
+  const history = isHistory(run), kind = followupKind(run), task = run.followup_actions?.task;
+  $('followup-mode-chat').textContent = history ? 'Ask' : 'Chat';
+  $('followup-mode-chat').setAttribute('aria-pressed', String(kind !== 'task'));
+  $('followup-mode-task').setAttribute('aria-pressed', String(kind === 'task'));
+  $('followup-mode-task').hidden = !task;
+  $('followup-mode-task').title = task?.available ? 'Start linked work using this run’s approved source and project settings' : task?.reason || 'Follow-up work is unavailable';
+  const head = task?.source_head;
+  $('followup-source').hidden = kind !== 'task' || !/^[a-f0-9]{40}$/.test(head || '');
+  $('followup-source').textContent = head ? 'From ' + head.slice(0, 8) : '';
+  $('message').placeholder = kind === 'task' ? 'Describe the next change…' : history ? 'Ask about this session…' : 'Ask a question or request a merge…';
+  $('message').setAttribute('aria-label', kind === 'task' ? 'Describe a follow-up task' : history ? 'Ask about this session' : 'Chat about this work');
+  $('submit-message').setAttribute('aria-label', kind === 'task' ? 'Start follow-up' : 'Send message');
+  $('submit-message').title = kind === 'task' ? 'Start follow-up' : 'Send message';
+  $('message-form').classList.toggle('task-mode', kind === 'task');
+  if ($('submit-message').dataset.kind !== kind) {
+    $('submit-message').replaceChildren(kind === 'task' ? document.createTextNode('Start follow-up') : icon('send'));
+    $('submit-message').dataset.kind = kind;
+  }
+  $('conversation-note').textContent = kind === 'task' ? 'Starts a linked task with this project’s settings and recorded source. Tests and review run again.' : history ? 'Questions use privately retrieved context. They do not resume the original session or change code.' : 'Questions use recorded evidence. “Merge results” requests a merge under the project’s publication rules.';
+  $('followup-availability').hidden = !task || !!task.available || !task.reason;
+  $('followup-availability').textContent = task?.reason ? 'New task: ' + task.reason : '';
+}
+function renderCompletion(run) {
+  const receipt = run.completion, box = $('completion-receipt');
+  box.hidden = isHistory(run) || run.status !== 'completed' || !['verify','merge','deploy'].includes(receipt?.action);
+  if (box.hidden) return;
+  const target = state.card?.run_id === run.id ? state.card.target_branch : run.target_branch || run.followup_actions?.merge?.target_branch;
+  if (!changed('completion-receipt', [run.id, receipt, run.publication, target, run.followup_actions?.merge])) return;
+  const title = el('strong', 'completion-title', completionText(run)), facts = el('div', 'completion-facts');
+  if (/^[a-f0-9]{40}$/.test(receipt.head || '')) facts.append(el('span', '', 'Verified source ' + receipt.head.slice(0, 8)));
+  if (run.publication?.status === 'merged' && run.publication.integrated_head !== receipt.head && /^[a-f0-9]{40}$/.test(run.publication.integrated_head || '')) facts.append(el('span', '', 'Integrated source ' + run.publication.integrated_head.slice(0, 8)));
+  if (target) facts.append(el('span', '', 'Target branch: ' + target));
+  box.replaceChildren(title, facts);
+  if (run.publication?.status === 'merged') {
+    if (/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(run.publication.run_id || '')) { const link = el('a', 'button quiet', 'View merge result'); link.href = '#run/' + encodeURIComponent(run.publication.run_id); box.append(link); }
+  } else if (run.followup_actions?.merge?.available === true) {
+    const merge = el('button', 'button quiet', 'Merge verified result'); merge.type = 'button'; merge.dataset.mergeFollowup = 'true';
+    merge.addEventListener('click', () => sendMessage('merge results', false, 'merge')); box.append(merge);
+  }
+}
 function renderMessages(run) {
   const messages = [...(run.messages || [])];
   const answerJobs = (run.jobs || []).filter((job) => job.stage === 'answer');
@@ -468,8 +545,9 @@ function renderMessages(run) {
   if (!isHistory(run) && !messages.some((item) => messageText(item).trim() === String(run.idea).trim() && item.role === 'user')) items.push(message('user', run.idea, run.created_at));
   for (const item of messages) {
     const body = messageText(item);
-    if (body) {
+    if (body || item.action) {
       const rendered = message(item.role === 'user' || item.sender === 'user' ? 'user' : 'assistant', body, item.created_at || item.at, item.evidence, 'message-' + item.id);
+      if (item.action) rendered.append(actionReceipt(item.action));
       if (item.source === 'controller_evidence') rendered.querySelector('.message-meta strong').textContent = 'Recorded evidence';
       if (item.role !== 'user' && item.job_id) { const job = answerJobs.find((candidate) => candidate.id === item.job_id); const info = job?.retry || (run.retry?.job_id === item.job_id ? run.retry : null); if (info) rendered.append(retryControl(run.id, info, job, run.recovery)); }
       items.push(rendered);
@@ -477,8 +555,8 @@ function renderMessages(run) {
   }
   for (const job of answerJobs) {
     if (job.status === 'succeeded' && job.result?.summary && !messages.some((item) => messageText(item) === job.result.summary)) items.push(message('assistant', job.result.summary, job.completed_at || run.updated_at, job.result.data, 'answer-' + job.id));
-    if (['queued', 'running'].includes(job.status)) items.push(el('div', 'pending-message', job.dispatch?.message || (job.status === 'running' ? 'An agent is reading the run’s evidence…' : 'Follow-up queued for an agent.')));
-    if (['failed', 'blocked', 'cancelled', 'lost'].includes(job.status) && !messages.some((item) => item.job_id === job.id && item.role !== 'user')) { const item = message('system', 'Follow-up ' + human(job.status) + '. ' + (job.result?.summary || job.result?.error || 'No answer was recorded.'), job.completed_at); item.append(retryControl(run.id, job.retry || (run.retry?.job_id === job.id ? run.retry : null), job, run.recovery)); items.push(item); }
+    if (['queued', 'running'].includes(job.status) || waitingAnswer(job)) items.push(el('div', 'pending-message', job.dispatch?.message || (job.status === 'running' ? 'An agent is reading the run’s evidence…' : 'Follow-up queued for an agent.')));
+    if (!waitingAnswer(job) && ['failed', 'blocked', 'cancelled', 'lost'].includes(job.status) && !messages.some((item) => item.job_id === job.id && item.role !== 'user')) { const item = message('system', 'Follow-up ' + human(job.status) + '. ' + (job.result?.summary || job.result?.error || 'No answer was recorded.'), job.completed_at); item.append(retryControl(run.id, job.retry || (run.retry?.job_id === job.id ? run.retry : null), job, run.recovery)); items.push(item); }
   }
   replacePreserving($('messages'), items);
   $('messages').dataset.run = run.id;
@@ -510,7 +588,7 @@ function stageState(run, stage) {
 }
 function renderPipeline(run) {
   if (isHistory(run)) { $('pipeline').replaceChildren(); $('sheet-pipeline').replaceChildren(); return; }
-  if (!changed('pipeline', [run.id, run.card_id, run.completion_action, run.status, run.cycle, run.jobs?.map((j) => [j.stage, j.status, j.cycle, j.result?.data?.health]), findProject(run.project)])) return;
+  if (!changed('pipeline', [run.id, run.card_id, run.completion_action, run.completion, run.publication, run.status, run.cycle, run.jobs?.map((j) => [j.stage, j.status, j.cycle, j.result?.data?.health]), findProject(run.project)])) return;
   const runStages = run.card_id ? [['plan','Plan'],['implement','Implement'],['test','Test'],['review','Review'], ...(run.completion_action === 'verify' ? [] : [['merge','Merge']]), ...(run.completion_action === 'deploy' ? [['deploy','Deploy'],['health','Health']] : [])] : stages;
   const content = [];
   for (const [stage, name] of runStages) {
@@ -526,7 +604,7 @@ function renderPipeline(run) {
   $('pipeline').replaceChildren(...content);
   $('sheet-pipeline').replaceChildren(...content.map((node) => node.cloneNode(true)));
   const active = runStages.find(([stage]) => stageState(run, stage)[0] === 'running') || runStages.find(([stage]) => stageState(run, stage)[0] === 'queued');
-  const caption = terminal.has(run.status) ? human(run.status) : active ? active[1] + ' · ' + stageState(run, active[0])[1] : human(run.status);
+  const caption = run.status === 'completed' ? completionText(run) : terminal.has(run.status) ? human(run.status) : active ? active[1] + ' · ' + stageState(run, active[0])[1] : human(run.status);
   $('mobile-progress-label').textContent = caption;
   $('mobile-progress-track').replaceChildren(...runStages.map(([stage]) => el('i', stageState(run, stage)[0])));
 }
@@ -654,17 +732,15 @@ function renderDetail() {
   $('sheet-pipeline').hidden = history;
   $('work-tab').firstChild.textContent = history ? 'Answers ' : 'Execution ';
   $('mobile-evidence').lastElementChild.textContent = history ? 'Answers' : 'Evidence';
-  $('message').placeholder = history ? 'Ask about this session…' : 'Ask about the work or the results…';
-  $('message').setAttribute('aria-label', history ? 'Ask about this session' : 'Ask a follow-up question');
-  $('conversation-note').textContent = history ? 'Questions use privately retrieved context. They do not resume the original session or change code.' : 'Follow-ups use recorded evidence and a read-only agent.';
+  renderFollowupComposer(run); renderCompletion(run);
   $('page-title').textContent = short(run.idea || run.title || run.id, 125);
   $('page-title').title = run.idea || run.title || run.id;
   $('workspace-label').textContent = p?.name || run.project;
   $('page-context').textContent = history ? 'Session questions' : 'Run';
-  $('run-status').replaceWith(Object.assign(history ? el('span', 'history-status', 'History · unverified') : run.recovery?.status !== 'recovered' && recoveryLabel(run.recovery) ? el('span', 'badge', recoveryLabel(run.recovery)) : badge(run.status), { id: 'run-status' }));
+  $('run-status').replaceWith(Object.assign(history ? el('span', 'history-status', 'History · unverified') : run.recovery?.status !== 'recovered' && recoveryLabel(run.recovery) ? el('span', 'badge', recoveryLabel(run.recovery)) : run.status === 'completed' ? el('span', 'badge completed', completionText(run)) : badge(run.status), { id: 'run-status' }));
   $('run-brain').textContent = (run.brain_harness ? harnessName(run.brain_harness) : 'Project default') + ' · lead agent';
   const firstStarted = (run.jobs || []).map((job) => job.started_at).filter(Boolean).sort()[0];
-  $('run-started').textContent = firstStarted ? 'Worker started ' + when(firstStarted, true) : 'Accepted ' + when(run.created_at, true) + ' · awaiting worker';
+  $('run-started').textContent = firstStarted ? 'Worker started ' + when(firstStarted, true) : terminal.has(run.status) ? 'Recorded ' + when(run.created_at, true) : 'Accepted ' + when(run.created_at, true) + ' · awaiting worker';
   $('copy-run-id').textContent = run.id;
   $('run-overview').hidden = history;
   const candidate = retryCandidate(run), info = run.retry || (candidate ? { available:true, job_id:candidate.id, stage:candidate.stage } : null);
@@ -699,6 +775,7 @@ function sidebar(open, focus = true) {
 function saveDraft() { if (state.selected) state.drafts.set(state.selected, $('message').value); }
 function setView(view) {
   $('run-retry').hidden = true; $('run-recovery').hidden = true;
+  $('completion-receipt').hidden = true;
   state.view = view;
   $('history-context').hidden = true;
   $('board-view').hidden = view !== 'board';
@@ -1007,7 +1084,8 @@ function renderCardContext() {
   $('edit-card').title = card.lane === 'done' ? 'Create a follow-up task for completed work.' : card.active_jobs?.length ? 'Task fields can be edited after the current stage finishes.' : 'Edit task details';
   $('card-transition-note').textContent = card.transition_blocked?.done || '';
   $('card-transition-note').hidden = !card.transition_blocked?.done;
-  $('card-assignment').textContent = card.managed_externally ? [isHistory(card) ? 'Session history' : 'External session', harnessName(card.origin?.provider || card.origin?.tool || card.assignee?.harness), card.origin?.machine].filter(Boolean).join(' · ') : [harnessName(card.assignee?.harness), card.assignee?.worker_id || 'Automatic machine', card.source_context?.branch ? 'Source: ' + card.source_context.branch + ' (frozen)' : '', card.completion_action === 'verify' ? 'Verification only' : card.target_branch ? 'Merge into: ' + card.target_branch : 'No merge target selected', card.autopilot ? 'Automatic progression' : 'Manual stages', card.started_at ? 'Agent started ' + when(card.started_at, true) : card.dispatch_at ? 'Worker dispatched ' + when(card.dispatch_at, true) : ''].filter(Boolean).join(' · ');
+  $('card-assignment').textContent = card.managed_externally ? [isHistory(card) ? 'Session history' : 'External session', harnessName(card.origin?.provider || card.origin?.tool || card.assignee?.harness), card.origin?.machine].filter(Boolean).join(' · ') : [harnessName(card.assignee?.harness), card.assignee?.worker_id || 'Automatic machine', card.source_context?.branch ? 'Source: ' + card.source_context.branch + ' (frozen)' : '', card.completion_action === 'verify' ? 'Verification only' : '', card.target_branch ? 'Target branch: ' + card.target_branch : 'No merge target selected', card.autopilot ? 'Automatic progression' : 'Manual stages', card.started_at ? 'Agent started ' + when(card.started_at, true) : card.dispatch_at ? 'Worker dispatched ' + when(card.dispatch_at, true) : ''].filter(Boolean).join(' · ');
+  if (state.detail?.id === card.run_id) renderCompletion(state.detail);
 }
 async function selectCard(id) {
   saveDraft(); state.cardId = id; state.card = null; state.selected = null; state.detail = null; setView('runs');
@@ -1108,20 +1186,28 @@ async function openBrief(card = null) {
   $('brief-sheet').append($('intake')); $('intake').hidden = false; $('brief-sheet').showModal();
   $('card-title').focus(); syncControls(); await loadBranches($('project').value);
 }
-async function sendMessage(text, fromComposer = false) {
+async function sendMessage(text, fromComposer = false, kind = fromComposer ? followupKind() : isHistory(state.detail) ? 'question' : 'auto') {
   const id = state.selected;
   if (!id || !text.trim() || state.sending || !state.online) return;
+  if (kind === 'task' && state.detail?.followup_actions?.task?.available !== true || kind === 'merge' && state.detail?.followup_actions?.merge?.available !== true) return;
   const originalDraft = $('message').value;
+  const epoch = state.epoch;
   state.sending = true; syncControls();
   try {
-    const signature = id + '\n' + text.trim();
-    if (state.messageSignature !== signature) { state.messageSignature = signature; state.messageKey = crypto.randomUUID(); }
-    const result = await api('/runs/' + encodeURIComponent(id) + '/messages', { method: 'POST', body: { text: text.trim(), idempotency_key: state.messageKey } });
-    state.messageSignature = null; state.messageKey = null;
-    if (fromComposer && state.selected === id && $('message').value === originalDraft) { $('message').value = ''; state.drafts.delete(id); }
-    notice(result.dispatch?.message || (result.job ? isHistory(state.detail) ? 'Question saved. An agent will answer from privately retrieved session context.' : 'Question saved. An agent will answer using this run’s evidence.' : ''), result.job?.status === 'blocked' ? '' : 'success');
+    const signature = JSON.stringify([id, kind, text.trim()]);
+    if (!state.messageKeys.has(signature)) state.messageKeys.set(signature, uuid());
+    const result = await api('/runs/' + encodeURIComponent(id) + '/messages', { method: 'POST', body: { text: text.trim(), kind, idempotency_key: state.messageKeys.get(signature) } });
+    if (state.epoch !== epoch) return;
+    if (!result.message || ['task','merge'].includes(kind) && result.message.action?.kind !== kind) throw new Error('The controller did not confirm this follow-up request.');
+    state.messageKeys.delete(signature);
+    if (fromComposer) {
+      if (state.drafts.get(id) === originalDraft) state.drafts.delete(id);
+      if (state.selected === id && $('message').value === originalDraft) { $('message').value = ''; state.drafts.delete(id); }
+    }
+    const action = result.message?.action || result.action;
+    notice(action ? action.reason || (action.kind === 'merge' ? 'Merge request recorded. Follow its linked task for the actual outcome.' : 'Follow-up task recorded. Open the linked task to follow its progress.') : result.dispatch?.message || (result.job ? 'Question saved. Its answer and status will appear here.' : 'Message recorded.'), action?.status === 'blocked' || result.job?.status === 'blocked' ? '' : 'success');
     await refreshAfterMutation();
-  } catch (error) { notice(error.message + ' Your draft is kept. Check the conversation before sending again.', 'error'); }
+  } catch (error) { if (state.epoch === epoch) notice(error.message + ' Your draft and request identity are kept; retrying will not duplicate this request.', 'error'); }
   finally { state.sending = false; syncControls(); }
 }
 
@@ -1150,11 +1236,19 @@ function openProjectEditor(project = null) {
   $('project-name').value = editing?.name || '';
   $('project-lead').value = editing?.planner_harness || 'codex';
   $('project-check').value = editing?.test_command || '';
+  const publication = editing?.publication?.mode || (editing ? editing.completion_action === 'verify' ? 'verify' : 'manual_merge' : 'auto_merge');
+  $('project-publication').querySelector('option[value=manual_merge]')?.remove();
+  if (publication === 'manual_merge') { const option = el('option', '', 'Manual merge · current policy'); option.value = 'manual_merge'; $('project-publication').append(option); }
+  $('project-publication').value = publication; $('project-publication').dataset.initial = publication; renderPublicationNote();
   $('project-preview').textContent = project?.history_only || project?.catalog ? 'History is ready for this project. Connect its GitHub repository and verification checks before starting new work. Saving To do cards does not start agents.' : editing ? [editing.github_repo, editing.default_branch ? 'Default branch: ' + editing.default_branch : '', editing.readiness?.message].filter(Boolean).join(' · ') : project ? 'This entry is a retained system test. Connect your repository to create a working project.' : 'Connect a repository using your machines’ existing GitHub access.';
   $('project-editor-error').textContent = '';
   projectWorkerChoices(editing);
   $('project-editor').showModal();
   (editing ? $('project-name') : $('project-repository')).focus();
+}
+function renderPublicationNote() {
+  const mode = $('project-publication').value, current = state.projectEditing?.publication;
+  $('project-publication-note').textContent = current?.mode === mode && current.status === 'needs_worker' && current.reason ? current.reason : mode === 'auto_merge' ? 'Merge into each task’s chosen branch after trusted tests and independent review. Requires an enrolled publishing worker and normal branch protections.' : mode === 'manual_merge' ? 'Keep the existing manual merge policy. Saving other settings does not change it.' : 'Stop after trusted tests and independent review. New tasks will not request a merge or deployment.';
 }
 async function previewProject() {
   if (state.projectEditing || !$('project-repository').value.trim()) return;
@@ -1175,6 +1269,7 @@ async function saveProject(event) {
   const epoch = state.epoch; state.projectPreviewEpoch += 1;
   const form = $('project-form');
   const body = { name:$('project-name').value.trim(), planner_harness:$('project-lead').value, test_command:$('project-check').value.trim(), worker_ids:[...$('project-workers').querySelectorAll('input:checked')].map((input) => input.value) };
+  if (!state.projectEditing || $('project-publication').value !== $('project-publication').dataset.initial) body.publication = {mode:$('project-publication').value};
   if (!state.projectEditing) body.github_repo = $('project-repository').value.trim();
   if (!body.name) delete body.name;
   const signature = JSON.stringify(body);
@@ -1601,7 +1696,7 @@ $('passkey-setup').addEventListener('close', () => state.passkeyAbort?.abort());
 function clearSession() {
   state.nodePermissions.clear(); state.executionSettings = null; state.executionDraft = null; $('execution-defaults').replaceChildren();
   state.retryKeys.clear(); state.retrying = false; state.repairing = false;
-  state.messageSignature = null; state.messageKey = null;
+  state.messageKeys.clear(); state.messageModes.clear();
   state.projectPreviewEpoch += 1; state.projectEditing = null; state.projectSaving = false;
   $('project-form').reset(); delete $('project-form').dataset.submission; delete $('project-form').dataset.key;
   if ($('project-editor').open) $('project-editor').close();
@@ -1612,7 +1707,7 @@ function clearSession() {
   state.drafts.clear(); state.fingerprints.clear(); session.remove('swarmhub.token');
   $('idea').value = ''; $('message').value = ''; $('quick-task').value = '';
   delete $('quick-form').dataset.submission; delete $('quick-form').dataset.key; delete $('quick-form').dataset.signature; $('run-search').value = ''; $('enrollment-result').replaceChildren();
-  for (const id of ['messages', 'jobs', 'timeline', 'nodes', 'usage-accounts', 'usage-totals', 'pipeline', 'sheet-pipeline', 'passkeys', 'auth-sessions', 'kanban-board', 'history-context', 'history-sync', 'run-recovery', 'card-recovery']) $(id).replaceChildren();
+  for (const id of ['messages', 'jobs', 'timeline', 'nodes', 'usage-accounts', 'usage-totals', 'pipeline', 'sheet-pipeline', 'passkeys', 'auth-sessions', 'kanban-board', 'history-context', 'history-sync', 'run-recovery', 'card-recovery', 'completion-receipt', 'followup-source', 'followup-availability']) $(id).replaceChildren();
   $('enrollment-result').hidden = true; $('enroll-panel').hidden = true; $('history-context').hidden = true; $('history-sync').hidden = true;
   if ($('inspector-sheet').open) $('inspector-sheet').close();
   if ($('passkey-setup').open) $('passkey-setup').close();
@@ -1645,6 +1740,7 @@ $('close-project-editor').addEventListener('click', () => { if (!state.projectSa
 $('card-autopilot').addEventListener('change', syncControls);
 $('project-repository').addEventListener('blur', previewProject);
 $('project-repository').addEventListener('input', () => { state.projectPreviewEpoch += 1; });
+$('project-publication').addEventListener('change', renderPublicationNote);
 for (const id of ['project-name', 'project-check']) $(id).addEventListener('input', () => { $(id).dataset.edited = 'true'; });
 $('project-form').addEventListener('submit', saveProject);
 for (const [id, label] of lanes) { const option = el('option', '', label); option.value = id; $('board-lane').append(option); }
@@ -1769,6 +1865,11 @@ $('idea-form').addEventListener('submit', async (event) => {
 $('idea').addEventListener('input', () => { $('brief-count').textContent = $('idea').value.length.toLocaleString() + ' characters'; });
 $('idea').addEventListener('keydown', (event) => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); if (!$('submit-idea').disabled) $('idea-form').requestSubmit(); } });
 $('message-form').addEventListener('submit', (event) => { event.preventDefault(); sendMessage($('message').value, true); });
+for (const [id, kind] of [['followup-mode-chat','auto'],['followup-mode-task','task']]) $(id).addEventListener('click', () => {
+  if (!state.detail || state.sending || kind === 'task' && state.detail.followup_actions?.task?.available !== true) return;
+  state.messageModes.set(state.detail.id, kind === 'auto' && isHistory(state.detail) ? 'question' : kind);
+  renderFollowupComposer(state.detail); syncControls(); $('message').focus();
+});
 $('message').addEventListener('input', saveDraft);
 $('message').addEventListener('keydown', (event) => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); sendMessage($('message').value, true); } });
 for (const button of document.querySelectorAll('[data-message]')) button.addEventListener('click', () => sendMessage(isHistory(state.detail) ? button.dataset.message === 'summary' ? 'Summarize this session.' : 'What did this session discuss?' : button.dataset.message));

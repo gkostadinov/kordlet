@@ -19,6 +19,7 @@ import { ExternalSession } from "../../components/ExternalSession";
 import { HistorySession } from "../../components/HistorySession";
 import { RetryAction } from "../../components/RetryAction";
 import { RecoveryStatus } from "../../components/RecoveryStatus";
+import { PublicationEvidence } from "../../components/PublicationEvidence";
 import { useSession } from "../../lib/session";
 import { useResource } from "../../lib/useResource";
 import { activityLabel, completionLabel, laneDescriptions, laneNames } from "../../lib/board";
@@ -144,6 +145,7 @@ export default function CardScreen() {
           </Text>
           {!external && <RecoveryStatus recovery={recovery} runId={runId} refresh={() => Promise.all([resource.refresh(), run.refresh()])} onHistory={runId ? () => router.push({ pathname: "/run/[id]", params: { id: runId, view: "details" } }) : undefined} />}
           <RetryAction recovery={recovery} runId={runId} retry={card.retry ?? run.data?.retry} refresh={resource.refresh} />
+          {!external && <PublicationEvidence receipt={card.publication} />}
           <View style={s.row}>
             <View
               style={{

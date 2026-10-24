@@ -14,6 +14,11 @@ export function conversationMessages(run: RunDetail): Message[] {
 export function followupState(job: Job): { title: string; detail: string; error: boolean } | null {
   if (job.stage !== "answer" || job.status === "succeeded") return null;
   const provider = job.harness === "claude" ? "Claude" : job.harness === "codex" ? "Codex" : "an agent";
+  if (job.dispatch?.reason === "automatic_recovery_waiting") return {
+    title: "Answer recovery is waiting",
+    detail: job.dispatch.message || "Your question is retained. Automatic recovery is waiting for an available worker.",
+    error: false,
+  };
   if (job.status === "queued") return {
     title: "Question saved · waiting for a worker",
     detail: job.dispatch?.message || `Waiting for an available worker with ${provider}. Your question is retained in this conversation.`,

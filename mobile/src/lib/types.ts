@@ -1,4 +1,27 @@
 export type Harness = "codex" | "claude";
+export type PublicationMode = "verify" | "auto_merge" | "manual_merge";
+export type FollowupKind = "auto" | "question" | "task" | "merge";
+export interface FollowupAvailability { available: boolean; reason?: string; source_head?: string; target_branch?: string }
+export interface FollowupActions { task: FollowupAvailability; merge: FollowupAvailability }
+export interface FollowupAction {
+  kind: FollowupKind;
+  status: string;
+  card_id?: string | null;
+  run_id?: string | null;
+  source_run_id?: string;
+  source_head?: string;
+  target_branch?: string;
+  reason?: string;
+}
+export interface CompletionReceipt { action: "verify" | "merge" | "deploy"; head: string; target_branch?: string }
+export interface PublicationReceipt {
+  status: string;
+  target_branch?: string;
+  source_head?: string;
+  integrated_head?: string;
+  run_id?: string;
+  pr_url?: string;
+}
 export type RunStatus =
   | "planning"
   | "queued"
@@ -10,6 +33,7 @@ export type RunStatus =
   | "lost"
   | "cancelled";
 export interface Project {
+  publication?: { mode: PublicationMode; status: "ready" | "needs_worker"; reason?: string };
   id: string;
   name: string;
   auto_deploy: boolean;
@@ -31,6 +55,7 @@ export interface Project {
   };
 }
 export interface ProjectDraft {
+  publication?: { mode: "verify" | "auto_merge" };
   github_repo: string;
   name?: string;
   planner_harness?: Harness;
@@ -47,6 +72,7 @@ export interface ProjectPreview {
   reason?: string;
 }
 export interface Run {
+  publication?: PublicationReceipt;
   retry?: RetryInfo;
   recovery?: RecoveryInfo;
   kind?: "session_history";
@@ -62,7 +88,9 @@ export interface Run {
   brain_harness?: Harness;
   cycle?: number;
   completion_action?: "verify" | "merge" | "deploy";
-  completion?: { action: "verify" | "merge" | "deploy"; head: string };
+  completion?: CompletionReceipt;
+  target_branch?: string | null;
+  followup_actions?: FollowupActions;
 }
 export interface Job {
   retry?: RetryInfo;
@@ -107,6 +135,7 @@ export interface HarnessSession {
   desktop_hint?: string;
 }
 export interface Message {
+  action?: FollowupAction;
   id?: string;
   role: string;
   text: string;
@@ -225,6 +254,7 @@ export type Lane =
   | "review"
   | "done";
 export interface BoardCard {
+  publication?: PublicationReceipt;
   retry?: RetryInfo;
   recovery?: RecoveryInfo;
   id: string;
@@ -235,9 +265,10 @@ export interface BoardCard {
   assignee: { harness?: Harness; worker_id?: string };
   assignment_explicit?: boolean;
   completion_action?: "verify" | "merge" | "deploy";
-  completion?: { action: "verify" | "merge" | "deploy"; head: string }
+  completion?: CompletionReceipt
     | { action: "externally_reported" | "imported_history"; verified: false; reported_at?: string };
   target_branch: string | null;
+  followup_actions?: FollowupActions;
   source_context?: { github_repo: string; branch: string } | null;
   autopilot: boolean;
   run_id: string | null;

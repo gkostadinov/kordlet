@@ -30,13 +30,15 @@ def run(argv, *, data=None):
 
 
 class GitHubMerge:
-    def __init__(self, environment=None):
+    def __init__(self, environment=None, *, require_protection=True):
         self.env = os.environ if environment is None else environment
+        self.require_protection = require_protection
         self.repo = self.env.get("KORDLET_GITHUB_REPO", "")
         self.head = self.env.get("KORDLET_EXPECTED_COMMIT", "")
         self.base = self.env.get("KORDLET_BASE_COMMIT", "")
         self.target = self.env.get("KORDLET_TARGET_BRANCH", "")
         self.run_id = self.env.get("KORDLET_RUN_ID", "")
+        self.title = " ".join(str(self.env.get("KORDLET_TASK_TITLE", "Kordlet implementation")).split())[:180]
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repo) or any(p in {".", ".."} for p in self.repo.split("/")):
             raise MergeBlocked("A trusted GitHub repository is required")
         if not all(re.fullmatch(r"[a-f0-9]{40}", value) for value in (self.head, self.base)):
@@ -71,8 +73,14 @@ class GitHubMerge:
 
     def checked_target(self):
         branch = self.api("/branches/" + quote(self.target, safe=""))
-        if not branch.get("protected") or branch.get("commit", {}).get("sha") != self.base:
-            raise MergeBlocked("Destination changed or lacks protection; integrate and retest before publication")
+        if branch.get("commit", {}).get("sha") != self.base:
+            raise MergeBlocked("Destination changed; integrate and retest before publication")
+        if not self.require_protection:
+            # The normal PR merge API enforces the repository's own rules. This
+            # mode never adds an admin/bypass flag or changes branch settings.
+            return branch
+        if not branch.get("protected"):
+            raise MergeBlocked("Destination lacks the enrolled strict protection policy")
         protection = self.api("/branches/" + quote(self.target, safe="") + "/protection")
         checks = protection.get("required_status_checks") or {}
         if (checks.get("strict") is not True or not (checks.get("contexts") or checks.get("checks"))
@@ -98,14 +106,18 @@ class GitHubMerge:
         else:
             # A push failure may mean the exact branch already exists; inspect it, never overwrite it.
             try:
-                run(["git", "push", "--porcelain", "--force-with-lease=refs/heads/" + self.source + ":",
+                run(["git", "-c", "credential.interactive=false", "-c", "http.followRedirects=false",
+                     "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+                     "push", "--porcelain", "--force-with-lease=refs/heads/" + self.source + ":",
                      "https://github.com/" + self.repo + ".git", self.head + ":refs/heads/" + self.source])
             except MergeBlocked:
                 remote = self.api("/git/ref/heads/" + quote(self.source, safe="/"))
                 if remote.get("object", {}).get("sha") != self.head:
                     raise MergeBlocked("Publication branch is occupied by different source") from None
             self.receipt("merge-progress.json", {"head": self.head, "source_branch": self.source, "phase": "pushed"})
-            pr = self.api("/pulls", {"title": "Kordlet " + self.run_id, "body": "Automated implementation with recorded local test and independent review evidence. Run: " + self.run_id,
+            pr = self.api("/pulls", {"title": self.title,
+                                     "body": self.title + ".\n\nThe implementation was integrated into " + self.target +
+                                     " and passed the enrolled verification commands and independent review.\n\nVerified head: " + self.head + ".\nKordlet run: " + self.run_id,
                                      "head": self.source, "base": self.target})
         number = pr.get("number")
         if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
@@ -131,6 +143,8 @@ class GitHubMerge:
             time.sleep(min(10, max(0, deadline - time.monotonic())))
         if merged.get("merged") is not True or not re.fullmatch(r"[a-f0-9]{40}", str(merged.get("merge_commit_sha", ""))):
             raise MergeBlocked("GitHub has not confirmed the completed merge")
+        if merged.get("head", {}).get("sha") != self.head or merged.get("base", {}).get("ref") != self.target:
+            raise MergeBlocked("The final merged source or destination differs; inspect publication")
         commit = self.api("/git/commits/" + merged["merge_commit_sha"])
         if commit.get("tree", {}).get("sha") != tree:
             raise MergeBlocked("Merged tree differs from tested source; publication needs operator inspection")
@@ -144,11 +158,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--wait-seconds", type=int, default=600)
+    parser.add_argument("--allow-unprotected", action="store_true", help="Use the repository's normal PR rules without requiring extra classic protection")
     args = parser.parse_args()
     if not 0 <= args.wait_seconds <= 3600:
         parser.error("wait-seconds must be 0–3600")
     try:
-        result = GitHubMerge().publish(dry_run=args.dry_run, wait_seconds=args.wait_seconds)
+        result = GitHubMerge(require_protection=not args.allow_unprotected).publish(dry_run=args.dry_run, wait_seconds=args.wait_seconds)
         print(json.dumps(result))
     except MergeBlocked as error:
         print(str(error), file=sys.stderr)

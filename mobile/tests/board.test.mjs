@@ -12,11 +12,15 @@ test("current stage receipts distinguish dispatch from real execution", () => {
 });
 
 test("Done describes the server's recorded completion action", () => {
-  for (const [action, label] of [["verify", "Verified"], ["merge", "Merged"], ["deploy", "Deployed"]]) {
+  for (const [action, label] of [["verify", "Verified only · not merged"], ["merge", "Merged"], ["deploy", "Deployed"]]) {
     assert.equal(completionLabel({ lane: "done", completion: { action } }), label);
     assert.equal(completionLabel({ lane: "review", completion: { action } }), undefined);
   }
   assert.equal(completionLabel({ lane: "done" }), "Complete");
+  assert.equal(completionLabel({ lane: "done", target_branch: "wrong-current-target", completion: { action: "merge", target_branch: "verified-target" } }), "Merged into verified-target");
+  assert.equal(completionLabel({ lane: "done", target_branch: "not-merged", completion: { action: "verify" } }), "Verified only · not merged");
+  assert.equal(completionLabel({ lane: "done", completion: { action: "verify" }, publication: { status: "merged", target_branch: "trunk" } }), "Merged into trunk");
+  assert.equal(completionLabel({ lane: "done", completion: { action: "verify" }, publication: { status: "queued", target_branch: "trunk" } }), "Verified only · not merged");
 });
 test("external reports never borrow Kordlet verification or worker-start claims", () => {
   assert.equal(completionLabel({ lane:"done", managed_externally:true, completion:{action:"externally_reported",verified:false} }), "Reported complete · unverified");

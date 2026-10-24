@@ -1,5 +1,6 @@
 import type { Board, BoardCard, Lane, Worker } from "./types";
 import { recoveryLabel } from "./recovery.ts";
+import { completionText } from "./followups.ts";
 
 /** Every page refreshes ordinary cards; retain only explicitly loaded session history. */
 export function mergeBoardPage(previous: Board | null, incoming: Board, append = false, preserveCursor = false): Board {
@@ -41,13 +42,11 @@ export const laneDescriptions: Record<Lane, string> = {
   done: "Finished work and external completion reports. Each card states what was verified.",
 };
 
-export function completionLabel(card: Pick<BoardCard, "lane" | "completion" | "managed_externally" | "origin" | "status">): string | undefined {
+export function completionLabel(card: Pick<BoardCard, "lane" | "completion" | "publication" | "managed_externally" | "origin" | "status">): string | undefined {
   if (card.lane !== "done") return undefined;
   if (card.origin?.source === "session_history" || card.status === "imported_history" || card.completion?.action === "imported_history") return "Imported history · unverified";
   if (card.managed_externally || card.completion?.action === "externally_reported") return "Reported complete · unverified";
-  return card.completion?.action === "verify" ? "Verified"
-    : card.completion?.action === "merge" ? "Merged"
-    : card.completion?.action === "deploy" ? "Deployed" : "Complete";
+  return completionText(card.completion, card.publication);
 }
 
 export function externalProvider(card: Pick<BoardCard, "origin" | "assignee">): string {

@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from "react";
+import React, { useCallback, useRef, useState, useSyncExternalStore } from "react";
 import {
   Alert,
   KeyboardAvoidingView,
@@ -33,11 +33,14 @@ import { Markdown, RawResponse } from "../../components/Markdown";
 import { recoveryActive, recoveryLabel } from "../../lib/recovery";
 import { RetryAction } from "../../components/RetryAction";
 import { RecoveryStatus } from "../../components/RecoveryStatus";
+import { FollowupReceipt } from "../../components/FollowupReceipt";
+import { PublicationEvidence } from "../../components/PublicationEvidence";
 import { useResource } from "../../lib/useResource";
 import { errorMessage } from "../../lib/security";
 import { relativeTime } from "../../lib/format";
-import type { Job } from "../../lib/types";
+import type { FollowupKind, Job } from "../../lib/types";
 import { conversationMessages, followupState } from "../../lib/conversation";
+import { acceptFollowup, actionAvailable, beginFollowup, completionText, editFollowup, failFollowup, followupDraft, subscribeFollowup } from "../../lib/followups";
 
 const stages = [
   ["plan", "Plan"],
@@ -127,37 +130,30 @@ export default function RunScreen() {
     3000,
   );
   const [tab, setTab] = useState<"conversation" | "details">(params.view === "details" ? "details" : "conversation");
-  const [text, setText] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [submittedJob, setSubmittedJob] = useState<string | null>(null);
+  const [detachedScope] = useState(() => ({}));
+  const scope = api ?? detachedScope;
+  const getDraft = useCallback(() => followupDraft(scope, id), [scope, id]);
+  const subscribe = useCallback((listener: () => void) => subscribeFollowup(scope, id, listener), [scope, id]);
+  const draft = useSyncExternalStore(subscribe, getDraft, getDraft);
+  const { text, sending: busy, submittedJob } = draft;
+  const setText = (value: string) => editFollowup(scope, id, value);
   const [failure, setFailure] = useState<string | null>(null);
-  const sending = useRef(false);
-  const submission = useRef<{ fingerprint: string; key: string } | null>(null);
   const scroll = useRef<React.ElementRef<typeof ScrollView>>(null);
   const followBottom = useRef(false);
-  async function send(quick?: string) {
+  async function send(quick?: string, kind: FollowupKind = history ? "question" : "auto") {
     const message = quick ?? text.trim();
-    const draft = text;
-    if (!message || !api || sending.current) return;
-    sending.current = true;
-    setBusy(true);
+    if (!message || !api) return;
+    const request = beginFollowup(api, id, message, kind, Crypto.randomUUID);
+    if (!request) return;
     setFailure(null);
-    setSubmittedJob(null);
     try {
-      const fingerprint = JSON.stringify([id, message]);
-      if (submission.current?.fingerprint !== fingerprint) submission.current = { fingerprint, key: Crypto.randomUUID() };
-      const result = await api.message(id, message, submission.current.key);
-      submission.current = null;
-      if (!quick) setText((current) => current === draft ? "" : current);
+      const result = await api.message(id, message, request.key, kind);
+      acceptFollowup(api, id, request.signature, result.message, result.job?.id, quick === undefined ? text : undefined);
       followBottom.current = true;
       setTab("conversation");
-      setSubmittedJob(result.job?.id ?? null);
-      await refresh();
+      void refresh();
     } catch (cause) {
-      setFailure(errorMessage(cause));
-    } finally {
-      sending.current = false;
-      setBusy(false);
+      failFollowup(api, id, errorMessage(cause));
     }
   }
   function stop() {
@@ -253,7 +249,7 @@ export default function RunScreen() {
           ) : (
             <>
               <View style={s.spread}>
-                <Pill status={history ? "idle" : data.status} label={history ? "Imported history · unverified" : data.recovery?.status !== "recovered" ? recoveryLabel(data.recovery) ?? undefined : undefined} />
+                <Pill status={history ? "idle" : data.status} label={history ? "Imported history · unverified" : data.recovery?.status !== "recovered" && recoveryLabel(data.recovery) ? recoveryLabel(data.recovery)! : data.completion || data.publication?.status === "merged" ? completionText(data.completion, data.publication) : undefined} />
                 <Text style={s.tiny}>{relativeTime(data.updated_at)}</Text>
               </View>
               <Text
@@ -267,6 +263,8 @@ export default function RunScreen() {
               >
                 {data.idea}
               </Text>
+              {!history && <Text selectable style={s.bodyMuted}>Target branch: {data.target_branch ?? data.followup_actions?.merge.target_branch ?? "Not selected"}</Text>}
+              {!history && <PublicationEvidence receipt={data.publication} />}
               <RecoveryStatus recovery={data.recovery} runId={data.id} refresh={refresh} allowRepair={!history} onHistory={() => { setTab("details"); scroll.current?.scrollTo({ y: 0, animated: true }); }} />
               <RetryAction recovery={data.recovery} runId={data.id} retry={data.retry} refresh={refresh} />
               {history ? <HistorySession origin={data.origin} collapsible /> : <ScrollView
@@ -407,6 +405,7 @@ export default function RunScreen() {
                         }
                       >
                         {message.role === "user" ? <Text selectable style={s.body}>{message.text}</Text> : <Markdown text={message.text} />}
+                        {message.action && <FollowupReceipt action={message.action} />}
                         {message.role !== "user" && message.job_id && <RetryAction recovery={data.recovery} runId={data.id} retry={answers.find((job)=>job.id===message.job_id)?.retry ?? (data.retry?.job_id===message.job_id ? data.retry : undefined)} refresh={refresh} />}
                       </View>
                     </View>
@@ -414,8 +413,9 @@ export default function RunScreen() {
                   {messages.length > 50 && (
                     <Text style={s.tiny}>Showing the latest 50 messages.</Text>
                   )}
+                  {draft.receipt?.action && !messages.some((message) => message.action && (message.id && message.id === draft.receipt?.id || JSON.stringify(message.action) === JSON.stringify(draft.receipt?.action))) && <FollowupReceipt action={draft.receipt.action} />}
                   {answers.map((job) => {
-                    if (!["queued", "running"].includes(job.status) && messages.some((message) => message.job_id === job.id)) return null;
+                    if (job.dispatch?.reason !== "automatic_recovery_waiting" && !["queued", "running"].includes(job.status) && messages.some((message) => message.job_id === job.id)) return null;
                     const status = followupState(job);
                     return status ? (
                       <View key={job.id} accessibilityLiveRegion="polite" style={{ gap: 8 }}>
@@ -491,7 +491,7 @@ export default function RunScreen() {
                 gap: 8,
               }}
             >
-              {failure && <Note tone="error">{failure}</Note>}
+              {(failure || draft.error) && <Note tone="error">{failure || draft.error}</Note>}
               {submittedJob && !answers.some((job) => job.id === submittedJob) && <Text style={s.tiny}>Question saved. Loading its status…</Text>}
               <View style={s.row}>
                 <Button
@@ -534,7 +534,7 @@ export default function RunScreen() {
                   ]}
                 />
                 <Button
-                  title="Send"
+                  title={history ? "Ask" : "Chat"}
                   icon="send"
                   onPress={() => {
                     void send();
@@ -544,10 +544,16 @@ export default function RunScreen() {
                   style={{ paddingHorizontal: 13 }}
                 />
               </View>
+              <View style={[s.row, { flexWrap: "wrap" }]}>
+                <Button title="New task" variant="secondary" disabled={busy || !text.trim() || !actionAvailable(data.followup_actions?.task)} onPress={() => { void send(undefined, "task"); }} />
+                {actionAvailable(data.followup_actions?.merge) && <Button title="Merge verified result" variant="secondary" disabled={busy} onPress={() => { void send("Merge the verified result into its configured target branch.", "merge"); }} />}
+              </View>
+              {!actionAvailable(data.followup_actions?.task) && data.followup_actions?.task.reason && <Text style={s.tiny}>New task: {data.followup_actions.task.reason}</Text>}
+              {!actionAvailable(data.followup_actions?.merge) && data.followup_actions?.merge.reason && <Text style={s.tiny}>Merge: {data.followup_actions.merge.reason}</Text>}
               <Text
                 style={{ color: colors.muted, fontSize: 12, lineHeight: 18 }}
               >
-                {history ? "Questions use privately retrieved context. They do not resume the original session or change code." : "Follow-up questions use this run’s saved evidence. New implementation starts from Work."}
+                {history ? "Ask uses private context without tools. New task is a separate, explicit request when available." : "Chat handles questions and clear action requests. New task starts new work. Merge requests need a verified result."}
               </Text>
             </View>
           </SafeAreaView>

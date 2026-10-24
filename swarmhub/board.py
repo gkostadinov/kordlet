@@ -160,6 +160,13 @@ class BoardManager:
             card["status"] = "queued"
         card["summary"] = run.get("summary", "") if run else ""
         card["source_context"] = dict(run["source_context"]) if run and run.get("source_context") else None
+        if run:
+            from .followups import actions, refresh_actions
+            refresh_actions(self.c, run["id"])
+            run = self.c.store.get("runs", run["id"])
+            card["followup_actions"] = actions(self.c, run)
+            if isinstance(run.get("publication"), dict):
+                card["publication"] = dict(run["publication"])
         if run and isinstance(run.get("recovery"), dict):
             card["recovery"] = dict(run["recovery"])
         card["dispatch_at"] = None
@@ -311,7 +318,7 @@ class BoardManager:
             if not isinstance(external, dict) or not isinstance(base_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", base_commit):
                 raise ValueError("External card plans require a valid base commit and plan")
             validate_plan(external, settings.get("allowed_harnesses", ["codex", "claude"]))
-        target = body.get("target_branch") or (settings.get("default_branch") if settings.get("merge_enabled") or settings.get("auto_merge") else None)
+        target = body.get("target_branch") or (settings.get("default_target_branch", settings.get("default_branch")) if settings.get("merge_enabled") or settings.get("auto_merge") else None)
         if target:
             target = branch_name(target)
         request_id = body.get("idempotency_key")

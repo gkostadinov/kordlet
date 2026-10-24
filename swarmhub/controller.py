@@ -136,6 +136,9 @@ class Controller(Management):
             job["source_context"] = dict(source)
         if evidence_only:
             job["evidence_only"] = True
+        if stage == "merge":
+            from .adapters import redact as redact_title
+            job["publication_title"] = redact_title(str(run.get("publication_title") or run.get("idea", "Kordlet implementation")).splitlines()[0])[:180]
         self.store.put("jobs", job)
         self.store.event("job.queued", {"job_id": job["id"], "stage": stage, "title": job["title"]}, run["id"])
         return job
@@ -225,10 +228,13 @@ class Controller(Management):
     def _public_run(self, run: dict) -> dict:
         if not run:
             raise KeyError("Unknown run")
-        return {**run, "retry": self.retry_advice(run)}
+        from .followups import actions
+        return {**run, "retry": self.retry_advice(run), "followup_actions": actions(self, run)}
 
     def get_run(self, run_id: str) -> dict:
         with self.lock, self.store.transaction():
+            from .followups import refresh_actions
+            refresh_actions(self, run_id)
             run = self._public_run(self.store.get("runs", run_id))
             run["jobs"] = [self._public_job(j) for j in self.store.all("jobs", run_id)]
             rows = self.store.db.execute("SELECT * FROM events WHERE run_id=? ORDER BY id DESC LIMIT 500", (run_id,)).fetchall()
@@ -292,6 +298,8 @@ class Controller(Management):
         if not isinstance(local_profiles, dict) or set(local_profiles) - {"codex", "claude"}:
             raise ValueError("Invalid local harness profiles")
         local_profiles = {h: validate_profile(h, settings) for h, settings in local_profiles.items()}
+        from .management import publication_scopes
+        publisher_scopes = publication_scopes(body.get("publication_scopes", []))
         capacity = body.get("capacity", 1)
         if isinstance(capacity, bool) or not isinstance(capacity, int) or not 1 <= capacity <= 8:
             raise ValueError("Invalid worker capacity")
@@ -300,6 +308,7 @@ class Controller(Management):
                   "evidence_answers": evidence_answers, "evidence_harnesses": evidence_harnesses,
                   "private_history": private_history, "private_history_node": history_node,
                   "local_harness_profiles": local_profiles,
+                  "publication_scopes": publisher_scopes,
                   "capabilities": [str(c)[:120] for c in body.get("capabilities", [])[:12]],
                   "last_seen": time.time(), "registered_at": now()}
         with self.lock, self.store.transaction():
@@ -351,6 +360,11 @@ class Controller(Management):
         if active_count >= min(8, max(1, int(p.get("max_parallel", 2)))):
             return []
         for w in workers:
+            if job["stage"] == "merge" and p.get("managed"):
+                from .management import publication_scope
+                scope = publication_scope(w, p.get("github_repo"), p.get("merge_policy"))
+                if not scope or job.get("target_branch") not in scope["branches"]:
+                    continue
             if job.get("recovery_target", {}).get("worker_id") not in (None, w["id"]):
                 continue
             stage_worker = p.get("stage_workers", {}).get(job["stage"])
@@ -467,6 +481,17 @@ class Controller(Management):
                 if checkpoint:
                     bundles.append(checkpoint)
         workspace = {"base_commit": run.get("base_commit"), "bundles": [b for b in bundles if b], "expected_commit": expected}
+        continuation = run.get("continuation", {})
+        if continuation.get("seed_mode") == "snapshot" and job["stage"] in {"plan", "implement"}:
+            if continuation.get("bundle") and continuation["bundle"] not in workspace["bundles"]:
+                workspace["bundles"].insert(0, continuation["bundle"])
+            if job["stage"] == "plan":
+                workspace["expected_commit"] = continuation["source_head"]
+        elif (continuation.get("seed_mode") == "integration" and job["stage"] == "implement" and not job.get("depends_on")
+              and job.get("cycle", 0) == 0 and not job.get("repair_bundle")
+              and not job.get("result", {}).get("data", {}).get("git", {}).get("bundle")):
+            workspace["integration"] = {"base_commit": continuation["source_base_commit"], "head": continuation["source_head"],
+                                        "bundle": continuation.get("bundle")}
         if job.get("source_context") is not None:
             from .source_sync import select_source, validate_context
             validate_context(self.project(run["project"]), job["source_context"])
@@ -481,6 +506,8 @@ class Controller(Management):
                 partial = job.get("result", {}).get("data", {}).get("git", {}).get("bundle")
                 if partial and partial not in frozen.get("bundles", []):
                     frozen.setdefault("bundles", []).append(partial)
+                if partial:
+                    frozen.pop("integration", None)
             workspace = frozen
         return workspace
 
@@ -757,6 +784,8 @@ class Controller(Management):
         run = self.store.get("runs", job["run_id"])
         if run.get("base_commit") and git.get("base_commit") != run["base_commit"]:
             raise ValueError("Worker used a different base commit")
+        if job["stage"] == "plan" and run.get("continuation", {}).get("seed_mode") == "snapshot" and git.get("head") != run["continuation"]["source_head"]:
+            raise ValueError("Follow-up planner must use its exact verified source")
         if job["stage"] in {"review", "deploy", "merge"}:
             expected = self._workspace(job, run).get("expected_commit")
             if expected and git.get("head") != expected:
@@ -1893,7 +1922,10 @@ class Controller(Management):
             self.store.event("job.blocked", {"job_id": job["id"], "stage": "answer", "reason": reason,
                              "source": "controller_evidence"}, run["id"])
 
-    def message(self, run_id: str, body: dict) -> dict:
+    def message(self, run_id: str, body: dict, *, action_context=None) -> dict:
+        from .followups import execute, request_kind
+        if request_kind(body) != "question":
+            return execute(self, run_id, body, action_context)
         text = body.get("text")
         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 12000:
             raise ValueError("Message must contain 1–12000 characters")
@@ -1902,14 +1934,15 @@ class Controller(Management):
         if key is not None and (not isinstance(key, str) or not 1 <= len(key.strip()) <= 160 or any(ord(c) < 32 for c in key)):
             raise ValueError("Follow-up idempotency_key must contain 1–160 printable characters")
         receipt_key = "followup:" + hashlib.sha256((run_id + "\0" + key).encode()).hexdigest() if key else None
-        digest = hashlib.sha256(text.encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps(["question", text]).encode()).hexdigest()
         with self.lock, self.store.transaction():
             run = self.store.get("runs", run_id)
             if not run:
                 raise KeyError("Unknown run")
             prior = self.store.setting(receipt_key) if receipt_key else None
             if prior:
-                if prior["digest"] != digest:
+                legacy = not prior.get("kind") and prior["digest"] == hashlib.sha256(text.encode()).hexdigest()
+                if prior["digest"] != digest and not legacy:
                     raise Conflict("Follow-up idempotency key was already used with a different question")
                 if prior.get("job_id"):
                     job = self.store.get("jobs", prior["job_id"])

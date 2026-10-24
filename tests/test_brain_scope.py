@@ -81,6 +81,16 @@ class BrainScopeTests(unittest.TestCase):
     def test_scoped_brain_cannot_authorize_operator_recovery(self):
         self.denied("runs/run-fixture/retry", {"job_id": "job-fixture", "idempotency_key": "brain-retry"})
 
+    def test_message_scope_cannot_create_work_or_publish_through_chat_intent(self):
+        self.server.brain_tokens['brain']['scopes'] = ['runs:read', 'runs:message']
+        run = self.c.submit({'project': 'allowed', 'idea': 'Scope fixture', 'idempotency_key': 'message-scope'})
+        before = len(self.c.store.all('jobs'))
+        for kind, text in (('auto', 'merge results'), ('merge', 'merge'), ('task', 'Add another change')):
+            self.denied('runs/' + run['id'] + '/messages', {'text': text, 'kind': kind, 'idempotency_key': 'deny-' + kind})
+        self.assertEqual(len(self.c.store.all('jobs')), before)
+        answer = self.call('runs/' + run['id'] + '/messages', {'text': 'status', 'kind': 'question', 'idempotency_key': 'question-only'})
+        self.assertEqual(answer['message']['source'], 'controller_evidence')
+
 
 if __name__ == "__main__":
     unittest.main()

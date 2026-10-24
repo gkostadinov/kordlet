@@ -12,7 +12,7 @@ const web=vm.runInNewContext(names.map(name=>source.slice(source.indexOf('functi
 test('optional recovery does not change existing activity or completion labels',()=>{
  assert.equal(recoveryLabel(),null);assert.equal(recoveryAction(),null);assert.equal(recoveryActive(),false);
  assert.equal(activityLabel({status:'reviewing'}),'Waiting for worker');
- assert.equal(completionLabel({lane:'done',completion:{action:'verify'},recovery}), 'Verified');
+ assert.equal(completionLabel({lane:'done',completion:{action:'verify'},recovery}), 'Verified only · not merged');
  assert.equal(activityLabel({status:'imported_history',recovery}), 'Imported history · unverified');
  assert.equal(recoveryLabel({...recovery,status:'new_unknown_state'}),null);
 });

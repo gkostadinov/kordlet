@@ -19,6 +19,8 @@ import type {
   ExecutionSettings,
   ExecutionProfile,
   Harness,
+  FollowupKind,
+  Message,
 } from "./types";
 import { MAX_PREVIEW_BYTES, validateImageArtifact } from "./images.ts";
 
@@ -140,11 +142,11 @@ export class ApiClient {
       idempotency_key: key,
       source: "kordlet-mobile",
     });
-  message = (id: string, text: string, key?: string) =>
-    this.request<{ message: { text: string }; job?: Job }>(
+  message = (id: string, text: string, key?: string, kind: FollowupKind = "auto") =>
+    this.request<{ message: Message; job?: Job }>(
       `/api/v1/runs/${encodeURIComponent(id)}/messages`,
       "POST",
-      { text, ...(key ? { idempotency_key: key } : {}) },
+      { text, kind, ...(key ? { idempotency_key: key } : {}) },
     );
   cancel = (id: string) =>
     this.request(`/api/v1/runs/${encodeURIComponent(id)}/cancel`, "POST", {});

@@ -4,6 +4,7 @@ import { Button, Choice, colors, Icon, Note, s } from "./ui";
 import { useSession } from "../lib/session";
 import { errorMessage } from "../lib/security";
 import type { Harness, Project, ProjectDraft, ProjectPreview, Worker } from "../lib/types";
+import { initialFinishChoice, publicationChange, type FinishChoice } from "../lib/projects";
 
 export function ProjectForm({ busy, error, onSave, initial, workers }: {
   busy: boolean;
@@ -17,6 +18,7 @@ export function ProjectForm({ busy, error, onSave, initial, workers }: {
   const [name, setName] = useState(initial?.name ?? "");
   const [command, setCommand] = useState(initial?.test_command ?? "");
   const [harness, setHarness] = useState<Harness>(initial?.planner_harness ?? "codex");
+  const [finish, setFinish] = useState<FinishChoice>(() => initialFinishChoice(initial));
   const [settings, setSettings] = useState(!!initial);
   const [workerIds, setWorkerIds] = useState<string[] | undefined>(initial?.selected_workers);
   const workersEdited = useRef(false);
@@ -50,6 +52,7 @@ export function ProjectForm({ busy, error, onSave, initial, workers }: {
       ...(name.trim() ? { name: name.trim() } : {}),
       ...(command.trim() || initial ? { test_command: command.trim() } : {}),
       ...(workersEdited.current ? { worker_ids: workerIds ?? [] } : {}),
+      ...publicationChange(initial, finish),
     });
   }
   return <>
@@ -73,6 +76,15 @@ export function ProjectForm({ busy, error, onSave, initial, workers }: {
       <Text style={s.tiny}>One command per line, run in order before independent review. Quote arguments with spaces; shell pipelines are not supported. Up to 30 commands.</Text>
       {!command.trim() && <Text style={s.tiny}>Optional now. Choose verification commands before starting work.</Text>}
     </View>
+    <View style={{ gap: 8 }}>
+      <Text style={s.body}>Finish after</Text>
+      {initial && !initial.publication && <Choice title="Keep current project policy" selected={finish === "preserve"} onPress={() => { if (!busy) setFinish("preserve"); }} />}
+      <Choice title="Verify only" selected={finish === "verify"} onPress={() => { if (!busy) setFinish("verify"); }} />
+      <Choice title="Merge into task branch" selected={finish === "auto_merge"} onPress={() => { if (!busy) setFinish("auto_merge"); }} />
+      {initial?.publication?.mode === "manual_merge" && <Choice title="Manual merge · current policy" selected={finish === "manual_merge"} onPress={() => { if (!busy) setFinish("manual_merge"); }} />}
+      {initial?.publication?.status === "needs_worker" && initial.publication.reason && <Note>{initial.publication.reason}</Note>}
+      <Text style={s.tiny}>{finish === "auto_merge" ? "After tests and independent review, merge into the task’s selected target branch when an authorized publisher is ready." : finish === "verify" ? "Record verification and keep the result unmerged." : "Keep the project’s existing completion policy."}</Text>
+    </View>
     <Pressable accessibilityRole="button" accessibilityState={{ expanded: settings }} onPress={() => setSettings(!settings)} style={[s.spread, { minHeight: 44 }]}>
       <Text style={s.body}>Project settings</Text><Icon name={settings ? "close" : "plus"} color={colors.muted} size={18} />
     </Pressable>
@@ -90,7 +102,7 @@ export function ProjectForm({ busy, error, onSave, initial, workers }: {
       </Pressable>)}
       {!workers.length && <Note>No workers have been reported. You can save the project and connect a worker later.</Note>}
     </View>}
-    <Text style={s.bodyMuted}>New projects verify changes without merging or deploying. Worker readiness is checked after enrollment.</Text>
+    <Text style={s.bodyMuted}>Worker and publisher readiness are checked after enrollment. Deployment is configured separately.</Text>
     {error && <Note tone="error">{error}</Note>}
     <Button title={initial ? "Save project" : "Add project"} icon={initial ? "check" : "plus"} onPress={save} busy={busy} disabled={!repository.trim()} />
   </>;

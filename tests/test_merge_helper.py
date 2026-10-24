@@ -77,6 +77,33 @@ class MergeHelperTests(unittest.TestCase):
                     adapter.publish(wait_seconds=0)
                 self.assertFalse((Path(self.temp.name) / "merge-result.json").exists())
 
+    def test_normal_repository_policy_allows_unprotected_target_without_changing_rules(self):
+        self.branch["protected"] = False
+        self.pr = {"number": 12, "merged": True, "head": {"sha": self.head}, "base": {"ref": "main"}, "merge_commit_sha": self.merge}
+        with patch("scripts.merge_github_pr.run", side_effect=self.command):
+            adapter = GitHubMerge(self.env, require_protection=False)
+            with patch.object(adapter, "api", side_effect=self.api) as api:
+                self.assertTrue(adapter.publish(wait_seconds=0)["merged"])
+                self.assertFalse(any('/protection' in call.args[0] for call in api.call_args_list))
+        self.assertFalse(any('--admin' in argv or '--force' in argv for argv in self.calls))
+
+    def test_final_merge_response_cannot_change_source_or_destination(self):
+        self.pr = {"number": 12, "merged": False, "mergeable": True, "mergeable_state": "clean",
+                   "head": {"sha": self.head}, "base": {"ref": "main"}}
+        reads = 0
+        def api(suffix, body=None, method=None):
+            nonlocal reads
+            if suffix == '/pulls/12':
+                reads += 1
+                if reads > 1:
+                    return {**self.pr, 'merged': True, 'merge_commit_sha': self.merge, 'base': {'ref': 'other'}}
+            return self.api(suffix, body, method)
+        with patch("scripts.merge_github_pr.run", side_effect=self.command):
+            adapter = self.adapter()
+            with patch.object(adapter, 'api', side_effect=api), self.assertRaises(MergeBlocked):
+                adapter.publish(wait_seconds=0)
+        self.assertFalse((Path(self.temp.name) / 'merge-result.json').exists())
+
 
 if __name__ == "__main__":
     unittest.main()

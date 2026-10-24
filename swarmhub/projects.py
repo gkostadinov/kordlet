@@ -27,8 +27,75 @@ _CATALOG = "project_catalog"
 _BINDINGS = "project_history_bindings"
 _SOURCES = "project_catalog_sources"
 _HARNESS = {"codex", "claude"}
-_CREATE = {"github_repo", "name", "planner_harness", "test_command", "worker_ids", "idempotency_key", "auto_install_dependencies"}
+_CREATE = {"github_repo", "name", "planner_harness", "test_command", "worker_ids", "idempotency_key", "auto_install_dependencies", "publication"}
 _EDIT = _CREATE - {"github_repo"}
+
+
+def _publication(c, project, value):
+    """Owner selects policy; commands and private worker paths stay enrolled locally."""
+    if not isinstance(value, dict) or set(value) - {"mode", "branches", "worker_id", "protection"}:
+        raise ValueError("Publication accepts a mode, enrolled branches and worker")
+    mode = value.get("mode")
+    if not isinstance(mode, str) or mode not in {"verify", "manual_merge", "auto_merge"}:
+        raise ValueError("Choose verification or merge into the task branch")
+    if mode == "verify":
+        project.update(completion_action="verify", merge_policy="never", merge_enabled=False, auto_merge=False,
+                       merge_commands=[], merge_branches=[], publication={"mode": "verify"})
+        project.pop("merge_worker", None); project.pop("default_target_branch", None)
+        return
+    selected = project.get("selected_workers", [])
+    workers = {w["id"]: w for w in c.store.all("workers")}
+    enrolled = project.get("source_sync", {}).get("branches", [])
+    explicit_branches = value.get("branches") if "branches" in value else None
+    if explicit_branches is not None:
+        if not isinstance(explicit_branches, list) or not 1 <= len(explicit_branches) <= 100:
+            raise ValueError("Select at least one enrolled destination branch")
+        explicit_branches = list(dict.fromkeys(branch_name(item) for item in explicit_branches))
+        if not set(explicit_branches) <= set(enrolled):
+            raise ValueError("Merge destinations must be enrolled source branches")
+    elif "branches" in value:
+        raise ValueError("Select at least one enrolled destination branch")
+    protection = value.get("protection")
+    if protection is not None and (not isinstance(protection, str) or protection not in {"strict", "repository"}):
+        raise ValueError("Unknown repository protection policy")
+    expected_policy = ("protected_pr" if protection == "strict" else "pull_request") if protection is not None else project.get("merge_policy")
+    if expected_policy not in {"protected_pr", "pull_request"}:
+        expected_policy = None
+    explicit_worker = value.get("worker_id")
+    if explicit_worker is not None and (not isinstance(explicit_worker, str) or explicit_worker not in selected):
+        raise ValueError("Choose an enrolled publication worker")
+    preferred = explicit_worker or project.get("merge_worker")
+    candidates = [explicit_worker] if explicit_worker else list(dict.fromkeys(([preferred] if preferred in selected else []) + selected))
+    from .management import publication_scope
+    chosen = None
+    for worker_id in candidates:
+        worker = workers.get(worker_id, {})
+        if not c._node_allows(worker_id) or time.time() - worker.get("last_seen", 0) >= 45:
+            continue
+        scope = publication_scope(worker, project.get("github_repo"), expected_policy)
+        if not scope:
+            continue
+        allowed = [branch for branch in enrolled if branch in scope["branches"]]
+        if explicit_branches is not None:
+            if not set(explicit_branches) <= set(allowed):
+                continue
+            branches = explicit_branches
+        else:
+            prior = project.get("merge_branches") or allowed
+            branches = [branch for branch in prior if branch in allowed]
+        if branches:
+            chosen = (worker_id, scope["policy"], branches)
+            break
+    if chosen is None:
+        raise ValueError("No fresh selected worker is privately authorized to publish this repository, destination and policy")
+    worker_id, policy, branches = chosen
+    protection = "strict" if policy == "protected_pr" else "repository"
+    project.update(completion_action="merge", merge_policy=policy,
+                   merge_enabled=True, auto_merge=mode == "auto_merge", merge_worker=worker_id,
+                   merge_commands=[["@adapter:github-merge"]], merge_branches=branches,
+                   default_target_branch=project.get("default_target_branch") if project.get("default_target_branch") in branches else branches[0],
+                   publication={"mode": mode, "worker_id": worker_id, "branches": branches, "protection": protection})
+    project["authorization"] = "Owner authorized implementation, trusted verification and normal GitHub PR merging into the explicitly enrolled destination branches. Never bypass repository rules or deploy without separate enrollment."
 
 
 @contextmanager
@@ -540,6 +607,8 @@ def create(c, body):
             "auto_install_dependencies": auto_install, "evidence_globs": ["*.png", "*.json"],
             "source_sync": {"remote": "origin", "branches": branches[:100], "default_branch": metadata["default_branch"]},
             "created_at": now(), "updated_at": now()}
+        if "publication" in body:
+            _publication(c, project, body["publication"])
         definitions[project_id] = project
         c.store.set_setting(_KEY, definitions)
         c.store.set_setting("project_request:" + hashlib.sha256(key.encode()).hexdigest(), {"digest": digest, "project_id": project_id})
@@ -586,6 +655,8 @@ def update(c, project_id, body):
         old = project.get("selected_workers", [])
         if "worker_ids" in body:
             project["selected_workers"] = _selection(c, body["worker_ids"])
+        if "publication" in body:
+            _publication(c, project, body["publication"])
         project["updated_at"] = now()
         definitions[project_id] = project
         c.store.set_setting(_KEY, definitions)
@@ -658,6 +729,19 @@ def _public(c, project_id, project):
             message = "Selected workers are waiting for their required Agent Hub connection"
         elif any(item["status"] == "error" for item in details):
             message = "A worker could not connect the repository; check its existing GitHub access or select another worker"
+    mode = project.get("publication", {}).get("mode", "auto_merge" if project.get("auto_merge") else "manual_merge" if project.get("merge_enabled") else "verify")
+    publication = {"mode": mode, "status": "ready"}
+    if mode in {"manual_merge", "auto_merge"}:
+        from .management import publication_scope
+        publisher = project.get("merge_worker")
+        worker = workers.get(publisher, {})
+        scope = publication_scope(worker, project.get("github_repo"), project.get("merge_policy"))
+        branches = project.get("merge_branches", [])
+        if (publisher not in selected or not c._node_allows(publisher, project_id)
+                or time.time() - worker.get("last_seen", 0) >= 45 or project_id not in worker.get("projects", [])
+                or not scope or not branches or not set(branches) <= set(scope["branches"])
+                or not set(branches) <= set(project.get("source_sync", {}).get("branches", []))):
+            publication.update(status="needs_worker", reason="Waiting for a fresh selected publisher authorized for this repository, destination branches and protection policy")
     return {"id": project_id, "name": project.get("name", project_id), "managed": managed,
         "catalog": catalog, "history_only": project.get("history_only") is True,
         "kind": "catalog" if catalog else "managed" if managed else "fixture" if not project.get("github_repo") else "operator",
@@ -665,6 +749,7 @@ def _public(c, project_id, project):
         "planner_harness": project.get("planner_harness", "codex"), "allowed_harnesses": project.get("allowed_harnesses", ["codex", "claude"]),
         "completion_action": project.get("completion_action", "deploy" if project.get("auto_deploy") else "merge"),
         "auto_deploy": bool(project.get("auto_deploy")), "selected_workers": list(selected),
+        "publication": publication,
         "auto_install_dependencies": bool(project.get("auto_install_dependencies", managed)),
         **({"evidence_globs": list(project.get("evidence_globs", ["*.png", "*.json"]))} if managed else {}),
         "test_command": project.get("test_command", ""), "readiness": {"status": status, "message": message, "workers": details}}
@@ -685,7 +770,8 @@ def manifests(c, worker_id):
         output = []
         fields = {"name", "managed", "github_repo", "default_branch", "authorization", "completion_action", "merge_policy",
                   "merge_enabled", "auto_deploy", "auto_merge", "allowed_harnesses", "planner_harness", "review_harness",
-                  "test_commands", "github_metadata", "source_sync", "auto_install_dependencies", "evidence_globs"}
+                  "test_commands", "github_metadata", "source_sync", "auto_install_dependencies", "evidence_globs",
+                  "merge_commands", "merge_branches", "merge_worker", "default_target_branch"}
         for project_id, project in c.store.setting(_KEY, {}).items():
             if worker_id in project.get("selected_workers", []) and project_id in node.get("projects", []):
                 output.append({"id": project_id, **{key: deepcopy(value) for key, value in project.items() if key in fields}})
