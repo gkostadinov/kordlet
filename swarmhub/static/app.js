@@ -976,10 +976,12 @@ function renderUsage(data) {
   for (const account of accounts) {
     const row = el('article', 'usage-row');
     row.append(el('strong', '', harnessName(account.provider) + (account.worker_id ? ' · ' + account.worker_id : '')));
-    row.append(el('p', '', 'Availability: ' + human(account.availability || 'unavailable')));
+    row.append(el('p', '', account.reason === 'login_required' ? 'Sign-in required' : account.availability === 'available' ? 'Limits reported' : 'Limits unavailable'));
     if (account.reason === 'login_required') {
       row.append(el('p', '', harnessName(account.provider) + ' needs to be signed in on ' + (account.worker_id || 'this worker') + '. This is the agent provider connection; your Kordlet sign-in is already active.'));
       if (account.provider === 'claude') row.append(el('code', '', 'claude auth login'));
+    } else if (account.reason === 'no_supported_account_reader_configured') {
+      row.append(el('p', '', 'Signed in; this CLI does not expose supported account limits. ' + harnessName(account.provider) + ' can still run tasks.'));
     } else if (account.reason) row.append(el('p', '', human(account.reason)));
     if (Array.isArray(account.limits)) {
       for (const limit of account.limits) {

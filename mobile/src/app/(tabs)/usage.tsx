@@ -50,8 +50,8 @@ export default function UsageScreen() {
         Know your capacity.
       </Text>
       <Text style={s.bodyMuted}>
-        Provider limits and recorded task usage help the team route work. An
-        unavailable observation is shown as unknown.
+        Provider limits and recorded task usage help the team route work.
+        Missing account limits do not mean an agent cannot run tasks.
       </Text>
       {error && <Note tone="error">{error}</Note>}
       {!data && loading ? (
@@ -59,14 +59,14 @@ export default function UsageScreen() {
       ) : (
         <>
           <SectionTitle aside={relativeTime(data?.observed_at)}>
-            Provider limits
+            Account usage
           </SectionTitle>
           {data?.accounts.length ? (
             data.accounts.map((account, index) => {
               const fresh = account.observed_at
                 ? clock - Date.parse(account.observed_at) < 10 * 60 * 1000
                 : false;
-              const available = account.availability === "available" && fresh;
+              const available = account.availability === "available" && fresh && account.limits.length > 0;
               return (
                 <View
                   key={`${account.provider}-${account.worker_id}-${index}`}
@@ -96,7 +96,7 @@ export default function UsageScreen() {
                         fontSize: 11,
                       }}
                     >
-                      {available ? "Observed" : "Unavailable"}
+                      {available ? "Limits reported" : "Limits unavailable"}
                     </Text>
                   </View>
                   {available && account.limits.length ? (
@@ -156,9 +156,13 @@ export default function UsageScreen() {
                     })
                   ) : (
                     <Note>
-                      {!fresh && account.observed_at
-                        ? "This observation is stale. Refresh requires a connected worker with supported provider telemetry."
-                        : providerAvailabilityReason(account.provider, account.worker_id, account.reason)}
+                      {account.reason === "login_required"
+                        ? providerAvailabilityReason(account.provider, account.worker_id, account.reason)
+                        : !fresh && account.observed_at
+                          ? "This limits observation is stale. Refresh requires a connected worker with supported account-limit reporting."
+                          : account.reason === "no_supported_account_reader_configured"
+                            ? `Signed in; this CLI does not expose supported account limits. ${account.provider === "claude" ? "Claude" : "Codex"} can still run tasks.`
+                            : providerAvailabilityReason(account.provider, account.worker_id, account.reason)}
                     </Note>
                   )}
                   <Text style={s.tiny}>
