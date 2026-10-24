@@ -6,10 +6,14 @@ saved its session, Kordlet shows a copyable resume command. Run it on the named
 machine as the same local user, with the same harness history and an available
 working folder. Kordlet does not execute the command for you.
 
-| Harness | Resume command | Desktop behavior |
-| --- | --- | --- |
-| Codex | `codex resume SESSION_ID` | Local history belongs to that worker and its isolated working folder. Automatic appearance under another checkout or device is not promised. |
-| Claude | `claude --resume SESSION_ID` | CLI and Desktop keep separate lists. A supported local Desktop can import the saved CLI session using `/resume`; remote SSH sessions are not a local Desktop list. |
+| Harness | Open in the app | Resume command | Notes |
+| --- | --- | --- | --- |
+| Claude | `claude://resume?session=SESSION_ID` | `claude --resume SESSION_ID` | Headless `claude -p` sessions are hidden from the Desktop session list by design (`entrypoint: sdk-cli`), but the deep link imports them. It needs the job's worktree to still exist. When a worker enables Remote Control, the job also links to the session on claude.ai/code, reachable from any device. |
+| Codex | `codex://threads/SESSION_ID` | `codex resume SESSION_ID` | The Codex app's sidebar lists interactive sources only, so `codex exec` threads don't appear there by default. Open them by link, or use `codex resume --include-non-interactive` in the CLI picker. |
+
+App links resolve sessions stored on the machine that ran the job. Open a
+running job's session only to watch it. Writing to it while the worker is
+still active creates two writers for the same session.
 
 The web result offers **Copy resume command**. The mobile result shows selectable
 machine, working folder and exact command text. Commands quote the actual POSIX

@@ -57,6 +57,16 @@ The bridge supports `initialize`, `notifications/initialized`, `ping`,
 `tools/list`, and `tools/call`. It exposes no shell, file-reading or arbitrary
 HTTP tool. Remote controllers require HTTPS or a local SSH tunnel by default.
 
+## Watch and steer from the chat
+
+`workspace_status` gives the same instant summary as Home. `live_agents` lists
+running jobs with machine, harness, elapsed time and latest activity.
+`agent_transcript` reads a job's live transcript incrementally (`after` = last
+`seq`). `steer_agent` sends guidance (`queue`) or interrupts and redirects
+(`interrupt`). It needs `runs:message`. Asking a task's chat to "deploy to
+production" needs `runs:deploy` and still waits for the owner's approval in
+the hub.
+
 ## Choose who plans
 
 `submit_plan` makes the existing chat the planner. The chat supplies a structured
