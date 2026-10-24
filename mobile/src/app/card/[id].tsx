@@ -16,6 +16,7 @@ import {
 import { Sheet } from "../../components/Sheet";
 import { CardForm } from "../../components/CardForm";
 import { ExternalSession } from "../../components/ExternalSession";
+import { HistorySession } from "../../components/HistorySession";
 import { useSession } from "../../lib/session";
 import { useResource } from "../../lib/useResource";
 import { activityLabel, completionLabel, laneDescriptions, laneNames } from "../../lib/board";
@@ -36,6 +37,7 @@ export default function CardScreen() {
   const pending = useRef(false);
   const card = resource.data;
   const external = !!card?.managed_externally;
+  const history = card?.origin?.source === "session_history";
   const readOnly = external || !!card?.read_only;
   const runId = external ? null : card?.run_id;
   const runLoader = useCallback(() => api!.run(runId!), [api, runId]);
@@ -153,7 +155,7 @@ export default function CardScreen() {
               </Text>
             </View>
             <Text style={s.tiny}>
-              {external ? "Controlled by the source session" : card.autopilot
+              {history ? "Imported session history" : external ? "Controlled by the source session" : card.autopilot
                 ? "Auto · agents advance the work"
                 : "Manual · one lane at a time"}
             </Text>
@@ -191,12 +193,20 @@ export default function CardScreen() {
               {run.error && <Text style={s.tiny}>{run.error}</Text>}
             </View>
           )}
-          {external ? <>
+          {history ? <>
+            <View style={s.card}><HistorySession origin={card.origin} /></View>
+            <Button title="Ask about this session" icon="runs" disabled={!card.followup?.available || !card.followup.run_id} onPress={() => { if (card.followup?.available && card.followup.run_id) router.push({ pathname:"/run/[id]", params:{id:card.followup.run_id} }); }} />
+            {!card.followup?.available && <Note>{card.followup?.reason || "Context-only follow-ups are not available for this session yet."}</Note>}
+          </> : external ? <>
             <Note>{card.mutation_blocked || "This card mirrors a session reported through the agent hub. Update its source task to change progress; Kordlet cannot edit, move or switch its mode."}</Note>
             {card.lane === "done" && <Text style={s.bodyMuted}>The source session reported completion. Kordlet has not verified this work.</Text>}
             <View style={s.card}><ExternalSession card={card} /></View>
           </> : <Text style={s.bodyMuted}>{laneDescriptions[card.lane]}</Text>}
-          {!!card.description && (
+          {external && !history && card.followup?.mode === "recorded_context" && <>
+            <Button title="Ask about this session" icon="runs" disabled={!card.followup.available || !card.followup.run_id} onPress={() => { if (card.followup?.available && card.followup.run_id) router.push({ pathname:"/run/[id]", params:{id:card.followup.run_id} }); }} />
+            {!card.followup.available && <Note>{card.followup.reason || "Context-only follow-ups are not available for this session yet."}</Note>}
+          </>}
+          {!!card.description && !history && (
             <>
               <SectionTitle>Outcome & requirements</SectionTitle>
               <Text selectable style={s.body}>

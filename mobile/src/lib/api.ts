@@ -38,7 +38,7 @@ export class ApiClient {
     path: string,
     method: "GET" | "POST" | "DELETE" = "GET",
     body?: unknown,
-    query?: { project: string },
+    query?: { project: string; cursor?: string; limit?: number; history?: boolean; q?: string },
   ): Promise<T> {
     if (!path.startsWith("/api/v1/") || /[?#]/.test(path))
       throw new Error("Unsupported controller request.");
@@ -46,7 +46,13 @@ export class ApiClient {
     const timeout = setTimeout(() => abort.abort(), 15000);
     try {
       const endpoint = new URL(this.connection.url + path);
-      if (query) endpoint.searchParams.set("project", query.project);
+      if (query) {
+        endpoint.searchParams.set("project", query.project);
+        if (query.cursor !== undefined) endpoint.searchParams.set("cursor", query.cursor);
+        if (query.limit !== undefined) endpoint.searchParams.set("limit", String(query.limit));
+        if (query.history !== undefined) endpoint.searchParams.set("history", query.history ? "1" : "0");
+        if (query.q) endpoint.searchParams.set("q", query.q.trim().slice(0, 200));
+      }
       const response = await this.transport(endpoint.toString(), {
         method,
         headers: {
@@ -154,8 +160,8 @@ export class ApiClient {
       { id, machine, projects },
     );
   usage = () => this.request<Usage>("/api/v1/usage");
-  board = (project: string) =>
-    this.request<Board>("/api/v1/board", "GET", undefined, { project });
+  board = (project: string, cursor?: string, options: { history?: boolean; q?: string } = {}) =>
+    this.request<Board>("/api/v1/board", "GET", undefined, { project, cursor, limit: 10, history: !!options.history || !!options.q?.trim(), q: options.q });
   card = (id: string) =>
     this.request<BoardCard>(`/api/v1/cards/${encodeURIComponent(id)}`);
   createCard = (

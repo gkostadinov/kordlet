@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Keyboard,
   Pressable,
@@ -26,8 +26,10 @@ import { Sheet } from "../../components/Sheet";
 import { CardForm } from "../../components/CardForm";
 import { ProjectForm } from "../../components/ProjectForm";
 import { ExternalSession } from "../../components/ExternalSession";
+import { HistorySession } from "../../components/HistorySession";
 import { useSession } from "../../lib/session";
 import { useResource } from "../../lib/useResource";
+import { usePagedBoard } from "../../lib/usePagedBoard";
 import { errorMessage } from "../../lib/security";
 import { activityLabel, completionLabel, laneDescriptions, laneNames } from "../../lib/board";
 import { relativeTime } from "../../lib/format";
@@ -48,14 +50,25 @@ export default function BoardScreen() {
       (item) => item.id === (project || preferences.project),
     ) ?? allProjects[0];
   const selectedId = selected?.id;
-  const setupRequired = !!selected?.managed && selected.readiness?.status !== "ready";
-  const loader = useCallback(() => api!.board(selectedId!), [api, selectedId]);
-  const board = useResource(api && selected ? loader : undefined, 4000);
+  const setupRequired = !!selected?.history_only || !!selected?.catalog || (!!selected?.managed && selected.readiness?.status !== "ready");
   const branchLoader = useCallback(() => api!.branches(selectedId!), [api, selectedId]);
   const branches = useResource(api && selected ? branchLoader : undefined, 30000);
   const [lane, setLane] = useState<Lane | "all">("all");
   const [task, setTask] = useState("");
-  const [search, setSearch] = useState("");
+  const [boardQuery, setBoardQuery] = useState({ project: "", text: "" });
+  const [renderLimit, setRenderLimit] = useState({ scope: "", count: 10 });
+  const search = boardQuery.project === selectedId ? boardQuery.text : "";
+  const setSearch = (text: string) => { setBoardQuery({ project: selectedId || "", text: text.slice(0, 200) }); if (text.trim()) setLane("all"); };
+  const [searchApplied, setSearchApplied] = useState({ project: "", text: "" });
+  const appliedQuery = searchApplied.project === selectedId ? searchApplied.text : "";
+  useEffect(() => {
+    const timer = setTimeout(() => setSearchApplied({ project: selectedId || "", text: search.trim() }), 250);
+    return () => clearTimeout(timer);
+  }, [selectedId, search]);
+  const [historyView, setHistoryView] = useState({ project: "", open: false });
+  const historyOpen = historyView.project === selectedId && historyView.open;
+  const board = usePagedBoard(api, selectedId, appliedQuery, historyOpen);
+  const searching = search.trim() !== appliedQuery;
   const [projectPicker, setProjectPicker] = useState(false);
   const [addingProject, setAddingProject] = useState(false);
   const [editingProject, setEditingProject] = useState<Project | null>(null);
@@ -72,18 +85,11 @@ export default function BoardScreen() {
   const quickInput = useRef<React.ElementRef<typeof TextInput>>(null);
   const defaults = preferences.projects?.[selectedId ?? ""];
   const defaultTarget = defaults?.target_branch ?? repositoryDefault(branches.data);
-  const cards = useMemo(
-    () =>
-      (board.data?.cards ?? []).filter(
-        (card) =>
-          !search.trim() ||
-          `${card.title} ${card.description}`
-            .toLowerCase()
-            .includes(search.trim().toLowerCase()),
-      ),
-    [board.data, search],
-  );
+  const cards = searching ? [] : board.data?.cards ?? [];
   const visible = cards.filter((card) => lane === "all" || card.lane === lane);
+  const renderScope = JSON.stringify([selectedId, lane, search, historyOpen]);
+  const shownCount = renderLimit.scope === renderScope ? renderLimit.count : lane === "done" && !historyOpen && !search ? 3 : 10;
+  const total = Math.max(board.data?.total ?? 0, board.data?.cards.length ?? 0);
   function addProject() {
     setProjectPicker(false); setEditingProject(null); setProjectError(null); setAddingProject(true);
   }
@@ -102,7 +108,7 @@ export default function BoardScreen() {
         ? await api.updateProject(editingProject.id, updates, projectSubmission.current.key)
         : await api.createProject(projectSubmission.current.draft, projectSubmission.current.key);
       projectSubmission.current = null;
-      setAddedProject(result.project); setProject(result.project.id); setAddingProject(false);
+      setBoardQuery({project:result.project.id,text:""}); setHistoryView({project:result.project.id,open:false}); setAddedProject(result.project); setProject(result.project.id); setAddingProject(false);
       setLane("all");
       void remember({ project: result.project.id }).catch(() => setError("Project added. This device could not remember the selection."));
       void snapshot.refresh(); void catalog.refresh();
@@ -243,8 +249,10 @@ export default function BoardScreen() {
       {selected?.readiness && !["ready", "fixture"].includes(selected.readiness.status) && (
         <View style={{ gap: 8 }}><Note>{selected.readiness.message}</Note>
           {selected.managed && <Button title="Project setup" variant="quiet" onPress={editProject} />}
+          {selected.history_only && <Button title="Connect repository" variant="quiet" onPress={addProject} />}
         </View>
       )}
+      {snapshot.data?.history && <Text style={s.tiny}>{snapshot.data.history.scanning ? "Importing session history… · " : ""}{snapshot.data.history.last_success_at ? `History last imported ${relativeTime(snapshot.data.history.last_success_at)}` : "History has not been imported yet"}{snapshot.data.history.availability === "unavailable" ? " · Import unavailable" : ""}. Pull to refresh reads the controller’s latest records.</Text>}
       <View style={[s.card, { padding: 15, gap: 11 }]}>
         <TextInput
           ref={quickInput}
@@ -315,15 +323,22 @@ export default function BoardScreen() {
         </View>
       </View>
       {error && !creating && <Note tone="error">{error}</Note>}
-      <TextInput
+      <View style={s.row}><TextInput
         accessibilityLabel="Search board cards"
         value={search}
         onChangeText={setSearch}
-        placeholder="Search this board"
+        placeholder="Search cards and sessions"
         placeholderTextColor="#949B8F"
-        style={[s.input, { minHeight: 44, fontSize: 14 }]}
+        style={[s.input, { flex: 1, minWidth: 0, minHeight: 44, fontSize: 14 }]}
         clearButtonMode="while-editing"
-      />
+        autoCorrect={false}
+        maxLength={200}
+      />{!!search && <Pressable accessibilityRole="button" accessibilityLabel="Clear board search" onPress={() => setSearch("")} style={{minWidth:44,minHeight:44,justifyContent:"center",paddingHorizontal:8}}><Text style={s.body}>Clear</Text></Pressable>}</View>
+      <Text style={s.bodyMuted}>{searching || (search && board.loading && !board.data) ? "Searching project metadata…" : search ? `${total} matching cards · ${cards.length} loaded` : historyOpen ? `${cards.length} of ${total} cards loaded` : `${cards.length} current cards · ${board.data?.history_total ?? 0} completed sessions collapsed`}. Search covers this project’s card metadata.</Text>
+      {!historyOpen && !search && !!board.data?.history_total && <Button title={`Browse completed sessions (${board.data.history_total})`} variant="quiet" onPress={() => { setHistoryView({ project: selectedId || "", open: true }); setLane("done"); }} />}
+      {historyOpen && <Button title="Collapse completed sessions" variant="quiet" onPress={() => { setHistoryView({ project: selectedId || "", open: false }); setSearch(""); }} />}
+      {(historyOpen || !!search) && !searching && board.data?.next_cursor != null && <Button title={board.loadingMore ? "Loading sessions…" : "Load 10 older sessions"} variant="quiet" disabled={board.loadingMore} onPress={() => void board.loadMore()} />}
+      {board.pageError && <Note tone="error">{board.pageError} Loaded cards are still available. Try loading older sessions again.</Note>}
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
@@ -383,7 +398,7 @@ export default function BoardScreen() {
       <View style={s.spread}>
         <Text style={s.label}>
           {lane === "all" ? "ALL WORK" : laneNames[lane].toUpperCase()} ·{" "}
-          {visible.length}
+          {visible.length} of {board.data?.cards.length ?? 0}
         </Text>
         <Text style={s.tiny}>
           {relativeTime(board.updatedAt ? board.updatedAt / 1000 : null)}
@@ -394,7 +409,7 @@ export default function BoardScreen() {
           ? "From idea to verified completion, with every step recorded."
           : laneDescriptions[lane]}
       </Text>
-      {!board.data && board.loading ? (
+      {searching || (!board.data && board.loading) ? (
         <Loading />
       ) : !selected ? (
         <View style={{ gap: 12 }}><Empty
@@ -403,7 +418,7 @@ export default function BoardScreen() {
           icon="runs"
         /><Button title="Add project" icon="plus" onPress={addProject} /></View>
       ) : visible.length ? (
-        visible.map((card) => (
+        visible.slice(0, shownCount).map((card) => (
           <Pressable
             key={card.id}
             accessibilityRole="button"
@@ -418,13 +433,13 @@ export default function BoardScreen() {
               <Icon name="chevron" size={16} color={colors.muted} />
             </View>
             <Text style={[s.cardTitle, { fontSize: 18 }]}>{card.title}</Text>
-            {!!card.description && (
+            {!!card.description && card.origin?.source !== "session_history" && (
               <Text style={s.bodyMuted} numberOfLines={2}>
                 {card.description}
               </Text>
             )}
             <View style={s.divider} />
-            {card.managed_externally ? <ExternalSession card={card} compact /> : <View style={s.spread}>
+            {card.origin?.source === "session_history" ? <HistorySession origin={card.origin} compact /> : card.managed_externally ? <ExternalSession card={card} compact /> : <View style={s.spread}>
               <View style={s.row}>
                 <View
                   style={{
@@ -463,20 +478,21 @@ export default function BoardScreen() {
           title={
             search
               ? "No matching cards"
-              : lane === "all"
+              : lane === "done" && !historyOpen && !!board.data?.history_total ? "Completed sessions are collapsed" : lane === "all"
                 ? "Your next task starts here"
                 : `Nothing in ${laneNames[lane]}`
           }
           text={
             search
-              ? "Try another search or lane."
-              : lane === "backlog" || lane === "all"
+              ? "Try a title, provider, machine or session ID, or clear the search."
+              : lane === "done" && !historyOpen && !!board.data?.history_total ? "Browse completed sessions above, or search this project’s metadata." : lane === "backlog" || lane === "all"
                 ? "Give the team a task above, or use Options for manual control."
                 : "Cards appear here when their recorded workflow reaches this lane."
           }
           icon="runs"
         />
       )}
+      {visible.length > shownCount && <Button title={`Show ${Math.min(10, visible.length - shownCount)} more cards (${shownCount} of ${visible.length} shown)`} variant="quiet" onPress={() => setRenderLimit({ scope: renderScope, count: shownCount + 10 })} />}
       <Sheet
         visible={projectPicker}
         title="Choose a project"
@@ -489,12 +505,15 @@ export default function BoardScreen() {
             selected={selected?.id === item.id}
             onPress={() => {
               setProject(item.id);
+              setBoardQuery({project:item.id,text:""});
+              setHistoryView({project:item.id,open:false});
               void remember({ project: item.id });
               setProjectPicker(false);
             }}
           />
         ))}
         {selected?.managed && <Button title="Edit current project" icon="settings" variant="quiet" onPress={editProject} />}
+        {selected?.history_only && <Note>History is ready for this project. Connect its repository and verification checks before starting new work. Saved To do cards do not start agents.</Note>}
         <Button title="Add project" icon="plus" variant="secondary" onPress={addProject} />
       </Sheet>
       <Sheet visible={addingProject} title={editingProject ? "Edit project" : "Add project"} onClose={() => { if (!projectBusy) setAddingProject(false); }}>

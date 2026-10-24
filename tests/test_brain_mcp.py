@@ -69,6 +69,53 @@ class BrainMCPTests(unittest.TestCase):
                 self.request("tools/call", {"name": name, "arguments": args})
                 self.assertEqual(self.client.request.call_args.args, call)
 
+    def test_list_cards_pagination_is_optional_and_preserves_server_cursor_and_active_cards(self):
+        self.initialize()
+        response = {"cards": [{"id": "card-" + str(i)} for i in range(104)], "total": 1000,
+                    "history_total": 996, "next_cursor": "100"}
+        self.client.request.return_value = response
+        result = self.request("tools/call", {"name": "list_cards", "arguments": {"project": "demo", "cursor": "0", "limit": 100}})
+        self.client.request.assert_called_once_with("/api/v1/board?project=demo&cursor=0&limit=100")
+        value = json.loads(result["result"]["content"][0]["text"])
+        self.assertEqual(len(value["cards"]), 104)
+        self.assertEqual(value["next_cursor"], "100")
+        self.assertEqual(value["history_total"], 996)
+        self.request("tools/call", {"name": "list_cards", "arguments": {"cursor": value["next_cursor"], "limit": 25}})
+        self.assertEqual(self.client.request.call_args.args, ("/api/v1/board?cursor=100&limit=25",))
+
+    def test_list_cards_rejects_unbounded_or_noncanonical_query_values(self):
+        self.initialize()
+        for arguments in ({"cursor": "-1"}, {"cursor": "1&limit=100"}, {"cursor": "1000001"}, {"cursor": "01"},
+                          {"cursor": 1}, {"project": "../private"}, {"limit": 0}, {"limit": 101},
+                          {"limit": True}, {"limit": "100"}, {"limit": 1.5}, {"unknown": "value"}):
+            with self.subTest(arguments=arguments):
+                result = self.request("tools/call", {"name": "list_cards", "arguments": arguments})
+                self.assertEqual(result["error"]["code"], -32602)
+        self.client.request.assert_not_called()
+
+    def test_list_cards_can_hide_history_and_search_only_via_board_query(self):
+        self.initialize()
+        self.client.request.return_value = {"cards": [{"id": "active"}], "total": 12, "history_total": 11, "next_cursor": "0"}
+        result = self.request("tools/call", {"name": "list_cards", "arguments": {
+            "project": "demo", "include_history": False, "search": "  review & merge? β  "}})
+        self.client.request.assert_called_once_with("/api/v1/board?project=demo&history=0&q=review+%26+merge%3F+%CE%B2")
+        value = json.loads(result["result"]["content"][0]["text"])
+        self.assertEqual(value["next_cursor"], "0")
+        self.assertEqual(value["history_total"], 11)
+        self.request("tools/call", {"name": "list_cards", "arguments": {
+            "include_history": True, "cursor": value["next_cursor"], "search": "%_*"}})
+        self.assertEqual(self.client.request.call_args.args, ("/api/v1/board?cursor=0&history=1&q=%25_%2A",))
+
+    def test_list_cards_search_and_history_arguments_remain_typed_and_bounded(self):
+        self.initialize()
+        for arguments in ({"include_history": "false"}, {"include_history": 0}, {"history": "0"}, {"q": "text"},
+                          {"search": ""}, {"search": "   "}, {"search": "x" * 201}, {"search": "line\ntext"},
+                          {"search": "text\tvalue"}, {"search": {"path": "/v1/sessions"}}):
+            with self.subTest(arguments=arguments):
+                result = self.request("tools/call", {"name": "list_cards", "arguments": arguments})
+                self.assertEqual(result["error"]["code"], -32602)
+        self.client.request.assert_not_called()
+
     def test_brain_can_revoke_an_idle_node_through_fixed_delete_route(self):
         self.initialize()
         result = self.request("tools/call", {"name": "deregister_node", "arguments": {"id": "node-1"}})
@@ -155,6 +202,50 @@ class BrainMCPTests(unittest.TestCase):
                 with self.assertRaises(ControllerError) as caught:
                     client.request("/api/v1/nodes")
             self.assertNotIn("PRIVATE", str(caught.exception))
+
+    def test_client_allows_only_strict_board_get_query_and_reencodes_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            key = Path(directory) / "key"; key.write_text("private-controller-token-123456789"); key.chmod(0o600)
+            client = Client({"controller": "http://127.0.0.1:8787", "token_file": str(key)})
+            response = {"cards": [{"id": "card-" + str(i)} for i in range(104)], "next_cursor": "100"}
+            with patch.object(client.opener, "open", return_value=io.BytesIO(json.dumps(response).encode())) as opened:
+                result = client.request("/api/v1/board?limit=100&%70roject=demo&cursor=0", method="GET")
+            self.assertEqual(opened.call_args.args[0].full_url, "http://127.0.0.1:8787/api/v1/board?project=demo&cursor=0&limit=100")
+            self.assertEqual(len(result["cards"]), 104)
+            self.assertEqual(result["next_cursor"], "100")
+            invalid = ["/api/v1/board?", "/api/v1/board?project=demo&project=other", "/api/v1/board?cursor=0&cursor=1",
+                "/api/v1/board?limit=100&limit=1", "/api/v1/board?limit=0", "/api/v1/board?limit=101",
+                "/api/v1/board?limit=true", "/api/v1/board?cursor=-1", "/api/v1/board?cursor=1e3",
+                "/api/v1/board?cursor=1000001", "/api/v1/board?project=demo%26limit%3D100", "/api/v1/board?token=private",
+                "/api/v1/board?project=demo#fragment", "/api/v1/board?project=demo%0Aheader", "/api/v1/board?project=../private",
+                "/api/v1/board/?cursor=0", "/api/v1/snapshot?cursor=0", "/api/v1/runs/run-id?limit=100"]
+            with patch.object(client.opener, "open") as opened:
+                for path in invalid:
+                    with self.subTest(path=path), self.assertRaises(ValueError):
+                        client.request(path)
+                for method, body in (("POST", None), ("DELETE", None), (None, {}), ("GET", {})):
+                    with self.subTest(method=method, body=body), self.assertRaises(ValueError):
+                        client.request("/api/v1/board?cursor=0", body, method)
+            opened.assert_not_called()
+
+    def test_client_history_and_search_queries_never_expand_to_private_api(self):
+        with tempfile.TemporaryDirectory() as directory:
+            key = Path(directory) / "key"; key.write_text("private-controller-token-123456789"); key.chmod(0o600)
+            client = Client({"controller": "http://127.0.0.1:8787", "token_file": str(key)})
+            with patch.object(client.opener, "open", return_value=io.BytesIO(b'{"cards":[],"next_cursor":"0"}')) as opened:
+                result = client.request("/api/v1/board?q=++review+%26+merge%3F+%CE%B2++&history=0&limit=100&cursor=0&project=demo")
+            self.assertEqual(opened.call_args.args[0].full_url,
+                "http://127.0.0.1:8787/api/v1/board?project=demo&cursor=0&limit=100&history=0&q=review+%26+merge%3F+%CE%B2")
+            self.assertEqual(result["next_cursor"], "0")
+            invalid = ["/api/v1/board?history=true", "/api/v1/board?history=2", "/api/v1/board?history=", "/api/v1/board?history=0&history=1",
+                "/api/v1/board?q=one&q=two", "/api/v1/board?q=", "/api/v1/board?q=+++", "/api/v1/board?q=" + "x" * 201,
+                "/api/v1/board?q=line%0Atext", "/api/v1/board?q=text%09value", "/api/v1/board?archive=private&q=text",
+                "/api/v1/sessions?q=text&history=1", "/v1/sessions?q=text", "/api/v1/runs/run-1/messages?q=private"]
+            with patch.object(client.opener, "open") as opened:
+                for path in invalid:
+                    with self.subTest(path=path), self.assertRaises(ValueError):
+                        client.request(path)
+            opened.assert_not_called()
 
 
 if __name__ == "__main__":

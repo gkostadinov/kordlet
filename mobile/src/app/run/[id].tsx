@@ -28,6 +28,7 @@ import {
 import { useSession } from "../../lib/session";
 import { ArtifactEvidence } from "../../components/ArtifactEvidence";
 import { SessionEvidence } from "../../components/SessionEvidence";
+import { HistorySession } from "../../components/HistorySession";
 import { useResource } from "../../lib/useResource";
 import { errorMessage } from "../../lib/security";
 import { relativeTime } from "../../lib/format";
@@ -182,11 +183,12 @@ export default function RunScreen() {
   const terminal =
     data &&
     ["completed", "failed", "blocked", "cancelled"].includes(data.status);
+  const history = data?.kind === "session_history";
   const messages = data ? conversationMessages(data) : [];
   const answers = data?.jobs.filter((job) => job.stage === "answer") ?? [];
   return (
     <Screen
-      title="The work"
+      title={history ? "Session questions" : "The work"}
       subtitle={data?.project ?? "Loading run"}
       back
       scroll={false}
@@ -248,7 +250,7 @@ export default function RunScreen() {
           ) : (
             <>
               <View style={s.spread}>
-                <Pill status={data.status} />
+                <Pill status={history ? "idle" : data.status} label={history ? "Imported history · unverified" : undefined} />
                 <Text style={s.tiny}>{relativeTime(data.updated_at)}</Text>
               </View>
               <Text
@@ -262,7 +264,7 @@ export default function RunScreen() {
               >
                 {data.idea}
               </Text>
-              <ScrollView
+              {history ? <HistorySession origin={data.origin} collapsible /> : <ScrollView
                 horizontal
                 showsHorizontalScrollIndicator={false}
                 contentContainerStyle={{ gap: 8, paddingVertical: 2 }}
@@ -310,8 +312,8 @@ export default function RunScreen() {
                     </View>
                   );
                 })}
-              </ScrollView>
-              {data.summary && (
+              </ScrollView>}
+              {data.summary && !history && (
                 <View
                   style={{
                     borderLeftWidth: 2,
@@ -424,11 +426,11 @@ export default function RunScreen() {
                 </View>
               ) : (
                 <View style={{ gap: 14 }}>
-                  <ArtifactEvidence run={data} />
-                  {data.jobs.map((job) => (
+                  {!history && <ArtifactEvidence run={data} />}
+                  {data.jobs.filter((job) => !history || job.stage === "answer").map((job) => (
                     <JobDetail key={job.id} job={job} />
                   ))}
-                  <SectionTitle>Decision trail</SectionTitle>
+                  <SectionTitle>{history ? "Question activity" : "Decision trail"}</SectionTitle>
                   {data.events
                     .slice(-40)
                     .reverse()
@@ -463,7 +465,7 @@ export default function RunScreen() {
                       </View>
                     ))}
                   <Text selectable style={s.monospaced}>
-                    Run {data.id}
+                    {history ? "Conversation" : "Run"} {data.id}
                   </Text>
                 </View>
               )}
@@ -494,7 +496,7 @@ export default function RunScreen() {
                   title="Summary"
                   variant="quiet"
                   onPress={() => {
-                    void send("summary");
+                    void send(history ? "Summarize this session." : "summary");
                   }}
                   disabled={busy}
                   style={{ minHeight: 44, paddingVertical: 4 }}
@@ -503,7 +505,7 @@ export default function RunScreen() {
                   title="Full details"
                   variant="quiet"
                   onPress={() => {
-                    void send("details");
+                    void send(history ? "What did this session discuss?" : "details");
                   }}
                   disabled={busy}
                   style={{ minHeight: 44, paddingVertical: 4 }}
@@ -511,10 +513,10 @@ export default function RunScreen() {
               </View>
               <View style={[s.row, { alignItems: "flex-end" }]}>
                 <TextInput
-                  accessibilityLabel="Ask about this run"
+                  accessibilityLabel={history ? "Ask about this session" : "Ask about this run"}
                   value={text}
                   onChangeText={setText}
-                  placeholder="Ask about the work…"
+                  placeholder={history ? "Ask about this session…" : "Ask about the work…"}
                   placeholderTextColor="#8D9487"
                   multiline
                   maxLength={12000}
@@ -543,8 +545,7 @@ export default function RunScreen() {
               <Text
                 style={{ color: colors.muted, fontSize: 12, lineHeight: 18 }}
               >
-                Follow-up questions use this run’s saved evidence. New
-                implementation starts from Work.
+                {history ? "Questions use privately retrieved context. They do not resume the original session or change code." : "Follow-up questions use this run’s saved evidence. New implementation starts from Work."}
               </Text>
             </View>
           </SafeAreaView>

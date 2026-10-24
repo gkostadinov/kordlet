@@ -182,3 +182,30 @@ test("logical card retries preserve the supplied durable idempotency key", async
   assert.equal(bodies[0].idempotency_key, "same-logical-draft");
   assert.deepEqual(bodies[0], bodies[1]);
 });
+
+test("board paging encodes only the selected project and explicit history cursor", async () => {
+  const calls=[];
+  const client=new ApiClient(connection,async(url)=>{calls.push(url);return new Response(JSON.stringify({cards:[],lanes:[]}));});
+  await client.board("one project");
+  await client.board("one project","100");
+  const first=new URL(calls[0]),next=new URL(calls[1]);
+  assert.equal(first.searchParams.get("project"),"one project");
+  assert.equal(first.searchParams.has("cursor"),false);
+  assert.equal(first.searchParams.get("limit"),"10");
+  assert.equal(first.searchParams.get("history"),"0");
+  assert.equal(next.searchParams.get("cursor"),"100");
+  assert.equal(calls.length,2);
+});
+
+
+test("metadata search enables history explicitly and never uses full transcript search", async () => {
+  const calls=[];
+  const client=new ApiClient(connection,async(url)=>{calls.push(new URL(url));return new Response(JSON.stringify({cards:[],lanes:[]}));});
+  await client.board("demo",undefined,{q:"  earlier session  "});
+  await client.board("demo","10",{history:true});
+  assert.equal(calls[0].searchParams.get("q"),"earlier session");
+  assert.equal(calls[0].searchParams.get("history"),"1");
+  assert.equal(calls[1].searchParams.get("history"),"1");
+  assert.equal(calls[1].searchParams.has("q"),false);
+  assert.equal(calls[1].searchParams.get("cursor"),"10");
+});

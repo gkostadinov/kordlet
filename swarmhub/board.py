@@ -137,6 +137,15 @@ class BoardManager:
         card = dict(card)
         if card.get("managed_externally"):
             from .hub_intake import EXTERNAL_REASON
+            followup = self.c.store.setting("history_followup:" + card["id"], {})
+            if followup.get("run_id"):
+                discussion = self.c.store.get("runs", followup["run_id"]) or {}
+                if (discussion.get("kind") == "session_history" and discussion.get("project") == card["project"]
+                        and discussion.get("source_card_id") == card["id"]):
+                    card["followup"] = followup
+            if card.get("origin", {}).get("source") == "session_history":
+                from .session_history import HISTORY_REASON
+                EXTERNAL_REASON = HISTORY_REASON
             card.update(read_only=True, autopilot=False, queued_for_auto=False, run_id=None,
                         available_transitions=[], mutation_blocked=EXTERNAL_REASON,
                         transition_blocked={lane: EXTERNAL_REASON for lane in LANES}, active_jobs=[],
@@ -200,19 +209,54 @@ class BoardManager:
             else:
                 transitions.append("done")
         card["available_transitions"] = transitions
+        if self.c.project(card["project"]).get("history_only"):
+            card["available_transitions"] = []
+            card["transition_blocked"] = {lane: "Connect source and verification checks before starting agent work" for lane in LANES}
         return card
 
     def card(self, card_id):
         with self.c.lock, self.c.store.transaction():
             return self._public(self._raw(card_id))
 
-    def board(self, project=None):
+    def board(self, project=None, *, cursor=None, limit=100, allowed_projects=None, include_history=True, search=None):
         if project:
             self.c.project(project)
+        if isinstance(limit, str) and re.fullmatch(r"[0-9]{1,3}", limit):
+            limit = int(limit)
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise ValueError("Board page limit must be 1–100")
+        if cursor is None:
+            offset = 0
+        elif isinstance(cursor, str) and re.fullmatch(r"[0-9]{1,7}", cursor) and int(cursor) <= 1000000:
+            offset = int(cursor)
+        else:
+            raise ValueError("Invalid board history cursor")
+        if not isinstance(include_history, bool):
+            raise ValueError("History visibility must be boolean")
+        if search is not None and (not isinstance(search, str) or len(search) > 200 or any(ord(c) < 32 for c in search)):
+            raise ValueError("Board search must contain at most 200 printable characters")
+        query = (search or "").strip().casefold()
         with self.c.lock, self.c.store.transaction():
             rows = self.c.store.db.execute("SELECT data FROM board_cards ORDER BY rowid DESC").fetchall()
-            cards = [self._public(json.loads(row[0])) for row in rows if not project or json.loads(row[0])["project"] == project]
-            return {"cards": cards[:1000], "lanes": LANES}
+            cards = []
+            for row in rows:
+                card = json.loads(row[0])
+                if project and card["project"] != project or allowed_projects is not None and card["project"] not in allowed_projects:
+                    continue
+                if query:
+                    origin = card.get("origin", {})
+                    haystack = " ".join(str(value or "") for value in [card.get("title"), card.get("description"),
+                        card.get("assignee", {}).get("harness"), *[origin.get(key) for key in ("provider", "tool", "machine", "thread_id", "project_path")]])
+                    if query not in haystack.casefold():
+                        continue
+                cards.append(self._public(card))
+            cards.sort(key=lambda card: card.get("external_reported_at") or card.get("created_at") or "", reverse=True)
+            history = [card for card in cards if card.get("origin", {}).get("source") == "session_history"]
+            current = [card for card in cards if card.get("origin", {}).get("source") != "session_history"]
+            page = history[offset:offset + limit] if include_history else []
+            next_cursor = (str(offset + len(page)) if offset + len(page) < len(history) else None) if include_history else ("0" if history else None)
+            return {"cards": current + page, "lanes": LANES, "total": len(cards),
+                    "history_total": len(history), "next_cursor": next_cursor}
 
     def _assignee(self, project, value):
         settings = self.c.project(project)
@@ -253,6 +297,8 @@ class BoardManager:
         if not isinstance(start_immediately, bool):
             raise ValueError("start_immediately must be boolean")
         settings = self.c.project(project)
+        if settings.get("history_only") and (autopilot or lane != "backlog" or body.get("external_plan") is not None):
+            raise ValueError("Imported projects accept manual To do drafts until source and verification checks are connected")
         action = completion_action(settings)
         external = body.get("external_plan")
         base_commit = body.get("base_commit")
@@ -300,6 +346,8 @@ class BoardManager:
             if card.get("managed_externally"):
                 from .hub_intake import EXTERNAL_REASON
                 raise ValueError(EXTERNAL_REASON)
+            if self.c.project(card["project"]).get("history_only") and body.get("autopilot"):
+                raise ValueError("Connect source and verification checks before enabling automatic work")
             jobs = self.c.store.all("jobs", card["run_id"]) if card.get("run_id") else []
             if set(body) != {"autopilot"} and any(job["status"] in {"running", "queued"} for job in jobs):
                 raise ValueError("Wait for active card work before changing its assignment or scope")

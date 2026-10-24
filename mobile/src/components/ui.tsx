@@ -385,7 +385,7 @@ export function RunCard({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`${run.idea}. ${humanStatus(run.status)}`}
+      accessibilityLabel={`${run.idea}. ${run.kind === "session_history" ? "Imported history, unverified" : humanStatus(run.status)}`}
       onPress={() =>
         router.push({ pathname: "/run/[id]", params: { id: run.id } })
       }
@@ -401,9 +401,9 @@ export function RunCard({
         {run.idea}
       </Text>
       <View style={s.spread}>
-        <Pill status={run.status} />
+        <Pill status={run.kind === "session_history" ? "idle" : run.status} label={run.kind === "session_history" ? "Imported history · unverified" : undefined} />
         <Text style={s.tiny}>
-          {run.brain_harness === "claude" ? "Claude" : "Codex"} brain
+          {run.kind === "session_history" ? "Session questions" : `${run.brain_harness === "claude" ? "Claude" : "Codex"} brain`}
         </Text>
       </View>
     </Pressable>

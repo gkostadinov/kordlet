@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import sys
 import ssl
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 import urllib.error
 import urllib.request
 
@@ -16,6 +16,7 @@ from .config import identifier, load, read_secret
 
 MAX_LINE = 256 * 1024
 MAX_RESPONSE = 2 * 1024 * 1024
+MAX_BOARD_CURSOR = 1000000
 VERSIONS = ("2025-03-26", "2024-11-05")
 
 
@@ -35,7 +36,11 @@ PLAN = _schema({"summary": {"type": "string", "minLength": 1, "maxLength": 4000}
                     ("id", "title", "prompt", "harness", "depends_on"))}}, ("summary", "tasks"))
 TOOLS = [
     {"name": "list_projects", "description": "Discover permitted projects and their default brain and completion policy before creating a card.", "inputSchema": _schema({})},
-    {"name": "list_cards", "description": "Read the agent Kanban board and permitted projects. Use project defaults for quick intake.", "inputSchema": _schema({})},
+    {"name": "list_cards", "description": "Read the permitted Kanban board. Set include_history false to show current work; search filters approved card metadata, never raw archive messages. History is paginated; pass next_cursor to read the next page.",
+     "inputSchema": _schema({"project": ID,
+        "cursor": {"type": "string", "minLength": 1, "maxLength": 7, "pattern": "^(0|[1-9][0-9]{0,6})$"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+        "include_history": {"type": "boolean"}, "search": {"type": "string", "minLength": 1, "maxLength": 200}})},
     {"name": "create_card", "description": "Create a Kanban task. Auto starts immediately by default. Manual stays in the chosen initial lane. Use external_plan and base_commit to act as the planning brain directly.",
      "inputSchema": _schema({"project": ID, "description": {"type": "string", "minLength": 1, "maxLength": 20000},
         "title": {"type": "string", "minLength": 1, "maxLength": 240}, "autopilot": {"type": "boolean"},
@@ -90,7 +95,11 @@ def _safe(value, secrets=(), depth=0):
     if depth > 10:
         return "[bounded]"
     if isinstance(value, dict):
+        # A board page includes active cards as well as its history limit.
+        # Truncation here would skip history while advancing next_cursor.
         return {str(key)[:120]: ("[redacted]" if isinstance(item, str) and re.search(r"token|password|secret|authorization|api.?key", str(key), re.I)
+                                else [_safe(card, secrets, depth + 2) for card in item]
+                                if depth == 0 and key == "cards" and isinstance(item, list)
                                 else _safe(item, secrets, depth + 1)) for key, item in list(value.items())[:100]}
     if isinstance(value, list):
         return [_safe(item, secrets, depth + 1) for item in value[:100]]
@@ -99,6 +108,36 @@ def _safe(value, secrets=(), depth=0):
     if value is None or isinstance(value, (bool, int, float)):
         return value
     return "[unsupported]"
+
+
+def _board_query(values):
+    if not values or set(values) - {"project", "cursor", "limit", "history", "q"}:
+        raise ValueError("Invalid board query")
+    clean = {}
+    if "project" in values:
+        clean["project"] = identifier(values["project"], "board project")
+    if "cursor" in values:
+        value = values["cursor"]
+        if (not isinstance(value, str) or not re.fullmatch(r"0|[1-9][0-9]{0,6}", value)
+                or int(value) > MAX_BOARD_CURSOR):
+            raise ValueError("Invalid board cursor")
+        clean["cursor"] = value
+    if "limit" in values:
+        value = values["limit"]
+        if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,2}", value) or not 1 <= int(value) <= 100:
+            raise ValueError("Board limit must be 1–100")
+        clean["limit"] = value
+    if "history" in values:
+        if values["history"] not in {"0", "1"}:
+            raise ValueError("Board history must be 0 or 1")
+        clean["history"] = values["history"]
+    if "q" in values:
+        value = values["q"]
+        if (not isinstance(value, str) or not 1 <= len(value) <= 200 or not value.isprintable()
+                or not value.strip()):
+            raise ValueError("Board search must contain 1–200 printable characters")
+        clean["q"] = value.strip()
+    return urlencode(clean)
 
 
 class Client:
@@ -116,8 +155,22 @@ class Client:
         self.opener = urllib.request.build_opener(*handlers)
 
     def request(self, path, body=None, method=None):
-        if not path.startswith("/api/v1/") or "?" in path or ".." in path:
+        if (not isinstance(path, str) or not path.startswith("/api/v1/")
+                or any(ord(char) < 32 or ord(char) == 127 for char in path) or "#" in path):
             raise ValueError("Invalid controller API path")
+        parsed = urlsplit(path)
+        if ".." in parsed.path:
+            raise ValueError("Invalid controller API path")
+        if "?" in path:
+            if parsed.path != "/api/v1/board" or body is not None or method not in {None, "GET"}:
+                raise ValueError("Only board reads accept query arguments")
+            try:
+                pairs = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=5)
+            except ValueError:
+                raise ValueError("Invalid board query") from None
+            if len({key for key, _ in pairs}) != len(pairs):
+                raise ValueError("Duplicate board query argument")
+            path = parsed.path + "?" + _board_query(dict(pairs))
         data = json.dumps(body, allow_nan=False).encode("utf-8") if body is not None else None
         if method not in {None, "GET", "POST", "DELETE"}:
             raise ValueError("Unsupported controller method")
@@ -157,6 +210,10 @@ def _validate(value, schema):
     elif kind == "boolean":
         if not isinstance(value, bool):
             raise ValueError("Expected a boolean argument")
+    elif kind == "integer":
+        if (isinstance(value, bool) or not isinstance(value, int)
+                or not schema.get("minimum", -10**15) <= value <= schema.get("maximum", 10**15)):
+            raise ValueError("Invalid integer argument")
     elif kind == "array":
         if not isinstance(value, list) or not schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", 100):
             raise ValueError("Invalid list argument")
@@ -178,7 +235,13 @@ class BrainMCP:
         if name == "list_projects":
             return {"projects": self.client.request("/api/v1/snapshot").get("projects", [])}
         if name == "list_cards":
-            return self.client.request("/api/v1/board")
+            values = {key: str(arguments[key]) for key in ("project", "cursor", "limit") if key in arguments}
+            if "include_history" in arguments:
+                values["history"] = "1" if arguments["include_history"] else "0"
+            if "search" in arguments:
+                values["q"] = arguments["search"]
+            query = _board_query(values) if values else None
+            return self.client.request("/api/v1/board" + ("?" + query if query else ""))
         if name == "create_card":
             return self.client.request("/api/v1/cards", arguments)
         if name == "card_status":

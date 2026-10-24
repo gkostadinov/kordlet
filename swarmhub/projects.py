@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import json
+from pathlib import PurePosixPath, PureWindowsPath
 import re
 import shlex
 import shutil
@@ -22,6 +23,9 @@ from .github_api import branch_name
 from .store import now
 
 _KEY = "managed_projects"
+_CATALOG = "project_catalog"
+_BINDINGS = "project_history_bindings"
+_SOURCES = "project_catalog_sources"
 _HARNESS = {"codex", "claude"}
 _CREATE = {"github_repo", "name", "planner_harness", "test_command", "worker_ids", "idempotency_key"}
 _EDIT = _CREATE - {"github_repo"}
@@ -36,6 +40,25 @@ def _locked(c):
         else:
             with c.store.transaction():
                 yield
+
+
+@contextmanager
+def _catalog_locked(c):
+    # SQLite rolls back a rejected batch; restore its in-memory policy overlay
+    # as well, including node allowlists changed while adding bindings.
+    with c.lock:
+        snapshots = {key: deepcopy(c.config.get(key, {})) for key in ("projects", "worker_projects", "history_worker_projects")}
+        present = {key for key in snapshots if key in c.config}
+        try:
+            with _locked(c):
+                yield
+        except BaseException:
+            for key, value in snapshots.items():
+                if key in present:
+                    c.config[key] = value
+                else:
+                    c.config.pop(key, None)
+            raise
 
 
 def normalize_repo(value):
@@ -241,6 +264,217 @@ def initialize(c):
                 raise ValueError("Managed project ID conflicts with operator configuration")
             c.config["projects"][project_id] = deepcopy(project)
             _grant(c, project_id, [], project.get("selected_workers", []))
+        for project_id, project in c.store.setting(_CATALOG, {}).items():
+            current = c.config.setdefault("projects", {}).get(project_id)
+            if current is not None and not current.get("catalog"):
+                raise ValueError("Catalog project ID conflicts with operator configuration")
+            c.config["projects"][project_id] = deepcopy(project)
+        for project_id, bindings in c.store.setting(_BINDINGS, {}).items():
+            if project_id in c.config.get("projects", {}):
+                c.config["projects"][project_id]["history_directories"] = deepcopy(bindings)
+        _grant_history(c, None)
+        for project_id, project in c.config.get("projects", {}).items():
+            if project.get("managed") or project.get("history_directories"):
+                _grant_history(c, project_id)
+
+
+def _directory(machine, path):
+    machine = identifier(machine, "history machine")
+    if (not isinstance(path, str) or not 1 <= len(path) <= 4096
+            or any(ord(char) < 32 or ord(char) == 127 for char in path)
+            or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", path)
+            or path.startswith(("\\\\?\\", "\\\\.\\", "//?/", "//./"))):
+        raise ValueError("History directory must be an absolute POSIX or Windows path")
+    windows = PureWindowsPath(path).is_absolute()
+    parts = re.split(r"[\\/]", path) if windows else path.split("/")
+    if any(part in {".", ".."} for part in parts):
+        raise ValueError("History directory cannot contain relative path components")
+    if windows:
+        value = PureWindowsPath(path)
+        if value.drive.startswith("\\\\") and any(char in value.drive for char in '<>:"|?*@'):
+            raise ValueError("History network paths must not contain credentials or device syntax")
+        if any(any(char in '<>:"|?*' for char in part) for part in value.parts[1:]):
+            raise ValueError("Invalid Windows history directory")
+        normalized = str(value)
+    elif PurePosixPath(path).is_absolute():
+        normalized = str(PurePosixPath(path))
+    else:
+        raise ValueError("History directory must be absolute on its source machine")
+    # Filesystem roots are not project directory mappings.
+    if normalized == "/" or windows and len(PureWindowsPath(normalized).parts) < 2:
+        raise ValueError("Select a project directory, not a filesystem root")
+    return {"machine": machine, "path": normalized, "subtree": False}
+
+
+def _binding_key(binding):
+    path = binding["path"]
+    if PureWindowsPath(path).is_absolute():
+        path = str(PureWindowsPath(path)).casefold()
+    return binding["machine"], path
+
+
+def _grant_history(c, project_id):
+    # Private history access is a distinct permission. Neither catalog imports
+    # nor managed-project bindings may expand code execution node allowlists.
+    selected = c.config.get("session_history", {}).get("answer_workers", [])
+    if not isinstance(selected, list) or len(selected) > 100:
+        raise ValueError("History answer workers must be a bounded owner configuration")
+    for worker in selected:
+        identifier(worker, "history answer worker")
+    nodes, _, known = _nodes(c)
+    allowed = {worker for worker in selected if worker in known and not nodes.get(worker, {}).get("revoked")}
+    stored = c.store.setting("history_worker_projects", {})
+    configured = c.config.get("history_worker_projects", {})
+    scopes = {}
+    for worker in sorted(allowed):
+        projects = set()
+        for source in (stored, configured):
+            entries = source.get(worker, [])
+            if not isinstance(entries, list) or any(not isinstance(value, str) for value in entries):
+                raise ValueError("Invalid private history project scopes")
+            projects.update(value for value in entries if value in c.config.get("projects", {}))
+        if project_id is not None:
+            projects.add(project_id)
+        if projects:
+            scopes[worker] = sorted(projects)
+    c.store.set_setting("history_worker_projects", scopes)
+    c.config["history_worker_projects"] = deepcopy(scopes)
+
+
+def add_history_binding(c, project_id, machine, path):
+    """Persist an exact, private history mapping without granting execution."""
+    identifier(project_id, "project")
+    binding = _directory(machine, path)
+    with _catalog_locked(c):
+        project = c.config.get("projects", {}).get(project_id)
+        if project is None:
+            raise ValueError("History project is not enrolled")
+        stored = c.store.setting(_BINDINGS, {})
+        bindings = deepcopy(project.get("history_directories", []))
+        for item in stored.get(project_id, []):
+            if _binding_key(item) not in {_binding_key(value) for value in bindings}:
+                bindings.append(item)
+        key = _binding_key(binding)
+        if key not in {_binding_key(item) for item in bindings}:
+            if len(bindings) >= 100:
+                raise ValueError("History directory limit reached for this project")
+            bindings.append(binding)
+        stored[project_id] = bindings
+        c.store.set_setting(_BINDINGS, stored)
+        # Read the latest definition while holding the controller lock. A history
+        # import must not replace a concurrently edited verification policy.
+        for setting in (_KEY, _CATALOG):
+            definitions = c.store.setting(setting, {})
+            if project_id in definitions:
+                definitions[project_id]["history_directories"] = deepcopy(bindings)
+                c.store.set_setting(setting, definitions)
+        project["history_directories"] = deepcopy(bindings)
+        _grant_history(c, project_id)
+    return binding
+
+
+def _catalog_entry(value):
+    allowed = {"source_id", "name", "machine", "path", "github_repo"}
+    if not isinstance(value, dict) or set(value) - allowed or not {"source_id", "name", "machine", "path"} <= set(value):
+        raise ValueError("Catalog entries accept only source_id, name, machine, path and optional github_repo")
+    source_id = value["source_id"]
+    if not isinstance(source_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}", source_id):
+        raise ValueError("Invalid catalog source ID")
+    binding = _directory(value["machine"], value["path"])
+    repo = value.get("github_repo")
+    if repo is not None:
+        repo = normalize_repo(repo)
+    return {"source_id": source_id, "name": _text(value["name"], "catalog project name"),
+            "machine": binding["machine"], "path": binding["path"], "github_repo": repo}
+
+
+def import_catalog(c, body):
+    """Import owner-reviewed Codex project metadata; never read or clone source."""
+    if not isinstance(body, dict) or set(body) - {"entries", "idempotency_key"}:
+        raise ValueError("Catalog import accepts entries and optional idempotency_key")
+    values = body.get("entries")
+    if not isinstance(values, list) or not 1 <= len(values) <= 100:
+        raise ValueError("Catalog import requires 1–100 reviewed project entries")
+    entries = [_catalog_entry(value) for value in values]
+    if len({entry["source_id"] for entry in entries}) != len(entries):
+        raise ValueError("Catalog source IDs must be unique in one import")
+    key = _text(body["idempotency_key"], "idempotency key", 200) if "idempotency_key" in body else None
+    receipt_key = "catalog_request:" + hashlib.sha256(key.encode()).hexdigest() if key else None
+    digest = hashlib.sha256(json.dumps(sorted(entries, key=lambda entry: entry["source_id"]), sort_keys=True).encode()).hexdigest()
+    with _catalog_locked(c):
+        prior = c.store.setting(receipt_key) if receipt_key else None
+        if prior:
+            if prior["digest"] != digest:
+                from .controller import Conflict
+                raise Conflict("Catalog idempotency key was already used with different entries")
+            return {**prior["counts"], "projects": [_public(c, project_id, c.config["projects"][project_id]) for project_id in prior["project_ids"]]}
+        catalog = c.store.setting(_CATALOG, {})
+        sources = c.store.setting(_SOURCES, {})
+        counts = {"imported": 0, "updated": 0, "reused": 0}
+        project_ids = []
+        for entry in entries:
+            source_id = entry["source_id"]
+            if source_id not in sources and len(sources) >= 1000:
+                raise ValueError("Catalog source alias limit reached")
+            binding = {key: entry[key] for key in ("machine", "path")}
+            binding["subtree"] = False
+            project_id = sources.get(source_id)
+            if project_id is not None and project_id not in c.config.get("projects", {}):
+                raise ValueError("Catalog source mapping references a missing project")
+            if project_id is None:
+                matches = []
+                for candidate_id, candidate in c.config.get("projects", {}).items():
+                    same_name = candidate.get("name", candidate_id).casefold() == entry["name"].casefold()
+                    same_repo = entry["github_repo"] and str(candidate.get("github_repo") or "").casefold() == entry["github_repo"].casefold()
+                    same_directory = _binding_key(binding) in {_binding_key(item) for item in candidate.get("history_directories", [])}
+                    if same_name and (candidate.get("managed") is True and same_repo or same_directory):
+                        matches.append(candidate_id)
+                if len(matches) == 1:
+                    project_id = matches[0]
+                    counts["reused"] += 1
+                else:
+                    project_id = "catalog-" + hashlib.sha256(source_id.encode()).hexdigest()[:24]
+                    if project_id in c.config.get("projects", {}):
+                        raise ValueError("Catalog project ID conflicts with an existing project")
+                    if len(catalog) >= 1000:
+                        raise ValueError("Catalog project limit reached")
+                    definition = {"name": entry["name"], "catalog": True, "managed": False, "history_only": True,
+                        "github_repo": entry["github_repo"], "planner_harness": "codex", "allowed_harnesses": ["codex", "claude"],
+                        "completion_action": "verify", "merge_policy": "never", "merge_enabled": False, "auto_merge": False,
+                        "auto_deploy": False, "test_command": "", "test_commands": [], "merge_commands": [], "deploy_commands": [],
+                        "authorization": "Owner imported existing project metadata for history and context-only questions. New implementation, source execution and publication are not authorized.",
+                        "history_directories": [], "created_at": now(), "updated_at": now()}
+                    catalog[project_id] = definition
+                    c.config.setdefault("projects", {})[project_id] = deepcopy(definition)
+                    c.store.set_setting(_CATALOG, catalog)
+                    counts["imported"] += 1
+            project = c.config["projects"][project_id]
+            known_repo = project.get("github_repo")
+            if known_repo and entry["github_repo"] and known_repo.casefold() != entry["github_repo"].casefold():
+                from .controller import Conflict
+                raise Conflict("Catalog source repository changed; review a separate project mapping")
+            before = deepcopy(project)
+            if project.get("catalog"):
+                project["name"] = entry["name"]
+                if not known_repo and entry["github_repo"]:
+                    project["github_repo"] = entry["github_repo"]
+            add_history_binding(c, project_id, entry["machine"], entry["path"])
+            if project.get("catalog"):
+                if project != before:
+                    counts["updated"] += source_id in sources
+                    project["updated_at"] = now()
+                # add_history_binding may have updated other catalog definitions.
+                catalog = c.store.setting(_CATALOG, {})
+                catalog[project_id] = deepcopy(project)
+                c.store.set_setting(_CATALOG, catalog)
+            sources[source_id] = project_id
+            if project_id not in project_ids:
+                project_ids.append(project_id)
+        c.store.set_setting(_SOURCES, sources)
+        c.store.event("project.catalog_imported", {**counts, "project_ids": project_ids})
+        if receipt_key:
+            c.store.set_setting(receipt_key, {"digest": digest, "counts": counts, "project_ids": project_ids})
+        return {**counts, "projects": [_public(c, project_id, c.config["projects"][project_id]) for project_id in project_ids]}
 
 
 def _busy(c, project_id):
@@ -290,6 +524,7 @@ def create(c, body):
         c.store.set_setting("project_request:" + hashlib.sha256(key.encode()).hexdigest(), {"digest": digest, "project_id": project_id})
         c.config.setdefault("projects", {})[project_id] = deepcopy(project)
         _grant(c, project_id, [], selected)
+        _grant_history(c, project_id)
         # Real metadata can immediately populate branch pickers without another call.
         c.store.set_setting("github:" + project_id, {"repo": repo, "default_branch": metadata["default_branch"],
             "branches": metadata["branches"], "observed_at": now(), "truncated": metadata.get("truncated", False)})
@@ -363,6 +598,7 @@ def record_worker_status(c, worker_id, observations):
 
 def _public(c, project_id, project):
     managed = project.get("managed") is True
+    catalog = project.get("catalog") is True
     selected = project.get("selected_workers", []) if managed else []
     nodes, workers, _ = _nodes(c)
     details = []
@@ -377,7 +613,9 @@ def _public(c, project_id, project):
             report = {"status": "error", "reason": "hub_unavailable"}
         details.append({"id": worker_id, "online": bool(online), "enabled": bool(enabled), "ready": bool(ready),
                         "status": "ready" if ready else report.get("status", "connecting"), "reason": report.get("reason", "")})
-    if not managed:
+    if catalog:
+        status, message = "needs_source", "History ready; connect repository and checks to start new work"
+    elif not managed:
         status, message = "ready", "Operator-managed project"
         if not project.get("github_repo"):
             message = "Operator-managed fixture/history; connect a GitHub repository with Add project to discover real branches"
@@ -396,7 +634,8 @@ def _public(c, project_id, project):
         elif any(item["status"] == "error" for item in details):
             message = "A worker could not connect the repository; check its existing GitHub access or select another worker"
     return {"id": project_id, "name": project.get("name", project_id), "managed": managed,
-        "kind": "managed" if managed else "fixture" if not project.get("github_repo") else "operator",
+        "catalog": catalog, "history_only": project.get("history_only") is True,
+        "kind": "catalog" if catalog else "managed" if managed else "fixture" if not project.get("github_repo") else "operator",
         "github_repo": project.get("github_repo"), "default_branch": project.get("default_branch"),
         "planner_harness": project.get("planner_harness", "codex"), "allowed_harnesses": project.get("allowed_harnesses", ["codex", "claude"]),
         "completion_action": project.get("completion_action", "deploy" if project.get("auto_deploy") else "merge"),

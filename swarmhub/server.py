@@ -207,6 +207,29 @@ class Handler(BaseHTTPRequestHandler):
             route = parts[2:]
             c = self.server.controller
             from . import projects
+            from . import session_history
+            if len(route) == 3 and route[0] == "projects" and route[2] == "directories":
+                if role != "admin":
+                    raise PermissionError("Directory mappings require owner access")
+                c.project(route[1])
+                if method == "POST":
+                    body = self._body()
+                    if set(body) != {"machine", "path"}:
+                        raise ValueError("Directory mapping accepts machine and path only")
+                    projects.add_history_binding(c, route[1], body["machine"], body["path"])
+                    with c.lock, c.store.transaction():
+                        c.store.set_setting("session_history:cursor", None)
+                    importer = getattr(c, "_session_history", None)
+                    if importer:
+                        importer.next_poll = 0
+                    session_history.poll(c)
+                if method in {"GET", "POST"}:
+                    with c.lock:
+                        return self._reply(200, {"bindings": c.project(route[1]).get("history_directories", [])})
+            if method == "GET" and len(route) == 3 and route[0] == "workers" and route[2] == "history-grants":
+                if role != "worker" or route[1] != worker:
+                    raise PermissionError("Worker credential does not match history enrollment")
+                return self._reply(200, session_history.grants(c, worker))
             if method == "GET" and len(route) == 3 and route[0] == "workers" and route[2] == "projects":
                 if role != "worker" or route[1] != worker:
                     raise PermissionError("Worker credential does not match project enrollment")
@@ -218,6 +241,7 @@ class Handler(BaseHTTPRequestHandler):
                 if route == ["workers", "register"]:
                     result = c.register_worker(body, worker)
                     projects.record_worker_status(c, worker, body.get("project_enrollment", {}))
+                    session_history.record_paths(c, worker, body.get("history_paths", []))
                     return self._reply(200, result)
                 if len(route) != 3 or route[1] != worker:
                     raise PermissionError("Worker credential does not match path")
@@ -229,6 +253,7 @@ class Handler(BaseHTTPRequestHandler):
                     result = methods[action](worker, body)
                     if action == "heartbeat":
                         projects.record_worker_status(c, worker, body.get("project_enrollment", {}))
+                        session_history.record_paths(c, worker, body.get("history_paths", []))
                     return self._reply(200, result)
                 return self._reply(404, {"error": "Unknown worker route"})
             if method == "GET" and len(route) in {2, 3} and route[0] == "artifacts" and (len(route) == 2 or route[2] == "file"):
@@ -258,14 +283,29 @@ class Handler(BaseHTTPRequestHandler):
                     body = self._body()
                     if route == ["projects", "preview"]:
                         return self._reply(200, projects.preview(c, body))
+                    if route == ["projects", "import"]:
+                        result = projects.import_catalog(c, body)
+                        importer = getattr(c, "_session_history", None)
+                        if importer:
+                            importer.next_poll = 0
+                        session_history.poll(c)
+                        return self._reply(200, result)
                     if len(route) == 1:
                         return self._reply(200, projects.create(c, body))
                     return self._reply(200, projects.update(c, route[1], body))
             if method == "GET" and route == ["board"]:
-                project = parse_qs(parsed.query).get("project", [None])[0]
+                query = parse_qs(parsed.query)
+                if set(query) - {"project", "cursor", "limit", "history", "q"} or any(len(values) != 1 for values in query.values()):
+                    raise ValueError("Invalid board query")
+                history = query.get("history", ["1" if query.get("q", [""])[0].strip() else "0"])[0]
+                if history not in {"0", "1"}:
+                    raise ValueError("History visibility must be 0 or 1")
+                project = query.get("project", [None])[0]
                 if role == "brain":
                     self._brain_scope(worker, "runs:read", project)
-                value = board.board(project)
+                allowed = self.server.brain_tokens[worker].get("projects", []) if role == "brain" else None
+                value = board.board(project, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [100])[0],
+                                    allowed_projects=allowed, include_history=history == "1", search=query.get("q", [None])[0])
                 if role == "brain":
                     allowed = self.server.brain_tokens[worker].get("projects", [])
                     value["cards"] = [card for card in value.get("cards", []) if card["project"] in allowed]
@@ -346,6 +386,9 @@ class Handler(BaseHTTPRequestHandler):
                 if route == ["snapshot"]:
                     snapshot = c.snapshot()
                     snapshot["projects"] = projects.list_projects(c)["projects"]
+                    if role == "admin":
+                        with c.lock:
+                            snapshot["history"] = c.store.setting(session_history.STATUS_KEY, {"availability": "disabled"})
                     if role == "brain":
                         projects = self.server.brain_tokens[worker].get("projects", [])
                         snapshot["runs"] = [r for r in snapshot["runs"] if r["project"] in projects]
@@ -430,6 +473,8 @@ def serve(config: dict):
                 get_board(c).tick()
                 from .hub_intake import poll as poll_hub
                 poll_hub(c)
+                from .session_history import poll as poll_history
+                poll_history(c)
             except Exception:
                 # Exit rather than keep accepting work without durable recovery checks.
                 clock_failed.set()

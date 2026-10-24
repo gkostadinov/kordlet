@@ -1,4 +1,27 @@
-import type { BoardCard, Lane } from "./types";
+import type { Board, BoardCard, Lane, Worker } from "./types";
+
+/** Every page refreshes ordinary cards; retain only explicitly loaded session history. */
+export function mergeBoardPage(previous: Board | null, incoming: Board, append = false, preserveCursor = false): Board {
+  const history = (card: BoardCard) => card.origin?.source === "session_history" || card.status === "imported_history";
+  const oldHistory = previous?.cards.filter(history) ?? [];
+  const newHistory = incoming.cards.filter(history);
+  const fresh = new Map(incoming.cards.map((card) => [card.id, card]));
+  const ordered = append ? [...oldHistory, ...newHistory] : [...newHistory, ...oldHistory];
+  const cards = new Map(incoming.cards.filter((card) => !history(card)).map((card) => [card.id, card]));
+  for (const card of ordered) if (!cards.has(card.id)) cards.set(card.id, fresh.get(card.id) ?? card);
+  return { ...incoming, cards: [...cards.values()], next_cursor: !append && preserveCursor && previous ? previous.next_cursor : incoming.next_cursor };
+}
+
+/** Search only public metadata already loaded for the selected board. */
+export function matchesCardMetadata(card: BoardCard, query: string, workers: Pick<Worker, "id" | "machine">[] = []): boolean {
+  const term = query.trim().toLocaleLowerCase();
+  if (!term) return true;
+  const origin = card.origin;
+  return [card.title, card.description, card.assignee?.harness, card.assignee?.worker_id,
+    origin?.provider, origin?.tool, origin?.machine, origin?.thread_id,
+    workers.find((worker) => worker.id === card.assignee?.worker_id)?.machine]
+    .filter((value) => typeof value === "string").join(" ").toLocaleLowerCase().includes(term);
+}
 export const laneNames: Record<Lane, string> = {
   backlog: "To do",
   plan: "Plan",
@@ -17,8 +40,9 @@ export const laneDescriptions: Record<Lane, string> = {
   done: "Finished work and external completion reports. Each card states what was verified.",
 };
 
-export function completionLabel(card: Pick<BoardCard, "lane" | "completion" | "managed_externally">): string | undefined {
+export function completionLabel(card: Pick<BoardCard, "lane" | "completion" | "managed_externally" | "origin" | "status">): string | undefined {
   if (card.lane !== "done") return undefined;
+  if (card.origin?.source === "session_history" || card.status === "imported_history" || card.completion?.action === "imported_history") return "Imported history · unverified";
   if (card.managed_externally || card.completion?.action === "externally_reported") return "Reported complete · unverified";
   return card.completion?.action === "verify" ? "Verified"
     : card.completion?.action === "merge" ? "Merged"
@@ -31,6 +55,7 @@ export function externalProvider(card: Pick<BoardCard, "origin" | "assignee">): 
 }
 
 export function activityLabel(card: Pick<BoardCard, "status" | "current_stage_dispatched_at" | "current_stage_started_at" | "managed_externally" | "external_status">): string | undefined {
+  if (card.status === "imported_history") return "Imported history · unverified";
   if (card.managed_externally) return ({ active: "Reported active", queued: "Reported queued", blocked: "Reported blocked", failed: "Reported failed", cancelled: "Reported stopped", done: "Reported complete · unverified" } as Record<string, string>)[card.external_status || ""] || "External session";
   if (!["planning", "implementing", "testing", "reviewing", "merging", "deploying", "queued", "running"].includes(card.status)) return undefined;
   if (card.current_stage_started_at) return "Processing";

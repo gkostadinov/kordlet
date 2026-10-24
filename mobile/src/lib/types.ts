@@ -19,11 +19,13 @@ export interface Project {
   default_branch?: string | null;
   github_repo?: string | null;
   managed?: boolean;
-  kind?: "managed" | "fixture" | "operator";
+  kind?: "managed" | "fixture" | "operator" | "catalog";
+  catalog?: boolean;
+  history_only?: boolean;
   test_command?: string;
   selected_workers?: string[];
   readiness?: {
-    status: "connecting" | "ready" | "needs_workers" | "needs_checks" | "fixture";
+    status: "connecting" | "ready" | "needs_workers" | "needs_checks" | "needs_source" | "fixture";
     message: string;
     workers: { id: string; online: boolean; enabled: boolean; ready: boolean; status: string; reason: string }[];
   };
@@ -45,6 +47,9 @@ export interface ProjectPreview {
   reason?: string;
 }
 export interface Run {
+  kind?: "session_history";
+  source_card_id?: string;
+  origin?: SessionOrigin;
   id: string;
   project: string;
   idea: string;
@@ -147,6 +152,7 @@ export interface Snapshot {
   workers: Worker[];
   projects: Project[];
   paused: boolean;
+  history?: { availability: string; last_success_at?: string | null; imported?: number; unmatched?: number; scanning?: boolean };
 }
 export interface Machine {
   id: string;
@@ -212,7 +218,7 @@ export interface BoardCard {
   assignment_explicit?: boolean;
   completion_action?: "verify" | "merge" | "deploy";
   completion?: { action: "verify" | "merge" | "deploy"; head: string }
-    | { action: "externally_reported"; verified: false; reported_at?: string };
+    | { action: "externally_reported" | "imported_history"; verified: false; reported_at?: string };
   target_branch: string | null;
   autopilot: boolean;
   run_id: string | null;
@@ -231,15 +237,33 @@ export interface BoardCard {
   managed_externally?: boolean;
   read_only?: boolean;
   mutation_blocked?: string;
-  origin?: { source: "agent_hub"; task_id: string; agent_id?: string; machine?: string; tool?: string; thread_id?: string; task_reference?: string; task_show_argv?: string[] };
+  origin?: SessionOrigin;
+  followup?: { run_id: string | null; mode: "recorded_context"; available: boolean; reason?: string };
   external_status?: string;
   external_stage?: "plan" | "implement" | "test" | "review" | null;
   external_progress?: string;
   external_reported_at?: string;
 }
+export interface SessionOrigin {
+  source: "agent_hub" | "session_history";
+  provider?: string;
+  tool?: string;
+  machine?: string;
+  thread_id?: string;
+  project_path?: string;
+  source_updated_at?: string;
+  session_key?: string;
+  task_id?: string;
+  agent_id?: string;
+  task_reference?: string;
+  task_show_argv?: string[];
+}
 export interface Board {
   cards: BoardCard[];
   lanes: Lane[];
+  total?: number;
+  history_total?: number;
+  next_cursor?: string | null;
 }
 export interface Branches {
   available: boolean;
