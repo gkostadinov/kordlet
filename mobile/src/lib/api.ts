@@ -153,6 +153,7 @@ export class ApiClient {
   brainstorm = (id: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}`);
   createBrainstorm = (project: string, idea: string, brain: Harness, key: string) => this.request<BrainstormDraft>("/api/v1/brainstorms", "POST", { project, idea, brain_harness: brain, idempotency_key: key });
   answerBrainstorm = (id: string, body: { text?: string; answers?: Record<string, string | string[]>; revision: number }, key: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}/messages`, "POST", { ...body, idempotency_key: key });
+  retryBrainstorm = (id: string, revision: number, key: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}/retry`, "POST", { revision, idempotency_key: key });
   saveBrainstorm = (id: string, plan: PlanningPlan, revision: number, key: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}`, "POST", { plan, revision, idempotency_key: key });
   configureBrainstorm = (id: string, autopilot: boolean, revision: number, key: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}`, "POST", { autopilot, revision, idempotency_key: key });
   configureBrainstormCI = (id: string, ci_autofix: boolean, revision: number, key: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}`, "POST", { ci_autofix, revision, idempotency_key: key });

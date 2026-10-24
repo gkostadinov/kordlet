@@ -1148,6 +1148,7 @@ class Controller(Management):
             run = self.store.get("runs", job["run_id"])
             publication_pending = False
             ci_failed = False
+            job.pop("brainstorm_format_validated", None)
             try:
                 self._check_evidence(job, result)
                 self._validate_git(job, result)
@@ -1176,9 +1177,22 @@ class Controller(Management):
                         result = {**result, "ok": False, "error": "invalid_plan", "summary": "Planner returned an invalid bounded task DAG",
                                   "data": {**result.get("data", {}), "failure": {"category": "plan", "reason": "invalid_plan"}}}
                 if result["ok"] and job["stage"] == "brainstorm":
-                    from .brainstorm import get_brainstorms
+                    from .brainstorm import get_brainstorms, ResponseFormatError
                     manager = get_brainstorms(self)
-                    manager.validate_response(manager._raw(run["brainstorm_id"]), result)
+                    try:
+                        manager.validate_response(manager._raw(run["brainstorm_id"]), result)
+                    except (ValueError, KeyError, TypeError) as exc:
+                        format_error = isinstance(exc, ResponseFormatError)
+                        if not run.get("base_commit"):
+                            run["base_commit"] = result.get("data", {}).get("git", {}).get("base_commit")
+                            self.store.put("runs", run)
+                        data = {key: value for key, value in result.get("data", {}).items() if key != "brainstorm"}
+                        data["failure"] = {"category": "response_format", "reason": "structured_response_invalid" if format_error else "planning_schema_invalid"}
+                        result = {**result, "ok": False,
+                            "error": "brainstorm_response_format" if format_error else "brainstorm_response_invalid",
+                            "summary": "The main brain did not return a valid structured planning response." if format_error else "The main brain returned a planning response that did not match the required question and task schema.",
+                            "data": data}
+                        if format_error: job["brainstorm_format_validated"] = True
                 if result["ok"] and job["stage"] == "review":
                     review = structured(result)
                     if not isinstance(review.get("approved"), bool):
@@ -2134,6 +2148,9 @@ class Controller(Management):
                 raise ValueError("Progress event too large")
             self.store.event("worker." + kind, {**redact(data), "job_id": job["id"], "worker_id": worker_id}, job["run_id"])
             if kind == "session.started" and job["stage"] != "answer":
+                if job["stage"] == "brainstorm" and not job.get("provider_started_at"):
+                    job["provider_started_at"] = now()
+                    self.store.put("jobs", job)
                 run = self.store.get("runs", job["run_id"])
                 if "first_session_latency_ms" not in run.get("metrics", {}):
                     run.setdefault("metrics", {})["first_session_latency_ms"] = round((time.time() - datetime.fromisoformat(run["created_at"]).timestamp()) * 1000)

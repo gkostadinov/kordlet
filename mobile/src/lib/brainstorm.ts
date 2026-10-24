@@ -63,28 +63,71 @@ export class DraftRequests {
 }
 export const draftRequests = new DraftRequests();
 
-export type DraftMutation = { action: "message" | "save" | "commit" | "mode" | "ci"; revision: number; value?: { text: string; answers: Record<string, string | string[]> } | PlanningPlan | boolean };
-type LocalMessage = { revision: number; text: string; answers: Record<string, string | string[]> };
+export type DraftMutation = { action: "message" | "retry" | "save" | "commit" | "mode" | "ci"; revision: number; value?: { text: string; answers: Record<string, string | string[]> } | PlanningPlan | boolean };
+type LocalMessage = { revision: number; text: string; answers: Record<string, string | string[]>; followLatest?: boolean };
 type LocalPlan = { revision: number; plan: PlanningPlan };
-export interface DraftEdits { message?: LocalMessage; plan?: LocalPlan; request?: DraftMutation; error?: string; conflict?: boolean }
-const edits = new WeakMap<object, Map<string, DraftEdits>>();
+export interface DraftEdits { message?: LocalMessage; plan?: LocalPlan; request?: DraftMutation; error?: string; conflict?: boolean; sending?: boolean; acknowledgedRoundRevision?: number; observedDraft?: BrainstormDraft }
+interface DraftEntry { value: DraftEdits; version: number; listeners: Set<() => void> }
+const edits = new WeakMap<object, Map<string, DraftEntry>>();
+function draftEntry(scope: object, id: string): DraftEntry {
+  let drafts = edits.get(scope); if (!drafts) { drafts = new Map(); edits.set(scope, drafts); }
+  let entry = drafts.get(id); if (!entry) { entry = { value: {}, version: 0, listeners: new Set() }; drafts.set(id, entry); } return entry;
+}
 /** Unsubmitted edits and unconfirmed mutation snapshots live only in this login's memory. */
 export function draftEdits(scope: object, id: string): DraftEdits {
-  let drafts = edits.get(scope); if (!drafts) { drafts = new Map(); edits.set(scope, drafts); }
-  let value = drafts.get(id); if (!value) { value = {}; drafts.set(id, value); } return value;
+  return draftEntry(scope, id).value;
+}
+export function draftEditsVersion(scope: object, id: string): number { return draftEntry(scope, id).version; }
+export function subscribeDraftEdits(scope: object, id: string, listener: () => void): () => void {
+  const entry = draftEntry(scope, id); entry.listeners.add(listener); return () => { entry.listeners.delete(listener); };
+}
+export function notifyDraftEdits(scope: object, id: string) {
+  const entry = draftEntry(scope, id); entry.version++; for (const listener of entry.listeners) listener();
+}
+/** Route remounts keep the last public receipt; older idempotent replies cannot rewind it. */
+export function observeBrainstorm(scope: object, id: string, draft: BrainstormDraft) {
+  const local = draftEdits(scope, id);
+  if (draft.id !== id || !Number.isInteger(draft.revision) || draft === local.observedDraft || draft.revision < (local.observedDraft?.revision ?? -1)) return;
+  local.observedDraft = draft; notifyDraftEdits(scope, id);
+}
+/** Synchronous, login-scoped guard also covers a second screen opened mid-request. */
+export function beginDraftMutation(scope: object, id: string, value: DraftMutation): DraftMutation | null {
+  const local = draftEdits(scope, id); if (local.sending) return null;
+  const request = retainDraftMutation(scope, id, value);
+  local.sending = true; delete local.error; notifyDraftEdits(scope, id); return request;
+}
+export function acceptDraftMutation(scope: object, id: string, action: DraftMutation["action"], revision: number) {
+  const local = draftEdits(scope, id);
+  const sent = local.request?.action === "message" ? local.request.value as LocalMessage | undefined : undefined;
+  const matches = sent && local.message && local.message.text === sent.text && JSON.stringify(local.message.answers) === JSON.stringify(sent.answers);
+  delete local.request; delete local.error; delete local.conflict; local.sending = false;
+  if (action === "message" || action === "retry") local.acknowledgedRoundRevision = revision;
+  if (action === "message" && matches) delete local.message;
+  if (action === "save") delete local.plan;
+  notifyDraftEdits(scope, id);
+}
+export function failDraftMutation(scope: object, id: string, error: string, status?: number) {
+  const local = draftEdits(scope, id); local.sending = false; local.error = error;
+  if (status !== undefined && status >= 400 && status < 500 && ![408, 429].includes(status)) {
+    delete local.request; local.conflict = status === 409;
+  }
+  notifyDraftEdits(scope, id);
 }
 export function rebaseDraftEdits(scope: object, id: string, revision: number) {
   const local = draftEdits(scope, id); if (local.message) local.message.revision = revision;
   if (local.plan) local.plan.revision = revision; delete local.request; delete local.error; delete local.conflict;
+  notifyDraftEdits(scope, id);
 }
 export function retainDraftMutation(scope: object, id: string, value: DraftMutation): DraftMutation {
   const local = draftEdits(scope, id);
   if (!local.request) local.request = JSON.parse(JSON.stringify(value)) as DraftMutation;
   return local.request;
 }
-export function editDraftMessage(scope: object, id: string, revision: number, text: string, answers: Record<string, string | string[]>) {
-  const local = draftEdits(scope, id); local.message = { revision: local.message?.revision ?? revision, text, answers };
+export function editDraftMessage(scope: object, id: string, revision: number, text: string, answers: Record<string, string | string[]>, followLatest = false) {
+  const local = draftEdits(scope, id); local.message = { revision: local.message?.revision ?? revision, text, answers, ...(followLatest || local.message?.followLatest ? { followLatest: true } : {}) };
 }
+/** A next message typed during a round is unsubmitted; an uncertain request stays pinned separately. */
+export function draftMessageRevision(local: DraftEdits, latest: number): number { return local.message?.followLatest ? latest : local.message?.revision ?? latest; }
 export function editDraftPlan(scope: object, id: string, revision: number, plan: PlanningPlan) {
   const local = draftEdits(scope, id); local.plan = { revision: local.plan?.revision ?? revision, plan };
 }

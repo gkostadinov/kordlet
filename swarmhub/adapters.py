@@ -124,7 +124,7 @@ def _brainstorm_capabilities(harness, binary, modified):
     argv = [binary, "exec", "--help"] if harness == "codex" else [binary, "--help"]
     result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
     required = (("--ignore-user-config", "--strict-config", "--disable") if harness == "codex" else
-                ("--tools", "--allowedTools", "--strict-mcp-config", "--mcp-config", "--safe-mode", "--restricted", "--no-chrome", "--disable-slash-commands"))
+                ("--tools", "--allowedTools", "--strict-mcp-config", "--mcp-config", "--safe-mode", "--restricted", "--no-chrome", "--disable-slash-commands", "--json-schema"))
     if result.returncode or any(flag not in result.stdout[:60000] for flag in required):
         raise ValueError("Installed harness cannot isolate read-only brainstorming integrations")
     if harness == "codex":
@@ -229,8 +229,10 @@ def build_command(harness: str, settings: dict, cwd: Path, stage: str) -> list[s
     elif read_only:
         command += ["--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob"]
         if brainstorming:
+            from .brainstorm import response_schema
             command += ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-                        "--safe-mode", "--restricted", "--no-chrome", "--disable-slash-commands"]
+                        "--safe-mode", "--restricted", "--no-chrome", "--disable-slash-commands",
+                        "--json-schema", json.dumps(response_schema(), separators=(",", ":"))]
     elif settings.get("allowed_tools"):
         allowed = settings["allowed_tools"]
         if not isinstance(allowed, list) or not all(isinstance(a, str) for a in allowed):
@@ -535,7 +537,7 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
             if kind == "item.completed":
                 item = event.get("item", {})
                 if isinstance(item, dict) and item.get("type") == "agent_message":
-                    final = str(item.get("text", ""))[:MAX_SUMMARY_CHARS]
+                    final = str(item.get("text", ""))[:80001 if stage == "brainstorm" else MAX_SUMMARY_CHARS]
             if kind == "turn.completed":
                 finished = True
                 usage = event.get("usage", {})
@@ -557,13 +559,13 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
             if kind == "result":
                 finished = True
                 failed = bool(event.get("is_error")) or event.get("subtype") not in (None, "success")
-                final = str(event.get("result", ""))[:MAX_SUMMARY_CHARS]
+                final = str(event.get("result", ""))[:80001 if stage == "brainstorm" else MAX_SUMMARY_CHARS]
                 usage = event.get("usage", {})
                 if isinstance(event.get("total_cost_usd"), (int, float)):
                     usage = dict(usage, total_cost_usd=event["total_cost_usd"])
                 if isinstance(event.get("structured_output"), dict):
                     structured = event["structured_output"]
-                    final = json.dumps(structured, ensure_ascii=False)[:MAX_SUMMARY_CHARS]
+                    final = json.dumps(structured, ensure_ascii=False)[:80001 if stage == "brainstorm" else MAX_SUMMARY_CHARS]
                 if failed:
                     errors = event.get("errors", [])
                     message = next((item for item in errors[:8] if isinstance(item, str) and item.strip()), None) if isinstance(errors, list) else None
@@ -603,6 +605,20 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
               "usage": usage if isinstance(usage, dict) else {},
               "data": {"harness": harness, "duration_s": outcome["duration_s"], "events_seen": event_count,
                        "permission_mode": effective_permission_mode(harness, settings.get("permission_mode"), stage)}}
+    if stage == "brainstorm" and ok:
+        from .brainstorm import decode_response, ResponseFormatError
+        try:
+            def safe(item):
+                if isinstance(item, dict): return {key: safe(value) for key, value in item.items()}
+                if isinstance(item, list): return [safe(value) for value in item]
+                return redact(item, secrets) if isinstance(item, str) else item
+            value = safe(decode_response(structured if structured is not None else final))
+            result["data"]["brainstorm"] = value
+            result["summary"] = value.get("summary", "Structured planning response")[:8000] if isinstance(value.get("summary"), str) else "Structured planning response"
+        except ResponseFormatError:
+            # The controller classifies this only after independently checking
+            # read-only source evidence. Do not publish raw malformed output.
+            result["summary"] = "The main brain did not return a valid structured planning response."
     if terminal_cleanup:
         result["data"]["completion_cleanup"] = "terminal_result"
     if stage != "evidence_answer":

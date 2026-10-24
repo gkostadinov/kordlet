@@ -40,6 +40,20 @@ authority stops the round for attention. Expired leases reject late results;
 the retry history remains recorded. Recovery never commits a draft or starts
 implementation.
 
+The conversation shows reply activity immediately after Send, then follows the
+controller's queued, preparing, responding or retrying state. A running worker
+does not imply the provider has started; responding begins only after its
+session-start receipt. A temporary connection error retains the last known
+activity and the unconfirmed request rather than silently sending a second one.
+
+Failed replies appear as Kordlet notices with expandable diagnostic details.
+For eligible failures, the owner's **Retry reply** starts a new bounded
+read-only round from the saved human context. It retains the original failed
+job, questions, answers and plan, without adding a fabricated user message.
+Repeating an unconfirmed retry uses its original revision and idempotency key.
+An expired automatic-recovery window does not prevent a deliberate owner retry;
+source-integrity or authority failures still require attention.
+
 Only **Add N tasks to To do** creates executable cards. The owner must use this
 action explicitly after required answers and a valid saved plan are ready and
 the current brain round has finished. One atomic commit creates the whole set
@@ -71,6 +85,7 @@ dependent card blocked with a reason.
 | `POST /api/v1/brainstorms` | Create a draft and queue one read-only round |
 | `GET /api/v1/brainstorms/<id>` | Read its conversation, questions, answers and plan |
 | `POST /api/v1/brainstorms/<id>/messages` | Send text or structured answers |
+| `POST /api/v1/brainstorms/<id>/retry` | Owner-only retry of an eligible failed reply |
 | `POST /api/v1/brainstorms/<id>` | Save the plan or permitted draft settings |
 | `POST /api/v1/brainstorms/<id>/commit` | Owner-only atomic creation of To do cards |
 

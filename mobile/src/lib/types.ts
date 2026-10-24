@@ -150,7 +150,7 @@ export interface Message {
   job_id?: string;
   in_reply_to?: string;
   status?: "answered" | "failed" | "blocked";
-  source?: "agent" | "controller_evidence";
+  source?: "agent" | "controller_evidence" | "controller";
 }
 export interface RunEvent {
   id: number;
@@ -340,7 +340,9 @@ export interface BrainstormDraft {
   status: "thinking" | "needs_answers" | "needs_plan" | "ready" | "blocked" | "committed";
   messages: Message[]; questions: BrainstormQuestion[]; answers: Record<string, string | string[]>;
   plan: PlanningPlan | null; can_commit: boolean; commit_blocked_reason?: string | null;
-  active_job_id?: string | null; active_job?: Pick<Job, "id" | "status" | "worker_id" | "harness" | "attempt" | "started_at"> & { machine?: string };
+  active_job_id?: string | null; active_job?: Pick<Job, "id" | "status" | "worker_id" | "harness" | "attempt" | "started_at"> & { machine?: string; provider_started_at?: string | null; max_attempts?: number; recovery_not_before?: number; brainstorm_wait_deadline?: number; brainstorm_retry_reason?: string };
+  retry?: { available: boolean; job_id?: string; reason?: string };
+  failure?: { reason_code: string; summary: string; job_id: string };
   created_cards: string[]; autopilot: boolean; target_branch?: string | null; created_at?: string; updated_at?: string;
 }
 export interface Branches {

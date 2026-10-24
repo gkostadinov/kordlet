@@ -1,15 +1,15 @@
 import React, { useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import type { BrainstormDraft, PlanningPlan, PlanningTask } from "../lib/types";
-import { draftEdits, editDraftMessage, editDraftPlan, validateEditablePlan } from "../lib/brainstorm";
+import { draftEdits, draftMessageRevision, editDraftMessage, editDraftPlan, validateEditablePlan } from "../lib/brainstorm";
 import { Button, Choice, colors, Icon, Note, s } from "./ui";
 
-export function BrainstormAnswers({ scope, draft, busy, send }: { scope: object; draft: BrainstormDraft; busy: boolean; send: (text: string, answers: Record<string, string | string[]>, revision: number) => void }) {
+export function BrainstormAnswers({ scope, draft, busy, sending = false, transportBusy = false, send }: { scope: object; draft: BrainstormDraft; busy: boolean; sending?: boolean; transportBusy?: boolean; send: (text: string, answers: Record<string, string | string[]>, revision: number) => void }) {
   const local = draftEdits(scope, draft.id);
   const [, redraw] = useState(0);
   const text = local.message?.text ?? "", answers = local.message?.answers ?? draft.answers;
-  function change(nextText: string, nextAnswers: Record<string, string | string[]>) {
-    editDraftMessage(scope, draft.id, draft.revision, nextText, nextAnswers); redraw(value => value + 1);
+  function change(nextText: string, nextAnswers: Record<string, string | string[]>, nextMessage = false) {
+    editDraftMessage(scope, draft.id, draft.revision, nextText, nextAnswers, nextMessage); redraw(value => value + 1);
   }
   const [showAnswered, setShowAnswered] = useState(false);
   const hasAnswer = (id: string) => Array.isArray(draft.answers[id]) ? !!draft.answers[id].length : !!draft.answers[id]?.trim();
@@ -32,8 +32,9 @@ export function BrainstormAnswers({ scope, draft, busy, send }: { scope: object;
         </Pressable>;
       })}
     </View>)}
-    <TextInput accessibilityLabel="Message to the main brain" value={text} onChangeText={value => change(value, answers)} placeholder="Clarify, answer, or refine the plan…" placeholderTextColor={colors.muted} multiline maxLength={12000} editable={!busy} style={[s.input, { minHeight: 88, textAlignVertical: "top" }]} />
-    <Button title={draft.questions.length ? "Send answers to main brain" : "Send to main brain"} icon="send" busy={busy} disabled={!text.trim() && !Object.keys(answers).length} onPress={() => send(text, answers, local.message?.revision ?? draft.revision)} />
+    <TextInput accessibilityLabel="Message to the main brain" value={text} onChangeText={value => change(value, answers, busy)} placeholder="Clarify, answer, or refine the plan…" placeholderTextColor={colors.muted} multiline maxLength={12000} editable={!transportBusy} style={[s.input, { minHeight: 88, textAlignVertical: "top" }]} />
+    {busy && !transportBusy && <Text style={s.tiny}>You can draft your next message. Send becomes available when this round is confirmed and finished.</Text>}
+    <Button title={sending ? "Sending…" : busy ? "Waiting for the round receipt" : draft.questions.length ? "Send answers to main brain" : "Send to main brain"} icon="send" disabled={busy || !text.trim() && !Object.keys(answers).length} onPress={() => send(text, answers, draftMessageRevision(local, draft.revision))} />
   </View>;
 }
 

@@ -294,7 +294,8 @@ class Handler(BaseHTTPRequestHandler):
                 from .brainstorm import get_brainstorms
                 manager = get_brainstorms(c)
                 def draft_view(value):
-                    return {**value, **({"can_commit": False, "commit_requires_owner": True} if role == "brain" else {})}
+                    return {**value, **({"can_commit": False, "commit_requires_owner": True,
+                        "retry": {**value.get("retry", {}), "available": False, "reason": "Only the owner may retry a failed planning round"}} if role == "brain" else {})}
                 def context():
                     return {"actor": "brain:" + worker if role == "brain" else "operator",
                             "owner": role == "admin", "task": True,
@@ -324,6 +325,10 @@ class Handler(BaseHTTPRequestHandler):
                     if role != "admin":
                         raise PermissionError("Only the owner can explicitly add a brainstorm plan to To do")
                     return self._reply(200, manager.commit(route[1], self._body(), action_context=context()))
+                if len(route) == 3 and route[2] == "retry" and method == "POST":
+                    if role != "admin":
+                        raise PermissionError("Only the owner may explicitly retry a failed planning round")
+                    return self._reply(200, manager.retry(route[1], self._body(), action_context=context()))
                 if len(route) in {2, 3}:
                     with c.lock:
                         project = manager._raw(route[1])["project"]
@@ -384,7 +389,8 @@ class Handler(BaseHTTPRequestHandler):
                 if role == "brain":
                     allowed = self.server.brain_tokens[worker].get("projects", [])
                     value["cards"] = [self._action_view(card, role, worker) for card in value.get("cards", []) if card["project"] in allowed]
-                    value["brainstorms"] = [{**draft, "can_commit": False, "commit_requires_owner": True}
+                    value["brainstorms"] = [{**draft, "can_commit": False, "commit_requires_owner": True,
+                        "retry": {**draft.get("retry", {}), "available": False, "reason": "Only the owner may retry a failed planning round"}}
                         for draft in value.get("brainstorms", []) if draft["project"] in allowed]
                 return self._reply(200, value)
             if method == "GET" and len(route) == 3 and route[0] == "projects" and route[2] == "branches":

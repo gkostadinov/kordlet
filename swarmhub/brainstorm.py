@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import json
+import re
 import time
 
 from .config import identifier
@@ -12,6 +13,56 @@ from .store import now, uid
 
 BRAINSTORM_WAIT_SECONDS = 15 * 60
 BRAINSTORM_RETRY_BACKOFF = 15
+MAX_RESPONSE_CHARS = 80000
+FORMAT_CORRECTION = ("\nResponse format correction: the previous read-only round did not produce a valid JSON response. "
+    "Return exactly the requested JSON object through the structured output schema. No introductory prose, Markdown, "
+    "code fences or commentary outside the object. Preserve the existing human request, answers and read-only boundaries.")
+
+
+class ResponseFormatError(ValueError):
+    """Transport shape is invalid; source/authority checks are separate."""
+
+
+def response_schema():
+    """Provider-native syntax contract; controller still validates DAG and question identity."""
+    def text(maximum, minimum=0): return {"type": "string", "minLength": minimum, "maxLength": maximum}
+    def obj(properties, required): return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
+    key = {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"}
+    option = obj({"id": key, "label": text(240, 1), "description": text(500)}, ["id", "label", "description"])
+    question = obj({"id": key, "prompt": text(2000, 1), "type": {"enum": ["text", "single_choice", "multi_choice"]},
+        "required": {"type": "boolean"}, "options": {"type": "array", "items": option, "maxItems": 12}},
+        ["id", "prompt", "type", "required", "options"])
+    task = obj({"id": key, "title": text(240, 1), "prompt": text(12000, 1),
+        "depends_on": {"type": "array", "items": key, "maxItems": 12},
+        "acceptance_criteria": {"type": "array", "items": text(500, 1), "maxItems": 8}},
+        ["id", "title", "prompt", "depends_on", "acceptance_criteria"])
+    plan = obj({"summary": text(2000), "tasks": {"type": "array", "items": task, "minItems": 1, "maxItems": 12}}, ["summary", "tasks"])
+    return obj({"summary": text(8000, 1), "questions": {"type": "array", "items": question, "maxItems": 12},
+        "plan": {"anyOf": [plan, {"type": "null"}]}}, ["summary", "questions", "plan"])
+
+
+def decode_response(value):
+    """Accept an object or one exact JSON document/fence, never prose extraction."""
+    if isinstance(value, str):
+        if len(value) > MAX_RESPONSE_CHARS: raise ResponseFormatError("Structured planning response exceeds its bound")
+        raw = value.strip()
+        if raw.startswith("```"):
+            match = re.fullmatch(r"```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```", raw)
+            if not match: raise ResponseFormatError("Expected one complete JSON object")
+            raw = match[1]
+        def unique(pairs):
+            result = {}
+            for key, item in pairs:
+                if key in result: raise ValueError("Duplicate JSON key")
+                result[key] = item
+            return result
+        try: value = json.loads(raw, object_pairs_hook=unique)
+        except (ValueError, RecursionError): raise ResponseFormatError("Expected one complete JSON object") from None
+    if not isinstance(value, dict): raise ResponseFormatError("Expected a JSON object")
+    try: size = len(json.dumps(value, ensure_ascii=True, allow_nan=False))
+    except (ValueError, TypeError, RecursionError): raise ResponseFormatError("Invalid JSON object") from None
+    if size > MAX_RESPONSE_CHARS: raise ResponseFormatError("Structured planning response exceeds its bound")
+    return value
 
 
 def _text(value, name, maximum, *, empty=False):
@@ -126,7 +177,7 @@ class BrainstormManager:
         if draft.get("status") == "committed": return "This plan was already added to To do"
         job = self.c.store.get("jobs", draft.get("active_job_id") or "")
         if job and job.get("status") in {"queued", "running"}: return "Wait for the main brain to finish this round"
-        if draft.get("status") == "blocked": return "Send a new message to resolve the failed planning round"
+        if draft.get("status") == "blocked": return "Retry the failed planning round or send a new message"
         for question in draft.get("questions", []):
             if question["required"] and not draft.get("answers", {}).get(question["id"]): return "Answer all required clarification questions first"
         if not draft.get("plan"): return "Ask the main brain for a task plan first"
@@ -142,8 +193,17 @@ class BrainstormManager:
                       can_commit=self._ready_reason(draft) is None, commit_blocked_reason=self._ready_reason(draft))
         job = self.c.store.get("jobs", draft.get("active_job_id") or "")
         if job:
-            result["active_job"] = {key: job.get(key) for key in ("id", "status", "worker_id", "machine", "harness", "attempt", "started_at", "recovery_not_before", "brainstorm_wait_deadline", "brainstorm_retry_reason")}
+            result["active_job"] = {key: job.get(key) for key in ("id", "status", "worker_id", "machine", "harness", "attempt", "started_at", "provider_started_at", "recovery_not_before", "brainstorm_wait_deadline", "brainstorm_retry_reason")}
             result["active_job"]["max_attempts"] = min(3, job["max_attempts"])
+        failed = self._failed_round(draft)
+        reason = self._retry_reason(draft, failed)
+        result["retry"] = {"available": reason is None, "job_id": failed["id"] if failed else None}
+        if reason: result["retry"]["reason"] = reason
+        if draft.get("status") == "blocked" and failed:
+            error = failed.get("result", {}).get("error")
+            result["failure"] = {"reason_code": "structured_response_invalid" if error == "brainstorm_response_format" else "planning_schema_invalid" if error == "brainstorm_response_invalid" else "planning_round_failed",
+                "summary": "The main brain returned an invalid planning response. Retry this round." if failed.get("result", {}).get("error") in {"brainstorm_response_format", "brainstorm_response_invalid"}
+                    else "The planning round did not finish. Review the status details or retry this round.", "job_id": failed["id"]}
         result["session_continuity"] = "Durable main-brain conversation; individual provider sessions are recorded per round"
         result.setdefault("ci_autofix", self.c.project(draft["project"]).get("ci_autofix", True))
         return result
@@ -180,6 +240,7 @@ class BrainstormManager:
         if active and active["status"] in {"queued", "running"}: raise Conflict("Wait for the current main-brain round")
 
     def _queue(self, draft):
+        draft.pop("failed_job_id", None)
         run = self.c.store.get("runs", draft["brain_run_id"])
         latest = draft["messages"][-1]
         snapshot = {"idea": draft["messages"][0]["text"], "latest_message": latest.get("text", ""),
@@ -300,10 +361,7 @@ class BrainstormManager:
 
     def validate_response(self, draft, result):
         value = result.get("data", {}).get("brainstorm")
-        if value is None:
-            raw = result["summary"].strip()
-            if raw.startswith("```"): raw = "\n".join(raw.splitlines()[1:-1])
-            value = json.loads(raw)
+        value = decode_response(result["summary"] if value is None else value)
         if not isinstance(value, dict) or set(value) - {"summary", "questions", "plan"}: raise ValueError("Invalid main-brain structured response")
         questions = validate_questions(value.get("questions", []))
         old_questions = {question["id"]: question for question in draft["questions"]}
@@ -346,11 +404,12 @@ class BrainstormManager:
         if (draft.get("active_job_id") != job["id"] or draft["revision"] != job.get("brainstorm_revision")
                 or run.get("status") == "cancelled" or draft.get("status") == "committed"): return
         if self._retry_infrastructure(run, job, draft): return
-        draft.update(active_job_id=None, status="blocked", revision=draft["revision"] + 1)
+        draft.update(active_job_id=None, status="blocked", revision=draft["revision"] + 1, failed_job_id=job["id"])
         draft.pop("brain_worker_id", None)
         from .adapters import redact
         summary = redact(job.get("result", {}).get("summary", "The main-brain round did not finish"))[:1000]
-        draft["messages"].append({"id": uid("message"), "role": "assistant", "text": summary, "status": "failed", "created_at": now()})
+        draft["messages"].append({"id": uid("message"), "role": "system", "source": "controller", "text": summary,
+            "status": "failed", "job_id": job["id"], "created_at": now()})
         self._put(draft)
         run.update(status="blocked", summary=summary, updated_at=now()); self.c.store.put("runs", run)
 
@@ -367,23 +426,81 @@ class BrainstormManager:
                 or job.get("brainstorm_wait_deadline", 0) <= time.time()
                 or self.c._work_block_reason(run)):
             return False
+        format_retry = (job.get("result", {}).get("error") == "brainstorm_response_format"
+                        and job.get("brainstorm_format_validated") is True
+                        and job.get("brainstorm_format_repairs", 0) < 1)
         classification = classify_failure(job)
         safe = {"authentication", "quota", "model", "network", "runtime", "sandbox", "lease"}
         typed = classification.get("failure_kind") in safe
         timeout = job.get("result", {}).get("error") == "timeout" and classification.get("reason") == "timeout"
-        if classification.get("category") != "infrastructure" or not (typed or timeout): return False
-        self.c._retry(run, job, "brainstorm_infrastructure", preserve_harness=True)
+        if not format_retry and (classification.get("category") != "infrastructure" or not (typed or timeout)): return False
+        self.c._retry(run, job, "brainstorm_format" if format_retry else "brainstorm_infrastructure", preserve_harness=True)
         if job.get("status") != "queued": return False
+        if format_retry:
+            job["brainstorm_format_repairs"] = job.get("brainstorm_format_repairs", 0) + 1
+            job.setdefault("brainstorm_original_prompt", job["prompt"])
+            job["prompt"] = job["brainstorm_original_prompt"] + FORMAT_CORRECTION
         job["recovery_not_before"] = time.time() + BRAINSTORM_RETRY_BACKOFF
-        job["brainstorm_retry_reason"] = classification["reason"]
+        job["brainstorm_retry_reason"] = "structured_response_invalid" if format_retry else classification["reason"]
+        job.pop("provider_started_at", None)
         job.pop("brainstorm_preferred_worker", None)
         self.c.store.put("jobs", job)
-        run.update(status="brainstorming", summary="The selected main brain is temporarily unavailable; retrying the same planning round on an eligible machine", updated_at=now())
+        run.update(status="brainstorming", summary="The main brain returned an invalid response format; retrying this read-only planning round once" if format_retry else "The selected main brain is temporarily unavailable; retrying the same planning round on an eligible machine", updated_at=now())
         self.c.store.put("runs", run)
         self.c.store.event("brainstorm.retry_queued", {"draft_id": draft["id"], "job_id": job["id"], "harness": draft["brain_harness"],
             "attempt": job["attempt"], "limit": min(3, job["max_attempts"]), "not_before": job["recovery_not_before"],
-            "deadline": job["brainstorm_wait_deadline"], "reason": classification["reason"]}, run["id"])
+            "deadline": job["brainstorm_wait_deadline"], "reason": job["brainstorm_retry_reason"]}, run["id"])
         return True
+
+    def _failed_round(self, draft):
+        jobs = [job for job in self.c.store.all("jobs", draft["brain_run_id"])
+                if job.get("stage") == "brainstorm" and job.get("brainstorm_id") == draft["id"]]
+        return max(jobs, key=lambda job: job.get("created_at", ""), default=None)
+
+    def _retry_reason(self, draft, job):
+        if draft.get("status") != "blocked": return "Only a failed planning round can be retried"
+        if len(draft.get("messages", [])) >= 48: return "This conversation reached its round limit; start a new brainstorm"
+        if not job or job.get("status") not in {"failed", "blocked", "lost"}: return "No failed planning round is available"
+        run = self.c.store.get("runs", draft["brain_run_id"])
+        if not run or run.get("status") == "cancelled" or self.c._work_block_reason(run): return "This conversation is no longer available for planning"
+        failure = job.get("result", {}).get("data", {}).get("failure", {})
+        legacy_format = job.get("result", {}).get("summary") == "Invalid worker evidence: Expecting value: line 1 column 1 (char 0)"
+        if (job.get("harness") != draft["brain_harness"] or job.get("result", {}).get("error") == "readonly_modified"
+                or failure.get("category") in {"integrity", "authority"}
+                or job.get("result", {}).get("summary", "").startswith("Invalid worker evidence:") and not legacy_format):
+            return "Source or authority evidence requires owner investigation before another round"
+        return None
+
+    def retry(self, draft_id, body, action_context=None):
+        if not isinstance(body, dict) or set(body) != {"revision", "idempotency_key"}: raise ValueError("Retry requires revision and idempotency_key")
+        if not isinstance(action_context, dict) or action_context.get("owner") is not True:
+            raise PermissionError("Only the owner may explicitly retry a failed planning round")
+        from .controller import Conflict
+        with self.c.lock, self.c.store.transaction():
+            key, digest, prior = self._request("retry", draft_id, body)
+            if prior: return prior
+            draft = self._raw(draft_id); self._editable(draft, body)
+            job = self._failed_round(draft); reason = self._retry_reason(draft, job)
+            if reason: raise Conflict(reason)
+            run = self.c.store.get("runs", draft["brain_run_id"])
+            previous = job
+            prompt = previous.get("brainstorm_original_prompt", previous["prompt"])
+            # Explicit owner intent starts a new bounded round; the old attempt
+            # ledger and its source evidence remain immutable.
+            job = self.c._job(run, "brainstorm", prompt, harness=draft["brain_harness"],
+                workspace_source={"source_context": previous.get("source_context")} if previous.get("source_context") else None)
+            draft.update(revision=draft["revision"] + 1, active_job_id=job["id"], status="thinking")
+            draft.pop("failed_job_id", None)
+            job.update(brainstorm_id=draft["id"], brainstorm_revision=draft["revision"],
+                       brainstorm_wait_deadline=time.time() + BRAINSTORM_WAIT_SECONDS,
+                       brainstorm_retry_reason="explicit_retry", retry_of_job_id=previous["id"])
+            self.c.store.put("jobs", job)
+            run.update(status="brainstorming", summary="Retrying the same read-only planning round", updated_at=now())
+            self.c.store.put("runs", run); self._put(draft)
+            response = self._public(draft); self._receipt(key, digest, response)
+            self.c.store.event("brainstorm.round_retry_requested", {"draft_id": draft_id, "job_id": job["id"],
+                "revision": draft["revision"], "retry_of_job_id": previous["id"], "attempt": job["attempt"], "limit": min(3, job["max_attempts"])}, run["id"])
+            return response
 
     def commit(self, draft_id, body, action_context=None):
         if not isinstance(body, dict) or set(body) != {"revision", "idempotency_key"}: raise ValueError("Commit requires revision and idempotency_key")

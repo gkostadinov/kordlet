@@ -1,5 +1,6 @@
 """A selected read-only brain may move hosts; its draft and authority cannot."""
 from copy import deepcopy
+import json
 from datetime import datetime, timezone
 import time
 import unittest
@@ -127,7 +128,8 @@ class BrainstormRecoveryTests(unittest.TestCase):
             {"ok": False, "summary": "Invalid worker evidence: malformed response"},
             *[{"ok": False, "summary": "Safe failure", "data": {"failure": {"category": category, "reason": reason}}} for category, reason in
               (("configuration", "config_conflict"), ("authority", "permission_denied"), ("integrity", "source_mismatch"))],
-            {"ok": True, "summary": "Not valid brainstorm JSON", "data": {"git": {"base_commit": "a" * 40, "head": "a" * 40}}}]
+            {"ok": True, "summary": json.dumps({"summary": "Invalid question schema", "questions": "bad", "plan": None}),
+             "data": {"git": {"base_commit": "a" * 40, "head": "a" * 40}}}]
         for index, failure in enumerate(failures):
             draft = self.create(key="stop-" + str(index)); job = self.c.claim("worker")["job"]
             self.fail_job(job, failure)
