@@ -1039,6 +1039,7 @@ class Controller(Management):
             if bundle:
                 repair["repair_bundle"] = json.loads(json.dumps(bundle))
             if board:
+                run["requested_lane"] = "implement"
                 board._assign(repair, card)
                 board._state(run, "implementing", run["summary"], "implement")
             else:

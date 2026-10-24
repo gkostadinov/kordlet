@@ -27,6 +27,9 @@ from .execution_settings import validate_model, validate_reasoning_effort
 MAX_STREAM_BYTES = 8 * 1024 * 1024
 MAX_LINE_BYTES = 1024 * 1024
 MAX_SUMMARY_CHARS = 24000
+TERMINAL_GRACE_SECONDS = 4.0
+JOB_ENV_LIMITS = {"KORDLET_EVIDENCE_DIR": 4096, "KORDLET_BASE_COMMIT": 128,
+                  "KORDLET_JOB_ID": 96, "KORDLET_RUN_ID": 96}
 
 
 def redact(value: str, secrets: tuple[str, ...] = ()) -> str:
@@ -200,17 +203,82 @@ def build_command(harness: str, settings: dict, cwd: Path, stage: str) -> list[s
     return command + args
 
 
-def _stop_process(process: subprocess.Popen) -> None:
-    if process.poll() is not None:
-        return
+def _posix_processes():
+    """Read identities and ancestry only; never arguments or environments."""
     try:
-        if os.name == "nt":
+        result = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,stat=,lstart="],
+                                capture_output=True, text=True, timeout=2)
+        if result.returncode or len(result.stdout) > 2 * 1024 * 1024:
+            return None
+        rows = {}
+        for line in result.stdout.splitlines()[:16384]:
+            fields = line.split(None, 4)
+            if len(fields) == 5:
+                try:
+                    rows[int(fields[0])] = (int(fields[1]), int(fields[2]), fields[3], fields[4].strip())
+                except ValueError:
+                    continue
+        return rows
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _descendants(pid, rows):
+    rows = rows or {}
+    owned = {pid}
+    # The process owns this newly created group. While its unreaped identity
+    # remains in ps, group members are attributable even after reparenting.
+    if pid in rows:
+        owned.update(child for child, row in rows.items() if row[1] == pid)
+    for _ in range(32):
+        children = {child for child, row in rows.items() if row[0] in owned}
+        if children <= owned:
+            break
+        owned.update(children)
+        if len(owned) > 1024:
+            break
+    return {child: rows[child] for child in sorted(owned - {pid})[:1024] if child in rows}
+
+
+def _stop_process(process: subprocess.Popen, descendants=None) -> bool:
+    """Stop this child and identity-checked descendants, including new groups."""
+    known = dict(descendants or {})
+    identity_reads_ok = True
+    if os.name != "nt":
+        rows = _posix_processes()
+        identity_reads_ok = rows is not None
+        known.update(_descendants(process.pid, rows))
+    def signal_descendants(sig):
+        nonlocal identity_reads_ok
+        rows = _posix_processes()
+        if rows is None:
+            identity_reads_ok = False
+            return []
+        live = []
+        for pid, original in known.items():
+            current = rows.get(pid)
+            # Birth identity fences PID reuse; zombies cannot retain pipes.
+            if current and current[3] == original[3] and not current[2].startswith("Z"):
+                live.append(pid)
+                if sig is not None:
+                    try:
+                        os.kill(pid, sig)
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        continue
+        return live
+    if os.name != "nt":
+        signal_descendants(signal.SIGTERM)
+    try:
+        if os.name == "nt" and process.poll() is None:
             subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-        else:
+        elif os.name != "nt" and process.poll() is None:
             os.killpg(process.pid, signal.SIGTERM)
     except (OSError, subprocess.SubprocessError):
-        process.terminate()
+        if process.poll() is None:
+            process.terminate()
     try:
         process.wait(timeout=3)
     except subprocess.TimeoutExpired:
@@ -222,11 +290,22 @@ def _stop_process(process: subprocess.Popen) -> None:
         except OSError:
             pass
         process.wait(timeout=3)
+    if os.name != "nt" and signal_descendants(None):
+        # Descendants may have created their own sessions, outside killpg(pid).
+        signal_descendants(signal.SIGKILL)
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            if not signal_descendants(None):
+                break
+            time.sleep(0.05)
+        return not signal_descendants(None) and identity_reads_ok
+    return identity_reads_ok
 
 
 def run_process(argv: list[str], cwd: Path, *, stdin: str = "", timeout_s: float = 1800,
                 on_line: Callable[[str, str], None] | None = None,
                 cancelled: Callable[[], bool] | None = None,
+                completed: Callable[[], bool] | None = None,
                 env: dict | None = None, max_bytes: int = MAX_STREAM_BYTES) -> dict:
     """Stream a trusted argv without a shell; terminate its whole process group."""
     if not argv or not all(isinstance(a, str) and "\0" not in a for a in argv):
@@ -259,14 +338,25 @@ def run_process(argv: list[str], cwd: Path, *, stdin: str = "", timeout_s: float
     closed = 0
     total = 0
     reason = None
+    completed_at = None
+    descendants = {}
     try:
-        while closed < 2:
+        while closed < 2 or process.poll() is None:
             if cancelled and cancelled():
                 reason = "cancelled"
                 break
-            if time.monotonic() - start > timeout_s:
+            current_time = time.monotonic()
+            if current_time - start > timeout_s:
                 reason = "timeout"
                 break
+            if completed and completed():
+                if completed_at is None:
+                    completed_at = current_time
+                    if os.name != "nt":
+                        descendants.update(_descendants(process.pid, _posix_processes()))
+                elif current_time - completed_at >= TERMINAL_GRACE_SECONDS:
+                    reason = "completed_cleanup"
+                    break
             try:
                 name, chunk = lines.get(timeout=0.1)
             except queue.Empty:
@@ -280,20 +370,45 @@ def run_process(argv: list[str], cwd: Path, *, stdin: str = "", timeout_s: float
                 break
             if on_line:
                 on_line(name, chunk.decode("utf-8", errors="replace").rstrip("\r\n"))
+        # Cancellation wins even if EOF and process exit happened together.
+        if cancelled and cancelled():
+            reason = "cancelled"
         if reason:
-            _stop_process(process)
-        else:
-            remaining = max(0.1, timeout_s - (time.monotonic() - start))
-            try:
-                process.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
+            prior_exit = None
+            if reason == "completed_cleanup":
+                if os.name != "nt":
+                    descendants.update(_descendants(process.pid, _posix_processes()))
+                prior_exit = process.poll()
+            clean = _stop_process(process, descendants)
+            if reason == "completed_cleanup" and not clean:
+                reason = "completed_cleanup_failed"
+            elif reason == "completed_cleanup" and prior_exit not in (None, 0):
+                reason = "exit_" + str(prior_exit)
+            if cancelled and cancelled():
+                reason = "cancelled"
+            elif reason == "completed_cleanup" and time.monotonic() - start > timeout_s:
                 reason = "timeout"
-                _stop_process(process)
     finally:
         if process.poll() is None:
-            _stop_process(process)
+            _stop_process(process, descendants)
     return {"returncode": process.returncode, "error": reason,
             "duration_s": round(time.monotonic() - start, 3), "output_bytes": total}
+
+
+def _job_environment(settings: dict, stage: str) -> dict | None:
+    """Pass worker-owned artifact metadata without accepting general env overrides."""
+    if "_job_env" not in settings:
+        return None
+    metadata = settings["_job_env"]
+    if stage != "implement":
+        raise ValueError("Job environment metadata is only available during implementation")
+    if (not isinstance(metadata, dict) or not set(metadata) <= JOB_ENV_LIMITS.keys()
+            or any(not isinstance(value, str) or not value.strip()
+                   or len(value) > JOB_ENV_LIMITS[key]
+                   or any(ord(character) < 32 or ord(character) == 127 for character in value)
+                   for key, value in metadata.items())):
+        raise ValueError("Invalid implementation job environment metadata")
+    return {**os.environ, **metadata}
 
 
 def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str,
@@ -420,21 +535,27 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
             on_event("progress", {"harness": harness, "event_type": safe_kind, "events_seen": event_count})
             last_progress = now
     try:
+        environment = _job_environment(settings, stage)
         command = build_command(harness, settings, Path(cwd), stage)
         persistent = command_persistent(harness, command)
         outcome = run_process(command, Path(cwd), stdin=prompt, timeout_s=timeout_s,
-                              on_line=line_received, cancelled=(lambda: evidence_tool_used or bool(cancelled and cancelled())) if stage == "evidence_answer" else cancelled)
+                              on_line=line_received, env=environment,
+                              completed=lambda: finished,
+                              cancelled=(lambda: evidence_tool_used or bool(cancelled and cancelled())) if stage == "evidence_answer" else cancelled)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         detail = _diagnostic(str(error), source="process_start", secrets=secrets)
         return {"ok": False, "summary": "Agent process could not start.",
                 "error": "process_start_failed", "session_persistent": False,
                 "data": {"harness": harness, "failure": detail}}
-    ok = outcome["returncode"] == 0 and finished and not failed and not outcome["error"] and bool(final.strip())
+    terminal_cleanup = outcome["error"] == "completed_cleanup"
+    ok = (outcome["returncode"] == 0 or terminal_cleanup) and finished and not failed and outcome["error"] in (None, "completed_cleanup") and bool(final.strip())
     summary = redact(final, secrets)[:MAX_SUMMARY_CHARS] if final else "Agent returned no final result."
     result = {"ok": ok, "summary": summary, "session_id": session_id, "session_persistent": persistent,
               "usage": usage if isinstance(usage, dict) else {},
               "data": {"harness": harness, "duration_s": outcome["duration_s"], "events_seen": event_count,
                        "permission_mode": effective_permission_mode(harness, settings.get("permission_mode"), stage)}}
+    if terminal_cleanup:
+        result["data"]["completion_cleanup"] = "terminal_result"
     if stage != "evidence_answer":
         result["data"]["requested_permission_mode"] = validate_permission_mode(harness, settings.get("permission_mode"))
     if settings.get("model") is not None:
@@ -446,7 +567,7 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
     if account_observations:
         result["account_observations"] = account_observations
     if not ok:
-        result["error"] = outcome["error"] or ("agent_failed" if failed else "incomplete_agent_stream" if not finished else f"exit_{outcome['returncode']}")
+        result["error"] = (outcome["error"] if not terminal_cleanup else None) or ("agent_failed" if failed else "incomplete_agent_stream" if not finished else f"exit_{outcome['returncode']}")
         detail = diagnostic or stderr_diagnostic
         if detail:
             result["data"]["failure"] = detail

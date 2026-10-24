@@ -56,7 +56,7 @@ class WorkerProfileTests(unittest.TestCase):
     def test_implementation_exports_only_artifact_metadata_and_uploads_private_receipts(self):
         self.worker.projects["demo"].update(evidence_globs=["*.png", "*.json"], env={"DEPLOY_ONLY": "must-stay-out-of-model-env"})
         def harness(*args):
-            env = args[1]["env"]
+            env = args[1]["_job_env"]
             self.assertNotIn("DEPLOY_ONLY", env)
             self.assertEqual(env["KORDLET_BASE_COMMIT"], self.base)
             output = Path(env["KORDLET_EVIDENCE_DIR"])
@@ -84,7 +84,7 @@ class WorkerProfileTests(unittest.TestCase):
             self.assertIn("Private review evidence files for this exact source head", args[2])
             image = self.worker.state / "review-inputs/job-profile-attempt-1/artifact-view.png"
             self.assertEqual(image.read_bytes(), raw)
-            self.assertNotIn("KORDLET_EVIDENCE_DIR", args[1].get("env", {}))
+            self.assertNotIn("KORDLET_EVIDENCE_DIR", args[1].get("_job_env", {}))
             return {"ok": True, "summary": '{"approved":true,"summary":"Fixture reviewed"}', "data": {}}
         with patch("swarmhub.worker.run_harness", side_effect=harness), patch.object(self.worker, "_request", return_value={**artifact, "data": base64.b64encode(raw).decode()}):
             result = self.worker.execute(job)

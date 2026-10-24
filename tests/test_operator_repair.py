@@ -133,6 +133,23 @@ class OperatorRepairTests(unittest.TestCase):
         self.assertEqual(len(repairs), 1)
         with self.assertRaises(Conflict): self.request(run, failed, instructions="Different scope")
 
+    def test_manual_repair_does_not_inherit_an_old_request_to_advance_to_review(self):
+        run, failed, _, bundle = self.failed(lane=True)
+        with self.c.lock, self.c.store.transaction():
+            saved = self.c.store.get("runs", run["id"]); saved["autopilot"] = False
+            self.c.store.put("runs", saved)
+            board = get_board(self.c); card = board._raw(run["card_id"]); card["autopilot"] = False; board._put(card)
+        response = self.request(run, failed)
+        job = self.c.claim("worker")["job"]
+        self.assertEqual(job["id"], response["job_id"])
+        self.c.complete("worker", {"job_id": job["id"], "lease_token": job["lease_token"], "result": {
+            "ok": True, "summary": "Source inspected", "data": {"git": {
+                "base_commit": "a" * 40, "head": "b" * 40, "bundle": bundle}}}})
+        saved = self.c.get_run(run["id"])
+        self.assertEqual(saved["status"], "implemented")
+        self.assertEqual(saved["requested_lane"], "implement")
+        self.assertFalse(any(j["stage"] == "test" and j["cycle"] == 3 for j in saved["jobs"]))
+
     def test_bad_body_old_cycle_unstarted_failure_and_cycle_budgets_are_rejected(self):
         run, failed, _, _ = self.failed()
         for body in ({"job_id": failed["id"]}, {"job_id": failed["id"], "idempotency_key": "a", "harness": "claude"},
