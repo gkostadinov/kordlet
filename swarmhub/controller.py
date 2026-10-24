@@ -1373,6 +1373,18 @@ class Controller(Management):
             return {**advice, "reason": "Successful prerequisite checkpoints are required"}
         return {**advice, "available": True}
 
+    def _clear_owner_recovery(self, run, job, *, retry=False):
+        """Supersede only this failure's automatic notice, retaining its ledger."""
+        if run.get("recovery", {}).get("job_id") == job["id"]:
+            run.pop("recovery", None)
+            self.store.put("runs", run)
+        state = self.store.setting("recovery:" + run["id"])
+        if isinstance(state, dict) and state.get("waiting", {}).pop(job["id"], None) is not None:
+            self.store.set_setting("recovery:" + run["id"], state)
+        if retry:
+            for field in ("recovery_failure_id", "recovery_action", "recovery_target", "recovery_not_before", "recovery_queue_since"):
+                job.pop(field, None)
+
     def repair(self, run_id: str, body: dict) -> dict:
         """Queue one owner-requested source repair without replaying publication."""
         identifier(run_id, "run id")
@@ -1491,6 +1503,7 @@ class Controller(Management):
                 raise ValueError("Original request and repair instructions are too long together; shorten repair instructions")
             evidence = str(failed.get("result", {}).get("summary", "Failure details were not recorded."))
             prompt = prefix + evidence[:min(8000, budget)]
+            self._clear_owner_recovery(run, failed)
             counts[origin_id] = count + 1
             run.update(cycle=cycle + 1, operator_repair_origin_job_id=origin_id, operator_repair_counts=counts,
                 summary="Owner requested repair of " + failed["stage"] + " findings", updated_at=now())
@@ -1614,6 +1627,8 @@ class Controller(Management):
             return response
 
     def _retry(self, run: dict, job: dict, reason: str):
+        if reason == "operator_retry":
+            self._clear_owner_recovery(run, job, retry=True)
         prior_result = job.get("result", {})
         previous = {"worker_id": job.get("worker_id"), "machine": job.get("machine"), "harness": job.get("harness"), "attempt": job["attempt"],
                     "reason": reason, "summary": prior_result.get("summary", "")[:4000],

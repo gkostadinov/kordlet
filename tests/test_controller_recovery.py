@@ -310,5 +310,58 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.assertEqual(state["cycle"], 0)
         self.assertEqual(sum(item["stage"] == "implement" for item in state["jobs"]), 4)
 
+    def test_owner_repair_clears_only_source_notice_and_wait_without_resetting_automatic_history(self):
+        self.project["max_repairs"] = 0
+        run, review = self.review()
+        self.finish("b", review, {"ok": True, "summary": '{"approved":false,"summary":"Source correction required"}'})
+        self.assertEqual(self.c.get_run(run["id"])["recovery"]["status"], "needs_owner")
+        ledger = self.c.store.setting("recovery:" + run["id"])
+        ledger["waiting"][review["id"]] = {"failure_id": "source-wait", "not_before": 0}
+        ledger["waiting"]["unrelated-question"] = {"failure_id": "question-wait", "not_before": 9999999999}
+        self.c.store.set_setting("recovery:" + run["id"], ledger)
+        history = deepcopy(ledger["history"])
+        old = deepcopy(self.c.store.get("jobs", review["id"]))
+        response = self.c.repair(run["id"], {"job_id": review["id"], "idempotency_key": "owner-repair-clear"})
+        self.assertNotIn("recovery", self.c.get_run(run["id"]))
+        saved = self.c.store.setting("recovery:" + run["id"])
+        self.assertEqual(saved["history"], history)
+        self.assertNotIn(review["id"], saved["waiting"])
+        self.assertIn("unrelated-question", saved["waiting"])
+        self.assertEqual(self.c.store.get("jobs", review["id"]), old)
+        self.c.tick()
+        implementation = self.c.claim("a")["job"]
+        self.assertEqual(implementation["id"], response["job_id"])
+        self.assertTrue(implementation["operator_repair"])
+        self.assertNotIn("recovery", self.c.get_run(run["id"]))
+
+    def test_owner_retry_clears_stale_notice_and_routing_but_keeps_other_attention_and_budgets(self):
+        self.project["max_repairs"] = 0
+        run = self.submit(); impl = self.c.claim("a")["job"]; self.finish("a", impl, {"ok": True, "summary": "Implemented"})
+        test = self.c.claim("a")["job"]
+        self.finish("a", test, {"ok": False, "summary": "A failed trusted check"})
+        saved_job = self.c.store.get("jobs", test["id"])
+        saved_job.update(recovery_failure_id="old-automatic-failure", recovery_target={"worker_id": "b", "harness": None},
+                         recovery_not_before=time.time() + 3600, recovery_queue_since=time.time())
+        self.c.store.put("jobs", saved_job)
+        ledger = self.c.store.setting("recovery:" + run["id"])
+        ledger["waiting"][test["id"]] = {"failure_id": "old-automatic-failure", "not_before": 0}
+        self.c.store.set_setting("recovery:" + run["id"], ledger)
+        history = deepcopy(ledger["history"])
+        response = self.c.retry(run["id"], {"job_id": test["id"], "idempotency_key": "owner-retry-clear"})
+        self.assertEqual(response["job_id"], test["id"])
+        self.assertNotIn("recovery", self.c.get_run(run["id"]))
+        resumed = self.c.claim("a")["job"] or self.c.claim("b")["job"]
+        self.assertEqual((resumed["id"], resumed["attempt"]), (test["id"], 2))
+        self.assertNotIn("recovery_target", resumed)
+        self.assertEqual(self.c.store.setting("recovery:" + run["id"])["history"], history)
+        self.assertNotIn(test["id"], self.c.store.setting("recovery:" + run["id"])["waiting"])
+        # An explicit action on one failure must not erase a different question's notice.
+        notice = {"job_id": "another-question", "status": "needs_owner", "requires_owner": True}
+        current = self.c.store.get("runs", run["id"]); current["recovery"] = notice
+        self.c.store.put("runs", current)
+        with self.c.lock, self.c.store.transaction():
+            self.c._clear_owner_recovery(current, resumed)
+        self.assertEqual(self.c.get_run(run["id"])["recovery"], notice)
+
 
 if __name__ == "__main__": unittest.main()
