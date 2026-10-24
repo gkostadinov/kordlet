@@ -49,6 +49,7 @@ export function CardForm({
   const [assignmentExplicit, setAssignmentExplicit] = useState(initial?.assignment_explicit ?? false);
   const [target, setTarget] = useState(seed?.target_branch ?? "");
   const [autopilot, setAutopilot] = useState(seed?.autopilot ?? true);
+  const [ciAutofix, setCiAutofix] = useState(seed?.ci_autofix ?? true);
   const [picker, setPicker] = useState<"machine" | "branch" | null>(null);
   const eligible = workers.filter(
     (item) =>
@@ -60,6 +61,7 @@ export function CardForm({
     ...(assignmentExplicit ? { assignee: { harness, ...(worker ? { worker_id: worker } : {}) } } : {}),
     target_branch: target || null,
     autopilot,
+    ci_autofix: ciAutofix,
   });
   const changeHarness = (value: Harness) => {
     setHarness(value);
@@ -230,6 +232,7 @@ export function CardForm({
         />
       </View>
       {error && <Note tone="error">{error}</Note>}
+      <View style={s.spread}><View style={{ flex: 1 }}><Text style={s.body}>Automatically fix failed PR checks</Text><Text style={s.tiny}>Bounded code repair reuses the same verified task and PR.</Text></View><Switch accessibilityLabel="Automatically fix failed PR checks" value={ciAutofix} onValueChange={setCiAutofix} trackColor={{ true: colors.accent }} /></View>
       {!initial && startBlocked && <Note>{startBlocked}</Note>}
       {initial ? (
         <Button

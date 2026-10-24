@@ -67,6 +67,8 @@ class BrainScopeTests(unittest.TestCase):
                 self.denied("cards/" + card["id"], {"autopilot": True})
                 if policy.get("auto_deploy"):
                     self.denied("runs", {"project": "allowed", "idea": "Direct automatic publication", "idempotency_key": "deny"})
+                else:
+                    self.denied("runs", {"project": "allowed", "idea": "Direct automatic merge", "idempotency_key": "deny-merge"})
                 self.denied("cards/" + card["id"] + "/move", {"lane": "done"})
 
     def test_board_and_snapshot_do_not_reveal_out_of_scope_projects(self):
@@ -101,6 +103,86 @@ class BrainScopeTests(unittest.TestCase):
         snapshot = self.call('snapshot')
         self.assertEqual(snapshot['workers'][0]['projects'], ['allowed'])
         self.assertEqual([scope['repo'] for scope in snapshot['workers'][0]['publication_scopes']], ['owner/allowed'])
+
+    def test_brainstorm_scope_and_owner_commit_are_distinct_from_task_creation(self):
+        draft = self.call('brainstorms', {'project': 'allowed', 'idea': 'Discuss a scoped feature',
+            'brain_harness': 'codex', 'idempotency_key': 'scoped-draft'})
+        self.assertEqual(draft['project'], 'allowed')
+        self.assertFalse(draft['can_commit'])
+        self.assertTrue(draft['commit_requires_owner'])
+        self.denied('brainstorms', {'project': 'private', 'idea': 'Private feature', 'idempotency_key': 'private-draft'})
+        self.denied('brainstorms', {'project': 'allowed', 'idea': 'Auto without owner', 'autopilot': True,
+            'idempotency_key': 'auto-draft'})
+        self.server.brain_tokens['brain']['scopes'] = ['runs:read', 'runs:create', 'runs:message', 'cards:merge', 'runs:deploy']
+        before = len(self.c.store.all('runs'))
+        self.denied('brainstorms/' + draft['id'] + '/commit', {'revision': draft['revision'], 'idempotency_key': 'agent-commit'})
+        self.denied('brainstorms/' + draft['id'], {'revision': draft['revision'], 'autopilot': True,
+            'idempotency_key': 'agent-auto'})
+        self.assertEqual(len(self.c.store.all('runs')), before)
+        self.assertEqual(self.call('brainstorms?project=allowed')['drafts'][0]['id'], draft['id'])
+        self.assertFalse(self.call('brainstorms/' + draft['id'])['can_commit'])
+
+    def test_brainstorm_reads_and_messages_require_their_own_project_scopes(self):
+        from swarmhub.brainstorm import get_brainstorms
+        manager = get_brainstorms(self.c)
+        private = manager.create({'project': 'private', 'idea': 'Private planning context',
+            'idempotency_key': 'owner-private-draft'}, action_context={'owner': True})
+        self.denied('brainstorms/' + private['id'], None)
+        self.denied('brainstorms?project=private', None)
+        self.assertEqual(self.call('brainstorms')['drafts'], [])
+        draft = self.call('brainstorms', {'project': 'allowed', 'idea': 'Allowed planning context',
+            'idempotency_key': 'owner-allowed-draft'})
+        self.denied('brainstorms/' + draft['id'] + '/messages', {'revision': draft['revision'],
+            'text': 'More context', 'idempotency_key': 'no-message-scope'})
+        self.assertEqual([d['project'] for d in self.call('board')['brainstorms']], ['allowed'])
+
+    def test_task_delete_restore_are_owner_actions_and_trash_counts_are_project_scoped(self):
+        from swarmhub.board import get_board
+        from swarmhub.config import read_secret
+        from swarmhub.task_management import get_tasks
+        self.server.brain_tokens['brain']['scopes'] = ['runs:read', 'runs:create', 'runs:message', 'cards:merge', 'runs:deploy']
+        card = self.call('cards', {'project': 'allowed', 'description': 'Recoverable task', 'autopilot': False,
+            'start_immediately': False, 'idempotency_key': 'lifecycle-api-card'})
+        self.denied('cards/' + card['id'] + '/delete', {'idempotency_key': 'agent-delete'})
+        self.denied('cards/' + card['id'] + '/restore', {'idempotency_key': 'agent-restore'})
+        original_key = self.key
+        try:
+            self.key = read_secret(self.config['token_file'])
+            deleted = self.call('cards/' + card['id'] + '/delete', {'idempotency_key': 'owner-delete'})
+            self.assertTrue(deleted['deleted_at'])
+            self.assertEqual(self.call('cards/' + card['id'] + '/delete', {'idempotency_key': 'owner-delete'})['id'], card['id'])
+        finally:
+            self.key = original_key
+        private = get_board(self.c).create_card({'project': 'private', 'description': 'Private hidden record',
+            'autopilot': False, 'start_immediately': False})
+        get_tasks(self.c).delete(private['id'], {'idempotency_key': 'private-delete'})
+        trash = self.call('trash')
+        self.assertEqual([item['id'] for item in trash['cards']], [card['id']])
+        self.assertEqual(trash['total'], 1)
+        self.assertFalse(trash['cards'][0]['can_restore'])
+        self.denied('trash?project=private', None)
+        try:
+            self.key = read_secret(self.config['token_file'])
+            restored = self.call('cards/' + card['id'] + '/restore', {'idempotency_key': 'owner-restore'})
+            self.assertFalse(restored.get('deleted_at'))
+            self.assertFalse(restored['autopilot'])
+            self.assertIsNone(restored.get('run_id'))
+        finally:
+            self.key = original_key
+        self.assertEqual(self.call('trash?project=allowed')['cards'], [])
+
+    def test_snapshot_activity_counts_do_not_reveal_other_project_work(self):
+        self.c.register_worker({'id': 'shared', 'machine': 'fixture', 'projects': ['allowed', 'private'],
+            'harnesses': ['codex']}, 'shared')
+        for project in ('allowed', 'private'):
+            run = self.c.submit({'project': project, 'idea': 'Scoped counts fixture', 'idempotency_key': 'counts-' + project})
+            if project == 'private':
+                job = self.c.store.all('jobs', run['id'])[0]
+                job.update(status='running', worker_id='shared')
+                self.c.store.put('jobs', job)
+        snapshot = self.call('snapshot')
+        self.assertEqual(snapshot['queue'], {'queued': 1, 'running': 0, 'blocked': 0})
+        self.assertEqual(next(w for w in snapshot['workers'] if w['id'] == 'shared')['active_jobs'], 0)
 
 
 if __name__ == "__main__":

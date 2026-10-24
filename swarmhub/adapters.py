@@ -113,6 +113,27 @@ EVIDENCE_CODEX_FEATURES = (
     "goals", "request_permissions_tool", "tool_suggest", "enable_mcp_apps",
 )
 
+# Source inspection keeps the read-only shell and mandatory code-mode host;
+# global integrations and delegation cannot bypass explicit draft commitment.
+BRAINSTORM_CODEX_FEATURES = tuple(feature for feature in EVIDENCE_CODEX_FEATURES
+    if feature not in {"shell_tool", "unified_exec", "code_mode_host", "code_mode"})
+
+
+@lru_cache(maxsize=16)
+def _brainstorm_capabilities(harness, binary, modified):
+    argv = [binary, "exec", "--help"] if harness == "codex" else [binary, "--help"]
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+    required = (("--ignore-user-config", "--strict-config", "--disable") if harness == "codex" else
+                ("--tools", "--allowedTools", "--strict-mcp-config", "--mcp-config", "--safe-mode", "--restricted", "--no-chrome", "--disable-slash-commands"))
+    if result.returncode or any(flag not in result.stdout[:60000] for flag in required):
+        raise ValueError("Installed harness cannot isolate read-only brainstorming integrations")
+    if harness == "codex":
+        features = subprocess.run([binary, "features", "list"], capture_output=True, text=True, timeout=10)
+        names = {line.split()[0] for line in features.stdout[:60000].splitlines() if line.split()}
+        if features.returncode or not set(BRAINSTORM_CODEX_FEATURES) <= names:
+            raise ValueError("Installed Codex lacks required brainstorming isolation features")
+    return True
+
 
 @lru_cache(maxsize=16)
 def _evidence_capabilities(harness, binary, modified):
@@ -165,7 +186,12 @@ def build_command(harness: str, settings: dict, cwd: Path, stage: str) -> list[s
     evidence_only = stage == "evidence_answer"
     if evidence_only and not evidence_supported(harness, settings):
         raise ValueError("Installed harness cannot safely answer from evidence without tools")
-    read_only = stage in ("plan", "review", "answer", "evidence_answer")
+    brainstorming = stage == "brainstorm"
+    if brainstorming:
+        if args:
+            raise ValueError("Brainstorm isolation does not accept additional harness arguments")
+        _brainstorm_capabilities(harness, binary, Path(binary).stat().st_mtime_ns)
+    read_only = stage in ("plan", "review", "answer", "evidence_answer", "brainstorm")
     mode = effective_permission_mode(harness, settings.get("permission_mode"), stage)
     model = validate_model(settings.get("model"))
     reasoning = validate_reasoning_effort(harness, settings.get("reasoning_effort"))
@@ -183,6 +209,12 @@ def build_command(harness: str, settings: dict, cwd: Path, stage: str) -> list[s
                 command += ["--disable", feature]
             command += ["-c", "mcp_servers={}", "-c", 'web_search="disabled"',
                         "-c", "skills.bundled.enabled=false", "-c", "skills.include_instructions=false"]
+        elif brainstorming:
+            command += ["--ignore-user-config", "--strict-config"]
+            for feature in BRAINSTORM_CODEX_FEATURES:
+                command += ["--disable", feature]
+            command += ["-c", "mcp_servers={}", "-c", 'web_search="disabled"',
+                        "-c", "skills.bundled.enabled=false", "-c", "skills.include_instructions=false"]
         if model:
             command += ["--model", model]
         if reasoning:
@@ -196,6 +228,9 @@ def build_command(harness: str, settings: dict, cwd: Path, stage: str) -> list[s
                     "--safe-mode", "--restricted", "--no-chrome", "--disable-slash-commands", "--no-session-persistence"]
     elif read_only:
         command += ["--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob"]
+        if brainstorming:
+            command += ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+                        "--safe-mode", "--restricted", "--no-chrome", "--disable-slash-commands"]
     elif settings.get("allowed_tools"):
         allowed = settings["allowed_tools"]
         if not isinstance(allowed, list) or not all(isinstance(a, str) for a in allowed):

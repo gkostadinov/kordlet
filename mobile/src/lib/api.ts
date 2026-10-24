@@ -21,6 +21,8 @@ import type {
   Harness,
   FollowupKind,
   Message,
+  BrainstormDraft,
+  PlanningPlan,
 } from "./types";
 import { MAX_PREVIEW_BYTES, validateImageArtifact } from "./images.ts";
 
@@ -148,6 +150,17 @@ export class ApiClient {
       "POST",
       { text, kind, ...(key ? { idempotency_key: key } : {}) },
     );
+  brainstorm = (id: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}`);
+  createBrainstorm = (project: string, idea: string, brain: Harness, key: string) => this.request<BrainstormDraft>("/api/v1/brainstorms", "POST", { project, idea, brain_harness: brain, idempotency_key: key });
+  answerBrainstorm = (id: string, body: { text?: string; answers?: Record<string, string | string[]>; revision: number }, key: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}/messages`, "POST", { ...body, idempotency_key: key });
+  saveBrainstorm = (id: string, plan: PlanningPlan, revision: number, key: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}`, "POST", { plan, revision, idempotency_key: key });
+  configureBrainstorm = (id: string, autopilot: boolean, revision: number, key: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}`, "POST", { autopilot, revision, idempotency_key: key });
+  configureBrainstormCI = (id: string, ci_autofix: boolean, revision: number, key: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}`, "POST", { ci_autofix, revision, idempotency_key: key });
+  trash = (project: string) => this.request<{ cards: BoardCard[]; total: number }>("/api/v1/trash", "GET", undefined, { project });
+  deleteCard = (id: string, key: string) => this.request<BoardCard>(`/api/v1/cards/${encodeURIComponent(id)}/delete`, "POST", { idempotency_key: key });
+  restoreCard = (id: string, key: string) => this.request<BoardCard>(`/api/v1/cards/${encodeURIComponent(id)}/restore`, "POST", { idempotency_key: key });
+  configureCardCI = (id: string, ci_autofix: boolean) => this.request<BoardCard>(`/api/v1/cards/${encodeURIComponent(id)}`, "POST", { ci_autofix });
+  commitBrainstorm = (id: string, revision: number, key: string) => this.request<{ draft: BrainstormDraft; created_cards: BoardCard[]; idempotent?: boolean }>(`/api/v1/brainstorms/${encodeURIComponent(id)}/commit`, "POST", { revision, idempotency_key: key });
   cancel = (id: string) =>
     this.request(`/api/v1/runs/${encodeURIComponent(id)}/cancel`, "POST", {});
   retry = (id: string, job: string, key: string) => this.request<{ ok: boolean }>(`/api/v1/runs/${encodeURIComponent(id)}/retry`, "POST", { job_id: job, idempotency_key: key });

@@ -1,5 +1,6 @@
 import React, { useCallback, useRef, useState } from "react";
-import { Pressable, RefreshControl, Text, View } from "react-native";
+import { Pressable, RefreshControl, Switch, Text, View } from "react-native";
+import * as Crypto from "expo-crypto";
 import { router, useLocalSearchParams } from "expo-router";
 import {
   Button,
@@ -19,7 +20,9 @@ import { ExternalSession } from "../../components/ExternalSession";
 import { HistorySession } from "../../components/HistorySession";
 import { RetryAction } from "../../components/RetryAction";
 import { RecoveryStatus } from "../../components/RecoveryStatus";
+import { CIRecoveryStatus } from "../../components/CIRecoveryStatus";
 import { PublicationEvidence } from "../../components/PublicationEvidence";
+import { PlanView } from "../../components/PlanView";
 import { useSession } from "../../lib/session";
 import { useResource } from "../../lib/useResource";
 import { activityLabel, completionLabel, laneDescriptions, laneNames } from "../../lib/board";
@@ -27,6 +30,7 @@ import { errorMessage } from "../../lib/security";
 import { relativeTime } from "../../lib/format";
 import { firstAgentEvidence } from "../../lib/evidence";
 import type { CardDraft, Lane } from "../../lib/types";
+import { observeTask, requestTaskLifecycle } from "../../lib/taskLifecycle";
 
 export default function CardScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -34,14 +38,15 @@ export default function CardScreen() {
   const loader = useCallback(() => api!.card(id), [api, id]);
   const resource = useResource(api && id ? loader : undefined, 3000);
   const snapshot = useResource(api?.snapshot);
-  const [sheet, setSheet] = useState<"edit" | "move" | null>(null);
+  const [sheet, setSheet] = useState<"edit" | "move" | "delete" | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const pending = useRef(false);
   const card = resource.data;
+  if (api && card) observeTask(api, card);
   const external = !!card?.managed_externally;
   const history = card?.origin?.source === "session_history";
-  const readOnly = external || !!card?.read_only;
+  const readOnly = external || !!card?.read_only || !!card?.deleted_at;
   const runId = external ? null : card?.run_id;
   const runLoader = useCallback(() => api!.run(runId!), [api, runId]);
   const run = useResource(api && runId ? runLoader : undefined, 3000);
@@ -101,6 +106,23 @@ export default function CardScreen() {
       setBusy(false);
     }
   }
+  async function lifecycle() {
+    if (!api || !card || pending.current) return;
+    pending.current = true; setBusy(true); setError(null);
+    const action = card.deleted_at ? "restore" : "delete";
+    try {
+      await requestTaskLifecycle(api, id, action, Crypto.randomUUID, key => action === "restore" ? api.restoreCard(id, key) : api.deleteCard(id, key));
+      setSheet(null); await resource.refresh();
+    } catch (failure) { setError(errorMessage(failure)); void resource.refresh(); }
+    finally { pending.current = false; setBusy(false); }
+  }
+  async function configureCI(value: boolean) {
+    if (!api || !card || pending.current || readOnly || card.restore_paused) return;
+    pending.current = true; setBusy(true); setError(null);
+    try { await api.configureCardCI(id, value); await resource.refresh(); }
+    catch (failure) { setError(errorMessage(failure)); }
+    finally { pending.current = false; setBusy(false); }
+  }
   return (
     <Screen
       title="Card"
@@ -143,9 +165,15 @@ export default function CardScreen() {
           >
             {card.title}
           </Text>
+          {(card.deleted_at || card.restore_paused) && <Note>{card.deleted_at ? "This task is in Trash. Its source, evidence, pull requests and provider history are retained." : "Restored paused. Restart creates a new manual run; the previous run and evidence stay recorded."}</Note>}
+          {card.deletion?.status === "cancellation_requested" && <Note>Cancellation requested. The previous worker has not yet acknowledged stopping.</Note>}
+          {card.status === "waiting_dependencies" && <Note>{card.dependency_blocked_reason || card.transition_blocked?.plan || "A prerequisite card must finish before this card can start."}</Note>}
+          {!!card.depends_on_cards?.length && <><SectionTitle>Prerequisite cards</SectionTitle>{card.depends_on_cards.map((dependency, index) => <Button key={dependency} title={`Open prerequisite ${index + 1}`} variant="quiet" onPress={() => router.push({ pathname: "/card/[id]", params: { id: dependency } })} />)}</>}
           {!external && <RecoveryStatus recovery={recovery} runId={runId} refresh={() => Promise.all([resource.refresh(), run.refresh()])} onHistory={runId ? () => router.push({ pathname: "/run/[id]", params: { id: runId, view: "details" } }) : undefined} />}
+          {!external && !card.deleted_at && !card.restore_paused && <CIRecoveryStatus recovery={card.ci_recovery ?? run.data?.ci_recovery} runId={runId} onActivity={runId ? () => router.push({ pathname: "/run/[id]", params: { id: runId, view: "details" } }) : undefined} />}
           <RetryAction recovery={recovery} runId={runId} retry={card.retry ?? run.data?.retry} refresh={resource.refresh} />
           {!external && <PublicationEvidence receipt={card.publication} />}
+          {!external && <PlanView value={run.data?.plan} pending={card.status === "planning"} />}
           <View style={s.row}>
             <View
               style={{
@@ -275,7 +303,7 @@ export default function CardScreen() {
           )}
           <View style={s.row}>
             <Button
-              title="Move card"
+              title={card.restore_paused ? "Restart task" : "Move card"}
               icon="arrow"
               disabled={readOnly || !card.available_transitions.length}
               onPress={() => {
@@ -287,7 +315,7 @@ export default function CardScreen() {
             <Button
               title="Edit"
               variant="secondary"
-              disabled={readOnly}
+              disabled={readOnly || !!card.restore_paused}
               onPress={() => {
                 setError(null);
                 setSheet("edit");
@@ -295,15 +323,28 @@ export default function CardScreen() {
               style={{ minWidth: 74 }}
             />
           </View>
+          {!external && !card.deleted_at && !card.restore_paused && card.lane !== "done" && <View style={s.spread}><View style={{ flex: 1 }}><Text style={s.body}>Automatically fix failed PR checks</Text><Text style={s.tiny}>Applies to the next eligible CI recovery decision.</Text></View><Switch accessibilityLabel="Automatically fix failed PR checks" value={card.ci_autofix !== false} disabled={busy} onValueChange={value => void configureCI(value)} trackColor={{ true: colors.accent }} /></View>}
+          <Button title={card.deleted_at ? "Restore task" : external ? "Hide session" : "Delete task"} variant="quiet" busy={busy} onPress={() => { setError(null); if (card.deleted_at) void lifecycle(); else setSheet("delete"); }} />
           {card.transition_blocked?.done && (
             <Note>{card.transition_blocked.done}</Note>
           )}
+          {!readOnly && !card.available_transitions.length && !card.transition_blocked?.done && <Note>{card.dependency_blocked_reason || card.transition_blocked?.plan || "No move is available while the controller completes this stage. Refresh to check its latest state."}</Note>}
           {error && !sheet && <Note tone="error">{error}</Note>}
           <Text selectable style={s.monospaced}>
             {card.id}
           </Text>
         </>
       )}
+      <Sheet
+        visible={sheet === "delete"}
+        title={external ? "Hide session?" : "Delete task?"}
+        onClose={() => { if (!busy) setSheet(null); }}
+      >
+        <Note>{external ? "This hides the imported session in Kordlet. Its source task and provider history are not changed. Restore it from this project's Trash." : "This moves the task to Trash and requests cancellation of active work. Source, evidence, pull requests and provider history are retained. Restoring will not restart it."}</Note>
+        {error && <Note tone="error">{error}</Note>}
+        <Button title={external ? "Hide session" : "Move task to Trash"} busy={busy} onPress={() => void lifecycle()} />
+        <Button title="Keep task" variant="quiet" disabled={busy} onPress={() => setSheet(null)} />
+      </Sheet>
       <Sheet
         visible={sheet === "move" && !readOnly}
         title="Move card"
@@ -329,7 +370,7 @@ export default function CardScreen() {
                 style={[s.card, { padding: 16, gap: 6 }, busy && s.disabled]}
               >
                 <View style={s.spread}>
-                  <Text style={s.cardTitle}>{laneNames[lane]}</Text>
+                  <Text style={s.cardTitle}>{card.restore_paused && lane === "plan" ? "Restart with a new Plan" : laneNames[lane]}</Text>
                   <Icon name="arrow" size={18} color={colors.accent} />
                 </View>
                 <Text style={s.tiny}>{laneDescriptions[lane]}</Text>

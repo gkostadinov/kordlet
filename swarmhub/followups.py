@@ -27,10 +27,18 @@ def request_kind(body):
 def verified_source(c, parent, *, verify_bytes=False):
     """Resolve this run's own current Test→Review proof, never unrelated history."""
     project = c.project(parent["project"])
+    from .task_management import run_block_reason
+    blocked = run_block_reason(c, parent)
+    if blocked: raise ValueError(blocked)
     if parent.get("kind") == "session_history" or parent.get("history_only") or project.get("history_only"):
         raise ValueError("Imported history supports questions; connect executable source before starting a task")
     if parent.get("status") not in {"verified", "completed"}:
         raise ValueError("The parent task must finish trusted tests and independent review first")
+    if parent.get("completion", {}).get("via_run_id"):
+        from .ci_recovery import resolve_delegate
+        child = resolve_delegate(c, parent)
+        source = verified_source(c, child, verify_bytes=verify_bytes)
+        return {**source, "source_run_id": child["id"]}
     jobs = c.store.all("jobs", parent["id"])
     by_id = {job["id"]: job for job in jobs}
     reviews = [job for job in jobs if job["stage"] == "review" and job["status"] == "succeeded"
@@ -84,6 +92,9 @@ def verified_source(c, parent, *, verify_bytes=False):
 def actions(c, parent, context=None):
     task = {"available": False}; merge = {"available": False}
     project = c.config.get("projects", {}).get(parent["project"], {})
+    from .task_management import run_block_reason
+    blocked = run_block_reason(c, parent)
+    if blocked: return {"task": {"available": False, "reason": blocked}, "merge": {"available": False, "reason": blocked}}
     if parent.get("kind") == "session_history" or parent.get("history_only") or project.get("history_only"):
         reason = "Imported history supports questions; connect executable source before starting an action"
         return {"task": {"available": False, "reason": reason}, "merge": {"available": False, "reason": reason}}
@@ -113,6 +124,12 @@ def actions(c, parent, context=None):
 def _copy_bundle(c, parent, child, owner, bundle):
     if bundle is None:
         return None
+    source_run_id = c._artifact_meta(bundle["id"])["run_id"]
+    if source_run_id != parent["id"]:
+        from .ci_recovery import resolve_delegate
+        delegated = resolve_delegate(c, parent)
+        if not delegated or delegated["id"] != source_run_id:
+            raise ValueError("Continuation source is outside the verified delegated lineage")
     source = c.artifacts_dir / (identifier(bundle["id"], "artifact") + ".bundle")
     if source.is_symlink() or not source.is_file() or not 1 <= source.stat().st_size <= MAX_BUNDLE:
         raise ValueError("Source bundle is unavailable")
@@ -124,7 +141,7 @@ def _copy_bundle(c, parent, child, owner, bundle):
     metadata = {"id": artifact_id, "name": "continuation.bundle", "sha256": bundle["sha256"], "size": len(raw),
         "run_id": child["id"], "project": child["project"], "job_id": owner["id"], "kind": "git_bundle", "suffix": ".bundle",
         "mime": "application/octet-stream", "created_at": now(),
-        "provenance": {"source_run_id": parent["id"], "source_artifact_id": bundle["id"]}}
+        "provenance": {"source_run_id": source_run_id, "source_conversation_run_id": parent["id"], "source_artifact_id": bundle["id"]}}
     for path, payload in ((c.artifacts_dir / (artifact_id + ".bundle"), raw),
                           (c.artifacts_dir / (artifact_id + ".json"), json.dumps(metadata).encode())):
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -134,7 +151,7 @@ def _copy_bundle(c, parent, child, owner, bundle):
 
 
 def create_child(c, parent, request, context, *, base_commit, source_context, source_head, source_bundle=None,
-                 seed_mode="snapshot", external_plan=None, completion_action="verify", target_branch=None):
+                 seed_mode="snapshot", external_plan=None, completion_action="verify", target_branch=None, source_base_commit=None):
     """Create a linked child within the existing transaction; no nested API calls.
 
     ``integration`` is a trusted publisher mode. The worker applies the explicit
@@ -143,6 +160,9 @@ def create_child(c, parent, request, context, *, base_commit, source_context, so
     from .board import get_board
     from .controller import validate_plan
     project = c.project(parent["project"])
+    from .task_management import run_block_reason
+    blocked = run_block_reason(c, parent)
+    if blocked: raise ValueError(blocked)
     if seed_mode not in {"snapshot", "integration"} or completion_action not in {"verify", "merge", "deploy"}:
         raise ValueError("Invalid continuation mode")
     if completion_action != "verify" and context.get("merge") is not True:
@@ -164,17 +184,21 @@ def create_child(c, parent, request, context, *, base_commit, source_context, so
         "brain_harness": assignee["harness"], "base_commit": base_commit, "created_at": now(), "updated_at": now(),
         "execution_mode": "lane", "card_id": card_id, "assignee": assignee, "autopilot": autopilot,
         "target_branch": target_branch, "completion_action": completion_action, "requested_lane": "plan",
+        "ci_autofix": parent.get("ci_autofix", project.get("ci_autofix", True)),
         "terminal_permissions": {name: context.get(name) is True for name in ("merge", "deploy")},
         "continuation": {"source_run_id": parent["id"], "source_card_id": parent.get("card_id"), "source_head": source_head,
-                         "source_base_commit": parent["base_commit"], "seed_mode": seed_mode}}
+                         "source_base_commit": source_base_commit or (base_commit if seed_mode == "snapshot" else parent["base_commit"]), "seed_mode": seed_mode}}
     if source_context is not None:
         from .source_sync import validate_context
         validate_context(project, source_context)
         child["source_context"] = deepcopy(source_context)
+    if parent.get("required_ancestor_commits"):
+        child["required_ancestor_commits"] = deepcopy(parent["required_ancestor_commits"])
     card = {"id": card_id, "project": parent["project"], "title": title, "description": request["text"], "lane": "plan",
         "assignee": assignee, "assignment_explicit": parent_card.get("assignment_explicit", False),
         "autopilot": autopilot, "run_id": run_id, "revision": 0, "target_branch": target_branch,
         "completion_action": completion_action, "terminal_permissions": child["terminal_permissions"],
+        "ci_autofix": child["ci_autofix"],
         "created_at": now(), "continuation": {"source_run_id": parent["id"], "source_head": source_head}}
     c.store.put("runs", child); board._put(card)
     prompt = ("Plan the NEW follow-up task below from the exact supplied verified source. Read AGENTS.md and repository rules. "
@@ -236,6 +260,11 @@ def execute(c, run_id, body, context=None):
     digest = hashlib.sha256(json.dumps([kind, request["text"]]).encode()).hexdigest()
     receipt_key = "followup:" + hashlib.sha256((run_id + "\0" + key).encode()).hexdigest()
     with c.lock, c.store.transaction():
+        from .task_management import run_block_reason
+        protected = c.store.get("runs", run_id)
+        if protected and run_block_reason(c, protected):
+            from .controller import Conflict
+            raise Conflict(run_block_reason(c, protected))
         prior = c.store.setting(receipt_key)
         if prior:
             if prior["digest"] != digest:
@@ -263,6 +292,9 @@ def execute(c, run_id, body, context=None):
     with c.lock, c.store.transaction():
         parent = c.store.get("runs", run_id)
         if not parent: raise KeyError("Unknown run")
+        if run_block_reason(c, parent):
+            from .controller import Conflict
+            raise Conflict(run_block_reason(c, parent))
         prior = c.store.setting(receipt_key)
         if prior:
             if prior["digest"] != digest:

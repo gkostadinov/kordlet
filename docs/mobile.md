@@ -110,6 +110,24 @@ URLs. Full-size viewing uses the same loaded bytes. Hiding the image, leaving th
 screen or backgrounding releases the view's image references and cancels pending
 loads. No media, request logs or conversations are written to device storage.
 
+Run and card screens show the recorded plan as a summary, task descriptions,
+prerequisites and acceptance criteria. **Brainstorm first** opens a separate
+conversation with one selected main brain. Its read-only rounds ask structured
+questions and refine a plan; they do not implement or publish changes. Plans can
+be edited before the explicit **Add to To do** action. The default creates manual
+cards. An explicit Auto switch lets eligible cards start after that action, while
+dependent cards wait for the controller's prerequisite checks. Draft requests
+retain their idempotency key in memory across uncertain responses and navigation;
+the client never resends mutations automatically.
+
+Task deletion is reversible through the selected project's **Trash**. The app
+shows cancellation as requested until the controller records the worker's
+acknowledgment. Restore keeps execution cards manual and paused; **Restart task**
+creates new work without erasing the retained run. Imported sessions use **Hide**
+and **Restore**, with no upstream task mutation. The per-task **Automatically fix
+failed PR checks** switch defaults on and is sent as the bounded CI recovery
+policy; it does not bypass verification or publication checks.
+
 Phone-sized browser rendering (390×844) was also verified against the actual
 isolated controller, including Manual draft creation and Auto planning dispatch.
 There were zero page errors. That checks the shared React Native UI and API flow;

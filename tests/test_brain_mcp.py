@@ -37,9 +37,53 @@ class BrainMCPTests(unittest.TestCase):
         self.initialize()
         tools = self.request("tools/list")["result"]["tools"]
         self.assertEqual({t["name"] for t in tools}, {"submit_task", "submit_plan", "run_status", "ask_run", "follow_up_run", "list_nodes", "register_node", "set_node_enabled", "usage",
-            "list_projects", "list_cards", "create_card", "card_status", "move_card", "set_card_mode", "project_branches", "deregister_node"})
+            "list_projects", "list_cards", "create_card", "card_status", "move_card", "set_card_mode", "set_card_ci_autofix", "project_branches", "deregister_node",
+            "list_brainstorms", "create_brainstorm", "brainstorm_status", "message_brainstorm", "save_brainstorm_plan", "list_trash"})
         for tool in tools:
             self.assertFalse(tool["inputSchema"]["additionalProperties"])
+
+    def test_brainstorm_tools_keep_execution_commit_and_deletion_with_the_owner(self):
+        self.initialize()
+        cases = [
+            ('list_brainstorms', {'project': 'demo'}, ('/api/v1/brainstorms?project=demo',)),
+            ('list_trash', {'project': 'demo'}, ('/api/v1/trash?project=demo',)),
+            ('brainstorm_status', {'draft_id': 'brainstorm-1'}, ('/api/v1/brainstorms/brainstorm-1',)),
+            ('create_brainstorm', {'project': 'demo', 'idea': 'Explore a feature', 'idempotency_key': 'draft-once'},
+             ('/api/v1/brainstorms', {'project': 'demo', 'idea': 'Explore a feature', 'idempotency_key': 'draft-once'})),
+        ]
+        for name, arguments, expected in cases:
+            with self.subTest(name=name):
+                self.client.request.reset_mock()
+                response = self.request('tools/call', {'name': name, 'arguments': arguments})
+                self.assertFalse(response['result']['isError'])
+                self.client.request.assert_called_once_with(*expected)
+        for name in ('commit_brainstorm', 'delete_card', 'restore_card'):
+            self.assertEqual(self.request('tools/call', {'name': name, 'arguments': {}})['error']['code'], -32602)
+
+    def test_brainstorm_answers_are_bounded_unique_and_preserve_revision_and_key(self):
+        self.initialize()
+        arguments = {'draft_id': 'brainstorm-1', 'revision': 3, 'idempotency_key': 'same-answer', 'answers': [
+            {'question_id': 'storage', 'text': 'local'}, {'question_id': 'platforms', 'choices': ['phone', 'desktop']}]}
+        response = self.request('tools/call', {'name': 'message_brainstorm', 'arguments': arguments})
+        self.assertFalse(response['result']['isError'])
+        self.client.request.assert_called_once_with('/api/v1/brainstorms/brainstorm-1/messages', {
+            'revision': 3, 'idempotency_key': 'same-answer', 'answers': {'storage': 'local', 'platforms': ['phone', 'desktop']}})
+        for answers in ([{'question_id': 'storage'}], [{'question_id': 'storage', 'text': 'x', 'choices': ['a']}],
+                        [{'question_id': 'storage', 'text': 'x'}, {'question_id': 'storage', 'text': 'y'}]):
+            self.client.request.reset_mock()
+            invalid = self.request('tools/call', {'name': 'message_brainstorm', 'arguments': {**arguments, 'answers': answers}})
+            self.assertEqual(invalid['error']['code'], -32602)
+            self.client.request.assert_not_called()
+
+    def test_edited_brainstorm_plan_is_saved_without_executable_harness_or_commit(self):
+        self.initialize()
+        plan = {'summary': 'Agreed work', 'tasks': [{'id': 'one', 'title': 'One task', 'prompt': 'Implement agreed behavior',
+            'depends_on': [], 'acceptance_criteria': ['Works on a phone']}]}
+        arguments = {'draft_id': 'brainstorm-1', 'revision': 4, 'plan': plan, 'idempotency_key': 'save-once'}
+        response = self.request('tools/call', {'name': 'save_brainstorm_plan', 'arguments': arguments})
+        self.assertFalse(response['result']['isError'])
+        self.client.request.assert_called_once_with('/api/v1/brainstorms/brainstorm-1', {
+            'revision': 4, 'plan': plan, 'idempotency_key': 'save-once'})
 
     def test_submit_includes_idempotency_and_external_source(self):
         self.initialize()

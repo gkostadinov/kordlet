@@ -209,7 +209,7 @@ def start_merge_followup(c, parent, request, context):
     result = create_child(c, parent, child_request, context, base_commit=prepared["base_commit"],
         source_context={"github_repo": project["github_repo"], "branch": ready["target_branch"]},
         source_head=source["head"], source_bundle=source["bundle"], seed_mode="integration", external_plan=plan,
-        completion_action="merge", target_branch=ready["target_branch"])
+        completion_action="merge", target_branch=ready["target_branch"], source_base_commit=source["base_commit"])
     child = c.store.get("runs", result["run_id"])
     child["publication_requested"] = True
     child["publication_title"] = (request["text"] if request["kind"] == "task" else parent["idea"]).splitlines()[0][:180]

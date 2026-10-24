@@ -9,11 +9,72 @@ import re
 import subprocess
 import sys
 import time
+import queue
+import threading
 from urllib.parse import quote, urlencode
 
 
 class MergeBlocked(RuntimeError):
     pass
+
+
+class ChecksFailed(MergeBlocked):
+    def __init__(self, checks):
+        super().__init__("Known repository checks failed")
+        self.checks = checks
+
+
+def safe_excerpt(value):
+    """Small, untrusted diagnostic windows; raw job logs are never persisted."""
+    text = str(value)
+    for key, secret in os.environ.items():
+        if re.search(r"TOKEN|KEY|SECRET|PASSWORD", key, re.I) and len(secret) >= 6:
+            text = text.replace(secret, "[redacted]")
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    text = re.sub(r"(?i)(authorization\s*[:=]\s*|bearer\s+|(?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)\S+", r"\1[redacted]", text)
+    text = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{12,})\b", "[redacted]", text)
+    text = re.sub(r"https?://[^\s\"'<>]+", "[URL omitted]", text)
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
+
+
+def error_windows(raw, maximum=12000):
+    lines = safe_excerpt(raw).splitlines()
+    selected = set()
+    pattern = re.compile(r"(?i)\b(?:FAILED|FAILURE|panicked|panic|assertion|assert|Traceback|exception|error(?:\b|\[))")
+    for index, line in enumerate(lines):
+        if pattern.search(line): selected.update(range(max(0, index - 4), min(len(lines), index + 9)))
+    return "\n".join(lines[index][:1600] for index in sorted(selected))[:maximum]
+
+
+def job_log(repo, job_id, maximum=20 * 1024 * 1024):
+    """Bound the gh-owned HTTP stream; no headers, download URLs or stderr."""
+    process = subprocess.Popen(["gh", "api", "--hostname", "github.com", "--method", "GET",
+        "repos/" + repo + "/actions/jobs/" + str(job_id) + "/logs"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    chunks = queue.Queue(maxsize=4); stopped = threading.Event()
+    def reader():
+        while not stopped.is_set():
+            chunk = process.stdout.read(65536)
+            while not stopped.is_set():
+                try: chunks.put(chunk, timeout=0.1); break
+                except queue.Full: pass
+            if not chunk: break
+    thread = threading.Thread(target=reader, daemon=True); thread.start()
+    raw = bytearray(); deadline = time.monotonic() + 60
+    try:
+        while time.monotonic() < deadline:
+            try: chunk = chunks.get(timeout=min(0.2, max(0.01, deadline - time.monotonic())))
+            except queue.Empty: continue
+            if not chunk:
+                if process.wait(timeout=2): raise MergeBlocked("CI job logs are unavailable")
+                return bytes(raw).decode("utf-8", "replace")
+            if len(raw) + len(chunk) > maximum: raise MergeBlocked("CI job logs exceed the bounded read")
+            raw.extend(chunk)
+        raise MergeBlocked("CI job log read timed out")
+    finally:
+        stopped.set()
+        if process.poll() is None: process.kill()
+        process.wait(timeout=5); thread.join(timeout=1)
+        process.stdout.close()
 
 
 def run(argv, *, data=None):
@@ -43,6 +104,7 @@ class GitHubMerge:
         if not isinstance(expected_pr, str) or expected_pr and not re.fullmatch(r"[1-9][0-9]{0,11}", expected_pr):
             raise MergeBlocked("Invalid trusted pending pull request identity")
         self.expected_pr = int(expected_pr) if expected_pr else None
+        self.ci_autofix = self.env.get("KORDLET_CI_AUTOFIX", "0") == "1"
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repo) or any(p in {".", ".."} for p in self.repo.split("/")):
             raise MergeBlocked("A trusted GitHub repository is required")
         if not all(re.fullmatch(r"[a-f0-9]{40}", value) for value in (self.head, self.base)):
@@ -112,6 +174,9 @@ class GitHubMerge:
     def checks_waiting(self, row):
         """Bounded read-only observations; a terminal failure never means waiting."""
         waiting = False
+        failed = []
+        terminal = None
+        repairable = True
         for kind, suffix, field in (("checks", "/check-runs?filter=latest", "check_runs"), ("statuses", "/status?", "statuses")):
             seen = 0
             expected_total = None
@@ -128,7 +193,8 @@ class GitHubMerge:
                                            or response.get("sha", self.head) != self.head):
                     raise MergeBlocked("Repository status metadata is unknown or belongs to different source")
                 if kind == "statuses" and response.get("state") in {"failure", "error"}:
-                    raise MergeBlocked("A repository status check failed; publication needs attention")
+                    terminal = "A repository status check failed; publication needs attention"
+                    repairable = False
                 for item in items:
                     if not isinstance(item, dict):
                         raise MergeBlocked("Invalid repository check metadata")
@@ -137,7 +203,26 @@ class GitHubMerge:
                             raise MergeBlocked("Repository check belongs to different source")
                         status, conclusion = item.get("status"), item.get("conclusion")
                         if conclusion in {"failure", "cancelled", "action_required", "timed_out", "stale"}:
-                            raise MergeBlocked("A repository check failed or was cancelled; publication needs attention")
+                            terminal = "A repository check failed or was cancelled; publication needs attention"
+                            if conclusion != "failure": repairable = False
+                            if conclusion == "failure" and status == "completed":
+                                number = item.get("id")
+                                if isinstance(number, int) and not isinstance(number, bool) and number > 0:
+                                    failed.append(item)
+                                    match = re.fullmatch(r"https://github\.com/" + re.escape(self.repo) + r"/actions/runs/([1-9][0-9]*)/job/([1-9][0-9]*)", str(item.get("details_url", "")), re.I)
+                                    if match:
+                                        workflow = self.api("/actions/runs/" + match[1])
+                                        if workflow.get("id") != int(match[1]) or workflow.get("head_sha") != self.head:
+                                            raise MergeBlocked("CI workflow identity differs from the verified source")
+                                        if workflow.get("status") in {"queued", "in_progress", "waiting", "requested", "pending"}:
+                                            waiting = True
+                                        elif workflow.get("status") == "completed" and workflow.get("conclusion") == "success":
+                                            # A superseding successful rerun can race the
+                                            # latest check list. Reobserve; do not repair it.
+                                            waiting = True
+                                        elif workflow.get("status") != "completed":
+                                            raise MergeBlocked("CI workflow outcome is unknown")
+                            continue
                         if status in {"queued", "in_progress", "waiting", "requested", "pending"}:
                             waiting = True
                         elif status != "completed" or conclusion not in {"success", "neutral", "skipped"}:
@@ -145,7 +230,9 @@ class GitHubMerge:
                     else:
                         status = item.get("state")
                         if status in {"error", "failure"}:
-                            raise MergeBlocked("A repository status check failed; publication needs attention")
+                            terminal = "A repository status check failed; publication needs attention"
+                            repairable = False
+                            continue
                         if status == "pending": waiting = True
                         elif status != "success":
                             raise MergeBlocked("Repository status outcome is unknown; inspect publication")
@@ -158,7 +245,74 @@ class GitHubMerge:
         teams = row.get("requested_teams", [])
         if not isinstance(reviewers, list) or not isinstance(teams, list):
             raise MergeBlocked("Repository review state is unknown")
+        if waiting:
+            return True
+        if terminal:
+            if self.ci_autofix and repairable and failed:
+                raise ChecksFailed(failed[:8])
+            raise MergeBlocked(terminal)
         return waiting or bool(reviewers or teams) or row.get("mergeable") is None and row.get("mergeable_state") in {None, "unknown"}
+
+    def ci_failed(self, number, checks):
+        """Read-only diagnosis of a known open PR; never issues a merge/rerun."""
+        row = self.api("/pulls/" + str(number)); self.checked_pr(number, row)
+        if (row.get("merged") is not False or row.get("state") != "open" or row.get("draft") is True
+                or row.get("head", {}).get("ref") != self.source
+                or any(row.get(side, {}).get("repo", {}).get("full_name", "").casefold() != self.repo.casefold() for side in ("head", "base"))):
+            raise MergeBlocked("CI recovery requires the exact known open unmerged PR")
+        branch = self.api("/branches/" + quote(self.target, safe=""))
+        target_head = branch.get("commit", {}).get("sha")
+        if branch.get("name") != self.target or not isinstance(target_head, str) or not re.fullmatch(r"[a-f0-9]{40}", target_head):
+            raise MergeBlocked("CI recovery destination identity is unavailable")
+        records = []; diagnostics = []; remaining = 12000; logs_remaining = 20 * 1024 * 1024
+        for item in checks:
+            check_id = item["id"]
+            check = self.api("/check-runs/" + str(check_id))
+            if check.get("id") != check_id or check.get("head_sha") != self.head or check.get("status") != "completed" or check.get("conclusion") != "failure":
+                raise MergeBlocked("CI check changed while collecting diagnosis")
+            record = {"id": check_id, "name": safe_excerpt(check.get("name", "Failed check"))[:160], "conclusion": "failure"}
+            excerpts = []
+            output = check.get("output") or {}
+            if isinstance(output, dict):
+                excerpts.extend(str(output.get(field) or "")[:4000] for field in ("summary", "text"))
+            try:
+                annotations = self.api("/check-runs/" + str(check_id) + "/annotations?per_page=20&page=1")
+                if isinstance(annotations, list) and len(annotations) <= 20:
+                    excerpts.extend(str(annotation.get("message", ""))[:1000] for annotation in annotations if isinstance(annotation, dict))
+            except MergeBlocked: pass
+            snippet = error_windows("\n".join(excerpts), min(4000, remaining))
+            match = re.fullmatch(r"https://github\.com/" + re.escape(self.repo) + r"/actions/runs/([1-9][0-9]*)/job/([1-9][0-9]*)", str(check.get("details_url", "")), re.I)
+            if match and logs_remaining > 0 and remaining > 0:
+                run_id, job_id = int(match[1]), int(match[2])
+                job = self.api("/actions/jobs/" + str(job_id))
+                check_url = "https://api.github.com/repos/" + self.repo + "/check-runs/" + str(check_id)
+                if (job.get("id") != job_id or job.get("run_id") != run_id or job.get("head_sha") != self.head
+                        or job.get("status") != "completed" or job.get("conclusion") != "failure"
+                        or str(job.get("check_run_url", "")).casefold() != check_url.casefold()):
+                    raise MergeBlocked("CI log job does not match the failed check and verified source")
+                record.update(run_id=run_id, job_id=job_id)
+                try:
+                    raw = job_log(self.repo, job_id, logs_remaining)
+                    logs_remaining -= len(raw.encode("utf-8", "replace"))
+                    snippet = error_windows(raw, remaining) or snippet
+                except (OSError, subprocess.SubprocessError, MergeBlocked):
+                    pass
+                finally:
+                    # A failed bounded stream may already have consumed the
+                    # full allowance. Never start a second raw log download.
+                    logs_remaining = 0
+            if snippet and remaining > 0:
+                snippet = safe_excerpt(snippet)[:remaining]; remaining -= len(snippet)
+                diagnostics.append({"check_id": check_id, "text": snippet})
+            records.append(record)
+        current = self.api("/pulls/" + str(number)); self.checked_pr(number, current)
+        if current.get("merged") is not False or current.get("state") != "open":
+            raise MergeBlocked("PR outcome changed during CI diagnosis; reconcile publication")
+        receipt = {"failed": True, "pr_number": number, "pr_url": "https://github.com/" + self.repo + "/pull/" + str(number),
+            "head": self.head, "target_branch": self.target, "target_head": target_head, "source_branch": self.source,
+            "checks": records, "diagnostics": diagnostics, "observed_at": time.time()}
+        self.receipt("merge-ci-failed.json", receipt)
+        return receipt
 
     def publish(self, *, dry_run=False, wait_seconds=600, defer_pending=False):
         if run(["git", "rev-parse", "HEAD"]).decode().strip() != self.head or run(["git", "status", "--porcelain", "--untracked-files=no"]).strip():
@@ -209,10 +363,13 @@ class GitHubMerge:
                 break
             if row.get("state") == "closed":
                 raise MergeBlocked("Pull request was closed without merging; inspect publication")
-            self.checked_target()
             if defer_pending and (row.get("merged") is not False or row.get("state") != "open" or row.get("draft") is True):
                 raise MergeBlocked("Pull request is not an exact open publication request")
-            waiting = self.checks_waiting(row) if defer_pending else False
+            try:
+                waiting = self.checks_waiting(row) if defer_pending else False
+            except ChecksFailed as failure:
+                return self.ci_failed(number, failure.checks)
+            self.checked_target()
             # A newly created PR can briefly look clean before workflows register.
             # Persist its identity first; only a later anchored poll may publish it.
             if defer_pending and self.expected_pr is None:

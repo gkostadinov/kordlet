@@ -34,6 +34,13 @@ PLAN = _schema({"summary": {"type": "string", "minLength": 1, "maxLength": 4000}
                                               "capabilities": {"type": "array", "items": ID, "maxItems": 12}}),
                     "depends_on": {"type": "array", "items": ID, "maxItems": 12}},
                     ("id", "title", "prompt", "harness", "depends_on"))}}, ("summary", "tasks"))
+BRAINSTORM_PLAN = _schema({"summary": {"type": "string", "maxLength": 2000},
+    "tasks": {"type": "array", "minItems": 1, "maxItems": 12, "items": _schema({
+        "id": ID, "title": {"type": "string", "minLength": 1, "maxLength": 240},
+        "prompt": {"type": "string", "minLength": 1, "maxLength": 12000},
+        "depends_on": {"type": "array", "items": ID, "maxItems": 12},
+        "acceptance_criteria": {"type": "array", "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 500}}},
+        ("id", "title", "prompt", "depends_on"))}}, ("summary", "tasks"))
 TOOLS = [
     {"name": "list_projects", "description": "Discover permitted projects and their default brain and completion policy before creating a card.", "inputSchema": _schema({})},
     {"name": "list_cards", "description": "Read the permitted Kanban board. Set include_history false to show current work; search filters approved card metadata, never raw archive messages. History is paginated; pass next_cursor to read the next page.",
@@ -44,7 +51,7 @@ TOOLS = [
     {"name": "create_card", "description": "Create a Kanban task. Auto starts immediately by default. Manual stays in the chosen initial lane. Use external_plan and base_commit to act as the planning brain directly.",
      "inputSchema": _schema({"project": ID, "description": {"type": "string", "minLength": 1, "maxLength": 20000},
         "title": {"type": "string", "minLength": 1, "maxLength": 240}, "autopilot": {"type": "boolean"},
-        "start_immediately": {"type": "boolean"}, "lane": {"type": "string", "enum": ["backlog", "plan"]},
+        "start_immediately": {"type": "boolean"}, "ci_autofix": {"type": "boolean"}, "lane": {"type": "string", "enum": ["backlog", "plan"]},
         "assignee": _schema({"harness": {"type": "string", "enum": ["codex", "claude"]}, "worker_id": ID}),
         "target_branch": {"type": "string", "minLength": 1, "maxLength": 240}, "external_plan": PLAN,
         "base_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$", "minLength": 40, "maxLength": 40},
@@ -54,15 +61,38 @@ TOOLS = [
      "inputSchema": _schema({"card_id": ID, "lane": {"type": "string", "enum": ["backlog", "plan", "implement", "test", "review", "done"]}}, ("card_id", "lane"))},
     {"name": "set_card_mode", "description": "Set Auto or Manual mode; a running stage finishes before the new mode controls the next stage.",
      "inputSchema": _schema({"card_id": ID, "autopilot": {"type": "boolean"}}, ("card_id", "autopilot"))},
+    {"name": "set_card_ci_autofix", "description": "Set the human-requested CI repair policy for a card. Enabling automatic publication repair also requires its merge/deployment scopes.",
+     "inputSchema": _schema({"card_id": ID, "enabled": {"type": "boolean"}}, ("card_id", "enabled"))},
     {"name": "project_branches", "description": "Read actual GitHub API branch names for an enrolled project; unavailable/stale data remains explicit.",
      "inputSchema": _schema({"project": ID}, ("project",))},
+    {"name": "list_brainstorms", "description": "Read scoped planning conversations. Brainstorming cannot start implementation; only the owner can add an approved plan to To do.",
+     "inputSchema": _schema({"project": ID})},
+    {"name": "create_brainstorm", "description": "Start a human-requested read-only conversation with one main brain. Clarifications and an editable plan remain a draft until the owner clicks Add to To do.",
+     "inputSchema": _schema({"project": ID, "idea": {"type": "string", "minLength": 1, "maxLength": 12000},
+        "brain_harness": {"type": "string", "enum": ["codex", "claude"]},
+        "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 160}}, ("project", "idea", "idempotency_key"))},
+    {"name": "brainstorm_status", "description": "Read a draft's questions, current revision, editable plan and main-brain progress.",
+     "inputSchema": _schema({"draft_id": ID}, ("draft_id",))},
+    {"name": "message_brainstorm", "description": "Reply to a planning conversation or answer its structured questions. Use text for free text/single-choice IDs, choices for multiple-choice IDs. Reuse the exact revision/key after an uncertain response.",
+     "inputSchema": _schema({"draft_id": ID, "revision": {"type": "integer", "minimum": 0},
+        "text": {"type": "string", "maxLength": 12000},
+        "answers": {"type": "array", "maxItems": 12, "items": _schema({"question_id": ID,
+            "text": {"type": "string", "maxLength": 4000}, "choices": {"type": "array", "items": ID, "maxItems": 12}}, ("question_id",))},
+        "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 160}}, ("draft_id", "revision", "idempotency_key"))},
+    {"name": "save_brainstorm_plan", "description": "Save an edited draft plan at its current revision. This never creates executable task cards; the owner reviews and commits in the interface.",
+     "inputSchema": _schema({"draft_id": ID, "revision": {"type": "integer", "minimum": 0}, "plan": BRAINSTORM_PLAN,
+        "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 160}}, ("draft_id", "revision", "plan", "idempotency_key"))},
+    {"name": "list_trash", "description": "Read deleted task records within permitted projects. Deletion and restoration require an explicit owner action in the interface.",
+     "inputSchema": _schema({"project": ID})},
     {"name": "submit_task", "description": "Submit a human-authorized idea to an enrolled project. Reuse idempotency_key for retries of the same request. Existing project policy controls tests and deployment.",
      "inputSchema": _schema({"project": ID, "idea": {"type": "string", "minLength": 1, "maxLength": 20000},
                              "brain_harness": {"type": "string", "enum": ["codex", "claude"]},
+                             "ci_autofix": {"type": "boolean"},
                              "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 160}}, ("project", "idea", "idempotency_key"))},
     {"name": "submit_plan", "description": "Use this existing chat as the brain: submit its explicit bounded implementation DAG and known repository base commit. Skips the controller's internal planner. Server validates scope and dependencies; trusted tests, review and deployment policy still run.",
      "inputSchema": _schema({"project": ID, "idea": {"type": "string", "minLength": 1, "maxLength": 20000},
                              "brain_harness": {"type": "string", "enum": ["codex", "claude"]},
+                             "ci_autofix": {"type": "boolean"},
                              "base_commit": {"type": "string", "minLength": 40, "maxLength": 64, "pattern": "^[0-9a-fA-F]{40,64}$"},
                              "plan": PLAN, "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 160}},
                             ("project", "idea", "brain_harness", "base_commit", "plan", "idempotency_key"))},
@@ -174,15 +204,21 @@ class Client:
         if ".." in parsed.path:
             raise ValueError("Invalid controller API path")
         if "?" in path:
-            if parsed.path != "/api/v1/board" or body is not None or method not in {None, "GET"}:
-                raise ValueError("Only board reads accept query arguments")
+            if parsed.path not in {"/api/v1/board", "/api/v1/brainstorms", "/api/v1/trash"} or body is not None or method not in {None, "GET"}:
+                raise ValueError("Only bounded collection reads accept query arguments")
             try:
                 pairs = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=5)
             except ValueError:
                 raise ValueError("Invalid board query") from None
             if len({key for key, _ in pairs}) != len(pairs):
                 raise ValueError("Duplicate board query argument")
-            path = parsed.path + "?" + _board_query(dict(pairs))
+            if parsed.path == "/api/v1/board":
+                query = _board_query(dict(pairs))
+            else:
+                if len(pairs) != 1 or pairs[0][0] != "project":
+                    raise ValueError("Collection reads accept only one project filter")
+                query = urlencode({"project": identifier(pairs[0][1], "project")})
+            path = parsed.path + "?" + query
         data = json.dumps(body, allow_nan=False).encode("utf-8") if body is not None else None
         if method not in {None, "GET", "POST", "DELETE"}:
             raise ValueError("Unsupported controller method")
@@ -262,8 +298,31 @@ class BrainMCP:
             return self.client.request("/api/v1/cards/" + arguments["card_id"] + "/move", {"lane": arguments["lane"]})
         if name == "set_card_mode":
             return self.client.request("/api/v1/cards/" + arguments["card_id"], {"autopilot": arguments["autopilot"]})
+        if name == "set_card_ci_autofix":
+            return self.client.request("/api/v1/cards/" + arguments["card_id"], {"ci_autofix": arguments["enabled"]})
         if name == "project_branches":
             return self.client.request("/api/v1/projects/" + arguments["project"] + "/branches")
+        if name in {"list_brainstorms", "list_trash"}:
+            collection = "brainstorms" if name == "list_brainstorms" else "trash"
+            query = "?" + urlencode({"project": arguments["project"]}) if arguments.get("project") else ""
+            return self.client.request("/api/v1/" + collection + query)
+        if name == "create_brainstorm":
+            return self.client.request("/api/v1/brainstorms", arguments)
+        if name == "brainstorm_status":
+            return self.client.request("/api/v1/brainstorms/" + arguments["draft_id"])
+        if name in {"message_brainstorm", "save_brainstorm_plan"}:
+            body = {key: value for key, value in arguments.items() if key != "draft_id"}
+            if name == "message_brainstorm":
+                values = {}
+                for answer in body.pop("answers", []):
+                    if answer["question_id"] in values or ("text" in answer) == ("choices" in answer):
+                        raise ValueError("Each question requires one unique text or choices answer")
+                    values[answer["question_id"]] = answer.get("text", answer.get("choices"))
+                if not body.get("text", "").strip() and not values:
+                    raise ValueError("Send a message or question answers")
+                if values: body["answers"] = values
+            suffix = "/messages" if name == "message_brainstorm" else ""
+            return self.client.request("/api/v1/brainstorms/" + arguments["draft_id"] + suffix, body)
         if name == "submit_task":
             return self.client.request("/api/v1/runs", {**arguments, "source": "external-brain-mcp"})
         if name == "submit_plan":

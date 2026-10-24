@@ -41,6 +41,6 @@ def effective_permission_mode(harness, value, stage):
     if stage == "evidence_answer":
         return "read_only" if harness == "codex" else "plan"
     requested = validate_permission_mode(harness, value)
-    if stage in {"plan", "review", "answer"}:
+    if stage in {"plan", "review", "answer", "brainstorm"}:
         return "read_only" if harness == "codex" else "plan"
     return requested

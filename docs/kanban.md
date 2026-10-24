@@ -1,7 +1,8 @@
 # Agent project management
 
-The main workspace is a Kanban board: **To do → Plan → Implement → Test → Review
-→ Done**. Internal API lane keys are `backlog`, `plan`, `implement`, `test`,
+The main workspace is a Kanban board: **Brainstorming → To do → Plan → Implement → Test → Review
+→ Done**. Brainstorming is an optional draft conversation, separate from executable
+cards. Internal card API lane keys remain `backlog`, `plan`, `implement`, `test`,
 `review`, `done`. Cards link to durable runs, agent sessions, source checkpoints,
 test evidence and follow-up conversation.
 
@@ -10,6 +11,13 @@ line, uses the selected/default project and its lead harness, and starts plannin
 without waiting for GitHub metadata. Project, agent, worker, merge branch and
 execution mode remain optional advanced controls. A missing branch or merge
 configuration does not prevent planning and implementation.
+
+The recorded Plan is visible in task details as a summary and readable tasks,
+descriptions and dependencies. A missing plan is labeled as missing, rather than
+inferred from the run status. [Brainstorming](brainstorming.md) adds structured
+questions and an editable plan before execution; only the owner can add that
+plan to To do. Its task cards default to Manual, with optional Auto pickup after
+the explicit commit.
 
 ## Exactly two execution modes
 
@@ -28,24 +36,39 @@ while work is active affect the next stage and do not preempt the current agent.
 
 The normal quick actions are:
 
-- Start swarm: `autopilot: true`, default `start_immediately: true`.
+- Start task / Start swarm: `autopilot: true`, default `start_immediately: true`.
 - Add to To do: `autopilot: false`, `start_immediately: false`.
 
 `autopilot: true, start_immediately: false` queues automatic pickup from To do.
 The browser does not optimistically move cards: `available_transitions` and the
 returned card state are authoritative.
 
+**Auto-fix CI** is a separate per-task choice, defaulting to the project's
+`ci_autofix` setting or `true` when omitted. It does not grant publication rights
+or bypass the required test, review and publication gates. When a repair is eligible, optional
+`ci_recovery` metadata reports its real status, summary, attempt and limit, and
+linked repair run. An absent repair object is not evidence that repair started.
+
 ## API
 
 | Route | Result |
 | --- | --- |
-| `GET /api/v1/board?project=ID` | `{cards, lanes}`; lanes are strings |
+| `GET /api/v1/board?project=ID` | `{cards, brainstorms, lanes, total, history_total, next_cursor}`; card lanes are strings |
 | `POST /api/v1/cards` | Create and return a direct card object |
 | `GET /api/v1/cards/<id>` | Direct card object for a durable deep link |
 | `POST /api/v1/cards/<id>` | Update supported fields; return direct card |
 | `POST /api/v1/cards/<id>/move` | `{lane}` intent; return confirmed card state |
 | `GET /api/v1/projects/<id>/branches` | Real GitHub metadata or explicit unavailability |
 | `POST /api/v1/runs/<id>/retry` | Owner-only retry of an eligible failed stage, using `job_id` and `idempotency_key` |
+| `GET /api/v1/trash?project=ID` | Deleted/hidden cards and a count filtered to the caller's permitted projects |
+| `POST /api/v1/cards/<id>/delete` | Owner-only move to Trash, using `idempotency_key` |
+| `POST /api/v1/cards/<id>/restore` | Owner-only restore without restarting, using `idempotency_key` |
+
+The board returns thin draft projections in `brainstorms`; read a draft through
+`GET /api/v1/brainstorms/<id>` for its conversation and plan. Imported session
+history is collapsed initially. Board queries support `history=0|1`, a bounded
+metadata-only `q`, `limit` and a returned `cursor`; they never search raw private
+transcripts. Hidden records are excluded from the ordinary board.
 
 Minimal creation:
 
@@ -56,7 +79,7 @@ Minimal creation:
 An owner request may omit the project when one is enrolled or a trusted default
 is configured. Scoped external brains must identify an authorized project. Full optional fields are `title`, `description`, `assignee` (with
 `harness` and optional `worker_id`), `target_branch`, `autopilot`,
-`start_immediately`, initial `lane` (`backlog` or `plan`), `idempotency_key`, and
+`start_immediately`, `ci_autofix`, initial `lane` (`backlog` or `plan`), `idempotency_key`, and
 an optional validated `external_plan` with its exact `base_commit`. An external
 Auto plan starts implementation immediately; a Manual external plan stops in
 Plan with the plan recorded. A worker assignment
@@ -85,6 +108,21 @@ same logical request returns the current card without duplicating work.
 Task scope cannot change while work is active. Move an inactive card back to
 To do before replacing its task description; its previous run remains in
 `run_history`. Completed cards are immutable; use a follow-up card for further work.
+
+Cards committed from a brainstorm can declare `depends_on_cards`. A dependent
+card waits for verified completion of every prerequisite. Verification-only
+work carries the exact checked source bundles and requires compatible bases
+and source branches. Publishing work requires real prerequisite merges into the
+same target branch and verifies those merge commits are ancestors of the new
+source. A Done label or agent assertion alone cannot unlock dependent work.
+Deleting a prerequisite cancels affected dependent work and makes the blocker
+visible; restoring it does not automatically resume that work.
+
+Deleted cards remain available in [Trash](task-lifecycle.md). A restored normal
+card exposes `restore_paused: true`, Auto off, and only the allowed Plan restart.
+`POST /cards/<id>/move` with `{"lane":"plan"}` creates a new manual run while
+retaining and fencing the previous run. It is an explicit restart, not a replay
+of a cancelled job.
 
 ## Real branch metadata, local credentials
 

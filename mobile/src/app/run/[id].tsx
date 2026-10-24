@@ -33,8 +33,10 @@ import { Markdown, RawResponse } from "../../components/Markdown";
 import { recoveryActive, recoveryLabel } from "../../lib/recovery";
 import { RetryAction } from "../../components/RetryAction";
 import { RecoveryStatus } from "../../components/RecoveryStatus";
+import { CIRecoveryStatus } from "../../components/CIRecoveryStatus";
 import { FollowupReceipt } from "../../components/FollowupReceipt";
 import { PublicationEvidence } from "../../components/PublicationEvidence";
+import { PlanView } from "../../components/PlanView";
 import { useResource } from "../../lib/useResource";
 import { errorMessage } from "../../lib/security";
 import { relativeTime } from "../../lib/format";
@@ -265,7 +267,9 @@ export default function RunScreen() {
               </Text>
               {!history && <Text selectable style={s.bodyMuted}>Target branch: {data.target_branch ?? data.followup_actions?.merge.target_branch ?? "Not selected"}</Text>}
               {!history && <PublicationEvidence receipt={data.publication} />}
+              {!history && <PlanView value={data.plan} pending={["queued", "planning"].includes(data.status)} />}
               <RecoveryStatus recovery={data.recovery} runId={data.id} refresh={refresh} allowRepair={!history} onHistory={() => { setTab("details"); scroll.current?.scrollTo({ y: 0, animated: true }); }} />
+              {!history && !data.task_deleted && !data.restore_paused && <CIRecoveryStatus recovery={data.ci_recovery} runId={data.id} onActivity={() => { setTab("details"); scroll.current?.scrollTo({ y: 0, animated: true }); }} />}
               <RetryAction recovery={data.recovery} runId={data.id} retry={data.retry} refresh={refresh} />
               {history ? <HistorySession origin={data.origin} collapsible /> : <ScrollView
                 horizontal

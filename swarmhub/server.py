@@ -185,6 +185,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _action_view(self, value, role, name):
         if role == "brain":
+            value.update(can_delete=False, can_restore=False)
             scopes = self.server.brain_tokens[name].get("scopes", [])
             for kind, scope in (("task", "runs:create"), ("merge", "cards:merge")):
                 action = value.get("followup_actions", {}).get(kind)
@@ -289,6 +290,59 @@ class Handler(BaseHTTPRequestHandler):
             if role not in {"admin", "brain"}:
                 raise PermissionError("Controller credential required")
             board = get_board(c)
+            if route[:1] == ["brainstorms"]:
+                from .brainstorm import get_brainstorms
+                manager = get_brainstorms(c)
+                def draft_view(value):
+                    return {**value, **({"can_commit": False, "commit_requires_owner": True} if role == "brain" else {})}
+                def context():
+                    return {"actor": "brain:" + worker if role == "brain" else "operator",
+                            "owner": role == "admin", "task": True,
+                            "merge": role == "admin", "deploy": role == "admin"}
+                if method == "GET" and len(route) == 1:
+                    query = parse_qs(parsed.query)
+                    if set(query) - {"project"} or any(len(values) != 1 for values in query.values()):
+                        raise ValueError("Invalid brainstorm query")
+                    project = query.get("project", [None])[0]
+                    if role == "brain":
+                        self._brain_scope(worker, "runs:read", project)
+                    allowed = self.server.brain_tokens[worker].get("projects", []) if role == "brain" else None
+                    value = manager.list(project=project, allowed_projects=allowed)
+                    value["drafts"] = [draft_view(draft) for draft in value.get("drafts", [])]
+                    return self._reply(200, value)
+                if method == "POST" and len(route) == 1:
+                    body = self._body()
+                    if role == "brain":
+                        project = body.get("project")
+                        if not isinstance(project, str) or not project:
+                            raise PermissionError("Brain requests require an explicit project")
+                        self._brain_scope(worker, "runs:create", project)
+                        if body.get("autopilot", False) is not False:
+                            raise PermissionError("Automatic task settings require owner access")
+                    return self._reply(200, draft_view(manager.create(body, action_context=context())))
+                if len(route) == 3 and route[2] == "commit" and method == "POST":
+                    if role != "admin":
+                        raise PermissionError("Only the owner can explicitly add a brainstorm plan to To do")
+                    return self._reply(200, manager.commit(route[1], self._body(), action_context=context()))
+                if len(route) in {2, 3}:
+                    with c.lock:
+                        project = manager._raw(route[1])["project"]
+                    if method == "GET" and len(route) == 2:
+                        if role == "brain":
+                            self._brain_scope(worker, "runs:read", project)
+                        return self._reply(200, draft_view(manager.get(route[1])))
+                    if method == "POST" and len(route) == 2:
+                        body = self._body()
+                        if role == "brain":
+                            self._brain_scope(worker, "runs:create", project)
+                            if set(body) - {"plan", "revision", "idempotency_key"}:
+                                raise PermissionError("Brain credentials can edit draft plans; task settings require the owner")
+                        return self._reply(200, draft_view(manager.update(route[1], body)))
+                    if method == "POST" and len(route) == 3 and route[2] == "messages":
+                        if role == "brain":
+                            self._brain_scope(worker, "runs:message", project)
+                        return self._reply(200, draft_view(manager.message(route[1], self._body())))
+                return self._reply(404, {"error": "Unknown brainstorm route"})
             if route[:1] == ["projects"] and (len(route) == 1 or len(route) == 2):
                 if role != "admin":
                     if method != "GET":
@@ -330,11 +384,32 @@ class Handler(BaseHTTPRequestHandler):
                 if role == "brain":
                     allowed = self.server.brain_tokens[worker].get("projects", [])
                     value["cards"] = [self._action_view(card, role, worker) for card in value.get("cards", []) if card["project"] in allowed]
+                    value["brainstorms"] = [{**draft, "can_commit": False, "commit_requires_owner": True}
+                        for draft in value.get("brainstorms", []) if draft["project"] in allowed]
                 return self._reply(200, value)
             if method == "GET" and len(route) == 3 and route[0] == "projects" and route[2] == "branches":
                 if role == "brain":
                     self._brain_scope(worker, "runs:read", route[1])
                 return self._reply(200, board.branches(route[1]))
+            if method == "GET" and route == ["trash"]:
+                from .task_management import get_tasks
+                query = parse_qs(parsed.query)
+                if set(query) - {"project"} or any(len(values) != 1 for values in query.values()):
+                    raise ValueError("Invalid Trash query")
+                project = query.get("project", [None])[0]
+                if role == "brain":
+                    self._brain_scope(worker, "runs:read", project)
+                allowed = self.server.brain_tokens[worker].get("projects", []) if role == "brain" else None
+                value = get_tasks(c).trash(project=project, allowed_projects=allowed)
+                value["cards"] = [self._action_view(card, role, worker) for card in value.get("cards", [])]
+                return self._reply(200, value)
+            if method == "POST" and len(route) == 3 and route[0] == "cards" and route[2] in {"delete", "restore"}:
+                if role != "admin":
+                    raise PermissionError("Task deletion and restoration require an explicit owner action")
+                from .task_management import get_tasks
+                manager = get_tasks(c)
+                action = manager.delete if route[2] == "delete" else manager.restore
+                return self._reply(200, action(route[1], self._body()))
             if route[:1] == ["cards"]:
                 if method == "POST":
                     body = self._body()
@@ -347,6 +422,13 @@ class Handler(BaseHTTPRequestHandler):
                         autopilot = body.get("autopilot", True if card is None else card["autopilot"])
                         action = card.get("completion_action", "merge") if card else None
                         self._brain_auto(worker, project, autopilot, action)
+                        if body.get("ci_autofix") is True:
+                            policy = c.project(project)
+                            ci_action = action or policy.get("completion_action", "deploy" if policy.get("auto_deploy") else "merge")
+                            if ci_action in {"merge", "deploy"}:
+                                self._brain_scope(worker, "cards:merge", project)
+                            if ci_action == "deploy":
+                                self._brain_scope(worker, "runs:deploy", project)
                         if body.get("lane") == "done":
                             if action in {"merge", "deploy"}:
                                 self._brain_scope(worker, "cards:merge", project)
@@ -418,8 +500,13 @@ class Handler(BaseHTTPRequestHandler):
                         snapshot["projects"] = [p for p in snapshot["projects"] if p["id"] in projects]
                         snapshot["workers"] = [{**w, "projects": [p for p in w["projects"] if p in projects]}
                                                for w in snapshot["workers"] if set(w["projects"]) & set(projects)]
+                        with c.lock:
+                            visible_jobs = [job for job in c.store.all("jobs") if job.get("project") in projects]
+                        snapshot["queue"] = {status: sum(job["status"] == status for job in visible_jobs)
+                                             for status in ("queued", "running", "blocked")}
                         repositories = {str(c.config.get("projects", {}).get(project, {}).get("github_repo", "")).casefold() for project in projects}
                         for item in snapshot["workers"]:
+                            item["active_jobs"] = sum(job["status"] == "running" and job.get("worker_id") == item["id"] for job in visible_jobs)
                             item["publication_scopes"] = [scope for scope in item.get("publication_scopes", []) if scope.get("repo") in repositories]
                     return self._reply(200, snapshot)
                 if len(route) == 2 and route[0] == "runs":
@@ -432,9 +519,13 @@ class Handler(BaseHTTPRequestHandler):
                 if route == ["runs"]:
                     if role == "brain":
                         self._brain_scope(worker, "runs:create", body.get("project"))
+                        self._brain_auto(worker, body.get("project"))
                         if c.project(body.get("project")).get("auto_deploy"):
                             self._brain_scope(worker, "runs:deploy", body.get("project"))
                         body["source"] = "brain:" + worker
+                    scopes = self.server.brain_tokens[worker].get("scopes", []) if role == "brain" else []
+                    body["_terminal_permissions"] = {"merge": role == "admin" or "cards:merge" in scopes,
+                                                     "deploy": role == "admin" or "runs:deploy" in scopes}
                     return self._reply(200, c.submit(body))
                 if route == ["control"]:
                     if role != "admin":

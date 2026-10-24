@@ -37,6 +37,8 @@ function Navigation() {
         />
         <Stack.Screen name="run/[id]" />
         <Stack.Screen name="card/[id]" />
+        <Stack.Screen name="brainstorm/[id]" />
+        <Stack.Screen name="trash" />
       </Stack>
       {!active && (
         <View

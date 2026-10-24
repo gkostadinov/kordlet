@@ -43,12 +43,137 @@ class BoardManager:
         row = self.c.store.db.execute("SELECT data FROM board_cards WHERE id=?", (card_id,)).fetchone()
         if not row:
             raise KeyError("Unknown card")
-        return json.loads(row[0])
+        from .task_management import apply_lifecycle
+        return apply_lifecycle(self.c, json.loads(row[0]))
 
     def _put(self, card):
+        from .task_management import apply_lifecycle
+        card = apply_lifecycle(self.c, card)
         card["updated_at"] = now()
         self.c.store.db.execute("INSERT INTO board_cards VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
                                (card["id"], card["project"], json.dumps(card, allow_nan=False)))
+
+    def _dependency_reason(self, card):
+        dependencies = card.get("depends_on_cards", [])
+        if not dependencies:
+            return None
+        if not isinstance(dependencies, list) or len(dependencies) > 12 or len(set(dependencies)) != len(dependencies):
+            return "Card dependencies require source reconciliation"
+        proofs = []
+        for card_id in dependencies:
+            try: prior = self._raw(card_id)
+            except (ValueError, KeyError): return "A prerequisite card is unavailable"
+            if prior.get("deleted_at"):
+                return "Prerequisite card is in Trash: " + prior["title"][:180]
+            if prior.get("restore_paused"):
+                return "Prerequisite card was restored paused; explicitly restart it first: " + prior["title"][:180]
+            if (prior["project"] != card["project"] or prior.get("origin", {}).get("draft_id") != card.get("origin", {}).get("draft_id")
+                    or prior.get("managed_externally") or prior["id"] == card["id"]):
+                return "Prerequisite scope requires owner reconciliation"
+            run = self.c.store.get("runs", prior.get("run_id") or "")
+            if prior.get("lane") != "done" or not prior.get("completion") or not run or run.get("status") != "completed":
+                return "Waiting for prerequisite card to finish: " + prior["title"][:180]
+            if card.get("completion_action") in {"merge", "deploy"}:
+                if prior["completion"].get("action") not in {"merge", "deploy"} or prior.get("target_branch") != card.get("target_branch"):
+                    return "Publishing dependent work requires every prerequisite to be merged into the same target branch"
+            try:
+                from .followups import verified_source
+                source = verified_source(self.c, run)
+                proofs.append(source)
+                if card.get("completion_action") in {"merge", "deploy"}:
+                    merge_job = self.c.store.get("jobs", run.get("merge_job_id") or run.get("completion", {}).get("merge_job_id") or "")
+                    receipt = (merge_job or {}).get("result", {}).get("data", {}).get("merge", {})
+                    if (not merge_job or merge_job.get("run_id") != source.get("source_run_id", run["id"]) or merge_job.get("status") != "succeeded"
+                            or receipt.get("merged") is not True or receipt.get("head") != source["head"]
+                            or receipt.get("target_branch") != card.get("target_branch") or receipt.get("verified_via") != "github_api"
+                            or not re.fullmatch(r"[a-f0-9]{40}", str(receipt.get("merge_commit", "")))):
+                        return "Prerequisite merge lacks exact GitHub commit proof; reconcile source first"
+            except (ValueError, KeyError, TypeError, OSError):
+                return "Prerequisite source proof is missing; reconcile its exact test and review checkpoint"
+        if card.get("completion_action") == "verify" and (len({proof["base_commit"] for proof in proofs}) != 1
+                or len({json.dumps(proof["source_context"], sort_keys=True) for proof in proofs}) != 1):
+            return "Verified prerequisites have different bases or branches; integrate their sources before continuing"
+        return None
+
+    def _commit_brainstorm(self, draft, context):
+        """Caller holds the owner commit transaction; no card starts here."""
+        from .brainstorm import validate_plan
+        plan = validate_plan(draft["plan"], draft["brain_harness"])
+        p = self.c.project(draft["project"])
+        if p.get("history_only") and draft["autopilot"]:
+            raise ValueError("Connect source and checks before automatic work")
+        action = completion_action(p)
+        if action == "deploy" and context.get("deploy") is not True:
+            action = "merge" if context.get("merge") is True else "verify"
+        if action == "merge" and context.get("merge") is not True:
+            action = "verify"
+        target = draft.get("target_branch") or (p.get("default_target_branch", p.get("default_branch")) if p.get("merge_enabled") else None)
+        if target: target = branch_name(target)
+        ids = {task["id"]: uid("card") for task in plan["tasks"]}
+        cards = []
+        for task in plan["tasks"]:
+            description = task["prompt"]
+            if task["acceptance_criteria"]:
+                description += "\n\nAcceptance criteria:\n" + "\n".join("- " + item for item in task["acceptance_criteria"])
+            card = {"id": ids[task["id"]], "project": draft["project"], "title": task["title"], "description": description,
+                "lane": "backlog", "assignee": self._assignee(draft["project"], {"harness": draft["brain_harness"]}),
+                "assignment_explicit": False, "target_branch": target, "completion_action": action,
+                "autopilot": draft["autopilot"], "ci_autofix": draft.get("ci_autofix", p.get("ci_autofix", True)), "run_id": None, "revision": 0, "created_at": now(), "updated_at": now(),
+                "created_by": str(context.get("actor", "owner"))[:120],
+                "terminal_permissions": {"merge": context.get("merge") is True, "deploy": context.get("deploy") is True},
+                "origin": {"source": "brainstorm", "draft_id": draft["id"], "task_id": task["id"], "revision": draft["revision"]},
+                "approved_plan_task": dict(task), "depends_on_cards": [ids[dep] for dep in task["depends_on"]]}
+            self._put(card); cards.append(card)
+            self.c.store.event("card.created", {"card_id": card["id"], "project": card["project"], "brainstorm_id": draft["id"]})
+        return cards
+
+    def _prepare_dependencies(self, card, run, planner):
+        if not card.get("depends_on_cards"):
+            return
+        reason = self._dependency_reason(card)
+        if reason: raise ValueError(reason)
+        from .followups import verified_source, _copy_bundle
+        sources = []
+        for card_id in card["depends_on_cards"]:
+            prior_card = self._raw(card_id)
+            prior = self.c.store.get("runs", prior_card["run_id"])
+            source = verified_source(self.c, prior, verify_bytes=True)
+            sources.append((prior, source))
+        if card["completion_action"] in {"merge", "deploy"}:
+            from .source_sync import select_source
+            context = select_source(self.c.project(run["project"]), run)
+            if not context or context["branch"] != card.get("target_branch"):
+                raise ValueError("Publishing dependent work requires enrolled target-branch synchronization")
+            ancestors = []
+            for prior, source in sources:
+                merge = self.c.store.get("jobs", prior.get("merge_job_id") or prior.get("completion", {}).get("merge_job_id") or "")
+                proof = (merge or {}).get("result", {}).get("data", {}).get("merge", {})
+                commit = proof.get("merge_commit")
+                if (not merge or merge.get("run_id") != source.get("source_run_id", prior["id"]) or merge.get("status") != "succeeded"
+                        or proof.get("merged") is not True or proof.get("head") != source["head"]
+                        or proof.get("target_branch") != card["target_branch"] or proof.get("verified_via") != "github_api"
+                        or not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit)):
+                    raise ValueError("Prerequisite merge lacks its exact GitHub commit proof; reconcile source first")
+                ancestors.append(commit)
+            run["required_ancestor_commits"] = list(dict.fromkeys(ancestors))
+        else:
+            bases = {source["base_commit"] for _, source in sources}
+            contexts = {json.dumps(source["source_context"], sort_keys=True) for _, source in sources}
+            if len(bases) != 1 or len(contexts) != 1:
+                raise ValueError("Verified prerequisites have different bases or branches; integrate their sources before continuing")
+            context = sources[0][1]["source_context"]
+            if context is not None:
+                if run.get("source_context") != context:
+                    raise ValueError("Verified prerequisite branch differs from the dependent card source")
+                run["source_context"] = context
+            elif run.get("source_context") is not None:
+                raise ValueError("Verified prerequisite source enrollment differs")
+            run["base_commit"] = next(iter(bases))
+            bundles = [_copy_bundle(self.c, prior, run, planner, source["bundle"]) for prior, source in sources if source["bundle"]]
+            run["prerequisite_seed"] = {"bundles": bundles, "heads": list(dict.fromkeys(source["head"] for _, source in sources)),
+                                        "card_ids": list(card["depends_on_cards"])}
+        self.c.store.put("runs", run)
+        if card.pop("dependency_preflight_error", None): self._put(card)
 
     def _verified_reason(self, run):
         if not run or run.get("status") != "verified" or not run.get("verified_commit"):
@@ -134,7 +259,19 @@ class BoardManager:
         self._state(run, "deploying", "Verified merge recorded; deploying the exact source and checking health", "review")
 
     def _public(self, card):
-        card = dict(card)
+        from .task_management import apply_lifecycle
+        card = apply_lifecycle(self.c, dict(card))
+        card.setdefault("completion_action", "merge")
+        card.setdefault("ci_autofix", self.c.project(card["project"]).get("ci_autofix", True))
+        if card.get("deleted_at") or card.get("restore_paused"):
+            reason = "This task is in Trash. Restore it before requesting work." if card.get("deleted_at") else "Restored paused. Restart this card explicitly to create new work."
+            card.update(autopilot=False, queued_for_auto=False, available_transitions=[] if card.get("deleted_at") or card.get("managed_externally") else ["plan"],
+                transition_blocked={lane: reason for lane in LANES if lane != "plan" or card.get("deleted_at")},
+                followup_actions={kind: {"available": False, "reason": reason} for kind in ("task", "merge")},
+                retry={"available": False, "reason": reason}, active_jobs=[], mutation_blocked=reason,
+                status="deleted" if card.get("deleted_at") else "restored_paused")
+            if card.get("followup"): card["followup"] = {**card["followup"], "available": False, "reason": reason}
+            return card
         if card.get("managed_externally"):
             from .hub_intake import EXTERNAL_REASON
             followup = self.c.store.setting("history_followup:" + card["id"], {})
@@ -169,6 +306,8 @@ class BoardManager:
                 card["publication"] = dict(run["publication"])
         if run and isinstance(run.get("recovery"), dict):
             card["recovery"] = dict(run["recovery"])
+        if run and isinstance(run.get("ci_recovery"), dict):
+            card["ci_recovery"] = dict(run["ci_recovery"])
         card["dispatch_at"] = None
         card["first_action_at"] = None
         card["current_stage_dispatched_at"] = None
@@ -223,6 +362,13 @@ class BoardManager:
         if self.c.project(card["project"]).get("history_only"):
             card["available_transitions"] = []
             card["transition_blocked"] = {lane: "Connect source and verification checks before starting agent work" for lane in LANES}
+        if not run or card.get("depends_on_cards") and card.get("lane") != "done":
+            dependency_reason = self._dependency_reason(card)
+            if dependency_reason:
+                card.update(status="waiting_dependencies", available_transitions=[], dependency_blocked_reason=dependency_reason)
+                card["transition_blocked"] = {"plan": dependency_reason}
+            elif card.get("dependency_preflight_error"):
+                card.update(status="blocked", dependency_blocked_reason=card["dependency_preflight_error"], available_transitions=["plan"])
         return card
 
     def card(self, card_id):
@@ -251,7 +397,10 @@ class BoardManager:
             rows = self.c.store.db.execute("SELECT data FROM board_cards ORDER BY rowid DESC").fetchall()
             cards = []
             for row in rows:
-                card = json.loads(row[0])
+                from .task_management import apply_lifecycle
+                card = apply_lifecycle(self.c, json.loads(row[0]))
+                if card.get("deleted_at"):
+                    continue
                 if project and card["project"] != project or allowed_projects is not None and card["project"] not in allowed_projects:
                     continue
                 if query:
@@ -266,7 +415,14 @@ class BoardManager:
             current = [card for card in cards if card.get("origin", {}).get("source") != "session_history"]
             page = history[offset:offset + limit] if include_history else []
             next_cursor = (str(offset + len(page)) if offset + len(page) < len(history) else None) if include_history else ("0" if history else None)
-            return {"cards": current + page, "lanes": LANES, "total": len(cards),
+            from .brainstorm import get_brainstorms
+            drafts = get_brainstorms(self.c).list(project, allowed_projects)["drafts"]
+            if query:
+                drafts = [draft for draft in drafts if query in (draft["title"] + " " + draft["messages"][0]["text"]).casefold()]
+            drafts = [{**{key: draft[key] for key in ("id", "draft_id", "project", "title", "type", "lane", "brain_harness", "status", "revision",
+                "autopilot", "target_branch", "can_commit", "commit_blocked_reason", "created_at", "updated_at", "active_job") if key in draft},
+                "task_count": len((draft.get("plan") or {}).get("tasks", []))} for draft in drafts if draft["status"] != "committed"]
+            return {"cards": current + page, "brainstorms": drafts, "lanes": LANES, "total": len(cards),
                     "history_total": len(history), "next_cursor": next_cursor}
 
     def _assignee(self, project, value):
@@ -308,6 +464,9 @@ class BoardManager:
         if not isinstance(start_immediately, bool):
             raise ValueError("start_immediately must be boolean")
         settings = self.c.project(project)
+        ci_autofix = body.get("ci_autofix", settings.get("ci_autofix", True))
+        if not isinstance(ci_autofix, bool):
+            raise ValueError("ci_autofix must be boolean")
         if settings.get("history_only") and (autopilot or lane != "backlog" or body.get("external_plan") is not None):
             raise ValueError("Imported projects accept manual To do drafts until source and verification checks are connected")
         action = completion_action(settings)
@@ -324,7 +483,11 @@ class BoardManager:
         request_id = body.get("idempotency_key")
         if request_id is not None and (not isinstance(request_id, str) or not 1 <= len(request_id) <= 160):
             raise ValueError("Invalid card idempotency key")
-        digest = hashlib.sha256(json.dumps([project, title.strip(), description.strip(), body.get("assignee"), target, autopilot, start_immediately, lane, external, base_commit], sort_keys=True).encode()).hexdigest()
+        digest_fields = [project, title.strip(), description.strip(), body.get("assignee"), target, autopilot, start_immediately, lane, external, base_commit]
+        # Preserve pre-upgrade request identities when the caller did not send
+        # the new optional policy. A changed project default is not a new input.
+        if "ci_autofix" in body: digest_fields.append({"ci_autofix": ci_autofix})
+        digest = hashlib.sha256(json.dumps(digest_fields, sort_keys=True).encode()).hexdigest()
         with self.c.lock, self.c.store.transaction():
             if request_id:
                 prior = self.c.store.db.execute("SELECT card_id,digest FROM board_submissions WHERE id=?", (request_id,)).fetchone()
@@ -336,7 +499,7 @@ class BoardManager:
             card = {"id": uid("card"), "project": project, "title": title.strip(), "description": description.strip(),
                     "lane": "backlog", "assignee": self._assignee(project, body.get("assignee")), "target_branch": target or None,
                     "assignment_explicit": body.get("assignee") is not None, "completion_action": action,
-                    "autopilot": autopilot, "run_id": None, "revision": 0, "created_at": now(), "updated_at": now()}
+                    "autopilot": autopilot, "ci_autofix": ci_autofix, "run_id": None, "revision": 0, "created_at": now(), "updated_at": now()}
             card["created_by"] = str(body.get("_actor", "internal"))[:120]
             card["terminal_permissions"] = body.get("_terminal_permissions", {"merge": True, "deploy": True})
             if external is not None:
@@ -350,17 +513,19 @@ class BoardManager:
         return self.card(card["id"])
 
     def update_card(self, card_id, body):
-        if not isinstance(body, dict) or set(body) - {"title", "description", "assignee", "target_branch", "autopilot"}:
+        if not isinstance(body, dict) or set(body) - {"title", "description", "assignee", "target_branch", "autopilot", "ci_autofix"}:
             raise ValueError("Unsupported card fields")
         with self.c.lock, self.c.store.transaction():
             card = self._raw(card_id)
+            if card.get("deleted_at") or card.get("restore_paused"):
+                raise ValueError("Restore and explicitly restart the task before editing it")
             if card.get("managed_externally"):
                 from .hub_intake import EXTERNAL_REASON
                 raise ValueError(EXTERNAL_REASON)
             if self.c.project(card["project"]).get("history_only") and body.get("autopilot"):
                 raise ValueError("Connect source and verification checks before enabling automatic work")
             jobs = self.c.store.all("jobs", card["run_id"]) if card.get("run_id") else []
-            if set(body) != {"autopilot"} and any(job["status"] in {"running", "queued"} for job in jobs):
+            if set(body) - {"autopilot", "ci_autofix"} and any(job["status"] in {"running", "queued"} for job in jobs):
                 raise ValueError("Wait for active card work before changing its assignment or scope")
             if card["lane"] == "done":
                 raise ValueError("Completed cards are immutable; create a follow-up card")
@@ -380,10 +545,13 @@ class BoardManager:
                 if not isinstance(body["autopilot"], bool):
                     raise ValueError("autopilot must be boolean")
                 card["autopilot"] = body["autopilot"]
+            if "ci_autofix" in body:
+                if not isinstance(body["ci_autofix"], bool): raise ValueError("ci_autofix must be boolean")
+                card["ci_autofix"] = body["ci_autofix"]
             self._auto_checked.pop(card_id, None)
             if card.get("run_id"):
                 run = self.c.store.get("runs", card["run_id"])
-                run.update(assignee=card["assignee"], autopilot=card["autopilot"], target_branch=card["target_branch"])
+                run.update(assignee=card["assignee"], autopilot=card["autopilot"], target_branch=card["target_branch"], ci_autofix=card.get("ci_autofix", True))
                 self.c.store.put("runs", run)
             self._put(card)
             return self._public(card)
@@ -461,6 +629,8 @@ class BoardManager:
             raise ValueError("Unknown board lane")
         # External metadata reads must not hold the controller transaction/lease lock.
         before = self.card(card_id)
+        if before.get("deleted_at"):
+            raise Conflict("This task is in Trash. Restore it first.")
         if before.get("managed_externally"):
             from .hub_intake import EXTERNAL_REASON
             raise Conflict(EXTERNAL_REASON)
@@ -480,11 +650,27 @@ class BoardManager:
                         old["run_id"] = None; old["revision"] += 1
                         self._put(old)
                     card = self.card(card_id)
-                context = {"card_id": card_id, "assignee": card["assignee"], "autopilot": card["autopilot"], "target_branch": card["target_branch"], "completion_action": card["completion_action"], "terminal_permissions": card.get("terminal_permissions", {})}
+                if card.get("restore_paused"):
+                    from .task_management import lifecycle
+                    with self.c.store.transaction():
+                        state = lifecycle(self.c, card_id); state["restore_paused"] = False
+                        self.c.store.set_setting("task_lifecycle:" + card_id, state)
+                        raw = self._raw(card_id)
+                        raw.pop("completion", None); raw.pop("merge", None); self._put(raw)
+                    card = self.card(card_id)
+                context = {"card_id": card_id, "assignee": card["assignee"], "autopilot": card["autopilot"], "ci_autofix": card.get("ci_autofix", True), "target_branch": card["target_branch"], "completion_action": card["completion_action"], "terminal_permissions": card.get("terminal_permissions", {})}
                 idea = card["description"] if card["description"].startswith(card["title"]) else card["title"] + "\n\n" + card["description"]
-                run = self.c.submit({"project": card["project"], "idea": idea,
-                    "source": "kanban:" + card_id, "brain_harness": card["assignee"]["harness"], "external_plan": card.get("external_plan"), "base_commit": card.get("base_commit"),
-                    "idempotency_key": card_id + ":plan:" + str(card["revision"])}, lane_context=context)
+                try:
+                    run = self.c.submit({"project": card["project"], "idea": idea,
+                        "source": "kanban:" + card_id, "brain_harness": card["assignee"]["harness"], "external_plan": card.get("external_plan"), "base_commit": card.get("base_commit"),
+                        "idempotency_key": card_id + ":plan:" + str(card["revision"])}, lane_context=context)
+                except (ValueError, OSError) as error:
+                    if card.get("depends_on_cards"):
+                        with self.c.store.transaction():
+                            raw = self._raw(card_id)
+                            raw["dependency_preflight_error"] = str(error)[:400]
+                            self._put(raw)
+                    raise
                 with self.c.store.transaction():
                     raw = self._raw(card_id)  # submit linked the run atomically and may already have advanced an external plan.
                     for job in self.c.store.all("jobs", run["id"]):
@@ -595,6 +781,8 @@ def advance_lane(controller, run, job):
     from .controller import structured, validate_plan
     board = get_board(controller)
     card = board._raw(run["card_id"])
+    if card.get("deleted_at") or card.get("restore_paused"):
+        return True
     stage = job["stage"]
     if stage == "plan":
         plan = structured(job["result"])

@@ -113,6 +113,13 @@ The available tools are:
 | `card_status` | Read a card and its allowed transitions |
 | `move_card` | Request the next eligible lane |
 | `set_card_mode` | Change Auto/Manual for subsequent stages |
+| `set_card_ci_autofix` | Change bounded CI repair for a card, within the caller's publication scopes |
+| `list_brainstorms` | Read project-scoped brainstorming drafts |
+| `create_brainstorm` | Begin a planning conversation without starting implementation |
+| `brainstorm_status` | Read structured questions, the editable plan and its revision |
+| `message_brainstorm` | Send a message or answers to the selected brain |
+| `save_brainstorm_plan` | Save edits against the current draft revision |
+| `list_trash` | Read recoverable deleted cards in authorized projects |
 | `project_branches` | Read actual GitHub branch metadata |
 | `submit_plan` | Submit this chat's validated plan and base commit |
 | `submit_task` | Submit an idea for the controller's planner |
@@ -136,6 +143,27 @@ idempotency key. Auto starts immediately by default. To use the existing chat as
 the brain, include its `external_plan` and actual `base_commit`; no additional
 internal planner is launched. A Manual draft uses `autopilot: false` and
 `start_immediately: false`. Legacy submission tools remain direct-run workflows.
+
+Use `create_brainstorm` for an idea that still needs discussion. Its selected
+Codex or Claude brain can inspect source under the planning restrictions, ask
+structured questions and propose multiple dependent tasks. Messages and plan
+edits carry the current revision and a stable idempotency key. If a response is
+lost, retry the exact request with the same key; resolve a revision conflict
+before submitting a changed request.
+
+Only the human owner can click **Add to To do** in the web or mobile interface.
+No MCP tool commits a brainstorming draft, deletes a task or restores one.
+The commit creates the approved cards together; Manual is the default, and Auto
+starts only after that explicit commit. See [Brainstorming](brainstorming.md).
+
+CI repair defaults on for new work and is bounded by the controller's attempt
+and time limits. It requires the task's existing publication authority, exact
+source evidence, trusted tests and independent review. A brain cannot re-enable
+publication-capable repair without the required merge/deploy scopes. Turning it
+off pauses further repair stages. Deleted tasks stop participating; restoring
+one leaves execution paused until the owner explicitly restarts it. Existing
+provider sessions, source checkouts and published changes remain historical
+evidence. See [Task lifecycle](task-lifecycle.md).
 
 ## Account quota observations
 

@@ -33,6 +33,7 @@ export type RunStatus =
   | "lost"
   | "cancelled";
 export interface Project {
+  ci_autofix?: boolean;
   publication?: { mode: PublicationMode; status: "ready" | "needs_worker"; reason?: string };
   id: string;
   name: string;
@@ -72,10 +73,14 @@ export interface ProjectPreview {
   reason?: string;
 }
 export interface Run {
+  ci_recovery?: CIRecoveryInfo;
+  task_deleted?: boolean;
+  restore_paused?: boolean;
+  plan?: PlanningPlan | null;
   publication?: PublicationReceipt;
   retry?: RetryInfo;
   recovery?: RecoveryInfo;
-  kind?: "session_history";
+  kind?: "session_history" | "brainstorm";
   source_card_id?: string;
   origin?: SessionOrigin;
   id: string;
@@ -135,6 +140,7 @@ export interface HarnessSession {
   desktop_hint?: string;
 }
 export interface Message {
+  answers?: Record<string, string | string[]>;
   action?: FollowupAction;
   id?: string;
   role: string;
@@ -254,6 +260,14 @@ export type Lane =
   | "review"
   | "done";
 export interface BoardCard {
+  ci_recovery?: CIRecoveryInfo;
+  ci_autofix?: boolean;
+  deleted_at?: string | null;
+  restored_at?: string | null;
+  restore_paused?: boolean;
+  deletion?: { status: "cancellation_requested" | "hidden" | "restored"; active_job_ids: string[] };
+  dependency_blocked_reason?: string | null;
+  depends_on_cards?: string[];
   publication?: PublicationReceipt;
   retry?: RetryInfo;
   recovery?: RecoveryInfo;
@@ -309,11 +323,24 @@ export interface SessionOrigin {
   task_show_argv?: string[];
 }
 export interface Board {
+  brainstorms?: BrainstormDraft[];
   cards: BoardCard[];
   lanes: Lane[];
   total?: number;
   history_total?: number;
   next_cursor?: string | null;
+}
+export interface PlanningTask { id: string; title: string; prompt: string; depends_on: string[]; acceptance_criteria?: string[]; harness?: Harness }
+export interface PlanningPlan { summary: string; tasks: PlanningTask[] }
+export interface BrainstormQuestion { id: string; prompt: string; type: "text" | "single_choice" | "multi_choice"; required: boolean; options: { id: string; label: string; description?: string }[] }
+export interface BrainstormDraft {
+  ci_autofix?: boolean;
+  id: string; project: string; title: string; brain_harness: Harness; brain_run_id: string; revision: number;
+  status: "thinking" | "needs_answers" | "needs_plan" | "ready" | "blocked" | "committed";
+  messages: Message[]; questions: BrainstormQuestion[]; answers: Record<string, string | string[]>;
+  plan: PlanningPlan | null; can_commit: boolean; commit_blocked_reason?: string | null;
+  active_job_id?: string | null; active_job?: Pick<Job, "id" | "status" | "worker_id" | "harness" | "attempt" | "started_at"> & { machine?: string };
+  created_cards: string[]; autopilot: boolean; target_branch?: string | null; created_at?: string; updated_at?: string;
 }
 export interface Branches {
   available: boolean;
@@ -324,6 +351,7 @@ export interface Branches {
   observed_at?: string;
 }
 export interface CardDraft {
+  ci_autofix?: boolean;
   title: string;
   description: string;
   assignee?: { harness: Harness; worker_id?: string };
@@ -360,4 +388,9 @@ export interface RecoveryInfo {
   stage?: string;
   requires_owner: boolean;
   updated_at: string;
+}
+export interface CIRecoveryInfo {
+  status: "queued" | "running" | "waiting" | "recovered" | "needs_owner";
+  summary: string; attempt: number; limit: number; reason_code: string; requires_owner: boolean;
+  updated_at: string; run_id?: string; job_id?: string;
 }

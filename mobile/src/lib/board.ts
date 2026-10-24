@@ -1,6 +1,7 @@
 import type { Board, BoardCard, Lane, Worker } from "./types";
 import { recoveryLabel } from "./recovery.ts";
 import { completionText } from "./followups.ts";
+import { ciRecoveryLabel } from "./ciRecovery.ts";
 
 /** Every page refreshes ordinary cards; retain only explicitly loaded session history. */
 export function mergeBoardPage(previous: Board | null, incoming: Board, append = false, preserveCursor = false): Board {
@@ -54,9 +55,13 @@ export function externalProvider(card: Pick<BoardCard, "origin" | "assignee">): 
   return ["codex", "codex-subagent"].includes(name || "") ? "Codex" : ["claude", "claude-code", "claude_code", "claude-subagent"].includes(name || "") ? "Claude" : name || "Agent not reported";
 }
 
-export function activityLabel(card: Pick<BoardCard, "status" | "current_stage_dispatched_at" | "current_stage_started_at" | "managed_externally" | "external_status" | "recovery">): string | undefined {
+export function activityLabel(card: Pick<BoardCard, "status" | "current_stage_dispatched_at" | "current_stage_started_at" | "managed_externally" | "external_status" | "recovery" | "ci_recovery">): string | undefined {
+  if (card.status === "deleted") return "In Trash";
+  if (card.status === "restored_paused") return "Restored · paused";
+  if (card.status === "waiting_dependencies") return "Waiting for prerequisite";
   if (card.status === "imported_history") return "Imported history · unverified";
   if (card.managed_externally) return ({ active: "Reported active", queued: "Reported queued", blocked: "Reported blocked", failed: "Reported failed", cancelled: "Reported stopped", done: "Reported complete · unverified" } as Record<string, string>)[card.external_status || ""] || "External session";
+  if (card.ci_recovery?.status !== "recovered" && ciRecoveryLabel(card.ci_recovery)) return ciRecoveryLabel(card.ci_recovery)!;
   if (card.recovery && card.recovery.status !== "recovered" && recoveryLabel(card.recovery)) return recoveryLabel(card.recovery)!;
   if (!["planning", "implementing", "testing", "reviewing", "merging", "deploying", "queued", "running"].includes(card.status)) return undefined;
   if (card.current_stage_started_at) return "Processing";

@@ -4,6 +4,7 @@ import {
   Pressable,
   RefreshControl,
   ScrollView,
+  Switch,
   Text,
   TextInput,
   View,
@@ -29,6 +30,7 @@ import { ExternalSession } from "../../components/ExternalSession";
 import { HistorySession } from "../../components/HistorySession";
 import { RetryAction } from "../../components/RetryAction";
 import { RecoveryStatus } from "../../components/RecoveryStatus";
+import { CIRecoveryStatus } from "../../components/CIRecoveryStatus";
 import { useSession } from "../../lib/session";
 import { useResource } from "../../lib/useResource";
 import { usePagedBoard } from "../../lib/usePagedBoard";
@@ -36,7 +38,11 @@ import { errorMessage } from "../../lib/security";
 import { activityLabel, completionLabel, laneDescriptions, laneNames } from "../../lib/board";
 import { relativeTime } from "../../lib/format";
 import { quickDraft, repositoryDefault } from "../../lib/evidence";
-import type { CardDraft, Lane, Project, ProjectDraft } from "../../lib/types";
+import { draftLabel, draftRequests } from "../../lib/brainstorm";
+import type { CardDraft, Harness, Lane, Project, ProjectDraft } from "../../lib/types";
+
+type BoardView = Lane | "all" | "brainstorm";
+const viewTitle = (view: BoardView) => view === "brainstorm" ? "Brainstorming" : view === "all" ? "All" : laneNames[view];
 
 export default function BoardScreen() {
   const { api, preferences, remember } = useSession();
@@ -55,8 +61,13 @@ export default function BoardScreen() {
   const setupRequired = !!selected?.history_only || !!selected?.catalog || (!!selected?.managed && selected.readiness?.status !== "ready");
   const branchLoader = useCallback(() => api!.branches(selectedId!), [api, selectedId]);
   const branches = useResource(api && selected ? branchLoader : undefined, 30000);
-  const [lane, setLane] = useState<Lane | "all">("all");
+  const [lane, setLane] = useState<BoardView>("all");
+  const [brainstorming, setBrainstorming] = useState(false), [brainstormIdea, setBrainstormIdea] = useState("");
+  const [brainstormBrain, setBrainstormBrain] = useState<Harness>("codex");
+  const [brainstormBusy, setBrainstormBusy] = useState(false), [brainstormError, setBrainstormError] = useState<string | null>(null);
+  const brainstormSending = useRef(false);
   const [task, setTask] = useState("");
+  const [quickCi, setQuickCi] = useState(true);
   const [boardQuery, setBoardQuery] = useState({ project: "", text: "" });
   const [renderLimit, setRenderLimit] = useState({ scope: "", count: 10 });
   const search = boardQuery.project === selectedId ? boardQuery.text : "";
@@ -89,9 +100,22 @@ export default function BoardScreen() {
   const defaultTarget = defaults?.target_branch ?? repositoryDefault(branches.data);
   const cards = searching ? [] : board.data?.cards ?? [];
   const visible = cards.filter((card) => lane === "all" || card.lane === lane);
+  const draftCards = (searching ? [] : board.data?.brainstorms ?? []).filter(draft => draft.project === selectedId && (!appliedQuery || draft.title.toLocaleLowerCase().includes(appliedQuery.toLocaleLowerCase())));
+  const visibleDrafts = lane === "all" || lane === "brainstorm" ? draftCards : [];
   const renderScope = JSON.stringify([selectedId, lane, search, historyOpen]);
   const shownCount = renderLimit.scope === renderScope ? renderLimit.count : lane === "done" && !historyOpen && !search ? 3 : 10;
   const total = Math.max(board.data?.total ?? 0, board.data?.cards.length ?? 0);
+  async function startBrainstorm() {
+    if (!api || !selected || !brainstormIdea.trim() || brainstormSending.current) return;
+    brainstormSending.current = true; setBrainstormBusy(true); setBrainstormError(null);
+    const idea = brainstormIdea.trim(), brain = brainstormBrain;
+    try {
+      const draft = await draftRequests.request(api, "create", selected.id, { idea, brain }, Crypto.randomUUID, key => api.createBrainstorm(selected.id, idea, brain, key));
+      setBrainstorming(false); setTask(current => current.trim() === idea ? "" : current);
+      void board.refresh(); router.push({ pathname: "/brainstorm/[id]", params: { id: draft.id } });
+    } catch (failure) { setBrainstormError(errorMessage(failure)); }
+    finally { brainstormSending.current = false; setBrainstormBusy(false); }
+  }
   function addProject() {
     setProjectPicker(false); setEditingProject(null); setProjectError(null); setAddingProject(true);
   }
@@ -141,6 +165,7 @@ export default function BoardScreen() {
       );
       submission.current = null;
       quickSubmission.current = null;
+      setQuickCi(selected.ci_autofix ?? true);
       await remember({
         project: selected.id,
         harness: card.assignee.harness,
@@ -168,10 +193,10 @@ export default function BoardScreen() {
   }
   function quickStart(manual = false) {
     if (!selected || !task.trim() || (!manual && setupRequired)) return;
-    const signature = JSON.stringify([selected.id, task.trim(), manual]);
+    const signature = JSON.stringify([selected.id, task.trim(), manual, quickCi]);
     if (quickSubmission.current?.signature !== signature) quickSubmission.current = {
       signature,
-      draft: { ...quickDraft(task, defaultTarget), autopilot: !manual },
+      draft: { ...quickDraft(task, defaultTarget), autopilot: !manual, ci_autofix: quickCi },
     };
     void create(quickSubmission.current.draft, "backlog");
   }
@@ -184,6 +209,7 @@ export default function BoardScreen() {
         },
         target_branch: defaultTarget ?? null,
         autopilot: true,
+        ci_autofix: quickCi,
       }
     : undefined;
   return (
@@ -225,6 +251,7 @@ export default function BoardScreen() {
           <Icon name="plus" color={colors.accent} />
         </Pressable>
       </View>
+      <Button title="Brainstorm first" icon="spark" variant="quiet" disabled={!selected} onPress={() => { setBrainstormIdea(task); setBrainstormBrain(selected?.planner_harness ?? "codex"); setBrainstormError(null); setBrainstorming(true); }} />
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`Project: ${selected?.name ?? "Choose a project"}`}
@@ -324,8 +351,10 @@ export default function BoardScreen() {
             <Icon name="settings" size={17} color={colors.muted} />
           </Pressable>
         </View>
+        <View style={s.spread}><Text style={[s.tiny, { flex: 1 }]}>Automatically fix failed PR checks</Text><Switch accessibilityLabel="Automatically fix failed PR checks" value={quickCi} onValueChange={setQuickCi} trackColor={{ true: colors.accent }} /></View>
       </View>
       {error && !creating && <Note tone="error">{error}</Note>}
+      {selected && <Button title="Trash" variant="quiet" onPress={() => router.push({ pathname: "/trash", params: { project: selected.id } })} />}
       <View style={s.row}><TextInput
         accessibilityLabel="Search board cards"
         value={search}
@@ -347,7 +376,7 @@ export default function BoardScreen() {
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={{ gap: 8, paddingVertical: 4 }}
       >
-        {(["all", ...(board.data?.lanes ?? [])] as (Lane | "all")[]).map(
+        {(["all", "brainstorm", ...(board.data?.lanes ?? [])] as BoardView[]).map(
           (item) => (
             <Pressable
               key={item}
@@ -372,7 +401,7 @@ export default function BoardScreen() {
                   fontWeight: "600",
                 }}
               >
-                {item === "all" ? "All" : laneNames[item]}
+                {viewTitle(item)}
               </Text>
               <Text
                 style={{
@@ -381,8 +410,7 @@ export default function BoardScreen() {
                 }}
               >
                 {
-                  cards.filter((card) => item === "all" || card.lane === item)
-                    .length
+                  item === "brainstorm" ? draftCards.length : cards.filter((card) => item === "all" || card.lane === item).length + (item === "all" ? draftCards.length : 0)
                 }
               </Text>
             </Pressable>
@@ -400,8 +428,8 @@ export default function BoardScreen() {
       )}
       <View style={s.spread}>
         <Text style={s.label}>
-          {lane === "all" ? "ALL WORK" : laneNames[lane].toUpperCase()} ·{" "}
-          {visible.length} of {board.data?.cards.length ?? 0}
+          {lane === "all" ? "ALL WORK" : viewTitle(lane).toUpperCase()} ·{" "}
+          {visible.length + visibleDrafts.length} of {(board.data?.cards.length ?? 0) + draftCards.length}
         </Text>
         <Text style={s.tiny}>
           {relativeTime(board.updatedAt ? board.updatedAt / 1000 : null)}
@@ -410,7 +438,7 @@ export default function BoardScreen() {
       <Text style={s.bodyMuted}>
         {lane === "all"
           ? "From idea to verified completion, with every step recorded."
-          : laneDescriptions[lane]}
+          : lane === "brainstorm" ? "Clarify and edit a plan with one main brain before creating To do cards." : laneDescriptions[lane]}
       </Text>
       {searching || (!board.data && board.loading) ? (
         <Loading />
@@ -420,8 +448,13 @@ export default function BoardScreen() {
           text="Connect a GitHub repository, then give your agents a task."
           icon="runs"
         /><Button title="Add project" icon="plus" onPress={addProject} /></View>
-      ) : visible.length ? (
-        visible.slice(0, shownCount).map((card) => (
+      ) : visible.length || visibleDrafts.length ? (<>
+        {visibleDrafts.map(draft => <Pressable key={draft.id} accessibilityRole="button" accessibilityLabel={`${draft.title}. Brainstorming`} onPress={() => router.push({ pathname: "/brainstorm/[id]", params: { id: draft.id } })} style={[s.card, { gap: 10 }]}>
+          <View style={s.spread}><Pill status={draft.status === "thinking" ? "running" : draft.status === "blocked" ? "blocked" : "idle"} label={draftLabel(draft)} /><Icon name="spark" color={colors.accent} size={18} /></View>
+          <Text style={s.cardTitle}>{draft.title}</Text>
+          <Text style={s.tiny}>Brainstorming · {draft.brain_harness === "claude" ? "Claude" : "Codex"} · No implementation</Text>
+        </Pressable>)}
+        {visible.slice(0, shownCount).map((card) => (
           <Pressable
             key={card.id}
             accessibilityRole="button"
@@ -436,6 +469,7 @@ export default function BoardScreen() {
               <Icon name="chevron" size={16} color={colors.muted} />
             </View>
             <Text style={[s.cardTitle, { fontSize: 18 }]}>{card.title}</Text>
+            {card.status === "waiting_dependencies" && <Text style={s.bodyMuted}>{card.dependency_blocked_reason || card.transition_blocked?.plan || "A prerequisite card must finish before this card can start."}</Text>}
             {!!card.description && card.origin?.source !== "session_history" && (
               <Text style={s.bodyMuted} numberOfLines={2}>
                 {card.description}
@@ -475,24 +509,25 @@ export default function BoardScreen() {
               </Text>
             </View>}
             {!card.managed_externally && <RecoveryStatus recovery={card.recovery} runId={card.run_id} refresh={board.refresh} compact />}
+            {!card.managed_externally && !card.deleted_at && !card.restore_paused && <CIRecoveryStatus recovery={card.ci_recovery} runId={card.run_id} compact />}
             <RetryAction recovery={card.recovery} runId={card.run_id} retry={['failed','blocked'].includes(card.status) ? card.retry : undefined} refresh={board.refresh} />
           </Pressable>
-        ))
-      ) : (
+        ))}
+      </>) : (
         <Empty
           title={
             search
               ? "No matching cards"
               : lane === "done" && !historyOpen && !!board.data?.history_total ? "Completed sessions are collapsed" : lane === "all"
                 ? "Your next task starts here"
-                : `Nothing in ${laneNames[lane]}`
+                : `Nothing in ${viewTitle(lane)}`
           }
           text={
             search
               ? "Try a title, provider, machine or session ID, or clear the search."
               : lane === "done" && !historyOpen && !!board.data?.history_total ? "Browse completed sessions above, or search this project’s metadata." : lane === "backlog" || lane === "all"
                 ? "Give the team a task above, or use Options for manual control."
-                : "Cards appear here when their recorded workflow reaches this lane."
+                : lane === "brainstorm" ? "Use Brainstorm first to clarify an idea with one main brain." : "Cards appear here when their recorded workflow reaches this lane."
           }
           icon="runs"
         />
@@ -523,6 +558,13 @@ export default function BoardScreen() {
       </Sheet>
       <Sheet visible={addingProject} title={editingProject ? "Edit project" : "Add project"} onClose={() => { if (!projectBusy) setAddingProject(false); }}>
         {addingProject && <ProjectForm initial={editingProject ?? undefined} workers={snapshot.data?.workers ?? []} busy={projectBusy} error={projectError} onSave={(draft) => { void saveProject(draft); }} />}
+      </Sheet>
+      <Sheet visible={brainstorming} title="Brainstorm first" onClose={() => { if (!brainstormBusy) setBrainstorming(false); }}>
+        <Text style={s.bodyMuted}>Choose one main brain to clarify this idea. Implementation stays paused until you add an approved plan to To do.</Text>
+        <TextInput accessibilityLabel="Brainstorm idea" value={brainstormIdea} onChangeText={setBrainstormIdea} multiline maxLength={12000} editable={!brainstormBusy} placeholder="What would you like to explore?" placeholderTextColor={colors.muted} style={[s.input, { minHeight: 120, textAlignVertical: "top" }]} />
+        {(selected?.allowed_harnesses ?? ["codex", "claude"]).map(brain => <Choice key={brain} title={brain === "claude" ? "Claude" : "Codex"} selected={brainstormBrain === brain} onPress={() => { if (!brainstormBusy) setBrainstormBrain(brain); }} />)}
+        {brainstormError && <Note tone="error">{brainstormError}</Note>}
+        <Button title="Start brainstorming" icon="spark" busy={brainstormBusy} disabled={!brainstormIdea.trim()} onPress={() => void startBrainstorm()} />
       </Sheet>
       <Sheet
         visible={creating}

@@ -44,6 +44,12 @@ class CompletionActionTests(unittest.TestCase):
         with patch.object(self.board,"branches",return_value={"available":True,"branches":[{"name":"main","protected":True}]}):
             return self.board.move_card(card["id"],{"lane":"done"})
 
+    def enroll_protected_publisher(self):
+        self.project.update(merge_policy="protected_pr",github_repo="owner/repo",merge_worker="worker")
+        self.c.register_worker({"id":"worker","machine":"local","projects":["demo"],"harnesses":["codex","claude"],
+            "capabilities":["github-pr-merge-v1"],
+            "publication_scopes":[{"repo":"owner/repo","branches":["main"],"policy":"protected_pr"}]},"worker")
+
     def finish_merge(self, card):
         self.request_done(card)
         job=self.c.claim("worker")["job"];self.assertEqual(job["stage"],"merge")
@@ -119,7 +125,7 @@ class CompletionActionTests(unittest.TestCase):
         self.assertEqual(manual["lane"],"plan");self.assertEqual(manual["status"],"planned")
 
     def test_protected_policy_requires_controller_verifiable_receipt_shape(self):
-        card=self.card_at_review("merge");self.project.update(merge_policy="protected_pr",github_repo="owner/repo")
+        card=self.card_at_review("merge");self.enroll_protected_publisher()
         self.request_done(card);job=self.c.claim("worker")["job"]
         self.assertEqual(job["project_config"]["merge_policy"],"protected_pr")
         self.finish(job,{"commands":[{"argv":["merge-fixture"],"returncode":0}],"merge":{
@@ -129,12 +135,21 @@ class CompletionActionTests(unittest.TestCase):
         self.assertIn("GitHub",state["summary"])
 
     def test_live_protected_receipt_can_complete_the_exact_merge(self):
-        card=self.card_at_review("merge");self.project.update(merge_policy="protected_pr",github_repo="owner/repo")
+        card=self.card_at_review("merge");self.enroll_protected_publisher()
         self.request_done(card);job=self.c.claim("worker")["job"]
         self.finish(job,{"commands":[{"argv":["merge-fixture"],"returncode":0}],"merge":{
             "merged":True,"target_branch":"main","head":self.head,"pr_number":7,
             "pr_url":"https://github.com/owner/repo/pull/7","verified_via":"github_api"}})
         self.assertEqual(self.board.card(card["id"])["lane"],"done")
+
+    def test_protected_policy_without_enrolled_publisher_never_issues_a_lease(self):
+        card=self.card_at_review("merge");self.project.update(merge_policy="protected_pr",github_repo="owner/repo")
+        self.request_done(card)
+        self.assertIsNone(self.c.claim("worker")["job"])
+        state=self.board.card(card["id"])
+        self.assertEqual(state["status"],"blocked")
+        self.assertNotEqual(state["lane"],"done")
+        self.assertIn("enrollment",state["summary"])
 
     def test_merge_receipt_with_another_head_never_reaches_done(self):
         card=self.card_at_review("merge");self.request_done(card);job=self.c.claim("worker")["job"]

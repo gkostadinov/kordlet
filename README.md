@@ -8,6 +8,12 @@ Kordlet keeps the task conversation, agent sessions, tested source checkpoints, 
 
 The browser's **Start task** action creates an Auto card and immediately queues planning. **Add to To do** creates a Manual draft. Auto cards traverse the configured workflow; Manual cards process their current lane and wait for an allowed move. Project, agent, machine and actual GitHub target branch are advanced options. The server enforces prerequisite evidence and never marks a pending merge Done.
 
+Open a task to see its recorded plan, including task descriptions and dependencies, alongside the conversation. For an idea that needs discussion first, choose **Brainstorm** in the browser or **Brainstorm first** on mobile. One selected lead agent asks structured questions and develops an editable plan. Only the owner's explicit **Add to To do** creates its task cards. They default to Manual; choosing Auto makes them eligible to start after that same explicit action. [Brainstorming and plan approval](docs/brainstorming.md).
+
+**Auto-fix CI** starts enabled unless the project default disables it. The per-task choice follows the task into execution; eligible failed PR checks can trigger up to two source repairs within two hours, under the existing test, review and publication gates. The interface shows the controller's repair reason, attempt count and linked work. A missing login, uncertain publication outcome or insufficient authority remains visible and cannot be solved by bypassing those gates.
+
+**Delete** moves a task to project-scoped Trash and requests cancellation of its work while retaining evidence. Imported sessions use **Hide**. Restoring a normal task leaves it paused with Auto off; **Restart with a new Plan** is a separate action. [Trash, restoration and retained history](docs/task-lifecycle.md).
+
 Use a Codex or Claude chat directly through the [MCP bridge](docs/external-brains.md) when that session should be the brain. Its structured plan enters the same board, router, isolated workers and verification gates. Other integrations use the versioned authenticated HTTP API and idempotency keys.
 
 ## Run privately
@@ -73,6 +79,8 @@ Existing NAS hub registrations and canonical resource locks are supported throug
 ## Clients and operations
 
 - [Kanban workflow and API](docs/kanban.md)
+- [Brainstorming and editable plans](docs/brainstorming.md)
+- [Trash and task restoration](docs/task-lifecycle.md)
 - [Architecture and practical workflow](docs/architecture.md)
 - [Router setup and comparison](docs/router.md)
 - [Trusted branch synchronization across workers](docs/source-sync.md)
