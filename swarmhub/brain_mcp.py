@@ -114,6 +114,16 @@ TOOLS = [
     {"name": "deregister_node", "description": "Revoke an idle node credential when human-authorized, preserving its history. Drain and finish active work first.",
      "inputSchema": _schema({"id": ID}, ("id",))},
     {"name": "usage", "description": "Read observed account quota windows and recorded job usage; unavailable readings remain unknown.", "inputSchema": _schema({})},
+    {"name": "workspace_status", "description": "Instant plain-language summary of what every agent is doing right now, what is queued and what needs the owner.",
+     "inputSchema": _schema({"project": ID})},
+    {"name": "live_agents", "description": "List running agents (stage, task, machine, harness, elapsed time, latest activity) and machines; job ids feed agent_transcript and steer_agent.",
+     "inputSchema": _schema({})},
+    {"name": "agent_transcript", "description": "Read a job's live transcript: assistant messages, tool calls with inputs and results, file edits, todos and test output. Pass after (the last seq you saw) to read only newer entries.",
+     "inputSchema": _schema({"job_id": ID, "after": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 500}}, ("job_id",))},
+    {"name": "steer_agent", "description": "Send guidance to a running agent. mode queue delivers it when the current turn ends; interrupt stops the current turn and resumes the same session with the guidance. Reuse idempotency_key after an uncertain response.",
+     "inputSchema": _schema({"job_id": ID, "text": {"type": "string", "minLength": 1, "maxLength": 8000},
+                             "mode": {"type": "string", "enum": ["queue", "interrupt"]},
+                             "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 160}}, ("job_id", "text", "idempotency_key"))},
 ]
 
 
@@ -343,6 +353,15 @@ class BrainMCP:
             return self.client.request("/api/v1/nodes/" + arguments["id"], {"enabled": arguments["enabled"]})
         if name == "deregister_node":
             return self.client.request("/api/v1/nodes/" + arguments["id"], method="DELETE")
+        if name == "workspace_status":
+            return self.client.request("/api/v1/ask", {"text": "status", **({"project": arguments["project"]} if "project" in arguments else {})})
+        if name == "live_agents":
+            return self.client.request("/api/v1/live")
+        if name == "agent_transcript":
+            query = urlencode({key: arguments[key] for key in ("after", "limit") if key in arguments})
+            return self.client.request("/api/v1/jobs/" + arguments["job_id"] + "/transcript" + ("?" + query if query else ""))
+        if name == "steer_agent":
+            return self.client.request("/api/v1/jobs/" + arguments["job_id"] + "/steer", {key: value for key, value in arguments.items() if key != "job_id"})
         return self.client.request("/api/v1/usage")
 
     def handle(self, message):

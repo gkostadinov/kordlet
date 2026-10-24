@@ -27,6 +27,10 @@ TERMINAL = {"completed", "failed", "cancelled", "blocked"}
 MAX_ARTIFACT = 20 * 1024 * 1024
 
 
+def interactive_job(job: dict) -> bool:
+    return job.get("stage") == "answer" and job.get("evidence_only") is True
+
+
 class Conflict(ValueError):
     pass
 
@@ -355,6 +359,7 @@ class Controller(Management):
                   "local_harness_profiles": local_profiles,
                   "publication_scopes": publisher_scopes,
                   "capabilities": [str(c)[:120] for c in body.get("capabilities", [])[:12]],
+                  "interactive_lane": body.get("interactive_lane") is True,
                   "last_seen": time.time(), "registered_at": now()}
         with self.lock, self.store.transaction():
             node = self.store.get("nodes", worker_id)
@@ -393,6 +398,8 @@ class Controller(Management):
                     job["lease_until"] = time.time() + LEASE_SECONDS
                     self.store.put("jobs", job)
                     result["lease_until"] = job["lease_until"]
+                    from .live import pending_steer
+                    result["steer"] = pending_steer(job)
             return result
 
     def _eligible(self, job: dict, run: dict, workers: list[dict], jobs: list[dict]) -> list[dict]:
@@ -407,8 +414,9 @@ class Controller(Management):
             return []
         p = self.config.get("projects", {}).get(run["project"], {}) if evidence else self.project(run["project"])
         eligible = []
-        active_count = sum(j["status"] == "running" and j["run_id"] == run["id"] for j in jobs)
-        if active_count >= min(8, max(1, int(p.get("max_parallel", 2)))):
+        interactive = interactive_job(job)
+        active_count = sum(j["status"] == "running" and j["run_id"] == run["id"] and not interactive_job(j) for j in jobs)
+        if not interactive and active_count >= min(8, max(1, int(p.get("max_parallel", 2)))):
             return []
         for w in workers:
             if job["stage"] == "merge" and p.get("managed"):
@@ -450,8 +458,12 @@ class Controller(Management):
                 continue
             if job["stage"] == "deploy" and p.get("deploy_worker") and w["id"] != p["deploy_worker"]:
                 continue
-            busy = sum(j["status"] == "running" and j["worker_id"] == w["id"] for j in jobs)
-            if busy >= w["capacity"]:
+            if w.get("interactive_lane"):
+                # Questions get their own slot so they never wait behind implementation work.
+                busy = sum(j["status"] == "running" and j["worker_id"] == w["id"] and interactive_job(j) == interactive for j in jobs)
+                if busy >= (1 if interactive else w["capacity"]):
+                    continue
+            elif sum(j["status"] == "running" and j["worker_id"] == w["id"] for j in jobs) >= w["capacity"]:
                 continue
             eligible.append(w)
         preferred = [w for w in eligible if w["id"] not in job.get("failed_workers", [])]
@@ -585,7 +597,7 @@ class Controller(Management):
             workspace = frozen
         return workspace
 
-    def claim(self, worker_id: str) -> dict:
+    def claim(self, worker_id: str, lane: str | None = None) -> dict:
         # External inference must never hold the state lock or SQLite writer lock.
         def block_dispatch(job, run, error):
             from .adapters import redact as redact_error
@@ -628,8 +640,13 @@ class Controller(Management):
             by_id = {j["id"]: j for j in jobs}
             workers = self.store.all("workers")
             for job in jobs:
+                if job["status"] != "queued":
+                    continue
+                # Workers with an interactive lane take questions only through that lane.
+                if (lane == "interactive") != (interactive_job(job) and bool(caller.get("interactive_lane"))):
+                    continue
                 run = self.store.get("runs", job["run_id"])
-                if job["status"] != "queued" or (run["status"] in TERMINAL and job["stage"] != "answer"):
+                if run["status"] in TERMINAL and job["stage"] != "answer":
                     continue
                 if max(job.get("recovery_not_before", 0), job.get("publication_not_before", 0)) > time.time():
                     continue
@@ -669,7 +686,12 @@ class Controller(Management):
         proposed, candidates, route, recommendation_id = prepared
         if route is None:
             try:
-                if proposed["stage"] in {"plan", "brainstorm"}:
+                if interactive_job(proposed):
+                    # Instant policy routing: prefer a free question lane, then the least busy machine.
+                    load = {w["id"]: sum(j["status"] == "running" and j.get("worker_id") == w["id"] for j in jobs) for w in candidates}
+                    pick = sorted(candidates, key=lambda w: (not w.get("interactive_lane"), load[w["id"]], w["id"]))[0]
+                    route = {"worker_id": pick["id"], "harness": proposed.get("harness"), "source": "policy", "reason": "instant_answer_dispatch", "usage": {}}
+                elif proposed["stage"] in {"plan", "brainstorm"}:
                     preferred = proposed.get("brainstorm_preferred_worker")
                     route = {"worker_id": preferred if any(w["id"] == preferred for w in candidates) else sorted(w["id"] for w in candidates)[0], "harness": proposed.get("harness"),
                              "source": "policy", "reason": "instant_brain_dispatch", "usage": {}}
@@ -2441,6 +2463,17 @@ class Controller(Management):
             if run.get("kind") == "session_history":
                 from .session_history import enqueue_question
                 return enqueue_question(self, run, question, receipt_key, digest)
+            from .live import is_progress_question, live_activity, run_status_text
+            active = run["status"] not in TERMINAL or any(j["status"] == "running" and j["stage"] != "answer" for j in self.store.all("jobs", run_id))
+            if is_progress_question(text) and run.get("kind") != "brainstorm" and (active or text.strip().lower().rstrip("?!.") != "status"):
+                # Live state for active work; finished work keeps its recorded evidence and receipts.
+                msg = {"id": uid("msg"), "run_id": run_id, "role": "assistant", "created_at": now(), "in_reply_to": question["id"], "status": "answered",
+                       "text": run_status_text(self, run) if active else status_text(self, run),
+                       "source": "controller_live" if active else "controller_evidence"}
+                self.store.put("messages", msg)
+                if receipt_key:
+                    self.store.set_setting(receipt_key, {"digest": digest, "message": msg})
+                return {"message": msg}
             if text.strip().lower().rstrip("?!.") in {"status", "summary", "details", "detailed", "what happened", "what changed"}:
                 answer = status_text(self, run, detailed=text.lower().rstrip("?!.") in {"details", "detailed"})
                 msg = {"id": uid("msg"), "run_id": run_id, "role": "assistant", "text": answer, "created_at": now()}
@@ -2469,6 +2502,8 @@ class Controller(Management):
                 evidence["prior_attempts"] = [{**{key: item.get(key) for key in ("worker_id", "machine", "harness", "reason", "session_id")},
                     "summary": item.get("summary", "")[:500], "head": item.get("checkpoint", {}).get("head")}
                     for item in saved.get("attempt_history", [])[-3:]]
+                if saved["status"] == "running":
+                    evidence["live_activity"] = live_activity(self, saved)
                 context.append(evidence)
             recent = [{"role": msg["role"], "text": msg["text"][:500]} for msg in self.store.all("messages", run_id)[-6:]]
             run_info = run_facts(self, run)

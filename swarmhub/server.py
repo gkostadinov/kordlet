@@ -10,6 +10,7 @@ import secrets
 import signal
 import ssl
 import threading
+import time
 from urllib.parse import urlsplit, parse_qs
 
 from .config import read_secret
@@ -194,6 +195,103 @@ class Handler(BaseHTTPRequestHandler):
                     action.update(available=False, reason="This caller is not authorized for this action")
         return value
 
+    def _live_route(self, c, method, route, query, role, name):
+        from . import live
+        if role not in {"admin", "brain"} or role == "brain" and route == ["stream"]:
+            raise PermissionError("Live agent feeds require owner access")
+        allowed = self.server.brain_tokens[name].get("projects", []) if role == "brain" else None
+        def scoped(project, scope="runs:read"):
+            if role == "brain":
+                self._brain_scope(name, scope, project)
+        def owned(table, entity_id, scope="runs:read"):
+            with c.lock:
+                value = c.store.get(table, entity_id)
+            if not value:
+                raise KeyError("Unknown " + table[:-1])
+            scoped(value.get("project"), scope)
+        def number(name):
+            try:
+                return max(0, int(query.get(name, ["0"])[0]))
+            except ValueError:
+                raise ValueError(name + " must be an integer")
+        if method == "GET" and route == ["live"]:
+            payload = live.live(c)
+            if role == "brain":
+                scoped(None)
+                payload["active"] = [job for job in payload["active"] if job["project"] in allowed]
+                payload["recent"] = [job for job in payload["recent"] if job["project"] in allowed]
+                for worker in payload["workers"]:
+                    worker["jobs"] = [job for job in worker["jobs"] if job["project"] in allowed]
+            return self._reply(200, payload)
+        if method == "GET" and route == ["stream"]:
+            return self._stream(c, number("events_after") if "events_after" in query else None,
+                                number("transcript_after") if "transcript_after" in query else None)
+        if method == "POST" and route == ["ask"]:
+            body = self._body()
+            if role == "brain":
+                body["project"] = body.get("project") or (allowed[0] if len(allowed) == 1 else None)
+                if not body["project"]:
+                    raise ValueError("Name one of your permitted projects")
+                scoped(body["project"])
+            return self._reply(200, live.ask(c, body))
+        if method == "GET" and len(route) == 3 and route[0] == "jobs" and route[2] == "transcript":
+            owned("jobs", route[1])
+            return self._reply(200, live.job_transcript(c, route[1], number("after"), number("limit") or 500))
+        if method == "GET" and len(route) == 3 and route[0] == "runs" and route[2] == "transcript":
+            owned("runs", route[1])
+            return self._reply(200, live.run_transcript(c, route[1], number("after"), number("limit") or 500))
+        if method == "POST" and len(route) == 3 and route[0] == "jobs" and route[2] == "steer":
+            owned("jobs", route[1], "runs:message")
+            return self._reply(200, live.steer(c, route[1], self._body()))
+        return self._reply(404, {"error": "Unknown route"})
+
+    def _stream(self, c, events_after, transcript_after):
+        """Server-sent events: new events, transcript entries and live summaries for about five minutes."""
+        from . import live
+        with c.lock, c.store.transaction():
+            if events_after is None:
+                events_after = c.store.db.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]
+            if transcript_after is None:
+                transcript_after = c.store.transcript_seq()
+        self.send_response(200)
+        for key, value in (("Content-Type", "text/event-stream; charset=utf-8"), ("Cache-Control", "no-store"), ("X-Accel-Buffering", "no"),
+                           ("X-Content-Type-Options", "nosniff"), ("Connection", "close")):
+            self.send_header(key, value)
+        self.end_headers()
+        def send(kind, value):
+            self.wfile.write(("event: " + kind + "\ndata: " + json.dumps(value, ensure_ascii=False, allow_nan=False) + "\n\n").encode())
+            self.wfile.flush()
+        deadline, ping, live_at, live_print = time.monotonic() + 300, time.monotonic(), 0.0, None
+        try:
+            send("hello", {"events_after": events_after, "transcript_after": transcript_after, "server_time": time.time()})
+            while time.monotonic() < deadline and not getattr(self.server, "stopping", False):
+                with c.lock, c.store.transaction():
+                    events = [e for e in c.store.events(after=events_after, limit=500)]
+                    entries = c.store.transcript(after=transcript_after, limit=500)
+                if events:
+                    events_after = events[-1]["id"]
+                    shown = [e for e in events if e["kind"] != "worker.progress"]
+                    if shown:
+                        send("events", {"events": shown, "events_after": events_after})
+                if entries:
+                    transcript_after = entries[-1]["seq"]
+                    send("transcript", {"entries": entries, "transcript_after": transcript_after})
+                if (events or entries or time.monotonic() - live_at > 10) and time.monotonic() - live_at >= 2:
+                    payload = live.live(c)
+                    printed = live.fingerprint({k: v for k, v in payload.items() if k != "server_time"} | {"active": [
+                        {**job, "elapsed_s": None} for job in payload["active"]], "workers": [{**w, "last_seen_s": None, "jobs": []} for w in payload["workers"]]})
+                    live_at = time.monotonic()
+                    if printed != live_print:
+                        live_print = printed
+                        send("live", payload)
+                if time.monotonic() - ping > 15:
+                    self.wfile.write(b": ping\n\n"); self.wfile.flush(); ping = time.monotonic()
+                if not events and not entries:
+                    c.store.wait_change(1.0)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
+        self.close_connection = True
+
     def _handle(self, method):
         try:
             self._origin()
@@ -284,9 +382,11 @@ class Handler(BaseHTTPRequestHandler):
                 if len(route) != 3 or route[1] != worker:
                     raise PermissionError("Worker credential does not match path")
                 action = route[2]
-                methods = {"heartbeat": c.heartbeat, "complete": c.complete, "events": c.worker_event, "artifacts": c.upload_artifact}
+                from . import live
+                methods = {"heartbeat": c.heartbeat, "complete": c.complete, "events": c.worker_event, "artifacts": c.upload_artifact,
+                           "transcript": lambda worker_id, value: live.record(c, worker_id, value)}
                 if action == "claim":
-                    return self._reply(200, c.claim(worker))
+                    return self._reply(200, c.claim(worker, lane="interactive" if body.get("lane") == "interactive" else None))
                 if action in methods:
                     result = methods[action](worker, body)
                     if action == "heartbeat":
@@ -497,6 +597,8 @@ class Handler(BaseHTTPRequestHandler):
                     if role == "brain":
                         self._brain_node(worker, route[1])
                     return self._reply(200, c.deregister_node(route[1], actor))
+            if route[:1] in (["live"], ["stream"], ["ask"]) or route[:1] == ["jobs"] or (len(route) == 3 and route[0] == "runs" and route[2] == "transcript"):
+                return self._live_route(c, method, route, parse_qs(parsed.query), role, worker)
             if route == ["usage"] and method == "GET":
                 if role == "brain":
                     self._brain_scope(worker, "usage:read")

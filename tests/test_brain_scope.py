@@ -92,7 +92,10 @@ class BrainScopeTests(unittest.TestCase):
             self.denied('runs/' + run['id'] + '/messages', {'text': text, 'kind': kind, 'idempotency_key': 'deny-' + kind})
         self.assertEqual(len(self.c.store.all('jobs')), before)
         answer = self.call('runs/' + run['id'] + '/messages', {'text': 'status', 'kind': 'question', 'idempotency_key': 'question-only'})
-        self.assertEqual(answer['message']['source'], 'controller_evidence')
+        # Progress questions on active work answer instantly from live state without creating a job.
+        self.assertEqual(answer['message']['source'], 'controller_live')
+        self.assertNotIn('job', answer)
+        self.assertEqual(len(self.c.store.all('jobs')), before)
 
     def test_worker_publication_metadata_is_filtered_to_readable_repositories(self):
         self.config['projects']['allowed']['github_repo'] = 'owner/allowed'
