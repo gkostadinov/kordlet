@@ -38,7 +38,8 @@ class BrainMCPTests(unittest.TestCase):
         tools = self.request("tools/list")["result"]["tools"]
         self.assertEqual({t["name"] for t in tools}, {"submit_task", "submit_plan", "run_status", "ask_run", "follow_up_run", "list_nodes", "register_node", "set_node_enabled", "usage",
             "list_projects", "list_cards", "create_card", "card_status", "move_card", "set_card_mode", "set_card_ci_autofix", "project_branches", "deregister_node",
-            "list_brainstorms", "create_brainstorm", "brainstorm_status", "message_brainstorm", "save_brainstorm_plan", "list_trash"})
+            "list_brainstorms", "create_brainstorm", "brainstorm_status", "message_brainstorm", "save_brainstorm_plan", "list_trash",
+            "workspace_status", "live_agents", "agent_transcript", "steer_agent"})
         for tool in tools:
             self.assertFalse(tool["inputSchema"]["additionalProperties"])
 
@@ -59,6 +60,24 @@ class BrainMCPTests(unittest.TestCase):
                 self.client.request.assert_called_once_with(*expected)
         for name in ('commit_brainstorm', 'delete_card', 'restore_card'):
             self.assertEqual(self.request('tools/call', {'name': name, 'arguments': {}})['error']['code'], -32602)
+
+    def test_live_tools_read_and_steer_through_scoped_endpoints(self):
+        self.initialize()
+        cases = [
+            ('workspace_status', {'project': 'demo'}, ('/api/v1/ask', {'text': 'status', 'project': 'demo'})),
+            ('live_agents', {}, ('/api/v1/live',)),
+            ('agent_transcript', {'job_id': 'job-1', 'after': 7}, ('/api/v1/jobs/job-1/transcript?after=7',)),
+            ('steer_agent', {'job_id': 'job-1', 'text': 'Focus on tests', 'mode': 'interrupt', 'idempotency_key': 'steer-once'},
+             ('/api/v1/jobs/job-1/steer', {'text': 'Focus on tests', 'mode': 'interrupt', 'idempotency_key': 'steer-once'})),
+        ]
+        for name, arguments, expected in cases:
+            with self.subTest(name=name):
+                self.client.request.reset_mock()
+                response = self.request('tools/call', {'name': name, 'arguments': arguments})
+                self.assertFalse(response['result']['isError'])
+                self.client.request.assert_called_once_with(*expected)
+        invalid = self.request('tools/call', {'name': 'steer_agent', 'arguments': {'job_id': 'job-1', 'text': 'x', 'mode': 'later', 'idempotency_key': 'k'}})
+        self.assertEqual(invalid['error']['code'], -32602)
 
     def test_brainstorm_answers_are_bounded_unique_and_preserve_revision_and_key(self):
         self.initialize()
