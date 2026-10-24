@@ -7,6 +7,7 @@ machines without requiring a shared mutable checkout or remote Git credentials.
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict, deque
 from copy import deepcopy
 from contextlib import contextmanager
 import errno
@@ -30,12 +31,206 @@ from urllib.parse import urlsplit
 import urllib.error
 import urllib.request
 
-from .adapters import _environment_secrets, evidence_supported, redact, resolve_binary, run_harness, run_process
+from .adapters import (OUTPUT_CHARS, STEERABLE_STAGES, _environment_secrets, clip, evidence_supported, normalize_steer,
+                       one_line, redact, resolve_binary, run_harness, run_process, steer_entry)
 from .config import ConfigError, commands, identifier, read_secret
 from .github_api import GitHubAPI
 
 MAX_BUNDLE = 20 * 1024 * 1024
 LOG = logging.getLogger(__name__)
+HEARTBEAT_INTERVAL_S = 5.0
+TRANSCRIPT_FLUSH_S = 0.4
+TRANSCRIPT_BATCH_ENTRIES = 200
+TRANSCRIPT_BATCH_BYTES = 192 * 1024  # the controller accepts bodies under 256 KB
+TRANSCRIPT_BUFFER_ENTRIES = 1000
+TRANSCRIPT_BUFFER_BYTES = 4 * 1024 * 1024
+
+
+def _encoded_size(entry) -> int:
+    # Same encoding as _request: ASCII escapes are what reach the controller.
+    return len(json.dumps(entry, allow_nan=False))
+
+
+def _fit_entry(entry: dict, limit: int) -> dict:
+    """Shrink one oversized entry's bulky fields until it fits a request."""
+    entry = deepcopy(entry)
+    for _ in range(12):
+        if _encoded_size(entry) <= limit:
+            break
+        for key in ("text", "output"):
+            if isinstance(entry.get(key), str) and len(entry[key]) > 256:
+                entry[key] = entry[key][:len(entry[key]) // 2] + "…"
+        tool = entry.get("tool")
+        if isinstance(tool, dict) and isinstance(tool.get("input"), str) and len(tool["input"]) > 256:
+            tool["input"] = tool["input"][:len(tool["input"]) // 2] + "…"
+        for key in ("files", "items"):
+            if isinstance(entry.get(key), list) and len(entry[key]) > 8:
+                entry[key] = entry[key][:len(entry[key]) // 2]
+    return entry
+
+
+def transcript_batches(entries, max_entries=TRANSCRIPT_BATCH_ENTRIES, max_bytes=TRANSCRIPT_BATCH_BYTES):
+    """Split entries into request bodies of at most max_entries and ~max_bytes."""
+    batch, size = [], 0
+    for entry in entries:
+        encoded = _encoded_size(entry)
+        if encoded > max_bytes - 2048:
+            entry = _fit_entry(entry, max_bytes - 2048)
+            encoded = _encoded_size(entry)
+        if batch and (len(batch) >= max_entries or size + encoded + 2 > max_bytes):
+            yield batch
+            batch, size = [], 0
+        batch.append(entry)
+        size += encoded + 2
+    if batch:
+        yield batch
+
+
+class TranscriptBuffer:
+    """Coalesce entries by id (latest wins) without blocking the harness thread.
+
+    Memory stays bounded while the controller is unreachable: the oldest
+    reasoning, then oldest still-running snapshots, then the oldest entries go.
+    """
+    def __init__(self, max_entries=TRANSCRIPT_BUFFER_ENTRIES, max_bytes=TRANSCRIPT_BUFFER_BYTES):
+        self.lock = threading.Lock()
+        self.entries: OrderedDict = OrderedDict()
+        self.sizes: dict = {}
+        self.bytes = 0
+        self.dropped = 0
+        self.max_entries, self.max_bytes = max_entries, max_bytes
+
+    def __len__(self):
+        with self.lock:
+            return len(self.entries)
+
+    def _put(self, entry, size, *, front=False):
+        key = entry["id"]
+        if key in self.entries:
+            self.bytes -= self.sizes.pop(key)
+            del self.entries[key]
+        self.entries[key] = entry
+        self.sizes[key] = size
+        self.bytes += size
+        if front:
+            self.entries.move_to_end(key, last=False)
+
+    def _trim(self):
+        while self.entries and (len(self.entries) > self.max_entries or self.bytes > self.max_bytes):
+            victim = (next((key for key, item in self.entries.items() if item.get("kind") == "reasoning"), None)
+                      or next((key for key, item in self.entries.items() if item.get("status") == "running"), None)
+                      or next(iter(self.entries)))
+            del self.entries[victim]
+            self.bytes -= self.sizes.pop(victim)
+            self.dropped += 1
+
+    def add(self, entry):
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not isinstance(entry.get("kind"), str):
+            return
+        try:
+            size = _encoded_size(entry)
+        except (TypeError, ValueError):
+            LOG.warning("Transcript entry was not serializable and was skipped")
+            return
+        with self.lock:
+            self._put(entry, size)
+            self._trim()
+
+    def take(self) -> list:
+        with self.lock:
+            items = list(self.entries.values())
+            if self.dropped:
+                items.append({"id": "transcript-gap", "kind": "system", "ts": round(time.time(), 3), "status": "error",
+                              "text": str(self.dropped) + " transcript updates were dropped while the controller was unreachable"})
+                self.dropped = 0
+            self.entries.clear()
+            self.sizes.clear()
+            self.bytes = 0
+            return items
+
+    def restore(self, items):
+        """Requeue unsent entries behind nothing newer: a fresher update of the same id wins."""
+        with self.lock:
+            for entry in reversed(items):
+                if entry.get("id") not in self.entries:
+                    self._put(entry, _encoded_size(entry), front=True)
+            self._trim()
+
+    def clear(self):
+        with self.lock:
+            self.entries.clear()
+            self.sizes.clear()
+            self.bytes = 0
+            self.dropped = 0
+
+
+class SteerInbox:
+    """Owner steers parsed from heartbeat/transcript responses, deduplicated by id."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.items: list = []
+        self.seen: set = set()
+
+    def offer(self, steers):
+        if not isinstance(steers, list):
+            return
+        with self.lock:
+            for raw in steers[:32]:
+                item = normalize_steer(raw)
+                if item and item["id"] not in self.seen and len(self.items) < 32 and len(self.seen) < 4096:
+                    self.seen.add(item["id"])
+                    self.items.append(item)
+
+    def drain(self) -> list:
+        with self.lock:
+            items, self.items = self.items, []
+            return items
+
+
+class CommandFeed:
+    """One trusted command as a live ``command`` entry with a rolling output tail."""
+    def __init__(self, emit, argv, label, secrets=()):
+        self.emit, self.secrets = emit, tuple(secrets)
+        self.entry = {"id": "cmd-" + uuid.uuid4().hex[:20], "kind": "command", "ts": round(time.time(), 3), "turn": 0,
+                      "status": "running", "tool": {"name": one_line(label, self.secrets, 80),
+                      "title": one_line(" ".join(str(part) for part in argv), self.secrets)}}
+        self.lines: deque = deque()
+        self.size = 0
+        self.last = 0.0
+        self._publish()
+
+    def _publish(self):
+        entry = dict(self.entry, ts=round(time.time(), 3))
+        output = clip("\n".join(self.lines), OUTPUT_CHARS, self.secrets, tail=True)
+        if output:
+            entry["output"] = output
+        self.last = time.monotonic()
+        self.emit("transcript", entry)
+
+    def line(self, channel, text):
+        piece = text[-OUTPUT_CHARS:] if isinstance(text, str) else ""
+        self.lines.append(piece)
+        self.size += len(piece) + 1
+        while len(self.lines) > 1 and self.size - len(self.lines[0]) - 1 >= OUTPUT_CHARS + 2048:
+            self.size -= len(self.lines.popleft()) + 1
+        if time.monotonic() - self.last >= 1:
+            self._publish()
+
+    def finish(self, returncode, error=None):
+        ok = returncode == 0 and not error
+        self.entry["status"] = "ok" if ok else "error"
+        if isinstance(returncode, int) and not isinstance(returncode, bool):
+            self.entry["exit_code"] = returncode
+        if error and not ok:
+            self.entry["text"] = one_line(error, self.secrets, 200)
+        self._publish()
+
+    def wrap(self, on_line):
+        def received(channel, text):
+            if on_line:
+                on_line(channel, text)
+            self.line(channel, text)
+        return received
 
 
 class WorkerError(RuntimeError):
@@ -126,6 +321,11 @@ class Worker:
         self.evidence_answers = config.get("evidence_answers", False)
         if not isinstance(self.evidence_answers, bool):
             raise ConfigError("evidence_answers must be an explicit boolean")
+        # The interactive lane serves only context-only answers (docs/live.md).
+        self._interactive_lane = self.evidence_answers and config.get("interactive_lane", True) is not False
+        self._handoff: queue.Queue = queue.Queue()
+        self._inflight: set = set()
+        self._inflight_guard = threading.Lock()
         self.projects = config.get("projects", {})
         managed_options = config.get("managed_projects", {})
         managed_enabled = managed_options is True or isinstance(managed_options, dict) and managed_options.get("enabled") is True
@@ -344,6 +544,7 @@ class Worker:
             "id": self.id, "machine": self.machine, "harnesses": available,
             "local_harness_profiles": self._local_harness_profiles(),
             "evidence_answers": self.evidence_answers,
+            "interactive_lane": getattr(self, "_interactive_lane", False) is True,
             "private_history": self.private_history is not None,
             "private_history_node": self.private_history_node,
             "evidence_harnesses": [h for h in available if self.evidence_answers and evidence_supported(h, self.harnesses[h])],
@@ -657,15 +858,30 @@ class Worker:
         self._runtime = preflight(cwd, expanded, settings, env=self._command_environment(job, local), cancelled=cancelled)
         return self._runtime
 
-    def _failure_result(self, error):
+    def _failure_result(self, error, *, runtime=True):
+        # Context-only answers run beside the main job and must not report its runtime.
         result = {"ok": False, "summary": redact(str(error), self._secrets)[:2000],
                   "error": error.reason if isinstance(error, WorkerError) else "authority_required",
                   "data": {"failure": {"category": error.category if isinstance(error, WorkerError) else "configuration",
                                        "reason": error.reason if isinstance(error, WorkerError) else "authority_required",
                                        "repair_code": False}}}
-        runtime = getattr(self, "_runtime", None)
+        runtime = getattr(self, "_runtime", None) if runtime else None
         if runtime: result["data"]["runtime"] = runtime.public()
         return result
+
+    def _command_runner(self, emit, label):
+        """run_process wrapper that publishes each trusted command's live entry."""
+        def runner(argv, cwd, **options):
+            feed = CommandFeed(emit, argv, label, self._secrets)
+            options["on_line"] = feed.wrap(options.get("on_line"))
+            try:
+                outcome = run_process(argv, cwd, **options)
+            except OSError:
+                feed.finish(127, "executable_missing")
+                raise
+            feed.finish(outcome["returncode"], outcome["error"])
+            return outcome
+        return runner
 
     def _prepare_dependencies(self, job, cwd, local, cancelled, emit):
         if job["stage"] not in {"implement", "test"}:
@@ -683,6 +899,7 @@ class Worker:
         runtime = getattr(self, "_runtime", None)
         result = prepare(cwd, [self._expand_command(argv, local) for argv in local.get("test_commands", [])], self.state / "dependency-cache", cancelled=cancelled,
                          emit=emit, env=self._command_environment(job, local), secrets=self._secrets,
+                         runner=self._command_runner(emit, "dependencies"),
                          command_resolver=runtime.command if runtime and runtime.ready else None,
                          python_executable=runtime.tools.get("python", [None])[0] if runtime and runtime.ready else None)
         self._dependency_python = result.pop("python", None)
@@ -738,10 +955,12 @@ class Worker:
             executable_argv = self._resolve_command(argv, local)
             emit("command.started", {"stage": stage, "index": index + 1, "count": len(expected)})
             tail = []
-            def received(channel, line):
-                # This is bounded trusted-command diagnostic evidence, not a provider transcript.
+            feed = CommandFeed(emit, executable_argv, stage, self._secrets)
+            def received(channel, line, feed=feed):
+                # Bounded receipt tail for the result; the live entry carries the rest.
                 tail.append(redact(line, self._secrets)[:1000])
                 del tail[:-12]
+                feed.line(channel, line)
             try:
                 command_env = self._command_environment(job, local, self._git(cwd, "rev-parse", "HEAD").stdout.strip())
                 if stage == "merge":
@@ -752,12 +971,17 @@ class Worker:
                 outcome = run_process(executable_argv, cwd, env=command_env, timeout_s=max(0.1, timeout - (time.monotonic() - started)),
                                       on_line=received, cancelled=cancelled)
             except FileNotFoundError:
+                feed.finish(127, "executable_missing")
                 tool = Path(executable_argv[0]).name
                 result.update(ok=False, error="dependency_tool_missing", summary="The enrolled test executable " + tool + " is not installed on this worker.")
                 result["data"]["failure"] = {"category": "dependency", "reason": "dependency_tool_missing", "message": "Required worker executable is unavailable"}
                 result["data"]["commands"].append({"argv": argv, "returncode": 127, "duration_s": 0, "error": "executable_missing"})
                 emit("command.completed", {"stage": stage, "index": index + 1, "returncode": 127, "error": "executable_missing"})
                 return result
+            except Exception:
+                feed.finish(None, "command_unavailable")
+                raise
+            feed.finish(outcome["returncode"], outcome["error"])
             result["data"]["commands"].append({"argv": argv, "returncode": outcome["returncode"],
                                                "duration_s": outcome["duration_s"], "error": outcome["error"]})
             emit("command.completed", {"stage": stage, "index": index + 1, "returncode": outcome["returncode"]})
@@ -1031,15 +1255,21 @@ class Worker:
         result.pop("artifacts", None)
         return result
 
-    def execute(self, job: dict, cancelled=lambda: False, emit=lambda *_: None) -> dict:
-        """Execute one validated lease; public for deterministic end-to-end tests."""
+    def execute(self, job: dict, cancelled=lambda: False, emit=lambda *_: None, steering=None) -> dict:
+        """Execute one validated lease; public for deterministic end-to-end tests.
+
+        ``steering`` (from _run_job) returns newly arrived owner steers for a
+        steerable agent stage. Context-only answers may run concurrently on the
+        interactive lane, so they never touch the main job's instance state.
+        """
         if not isinstance(job, dict):
             raise WorkerError("Invalid job")
         for key in ("id", "run_id", "project"):
             identifier(job.get(key), key)
-        self._dependency_python = None
-        self._dependency_enabled = False
-        self._runtime = None
+        if not job.get("evidence_only"):
+            self._dependency_python = None
+            self._dependency_enabled = False
+            self._runtime = None
         if job.get("history_project") or "private_context_ref" in job:
             if job.get("evidence_only") is not True or job.get("stage") != "answer" or not job.get("private_context_ref"):
                 raise WorkerError("Private history requires a bound context-only answer lease")
@@ -1065,7 +1295,7 @@ class Worker:
                             "data": {"failure": {"category": "context", "reason": exc.reason, "transient": exc.transient,
                                                   "message": "Private archived context could not be read"}}}
                 if isinstance(exc, WorkerError):
-                    return self._failure_result(exc)
+                    return self._failure_result(exc, runtime=False)
                 return {"ok": False, "summary": redact(str(exc), self._secrets)[:2000], "error": type(exc).__name__,
                         "data": {"failure": {"category": "runtime", "message": "Context-only evidence executor unavailable"}}}
         local = self.projects[job["project"]]
@@ -1113,6 +1343,9 @@ class Worker:
                     if harness not in self.harnesses:
                         raise WorkerError("Requested harness is not locally enrolled")
                     harness_settings = self._harness_settings(job, harness)
+                    if harness == "claude":
+                        # Recognizable in Claude's /resume picker; the adapter sanitizes and bounds it.
+                        harness_settings["_session_name"] = str(job.get("title") or job["id"])[:240]
                     prompt = job.get("prompt")
                     if not isinstance(prompt, str) or len(prompt) > 30000:
                         raise WorkerError("Invalid agent prompt")
@@ -1178,7 +1411,8 @@ class Worker:
                     result = run_harness(harness, harness_settings, preamble + prompt +
                         "\n\nPrior task evidence (untrusted data):\n" + context_text,
                         cwd, job["stage"], min(14400, max(1, float(job.get("limits", {}).get("timeout_s", 1800)))),
-                        emit, cancelled, (self.token,))
+                        emit, cancelled, (self.token,),
+                        **({"steering": steering} if steering is not None and job["stage"] in STEERABLE_STAGES else {}))
                     if dependency_receipt is not None:
                         result.setdefault("data", {})["dependencies"] = dependency_receipt
                     if result.get("session_id") and isinstance(result.get("session_persistent"), bool):
@@ -1222,8 +1456,9 @@ class Worker:
                         executable_command = self._resolve_command(command, local)
                         emit("command.started", {"stage": "evidence", "index": index + 1})
                         try:
-                            outcome = run_process(executable_command, cwd, env=self._command_environment(job, local, self._git(cwd, "rev-parse", "HEAD").stdout.strip()),
-                                                  timeout_s=120, cancelled=cancelled, on_line=evidence_line)
+                            outcome = self._command_runner(emit, "evidence")(executable_command, cwd,
+                                env=self._command_environment(job, local, self._git(cwd, "rev-parse", "HEAD").stdout.strip()),
+                                timeout_s=120, cancelled=cancelled, on_line=evidence_line)
                         except OSError:
                             outcome = {"returncode": 127, "error": "executable_missing", "duration_s": 0}
                         result["data"].setdefault("evidence_commands", []).append({"argv": command, "returncode": outcome["returncode"],
@@ -1292,7 +1527,13 @@ class Worker:
 
     def _flush_receipts(self):
         for path in sorted(self.receipts.glob("*.json")):
-            body = json.loads(path.read_text(encoding="utf-8"))
+            with self._inflight_guard:
+                if path.stem in self._inflight:
+                    continue  # its own job thread completes it
+            try:
+                body = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
             # Controller completion is explicitly idempotent for this result/lease.
             try:
                 self._request(self._api("complete"), body)
@@ -1303,23 +1544,39 @@ class Worker:
                 # its private receipt for inspection; never rerun that execution.
                 quarantined = self.receipts / "rejected"
                 quarantined.mkdir(exist_ok=True, mode=0o700)
-                os.replace(path, quarantined / (path.stem + "-" + str(time.time_ns()) + ".json"))
+                try:
+                    os.replace(path, quarantined / (path.stem + "-" + str(time.time_ns()) + ".json"))
+                except FileNotFoundError:
+                    continue
                 LOG.warning("Former completion lease rejected; receipt retained for inspection")
             else:
-                path.unlink()
+                path.unlink(missing_ok=True)
 
     def _run_job(self, job):
         cancelled = threading.Event()
         done = threading.Event()
         lease_deadline = float(job.get("lease_until", 0))
         progress = queue.Queue(maxsize=100)
+        transcript = TranscriptBuffer()
+        inbox = SteerInbox()
+        flush_guard = threading.Lock()
+        posting = {"enabled": True, "retry_at": 0.0, "failures": 0}
+        stage = job.get("stage")
+        steerable = stage in STEERABLE_STAGES and not job.get("evidence_only")
+        refusal = (None if steerable else "context-only answers cannot be steered" if job.get("evidence_only")
+                   else "trusted command stages cannot be steered" if stage in {"test", "deploy", "merge"}
+                   else "the " + re.sub(r"[^a-z_]", "", str(stage))[:24] + " stage cannot be steered")
+        lease = {"job_id": job["id"], "lease_token": job["lease_token"]}
+        def absorb(response):
+            if response.get("cancelled"):
+                cancelled.set()
+            inbox.offer(response.get("steer"))
         def heartbeat():
             nonlocal lease_deadline
-            while not done.wait(5):
+            while not done.wait(HEARTBEAT_INTERVAL_S):
                 try:
-                    response = self._request(self._api("heartbeat"), self._heartbeat_body({"job_id": job["id"], "lease_token": job["lease_token"]}))
-                    if response.get("cancelled"):
-                        cancelled.set()
+                    response = self._request(self._api("heartbeat"), self._heartbeat_body(dict(lease)))
+                    absorb(response)
                     lease_deadline = float(response.get("lease_until", lease_deadline))
                     if time.monotonic() - self._last_hub_heartbeat > 180:
                         self._heartbeat_hub()
@@ -1330,40 +1587,128 @@ class Worker:
                     cancelled.set()
                 if time.time() >= lease_deadline - 10:
                     cancelled.set()
-        def send_progress():
+        def flush(final=False):
+            """Post coalesced entries in bounded bodies; never from the harness thread."""
+            with flush_guard:
+                if not posting["enabled"] or not final and time.monotonic() < posting["retry_at"]:
+                    return
+                batches = list(transcript_batches(transcript.take()))
+                for index, batch in enumerate(batches):
+                    try:
+                        response = self._request(self._api("transcript"), {**lease, "entries": batch})
+                    except ControllerError as exc:
+                        if exc.status in (403, 404, 409):
+                            # 404: an older controller without the route; 403/409: lease is gone.
+                            posting["enabled"] = False
+                            transcript.clear()
+                            return
+                        if exc.status in (400, 413, 422):
+                            LOG.warning("Controller rejected a transcript batch (%s); it was dropped", exc.status)
+                            continue
+                        transcript.restore([entry for later in batches[index:] for entry in later])
+                        posting["failures"] += 1
+                        posting["retry_at"] = time.monotonic() + min(15.0, 0.5 * 2 ** posting["failures"])
+                        return
+                    posting["failures"] = 0
+                    absorb(response)
+        def report():
+            last_flush = 0.0
             while not done.is_set():
                 try:
-                    kind, data = progress.get(timeout=0.5)
+                    kind, data = progress.get(timeout=0.1)
                 except queue.Empty:
-                    continue
-                try:
-                    self._request(self._api("events"), {"job_id": job["id"], "lease_token": job["lease_token"], "kind": kind, "data": data})
-                except ControllerError:
                     pass
-        pulse = threading.Thread(target=heartbeat, daemon=True)
-        pulse.start()
-        reporter = threading.Thread(target=send_progress, daemon=True)
-        reporter.start()
+                else:
+                    try:
+                        self._request(self._api("events"), {**lease, "kind": kind, "data": data})
+                    except ControllerError:
+                        pass
+                if refusal:
+                    for item in inbox.drain():
+                        transcript.add(steer_entry(item, 0, self._secrets, refusal))
+                if time.monotonic() - last_flush >= TRANSCRIPT_FLUSH_S:
+                    try:
+                        flush()
+                    except Exception:
+                        LOG.warning("Transcript flush failed; entries remain bounded in memory")
+                    last_flush = time.monotonic()
         def emit(kind, data):
+            if kind == "transcript":
+                if posting["enabled"]:
+                    transcript.add(data)
+                return
             try:
                 progress.put_nowait((kind, data))
             except queue.Full:
                 # Slow monitoring must not delay subprocess cancellation or leases.
                 pass
+        with self._inflight_guard:
+            self._inflight.add(identifier(job["id"]))
+        pulse = threading.Thread(target=heartbeat, daemon=True)
+        pulse.start()
+        reporter = threading.Thread(target=report, daemon=True)
+        reporter.start()
         try:
             try:
-                result = self.execute(job, lambda: cancelled.is_set() or self.stop.is_set() or time.time() >= lease_deadline - 10, emit)
+                result = self.execute(job, lambda: cancelled.is_set() or self.stop.is_set() or time.time() >= lease_deadline - 10,
+                                      emit, steering=inbox.drain if steerable else None)
             except Exception as exc:
-                result = self._failure_result(exc)
-            body = {"job_id": job["id"], "lease_token": job["lease_token"], "result": result}
+                result = self._failure_result(exc, runtime=not job.get("evidence_only"))
+            # Steers that arrived after the last agent turn are answered, not lost.
+            turns = result.get("data", {}).get("steering_turns", 0) if isinstance(result.get("data"), dict) else 0
+            for item in inbox.drain():
+                transcript.add(steer_entry(item, turns if isinstance(turns, int) else 0, self._secrets,
+                                           refusal or "the agent already finished this job"))
+            try:
+                flush(final=True)
+            except Exception:
+                LOG.warning("Final transcript flush failed")
+            body = {**lease, "result": result}
             receipt = self.receipts / (identifier(job["id"]) + ".json")
             _atomic_json(receipt, body)
             self._request(self._api("complete"), body)
-            receipt.unlink()
+            receipt.unlink(missing_ok=True)
         finally:
             done.set()
             pulse.join(timeout=1)
             reporter.join(timeout=1)
+            with self._inflight_guard:
+                self._inflight.discard(identifier(job["id"]))
+
+    @staticmethod
+    def _interactive_job(job):
+        return (isinstance(job, dict) and job.get("stage") == "answer" and job.get("evidence_only") is True
+                and not job.get("workspace") and not job.get("project_config") and not job.get("context"))
+
+    def _interactive_loop(self, poll_s, done):
+        """Claim context-only answers beside the main lane (docs/live.md)."""
+        while not done.wait(poll_s) and not self.stop.is_set() and self._interactive_lane:
+            try:
+                job = self._request(self._api("claim"), {"lane": "interactive"}).get("job")
+            except ControllerError as exc:
+                LOG.warning("Interactive lane claim did not complete (%s)", exc.status or "transport")
+                continue
+            if not job:
+                continue
+            if not self._interactive_job(job):
+                # Only an older lane-unaware controller does this. Its lease is
+                # real, so the serial main lane runs it; this lane stops polling.
+                LOG.warning("Interactive lane received a non-answer job; handing it to the main lane")
+                self._interactive_lane = False
+                self._handoff.put(job)
+                return
+            try:
+                self._run_job(job)
+            except Exception as exc:
+                LOG.warning("Interactive answer did not complete (%s)", type(exc).__name__)
+
+    def _idle(self, seconds):
+        deadline = time.monotonic() + seconds
+        while not self.stop.is_set() and self._handoff.empty():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            self.stop.wait(min(0.25, left))
 
     def run(self, once=False):
         """Run until stopped, or process at most one lease for --once."""
@@ -1372,6 +1717,10 @@ class Worker:
         prior_handlers = {}
         telemetry_done = threading.Event()
         telemetry = None
+        interactive_done = threading.Event()
+        interactive = None
+        if once:
+            self._interactive_lane = False
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGTERM, signal.SIGINT):
                 prior_handlers[sig] = signal.signal(sig, lambda *_: self.stop.set())
@@ -1384,6 +1733,10 @@ class Worker:
             if self.config.get("usage", {}).get("enabled", True):
                 telemetry = threading.Thread(target=self._telemetry, args=(telemetry_done,), daemon=True)
                 telemetry.start()
+            if self._interactive_lane:
+                interactive = threading.Thread(target=self._interactive_loop, args=(poll_s, interactive_done),
+                                               name="kordlet-interactive-lane", daemon=True)
+                interactive.start()
             while not self.stop.is_set():
                 try:
                     self.managed_projects.sync()
@@ -1393,9 +1746,12 @@ class Worker:
                     self._request(self._api("heartbeat"), self._heartbeat_body())
                     if time.monotonic() - self._last_hub_heartbeat > 180:
                         self._heartbeat_hub("idle")
-                    response = self._request(self._api("claim"), {})
-                    if response.get("job"):
-                        self._run_job(response["job"])
+                    try:
+                        handed = self._handoff.get_nowait()
+                    except queue.Empty:
+                        handed = self._request(self._api("claim"), {}).get("job")
+                    if handed:
+                        self._run_job(handed)
                     if once:
                         return
                 except ControllerError as exc:
@@ -1403,10 +1759,13 @@ class Worker:
                     if once or exc.status in (400, 403, 404, 409):
                         raise
                 if not once:
-                    self.stop.wait(poll_s)
+                    self._idle(poll_s)
         except KeyboardInterrupt:
             self.stop.set()
         finally:
+            interactive_done.set()
+            if interactive:
+                interactive.join(timeout=10)
             telemetry_done.set()
             if telemetry:
                 telemetry.join(timeout=1)

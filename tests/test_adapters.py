@@ -38,7 +38,10 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':123,'output_to
         self.assertEqual(result["session_id"], "session-test")
         self.assertEqual(result["usage"]["input_tokens"], 123)
         self.assertNotIn("secret-local-token", json.dumps(result))
-        self.assertNotIn("implemented", json.dumps(events))
+        # The live transcript (docs/live.md) carries agent text, redacted; progress stays content-free.
+        self.assertNotIn("secret-local-token", json.dumps(events))
+        self.assertIn("implemented [redacted]", [value.get("text") for kind, value in events if kind == "transcript"])
+        self.assertNotIn("implemented", json.dumps([value for kind, value in events if kind != "transcript"]))
         self.assertEqual([value for kind, value in events if kind == "session.started"],
                          [{"harness": "codex", "session_id": "session-test"}])
         self.assertIn("progress", [kind for kind, _ in events])
