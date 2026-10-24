@@ -97,10 +97,17 @@ def _safe(value, secrets=(), depth=0):
     if isinstance(value, dict):
         # A board page includes active cards as well as its history limit.
         # Truncation here would skip history while advancing next_cursor.
-        return {str(key)[:120]: ("[redacted]" if isinstance(item, str) and re.search(r"token|password|secret|authorization|api.?key", str(key), re.I)
+        result = {str(key)[:120]: ("[redacted]" if isinstance(item, str) and re.search(r"token|password|secret|authorization|api.?key", str(key), re.I)
                                 else [_safe(card, secrets, depth + 2) for card in item]
                                 if depth == 0 and key == "cards" and isinstance(item, list)
                                 else _safe(item, secrets, depth + 1)) for key, item in list(value.items())[:100]}
+        events = value.get("events")
+        if depth == 0 and isinstance(events, list) and len(events) > 100:
+            # The API orders events oldest to newest within its retained page.
+            # Preserve recent lease and completion receipts when bounding it.
+            result["events"] = [_safe(event, secrets, depth + 2) for event in events[-100:]]
+            result["events_truncated"] = True
+        return result
     if isinstance(value, list):
         return [_safe(item, secrets, depth + 1) for item in value[:100]]
     if isinstance(value, str):

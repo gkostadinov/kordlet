@@ -137,6 +137,36 @@ class BrainMCPTests(unittest.TestCase):
         self.assertEqual(_safe({"input_tokens": 320, "access_token": "private", "token_file": "/private/key"}),
                          {"input_tokens": 320, "access_token": "[redacted]", "token_file": "[redacted]"})
 
+    def test_bridge_event_bound_keeps_latest_job_receipts_and_sets_truncation(self):
+        self.initialize()
+        events = [{"id": index, "kind": "worker.progress"} for index in range(130)]
+        events[-2].update(kind="job.started", data={"job_id": "latest-job"})
+        events[-1].update(kind="job.succeeded", data={"job_id": "latest-job"})
+        self.client.request.return_value = {"id": "run-fixture", "events": events, "events_truncated": False,
+                                           "other_list": list(range(130))}
+        response = self.request("tools/call", {"name": "run_status", "arguments": {"run_id": "run-fixture"}})
+        value = json.loads(response["result"]["content"][0]["text"])
+        self.assertEqual([event["id"] for event in value["events"]], list(range(30, 130)))
+        self.assertEqual([event["kind"] for event in value["events"][-2:]], ["job.started", "job.succeeded"])
+        self.assertTrue(value["events_truncated"])
+        self.assertEqual(value["other_list"], list(range(100)))
+        self.assertEqual(len(events), 130)
+
+    def test_client_preserves_server_truncation_and_double_sanitizing_keeps_latest_events(self):
+        from swarmhub.brain_mcp import _safe
+        with tempfile.TemporaryDirectory() as directory:
+            key = Path(directory) / "key"; key.write_text("private-controller-token-123456789"); key.chmod(0o600)
+            client = Client({"controller": "http://127.0.0.1:8787", "token_file": str(key)})
+            original = {"events": [{"id": i} for i in range(500)], "events_truncated": True}
+            with patch.object(client.opener, "open", return_value=io.BytesIO(json.dumps(original).encode())):
+                value = client.request("/api/v1/runs/run-fixture")
+            self.assertEqual([event["id"] for event in value["events"]], list(range(400, 500)))
+            self.assertTrue(value["events_truncated"])
+            self.assertEqual(_safe(value), value)
+        short = _safe({"events": [{"id": 1}], "events_truncated": True})
+        self.assertTrue(short["events_truncated"])
+        self.assertEqual(short["events"], [{"id": 1}])
+
     def test_submit_plan_preserves_explicit_dag_and_external_brain(self):
         self.initialize()
         plan = {"summary": "Implement small feature", "tasks": [{"id": "feature", "title": "Implement", "prompt": "Authorized scope", "harness": "claude", "depends_on": []}]}
