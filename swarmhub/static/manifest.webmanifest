@@ -1,0 +1,12 @@
+{
+  "id": "/",
+  "name": "Kordlet",
+  "short_name": "Kordlet",
+  "description": "Your projects, agents and evidence in one private workspace.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#172128",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}

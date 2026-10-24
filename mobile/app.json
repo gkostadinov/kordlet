@@ -1,0 +1,44 @@
+{
+  "expo": {
+    "name": "Kordlet",
+    "slug": "kordlet",
+    "scheme": "kordlet",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "icon": "./assets/kordlet-icon.png",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.kordlet.app",
+      "infoPlist": {
+        "NSAppTransportSecurity": {
+          "NSAllowsArbitraryLoads": false,
+          "NSAllowsLocalNetworking": true
+        }
+      }
+    },
+    "android": {
+      "softwareKeyboardLayoutMode": "resize",
+      "package": "com.kordlet.app",
+      "adaptiveIcon": {
+        "backgroundColor": "#F5F7F8",
+        "foregroundImage": "./assets/kordlet-icon.png"
+      },
+      "predictiveBackGestureEnabled": true,
+      "permissions": []
+    },
+    "web": {
+      "favicon": "./assets/kordlet-icon.png"
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-secure-store",
+        {
+          "configureAndroidBackup": true,
+          "faceIDPermission": "Allow Kordlet to unlock your private workspace with Face ID."
+        }
+      ]
+    ]
+  }
+}

@@ -1,0 +1,157 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { ApiClient } from "../src/lib/api.ts";
+import { quickDraft } from "../src/lib/evidence.ts";
+
+const connection = {
+  url: "https://controller.example.com",
+  token: "disposable-test-credential-12345",
+};
+const imageArtifact = { id: "artifact-"+"a".repeat(32), name: "capture.png", kind: "image", mime: "image/png", size: 8, sha256: "b".repeat(64), run_id: "run-current", job_id: "job-image" };
+test("image loading authenticates headers, rejects redirects, and never hands a credential URL to an image renderer", async () => {
+  const client = new ApiClient(connection, async (url, options) => {
+    assert.equal(url, `https://controller.example.com/api/v1/artifacts/${imageArtifact.id}/file`);
+    assert.ok(!url.includes(connection.token));
+    assert.equal(options.headers.Authorization, `Bearer ${connection.token}`);
+    assert.equal(options.redirect, "error"); assert.equal(options.cache, "no-store");
+    return new Response(new Uint8Array(8), { headers: { "Content-Type":"image/png", "Content-Length":"8", "Cache-Control":"no-store" } });
+  });
+  assert.equal((await client.artifactImage("run-current",imageArtifact)).length,8);
+});
+test("invalid or oversized image metadata is refused before network access", async () => {
+  let fetched = false;
+  const client = new ApiClient(connection, async () => { fetched=true; throw new Error("must not fetch"); });
+  await assert.rejects(client.artifactImage("run-other",imageArtifact));
+  await assert.rejects(client.artifactImage("run-current",{ ...imageArtifact,size:20000000 }));
+  assert.equal(fetched,false);
+});
+test("image reads reject mismatched lengths, MIME types and cacheable responses", async () => {
+  for (const headers of [
+    { "Content-Type":"image/png", "Content-Length":"10000000", "Cache-Control":"no-store" },
+    { "Content-Type":"text/html", "Content-Length":"8", "Cache-Control":"no-store" },
+    { "Content-Type":"image/png", "Content-Length":"8", "Cache-Control":"public" },
+  ]) {
+    const client=new ApiClient(connection,async()=>new Response(new Uint8Array(8),{headers}));
+    await assert.rejects(client.artifactImage("run-current",imageArtifact));
+  }
+});
+test("quick cards preserve swarm routing while explicit advanced assignments are sent", async () => {
+  const bodies = [];
+  const client = new ApiClient(connection, async (_url, options) => {
+    bodies.push(JSON.parse(options.body));
+    return new Response(JSON.stringify({ id: "card-example" }));
+  });
+  const draft = quickDraft("Implement and test the idea");
+  await client.createCard("demo", draft, "backlog");
+  await client.createCard("demo", { ...draft, assignee: { harness: "claude", worker_id: "chosen-worker" } }, "backlog");
+  assert.ok(!("assignee" in bodies[0]));
+  assert.deepEqual(bodies[1].assignee, { harness: "claude", worker_id: "chosen-worker" });
+});
+test("submission sends scoped credentials in headers and preserves idempotency", async () => {
+  const calls = [];
+  const client = new ApiClient(connection, async (url, options) => {
+    calls.push({ url, options });
+    return new Response(JSON.stringify({ id: "run-test" }), { status: 200 });
+  });
+  await client.submit("demo", "Build the idea", "claude", "one-request-id");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://controller.example.com/api/v1/runs");
+  assert.equal(
+    calls[0].options.headers.Authorization,
+    `Bearer ${connection.token}`,
+  );
+  assert.equal(calls[0].options.redirect, "error");
+  assert.equal(
+    JSON.parse(calls[0].options.body).idempotency_key,
+    "one-request-id",
+  );
+  assert.ok(!calls[0].url.includes(connection.token));
+});
+test("failed mutations are not retried automatically", async () => {
+  let calls = 0;
+  const client = new ApiClient(connection, async () => {
+    calls++;
+    throw new Error("network unavailable");
+  });
+  await assert.rejects(
+    client.message("run-test", "What changed?"),
+    /unreachable/,
+  );
+  assert.equal(calls, 1);
+});
+test("authentication failures do not show a proxy body", async () => {
+  const client = new ApiClient(
+    connection,
+    async () => new Response("private upstream body", { status: 403 }),
+  );
+  await assert.rejects(client.snapshot(), /Access was refused/);
+});
+test("client rejects query-bearing request paths", async () => {
+  const client = new ApiClient(connection, async () => {
+    throw new Error("should not run");
+  });
+  await assert.rejects(
+    client.request("/api/v1/runs?token=private"),
+    /Unsupported/,
+  );
+});
+
+test("Auto starts immediately while a Manual To do card stays a draft", async () => {
+  const bodies = [];
+  const client = new ApiClient(connection, async (url, options) => {
+    bodies.push(JSON.parse(options.body));
+    return new Response(JSON.stringify({ id: "card-example" }));
+  });
+  const draft = {
+    title: "A task",
+    description: "The outcome",
+    assignee: { harness: "codex" },
+    autopilot: true,
+  };
+  await client.createCard("demo", draft, "backlog");
+  await client.createCard("demo", { ...draft, autopilot: false }, "backlog");
+  await client.createCard("demo", { ...draft, autopilot: false }, "plan");
+  assert.deepEqual(
+    bodies.map((body) => [body.autopilot, body.start_immediately]),
+    [
+      [true, true],
+      [false, false],
+      [false, true],
+    ],
+  );
+});
+test("board project filtering uses an encoded project parameter, never the credential", async () => {
+  let endpoint;
+  const client = new ApiClient(connection, async (url) => {
+    endpoint = url;
+    return new Response(JSON.stringify({ cards: [], lanes: [] }));
+  });
+  await client.board("a project");
+  assert.equal(new URL(endpoint).searchParams.get("project"), "a project");
+  assert.ok(!endpoint.includes(connection.token));
+});
+test("native fetch receives the global receiver rather than the API client", async () => {
+  const client = new ApiClient(connection, async function () {
+    assert.equal(this, globalThis);
+    return new Response(JSON.stringify({}));
+  });
+  await client.snapshot();
+});
+
+test("logical card retries preserve the supplied durable idempotency key", async () => {
+  const bodies = [];
+  const client = new ApiClient(connection, async (url, options) => {
+    bodies.push(JSON.parse(options.body));
+    return new Response(JSON.stringify({ id: "card-one" }));
+  });
+  const draft = {
+    title: "One task",
+    description: "One task",
+    assignee: { harness: "claude" },
+    autopilot: true,
+  };
+  await client.createCard("demo", draft, "backlog", "same-logical-draft");
+  await client.createCard("demo", draft, "backlog", "same-logical-draft");
+  assert.equal(bodies[0].idempotency_key, "same-logical-draft");
+  assert.deepEqual(bodies[0], bodies[1]);
+});

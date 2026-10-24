@@ -1,0 +1,1349 @@
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const session = {
+  get(key) { try { return sessionStorage.getItem(key); } catch { return null; } },
+  set(key, value) { try { sessionStorage.setItem(key, value); } catch { /* Private mode may disable storage. */ } },
+  remove(key) { try { sessionStorage.removeItem(key); } catch { /* No stored session to clear. */ } }
+};
+const state = {
+  token: session.get('swarmhub.token') || '', epoch: 0, snapshot: null, selected: null,
+  detail: null, view: 'runs', online: false, refreshing: null, managementRefresh: null,
+  submitting: false, sending: false, controlling: false, cancelling: false, retrying: false, retryKeys: new Map(),
+  drafts: new Map(), fingerprints: new Map(), nodes: [], tab: 'work', lastSync: null,
+  authenticated: false, authStatus: null, signingIn: false, accessRefresh: null, passkeyAbort: null,
+  cards: [], boardProject: session.get('kordlet.project') || '', boardLane: 'backlog', boardRefresh: null, card: null, cardId: null, editCard: null, branches: new Map(), moving: new Set(), dragCard: null, quickSubmitting: false, artifactURLs: new Map(), artifactRun: null
+};
+const lanes = [['backlog','To do'],['plan','Plan'],['implement','Implement'],['test','Test'],['review','Review'],['done','Done']];
+const terminal = new Set(['completed', 'succeeded', 'failed', 'cancelled', 'blocked']);
+const symbols = { queued: '○', running: '◉', planning: '◉', succeeded: '✓', completed: '✓', failed: '×', cancelled: '−', blocked: '!', skipped: '−', waiting: '○' };
+const stages = [['plan', 'Plan'], ['implement', 'Implement'], ['test', 'Test'], ['review', 'Review'], ['deploy', 'Deploy'], ['health', 'Health']];
+const harnessName = (name) => ({ codex: 'Codex', claude: 'Claude' }[name] || name || 'Not reported');
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = String(text);
+  return node;
+}
+const iconPaths = {
+  plus:'M10 4v12M4 10h12', board:'M3 4h14v12H3zM7.5 4v12M12.5 4v12', machines:'M3 3h14v10H3zM7 17h6M10 13v4',
+  pause:'M7 4v12M13 4v12', play:'m6 3 10 7-10 7z', branch:'M5 3v10a3 3 0 0 0 6 0V9a4 4 0 0 1 4-4M3 3h4M13 3h4v4',
+  backlog:'M3 5h14v12H3zM3 10h4l1 2h4l1-2h4', plan:'M5 2h7l4 4v12H5zM12 2v5h4M8 11h5M8 14h3',
+  implement:'m7 5-5 5 5 5M13 5l5 5-5 5M11 3 9 17', test:'M7 2h6M8 2v6L3 16v2h14v-2l-5-8V2M6 12h8',
+  review:'M2 10s3-6 8-6 8 6 8 6-3 6-8 6-8-6-8-6M13 10a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
+  done:'m4 10 4 4 8-9', waiting:'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0', running:'M10 3a7 7 0 1 1-7 7M10 7v4l3 2',
+  failed:'M5 5l10 10M15 5 5 15', blocked:'M10 5v6M10 15v.1M10 2l8 15H2z', skipped:'M4 10h12'
+};
+function icon(name) {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); node.setAttribute('viewBox','0 0 20 20'); node.setAttribute('class','ui-icon'); node.setAttribute('aria-hidden','true');
+  const path = document.createElementNS('http://www.w3.org/2000/svg','path'); path.setAttribute('d',iconPaths[name] || iconPaths.waiting); node.append(path); return node;
+}
+function statusIcon(status) { return icon(({queued:'waiting',planning:'running',succeeded:'done',completed:'done',cancelled:'skipped'})[status] || status); }
+function cardState(card) {
+  if (['planning','implementing','testing','reviewing','merging','deploying'].includes(card.status)) return card.current_stage_started_at ? ['processing','Processing'] : card.current_stage_dispatched_at ? ['waiting','Starting agent'] : ['waiting','Waiting for a worker'];
+  if (['planned','implemented','tested','verified'].includes(card.status)) return ['ready',card.autopilot ? 'Stage complete' : 'Ready for next stage'];
+  if (card.status === 'queued' || card.queued_for_auto) return ['waiting','Waiting for a worker'];
+  if (card.status === 'blocked') return ['blocked','Blocked'];
+  if (card.status === 'failed') return ['failed','Failed'];
+  if (card.status === 'completed') return ['completed',({verify:'Verified',merge:'Merged',deploy:'Deployed'})[card.completion?.action] || 'Completed'];
+  if (card.status === 'cancelled') return ['cancelled','Stopped'];
+  return ['idle','Not started'];
+}
+function human(value) { return String(value || 'unknown').replaceAll('_', ' ').replaceAll('.', ' · '); }
+function date(value) { return new Date(typeof value === 'number' ? value * 1000 : value); }
+function when(value, full = false) {
+  if (!value) return '';
+  const result = date(value);
+  if (Number.isNaN(result.getTime())) return '';
+  return full ? result.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : result.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+function short(value, length = 90) {
+  const text = String(value || '').replace(/\s+/g, ' ').trim();
+  return text.length > length ? text.slice(0, length - 1) + '…' : text;
+}
+let noticeTimer;
+function notice(text = '', kind = '') {
+  clearTimeout(noticeTimer);
+  $('notice').textContent = text;
+  $('notice').className = 'notice' + (kind ? ' ' + kind : '');
+  $('notice').hidden = !text;
+  if (text && kind === 'success') noticeTimer = setTimeout(() => { if ($('notice').textContent === text) notice(); }, 6000);
+}
+function badge(status) { return el('span', 'badge ' + (Object.hasOwn(symbols, status) ? status : ''), human(status)); }
+function details(data, label = 'Recorded evidence', key = '') {
+  const node = el('details', 'evidence');
+  if (key) node.dataset.key = key;
+  node.append(el('summary', '', label), el('pre', '', JSON.stringify(data, null, 2)));
+  return node;
+}
+function changed(key, value) {
+  const fingerprint = JSON.stringify(value);
+  if (state.fingerprints.get(key) === fingerprint) return false;
+  state.fingerprints.set(key, fingerprint);
+  return true;
+}
+function replacePreserving(container, content) {
+  const opened = new Set([...container.querySelectorAll('details[open][data-key]')].map((item) => item.dataset.key));
+  const scroll = container.scrollTop;
+  const focus = document.activeElement;
+  const focusKey = container.contains(focus) ? focus.closest('[data-key]')?.dataset.key : null;
+  container.replaceChildren(...content);
+  for (const item of container.querySelectorAll('details[data-key]')) {
+    if (opened.has(item.dataset.key)) item.open = true;
+    if (focusKey === item.dataset.key) item.querySelector('summary')?.focus({ preventScroll: true });
+  }
+  container.scrollTop = scroll;
+}
+function connection(ok, text) {
+  state.online = ok;
+  $('connection-dot').className = 'status-dot ' + (ok ? 'live' : 'error');
+  $('connection-state').textContent = text;
+  syncControls();
+}
+function syncControls() {
+  $('pause').disabled = !state.online || state.controlling;
+  $('submit-idea').disabled = !state.online || state.submitting || !$('project').value || !$('brain').value;
+  $('submit-message').disabled = !state.online || state.sending || !state.detail;
+  for (const button of document.querySelectorAll('[data-message]')) button.disabled = !state.online || state.sending || !state.detail;
+  const retry = retryCandidate(state.detail); $('retry-run').hidden = !retry; $('retry-run').disabled = !state.online || state.retrying;
+  $('cancel-run').hidden = !!state.detail && terminal.has(state.detail.status);
+  $('cancel-run').disabled = !state.online || !state.detail || terminal.has(state.detail?.status) || state.cancelling;
+  $('show-enroll').disabled = !state.online;
+  $('refresh').disabled = !!state.refreshing;
+  $('add-passkey').disabled = !state.online || !passkeysAvailable() || !state.authStatus?.passkeys_enabled;
+  $('new-card').disabled = !state.online || !projectRows().length;
+  $('quick-submit').disabled = !state.online || !state.boardProject || state.quickSubmitting;
+  $('quick-todo').disabled = $('quick-submit').disabled;
+  $('card-mode').disabled = !state.online || !state.card || state.card.lane === 'done';
+}
+function retryCandidate(run) {
+  if (!run || !['failed','blocked'].includes(run.status)) return null;
+  const jobs = run.jobs || [];
+  if (jobs.some((job) => ['queued','running'].includes(job.status) || (['merge','deploy'].includes(job.stage) && job.attempt > 0))) return null;
+  const candidates = jobs.filter((job) => ['plan','implement','test','review'].includes(job.stage) && ['failed','lost','blocked'].includes(job.status)
+    && (job.cycle || 0) === (run.cycle || 0) && job.attempt >= 1 && job.attempt < 3
+    && (job.depends_on || []).every((id) => jobs.find((prior) => prior.id === id)?.status === 'succeeded'));
+  if (candidates.length !== 1) return null;
+  const candidate = candidates[0];
+  if (jobs.some((job) => job.id !== candidate.id && job.stage === 'implement' && (job.cycle || 0) === (run.cycle || 0) && ['failed','lost','blocked'].includes(job.status))) return null;
+  return candidate;
+}
+function showLogin(reason = '') {
+  $('login-error').textContent = reason;
+  if (!$('login').open) $('login').showModal();
+}
+function expireSession() {
+  state.token = '';
+  state.authenticated = false;
+  state.epoch += 1;
+  session.remove('swarmhub.token');
+  connection(false, 'Access required');
+  showLogin('Your session has ended. Sign in again to continue.');
+}
+async function api(path, options = {}) {
+  const { token = state.token, authPublic = false, ...request } = options;
+  const epoch = state.epoch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 18000);
+  const headers = { Accept: 'application/json' };
+  if (token) headers.Authorization = 'Bearer ' + token;
+  if (request.body !== undefined) headers['Content-Type'] = 'application/json';
+  try {
+    const response = await fetch('/api/v1' + path, {
+      ...request, body: request.body === undefined ? undefined : JSON.stringify(request.body),
+      headers, cache: 'no-store', credentials: 'same-origin', referrerPolicy: 'no-referrer', signal: controller.signal
+    });
+    let data;
+    try { data = await response.json(); } catch { data = {}; }
+    if (!response.ok) {
+      if (!authPublic && (response.status === 401 || response.status === 403) && token === state.token && epoch === state.epoch) expireSession();
+      const error = new Error(data.error || data.message || `The controller returned HTTP ${response.status}.`);
+      error.status = response.status;
+      throw error;
+    }
+    return data;
+  } catch (error) {
+    if (error.name === 'AbortError') throw new Error('The controller did not respond in time.');
+    if (error instanceof TypeError) throw new Error('Could not reach the controller.');
+    throw error;
+  } finally { clearTimeout(timer); }
+}
+function projectRows() {
+  const projects = state.snapshot?.projects;
+  if (Array.isArray(projects)) return projects.map((p) => typeof p === 'string' ? { id: p, name: p } : p);
+  return Object.entries(projects || {}).map(([id, p]) => ({ id, ...(typeof p === 'object' ? p : { name: String(p) }) }));
+}
+function findProject(id) { return projectRows().find((p) => (p.id || p.project) === id); }
+function selectedProject() { return findProject($('project').value); }
+function renderBrain(reset = false) {
+  const p = selectedProject();
+  const previous = reset ? '' : $('brain').value;
+  const allowed = p?.allowed_harnesses || (p?.planner_harness ? [p.planner_harness] : []);
+  $('brain').replaceChildren();
+  if (!allowed.length) {
+    const option = el('option', '', p ? 'Project default' : 'Choose a project first');
+    option.value = p ? 'default' : '';
+    $('brain').append(option);
+  } else {
+    for (const harness of allowed) {
+      const option = el('option', '', harnessName(harness) + (harness === p.planner_harness ? ' · default' : ''));
+      option.value = harness;
+      $('brain').append(option);
+    }
+    $('brain').value = allowed.includes(previous) ? previous : allowed.includes(p.planner_harness) ? p.planner_harness : allowed[0];
+  }
+  $('brain').disabled = !p;
+  projectNote();
+  syncControls();
+}
+function renderProjects() {
+  if (!changed('projects', projectRows())) return;
+  const previous = $('project').value;
+  const projects = projectRows();
+  const placeholder = el('option', '', projects.length ? 'Choose a project' : 'No projects configured');
+  placeholder.value = '';
+  $('project').replaceChildren(placeholder);
+  for (const p of projects) {
+    const option = el('option', '', p.name || p.id || p.project);
+    option.value = p.id || p.project;
+    $('project').append(option);
+  }
+  if (findProject(previous)) $('project').value = previous;
+  else if (projects.length === 1) $('project').value = projects[0].id || projects[0].project;
+  $('project').disabled = !projects.length || !!state.editCard;
+  const boardOptions = projects.map((p) => { const option = el('option', '', p.name || p.id); option.value = p.id || p.project; return option; });
+  $('board-project').replaceChildren(...(boardOptions.length ? boardOptions : [el('option', '', 'No projects configured')]));
+  if (findProject(state.boardProject)) $('board-project').value = state.boardProject;
+  state.boardProject = projects.length ? $('board-project').value : '';
+  session.set('kordlet.project', state.boardProject);
+  $('board-project').disabled = !projects.length;
+  const selected = new Set([...$('node-projects').querySelectorAll('input:checked')].map((input) => input.value));
+  $('node-projects').replaceChildren();
+  for (const p of projects) {
+    const label = el('label', 'project-checkbox');
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox'; checkbox.name = 'projects'; checkbox.value = p.id || p.project;
+    checkbox.checked = selected.has(checkbox.value) || projects.length === 1;
+    label.append(checkbox, document.createTextNode(p.name || p.id));
+    $('node-projects').append(label);
+  }
+  if (!projects.length) $('node-projects').append(el('p', 'empty', 'Enroll a project in the private controller configuration first.'));
+  renderBrain();
+}
+function projectNote() {
+  const p = selectedProject();
+  $('project-note').textContent = !p ? 'Select an enrolled project.' : p.auto_deploy ? 'Policy: trusted tests + review required before automatic deployment.' : 'Policy: trusted tests + review. Automatic deployment off.';
+  if (!state.selected) renderProjectFacts(p);
+}
+function renderProjectFacts(p) {
+  const container = $('project-facts');
+  if (!p) { container.replaceChildren(el('p', 'empty', 'Project settings define which agents can work and when deployment is allowed.')); return; }
+  const facts = [['Project', p.name || p.id], ['Agents', p.allowed_harnesses?.map(harnessName).join(' / ') || 'Project default'], ['Deployment', p.auto_deploy ? 'Automatic after review' : 'Not configured']];
+  if (typeof p.health_check_configured === 'boolean') facts.push(['Health check', p.health_check_configured ? 'Configured' : 'Not configured']);
+  const list = el('dl');
+  for (const [label, value] of facts) { const row = el('div', 'fact'); row.append(el('dt', '', label), el('dd', '', value)); list.append(row); }
+  container.replaceChildren(list);
+}
+function renderRuns() {
+  const runs = state.snapshot?.runs || [];
+  const query = $('run-search').value.trim().toLowerCase();
+  const filtered = runs.filter((run) => [run.idea, run.project, run.id, run.status].join(' ').toLowerCase().includes(query));
+  $('run-count').textContent = runs.length;
+  if (!changed('runs', [filtered, state.selected, state.view])) return;
+  const scroll = $('runs').scrollTop;
+  const focusedId = document.activeElement?.closest('.run-item')?.dataset.id;
+  const content = [];
+  for (const run of filtered) {
+    const button = el('button', 'run-item ' + (Object.hasOwn(symbols, run.status) ? run.status : '') + (state.selected === run.id && state.view === 'runs' ? ' selected' : ''));
+    button.type = 'button'; button.dataset.id = run.id; button.title = run.idea || run.id;
+    if (state.selected === run.id && state.view === 'runs') button.setAttribute('aria-current', 'page');
+    const title = el('div', 'run-title');
+    const symbol = el('span', 'run-marker', symbols[run.status] || '○'); symbol.setAttribute('aria-hidden', 'true');
+    title.append(symbol, el('strong', '', short(run.idea || run.title || run.id)));
+    const meta = el('small');
+    meta.append(el('span', '', findProject(run.project)?.name || run.project), el('span', '', human(run.status)));
+    button.append(title, meta);
+    button.addEventListener('click', () => navigateRun(run.id));
+    content.push(button);
+  }
+  if (!content.length) content.push(el('p', 'empty', query ? 'No runs match this search.' : 'Your first run will appear here.'));
+  $('runs').replaceChildren(...content); $('runs').scrollTop = scroll;
+  if (focusedId) [...$('runs').children].find((item) => item.dataset.id === focusedId)?.focus({ preventScroll: true });
+}
+function renderWorkers() {
+  const workers = state.snapshot?.workers || [];
+  const project = state.detail?.project || $('project').value;
+  const online = workers.filter((w) => w.online === true && w.enabled !== false && w.status !== 'disabled' && w.status !== 'revoked');
+  $('worker-count').textContent = `${online.length} online`;
+  if (!changed('workers', [workers, project])) return;
+  const content = [];
+  for (const worker of [...workers].sort((a, b) => Number(b.online === true) - Number(a.online === true))) {
+    const active = worker.online === true;
+    const enabled = worker.enabled !== false && !['disabled', 'revoked'].includes(worker.status);
+    const busy = Number(worker.active_jobs || 0);
+    const row = el('div', 'worker' + (!active || !enabled ? ' offline' : ''));
+    const text = el('div', 'worker-text');
+    const harnesses = Array.isArray(worker.harnesses) ? worker.harnesses : Object.keys(worker.harnesses || {});
+    text.append(el('strong', '', worker.machine || worker.id), el('small', '', harnesses.length ? harnesses.map(harnessName).join(' + ') : 'Agents not reported'));
+    if (project && Array.isArray(worker.projects) && !worker.projects.includes(project)) text.append(el('small', '', 'Not enrolled for this project'));
+    const status = !enabled ? 'Paused' : !active ? 'Offline' : busy ? `${busy} active` : 'Ready';
+    const iconText = /windows/i.test(worker.machine || worker.id) ? '⊞' : /ubuntu|linux/i.test(worker.machine || worker.id) ? '>_' : '⌘';
+    const icon = el('span', 'worker-icon', iconText); icon.setAttribute('aria-hidden', 'true');
+    const statusText = el('span', 'worker-state ' + (active && enabled ? busy ? 'busy' : 'active' : ''), status);
+    statusText.title = worker.last_seen ? 'Last heartbeat ' + when(worker.last_seen, true) : 'No recent heartbeat reported';
+    row.append(icon, text, statusText); content.push(row);
+  }
+  if (!content.length) {
+    const empty = el('div', 'empty-state');
+    empty.append(el('strong', '', 'No workers registered.'), el('p', '', 'Enroll a machine to accept queued work.'));
+    content.push(empty);
+  }
+  $('workers').replaceChildren(...content);
+  $('worker-note').textContent = workers.length ? 'Availability comes from recent worker heartbeats.' : 'Open Machines & usage to enroll your first worker.';
+}
+function messageText(item) { return typeof item === 'string' ? item : item?.text || item?.content || item?.summary || item?.message || ''; }
+function message(role, body, at, evidence, key) {
+  const item = el('article', 'message ' + role);
+  const meta = el('div', 'message-meta');
+  const avatar = el('span', 'message-avatar', role === 'user' ? 'Y' : role === 'system' ? '!' : 'K'); avatar.setAttribute('aria-hidden', 'true');
+  meta.append(avatar, el('strong', '', role === 'user' ? 'You' : role === 'system' ? 'Run status' : 'Kordlet'));
+  const time = el('time', '', when(at)); if (at && !Number.isNaN(date(at).getTime())) time.dateTime = date(at).toISOString();
+  meta.append(time); item.append(meta, el('p', 'message-body', body));
+  if (evidence) item.append(details(evidence, 'Recorded evidence', key));
+  return item;
+}
+function renderMessages(run) {
+  const messages = [...(run.messages || [])];
+  const answerJobs = (run.jobs || []).filter((job) => job.stage === 'answer');
+  if (!changed('messages', [run.id, messages, answerJobs.map((j) => [j.id, j.status, j.result])])) return;
+  const previousRun = $('messages').dataset.run;
+  const nearBottom = $('messages').scrollHeight - $('messages').scrollTop - $('messages').clientHeight < 90;
+  const items = [];
+  if (!messages.some((item) => messageText(item).trim() === String(run.idea).trim() && item.role === 'user')) items.push(message('user', run.idea, run.created_at));
+  for (const item of messages) {
+    const body = messageText(item);
+    if (body) items.push(message(item.role === 'user' || item.sender === 'user' ? 'user' : 'assistant', body, item.created_at || item.at, item.evidence, 'message-' + item.id));
+  }
+  for (const job of answerJobs) {
+    if (job.status === 'succeeded' && job.result?.summary && !messages.some((item) => messageText(item) === job.result.summary)) items.push(message('assistant', job.result.summary, job.completed_at || run.updated_at, job.result.data, 'answer-' + job.id));
+    if (['queued', 'running'].includes(job.status)) items.push(el('div', 'pending-message', job.status === 'running' ? 'An agent is reading the run’s evidence…' : 'Follow-up queued for an agent.'));
+    if (['failed', 'blocked', 'cancelled'].includes(job.status)) items.push(message('system', 'Follow-up ' + human(job.status) + '. ' + (job.result?.error || job.result?.summary || 'No answer was recorded.'), job.completed_at));
+  }
+  replacePreserving($('messages'), items);
+  $('messages').dataset.run = run.id;
+  if (nearBottom || previousRun !== run.id) { $('messages').scrollTop = $('messages').scrollHeight; $('new-messages').hidden = true; }
+  else $('new-messages').hidden = false;
+}
+function latestStageJobs(run, stage) {
+  const jobs = (run.jobs || []).filter((job) => job.stage === stage);
+  const cycle = Math.max(0, Number(run.cycle || 0));
+  // A new repair cycle invalidates earlier test/review/deploy outcomes.
+  return stage === 'plan' ? jobs : jobs.filter((job) => Number(job.cycle || 0) === cycle);
+}
+function stageState(run, stage) {
+  const project = findProject(run.project);
+  if (stage === 'health') {
+    const deploy = latestStageJobs(run, 'deploy');
+    const health = deploy.map((j) => j.result?.data?.health).filter(Boolean).at(-1);
+    if (health) return [health.ok === true ? 'succeeded' : 'failed', health.ok === true ? 'Verified' : 'Check failed'];
+    if (!project?.auto_deploy) return ['skipped', 'Not configured'];
+    return ['waiting', 'No result yet'];
+  }
+  if (stage === 'deploy' && !project?.auto_deploy && !latestStageJobs(run, stage).length) return ['skipped', 'Not configured'];
+  const jobs = latestStageJobs(run, stage);
+  if (!jobs.length) return ['waiting', terminal.has(run.status) ? 'Not reached' : 'Upcoming'];
+  if (jobs.some((j) => j.status === 'running')) return ['running', 'In progress'];
+  if (jobs.every((j) => j.status === 'succeeded')) return ['succeeded', jobs.length > 1 ? `${jobs.length} tasks done` : 'Complete'];
+  for (const status of ['blocked', 'failed', 'cancelled', 'queued']) if (jobs.some((j) => j.status === status)) return [status, status === 'queued' ? 'Waiting' : human(status)];
+  return ['waiting', 'No result yet'];
+}
+function renderPipeline(run) {
+  if (!changed('pipeline', [run.id, run.card_id, run.completion_action, run.status, run.cycle, run.jobs?.map((j) => [j.stage, j.status, j.cycle, j.result?.data?.health]), findProject(run.project)])) return;
+  const runStages = run.card_id ? [['plan','Plan'],['implement','Implement'],['test','Test'],['review','Review'], ...(run.completion_action === 'verify' ? [] : [['merge','Merge']]), ...(run.completion_action === 'deploy' ? [['deploy','Deploy'],['health','Health']] : [])] : stages;
+  const content = [];
+  for (const [stage, name] of runStages) {
+    const [status, caption] = stageState(run, stage);
+    const item = el('li', 'pipeline-step ' + status);
+    const title = el('strong');
+    const symbol = el('span'); symbol.append(statusIcon(status)); symbol.setAttribute('aria-hidden', 'true');
+    title.append(symbol, document.createTextNode(name));
+    const control = el('button','stage-button'); control.type='button'; control.dataset.stage=stage; control.disabled=!latestStageJobs(run,stage === 'health' ? 'deploy' : stage).length; control.append(title,el('small','',caption)); item.append(control);
+    item.setAttribute('aria-label', name + ': ' + caption); content.push(item);
+  }
+  $('pipeline').style.setProperty('--stage-count', runStages.length); $('sheet-pipeline').style.setProperty('--stage-count', runStages.length);
+  $('pipeline').replaceChildren(...content);
+  $('sheet-pipeline').replaceChildren(...content.map((node) => node.cloneNode(true)));
+  const active = runStages.find(([stage]) => stageState(run, stage)[0] === 'running') || runStages.find(([stage]) => stageState(run, stage)[0] === 'queued');
+  const caption = terminal.has(run.status) ? human(run.status) : active ? active[1] + ' · ' + stageState(run, active[0])[1] : human(run.status);
+  $('mobile-progress-label').textContent = caption;
+  $('mobile-progress-track').replaceChildren(...runStages.map(([stage]) => el('i', stageState(run, stage)[0])));
+}
+function renderJobs(run) {
+  const jobs = run.jobs || [];
+  $('job-count').textContent = jobs.length;
+  const active = jobs.filter((j) => j.status === 'running').length;
+  const waiting = jobs.filter((j) => j.status === 'queued').length;
+  const complete = jobs.filter((j) => j.status === 'succeeded').length;
+  $('work-caption').textContent = `${complete} complete` + (active ? ` · ${active} active` : '') + (waiting ? ` · ${waiting} waiting` : '') + (run.cycle ? ` · repair cycle ${run.cycle}` : '');
+  if (!changed('jobs', jobs)) return;
+  const items = [];
+  for (const job of jobs) {
+    const item = el('details', 'job ' + (Object.hasOwn(symbols, job.status) ? job.status : ''));
+    item.dataset.key = 'job-' + job.id;
+    const heading = el('summary');
+    const text = el('div', 'job-text');
+    text.append(el('strong', '', job.title || human(job.stage)), el('small', '', [job.harness ? harnessName(job.harness) : ['test', 'deploy'].includes(job.stage) ? 'Trusted commands' : '', human(job.status)].filter(Boolean).join(' · ')));
+    const symbol = el('span', 'job-symbol'); symbol.append(statusIcon(job.status)); symbol.setAttribute('aria-hidden', 'true');
+    heading.append(symbol, text);
+    const body = el('div', 'job-details');
+    body.append(el('span', 'job-status', [job.worker_id || 'No worker assigned', job.attempt ? `attempt ${job.attempt}` : '', job.cycle ? `repair ${job.cycle}` : ''].filter(Boolean).join(' · ')));
+    body.append(el('p', '', job.result?.summary || job.result?.error || job.error || (job.status === 'running' ? 'Work is in progress. A result has not been recorded yet.' : 'No result recorded yet.')));
+    if (job.depends_on?.length) body.append(el('div', 'job-dependencies', 'Depends on: ' + job.depends_on.map((id) => jobs.find((j) => j.id === id)?.title || id).join(', ')));
+    body.append(details({ id: job.id, stage: job.stage, status: job.status, harness: job.harness, worker: job.worker_id || null, attempt: job.attempt, cycle: job.cycle, depends_on: job.depends_on, result: job.result || null }, 'Technical evidence', 'result-' + job.id));
+    item.append(heading, body); items.push(item);
+  }
+  if (!items.length) items.push(el('p', 'empty', 'No tasks have been recorded yet.'));
+  replacePreserving($('jobs'), items);
+}
+function eventTitle(kind) {
+  return ({ 'run.created': 'Run created', 'run.completed': 'Run completed', 'run.cancelled': 'Run stopped', 'run.failed': 'Run failed', 'run.blocked': 'Run needs attention', 'job.queued': 'Task queued', 'job.claimed': 'Worker picked up a task', 'job.started': 'Worker started', 'session.started': 'Agent session started', 'command.started': 'Command started', 'command.completed': 'Command completed', 'job.succeeded': 'Task completed', 'job.failed': 'Task failed', 'route.selected': 'Worker selected', 'worker.progress': 'Worker progress' })[kind] || human(kind);
+}
+function renderTimeline(run) {
+  const events = run.events || [];
+  $('event-count').textContent = events.length;
+  if (!changed('events', [run.id, events])) return;
+  const content = [];
+  for (const event of events.slice(-100).reverse()) {
+    const item = el('li'); const data = event.data;
+    const description = typeof data === 'string' ? data : data?.summary || data?.reason || data?.message || data?.title || data?.stage || '';
+    item.append(el('span', 'event-title', eventTitle(event.kind || event.type)));
+    if (description) item.append(el('span', 'event-description', short(description, 250)));
+    item.append(el('time', '', when(event.created_at || event.at, true)));
+    if (data && typeof data === 'object') item.append(details(data, 'Event details', 'event-' + event.id));
+    content.push(item);
+  }
+  if (!content.length) content.push(el('li', 'empty', 'No events recorded yet.'));
+  if (events.length > 100) content.push(el('li', 'empty', 'Showing the latest 100 events available in this response.'));
+  replacePreserving($('timeline'), content);
+}
+function clearArtifactURLs() {
+  for (const url of state.artifactURLs.values()) URL.revokeObjectURL(url);
+  state.artifactURLs.clear(); state.artifactRun = null;
+}
+function renderArtifacts(run) {
+  const artifacts = (run.artifacts || []).filter((item) => item.kind === 'image' && String(item.mime).startsWith('image/'));
+  $('artifact-panel').hidden = !artifacts.length; $('artifact-count').textContent = artifacts.length;
+  if (!changed('artifacts', [run.id, artifacts])) return;
+  if (state.artifactRun !== run.id) { clearArtifactURLs(); state.artifactRun = run.id; }
+  const epoch = state.epoch;
+  $('artifacts').replaceChildren(...artifacts.map((artifact) => {
+    const item = el('figure', 'artifact-capture');
+    const link = el('a'); link.target = '_blank'; link.rel = 'noopener'; link.setAttribute('aria-label', 'Open capture: ' + artifact.name);
+    const img = el('img'); img.alt = artifact.name; img.loading = 'lazy'; img.decoding = 'async'; link.append(img);
+    const caption = el('figcaption'); caption.append(el('strong', '', artifact.name), el('span', '', [artifact.machine || artifact.worker_id, artifact.size ? Math.ceil(artifact.size / 1024) + ' KB' : ''].filter(Boolean).join(' · ')));
+    item.append(link, caption);
+    const path = '/api/v1/artifacts/' + encodeURIComponent(artifact.id) + '/file';
+    if (!state.token) { img.src = path; link.href = path; }
+    else {
+      const prior = state.artifactURLs.get(artifact.id);
+      if (prior) { img.src = prior; link.href = prior; }
+      else fetch(path, { credentials:'same-origin', headers:{Authorization:'Bearer ' + state.token}, cache:'no-store' }).then(async (response) => {
+        if (!response.ok) throw new Error('Capture unavailable');
+        const blob = await response.blob();
+        if (epoch !== state.epoch || state.artifactRun !== run.id) return;
+        const url = URL.createObjectURL(blob); state.artifactURLs.set(artifact.id,url); img.src = url; link.href = url;
+      }).catch(() => { if (epoch === state.epoch && item.isConnected) item.append(el('p','panel-footnote','Capture could not be loaded. Refresh to retry.')); });
+    }
+    img.addEventListener('error', () => { img.hidden = true; if (!item.querySelector('.capture-error')) item.append(el('p','capture-error','Capture unavailable. Refresh to retry.')); });
+    return item;
+  }));
+}
+function renderDetail() {
+  const run = state.detail;
+  if (!run || state.view !== 'runs') return;
+  const p = findProject(run.project);
+  $('page-title').textContent = short(run.idea || run.title || run.id, 125);
+  $('page-title').title = run.idea || run.title || run.id;
+  $('workspace-label').textContent = p?.name || run.project;
+  $('page-context').textContent = 'Run';
+  $('run-status').replaceWith(Object.assign(badge(run.status), { id: 'run-status' }));
+  $('run-brain').textContent = (run.brain_harness ? harnessName(run.brain_harness) : 'Project default') + ' · lead agent';
+  const firstStarted = (run.jobs || []).map((job) => job.started_at).filter(Boolean).sort()[0];
+  $('run-started').textContent = firstStarted ? 'Worker started ' + when(firstStarted, true) : 'Accepted ' + when(run.created_at, true) + ' · awaiting worker';
+  $('copy-run-id').textContent = run.id;
+  $('run-overview').hidden = false;
+  $('chat-controls').hidden = false;
+  $('run-summary').hidden = !run.summary || (run.messages || []).some((item) => item.role !== 'user' && messageText(item) === run.summary);
+  $('run-summary').textContent = run.summary || '';
+  $('conversation').removeAttribute('aria-busy');
+  renderMessages(run); renderPipeline(run); renderJobs(run); renderTimeline(run); renderArtifacts(run); renderProjectFacts(p); renderWorkers(); syncControls();
+}
+function setTab(name, focus = false) {
+  state.tab = name;
+  for (const tab of ['work', 'activity']) {
+    $(tab + '-tab').setAttribute('aria-selected', String(tab === name));
+    $(tab + '-tab').tabIndex = tab === name ? 0 : -1;
+    $(tab + '-panel').hidden = tab !== name;
+  }
+  if (focus) $(name + '-tab').focus();
+}
+function sidebar(open, focus = true) {
+  $('sidebar').classList.toggle('open', open);
+  $('sidebar-scrim').hidden = !open;
+  $('menu-toggle').setAttribute('aria-expanded', String(open));
+  $('menu-toggle').setAttribute('aria-label', open ? 'Close navigation' : 'Open navigation');
+  if (window.matchMedia('(max-width: 700px)').matches) {
+    $('main').inert = open;
+    if (open && focus) $('new-run').focus();
+    if (!open && focus) $('menu-toggle').focus();
+  }
+}
+function saveDraft() { if (state.selected) state.drafts.set(state.selected, $('message').value); }
+function setView(view) {
+  state.view = view;
+  $('board-view').hidden = view !== 'board';
+  $('machines-view').hidden = view !== 'machines';
+  $('access-view').hidden = view !== 'access';
+  $('workspace-view').hidden = view !== 'runs';
+  $('machines-nav').classList.toggle('active', view === 'machines');
+  $('access-nav').classList.toggle('active', view === 'access');
+  $('board-nav').classList.toggle('active', view === 'board');
+  $('mobile-runs').setAttribute('aria-current', view === 'board' ? 'page' : 'false');
+  $('mobile-machines').setAttribute('aria-current', view === 'machines' ? 'page' : 'false');
+  $('mobile-new').setAttribute('aria-current', view === 'runs' && !state.selected ? 'page' : 'false');
+  $('mobile-evidence').hidden = view !== 'runs' || !state.selected;
+  $('workspace-view').classList.toggle('run-selected', view === 'runs' && !!state.selected);
+  $('run-overview').hidden = view !== 'runs' || !state.detail;
+  sidebar(false, false); renderRuns();
+}
+async function selectRun(id) {
+  saveDraft(); state.selected = id; state.detail = null;
+  state.fingerprints.delete('messages'); state.fingerprints.delete('jobs'); state.fingerprints.delete('events');
+  setView('runs');
+  $('intake').hidden = true; $('conversation').hidden = false; $('execution-panel').hidden = false;
+  $('run-overview').hidden = true; $('project-context').hidden = true; $('artifact-panel').hidden = true;
+  $('chat-controls').hidden = true; $('run-summary').hidden = true; $('new-messages').hidden = true;
+  $('page-title').textContent = 'Loading run…'; $('page-context').textContent = 'Run';
+  $('run-status').textContent = 'Loading'; $('run-status').className = 'badge';
+  $('messages').replaceChildren(el('p', 'loading', 'Loading the conversation and its evidence…'));
+  $('jobs').replaceChildren(el('p', 'loading', 'Loading tasks…')); $('timeline').replaceChildren();
+  $('conversation').setAttribute('aria-busy', 'true');
+  $('message').value = state.drafts.get(id) || '';
+  document.title = 'Kordlet · Run'; syncControls();
+  if (!state.token && !state.authenticated) return;
+  const epoch = state.epoch;
+  try {
+    const result = await api('/runs/' + encodeURIComponent(id));
+    if (state.selected !== id || epoch !== state.epoch) return;
+    state.detail = result.run || result;
+    renderDetail();
+  } catch (error) {
+    if (state.selected !== id || epoch !== state.epoch) return;
+    $('conversation').removeAttribute('aria-busy');
+    $('page-title').textContent = 'Run unavailable';
+    const box = el('div', 'error-state'); box.append(el('p', '', error.message));
+    const retry = el('button', 'button', 'Try again'); retry.type = 'button'; retry.addEventListener('click', () => selectRun(id)); box.append(retry);
+    $('messages').replaceChildren(box); $('jobs').replaceChildren(el('p', 'empty', 'Run details could not be loaded.'));
+  }
+}
+function navigateRun(id) {
+  const next = '#run/' + encodeURIComponent(id);
+  if (location.hash === next) selectRun(id); else location.hash = next;
+}
+function readLocation() {
+  const hash = location.hash;
+  if (hash === '#machines') { saveDraft(); setView('machines'); $('page-title').textContent = 'Machines & usage'; $('workspace-label').textContent = 'Workspace'; $('page-context').textContent = 'Infrastructure'; document.title = 'Kordlet · Machines & usage'; refreshManagement(); }
+  else if (hash === '#access') { saveDraft(); setView('access'); $('page-title').textContent = 'Sign-in & devices'; $('workspace-label').textContent = 'Workspace'; $('page-context').textContent = 'Access'; document.title = 'Kordlet · Sign-in & devices'; refreshAccess(); }
+  else if (hash.startsWith('#card/')) { try { selectCard(decodeURIComponent(hash.slice(6))); } catch { showBoard(); notice('The card link is not valid.', 'error'); } }
+  else if (hash.startsWith('#run/')) { state.card = null; state.cardId = null; $('card-context').hidden = true; try { selectRun(decodeURIComponent(hash.slice(5))); } catch { showBoard(); notice('The run link is not valid.', 'error'); } }
+  else showBoard();
+}
+function applySnapshot(snapshot) {
+  state.snapshot = snapshot;
+  renderProjects(); renderRuns(); renderWorkers();
+  $('pause-label').textContent = snapshot.paused ? 'Resume dispatch' : 'Pause dispatch';
+  $('pause').firstElementChild.replaceChildren(icon(snapshot.paused ? 'play' : 'pause'));
+  $('dispatch-note').hidden = !snapshot.paused;
+  for (const [key, id] of [['queued','queue-waiting'],['running','queue-running'],['blocked','queue-blocked']]) $(id).textContent = Number.isFinite(snapshot.queue?.[key]) ? snapshot.queue[key] : '—';
+  $('queue-state').textContent = snapshot.queue ? 'Live jobs' : 'Not reported';
+  const ready = (snapshot.workers || []).filter((worker) => worker.online && worker.enabled !== false && !['disabled','revoked'].includes(worker.status)).length;
+  $('board-health').textContent = `${ready} worker${ready === 1 ? '' : 's'} online` + (Number.isFinite(snapshot.queue?.queued) ? ` · ${snapshot.queue.queued} jobs waiting` : '');
+  $('footer-mode').textContent = snapshot.paused ? 'Dispatch paused' : 'Controller connected';
+  connection(true, snapshot.paused ? 'Dispatch paused' : state.authenticated ? 'Connected' : 'Setup access');
+  state.lastSync = Date.now();
+  $('last-sync').textContent = 'Synced ' + when(new Date().toISOString());
+}
+async function refresh() {
+  if (!state.token && !state.authenticated) return;
+  if (state.refreshing) return state.refreshing;
+  const epoch = state.epoch;
+  const selected = state.selected;
+  const task = (async () => {
+    try {
+      const snapshot = await api('/snapshot');
+      if (epoch !== state.epoch) return;
+      applySnapshot(snapshot);
+      if (selected && state.selected === selected && state.view === 'runs') {
+        const result = await api('/runs/' + encodeURIComponent(selected));
+        if (epoch === state.epoch && state.selected === selected) { state.detail = result.run || result; renderDetail(); }
+      }
+      if (state.cardId && state.view === 'runs') await refreshCard();
+      if ($('notice').dataset.connectionError === 'true') { notice(); delete $('notice').dataset.connectionError; }
+      if (state.view === 'machines') await refreshManagement();
+      if (state.view === 'access') await refreshAccess();
+      if (state.view === 'board') await refreshBoard();
+    } catch (error) {
+      if (epoch !== state.epoch) return;
+      connection(false, 'Connection interrupted');
+      $('last-sync').textContent = state.lastSync ? 'Last synced ' + when(new Date(state.lastSync).toISOString()) + ' · offline' : 'Waiting for a connection';
+      notice(error.message + (state.snapshot ? ' Showing the last recorded state. Reconnecting automatically.' : ' Reconnect to load private work. Only the interface is available offline.'), 'error');
+      $('notice').dataset.connectionError = 'true';
+    }
+  })();
+  state.refreshing = task; syncControls();
+  try { await task; } finally { if (state.refreshing === task) state.refreshing = null; syncControls(); }
+}
+async function refreshAfterMutation() {
+  if (state.refreshing) await state.refreshing;
+  await refresh();
+}
+function uuid() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const bytes = new Uint8Array(16); crypto.getRandomValues(bytes);
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+function showBoard() {
+  saveDraft(); state.selected = null; state.detail = null; state.cardId = null; state.card = null;
+  setView('board'); $('card-context').hidden = true; $('run-overview').hidden = true;
+  $('page-title').textContent = 'Board'; $('page-title').removeAttribute('title');
+  $('workspace-label').textContent = findProject(state.boardProject)?.name || 'Workspace'; $('page-context').textContent = 'Tasks';
+  document.title = 'Kordlet · Board'; refreshBoard();
+}
+function laneOptions(select, card) {
+  select.replaceChildren();
+  for (const [id, label] of lanes) {
+    const option = el('option', '', label); option.value = id;
+    option.disabled = id !== card.lane && !card.available_transitions?.includes(id);
+    if (card.transition_blocked?.[id]) { option.title = card.transition_blocked[id]; option.disabled = true; }
+    select.append(option);
+  }
+  select.value = card.lane; select.disabled = state.moving.has(card.id) || !state.online;
+}
+function renderBoard() {
+  const cards = state.cards;
+  if (state.dragCard) return;
+  $('board-count').textContent = `${cards.length} card${cards.length === 1 ? '' : 's'}`;
+  $('board-lane-count').textContent = String(cards.filter((card) => card.lane === state.boardLane).length);
+  if (!changed('board', [cards, state.boardLane, state.online, [...state.moving]])) return;
+  const scroll = $('board').scrollLeft;
+  const columns = lanes.map(([id, title]) => {
+    const items = cards.filter((card) => card.lane === id);
+    const column = el('section', 'kanban-lane lane-' + id + (state.boardLane === id ? ' mobile-selected' : ''));
+    column.dataset.lane = id; column.setAttribute('aria-label', title + ' lane');
+    const heading = el('div', 'lane-heading'); const name = el('h2');
+    const mark = el('span', 'lane-mark'); mark.append(icon(id)); mark.setAttribute('aria-hidden', 'true');
+    name.append(mark, document.createTextNode(title)); heading.append(name, el('span', 'lane-count', items.length)); column.append(heading);
+    const list = el('div', 'lane-cards');
+    for (const card of items) {
+      const [statusClass, statusLabel] = cardState(card);
+      const article = el('article', 'board-card state-' + statusClass); article.dataset.id = card.id; article.draggable = state.online && !!card.available_transitions?.length;
+      const open = el('button', 'card-open'); open.type = 'button';
+      open.append(el('h3', '', card.title));
+      const excerpt = card.description.startsWith(card.title + '\n') ? card.description.slice(card.title.length).trim() : card.description;
+      if (excerpt && excerpt.trim() !== card.title.trim()) open.append(el('p', 'card-excerpt', short(excerpt, 110)));
+      open.setAttribute('aria-label', 'Open ' + card.title);
+      open.addEventListener('click', () => { location.hash = '#card/' + encodeURIComponent(card.id); });
+      const metadata = el('div', 'card-metadata');
+      const agent = el('span', 'card-agent'); agent.append(el('span', 'agent-initial', card.assignee?.harness === 'claude' ? 'Cl' : 'Co'), document.createTextNode(harnessName(card.assignee?.harness)));
+      metadata.append(agent);
+      metadata.append(el('span', 'card-mode', card.autopilot ? 'Auto' : 'Manual'));
+      article.append(open, metadata);
+      if (card.assignee?.worker_id) article.append(el('p', 'card-machine', state.snapshot?.workers?.find((worker) => worker.id === card.assignee.worker_id)?.machine || card.assignee.worker_id));
+      if (card.target_branch) { const branch = el('p', 'card-branch'); branch.append(icon('branch'), document.createTextNode(card.target_branch)); article.append(branch); }
+      const footer = el('div', 'card-footer');
+      const status = el('span', 'card-state', statusLabel); status.title = card.summary || statusLabel; footer.append(status);
+      const move = document.createElement('select'); move.className = 'card-move'; move.setAttribute('aria-label', 'Move ' + card.title); laneOptions(move, card);
+      move.addEventListener('change', () => { const lane = move.value; move.value = card.lane; moveCard(card.id, lane); }); footer.append(move); article.append(footer);
+      article.addEventListener('dragstart', (event) => { state.dragCard = card.id; event.dataTransfer.setData('text/plain', card.id); event.dataTransfer.effectAllowed = 'move'; article.classList.add('dragging'); });
+      article.addEventListener('dragend', () => { state.dragCard = null; article.classList.remove('dragging'); renderBoard(); for (const lane of $('board').querySelectorAll('.drop-target')) lane.classList.remove('drop-target'); });
+      list.append(article);
+    }
+    if (!items.length) list.append(el('p', 'lane-empty', 'No cards'));
+    column.append(list);
+    column.addEventListener('dragover', (event) => { if (state.cards.find((card) => card.id === state.dragCard)?.available_transitions?.includes(id)) { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; column.classList.add('drop-target'); } });
+    column.addEventListener('dragleave', (event) => { if (!column.contains(event.relatedTarget)) column.classList.remove('drop-target'); });
+    column.addEventListener('drop', (event) => { event.preventDefault(); column.classList.remove('drop-target'); const cardId = event.dataTransfer.getData('text/plain'); if (state.cards.find((card) => card.id === cardId)?.available_transitions?.includes(id)) moveCard(cardId, id); });
+    return column;
+  });
+  $('board').replaceChildren(...columns); $('board').scrollLeft = scroll;
+}
+async function refreshBoard() {
+  if ((!state.token && !state.authenticated) || state.view !== 'board' || !state.boardProject) return;
+  if (state.boardRefresh) return state.boardRefresh;
+  const project = state.boardProject, epoch = state.epoch;
+  const task = (async () => {
+    try {
+      const result = await api('/board?project=' + encodeURIComponent(project));
+      if (project !== state.boardProject || epoch !== state.epoch) return;
+      state.cards = result.cards || []; renderBoard();
+      loadBranches(project);
+    } catch (error) {
+      if (epoch !== state.epoch) return;
+      state.fingerprints.delete('board');
+      $('board').replaceChildren(el('p', 'error-state', error.status === 404 ? 'The board is not available on this controller version.' : error.message));
+    }
+  })();
+  state.boardRefresh = task;
+  try { await task; } finally { if (state.boardRefresh === task) state.boardRefresh = null; }
+}
+async function moveCard(id, lane) {
+  if (state.moving.has(id) || !state.online) return;
+  state.moving.add(id); renderBoard();
+  try {
+    const result = await api('/cards/' + encodeURIComponent(id) + '/move', { method: 'POST', body: { lane } });
+    state.cards = state.cards.map((card) => card.id === id ? result.card || result : card);
+    notice((result.card || result).requested_lane === 'done' ? 'Completion requested. The card stays in Review until all required completion evidence is verified.' : 'Card moved to ' + (lanes.find(([id]) => id === (result.card || result).lane)?.[1] || human((result.card || result).lane)) + '.', 'success');
+    if (state.cardId === id) await refreshCard();
+    if (state.view === 'board') await refreshBoard();
+  } catch (error) { notice(error.message, 'error'); }
+  finally { state.moving.delete(id); renderBoard(); if (state.card) renderCardContext(); }
+}
+function renderCardContext() {
+  const card = state.card; if (!card) return;
+  $('card-context').hidden = false; $('page-title').textContent = card.title; $('page-title').title = card.title;
+  $('workspace-label').textContent = findProject(card.project)?.name || card.project; $('page-context').textContent = lanes.find(([id]) => id === card.lane)?.[1] || human(card.lane);
+  laneOptions($('card-lane-move'), card);
+  $('card-mode').checked = !!card.autopilot;
+  $('edit-card').disabled = !!card.active_jobs?.length || card.lane === 'done';
+  $('edit-card').title = card.lane === 'done' ? 'Create a follow-up task for completed work.' : card.active_jobs?.length ? 'Task fields can be edited after the current stage finishes.' : 'Edit task details';
+  $('card-transition-note').textContent = card.transition_blocked?.done || '';
+  $('card-transition-note').hidden = !card.transition_blocked?.done;
+  $('card-assignment').textContent = [harnessName(card.assignee?.harness), card.assignee?.worker_id || 'Automatic machine', card.completion_action === 'verify' ? 'Verification only' : card.target_branch ? 'Target: ' + card.target_branch : 'No target branch selected', card.autopilot ? 'Automatic progression' : 'Manual stages', card.started_at ? 'Agent started ' + when(card.started_at, true) : card.dispatch_at ? 'Worker dispatched ' + when(card.dispatch_at, true) : ''].filter(Boolean).join(' · ');
+}
+async function selectCard(id) {
+  saveDraft(); state.cardId = id; state.card = null; state.selected = null; state.detail = null; setView('runs');
+  $('artifact-panel').hidden = true;
+  $('page-title').textContent = 'Loading card…'; $('intake').hidden = true; $('conversation').hidden = false; $('chat-controls').hidden = true;
+  $('messages').replaceChildren(el('p', 'loading', 'Loading card…')); $('execution-panel').hidden = true; $('card-context').hidden = true;
+  if (state.token || state.authenticated) await refreshCard();
+}
+async function refreshCard() {
+  const id = state.cardId, epoch = state.epoch; if (!id) return;
+  try {
+    const result = await api('/cards/' + encodeURIComponent(id));
+    if (id !== state.cardId || epoch !== state.epoch) return;
+    const card = result.card || result; state.card = card;
+    if (card.run_id && card.run_id !== state.selected) await selectRun(card.run_id);
+    if (!card.run_id) {
+      $('run-overview').hidden = true; $('execution-panel').hidden = true; $('chat-controls').hidden = true; $('run-summary').hidden = true;
+      $('run-status').replaceWith(Object.assign(badge(card.status || card.lane), { id: 'run-status' }));
+      if (changed('card-description', [id, card.description])) $('messages').replaceChildren(message('user', card.description, card.created_at));
+      $('project-context').hidden = false; renderProjectFacts(findProject(card.project));
+    }
+    renderCardContext();
+  } catch (error) { if (epoch === state.epoch) notice(error.message, 'error'); }
+}
+function renderCardWorkers() {
+  const selected = $('card-worker').value;
+  const option = el('option', '', 'Automatic'); option.value = ''; $('card-worker').replaceChildren(option);
+  const harness = $('brain').value, project = $('project').value;
+  for (const worker of state.snapshot?.workers || []) {
+    if (!worker.projects?.includes(project) || !worker.harnesses?.includes(harness)) continue;
+    const item = el('option', '', (worker.machine || worker.id) + (worker.online ? '' : ' · offline')); item.value = worker.id; $('card-worker').append(item);
+  }
+  if ([...$('card-worker').options].some((item) => item.value === selected)) $('card-worker').value = selected;
+}
+async function loadBranches(project, force = false) {
+  if (!project) return;
+  const cached = state.branches.get(project);
+  if (!force && cached && Date.now() - cached.at < 60000) { if ($('project').value === project) renderBranches(cached); return cached; }
+  if (cached?.loading) return;
+  state.branches.set(project, { ...(cached || {}), loading: true, at: 0 });
+  try {
+    const result = await api('/projects/' + encodeURIComponent(project) + '/branches');
+    const data = { ...result, at: Date.now(), loading: false }; state.branches.set(project, data);
+    if ($('project').value === project) renderBranches(data); return data;
+  } catch (error) {
+    const data = { available: false, branches: [], reason: error.message, at: Date.now(), loading: false }; state.branches.set(project, data);
+    if ($('project').value === project) renderBranches(data); return data;
+  }
+}
+function renderBranches(data) {
+  const previous = state.editCard?.target_branch || $('card-branch').value;
+  const placeholder = el('option', '', data.available ? 'Not selected' : 'Unavailable'); placeholder.value = '';
+  $('card-branch').replaceChildren(placeholder);
+  for (const branch of data.branches || []) { const option = el('option', '', branch.name + (branch.protected ? ' · protected' : '')); option.value = branch.name; $('card-branch').append(option); }
+  const defaultBranch = data.default_branch || data.branches?.find((branch) => branch.is_default)?.name;
+  const target = previous || defaultBranch;
+  if (target && [...$('card-branch').options].some((option) => option.value === target)) $('card-branch').value = target;
+  $('card-branch').disabled = !data.available;
+  $('branch-note').textContent = selectedProject()?.completion_action === 'verify' ? 'This project verifies work without merging or deploying.' : data.available ? 'Done follows this project’s configured merge and deployment policy.' : data.reason || 'Branch discovery is unavailable. No branch has been assumed.';
+}
+async function openBrief(card = null) {
+  state.editCard = card;
+  $('card-editor-heading').textContent = card ? 'Edit card' : 'Task options';
+  $('brief-title').textContent = card ? card.title : 'New card';
+  $('card-form-error').textContent = '';
+  $('project').disabled = !!card;
+  $('card-title').readOnly = !!card?.run_id; $('idea').readOnly = !!card?.run_id;
+  $('card-branch').value = '';
+  $('card-title').value = card?.title || short($('quick-task').value, 180);
+  $('idea').value = card?.description || $('quick-task').value;
+  $('brief-count').textContent = $('idea').value.length.toLocaleString() + ' characters';
+  $('card-autopilot').checked = card ? !!card.autopilot : true;
+  $('submit-idea').firstChild.textContent = card ? 'Save changes ' : 'Create card ';
+  $('project').value = card?.project || state.boardProject;
+  renderBrain(true);
+  if (card?.assignee?.harness) $('brain').value = card.assignee.harness;
+  renderCardWorkers(); $('card-worker').value = card?.assignee?.worker_id || '';
+  $('brief-sheet').append($('intake')); $('intake').hidden = false; $('brief-sheet').showModal();
+  $('card-title').focus(); syncControls(); await loadBranches($('project').value);
+}
+async function sendMessage(text, fromComposer = false) {
+  const id = state.selected;
+  if (!id || !text.trim() || state.sending || !state.online) return;
+  const originalDraft = $('message').value;
+  state.sending = true; syncControls();
+  try {
+    const result = await api('/runs/' + encodeURIComponent(id) + '/messages', { method: 'POST', body: { text: text.trim() } });
+    if (fromComposer && state.selected === id && $('message').value === originalDraft) { $('message').value = ''; state.drafts.delete(id); }
+    notice(result.job ? 'Question saved. An agent will answer using this run’s evidence.' : '', 'success');
+    await refreshAfterMutation();
+  } catch (error) { notice(error.message + ' Your draft is kept. Check the conversation before sending again.', 'error'); }
+  finally { state.sending = false; syncControls(); }
+}
+function renderNodes(nodes) {
+  state.nodes = nodes;
+  $('node-count').textContent = String(nodes.length);
+  if (!changed('nodes', [nodes, state.online])) return;
+  const content = [];
+  for (const node of nodes) {
+    const row = el('article', 'node-row');
+    const heading = el('div', 'node-heading'); heading.append(el('strong', '', node.machine || node.id), badge(node.status || 'registered'));
+    row.append(heading, el('div', 'node-id', node.id));
+    row.append(el('p', '', [node.harnesses?.map(harnessName).join(' + ') || 'Worker has not reported agents', node.projects?.map((id) => findProject(id)?.name || id).join(', ') || 'No projects'].join(' · ')));
+    row.append(el('p', '', node.last_seen ? 'Last heartbeat ' + when(node.last_seen, true) : 'Waiting for the worker’s first heartbeat.'));
+    if (node.status !== 'revoked') {
+      const actions = el('div', 'node-actions');
+      const enabled = node.status === 'enabled' || node.enabled === true;
+      const toggle = el('button', 'button quiet', enabled ? 'Stop new work' : 'Allow work'); toggle.type = 'button'; toggle.disabled = !state.online;
+      toggle.addEventListener('click', () => mutateNode(node, !enabled, toggle));
+      actions.append(toggle);
+      if (!Number(node.active_jobs || 0)) {
+        const remove = el('button', 'text-button danger', 'Remove'); remove.type = 'button'; remove.disabled = !state.online;
+        remove.title = 'Revoke this idle worker’s credential. Run history remains recorded.';
+        remove.setAttribute('aria-label', 'Remove ' + (node.machine || node.id));
+        remove.addEventListener('click', () => mutateNode(node, null, remove)); actions.append(remove);
+      } else actions.append(el('small', '', `${node.active_jobs} active job${node.active_jobs === 1 ? '' : 's'}`));
+      row.append(actions);
+    }
+    content.push(row);
+  }
+  if (!content.length) content.push(el('p', 'empty', 'No machines are enrolled. Add a machine to create its private enrollment credential.'));
+  $('nodes').replaceChildren(...content);
+}
+async function mutateNode(node, enabled, button) {
+  button.disabled = true;
+  try {
+    await api('/nodes/' + encodeURIComponent(node.id), enabled === null ? { method: 'DELETE' } : { method: 'POST', body: { enabled } });
+    notice(enabled === null ? 'Enrollment revoked for ' + (node.machine || node.id) + '. Historical work remains recorded.' : enabled ? 'New work is allowed on ' + (node.machine || node.id) + '.' : (node.machine || node.id) + ' will stop accepting new work. Active jobs can finish.', 'success');
+    state.fingerprints.delete('nodes');
+    await refreshAfterMutation();
+  } catch (error) { notice(error.message, 'error'); button.disabled = false; }
+}
+function number(value) { return typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString() : 'Not reported'; }
+function renderUsage(data) {
+  const accounts = data.accounts || [];
+  const content = [];
+  for (const account of accounts) {
+    const row = el('article', 'usage-row');
+    row.append(el('strong', '', harnessName(account.provider) + (account.worker_id ? ' · ' + account.worker_id : '')));
+    row.append(el('p', '', 'Availability: ' + human(account.availability || 'unavailable')));
+    if (account.reason) row.append(el('p', '', account.reason));
+    if (Array.isArray(account.limits)) {
+      for (const limit of account.limits) {
+        if (typeof limit.used_percent !== 'number' || !Number.isFinite(limit.used_percent)) continue;
+        const block = el('div', 'usage-limit');
+        const heading = el('div', 'usage-limit-heading');
+        heading.append(el('span', '', limit.name || 'Reported window'), el('strong', '', `${limit.used_percent.toFixed(0)}% used`));
+        const meter = document.createElement('meter');
+        meter.min = 0; meter.max = 100; meter.value = limit.used_percent;
+        meter.setAttribute('aria-label', (limit.name || 'Reported window') + ' used');
+        block.append(heading, meter);
+        if (limit.reset_at) block.append(el('small', '', 'Resets ' + when(limit.reset_at, true)));
+        row.append(block);
+      }
+    }
+    if (account.limits && Object.keys(account.limits).length) row.append(details(account.limits, 'Provider-reported limits', 'limits-' + account.provider + '-' + account.worker_id));
+    const stale = account.observed_at && Date.now() - date(account.observed_at).getTime() > 3600000;
+    row.append(el('small', '', account.observed_at ? 'Observed ' + when(account.observed_at, true) + (stale ? ' · older than one hour' : '') : 'No provider observation recorded'));
+    content.push(row);
+  }
+  if (!content.length) content.push(el('p', 'empty', 'No account observations yet. Provider limits will appear when a worker can report them.'));
+  if (changed('usage-accounts', accounts)) replacePreserving($('usage-accounts'), content);
+  const totals = data.totals || [];
+  if (changed('usage-totals', totals)) {
+    const rows = totals.map((total) => {
+      const row = el('div', 'usage-total');
+      const observed = total.observed_jobs;
+      const usage = [`${number(total.jobs)} jobs`, observed === 0 ? 'Token usage not reported' : `${number(total.input_tokens)} input · ${number(total.output_tokens)} output tokens`];
+      if (typeof observed === 'number' && observed > 0) usage.push(`reported for ${observed} of ${total.jobs} jobs`);
+      if (typeof total.cost_usd === 'number') usage.push('$' + total.cost_usd.toFixed(4) + ' reported cost');
+      row.append(el('strong', '', harnessName(total.harness)), el('span', '', usage.join(' / '))); return row;
+    });
+    $('usage-totals').replaceChildren(...(rows.length ? rows : [el('p', 'empty', 'No job usage has been recorded.')]));
+  }
+}
+async function refreshManagement() {
+  if ((!state.token && !state.authenticated) || state.view !== 'machines') return;
+  if (state.managementRefresh) return state.managementRefresh;
+  const epoch = state.epoch;
+  const task = (async () => {
+    const results = await Promise.allSettled([api('/nodes'), api('/usage')]);
+    if (epoch !== state.epoch) return;
+    if (results[0].status === 'fulfilled') renderNodes(results[0].value.nodes || []);
+    else { state.fingerprints.delete('nodes'); $('nodes').replaceChildren(el('p', 'nodes-error', results[0].reason.status === 404 ? 'Machine management is not available on this controller version.' : results[0].reason.message)); }
+    if (results[1].status === 'fulfilled') renderUsage(results[1].value);
+    else { state.fingerprints.delete('usage-accounts'); state.fingerprints.delete('usage-totals'); $('usage-accounts').replaceChildren(el('p', 'nodes-error', results[1].reason.status === 404 ? 'Account observations are not available on this controller version.' : results[1].reason.message)); $('usage-totals').replaceChildren(el('p', 'empty', 'Usage could not be loaded.')); }
+  })();
+  state.managementRefresh = task;
+  try { await task; } finally { if (state.managementRefresh === task) state.managementRefresh = null; }
+}
+
+function passkeysAvailable() {
+  return window.isSecureContext && typeof window.PublicKeyCredential !== 'undefined' && !!navigator.credentials;
+}
+function suggestedPasskeyName() {
+  const platform = navigator.platform || navigator.userAgent;
+  if (/iPhone|iPad/.test(platform)) return 'My phone';
+  if (/Mac/.test(platform)) return 'My Mac';
+  if (/Win/.test(platform)) return 'My Windows device';
+  return 'My device';
+}
+function decodeBase64url(value) {
+  const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
+  return Uint8Array.from(atob(base64 + '='.repeat((4 - base64.length % 4) % 4)), (character) => character.charCodeAt(0)).buffer;
+}
+function encodeBase64url(value) {
+  let binary = '';
+  for (const byte of new Uint8Array(value)) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function credentialOptions(options, registration) {
+  const parser = registration ? PublicKeyCredential.parseCreationOptionsFromJSON : PublicKeyCredential.parseRequestOptionsFromJSON;
+  if (typeof parser === 'function') return parser.call(PublicKeyCredential, options);
+  const result = { ...options, challenge: decodeBase64url(options.challenge) };
+  if (registration) result.user = { ...options.user, id: decodeBase64url(options.user.id) };
+  for (const field of ['allowCredentials', 'excludeCredentials']) {
+    if (options[field]) result[field] = options[field].map((credential) => ({ ...credential, id: decodeBase64url(credential.id) }));
+  }
+  return result;
+}
+function credentialJSON(credential) {
+  if (typeof credential.toJSON === 'function') return credential.toJSON();
+  const result = { id: credential.id, rawId: encodeBase64url(credential.rawId), type: credential.type,
+    authenticatorAttachment: credential.authenticatorAttachment,
+    clientExtensionResults: credential.getClientExtensionResults(), response: {} };
+  for (const key of ['clientDataJSON', 'attestationObject', 'authenticatorData', 'signature', 'userHandle']) {
+    const value = credential.response[key];
+    if (value) result.response[key] = encodeBase64url(value);
+    else if (key === 'userHandle' && 'userHandle' in credential.response) result.response[key] = null;
+  }
+  if (typeof credential.response.getTransports === 'function') result.response.transports = credential.response.getTransports();
+  return result;
+}
+function passkeyError(error) {
+  if (error.name === 'AbortError') return 'The passkey request was cancelled.';
+  if (error.name === 'NotAllowedError') return 'The passkey request was cancelled or could not be verified. You can try again.';
+  if (error.name === 'InvalidStateError') return 'This passkey is already registered. Use another authenticator, or sign in with it.';
+  if (error.name === 'SecurityError') return 'Passkeys cannot be used at this address. Open the controller’s configured HTTPS address or localhost.';
+  return error.message || 'The passkey request could not be completed.';
+}
+function renderAuthOptions() {
+  const enabled = state.authStatus?.passkeys_enabled;
+  const registered = !!state.authStatus?.passkeys_registered;
+  const supported = passkeysAvailable();
+  $('passkey-login').disabled = state.signingIn || !enabled || !registered || !supported;
+  $('passkey-status').textContent = !state.authStatus ? 'Checking sign-in options…' : !supported ? 'Passkeys need a supported browser on HTTPS or localhost.' : !enabled ? 'Passkey sign-in is not configured for this controller address yet.' : !registered ? 'No passkeys yet. Open first-time setup below to add one.' : 'Fingerprint, face recognition, device PIN, or security key.';
+  $('connect').firstChild.textContent = enabled && supported ? 'Set up a passkey ' : 'Connect for setup ';
+  $('bootstrap-description').textContent = enabled && supported ? 'Use the controller setup token once to register your first passkey. Future sign-ins use your passkey.' : 'Temporary setup access uses the controller token. Configure a stable HTTPS address and passkeys before using this workspace remotely.';
+  $('bootstrap-name').hidden = !enabled || !supported;
+  document.querySelector('label[for="bootstrap-name"]').hidden = !enabled || !supported;
+  $('bootstrap-name').required = !!enabled && supported;
+  const note = !supported ? 'This browser or address does not support passkeys. Use HTTPS on the controller’s configured hostname, or localhost.' : !enabled ? 'Passkeys are not configured for this controller address. Set the trusted relying-party ID and origin in the controller configuration.' : state.token ? 'You are using temporary setup access. Add a passkey to switch this browser to a secure session.' : '';
+  $('auth-config-note').textContent = note; $('auth-config-note').hidden = !note;
+  syncControls();
+}
+async function authStatus() {
+  const result = await api('/auth/status', { token: '', authPublic: true });
+  state.authStatus = result; renderAuthOptions();
+  return result;
+}
+async function finishAuthentication() {
+  // Verify that the browser accepted the HttpOnly cookie before dropping setup access.
+  const status = await authStatus();
+  if (!status.authenticated) throw new Error('The browser did not accept the sign-in session. Check cookie settings and the controller address.');
+  state.epoch += 1; state.authenticated = true; state.token = '';
+  session.remove('swarmhub.token'); $('token').value = '';
+  $('login').close(); if ($('passkey-setup').open) $('passkey-setup').close();
+  notice(); renderAuthOptions();
+  await refreshAfterMutation(); readLocation();
+}
+async function registerPasskey(name, token = state.token) {
+  const begin = await api('/auth/register/begin', { method: 'POST', token, body: { name } });
+  const abort = new AbortController(); state.passkeyAbort = abort;
+  let credential;
+  try { credential = await navigator.credentials.create({ publicKey: credentialOptions(begin.publicKey, true), signal: abort.signal }); }
+  finally { if (state.passkeyAbort === abort) state.passkeyAbort = null; }
+  if (!credential) throw new Error('No passkey was created.');
+  await api('/auth/register/complete', { method: 'POST', token, body: { challenge_id: begin.challenge_id, credential: credentialJSON(credential) } });
+  await finishAuthentication();
+  notice('Passkey added. This browser now uses a secure sign-in session.', 'success');
+  state.fingerprints.delete('access-devices');
+  if (state.view === 'access') await refreshAccess();
+}
+async function refreshAccess() {
+  if ((!state.token && !state.authenticated) || state.view !== 'access') return;
+  if (state.accessRefresh) return state.accessRefresh;
+  const epoch = state.epoch;
+  const task = (async () => {
+    try {
+      const [devices] = await Promise.all([api('/auth/devices'), authStatus()]);
+      if (epoch !== state.epoch) return;
+      const keys = devices.passkeys || [], sessions = devices.sessions || [];
+      const fingerprint = { keys, sessions: sessions.map((s) => ({ ...s, last_seen: s.last_seen ? Math.floor(date(s.last_seen).getTime() / 60000) : null })) };
+      if (!changed('access-devices', fingerprint)) return;
+      const keyRows = keys.map((key) => {
+        const row = el('article', 'access-device');
+        const heading = el('div', 'access-device-header'); heading.append(el('strong', '', key.name || 'Passkey'));
+        const remove = el('button', 'text-button', 'Remove'); remove.type = 'button';
+        remove.disabled = keys.length <= 1;
+        remove.title = keys.length <= 1 ? 'Add another passkey before removing your last sign-in method.' : 'Remove this passkey from the workspace.';
+        remove.setAttribute('aria-label', 'Remove passkey ' + (key.name || ''));
+        remove.addEventListener('click', () => revokeAccess('passkeys', key.id, false, remove));
+        heading.append(remove); row.append(heading, el('p', '', 'Added ' + when(key.created_at, true)));
+        row.append(el('p', '', key.last_used_at ? 'Last used ' + when(key.last_used_at, true) : 'Not used for sign-in yet'));
+        return row;
+      });
+      $('passkeys').replaceChildren(...(keyRows.length ? keyRows : [el('p', 'empty', 'No passkeys are registered. Add one to replace temporary token access.')]));
+      if (keys.length === 1) $('passkeys').append(el('p', 'empty', 'Keep at least one passkey. Add a second before removing this one.'));
+      const sessionRows = sessions.map((item) => {
+        const row = el('article', 'access-device');
+        const heading = el('div', 'access-device-header');
+        heading.append(el('strong', '', item.name || (item.current ? 'This browser' : 'Browser session')));
+        if (item.current) heading.append(el('span', 'session-current', 'Current'));
+        row.append(heading, el('p', '', 'Signed in ' + when(item.created_at, true)));
+        if (item.last_seen) row.append(el('p', '', 'Last active ' + when(item.last_seen, true)));
+        const revoke = el('button', 'text-button', item.current ? 'Sign out this browser' : 'Revoke session'); revoke.type = 'button';
+        revoke.addEventListener('click', () => revokeAccess('sessions', item.id, !!item.current, revoke)); row.append(revoke);
+        return row;
+      });
+      $('auth-sessions').replaceChildren(...(sessionRows.length ? sessionRows : [el('p', 'empty', 'No browser sessions are recorded. Setup tokens do not create a passkey session.')]));
+    } catch (error) {
+      if (epoch !== state.epoch) return;
+      state.fingerprints.delete('access-devices');
+      const description = error.status === 404 ? 'Access management is not available on this controller version.' : error.message;
+      $('passkeys').replaceChildren(el('p', 'nodes-error', description));
+      $('auth-sessions').replaceChildren(el('p', 'nodes-error', 'Sessions could not be loaded.'));
+    }
+  })();
+  state.accessRefresh = task;
+  try { await task; } finally { if (state.accessRefresh === task) state.accessRefresh = null; }
+}
+async function revokeAccess(kind, id, current, button) {
+  button.disabled = true;
+  try {
+    await api('/auth/' + kind + '/' + encodeURIComponent(id), { method: 'DELETE' });
+    if (current) { clearSession(); return; }
+    notice(kind === 'passkeys' ? 'Passkey removed.' : 'Browser session revoked.', 'success');
+    state.fingerprints.delete('access-devices'); await refreshAccess();
+  } catch (error) { notice(error.message, 'error'); button.disabled = false; }
+}
+async function initializeAuth() {
+  showLogin();
+  $('bootstrap-name').value = suggestedPasskeyName();
+  try {
+    const status = await authStatus();
+    state.authenticated = !!status.authenticated;
+    if (state.authenticated) { state.token = ''; session.remove('swarmhub.token'); }
+    if (state.authenticated || state.token) { $('login').close(); await refresh(); readLocation(); }
+  } catch (error) {
+    state.authStatus = { passkeys_enabled: false, passkeys_registered: false, authenticated: false };
+    renderAuthOptions();
+    if (error.status !== 404) $('login-error').textContent = error.message;
+    if (state.token) { $('login').close(); await refresh(); readLocation(); }
+  }
+}
+
+$('login').addEventListener('cancel', (event) => event.preventDefault());
+$('login-form').addEventListener('submit', async (event) => {
+  event.preventDefault(); if ($('connect').disabled) return;
+  const token = $('token').value.trim(); if (!token) return;
+  $('connect').disabled = true; $('connect').firstChild.textContent = 'Connecting… '; $('login-error').textContent = '';
+  try {
+    if (state.authStatus?.passkeys_enabled && passkeysAvailable()) {
+      await registerPasskey($('bootstrap-name').value.trim() || suggestedPasskeyName(), token);
+    } else {
+      const snapshot = await api('/snapshot', { token });
+      state.epoch += 1; state.token = token; state.authenticated = false; session.set('swarmhub.token', token);
+      $('token').value = ''; $('login').close(); notice('Temporary setup access is active. Configure passkeys for secure browser sign-in.');
+      applySnapshot(snapshot); readLocation(); renderAuthOptions();
+    }
+  } catch (error) { $('login-error').textContent = passkeyError(error); }
+  finally { $('connect').disabled = false; renderAuthOptions(); }
+});
+$('passkey-login').addEventListener('click', async () => {
+  if (state.signingIn || !passkeysAvailable()) return;
+  state.signingIn = true; $('login-error').textContent = ''; renderAuthOptions();
+  $('passkey-login').firstElementChild.textContent = 'Waiting for your passkey…';
+  try {
+    const begin = await api('/auth/login/begin', { method: 'POST', body: {}, token: '', authPublic: true });
+    const credential = await navigator.credentials.get({ publicKey: credentialOptions(begin.publicKey, false) });
+    if (!credential) throw new Error('No passkey was provided.');
+    await api('/auth/login/complete', { method: 'POST', token: '', authPublic: true, body: { challenge_id: begin.challenge_id, credential: credentialJSON(credential) } });
+    await finishAuthentication();
+  } catch (error) { $('login-error').textContent = passkeyError(error); }
+  finally { state.signingIn = false; $('passkey-login').firstElementChild.textContent = 'Sign in with a passkey'; renderAuthOptions(); }
+});
+$('add-passkey').addEventListener('click', () => {
+  $('passkey-name').value = suggestedPasskeyName(); $('passkey-error').textContent = ''; $('passkey-setup').showModal(); $('passkey-name').focus();
+});
+$('cancel-passkey').addEventListener('click', () => $('passkey-setup').close());
+$('passkey-form').addEventListener('submit', async (event) => {
+  event.preventDefault(); if ($('save-passkey').disabled) return;
+  $('save-passkey').disabled = true; $('cancel-passkey').disabled = true; $('passkey-error').textContent = '';
+  try { await registerPasskey($('passkey-name').value.trim()); }
+  catch (error) { $('passkey-error').textContent = passkeyError(error); }
+  finally { $('save-passkey').disabled = false; $('cancel-passkey').disabled = false; }
+});
+$('passkey-setup').addEventListener('close', () => state.passkeyAbort?.abort());
+function clearSession() {
+  state.retryKeys.clear(); state.retrying = false;
+  clearArtifactURLs(); $('artifacts').replaceChildren(); $('artifact-panel').hidden = true;
+  state.epoch += 1; state.token = ''; state.snapshot = null; state.detail = null; state.selected = null; state.nodes = [];
+  state.authenticated = false;
+  state.cards = []; state.card = null; state.cardId = null;
+  state.drafts.clear(); state.fingerprints.clear(); session.remove('swarmhub.token');
+  $('idea').value = ''; $('message').value = ''; $('quick-task').value = '';
+  delete $('quick-form').dataset.submission; delete $('quick-form').dataset.key; delete $('quick-form').dataset.signature; $('run-search').value = ''; $('enrollment-result').replaceChildren();
+  for (const id of ['messages', 'jobs', 'timeline', 'nodes', 'usage-accounts', 'usage-totals', 'pipeline', 'sheet-pipeline', 'passkeys', 'auth-sessions', 'board']) $(id).replaceChildren();
+  $('enrollment-result').hidden = true; $('enroll-panel').hidden = true;
+  if ($('inspector-sheet').open) $('inspector-sheet').close();
+  if ($('passkey-setup').open) $('passkey-setup').close();
+  if ($('brief-sheet').open) $('brief-sheet').close();
+  $('bootstrap-panel').open = false;
+  history.replaceState(null, '', location.pathname + location.search);
+  renderProjects(); renderRuns(); renderWorkers(); showBoard(); connection(false, 'Signed out'); notice(); showLogin(); renderAuthOptions();
+}
+$('logout').addEventListener('click', async () => {
+  $('logout').disabled = true;
+  try {
+    if (state.authenticated) await api('/auth/logout', { method: 'POST', body: {} });
+    clearSession();
+  } catch (error) { notice(error.message + ' The server session could not be ended. Try signing out again when connected.', 'error'); }
+  finally { $('logout').disabled = false; }
+});
+$('project').addEventListener('change', () => { $('card-branch').value = ''; renderBrain(true); renderWorkers(); renderCardWorkers(); loadBranches($('project').value); });
+$('brain').addEventListener('change', () => { syncControls(); renderCardWorkers(); });
+$('run-search').addEventListener('input', renderRuns);
+$('new-run').addEventListener('click', () => { if (location.hash !== '#board') location.hash = '#board'; else showBoard(); setTimeout(() => $('quick-task').focus(), 0); });
+$('board-health').addEventListener('click', () => $('machines-nav').click());
+$('board-nav').addEventListener('click', () => { if (location.hash === '#board') showBoard(); else location.hash = '#board'; });
+$('new-card').addEventListener('click', () => openBrief());
+$('close-brief').addEventListener('click', () => $('brief-sheet').close());
+$('brief-sheet').addEventListener('close', () => { $('intake').hidden = true; document.querySelector('.center-column').prepend($('intake')); state.editCard = null; $('project').disabled = !projectRows().length; });
+$('board-project').addEventListener('change', () => { state.boardProject = $('board-project').value; session.set('kordlet.project', state.boardProject); state.cards = []; state.fingerprints.delete('board'); $('workspace-label').textContent = findProject(state.boardProject)?.name || 'Workspace'; renderBoard(); refreshBoard(); loadBranches(state.boardProject); syncControls(); });
+for (const [id, label] of lanes) { const option = el('option', '', label); option.value = id; $('board-lane').append(option); }
+$('board-lane').addEventListener('change', () => { state.boardLane = $('board-lane').value; renderBoard(); });
+$('back-board').addEventListener('click', () => { location.hash = '#board'; });
+$('edit-card').addEventListener('click', () => openBrief(state.card));
+$('card-mode').addEventListener('change', async () => {
+  const card = state.card; if (!card) return;
+  const enabled = $('card-mode').checked; $('card-mode').disabled = true;
+  try { const result = await api('/cards/' + encodeURIComponent(card.id), { method:'POST', body:{autopilot:enabled} }); if (state.cardId === card.id) { state.card = result.card || result; renderCardContext(); } notice(enabled ? 'Auto enabled. Subsequent stages will continue when checks pass.' : 'Manual mode enabled. The current stage can finish; the next stage waits for you.', 'success'); }
+  catch (error) { $('card-mode').checked = !!card.autopilot;
+  $('edit-card').disabled = !!card.active_jobs?.length || card.lane === 'done';
+  $('edit-card').title = card.lane === 'done' ? 'Create a follow-up task for completed work.' : card.active_jobs?.length ? 'Task fields can be edited after the current stage finishes.' : 'Edit task details'; notice(error.message,'error'); }
+  finally { syncControls(); }
+});
+$('card-lane-move').addEventListener('change', () => { if (state.card) moveCard(state.card.id, $('card-lane-move').value); });
+$('quick-form').addEventListener('submit', async (event) => {
+  event.preventDefault(); if (state.quickSubmitting || !state.online) return;
+  const description = $('quick-task').value.trim(); if (!description || !state.boardProject) return;
+  const project = findProject(state.boardProject), branches = state.branches.get(state.boardProject);
+  const manual = event.submitter?.id === 'quick-todo';
+  const form = $('quick-form');
+  const signature = JSON.stringify([state.boardProject, description, manual]);
+  if (form.dataset.signature !== signature) { form.dataset.signature = signature; form.dataset.key = uuid(); delete form.dataset.submission; }
+  state.quickSubmitting = true; syncControls(); $('quick-status').textContent = 'Submitting task…';
+  try {
+    if (!form.dataset.submission) form.dataset.submission = JSON.stringify({ idempotency_key: form.dataset.key, project: state.boardProject, title: short(description.split('\n')[0], 180), description, target_branch: branches?.default_branch || branches?.branches?.find((branch) => branch.is_default)?.name || null, autopilot: !manual, lane: 'backlog', start_immediately: !manual });
+    const result = await api('/cards', { method: 'POST', body: JSON.parse(form.dataset.submission) });
+    const card = result.card || result;
+    delete form.dataset.key; delete form.dataset.signature; delete form.dataset.submission;
+    state.cards = [card, ...state.cards.filter((item) => item.id !== card.id)]; renderBoard();
+    if ($('quick-task').value.trim() === description) $('quick-task').value = '';
+    $('quick-status').textContent = manual ? 'Added to To do. Move to Plan when ready.' : 'Task accepted · ' + cardState(card)[1].toLowerCase() + '.';
+    state.boardLane = card.lane; $('board-lane').value = card.lane; renderBoard();
+    refreshBoard();
+  } catch (error) { $('quick-status').textContent = error.message; notice(error.message + ' The task text is kept. Check the board before retrying.', 'error'); }
+  finally { state.quickSubmitting = false; syncControls(); }
+});
+$('quick-task').addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); if (!$('quick-submit').disabled) $('quick-form').requestSubmit(); } });
+$('machines-nav').addEventListener('click', () => { if (location.hash === '#machines') readLocation(); else location.hash = '#machines'; });
+$('access-nav').addEventListener('click', () => { if (location.hash === '#access') readLocation(); else location.hash = '#access'; });
+$('manage-access').addEventListener('click', () => $('access-nav').click());
+$('menu-toggle').addEventListener('click', () => sidebar(!$('sidebar').classList.contains('open')));
+$('sidebar-scrim').addEventListener('click', () => sidebar(false));
+$('mobile-runs').addEventListener('click', () => $('board-nav').click());
+$('mobile-new').addEventListener('click', () => $('new-run').click());
+$('mobile-machines').addEventListener('click', () => $('machines-nav').click());
+function openEvidence() {
+  $('inspector-sheet').append($('inspector'));
+  $('inspector-sheet').showModal();
+}
+for (const id of ['pipeline','sheet-pipeline']) $(id).addEventListener('click', (event) => {
+  const stage = event.target.closest('[data-stage]')?.dataset.stage;
+  if (!stage || !state.detail) return;
+  const job = latestStageJobs(state.detail,stage === 'health' ? 'deploy' : stage)[0]; if (!job) return;
+  if (window.matchMedia('(max-width:700px)').matches && !$('inspector-sheet').open) openEvidence();
+  setTab('work'); const item = [...$('jobs').querySelectorAll('details.job')].find((node) => node.dataset.key === 'job-' + job.id);
+  if (item) { item.open=true; item.querySelector('summary').focus({preventScroll:true}); item.scrollIntoView({block:'nearest'}); }
+});
+let laneTouch;
+$('board').addEventListener('touchstart', (event) => {
+  if (event.touches.length !== 1 || event.target.closest('button,select,a,input')) { laneTouch=null; return; }
+  laneTouch={x:event.touches[0].clientX,y:event.touches[0].clientY};
+},{passive:true});
+$('board').addEventListener('touchend', (event) => {
+  if (!laneTouch || !window.matchMedia('(max-width:700px)').matches || !event.changedTouches.length) return;
+  const dx=event.changedTouches[0].clientX-laneTouch.x,dy=event.changedTouches[0].clientY-laneTouch.y; laneTouch=null;
+  if (Math.abs(dx)<70 || Math.abs(dx)<Math.abs(dy)*1.5) return;
+  const index=lanes.findIndex(([id])=>id===state.boardLane), next=lanes[index+(dx<0?1:-1)];
+  if(next){state.boardLane=next[0];$('board-lane').value=next[0];renderBoard();}
+},{passive:true});
+$('mobile-evidence').addEventListener('click', openEvidence);
+$('mobile-progress').addEventListener('click', openEvidence);
+$('close-inspector').addEventListener('click', () => $('inspector-sheet').close());
+$('inspector-sheet').addEventListener('close', () => {
+  $('workspace-view').append($('inspector'));
+  if (window.matchMedia('(max-width: 700px)').matches) $('mobile-evidence').focus();
+});
+window.addEventListener('resize', () => { if (!window.matchMedia('(max-width: 700px)').matches) { $('main').inert = false; sidebar(false, false); if ($('inspector-sheet').open) $('inspector-sheet').close(); } });
+window.addEventListener('hashchange', readLocation);
+$('refresh').addEventListener('click', () => refresh());
+$('work-tab').addEventListener('click', () => setTab('work'));
+$('activity-tab').addEventListener('click', () => setTab('activity'));
+for (const tab of ['work', 'activity']) $(tab + '-tab').addEventListener('keydown', (event) => {
+  if (['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(event.key)) { event.preventDefault(); setTab(event.key === 'Home' ? 'work' : event.key === 'End' ? 'activity' : tab === 'work' ? 'activity' : 'work', true); }
+});
+$('idea-form').addEventListener('submit', async (event) => {
+  event.preventDefault(); if (state.submitting || !state.online) return;
+  const idea = $('idea').value.trim(), project = $('project').value, brain = $('brain').value, title = $('card-title').value.trim();
+  if (!idea || !project || !brain || !title) { notice('Add a title, project, lead agent and task description.', 'error'); return; }
+  const signature = JSON.stringify([project, title, idea, brain, $('card-worker').value, $('card-branch').value, $('card-autopilot').checked]);
+  const form = $('idea-form');
+  if (form.dataset.signature !== signature) { form.dataset.signature = signature; form.dataset.key = uuid(); }
+  state.submitting = true; $('submit-idea').firstChild.textContent = 'Saving… '; syncControls();
+  try {
+    const assignee = { harness: brain === 'default' ? selectedProject()?.planner_harness || 'codex' : brain };
+    if ($('card-worker').value) assignee.worker_id = $('card-worker').value;
+    const body = { title, description: idea, assignee, target_branch: $('card-branch').value || null, autopilot: $('card-autopilot').checked };
+    if (!state.editCard) { body.project = project; body.idempotency_key = form.dataset.key; body.lane = 'backlog'; body.start_immediately = $('card-autopilot').checked; }
+    else {
+      for (const key of Object.keys(body)) if (JSON.stringify(body[key]) === JSON.stringify(state.editCard[key])) delete body[key];
+      if (!Object.keys(body).length) { $('brief-sheet').close(); return; }
+    }
+    const result = await api(state.editCard ? '/cards/' + encodeURIComponent(state.editCard.id) : '/cards', { method: 'POST', body });
+    const card = result.card || result;
+    if (!card.id) throw new Error('The controller did not return a card ID.');
+    if ($('idea').value.trim() === idea) $('idea').value = '';
+    delete form.dataset.signature; delete form.dataset.key;
+    $('brief-sheet').close(); notice('Card saved.', 'success');
+    location.hash = '#card/' + encodeURIComponent(card.id); await refreshAfterMutation();
+  } catch (error) { $('card-form-error').textContent = error.message + ' Your edits are kept. Check the board before retrying.'; }
+  finally { state.submitting = false; $('submit-idea').firstChild.textContent = state.editCard ? 'Save changes ' : 'Create card '; syncControls(); }
+});
+$('idea').addEventListener('input', () => { $('brief-count').textContent = $('idea').value.length.toLocaleString() + ' characters'; });
+$('idea').addEventListener('keydown', (event) => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); if (!$('submit-idea').disabled) $('idea-form').requestSubmit(); } });
+$('message-form').addEventListener('submit', (event) => { event.preventDefault(); sendMessage($('message').value, true); });
+$('message').addEventListener('input', saveDraft);
+$('message').addEventListener('keydown', (event) => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); sendMessage($('message').value, true); } });
+for (const button of document.querySelectorAll('[data-message]')) button.addEventListener('click', () => sendMessage(button.dataset.message));
+$('new-messages').addEventListener('click', () => { $('messages').scrollTop = $('messages').scrollHeight; $('new-messages').hidden = true; });
+$('messages').addEventListener('scroll', () => { if ($('messages').scrollHeight - $('messages').scrollTop - $('messages').clientHeight < 70) $('new-messages').hidden = true; });
+$('copy-run-id').addEventListener('click', async () => {
+  if (!state.selected) return;
+  try { await navigator.clipboard.writeText(state.selected); notice('Run ID copied.', 'success'); }
+  catch { notice('Clipboard access is unavailable here. The full run ID is shown above.'); }
+});
+$('pause').addEventListener('click', async () => {
+  if (!state.online || state.controlling) return;
+  state.controlling = true; syncControls();
+  const paused = !state.snapshot?.paused;
+  try { await api('/control', { method: 'POST', body: { paused } }); await refreshAfterMutation(); notice(paused ? 'Dispatch paused. Active jobs can finish; new jobs will wait.' : 'Dispatch resumed. Eligible workers can accept queued jobs.', 'success'); }
+  catch (error) { notice(error.message, 'error'); }
+  finally { state.controlling = false; syncControls(); }
+});
+$('retry-run').addEventListener('click', async () => {
+  const run = state.detail, job = retryCandidate(run); if (!job || !state.online || state.retrying) return;
+  const identity = run.id + ':' + job.id + ':' + job.attempt;
+  if (!state.retryKeys.has(identity)) state.retryKeys.set(identity, uuid());
+  state.retrying = true; syncControls();
+  try {
+    const result = await api('/runs/' + encodeURIComponent(run.id) + '/retry', { method:'POST', body:{job_id:job.id,idempotency_key:state.retryKeys.get(identity)} });
+    if (result.ok !== true) throw new Error('The controller did not confirm the retry.');
+    state.retryKeys.delete(identity);
+    notice('Retry accepted. ' + human(job.stage) + ' is waiting for an eligible worker, using its recorded source checkpoints.', 'success');
+    await refreshAfterMutation();
+  } catch (error) { notice(error.message + ' The retry key is kept; retrying this request will not duplicate work.', 'error'); }
+  finally { state.retrying = false; syncControls(); }
+});
+$('cancel-run').addEventListener('click', async () => {
+  const id = state.selected; if (!id || state.cancelling || !state.online) return;
+  state.cancelling = true; syncControls();
+  try { await api('/runs/' + encodeURIComponent(id) + '/cancel', { method: 'POST', body: {} }); await refreshAfterMutation(); notice('Stop requested. Queued jobs are cancelled; active workers stop when they receive the request.', 'success'); }
+  catch (error) { notice(error.message, 'error'); }
+  finally { state.cancelling = false; syncControls(); }
+});
+$('show-enroll').addEventListener('click', () => { $('enroll-panel').hidden = false; $('node-id').focus(); });
+$('close-enroll').addEventListener('click', () => { $('enroll-panel').hidden = true; $('show-enroll').focus(); });
+$('enroll-form').addEventListener('submit', async (event) => {
+  event.preventDefault(); if ($('submit-node').disabled) return;
+  const projects = [...$('node-projects').querySelectorAll('input:checked')].map((input) => input.value);
+  if (!projects.length) { notice('Select at least one project for this worker.', 'error'); return; }
+  $('submit-node').disabled = true;
+  try {
+    const result = await api('/nodes', { method: 'POST', body: { id: $('node-id').value.trim(), machine: $('node-machine').value.trim(), projects } });
+    const box = $('enrollment-result'); box.replaceChildren(el('strong', '', 'Enrollment created. Connect the worker next.'));
+    if (result.credential_path) box.append(el('p', '', 'Private credential on the controller:'), el('pre', '', result.credential_path));
+    if (result.instructions) box.append(el('pre', '', typeof result.instructions === 'string' ? result.instructions : JSON.stringify(result.instructions, null, 2)));
+    box.append(el('p', '', 'The credential contents are not shown in this browser. Use the controller’s enrollment instructions to configure the worker.'));
+    box.hidden = false; $('enroll-form').reset(); await refreshAfterMutation();
+    notice('Machine enrollment saved. It will become available after its worker connects.', 'success');
+  } catch (error) { notice(error.message + ' Check the machine registry before retrying.', 'error'); }
+  finally { $('submit-node').disabled = false; }
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && $('sidebar').classList.contains('open')) { event.preventDefault(); sidebar(false); }
+  if (event.key.toLowerCase() === 'n' && !event.metaKey && !event.ctrlKey && !event.altKey && !document.querySelector('dialog[open]') && !/INPUT|TEXTAREA|SELECT/.test(event.target.tagName) && !event.target.isContentEditable) { event.preventDefault(); $('new-run').click(); }
+  if (event.key === 'Tab' && $('sidebar').classList.contains('open') && window.matchMedia('(max-width: 700px)').matches) {
+    const targets = [...$('sidebar').querySelectorAll('a,button,input')].filter((item) => !item.disabled);
+    const first = targets[0], last = targets.at(-1);
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  }
+});
+if (!/Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent)) { $('idea-shortcut').textContent = 'Ctrl'; $('message-shortcut').textContent = 'Ctrl ↵'; }
+async function poll() { await refresh(); setTimeout(poll, document.hidden ? 15000 : 4000); }
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+window.addEventListener('offline', () => { connection(false, 'Offline'); notice('You are offline. Reconnect to load your work; this app has not cached conversations or evidence.', 'error'); $('notice').dataset.connectionError = 'true'; });
+window.addEventListener('online', () => refresh());
+if ('serviceWorker' in navigator && window.isSecureContext) {
+  navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => { /* The workspace remains usable when app installation is unavailable. */ });
+}
+$('controller-address').textContent = location.host;
+readLocation();
+initializeAuth();
+poll();

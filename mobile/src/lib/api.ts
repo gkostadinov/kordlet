@@ -1,0 +1,182 @@
+import type {
+  Board,
+  BoardCard,
+  Branches,
+  CardDraft,
+  Lane,
+  Connection,
+  Machine,
+  Run,
+  RunDetail,
+  Snapshot,
+  Usage,
+  Artifact,
+} from "./types";
+import { MAX_PREVIEW_BYTES, validateImageArtifact } from "./images.ts";
+
+export class ApiError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export class ApiClient {
+  private readonly connection: Connection;
+  private readonly transport: typeof fetch;
+  constructor(connection: Connection, transport: typeof fetch = fetch) {
+    this.connection = connection;
+    this.transport = transport.bind(globalThis);
+  }
+
+  async request<T>(
+    path: string,
+    method: "GET" | "POST" | "DELETE" = "GET",
+    body?: unknown,
+    query?: { project: string },
+  ): Promise<T> {
+    if (!path.startsWith("/api/v1/") || /[?#]/.test(path))
+      throw new Error("Unsupported controller request.");
+    const abort = new AbortController();
+    const timeout = setTimeout(() => abort.abort(), 15000);
+    try {
+      const endpoint = new URL(this.connection.url + path);
+      if (query) endpoint.searchParams.set("project", query.project);
+      const response = await this.transport(endpoint.toString(), {
+        method,
+        headers: {
+          Authorization: `Bearer ${this.connection.token}`,
+          Accept: "application/json",
+          "Content-Type": "application/json",
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: abort.signal,
+        redirect: "error",
+        cache: "no-store",
+      });
+      if (!response.ok) {
+        if (response.status === 401 || response.status === 403)
+          throw new ApiError(
+            response.status,
+            "Access was refused. Check your controller access key and its permissions.",
+          );
+        let message = "The controller could not complete this action.";
+        try {
+          const payload = await response.json();
+          if (payload && typeof payload.error === "string")
+            message = payload.error.slice(0, 240);
+        } catch {
+          /* An HTML proxy failure must not enter the conversation. */
+        }
+        throw new ApiError(response.status, message);
+      }
+      return (await response.json()) as T;
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      throw new Error(
+        "The controller is unreachable. Check your connection or VPN, then refresh.",
+      );
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  snapshot = () => this.request<Snapshot>("/api/v1/snapshot");
+  async artifactImage(runId: string, artifact: Artifact, signal?: AbortSignal): Promise<Uint8Array> {
+    validateImageArtifact(runId, artifact);
+    const abort = new AbortController();
+    const cancel = () => abort.abort();
+    if (signal?.aborted) abort.abort();
+    signal?.addEventListener("abort", cancel);
+    const timeout = setTimeout(cancel, 15000);
+    try {
+      const response = await this.transport(`${this.connection.url}/api/v1/artifacts/${encodeURIComponent(artifact.id)}/file`, {
+        headers: { Authorization: `Bearer ${this.connection.token}`, Accept: artifact.mime },
+        signal: abort.signal, redirect: "error", cache: "no-store",
+      });
+      if (!response.ok) throw new ApiError(response.status, response.status === 401 || response.status === 403 ? "Access to this image was refused." : "This image is unavailable from the controller.");
+      if (response.redirected || response.headers.get("content-type")?.split(";")[0].trim() !== artifact.mime)
+        throw new Error("The image response has an unexpected format.");
+      const length = Number(response.headers.get("content-length"));
+      if (!Number.isInteger(length) || length !== artifact.size || length > MAX_PREVIEW_BYTES)
+        throw new Error("The image response exceeds its recorded size or has no bounded length.");
+      if (!response.headers.get("cache-control")?.includes("no-store"))
+        throw new Error("The controller did not provide private image caching controls.");
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.length !== artifact.size) throw new Error("The image data does not match its recorded size.");
+      return bytes;
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      if (abort.signal.aborted) throw new Error("Image loading was stopped. Tap View image to retry.");
+      throw new Error("The image could not be loaded privately. Refresh or retry.");
+    } finally { clearTimeout(timeout); signal?.removeEventListener("abort", cancel); }
+  }
+  run = (id: string) =>
+    this.request<RunDetail>(`/api/v1/runs/${encodeURIComponent(id)}`);
+  submit = (project: string, idea: string, brain: string, key: string) =>
+    this.request<Run>("/api/v1/runs", "POST", {
+      project,
+      idea,
+      brain_harness: brain,
+      idempotency_key: key,
+      source: "kordlet-mobile",
+    });
+  message = (id: string, text: string) =>
+    this.request<{ message: { text: string }; job?: unknown }>(
+      `/api/v1/runs/${encodeURIComponent(id)}/messages`,
+      "POST",
+      { text },
+    );
+  cancel = (id: string) =>
+    this.request(`/api/v1/runs/${encodeURIComponent(id)}/cancel`, "POST", {});
+  control = (paused: boolean) =>
+    this.request("/api/v1/control", "POST", { paused });
+  machines = () => this.request<{ nodes: Machine[] }>("/api/v1/nodes");
+  setMachine = (id: string, enabled: boolean) =>
+    this.request(`/api/v1/nodes/${encodeURIComponent(id)}`, "POST", {
+      enabled,
+    });
+  revokeMachine = (id: string) =>
+    this.request(`/api/v1/nodes/${encodeURIComponent(id)}`, "DELETE");
+  enroll = (id: string, machine: string, projects: string[]) =>
+    this.request<{ credential_path: string; instructions: string }>(
+      "/api/v1/nodes",
+      "POST",
+      { id, machine, projects },
+    );
+  usage = () => this.request<Usage>("/api/v1/usage");
+  board = (project: string) =>
+    this.request<Board>("/api/v1/board", "GET", undefined, { project });
+  card = (id: string) =>
+    this.request<BoardCard>(`/api/v1/cards/${encodeURIComponent(id)}`);
+  createCard = (
+    project: string,
+    draft: CardDraft,
+    lane: "backlog" | "plan",
+    key?: string,
+  ) =>
+    this.request<BoardCard>("/api/v1/cards", "POST", {
+      project,
+      ...draft,
+      lane,
+      start_immediately: draft.autopilot || lane === "plan",
+      ...(key ? { idempotency_key: key } : {}),
+    });
+  updateCard = (id: string, draft: CardDraft) =>
+    this.request<BoardCard>(
+      `/api/v1/cards/${encodeURIComponent(id)}`,
+      "POST",
+      draft,
+    );
+  moveCard = (id: string, lane: Lane) =>
+    this.request<BoardCard>(
+      `/api/v1/cards/${encodeURIComponent(id)}/move`,
+      "POST",
+      { lane },
+    );
+  branches = (project: string) =>
+    this.request<Branches>(
+      `/api/v1/projects/${encodeURIComponent(project)}/branches`,
+    );
+}

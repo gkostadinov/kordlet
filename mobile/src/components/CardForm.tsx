@@ -1,0 +1,259 @@
+import React, { useCallback, useState } from "react";
+import {
+  Pressable,
+  ScrollView,
+  Switch,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
+import { Button, Choice, colors, Icon, Loading, Note, s } from "./ui";
+import { useSession } from "../lib/session";
+import { useResource } from "../lib/useResource";
+import type { BoardCard, CardDraft, Harness, Worker } from "../lib/types";
+
+export function CardForm({
+  project,
+  projectName,
+  workers,
+  initial,
+  defaults,
+  busy,
+  error,
+  onSave,
+}: {
+  project: string;
+  projectName: string;
+  workers: Worker[];
+  initial?: BoardCard;
+  defaults?: CardDraft;
+  busy: boolean;
+  error: string | null;
+  onSave: (draft: CardDraft, lane?: "backlog" | "plan") => void;
+}) {
+  const { api } = useSession();
+  const loader = useCallback(() => api!.branches(project), [api, project]);
+  const branches = useResource(api ? loader : undefined, 30000);
+  const seed = initial ?? defaults;
+  const [title, setTitle] = useState(seed?.title ?? "");
+  const [description, setDescription] = useState(seed?.description ?? "");
+  const [harness, setHarness] = useState<Harness>(
+    seed?.assignee?.harness ?? "codex",
+  );
+  const [worker, setWorker] = useState(seed?.assignee?.worker_id ?? "");
+  const [assignmentExplicit, setAssignmentExplicit] = useState(initial?.assignment_explicit ?? false);
+  const [target, setTarget] = useState(seed?.target_branch ?? "");
+  const [autopilot, setAutopilot] = useState(seed?.autopilot ?? true);
+  const [picker, setPicker] = useState<"machine" | "branch" | null>(null);
+  const eligible = workers.filter(
+    (item) =>
+      item.projects.includes(project) && item.harnesses.includes(harness),
+  );
+  const draft = (): CardDraft => ({
+    title: title.trim(),
+    description: description.trim(),
+    ...(assignmentExplicit ? { assignee: { harness, ...(worker ? { worker_id: worker } : {}) } } : {}),
+    target_branch: target || null,
+    autopilot,
+  });
+  const changeHarness = (value: Harness) => {
+    setHarness(value);
+    setWorker("");
+    setAssignmentExplicit(true);
+  };
+  return (
+    <View style={{ gap: 18 }}>
+      <Text style={s.tiny}>{projectName}</Text>
+      <View>
+        <Text style={s.fieldLabel}>CARD TITLE</Text>
+        <TextInput
+          accessibilityLabel="Card title"
+          value={title}
+          onChangeText={setTitle}
+          placeholder="What should the team work on?"
+          placeholderTextColor="#92998C"
+          style={s.input}
+          maxLength={240}
+        />
+      </View>
+      <View>
+        <Text style={s.fieldLabel}>OUTCOME AND REQUIREMENTS</Text>
+        <TextInput
+          accessibilityLabel="Card description and requirements"
+          value={description}
+          onChangeText={setDescription}
+          placeholder="Describe the outcome, requirements and acceptance checks…"
+          placeholderTextColor="#92998C"
+          style={[
+            s.input,
+            { minHeight: 125, textAlignVertical: "top", lineHeight: 22 },
+          ]}
+          multiline
+          maxLength={20000}
+        />
+      </View>
+      <View>
+        <Text style={s.fieldLabel}>AGENT ASSIGNMENT</Text>
+        <View style={s.row}>
+          {!initial?.assignment_explicit && <Choice title="Swarm decides" selected={!assignmentExplicit} onPress={() => { setAssignmentExplicit(false); setWorker(""); }} />}
+          <Choice
+            title="Codex"
+            selected={assignmentExplicit && harness === "codex"}
+            onPress={() => changeHarness("codex")}
+          />
+          <Choice
+            title="Claude"
+            selected={assignmentExplicit && harness === "claude"}
+            onPress={() => changeHarness("claude")}
+          />
+        </View>
+      </View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded: picker === "machine" }}
+        onPress={() => setPicker(picker === "machine" ? null : "machine")}
+        style={s.spread}
+      >
+        <View style={{ flex: 1 }}>
+          <Text style={s.fieldLabel}>MACHINE</Text>
+          <Text style={s.body}>{worker || "Automatic routing"}</Text>
+        </View>
+        <Icon name="chevron" size={17} color={colors.muted} />
+      </Pressable>
+      {picker === "machine" && (
+        <ScrollView
+          nestedScrollEnabled
+          style={{ maxHeight: 210 }}
+          contentContainerStyle={{ gap: 8 }}
+        >
+          <Choice
+            title="Automatic routing"
+            subtitle="Use an available eligible machine"
+            selected={!worker}
+            onPress={() => {
+              setWorker("");
+              setPicker(null);
+            }}
+          />
+          {eligible.map((item) => (
+            <Choice
+              key={item.id}
+              title={item.machine}
+              subtitle={`${item.id} · ${item.online ? "Online" : "Offline — work will wait"}`}
+              selected={worker === item.id}
+              onPress={() => {
+                setWorker(item.id);
+                setAssignmentExplicit(true);
+                setPicker(null);
+              }}
+            />
+          ))}
+        </ScrollView>
+      )}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded: picker === "branch" }}
+        onPress={() => setPicker(picker === "branch" ? null : "branch")}
+        style={s.spread}
+      >
+        <View style={{ flex: 1 }}>
+          <Text style={s.fieldLabel}>TARGET BRANCH</Text>
+          <Text style={s.body}>{target || "Choose before merging"}</Text>
+        </View>
+        <Icon name="chevron" size={17} color={colors.muted} />
+      </Pressable>
+      {picker === "branch" && (
+        <View style={{ gap: 8 }}>
+          {branches.loading && !branches.data ? (
+            <Loading />
+          ) : branches.data?.available ? (
+            <ScrollView
+              nestedScrollEnabled
+              style={{ maxHeight: 220 }}
+              contentContainerStyle={{ gap: 8 }}
+            >
+              <Choice
+                title="Not selected yet"
+                subtitle="The project’s completion policy decides whether a merge target is required"
+                selected={!target}
+                onPress={() => {
+                  setTarget("");
+                  setPicker(null);
+                }}
+              />
+              {branches.data.branches.map((branch) => (
+                <Choice
+                  key={branch.name}
+                  title={branch.name}
+                  subtitle={
+                    branch.protected ? "Protected branch" : "Repository branch"
+                  }
+                  selected={target === branch.name}
+                  onPress={() => {
+                    setTarget(branch.name);
+                    setPicker(null);
+                  }}
+                />
+              ))}
+            </ScrollView>
+          ) : (
+            <Note>
+              {branches.data?.reason ??
+                branches.error ??
+                "The repository branch list is unavailable. No branch names have been invented."}
+            </Note>
+          )}
+        </View>
+      )}
+      <View style={s.spread}>
+        <View style={{ flex: 1 }}>
+          <Text style={s.body}>
+            Agent mode: {autopilot ? "Auto" : "Manual"}
+          </Text>
+          <Text style={s.tiny}>
+            {autopilot
+              ? "Agents advance through every configured verification gate."
+              : "Process only the current lane, then wait for your move."}
+          </Text>
+        </View>
+        <Switch
+          accessibilityLabel="Card autopilot"
+          value={autopilot}
+          onValueChange={setAutopilot}
+          trackColor={{ true: colors.green }}
+        />
+      </View>
+      {error && <Note tone="error">{error}</Note>}
+      {initial ? (
+        <Button
+          title="Save card changes"
+          busy={busy}
+          disabled={!title.trim()}
+          icon="check"
+          onPress={() => onSave(draft())}
+        />
+      ) : (
+        <>
+          <Button
+            title={autopilot ? "Start swarm" : "Plan this lane"}
+            busy={busy}
+            disabled={!title.trim()}
+            icon="arrow"
+            onPress={() => onSave(draft(), autopilot ? "backlog" : "plan")}
+          />
+          <Button
+            title="Add to To do"
+            variant="secondary"
+            busy={busy}
+            disabled={!title.trim()}
+            onPress={() => onSave({ ...draft(), autopilot: false }, "backlog")}
+          />
+        </>
+      )}
+      <Text style={s.tiny}>
+        Plan prepares the work. Implement runs it. Tests and independent review
+        precede the project’s configured completion action; the controller enforces every transition.
+      </Text>
+    </View>
+  );
+}

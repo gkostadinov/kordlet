@@ -1,0 +1,466 @@
+import React, { useCallback, useMemo, useRef, useState } from "react";
+import {
+  Keyboard,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
+import { router } from "expo-router";
+import * as Crypto from "expo-crypto";
+import {
+  Button,
+  Choice,
+  colors,
+  Empty,
+  Icon,
+  Loading,
+  Note,
+  Pill,
+  s,
+  Screen,
+} from "../../components/ui";
+import { Sheet } from "../../components/Sheet";
+import { CardForm } from "../../components/CardForm";
+import { useSession } from "../../lib/session";
+import { useResource } from "../../lib/useResource";
+import { errorMessage } from "../../lib/security";
+import { activityLabel, completionLabel, laneDescriptions, laneNames } from "../../lib/board";
+import { relativeTime } from "../../lib/format";
+import { quickDraft } from "../../lib/evidence";
+import type { CardDraft, Lane } from "../../lib/types";
+
+export default function BoardScreen() {
+  const { api, preferences, remember } = useSession();
+  const snapshot = useResource(api?.snapshot);
+  const [project, setProject] = useState("");
+  const selected =
+    snapshot.data?.projects.find(
+      (item) => item.id === (project || preferences.project),
+    ) ?? snapshot.data?.projects[0];
+  const selectedId = selected?.id;
+  const loader = useCallback(() => api!.board(selectedId!), [api, selectedId]);
+  const board = useResource(api && selected ? loader : undefined, 4000);
+  const [lane, setLane] = useState<Lane | "all">("all");
+  const [task, setTask] = useState("");
+  const [search, setSearch] = useState("");
+  const [projectPicker, setProjectPicker] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const creatingRef = useRef(false);
+  const submission = useRef<{ fingerprint: string; key: string } | null>(null);
+  const quickInput = useRef<React.ElementRef<typeof TextInput>>(null);
+  const defaults = preferences.projects?.[selectedId ?? ""];
+  const cards = useMemo(
+    () =>
+      (board.data?.cards ?? []).filter(
+        (card) =>
+          !search.trim() ||
+          `${card.title} ${card.description}`
+            .toLowerCase()
+            .includes(search.trim().toLowerCase()),
+      ),
+    [board.data, search],
+  );
+  const visible = cards.filter((card) => lane === "all" || card.lane === lane);
+  async function create(
+    draft: CardDraft,
+    initialLane: "backlog" | "plan" = "backlog",
+  ) {
+    if (!api || !selected || creatingRef.current) return;
+    creatingRef.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      const fingerprint = JSON.stringify([selected.id, draft, initialLane]);
+      if (submission.current?.fingerprint !== fingerprint)
+        submission.current = { fingerprint, key: Crypto.randomUUID() };
+      const card = await api.createCard(
+        selected.id,
+        draft,
+        initialLane,
+        submission.current.key,
+      );
+      submission.current = null;
+      await remember({
+        project: selected.id,
+        harness: card.assignee.harness,
+        projects: {
+          ...preferences.projects,
+          [selected.id]: {
+            harness: card.assignee.harness,
+            target_branch: draft.target_branch,
+          },
+        },
+      });
+      setCreating(false);
+      setTask("");
+      setLane("all");
+      Keyboard.dismiss();
+      void board.refresh();
+      router.push({ pathname: "/card/[id]", params: { id: card.id } });
+    } catch (failure) {
+      setError(errorMessage(failure));
+      void board.refresh();
+    } finally {
+      creatingRef.current = false;
+      setBusy(false);
+    }
+  }
+  function quickStart(manual = false) {
+    if (!selected || !task.trim()) return;
+    const draft = quickDraft(
+      task,
+      defaults?.target_branch,
+    );
+    void create({ ...draft, autopilot: !manual }, "backlog");
+  }
+  const advancedInitial = selected
+    ? {
+        title: task.trim().split(/\r?\n/)[0].slice(0, 180),
+        description: task,
+        assignee: {
+          harness: defaults?.harness ?? preferences.harness ?? "codex",
+        },
+        target_branch: defaults?.target_branch ?? null,
+        autopilot: true,
+      }
+    : undefined;
+  return (
+    <Screen
+      title="Kordlet"
+      subtitle="Your team’s agent workspace"
+      refreshControl={
+        <RefreshControl
+          refreshing={board.loading && !!board.data}
+          onRefresh={() => {
+            void board.refresh();
+            void snapshot.refresh();
+          }}
+          tintColor={colors.accent}
+        />
+      }
+    >
+      <View style={s.spread}>
+        <View style={{ flex: 1 }}>
+          <Text
+            style={[
+              s.cardTitle,
+              { fontSize: 28, lineHeight: 33, letterSpacing: -1 },
+            ]}
+          >
+            Your team’s work.
+          </Text>
+          <Text style={[s.tiny, { marginTop: 5 }]}>
+            One task. Your agents take it from here.
+          </Text>
+        </View>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="New task"
+          onPress={() => quickInput.current?.focus()}
+          style={s.iconButton}
+        >
+          <Icon name="plus" color={colors.accent} />
+        </Pressable>
+      </View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`Project: ${selected?.name ?? "Choose a project"}`}
+        onPress={() => setProjectPicker(true)}
+        style={[
+          s.spread,
+          {
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.line,
+            padding: 13,
+            borderRadius: 10,
+          },
+        ]}
+      >
+        <View>
+          <Text style={s.label}>PROJECT</Text>
+          <Text style={[s.body, { marginTop: 3, fontWeight: "500" }]}>
+            {selected?.name ?? "Choose a project"}
+          </Text>
+        </View>
+        <Icon name="chevron" size={17} color={colors.muted} />
+      </Pressable>
+      <View style={[s.card, { padding: 15, gap: 11 }]}>
+        <TextInput
+          ref={quickInput}
+          accessibilityLabel="Give your team a task"
+          value={task}
+          onChangeText={setTask}
+          placeholder="Give your team a task…"
+          placeholderTextColor="#92998C"
+          multiline
+          returnKeyType="send"
+          submitBehavior="submit"
+          onSubmitEditing={() => quickStart()}
+          maxLength={20000}
+          style={{
+            color: colors.ink,
+            fontSize: 16,
+            lineHeight: 24,
+            minHeight: 66,
+            maxHeight: 150,
+            textAlignVertical: "top",
+          }}
+        />
+        <View style={s.spread}>
+          <Button
+            title="Add to To do"
+            variant="secondary"
+            disabled={!task.trim() || !selected || busy}
+            onPress={() => quickStart(true)}
+            style={{
+              minHeight: 44,
+              paddingVertical: 10,
+              paddingHorizontal: 11,
+            }}
+          />
+          <Button
+            title="Start swarm"
+            icon="arrow"
+            busy={busy}
+            disabled={!task.trim() || !selected}
+            onPress={() => quickStart()}
+            style={{
+              minHeight: 44,
+              paddingVertical: 10,
+              paddingHorizontal: 12,
+            }}
+          />
+        </View>
+        <View style={s.spread}>
+          <Text style={s.tiny}>
+            Auto starts now · To do keeps a manual card
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Advanced task options"
+            onPress={() => {
+              setError(null);
+              setCreating(true);
+            }}
+            style={{
+              minHeight: 44,
+              minWidth: 44,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Icon name="settings" size={17} color={colors.muted} />
+          </Pressable>
+        </View>
+      </View>
+      {error && !creating && <Note tone="error">{error}</Note>}
+      <TextInput
+        accessibilityLabel="Search board cards"
+        value={search}
+        onChangeText={setSearch}
+        placeholder="Search this board"
+        placeholderTextColor="#949B8F"
+        style={[s.input, { minHeight: 44, fontSize: 14 }]}
+        clearButtonMode="while-editing"
+      />
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={{ gap: 8, paddingVertical: 4 }}
+      >
+        {(["all", ...(board.data?.lanes ?? [])] as (Lane | "all")[]).map(
+          (item) => (
+            <Pressable
+              key={item}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: item === lane }}
+              onPress={() => setLane(item)}
+              style={{
+                minHeight: 44,
+                paddingHorizontal: 14,
+                paddingVertical: 12,
+                borderRadius: 9,
+                backgroundColor: item === lane ? colors.dark : colors.soft,
+                flexDirection: "row",
+                gap: 8,
+                alignItems: "center",
+              }}
+            >
+              <Text
+                style={{
+                  color: item === lane ? colors.surface : colors.muted,
+                  fontSize: 12,
+                  fontWeight: "600",
+                }}
+              >
+                {item === "all" ? "All" : laneNames[item]}
+              </Text>
+              <Text
+                style={{
+                  color: item === lane ? "#D7DDCF" : colors.muted,
+                  fontSize: 10,
+                }}
+              >
+                {
+                  cards.filter((card) => item === "all" || card.lane === item)
+                    .length
+                }
+              </Text>
+            </Pressable>
+          ),
+        )}
+      </ScrollView>
+      {snapshot.data?.paused && (
+        <Note>
+          New jobs are paused. Existing work can finish; the board still records
+          your changes.
+        </Note>
+      )}
+      {(board.error || snapshot.error) && (
+        <Note tone="error">{board.error ?? snapshot.error}</Note>
+      )}
+      <View style={s.spread}>
+        <Text style={s.label}>
+          {lane === "all" ? "ALL WORK" : laneNames[lane].toUpperCase()} ·{" "}
+          {visible.length}
+        </Text>
+        <Text style={s.tiny}>
+          {relativeTime(board.updatedAt ? board.updatedAt / 1000 : null)}
+        </Text>
+      </View>
+      <Text style={s.bodyMuted}>
+        {lane === "all"
+          ? "From idea to verified completion, with every step recorded."
+          : laneDescriptions[lane]}
+      </Text>
+      {!board.data && board.loading ? (
+        <Loading />
+      ) : !selected ? (
+        <Empty
+          title="Choose your first project"
+          text="Enroll a repository on the controller, then its board will appear here."
+          icon="runs"
+        />
+      ) : visible.length ? (
+        visible.map((card) => (
+          <Pressable
+            key={card.id}
+            accessibilityRole="button"
+            accessibilityLabel={`${card.title}. ${laneNames[card.lane]}`}
+            onPress={() =>
+              router.push({ pathname: "/card/[id]", params: { id: card.id } })
+            }
+            style={({ pressed }) => [s.card, { gap: 12 }, pressed && s.pressed]}
+          >
+            <View style={s.spread}>
+              <Pill status={card.status} label={completionLabel(card) ?? activityLabel(card)} />
+              <Icon name="chevron" size={16} color={colors.muted} />
+            </View>
+            <Text style={[s.cardTitle, { fontSize: 18 }]}>{card.title}</Text>
+            {!!card.description && (
+              <Text style={s.bodyMuted} numberOfLines={2}>
+                {card.description}
+              </Text>
+            )}
+            <View style={s.divider} />
+            <View style={s.spread}>
+              <View style={s.row}>
+                <View
+                  style={{
+                    width: 24,
+                    height: 24,
+                    borderRadius: 8,
+                    backgroundColor: colors.accentSoft,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: colors.accent,
+                      fontSize: 11,
+                      fontWeight: "700",
+                    }}
+                  >
+                    {card.assignee.harness === "claude" ? "C" : "O"}
+                  </Text>
+                </View>
+                <Text style={s.tiny}>
+                  {card.assignee.harness === "claude" ? "Claude" : "Codex"}
+                  {card.autopilot ? " · Auto" : " · Manual"}
+                </Text>
+              </View>
+              <Text style={[s.tiny, { maxWidth: "55%" }]} numberOfLines={1}>
+                {laneNames[card.lane]} ·{" "}
+                {card.completion_action === "verify" ? "Verification only" : card.target_branch ?? "Target pending"}
+              </Text>
+            </View>
+          </Pressable>
+        ))
+      ) : (
+        <Empty
+          title={
+            search
+              ? "No matching cards"
+              : lane === "all"
+                ? "Your next task starts here"
+                : `Nothing in ${laneNames[lane]}`
+          }
+          text={
+            search
+              ? "Try another search or lane."
+              : lane === "backlog" || lane === "all"
+                ? "Give the team a task above, or use Options for manual control."
+                : "Cards appear here when their recorded workflow reaches this lane."
+          }
+          icon="runs"
+        />
+      )}
+      <Sheet
+        visible={projectPicker}
+        title="Choose a project"
+        onClose={() => setProjectPicker(false)}
+      >
+        {snapshot.data?.projects.map((item) => (
+          <Choice
+            key={item.id}
+            title={item.name}
+            selected={selected?.id === item.id}
+            onPress={() => {
+              setProject(item.id);
+              void remember({ project: item.id });
+              setProjectPicker(false);
+            }}
+          />
+        ))}
+      </Sheet>
+      <Sheet
+        visible={creating}
+        title="Task options"
+        onClose={() => {
+          if (!busy) setCreating(false);
+        }}
+      >
+        {creating && selected && (
+          <CardForm
+            project={selected.id}
+            projectName={selected.name}
+            workers={snapshot.data?.workers ?? []}
+            defaults={advancedInitial}
+            busy={busy}
+            error={error}
+            onSave={(draft, initialLane) => {
+              void create(draft, initialLane);
+            }}
+          />
+        )}
+      </Sheet>
+    </Screen>
+  );
+}

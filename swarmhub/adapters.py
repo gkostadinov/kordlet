@@ -1,0 +1,344 @@
+"""Bounded subprocess adapters for locally authenticated agent harnesses.
+
+No shell command strings or model-supplied command options are executed here.
+Provider streams are parsed in memory; only normalized events and final results
+leave the adapter. Raw tool arguments and tool output are never published.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from typing import Callable
+
+MAX_STREAM_BYTES = 8 * 1024 * 1024
+MAX_LINE_BYTES = 1024 * 1024
+MAX_SUMMARY_CHARS = 24000
+
+
+def redact(value: str, secrets: tuple[str, ...] = ()) -> str:
+    """Remove common credentials and explicit local secrets from published text."""
+    text = str(value)
+    for secret in sorted((s for s in secrets if len(s) >= 6), key=len, reverse=True):
+        text = text.replace(secret, "[redacted]")
+    text = re.sub(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s\"']+", r"\1[redacted]", text)
+    text = re.sub(r"\b(?:(?:sk-|ts_live_|ts_test_)[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b", "[redacted]", text)
+    text = re.sub(r"(?i)([\w-]*(?:api[_-]?key|access[_-]?token|password|secret)[\w-]*[\"']?\s*[:=]\s*[\"']?)[^\s\"',}]+", r"\1[redacted]", text)
+    # Do not expose authenticated URLs even if the model repeats one.
+    text = re.sub(r"(https?://)[^/@\s:]+:[^/@\s]+@", r"\1[redacted]@", text)
+    text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/-]{8,}", r"\1[redacted]", text)
+    text = re.sub(r"(https?://[^\s\"'<>?]+)\?[^\s\"'<>]*", r"\1?[redacted]", text)
+    return text
+
+
+def _diagnostic(message, *, source, secrets=()):
+    """Publish only bounded error fields, never the surrounding provider stream."""
+    if not isinstance(message, str) or not message.strip():
+        return None
+    provider_code = None
+    # Some CLI versions wrap the HTTP error JSON inside error.message. Read only
+    # its documented message/code fields; never publish the entire response.
+    for _ in range(2):
+        try:
+            wrapper = json.loads(message)
+        except (ValueError, TypeError):
+            break
+        error = wrapper.get("error", wrapper) if isinstance(wrapper, dict) else None
+        if not isinstance(error, dict) or not isinstance(error.get("message"), str):
+            break
+        code = error.get("code", error.get("type"))
+        if code in {"model_not_found", "invalid_request_error", "authentication_error", "permission_error",
+                    "rate_limit_error", "overloaded_error", "api_error", "server_error"}:
+            provider_code = code
+        message = error["message"]
+    message = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", message[:4000])
+    message = " ".join(redact(message, secrets).split())[:700]
+    low = message.lower()
+    category = "provider"
+    for name, terms in (
+        ("authentication", ("unauthorized", "not logged in", "authentication", "authenticate", "oauth", "login required", "please log in", "invalid api key", "401", "keychain")),
+        ("quota", ("rate limit", "rate_limit", "usage limit", "quota", "429")),
+        ("model", ("model not found", "unsupported model", "model is not supported", "model does not exist", "invalid model", "model_not_found")),
+        ("sandbox", ("sandbox", "operation not permitted", "permission denied", "permissiondenied")),
+        ("network", ("connection", "connect error", "network", "dns", "proxy", "certificate", "tls", "stream disconnected", "streamdisconnected", "timed out", "fetch failed")),
+        ("runtime", ("no such file", "not found", "dyld", "exec format", "cannot find module", "bad cpu", "runtime", "fatal")),
+    ):
+        if any(term in low for term in terms):
+            category = name
+            break
+    result = {"category": category, "message": message, "source": source}
+    if provider_code:
+        result["provider_code"] = provider_code
+    return result
+
+
+def _environment_secrets() -> tuple[str, ...]:
+    return tuple(value for key, value in os.environ.items()
+                 if re.search(r"KEY|TOKEN|PASSWORD|SECRET", key, re.I) and len(value) >= 6)
+
+
+def resolve_binary(harness: str, settings: dict) -> str:
+    binary = settings.get("binary")
+    if not binary and harness == "codex" and sys.platform == "darwin":
+        bundled = Path("/Applications/Codex.app/Contents/Resources/codex")
+        if bundled.is_file() and os.access(bundled, os.X_OK):
+            binary = str(bundled)
+    binary = binary or harness
+    resolved = shutil.which(str(binary))
+    if not resolved:
+        raise ValueError(f"{harness} executable unavailable; configure its binary path")
+    return resolved
+
+
+def build_command(harness: str, settings: dict, cwd: Path, stage: str) -> list[str]:
+    if harness not in ("codex", "claude"):
+        raise ValueError("Unsupported harness")
+    if settings.get("enabled", True) is False:
+        raise ValueError("Harness executor is disabled in local enrollment")
+    binary = resolve_binary(harness, settings)
+    args = settings.get("args", [])
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        raise ValueError("Harness args must be an argv list")
+    forbidden = ("danger", "bypass", "permission", "sandbox", "--cd", "--config", "--output", "--tools", "--allowed", "--add-dir", "--mcp", "--settings", "--system-prompt")
+    if any(a in ("-c", "-C", "-o", "-s") or any(word in a.lower() for word in forbidden) for a in args):
+        raise ValueError("Harness args may not override isolation, permissions, output, or tools")
+    read_only = stage in ("plan", "review", "answer")
+    if harness == "codex":
+        command = [binary, "exec", "--json", "--color", "never", "--skip-git-repo-check",
+                   "--sandbox", "read-only" if read_only else "workspace-write",
+                   "-c", 'approval_policy="never"', "-C", str(cwd)]
+        if settings.get("model"):
+            command += ["--model", str(settings["model"])]
+        return command + args + ["-"]
+    command = [binary, "-p", "--output-format", "stream-json", "--verbose",
+               "--permission-mode", "plan" if read_only else "acceptEdits"]
+    if read_only:
+        command += ["--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob"]
+    elif settings.get("allowed_tools"):
+        allowed = settings["allowed_tools"]
+        if not isinstance(allowed, list) or not all(isinstance(a, str) for a in allowed):
+            raise ValueError("allowed_tools must be an array")
+        command += ["--allowedTools", ",".join(allowed)]
+    if settings.get("model"):
+        command += ["--model", str(settings["model"])]
+    return command + args
+
+
+def _stop_process(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        else:
+            os.killpg(process.pid, signal.SIGTERM)
+    except (OSError, subprocess.SubprocessError):
+        process.terminate()
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            if os.name != "nt":
+                os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+        except OSError:
+            pass
+        process.wait(timeout=3)
+
+
+def run_process(argv: list[str], cwd: Path, *, stdin: str = "", timeout_s: float = 1800,
+                on_line: Callable[[str, str], None] | None = None,
+                cancelled: Callable[[], bool] | None = None,
+                env: dict | None = None, max_bytes: int = MAX_STREAM_BYTES) -> dict:
+    """Stream a trusted argv without a shell; terminate its whole process group."""
+    if not argv or not all(isinstance(a, str) and "\0" not in a for a in argv):
+        raise ValueError("Command must be a nonempty argv list")
+    options = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    start = time.monotonic()
+    process = subprocess.Popen(argv, cwd=str(cwd), stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               env=env, **options)
+    lines: queue.Queue = queue.Queue(maxsize=100)
+    def read_stream(name, stream):
+        try:
+            while True:
+                chunk = stream.readline(MAX_LINE_BYTES + 1)
+                if not chunk:
+                    break
+                lines.put((name, chunk))
+        finally:
+            stream.close()
+            lines.put((name, None))
+    def write_input():
+        try:
+            process.stdin.write(stdin.encode("utf-8"))
+            process.stdin.close()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+    for name, stream in (("stdout", process.stdout), ("stderr", process.stderr)):
+        threading.Thread(target=read_stream, args=(name, stream), daemon=True).start()
+    threading.Thread(target=write_input, daemon=True).start()
+    closed = 0
+    total = 0
+    reason = None
+    try:
+        while closed < 2:
+            if cancelled and cancelled():
+                reason = "cancelled"
+                break
+            if time.monotonic() - start > timeout_s:
+                reason = "timeout"
+                break
+            try:
+                name, chunk = lines.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if chunk is None:
+                closed += 1
+                continue
+            total += len(chunk)
+            if total > max_bytes or len(chunk) > MAX_LINE_BYTES:
+                reason = "output_limit"
+                break
+            if on_line:
+                on_line(name, chunk.decode("utf-8", errors="replace").rstrip("\r\n"))
+        if reason:
+            _stop_process(process)
+        else:
+            remaining = max(0.1, timeout_s - (time.monotonic() - start))
+            try:
+                process.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                reason = "timeout"
+                _stop_process(process)
+    finally:
+        if process.poll() is None:
+            _stop_process(process)
+    return {"returncode": process.returncode, "error": reason,
+            "duration_s": round(time.monotonic() - start, 3), "output_bytes": total}
+
+
+def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str,
+                timeout_s: float = 1800, on_event: Callable | None = None,
+                cancelled: Callable[[], bool] | None = None,
+                secrets: tuple[str, ...] = ()) -> dict:
+    secrets = tuple(secrets) + _environment_secrets()
+    final = ""
+    session_id = None
+    usage: dict = {}
+    finished = False
+    failed = False
+    event_count = 0
+    last_progress = 0.0
+    structured = None
+    diagnostic = None
+    stderr_diagnostic = None
+    session_announced = False
+    account_observations = []
+    def line_received(channel, line):
+        nonlocal final, session_id, usage, finished, failed, event_count, last_progress, structured
+        nonlocal diagnostic, stderr_diagnostic, session_announced
+        nonlocal account_observations
+        if channel != "stdout":
+            # Only recognizable runtime failures qualify as stderr diagnostics;
+            # arbitrary stderr may contain tool output or private source content.
+            candidate = _diagnostic(line, source="stderr", secrets=secrets)
+            if candidate and candidate["category"] != "provider":
+                stderr_diagnostic = candidate
+            return
+        try:
+            event = json.loads(line)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(event, dict):
+            return
+        kind = str(event.get("type", "unknown"))
+        event_count += 1
+        started_session = None
+        if harness == "codex":
+            if kind == "thread.started":
+                session_id = event.get("thread_id")
+                started_session = session_id
+            if kind == "item.completed":
+                item = event.get("item", {})
+                if isinstance(item, dict) and item.get("type") == "agent_message":
+                    final = str(item.get("text", ""))[:MAX_SUMMARY_CHARS]
+            if kind == "turn.completed":
+                finished = True
+                usage = event.get("usage", {})
+            if kind in ("turn.failed", "error"):
+                failed = True
+                error = event.get("error", event)
+                if isinstance(error, dict):
+                    candidate = _diagnostic(error.get("message"), source=kind, secrets=secrets)
+                    if candidate:
+                        diagnostic = candidate
+        else:
+            if kind == "rate_limit_event" and settings.get("usage_enabled", True) is not False:
+                from .usage import merge_account_observations, normalize_claude_rate_limit
+                account_observations = merge_account_observations(account_observations, [normalize_claude_rate_limit(event)])
+            if isinstance(event.get("session_id"), str):
+                session_id = event["session_id"]
+                if kind == "system" and event.get("subtype") == "init":
+                    started_session = session_id
+            if kind == "result":
+                finished = True
+                failed = bool(event.get("is_error")) or event.get("subtype") not in (None, "success")
+                final = str(event.get("result", ""))[:MAX_SUMMARY_CHARS]
+                usage = event.get("usage", {})
+                if isinstance(event.get("total_cost_usd"), (int, float)):
+                    usage = dict(usage, total_cost_usd=event["total_cost_usd"])
+                if isinstance(event.get("structured_output"), dict):
+                    structured = event["structured_output"]
+                    final = json.dumps(structured, ensure_ascii=False)[:MAX_SUMMARY_CHARS]
+                if failed:
+                    errors = event.get("errors", [])
+                    message = next((item for item in errors[:8] if isinstance(item, str) and item.strip()), None) if isinstance(errors, list) else None
+                    diagnostic = _diagnostic(message or event.get("result"), source="result", secrets=secrets) or diagnostic
+            elif kind == "error":
+                failed = True
+                error = event.get("error", event)
+                if isinstance(error, dict):
+                    diagnostic = _diagnostic(error.get("message"), source="error", secrets=secrets) or diagnostic
+        if (on_event and not session_announced and isinstance(started_session, str)
+                and re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", started_session)):
+            on_event("session.started", {"harness": harness, "session_id": started_session})
+            session_announced = True
+        now = time.monotonic()
+        if on_event and (now - last_progress > 2 or kind in ("turn.completed", "turn.failed", "result")):
+            # Event type is enough for progress; never forward raw tool output.
+            safe_kind = re.sub(r"[^a-zA-Z0-9_.-]", "", kind)[:80]
+            on_event("progress", {"harness": harness, "event_type": safe_kind, "events_seen": event_count})
+            last_progress = now
+    try:
+        command = build_command(harness, settings, Path(cwd), stage)
+        outcome = run_process(command, Path(cwd), stdin=prompt, timeout_s=timeout_s,
+                              on_line=line_received, cancelled=cancelled)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        detail = _diagnostic(str(error), source="process_start", secrets=secrets)
+        return {"ok": False, "summary": "Agent process could not start.",
+                "error": "process_start_failed", "data": {"harness": harness, "failure": detail}}
+    ok = outcome["returncode"] == 0 and finished and not failed and not outcome["error"] and bool(final.strip())
+    summary = redact(final, secrets)[:MAX_SUMMARY_CHARS] if final else "Agent returned no final result."
+    result = {"ok": ok, "summary": summary, "session_id": session_id,
+              "usage": usage if isinstance(usage, dict) else {},
+              "data": {"harness": harness, "duration_s": outcome["duration_s"], "events_seen": event_count}}
+    if account_observations:
+        result["account_observations"] = account_observations
+    if not ok:
+        result["error"] = outcome["error"] or ("agent_failed" if failed else "incomplete_agent_stream" if not finished else f"exit_{outcome['returncode']}")
+        detail = diagnostic or stderr_diagnostic
+        if detail:
+            result["data"]["failure"] = detail
+            result["summary"] = "Agent failed (" + detail["category"] + "): " + detail["message"]
+    return result

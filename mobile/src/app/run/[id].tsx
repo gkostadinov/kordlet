@@ -1,0 +1,550 @@
+import React, { useCallback, useRef, useState } from "react";
+import {
+  Alert,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
+import { useLocalSearchParams } from "expo-router";
+import {
+  Button,
+  colors,
+  Empty,
+  Icon,
+  Loading,
+  Note,
+  Pill,
+  s,
+  Screen,
+  SectionTitle,
+} from "../../components/ui";
+import { useSession } from "../../lib/session";
+import { ArtifactEvidence } from "../../components/ArtifactEvidence";
+import { useResource } from "../../lib/useResource";
+import { errorMessage } from "../../lib/security";
+import { relativeTime } from "../../lib/format";
+import type { Job } from "../../lib/types";
+
+const stages = [
+  ["plan", "Plan"],
+  ["implement", "Build"],
+  ["test", "Test"],
+  ["review", "Review"],
+  ["merge", "Merge"],
+  ["deploy", "Deploy"],
+];
+function JobDetail({ job }: { job: Job }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <View style={[s.card, { gap: 10, padding: 16 }]}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded: open }}
+        onPress={() => setOpen(!open)}
+        style={s.spread}
+      >
+        <View style={{ flex: 1, gap: 7 }}>
+          <Text style={s.cardTitle}>{job.title}</Text>
+          <View style={s.row}>
+            <Text style={s.tiny}>
+              {job.stage} · attempt {job.attempt}
+            </Text>
+            {job.harness && <Text style={s.tiny}>{job.harness}</Text>}
+          </View>
+        </View>
+        <Icon name={open ? "close" : "plus"} size={17} color={colors.muted} />
+      </Pressable>
+      <Pill status={job.status} />
+      {open && (
+        <View style={{ gap: 10 }}>
+          {job.result?.summary ? (
+            <Text selectable style={s.body}>
+              {job.result.summary}
+            </Text>
+          ) : (
+            <Text style={s.tiny}>No completed result has been recorded.</Text>
+          )}
+          {job.worker_id && (
+            <Text selectable style={s.tiny}>
+              Machine: {job.worker_id}
+            </Text>
+          )}
+          {job.result?.session_id && (
+            <Text selectable style={s.monospaced}>
+              Session: {job.result.session_id}
+            </Text>
+          )}
+          {job.result?.data?.git?.head && (
+            <Text selectable style={s.monospaced}>
+              Snapshot: {job.result.data.git.head}
+            </Text>
+          )}
+          {job.result?.data?.commands?.map((command, i) => (
+            <View key={i}>
+              <Text style={s.tiny}>
+                Command {i + 1} · exit {command.returncode}
+              </Text>
+              <Text selectable style={s.monospaced}>
+                {command.argv.join(" ")}
+              </Text>
+            </View>
+          ))}
+          {job.result?.data?.health && (
+            <Text style={s.tiny}>
+              Health check: {job.result.data.health.ok ? "Passed" : "Failed"}
+              {job.result.data.health.status
+                ? ` (${job.result.data.health.status})`
+                : ""}
+            </Text>
+          )}
+        </View>
+      )}
+    </View>
+  );
+}
+
+export default function RunScreen() {
+  const params = useLocalSearchParams<{ id: string }>();
+  const id = typeof params.id === "string" ? params.id : "";
+  const { api } = useSession();
+  const loader = useCallback(() => api!.run(id), [api, id]);
+  const { data, error, loading, refresh } = useResource(
+    api && id ? loader : undefined,
+    3000,
+  );
+  const [tab, setTab] = useState<"conversation" | "details">("conversation");
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+  const sending = useRef(false);
+  const scroll = useRef<React.ElementRef<typeof ScrollView>>(null);
+  const followBottom = useRef(false);
+  async function send(quick?: string) {
+    const message = quick ?? text.trim();
+    if (!message || !api || sending.current) return;
+    sending.current = true;
+    setBusy(true);
+    setFailure(null);
+    setNotice(null);
+    try {
+      const result = await api.message(id, message);
+      if (!quick) setText("");
+      followBottom.current = true;
+      setNotice(
+        result.job
+          ? "Your question is with the brain. Its reply will appear in this conversation."
+          : null,
+      );
+      await refresh();
+    } catch (cause) {
+      setFailure(errorMessage(cause));
+    } finally {
+      sending.current = false;
+      setBusy(false);
+    }
+  }
+  function stop() {
+    Alert.alert(
+      "Stop this run?",
+      "Your team will stop its current work. Recorded results and local changes are retained for inspection.",
+      [
+        { text: "Keep working", style: "cancel" },
+        {
+          text: "Stop run",
+          style: "destructive",
+          onPress: () => {
+            void (async () => {
+              try {
+                await api?.cancel(id);
+                await refresh();
+              } catch (cause) {
+                setFailure(errorMessage(cause));
+              }
+            })();
+          },
+        },
+      ],
+    );
+  }
+  const terminal =
+    data &&
+    ["completed", "failed", "blocked", "cancelled"].includes(data.status);
+  return (
+    <Screen
+      title="The work"
+      subtitle={data?.project ?? "Loading run"}
+      back
+      scroll={false}
+      action={
+        data && !terminal ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Stop run"
+            onPress={stop}
+            style={s.iconButton}
+          >
+            <Icon name="stop" color={colors.red} size={18} />
+          </Pressable>
+        ) : (
+          <View style={{ width: 20 }} />
+        )
+      }
+    >
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
+      >
+        <ScrollView
+          ref={scroll}
+          keyboardShouldPersistTaps="handled"
+          refreshControl={
+            <RefreshControl
+              refreshing={loading && !!data}
+              onRefresh={() => {
+                void refresh();
+              }}
+              tintColor={colors.accent}
+            />
+          }
+          onScroll={(event) => {
+            const { layoutMeasurement, contentOffset, contentSize } =
+              event.nativeEvent;
+            followBottom.current =
+              layoutMeasurement.height + contentOffset.y >=
+              contentSize.height - 90;
+          }}
+          scrollEventThrottle={100}
+          onContentSizeChange={() => {
+            if (followBottom.current)
+              scroll.current?.scrollToEnd({ animated: false });
+          }}
+          contentContainerStyle={{ padding: 23, paddingBottom: 30, gap: 17 }}
+        >
+          {!data ? (
+            loading ? (
+              <Loading />
+            ) : (
+              <Empty
+                title="Run unavailable"
+                text={error ?? "This run could not be loaded."}
+                icon="runs"
+              />
+            )
+          ) : (
+            <>
+              <View style={s.spread}>
+                <Pill status={data.status} />
+                <Text style={s.tiny}>{relativeTime(data.updated_at)}</Text>
+              </View>
+              <Text
+                style={{
+                  fontSize: 26,
+                  lineHeight: 33,
+                  letterSpacing: -0.8,
+                  fontWeight: "500",
+                  color: colors.ink,
+                }}
+              >
+                {data.idea}
+              </Text>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={{ gap: 8, paddingVertical: 2 }}
+              >
+                {stages.map(([key, title], index) => {
+                  const jobs = data.jobs.filter((job) => job.stage === key);
+                  const latest = jobs[jobs.length - 1];
+                  const status = latest?.status;
+                  const passed = status === "succeeded";
+                  const active = status === "running";
+                  return (
+                    <View
+                      key={key}
+                      style={{
+                        minWidth: 66,
+                        borderWidth: 1,
+                        borderColor: active ? "#CB9A73" : colors.line,
+                        backgroundColor: passed
+                          ? colors.greenSoft
+                          : active
+                            ? colors.accentSoft
+                            : colors.surface,
+                        borderRadius: 9,
+                        padding: 11,
+                        gap: 6,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: passed ? colors.green : colors.muted,
+                          fontSize: 10,
+                        }}
+                      >
+                        {passed ? "✓" : String(index + 1).padStart(2, "0")}
+                      </Text>
+                      <Text
+                        style={{
+                          color: colors.ink,
+                          fontSize: 11,
+                          fontWeight: "500",
+                        }}
+                      >
+                        {title}
+                      </Text>
+                    </View>
+                  );
+                })}
+              </ScrollView>
+              {data.summary && (
+                <View
+                  style={{
+                    borderLeftWidth: 2,
+                    borderLeftColor: colors.accent,
+                    paddingLeft: 14,
+                  }}
+                >
+                  <Text selectable style={s.body}>
+                    {data.summary}
+                  </Text>
+                </View>
+              )}
+              {tab === "conversation" && data.artifacts?.some(item => item.kind === "image") && (
+                <Button title={`View captures · ${data.artifacts.filter(item => item.kind === "image").length}`} variant="secondary" onPress={() => { setTab("details"); followBottom.current = false; scroll.current?.scrollTo({ y: 0, animated: true }); }} />
+              )}
+              <View
+                style={{
+                  flexDirection: "row",
+                  borderBottomWidth: 1,
+                  borderBottomColor: colors.line,
+                  gap: 24,
+                  marginTop: 5,
+                }}
+              >
+                {(["conversation", "details"] as const).map((item) => (
+                  <Pressable
+                    key={item}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: tab === item }}
+                    onPress={() => {
+                      setTab(item);
+                      followBottom.current = false;
+                    }}
+                    style={{
+                      borderBottomWidth: 2,
+                      borderBottomColor:
+                        tab === item ? colors.accent : "transparent",
+                      paddingBottom: 13,
+                      paddingTop: 6,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: tab === item ? colors.ink : colors.muted,
+                        fontSize: 13,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {item === "conversation"
+                        ? "Conversation"
+                        : `Details · ${data.jobs.length}`}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+              {error && <Note tone="error">{error}</Note>}
+              {tab === "conversation" ? (
+                <View style={{ gap: 24 }}>
+                  {data.messages.slice(-50).map((message, i) => (
+                    <View key={message.id ?? i} style={{ gap: 8 }}>
+                      <View style={s.spread}>
+                        <Text
+                          style={[
+                            s.label,
+                            {
+                              color:
+                                message.role === "user"
+                                  ? colors.accent
+                                  : colors.green,
+                            },
+                          ]}
+                        >
+                          {message.role === "user" ? "YOU" : "KORDLET"}
+                        </Text>
+                        <Text style={s.tiny}>
+                          {relativeTime(message.created_at)}
+                        </Text>
+                      </View>
+                      <View
+                        style={
+                          message.role === "user"
+                            ? {
+                                backgroundColor: colors.soft,
+                                padding: 14,
+                                borderRadius: 10,
+                              }
+                            : undefined
+                        }
+                      >
+                        <Text selectable style={s.body}>
+                          {message.text}
+                        </Text>
+                      </View>
+                    </View>
+                  ))}
+                  {data.messages.length > 50 && (
+                    <Text style={s.tiny}>Showing the latest 50 messages.</Text>
+                  )}
+                  {data.jobs.some(
+                    (job) =>
+                      job.stage === "answer" &&
+                      ["queued", "running"].includes(job.status),
+                  ) && (
+                    <View style={[s.row, { paddingVertical: 5 }]}>
+                      <View
+                        style={[s.dot, { backgroundColor: colors.accent }]}
+                      />
+                      <Text style={s.tiny}>
+                        The brain is reviewing this run’s evidence…
+                      </Text>
+                    </View>
+                  )}
+                </View>
+              ) : (
+                <View style={{ gap: 14 }}>
+                  <ArtifactEvidence run={data} />
+                  {data.jobs.map((job) => (
+                    <JobDetail key={job.id} job={job} />
+                  ))}
+                  <SectionTitle>Decision trail</SectionTitle>
+                  {data.events
+                    .slice(-40)
+                    .reverse()
+                    .map((event) => (
+                      <View
+                        key={event.id}
+                        style={{
+                          flexDirection: "row",
+                          gap: 12,
+                          paddingVertical: 7,
+                        }}
+                      >
+                        <View style={{ paddingTop: 6 }}>
+                          <View
+                            style={[s.dot, { backgroundColor: colors.muted }]}
+                          />
+                        </View>
+                        <View style={{ flex: 1, gap: 4 }}>
+                          <Text style={{ color: colors.ink, fontSize: 12 }}>
+                            {event.kind.replace(/[._]/g, " ")}
+                          </Text>
+                          <Text style={s.tiny}>
+                            {relativeTime(event.created_at)}
+                          </Text>
+                          {typeof event.data.reason === "string" && (
+                            <Text style={s.tiny}>{event.data.reason}</Text>
+                          )}
+                          {typeof event.data.worker_id === "string" && (
+                            <Text style={s.tiny}>{event.data.worker_id}</Text>
+                          )}
+                        </View>
+                      </View>
+                    ))}
+                  <Text selectable style={s.monospaced}>
+                    Run {data.id}
+                  </Text>
+                </View>
+              )}
+            </>
+          )}
+        </ScrollView>
+        {data && (
+          <SafeAreaView
+            edges={["bottom"]}
+            style={{
+              backgroundColor: colors.surface,
+              borderTopWidth: 1,
+              borderTopColor: colors.line,
+            }}
+          >
+            <View
+              style={{
+                paddingHorizontal: 20,
+                paddingTop: 10,
+                paddingBottom: 12,
+                gap: 8,
+              }}
+            >
+              {failure && <Note tone="error">{failure}</Note>}
+              {notice && <Text style={s.tiny}>{notice}</Text>}
+              <View style={s.row}>
+                <Button
+                  title="Summary"
+                  variant="quiet"
+                  onPress={() => {
+                    void send("summary");
+                  }}
+                  disabled={busy}
+                  style={{ minHeight: 44, paddingVertical: 4 }}
+                />
+                <Button
+                  title="Full details"
+                  variant="quiet"
+                  onPress={() => {
+                    void send("details");
+                  }}
+                  disabled={busy}
+                  style={{ minHeight: 44, paddingVertical: 4 }}
+                />
+              </View>
+              <View style={[s.row, { alignItems: "flex-end" }]}>
+                <TextInput
+                  accessibilityLabel="Ask about this run"
+                  value={text}
+                  onChangeText={setText}
+                  placeholder="Ask about the work…"
+                  placeholderTextColor="#8D9487"
+                  multiline
+                  maxLength={12000}
+                  style={[
+                    s.input,
+                    {
+                      flex: 1,
+                      minHeight: 48,
+                      maxHeight: 120,
+                      fontSize: 14,
+                      paddingTop: 13,
+                    },
+                  ]}
+                />
+                <Button
+                  title="Send"
+                  icon="send"
+                  onPress={() => {
+                    void send();
+                  }}
+                  busy={busy}
+                  disabled={!text.trim()}
+                  style={{ paddingHorizontal: 13 }}
+                />
+              </View>
+              <Text
+                style={{ color: colors.muted, fontSize: 10, lineHeight: 15 }}
+              >
+                Follow-up questions use this run’s saved evidence. New
+                implementation starts from Work.
+              </Text>
+            </View>
+          </SafeAreaView>
+        )}
+      </KeyboardAvoidingView>
+    </Screen>
+  );
+}

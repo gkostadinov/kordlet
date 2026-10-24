@@ -1,0 +1,58 @@
+# Source workspace location and trusted command adapters
+
+Worker credentials, receipts, locks and telemetry belong in the private
+`state_dir`. Agent source checkouts may use a separate enrolled directory:
+
+```json
+{
+  "state_dir": "/private/path/kordlet/state",
+  "worktree_dir": "/path/to/Development/KordletWorktrees"
+}
+```
+
+`worktree_dir` is optional; its default remains `state_dir/worktrees`. Relative
+configuration paths resolve beside the worker JSON. Each job still receives its
+own project/run/attempt directory and Git branch. Existing interrupted checkouts
+are retained, and retries receive a separate attempt directory.
+
+For Windows, place both the enrolled project clone (`projects.<id>.root`) and
+`worktree_dir` under a normal Development folder that the existing Codex sandbox
+can access. Git worktrees use their primary clone's Git metadata, so relocating
+only the worktree cannot fix inaccessible primary metadata. Kordlet creates an
+explicit source directory with inherited parent permissions, while private
+state directories retain their restricted permissions. It does not change an
+existing directory's ACL or alter the harness's `workspace-write` sandbox.
+Python 3.13 and later give Windows `mkdir(mode=0o700)` a restricted ACL; this mode
+is intentionally used for private state and avoided for explicitly relocated
+source directories. See [Python's directory permissions](https://docs.python.org/3/library/os.html#os.mkdir).
+
+Use named adapters when a trusted command lives outside the source checkout.
+The controller and worker both enroll the same portable logical command:
+
+```json
+{
+  "test_commands": [["@adapter:project-install"]],
+  "evidence_commands": [["@adapter:project-capture"]]
+}
+```
+
+Only the worker's private project configuration maps names to executable argv:
+
+```json
+{
+  "command_adapters": {
+    "project-install": ["@python", "/private/path/adapters/install.py"],
+    "project-capture": ["@python", "/private/path/adapters/capture.py"]
+  }
+}
+```
+
+The names are bounded identifiers. Each logical adapter command contains exactly
+one argument; task-supplied parameters and recursive adapters are rejected.
+`@python` resolves to the worker's own interpreter, including inside the local
+mapping. Fixed local argv execute without a shell. Controller-supplied mappings
+are ignored, and test/deploy/merge logical argv must still exactly match local
+enrollment. Receipts retain the logical command, making machine-specific private
+paths unnecessary in the controller's command evidence. Adapter scripts should
+use absolute local paths and read trusted worker context from their environment.
+This avoids fragile relative paths when source worktrees move.

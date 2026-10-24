@@ -1,0 +1,54 @@
+{
+  "host": "127.0.0.1",
+  "port": 8787,
+  "data_dir": "data",
+  "token_file": "keys/controller.key",
+  "worker_tokens": {
+    "ubuntu-worker": "keys/ubuntu-worker.key",
+    "macbook-worker": "keys/macbook-worker.key"
+  },
+  "worker_projects": {
+    "ubuntu-worker": [
+      "demo"
+    ],
+    "macbook-worker": [
+      "demo"
+    ]
+  },
+  "router": {
+    "provider": "systemone",
+    "enabled": true,
+    "endpoint": "https://api.typesafe.ai/v1/systemone",
+    "key_file": "keys/typesafe.key",
+    "model": "jev-1.14.0"
+  },
+  "projects": {
+    "demo": {
+      "name": "Your enrolled project",
+      "authorization": "Replace with the human-authorized project and deployment scope.",
+      "allowed_harnesses": [
+        "codex",
+        "claude"
+      ],
+      "planner_harness": "codex",
+      "review_harness": "claude",
+      "max_parallel": 2,
+      "max_attempts": 2,
+      "max_repairs": 2,
+      "timeout_s": 1800,
+      "test_commands": [
+        [
+          "@python",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests"
+        ]
+      ],
+      "deploy_commands": [],
+      "auto_deploy": false,
+      "completion_action": "verify"
+    }
+  }
+}

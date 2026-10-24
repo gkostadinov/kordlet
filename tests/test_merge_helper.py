@@ -1,0 +1,82 @@
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts.merge_github_pr import GitHubMerge, MergeBlocked
+
+
+class MergeHelperTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
+        self.head, self.base, self.tree, self.merge = (char * 40 for char in "abcd")
+        self.env = {"KORDLET_GITHUB_REPO": "owner/repo", "KORDLET_EXPECTED_COMMIT": self.head, "KORDLET_BASE_COMMIT": self.base,
+                    "KORDLET_TARGET_BRANCH": "main", "KORDLET_RUN_ID": "run-fixture", "KORDLET_EVIDENCE_DIR": self.temp.name}
+        self.branch = {"protected": True, "commit": {"sha": self.base}}
+        self.protection = {"required_status_checks": {"strict": True, "contexts": ["test"]}, "enforce_admins": {"enabled": True}}
+        self.calls = []
+
+    def command(self, argv, **kwargs):
+        self.calls.append(argv)
+        if argv[1:3] == ["check-ref-format", "--branch"]:
+            return b"main\n"
+        if argv[1:] == ["rev-parse", "HEAD"]:
+            return self.head.encode()
+        if argv[1] == "rev-parse":
+            return self.tree.encode()
+        return b""
+
+    def adapter(self):
+        return GitHubMerge(self.env)
+
+    def api(self, suffix, body=None, method=None):
+        if suffix == "/branches/main": return self.branch
+        if suffix == "/branches/main/protection": return self.protection
+        if suffix.startswith("/pulls?"): return []
+        if suffix == "/pulls": return {"number": 12}
+        if suffix == "/pulls/12/merge": return {"merged": True}
+        if suffix == "/pulls/12": return self.pr
+        if suffix == "/git/commits/" + self.merge: return {"tree": {"sha": self.tree}}
+        raise AssertionError(suffix)
+
+    def test_dry_run_checks_exact_head_base_and_protection_without_mutation(self):
+        with patch("scripts.merge_github_pr.run", side_effect=self.command):
+            adapter = self.adapter()
+            with patch.object(adapter, "api", side_effect=self.api) as api:
+                self.assertTrue(adapter.publish(dry_run=True)["dry_run"])
+                self.assertTrue(all(call.args[1:] == () for call in api.call_args_list))
+        self.assertFalse(any("push" in args for args in self.calls))
+        self.assertEqual(list(Path(self.temp.name).iterdir()), [])
+
+    def test_moved_target_or_weak_protection_stops_before_push(self):
+        for changes in ({"commit": {"sha": "e" * 40}}, {"protected": False}):
+            with self.subTest(changes=changes), patch("scripts.merge_github_pr.run", side_effect=self.command):
+                adapter = self.adapter(); self.branch.update(changes)
+                with patch.object(adapter, "api", side_effect=self.api), self.assertRaises(MergeBlocked):
+                    adapter.publish()
+        self.assertFalse(any("push" in args for args in self.calls))
+
+    def test_success_requires_actual_merge_and_same_source_tree(self):
+        self.pr = {"number": 12, "merged": True, "head": {"sha": self.head}, "base": {"ref": "main"}, "merge_commit_sha": self.merge}
+        with patch("scripts.merge_github_pr.run", side_effect=self.command):
+            adapter = self.adapter()
+            with patch.object(adapter, "api", side_effect=self.api):
+                receipt = adapter.publish(wait_seconds=0)
+        self.assertTrue(receipt["merged"])
+        self.assertTrue((Path(self.temp.name) / "merge-result.json").is_file())
+        push = next(args for args in self.calls if "push" in args)
+        self.assertIn("--force-with-lease=refs/heads/codex/kordlet/run-fixture:", push)
+        self.assertNotIn("--force", push)
+
+    def test_pending_or_edited_pr_never_writes_success_receipt(self):
+        for changes in ({"merged": False, "mergeable": None}, {"head": {"sha": "e" * 40}}):
+            with self.subTest(changes=changes), patch("scripts.merge_github_pr.run", side_effect=self.command):
+                self.pr = {"number": 12, "head": {"sha": self.head}, "base": {"ref": "main"}, **changes}
+                adapter = self.adapter()
+                with patch.object(adapter, "api", side_effect=self.api), self.assertRaises(MergeBlocked):
+                    adapter.publish(wait_seconds=0)
+                self.assertFalse((Path(self.temp.name) / "merge-result.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

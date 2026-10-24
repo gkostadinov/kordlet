@@ -1,0 +1,16 @@
+services:
+  controller:
+    build: .
+    restart: unless-stopped
+    init: true
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - "${SWARMHUB_STATE_DIR:?Set SWARMHUB_STATE_DIR to your private restored state directory}:/state"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

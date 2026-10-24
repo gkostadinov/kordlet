@@ -1,0 +1,189 @@
+# Agent project management
+
+The main workspace is a Kanban board: **To do → Plan → Implement → Test → Review
+→ Done**. Internal API lane keys are `backlog`, `plan`, `implement`, `test`,
+`review`, `done`. Cards link to durable runs, agent sessions, source checkpoints,
+test evidence and follow-up conversation.
+
+Enter one task and start the swarm. The server derives a title from the first
+line, uses the selected/default project and its lead harness, and starts planning
+without waiting for GitHub metadata. Project, agent, worker, merge branch and
+execution mode remain optional advanced controls. A missing branch or merge
+configuration does not prevent planning and implementation.
+
+## Exactly two execution modes
+
+**Auto** is the default. The card starts planning immediately, then implements,
+runs enrolled tests and gets independent review. It then follows the project's
+trusted completion action: verification only, merge, or merge followed by
+deployment and a revision-bound health check. Unattended publication still
+requires the project's explicit merge/deployment enrollment. Auto cards added to To do for later pickup are eligible
+when a matching enabled worker has capacity.
+
+**Manual** processes the stage the card enters and then waits. Plan produces a
+validated implementation DAG; Implement executes it; Test runs trusted commands;
+Review checks the exact tested commit. A later stage cannot be selected before
+the previous one succeeds. Failures remain visible in their lane. Mode changes
+while work is active affect the next stage and do not preempt the current agent.
+
+The normal quick actions are:
+
+- Start swarm: `autopilot: true`, default `start_immediately: true`.
+- Add to To do: `autopilot: false`, `start_immediately: false`.
+
+`autopilot: true, start_immediately: false` queues automatic pickup from To do.
+The browser does not optimistically move cards: `available_transitions` and the
+returned card state are authoritative.
+
+## API
+
+| Route | Result |
+| --- | --- |
+| `GET /api/v1/board?project=ID` | `{cards, lanes}`; lanes are strings |
+| `POST /api/v1/cards` | Create and return a direct card object |
+| `GET /api/v1/cards/<id>` | Direct card object for a durable deep link |
+| `POST /api/v1/cards/<id>` | Update supported fields; return direct card |
+| `POST /api/v1/cards/<id>/move` | `{lane}` intent; return confirmed card state |
+| `GET /api/v1/projects/<id>/branches` | Real GitHub metadata or explicit unavailability |
+| `POST /api/v1/runs/<id>/retry` | Owner-only retry of an eligible failed stage, using `job_id` and `idempotency_key` |
+
+Minimal creation:
+
+```json
+{"project":"demo","description":"Add CSV export while preserving filtering"}
+```
+
+An owner request may omit the project when one is enrolled or a trusted default
+is configured. Scoped external brains must identify an authorized project. Full optional fields are `title`, `description`, `assignee` (with
+`harness` and optional `worker_id`), `target_branch`, `autopilot`,
+`start_immediately`, initial `lane` (`backlog` or `plan`), `idempotency_key`, and
+an optional validated `external_plan` with its exact `base_commit`. An external
+Auto plan starts implementation immediately; a Manual external plan stops in
+Plan with the plan recorded. A worker assignment
+is a requirement, separate from the eventual lease owner. Independent review
+uses the project's review harness and a separate read-only session.
+When no explicit agent override is supplied, the lead plans and the validated
+plan can delegate implementation tasks to either allowed harness. An explicit
+card assignment pins those implementation tasks to the selected harness.
+
+Cards contain `id`, `project`, `title`, `description`, `lane`, `assignee`,
+`target_branch`, `autopilot`, `run_id`, `status`, `summary`, `created_at`,
+`updated_at`, `available_transitions`, `queued_for_auto`, `completion_action`,
+and a `completion` receipt after Done. An unavailable
+transition can include `transition_blocked`, such as a reason Done is not ready.
+During publication the card remains in Review with `status: "merging"` or
+`"deploying"` and `requested_lane: "done"`; it enters Done only after its
+configured completion evidence is present.
+`dispatch_at` records a real lease claim; `first_action_at` and `started_at`
+record the first worker session/command-start event. Current-stage activity uses
+`current_stage_dispatched_at`, `current_stage_started_at` and a safe `active_jobs`
+projection. A new stage or retry cannot inherit an old stage's action timestamp.
+Queued work has no invented agent-start timestamp. Clients can supply an optional `idempotency_key` when
+creating a card and must reuse it after an uncertain response; repeating the
+same logical request returns the current card without duplicating work.
+
+Task scope cannot change while work is active. Move an inactive card back to
+To do before replacing its task description; its previous run remains in
+`run_history`. Completed cards are immutable; use a follow-up card for further work.
+
+## Real branch metadata, local credentials
+
+The controller accepts trusted `github_repo: "owner/repo"` and optional
+`github_token_file` on the project. A configured private scoped token uses fixed
+HTTPS GitHub API calls with redirects disabled. No repository/host/token can be
+supplied by card text. A local authenticated `gh api` read-only adapter is also
+available; no token is exported into arguments or another machine.
+
+Workers may supply a normalized read-only GitHub cache through their authenticated
+heartbeat. The controller checks the expected repository, branch syntax,
+protection flags and observation time. Only observations no older than five
+minutes are available. This keeps broad local GitHub authentication on the
+worker. The cache contains names, protection flags and the API-reported default
+branch, never credentials. The source is labeled `worker_github_api`.
+
+Branch responses have `{available, branches:[{name,protected}], default_branch?}`.
+No `main` or other branch is fabricated when the API is unavailable. A trusted
+project default branch or verified API-reported default can fill an omitted
+merge target once merge rights are enrolled. The actual merge worker rechecks
+the remote repository and normal branch/PR protection.
+
+## Done means the configured completion action succeeded
+
+`completion_action` belongs to trusted project enrollment. It is persisted on
+creation and cannot be increased by a card request, external plan or a later
+configuration change. Its default is `deploy` when `auto_deploy` is enrolled,
+otherwise `merge`. Existing cards without the field retain their original
+merge-only meaning. A later, narrower project policy blocks a stronger existing
+card instead of silently changing its outcome.
+
+| Action | Evidence required for Done |
+| --- | --- |
+| `verify` | Trusted tests and independent review of the exact same source commit |
+| `merge` | Verification plus an actual merge of that exact head into the selected target |
+| `deploy` | Verification, actual merge, enrolled deployment of the exact verified source, and a healthy response identifying that same revision |
+
+An isolated acceptance project should explicitly enroll:
+
+```json
+{"completion_action":"verify","merge_policy":"never"}
+```
+
+Verification-only completion never merges or deploys and does not require
+publication scopes or GitHub branch discovery. Its receipt identifies the
+verified head and the test/review jobs. It does not claim that retained worker
+checkouts have been cleaned; cleanup is a separate operation with its own
+receipt. Manual verification waits for the Done move; Auto verification finishes
+as soon as independent review succeeds.
+
+A normal code project can enroll protected merging:
+
+```json
+{
+  "completion_action": "merge",
+  "merge_enabled": true,
+  "auto_merge": false,
+  "merge_policy": "protected_pr",
+  "github_repo": "owner/repository",
+  "merge_branches": ["approved-target"],
+  "merge_commands": [["/absolute/path/to/trusted-merge-helper"]]
+}
+```
+
+`merge_enabled` permits an explicit manual Done request. `auto_merge: true` also
+permits Auto cards to request that terminal action. Controller and worker
+policy, repository and enrolled commands must agree. Card terminal permission
+caps still apply; switching to Auto cannot grant publication authority.
+
+The trusted helper must preserve normal PR protection, use the exact verified
+head, and fail or wait when the target base changes. It must not use a bypass,
+force push or silent rebase. If the source changes, it needs new tests and review.
+For `protected_pr`, the worker independently calls the GitHub API after the helper
+and verifies that the PR is actually merged from the expected head into the
+expected target. A queued merge, helper claim, wrong head or unavailable API is
+insufficient. The controller requires successful enrolled commands and the
+matching Git/PR receipt, including `pr_number`, canonical `pr_url`, and
+`verified_via: "github_api"`.
+
+For `completion_action: "deploy"`, additionally enroll `auto_deploy`,
+`deploy_commands`, `health_url` and `health_commit_field` on controller and worker.
+The card stays in Review after merging, then deployment uses the immutable tested
+source checkpoint. Done requires the configured health endpoint to report that
+exact revision. An HTTP 200 without the revision is insufficient for this board
+policy. Direct run submission retains its separately enrolled deployment policy.
+
+Missing configuration, missing terminal authority and protection failures keep
+Done unavailable with a reason; they never fall back to a weaker completion
+action. An uncertain merge or deployment is blocked for reconciliation and is
+not automatically replayed. A successful receipt is stored in both card and run
+`completion` with action, head, time and the relevant verification/publication
+job identifiers.
+
+Existing non-board run submission remains compatible with the controller's
+original automatic workflow. Kanban cards use trusted internal lane context;
+an untrusted API body cannot install commands or bypass the stage gates.
+
+Primary branch API: [GitHub branch endpoints](https://docs.github.com/en/rest/branches/branches).
+
+## Explicit recovery
+
+The owner can use **Retry failed stage** after fixing a login, machine or test configuration issue. It reuses the run and successful source checkpoints. The browser offers only a failed current-cycle Plan, Implement, Test or Review stage when no jobs are active, fewer than three attempts have occurred and publication has not been attempted. The server remains authoritative and can reject a stale or unsafe retry. An uncertain response retains the same retry key; the UI confirms success only after a controller receipt. Merge and deployment failures require reconciliation and never receive this retry action.

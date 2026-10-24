@@ -1,0 +1,419 @@
+"""Authenticated private controller API and bundled central chat UI."""
+from __future__ import annotations
+
+import json
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import secrets
+import signal
+import ssl
+import threading
+from urllib.parse import urlsplit, parse_qs
+
+from .config import read_secret
+from .controller import Controller, Conflict
+from .auth import AuthManager, AuthError, AuthRateLimited
+from .board import get_board
+
+MAX_JSON = 256 * 1024
+MAX_ARTIFACT_JSON = 29 * 1024 * 1024
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address, controller):
+        self.controller = controller
+        self.auth = AuthManager(controller.store, controller.config)
+        self.admin_token = read_secret(controller.config["token_file"])
+        self.worker_tokens = {k: read_secret(v) for k, v in controller.config.get("worker_tokens", {}).items()}
+        self.brain_tokens = {k: {**v, "credential": read_secret(v["token_file"])}
+                             for k, v in controller.config.get("brain_tokens", {}).items()}
+        super().__init__(address, Handler)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "SwarmHub/0.1"
+
+    def log_message(self, format, *args):
+        # Never emit path/query/header/body material to unattended service logs.
+        return
+
+    def _reply(self, status, value, content_type="application/json; charset=utf-8", headers=None):
+        data = value if isinstance(value, (bytes, bytearray)) else json.dumps(value, ensure_ascii=False, allow_nan=False).encode() if content_type.startswith("application/json") else value
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _identity(self):
+        auth = self.headers.get("Authorization", "")
+        if not auth and self.server.auth.session_identity(self.headers.get("Cookie", "")) == "admin":
+            return "admin", None
+        if not auth.startswith("Bearer ") or len(auth) > 9000:
+            raise PermissionError("Authentication required")
+        token = auth[7:]
+        if secrets.compare_digest(token, self.server.admin_token):
+            return "admin", None
+        for worker_id, expected in self.server.worker_tokens.items():
+            if secrets.compare_digest(token, expected):
+                with self.server.controller.lock, self.server.controller.store.transaction():
+                    node = self.server.controller.store.get("nodes", worker_id)
+                    if node and node.get("revoked"):
+                        raise PermissionError("Node credential revoked")
+                return "worker", worker_id
+        for name, settings in self.server.brain_tokens.items():
+            if secrets.compare_digest(token, settings["credential"]):
+                return "brain", name
+        node_id = self.server.controller.node_identity(token)
+        if node_id:
+            return "worker", node_id
+        raise PermissionError("Authentication required")
+
+    def _origin(self):
+        origin = self.headers.get("Origin")
+        if origin and urlsplit(origin).netloc != self.headers.get("Host"):
+            raise PermissionError("Cross-origin access denied")
+        if origin and self.server.auth.enabled and origin != self.server.auth.origin:
+            raise PermissionError("Origin does not match this workspace")
+
+    def _auth_response(self, result):
+        result = dict(result)
+        token = result.pop("session_token", None)
+        headers = {}
+        if token:
+            secure = "; Secure" if self.server.auth.origin.startswith("https://") else ""
+            headers["Set-Cookie"] = "kordlet_session=" + token + "; HttpOnly; SameSite=Strict; Path=/; Max-Age=" + str(self.server.auth.session_seconds) + secure
+            result["authenticated"] = True
+        return self._reply(200, result, headers=headers)
+
+    def _auth_route(self, method, path):
+        auth = self.server.auth
+        cookie = self.headers.get("Cookie", "")
+        route = path.split("/")[4:]
+        if method == "GET" and route == ["status"]:
+            return self._reply(200, auth.status(cookie))
+        auth.throttle(self.client_address[0], "/".join(route))
+        if method == "POST" and route == ["logout"]:
+            result = auth.logout(cookie)
+            return self._reply(200, result, headers={"Set-Cookie": "kordlet_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"})
+        if method == "POST" and route[:1] == ["login"]:
+            body = self._body()
+            if route == ["login", "begin"]:
+                return self._reply(200, auth.begin_login(body))
+            if route == ["login", "complete"]:
+                return self._auth_response(auth.complete_login(body))
+        role, _ = self._identity()
+        if role != "admin":
+            raise PermissionError("Workspace owner authentication required")
+        if method == "POST" and route[:1] == ["register"]:
+            body = self._body()
+            if route == ["register", "begin"]:
+                return self._reply(200, auth.begin_registration(body))
+            if route == ["register", "complete"]:
+                return self._auth_response(auth.complete_registration(body))
+        if method == "GET" and route == ["devices"]:
+            return self._reply(200, auth.devices(cookie))
+        if method == "DELETE" and len(route) == 2:
+            if route[0] == "passkeys":
+                return self._reply(200, auth.revoke_passkey(route[1]))
+            if route[0] == "sessions":
+                return self._reply(200, auth.revoke_session(route[1]))
+        return self._reply(404, {"error": "Unknown authentication route"})
+
+    def _body(self, artifact=False):
+        if self.headers.get("Transfer-Encoding"):
+            raise ValueError("Transfer-Encoding is not supported")
+        if self.headers.get_content_type() != "application/json":
+            raise ValueError("Content-Type must be application/json")
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ValueError("Invalid Content-Length") from None
+        if length < 0 or length > (MAX_ARTIFACT_JSON if artifact else MAX_JSON):
+            raise ValueError("Request body too large")
+        self.connection.settimeout(30)
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError("Incomplete request")
+        value = json.loads(raw, parse_constant=lambda x: (_ for _ in ()).throw(ValueError("Non-finite JSON"))) if raw else {}
+        if not isinstance(value, dict):
+            raise ValueError("Body must be a JSON object")
+        return value
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_POST(self):
+        self._handle("POST")
+
+    def do_DELETE(self):
+        self._handle("DELETE")
+
+    def _brain_scope(self, name, scope, project=None):
+        settings = self.server.brain_tokens[name]
+        if scope not in settings.get("scopes", []):
+            raise PermissionError("Brain credential lacks scope: " + scope)
+        if project and project not in settings.get("projects", []):
+            raise PermissionError("Project is outside brain credential scope")
+
+    def _brain_node(self, name, node_id):
+        node = next((n for n in self.server.controller.nodes()["nodes"] if n["id"] == node_id), None)
+        if not node:
+            raise KeyError("Unknown node")
+        allowed = self.server.brain_tokens[name].get("projects", [])
+        if not set(node["projects"]) <= set(allowed):
+            raise PermissionError("Node is outside brain project scope")
+
+    def _brain_auto(self, name, project, autopilot=True, action=None):
+        if autopilot:
+            policy = self.server.controller.project(project)
+            action = action or policy.get("completion_action", "deploy" if policy.get("auto_deploy") else "merge")
+            if action in {"merge", "deploy"} and policy.get("auto_merge"):
+                self._brain_scope(name, "cards:merge", project)
+            if action == "deploy" and policy.get("auto_deploy"):
+                self._brain_scope(name, "runs:deploy", project)
+
+    def _handle(self, method):
+        try:
+            self._origin()
+            parsed = urlsplit(self.path)
+            path = parsed.path
+            if path.startswith("/api/v1/auth/"):
+                return self._auth_route(method, path)
+            if method == "GET" and path == "/health":
+                return self._reply(200, {"ok": True, "version": "0.1.0"})
+            if method == "GET" and path in {"/fonts/InterVariable.woff2", "/fonts/OFL.txt"}:
+                content_type = "font/woff2" if path.endswith(".woff2") else "text/plain; charset=utf-8"
+                return self._reply(200, Path(__file__).with_name("static").joinpath(path.lstrip("/")).read_bytes(), content_type)
+            if method == "GET" and path in {"/", "/index.html", "/style.css", "/app.js", "/manifest.webmanifest", "/sw.js", "/icon.svg"}:
+                name = path.lstrip("/") or "index.html"
+                content_type = {"index.html": "text/html; charset=utf-8", "style.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8",
+                                "manifest.webmanifest": "application/manifest+json", "sw.js": "text/javascript; charset=utf-8", "icon.svg": "image/svg+xml"}[name]
+                return self._reply(200, Path(__file__).with_name("static").joinpath(name).read_bytes(), content_type)
+            role, worker = self._identity()
+            parts = path.strip("/").split("/")
+            if parts[:2] != ["api", "v1"]:
+                return self._reply(404, {"error": "Unknown route"})
+            route = parts[2:]
+            c = self.server.controller
+            if route[:1] == ["workers"] and method == "POST":
+                body = self._body(artifact=route[-1:] == ["artifacts"])
+                if role != "worker":
+                    raise PermissionError("Worker-scoped credential required")
+                if route == ["workers", "register"]:
+                    return self._reply(200, c.register_worker(body, worker))
+                if len(route) != 3 or route[1] != worker:
+                    raise PermissionError("Worker credential does not match path")
+                action = route[2]
+                methods = {"heartbeat": c.heartbeat, "complete": c.complete, "events": c.worker_event, "artifacts": c.upload_artifact}
+                if action == "claim":
+                    return self._reply(200, c.claim(worker))
+                if action in methods:
+                    return self._reply(200, methods[action](worker, body))
+                return self._reply(404, {"error": "Unknown worker route"})
+            if method == "GET" and len(route) in {2, 3} and route[0] == "artifacts" and (len(route) == 2 or route[2] == "file"):
+                if role == "brain":
+                    with c.lock, c.store.transaction():
+                        metadata = c._artifact_meta(route[1])
+                    self._brain_scope(worker, "runs:read", metadata["project"])
+                artifact = c.download_artifact(route[1], worker if role == "worker" else None)
+                if len(route) == 3:
+                    return self._reply(200, base64.b64decode(artifact["data"]), artifact.get("mime", "application/octet-stream"))
+                return self._reply(200, artifact)
+            if role not in {"admin", "brain"}:
+                raise PermissionError("Controller credential required")
+            board = get_board(c)
+            if method == "GET" and route == ["board"]:
+                project = parse_qs(parsed.query).get("project", [None])[0]
+                if role == "brain":
+                    self._brain_scope(worker, "runs:read", project)
+                value = board.board(project)
+                if role == "brain":
+                    allowed = self.server.brain_tokens[worker].get("projects", [])
+                    value["cards"] = [card for card in value.get("cards", []) if card["project"] in allowed]
+                return self._reply(200, value)
+            if method == "GET" and len(route) == 3 and route[0] == "projects" and route[2] == "branches":
+                if role == "brain":
+                    self._brain_scope(worker, "runs:read", route[1])
+                return self._reply(200, board.branches(route[1]))
+            if route[:1] == ["cards"]:
+                if method == "POST":
+                    body = self._body()
+                    if role == "brain":
+                        card = None if len(route) == 1 else board.card(route[1])
+                        project = body.get("project") if card is None else card["project"]
+                        if not isinstance(project, str) or not project:
+                            raise PermissionError("Brain requests require an explicit project")
+                        self._brain_scope(worker, "runs:create", project)
+                        autopilot = body.get("autopilot", True if card is None else card["autopilot"])
+                        action = card.get("completion_action", "merge") if card else None
+                        self._brain_auto(worker, project, autopilot, action)
+                        if body.get("lane") == "done":
+                            if action in {"merge", "deploy"}:
+                                self._brain_scope(worker, "cards:merge", project)
+                            if action == "deploy":
+                                self._brain_scope(worker, "runs:deploy", project)
+                    if len(route) == 1:
+                        body["_actor"] = "brain:" + worker if role == "brain" else "operator"
+                        body["_terminal_permissions"] = {"merge": role == "admin" or "cards:merge" in self.server.brain_tokens[worker].get("scopes", []),
+                                                         "deploy": role == "admin" or "runs:deploy" in self.server.brain_tokens[worker].get("scopes", [])}
+                        return self._reply(200, board.create_card(body))
+                    if len(route) == 2:
+                        return self._reply(200, board.update_card(route[1], body))
+                    if len(route) == 3 and route[2] == "move":
+                        return self._reply(200, board.move_card(route[1], body))
+                if method == "GET" and len(route) == 2:
+                    card = board.card(route[1])
+                    if role == "brain":
+                        self._brain_scope(worker, "runs:read", card["project"])
+                    return self._reply(200, card)
+            if route[:1] == ["nodes"]:
+                if role == "brain":
+                    self._brain_scope(worker, "nodes:manage")
+                actor = "brain:" + worker if role == "brain" else "operator"
+                if method == "GET" and len(route) == 1:
+                    nodes = c.nodes()
+                    if role == "brain":
+                        allowed = self.server.brain_tokens[worker].get("projects", [])
+                        nodes["nodes"] = [n for n in nodes["nodes"] if set(n["projects"]) <= set(allowed)]
+                    return self._reply(200, nodes)
+                if method == "POST":
+                    body = self._body()
+                    if len(route) == 1:
+                        if role == "brain":
+                            for project in body.get("projects", []):
+                                self._brain_scope(worker, "nodes:manage", project)
+                        return self._reply(200, c.enroll_node(body, actor))
+                    if len(route) == 2:
+                        if role == "brain":
+                            self._brain_node(worker, route[1])
+                        return self._reply(200, c.set_node(route[1], body, actor))
+                if method == "DELETE" and len(route) == 2:
+                    if role == "brain":
+                        self._brain_node(worker, route[1])
+                    return self._reply(200, c.deregister_node(route[1], actor))
+            if route == ["usage"] and method == "GET":
+                if role == "brain":
+                    self._brain_scope(worker, "usage:read")
+                return self._reply(200, c.usage(self.server.brain_tokens[worker].get("projects", []) if role == "brain" else None))
+            if method == "GET":
+                if role == "brain":
+                    if len(route) >= 2 and route[0] == "runs":
+                        run = c.get_run(route[1])
+                        self._brain_scope(worker, "runs:read", run["project"])
+                    elif route == ["events"]:
+                        raise PermissionError("Use scoped run details for events")
+                    else:
+                        self._brain_scope(worker, "runs:read")
+                if route == ["snapshot"]:
+                    snapshot = c.snapshot()
+                    if role == "brain":
+                        projects = self.server.brain_tokens[worker].get("projects", [])
+                        snapshot["runs"] = [r for r in snapshot["runs"] if r["project"] in projects]
+                        snapshot["projects"] = [p for p in snapshot["projects"] if p["id"] in projects]
+                        snapshot["workers"] = [{**w, "projects": [p for p in w["projects"] if p in projects]}
+                                               for w in snapshot["workers"] if set(w["projects"]) & set(projects)]
+                    return self._reply(200, snapshot)
+                if len(route) == 2 and route[0] == "runs":
+                    return self._reply(200, c.get_run(route[1]))
+                if route == ["events"]:
+                    query = parse_qs(parsed.query)
+                    return self._reply(200, c.events(int(query.get("after", ["0"])[0]), query.get("run_id", [None])[0]))
+            if method == "POST":
+                body = self._body()
+                if route == ["runs"]:
+                    if role == "brain":
+                        self._brain_scope(worker, "runs:create", body.get("project"))
+                        if c.project(body.get("project")).get("auto_deploy"):
+                            self._brain_scope(worker, "runs:deploy", body.get("project"))
+                        body["source"] = "brain:" + worker
+                    return self._reply(200, c.submit(body))
+                if route == ["control"]:
+                    if role != "admin":
+                        raise PermissionError("Controller credential required")
+                    return self._reply(200, c.control(body))
+                if len(route) == 3 and route[0] == "runs":
+                    if route[2] == "retry":
+                        if role != "admin":
+                            raise PermissionError("Administrator credential required for explicit retry")
+                        return self._reply(200, c.retry(route[1], body))
+                    if route[2] == "messages":
+                        if role == "brain":
+                            self._brain_scope(worker, "runs:message", c.get_run(route[1])["project"])
+                        return self._reply(200, c.message(route[1], body))
+                    if route[2] == "cancel":
+                        if role != "admin":
+                            raise PermissionError("Controller credential required")
+                        return self._reply(200, c.cancel(route[1]))
+            return self._reply(404, {"error": "Unknown route"})
+        except AuthRateLimited as exc:
+            return self._reply(429, {"error": str(exc)}, headers={"Retry-After": "60"})
+        except AuthError as exc:
+            return self._reply(400, {"error": str(exc)})
+        except PermissionError as exc:
+            return self._reply(403, {"error": str(exc)})
+        except Conflict as exc:
+            return self._reply(409, {"error": str(exc)})
+        except KeyError:
+            return self._reply(404, {"error": "Not found"})
+        except (ValueError, TypeError, OverflowError) as exc:
+            return self._reply(400, {"error": str(exc)[:300]})
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception:
+            return self._reply(500, {"error": "Internal controller error; inspect private service diagnostics"})
+
+
+def serve(config: dict):
+    c = Controller(config)
+    server = Server((config.get("host", "127.0.0.1"), int(config.get("port", 8787))), c)
+    servers = [server]
+    if config.get("worker_listener"):
+        listener = config["worker_listener"]
+        private = Server((listener["host"], int(listener["port"])), c)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(listener["cert_file"], listener["key_file"])
+        private.socket = context.wrap_socket(private.socket, server_side=True)
+        servers.append(private)
+    stopped = threading.Event()
+    clock_failed = threading.Event()
+    def shutdown(*_):
+        stopped.set()
+        for item in servers:
+            threading.Thread(target=item.shutdown, daemon=True).start()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, shutdown)
+    def clock():
+        while not stopped.wait(2):
+            try:
+                c.tick()
+                get_board(c).tick()
+            except Exception:
+                # Exit rather than keep accepting work without durable recovery checks.
+                clock_failed.set()
+                shutdown()
+                return
+    threading.Thread(target=clock, daemon=True).start()
+    for extra in servers[1:]:
+        threading.Thread(target=extra.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True).start()
+    print(f"Swarm Hub controller listening on {server.server_address[0]}:{server.server_address[1]}", flush=True)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    finally:
+        stopped.set()
+        for item in servers:
+            item.server_close()
+        c.store.close()
+    if clock_failed.is_set():
+        raise RuntimeError("Controller recovery clock failed; supervisor must restart it")

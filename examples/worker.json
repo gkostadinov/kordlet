@@ -1,0 +1,34 @@
+{
+  "id": "ubuntu-worker",
+  "machine": "ubuntu-vm",
+  "controller": "http://127.0.0.1:8787",
+  "token_file": "keys/ubuntu-worker.key",
+  "state_dir": "worker-state",
+  "poll_s": 3,
+  "capacity": 1,
+  "harnesses": {
+    "codex": {
+      "binary": "/home/your-user/.local/bin/codex"
+    },
+    "claude": {
+      "binary": "/absolute/path/to/claude"
+    }
+  },
+  "projects": {
+    "demo": {
+      "root": "/absolute/path/to/enrolled/git/repository",
+      "test_commands": [
+        [
+          "@python",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests"
+        ]
+      ],
+      "deploy_commands": [],
+      "auto_deploy": false
+    }
+  }
+}
