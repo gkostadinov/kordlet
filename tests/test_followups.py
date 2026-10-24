@@ -258,13 +258,79 @@ class FollowupTests(unittest.TestCase):
             self.assertEqual(self.c._workspace(implementation, child)["integration"]["head"], "b" * 40)
 
     def merged_parent_fixture(self):
+        from swarmhub.board import get_board
         run, _ = self.verified()
         parent = self.enroll_publisher(run)
-        parent["completion"] = {"action": "verify", "head": "b" * 40}
-        parent["publication"] = {"status": "merged", "target_branch": "release", "source_head": "b" * 40,
-            "integrated_head": "d" * 40, "run_id": "run-prior-merge", "pr_url": "https://github.com/owner/repo/pull/1"}
-        self.c.store.put("runs", parent)
-        return parent
+        with patch("swarmhub.github_api.GitHubAPI._read", side_effect=self.remote_metadata):
+            action = self.action(parent, kind="merge", text="merge", key="initial-completed-merge")["message"]["action"]
+            child = self.c.store.get("runs", action["run_id"])
+            impl = self.c.claim("worker")["job"]
+            self.finish(impl, {"ok": True, "summary": "Integrated", "data": {"git": self.git(impl, "d" * 40)}})
+            test = self.c.claim("worker")["job"]
+            self.finish(test, {"ok": True, "summary": "Checked", "data": {"git": self.git(test, "d" * 40),
+                "commands": [{"argv": self.project["test_commands"][0], "returncode": 0}]}})
+            review = self.c.claim("worker")["job"]
+            self.finish(review, {"ok": True, "summary": '{"approved":true,"summary":"Reviewed"}',
+                "data": {"git": {"base_commit": "c" * 40, "head": "d" * 40}}})
+            get_board(self.c).tick(); merge = self.c.claim("worker")["job"]
+            self.finish(merge, {"ok": True, "summary": "GitHub verified actual publication", "data": {
+                "git": {"base_commit": "c" * 40, "head": "d" * 40},
+                "commands": [{"argv": ["@adapter:github-merge"], "returncode": 0}],
+                "merge": {"merged": True, "head": "d" * 40, "target_branch": "release", "pr_number": 1,
+                    "pr_url": "https://github.com/owner/repo/pull/1", "verified_via": "github_api", "merge_commit": "8" * 40, "tree": "9" * 40}}})
+        self.c.get_run(parent["id"])
+        return self.c.store.get("runs", parent["id"])
+
+    def own_merged_fixture(self):
+        parent = self.merged_parent_fixture()
+        return self.c.store.get("runs", parent["publication"]["run_id"])
+
+    def test_own_actual_merge_same_source_and_target_is_not_offered_or_prepared_again(self):
+        from swarmhub.publication import prepare_merge_followup
+        parent = self.own_merged_fixture()
+        runs = len(self.c.store.all("runs"))
+        action = self.c.get_run(parent["id"])["followup_actions"]["merge"]
+        self.assertFalse(action["available"])
+        self.assertIn("already merged", action["reason"])
+        with patch("swarmhub.github_api.GitHubAPI._read", side_effect=AssertionError("duplicate merge must not query or write GitHub")):
+            with self.assertRaisesRegex(ValueError, "already merged"):
+                prepare_merge_followup(self.c, parent, {"kind": "merge", "text": "merge"}, self.owner)
+            response = self.action(parent, kind="merge", text="merge", key="duplicate-own")
+        self.assertEqual(response["message"]["action"]["status"], "blocked")
+        self.assertEqual(len(self.c.store.all("runs")), runs)
+
+    def test_verified_only_source_still_offers_merge(self):
+        from swarmhub.publication import merge_readiness
+        run, _ = self.verified(); parent = self.enroll_publisher(run)
+        self.assertTrue(merge_readiness(self.c, parent)["available"])
+
+    def test_previously_merged_source_can_target_a_different_enrolled_branch(self):
+        from swarmhub.publication import merge_readiness, prepare_merge_followup
+        parent = self.own_merged_fixture()
+        self.project["merge_branches"].append("preview")
+        self.project["source_sync"]["branches"].append("preview")
+        worker = self.c.store.get("workers", "worker"); worker["publication_scopes"][0]["branches"].append("preview")
+        self.c.store.put("workers", worker)
+        parent["target_branch"] = "preview"; self.c.store.put("runs", parent)
+        ready = merge_readiness(self.c, parent)
+        self.assertTrue(ready["available"])
+        with patch("swarmhub.github_api.GitHubAPI._read", return_value={"name": "preview", "commit": {"sha": "e" * 40}}):
+            prepared = prepare_merge_followup(self.c, parent, {"kind": "merge", "text": "merge"}, self.owner)
+        self.assertEqual(prepared["target_branch"], "preview")
+        self.assertEqual(parent["completion"]["target_branch"], "release")
+
+    def test_tampered_actual_merge_receipt_fails_closed_without_already_merged_claim(self):
+        from swarmhub.publication import merge_readiness
+        parent = self.own_merged_fixture()
+        merge = self.c.store.get("jobs", parent["merge_job_id"])
+        original = deepcopy(merge)
+        for changes in ({"head": "f" * 40}, {"merged": False}, {"verified_via": "model"}, {"pr_url": "https://github.com/other/repo/pull/1"}):
+            merge = deepcopy(original); merge["result"]["data"]["merge"].update(changes); self.c.store.put("jobs", merge)
+            with self.subTest(changes=changes):
+                ready = merge_readiness(self.c, parent)
+                self.assertFalse(ready["available"])
+                self.assertIn("could not be verified", ready["reason"])
+                self.assertNotIn("already merged", ready["reason"])
 
     def test_new_task_from_merged_parent_skips_delta_only_after_current_target_ancestry_confirmation(self):
         parent = self.merged_parent_fixture()

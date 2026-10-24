@@ -5,6 +5,10 @@ export function recoveryLabel(recovery?: RecoveryInfo): string | null {
   const labels: Record<string, string> = { queued: "Recovery queued", running: "Recovery in progress", waiting: "Recovery waiting", recovered: "Recovery completed", needs_owner: "Needs your attention" };
   return Object.hasOwn(labels, recovery.status) ? labels[recovery.status] : null;
 }
+export function visibleRecovery(value?: { status?: string; kind?: string; origin?: { source?: string }; recovery?: RecoveryInfo }, recovery = value?.recovery): RecoveryInfo | undefined {
+  const history = value?.kind === "session_history" || value?.origin?.source === "session_history";
+  return !history && value?.status === "completed" && recovery?.status === "recovered" ? undefined : recovery;
+}
 export function recoveryActive(recovery?: RecoveryInfo): boolean {
   return !!recovery && ["queued", "running", "waiting"].includes(recovery.status);
 }

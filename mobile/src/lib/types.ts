@@ -73,6 +73,7 @@ export interface ProjectPreview {
   reason?: string;
 }
 export interface Run {
+  verified_commit?: string;
   ci_recovery?: CIRecoveryInfo;
   task_deleted?: boolean;
   restore_paused?: boolean;

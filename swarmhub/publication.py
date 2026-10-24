@@ -112,12 +112,19 @@ def _existing(c, parent, target, head, request=None):
                  and run.get("status") not in {"failed", "blocked", "cancelled"}), None)
 
 
-def merge_readiness(c, parent):
-    from .followups import verified_source
+def merge_readiness(c, parent, *, allow_existing=False):
+    from .followups import verified_source, merged_publication
     source = verified_source(c, parent)
     project = c.project(parent["project"])
     target = parent.get("target_branch") or project.get("default_target_branch")
     result = {"available": False, "source_head": source["head"], "target_branch": target}
+    try:
+        published = merged_publication(c, parent, source, target)
+    except (ValueError, TypeError, KeyError, OSError):
+        return {**result, "reason": "Recorded publication could not be verified; reconcile it before another merge"}
+    if published and not allow_existing:
+        return {**result, "reason": "This exact verified result is already merged into " + target,
+                "already_merged": True, "publication": published}
     if (project.get("merge_enabled") is not True or project.get("merge_policy") not in {"pull_request", "protected_pr"}
             or project.get("merge_commands") != [["@adapter:github-merge"]]):
         return {**result, "reason": "Verified only; enable Merge into task branch in project settings to publish results"}
@@ -142,8 +149,8 @@ def prepare_merge_followup(c, parent, request, context):
     """Read remote metadata outside SQLite transactions; it grants no authority."""
     if context.get("merge") is not True:
         raise PermissionError("Merge authority is required")
-    from .followups import verified_source
-    readiness = merge_readiness(c, parent)
+    from .followups import verified_source, merged_publication
+    readiness = merge_readiness(c, parent, allow_existing=request.get("kind") == "task")
     if not readiness["available"]:
         raise ValueError(readiness["reason"])
     source = verified_source(c, parent, verify_bytes=True)
@@ -157,12 +164,8 @@ def prepare_merge_followup(c, parent, request, context):
     head = branch.get("commit", {}).get("sha") if isinstance(branch, dict) else None
     if not isinstance(head, str) or not re.fullmatch(r"[a-f0-9]{40}", head) or branch.get("name") != target:
         raise ValueError("The current destination revision could not be verified")
-    publication = parent.get("publication", {})
-    integrated = (publication.get("integrated_head") if publication.get("status") == "merged"
-                  and publication.get("source_head") == source["head"] and publication.get("target_branch") == target else None)
-    if (integrated is None and parent.get("completion", {}).get("action") in {"merge", "deploy"}
-            and parent["completion"].get("head") == source["head"] and parent["completion"].get("target_branch") == target):
-        integrated = source["head"]
+    published = merged_publication(c, parent, source, target)
+    integrated = published["head"] if published else None
     already_present = False
     if isinstance(integrated, str) and re.fullmatch(r"[a-f0-9]{40}", integrated):
         comparison = github._read("/compare/" + integrated + "..." + head)
@@ -177,7 +180,7 @@ def start_merge_followup(c, parent, request, context):
     from .followups import verified_source, create_child
     if context.get("merge") is not True:
         raise PermissionError("Merge authority is required")
-    ready = merge_readiness(c, parent)
+    ready = merge_readiness(c, parent, allow_existing=request.get("kind") == "task")
     if not ready["available"]:
         raise ValueError(ready["reason"])
     source = verified_source(c, parent, verify_bytes=True)

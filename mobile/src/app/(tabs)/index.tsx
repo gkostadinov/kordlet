@@ -30,6 +30,7 @@ import { ExternalSession } from "../../components/ExternalSession";
 import { HistorySession } from "../../components/HistorySession";
 import { RetryAction } from "../../components/RetryAction";
 import { RecoveryStatus } from "../../components/RecoveryStatus";
+import { visibleRecovery } from "../../lib/recovery";
 import { CIRecoveryStatus } from "../../components/CIRecoveryStatus";
 import { useSession } from "../../lib/session";
 import { useResource } from "../../lib/useResource";
@@ -508,7 +509,7 @@ export default function BoardScreen() {
                 {card.completion_action === "verify" ? "Verification only" : card.target_branch ?? "Target pending"}
               </Text>
             </View>}
-            {!card.managed_externally && <RecoveryStatus recovery={card.recovery} runId={card.run_id} refresh={board.refresh} compact />}
+            {!card.managed_externally && <RecoveryStatus recovery={visibleRecovery(card)} runId={card.run_id} refresh={board.refresh} compact />}
             {!card.managed_externally && !card.deleted_at && !card.restore_paused && <CIRecoveryStatus recovery={card.ci_recovery} runId={card.run_id} compact />}
             <RetryAction recovery={card.recovery} runId={card.run_id} retry={['failed','blocked'].includes(card.status) ? card.retry : undefined} refresh={board.refresh} />
           </Pressable>

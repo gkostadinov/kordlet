@@ -4,10 +4,14 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import json
+import time
 
 from .config import identifier
 from .github_api import branch_name
 from .store import now, uid
+
+BRAINSTORM_WAIT_SECONDS = 15 * 60
+BRAINSTORM_RETRY_BACKOFF = 15
 
 
 def _text(value, name, maximum, *, empty=False):
@@ -137,7 +141,9 @@ class BrainstormManager:
         result.update(lane="brainstorm", type="brainstorm", draft_id=draft["id"],
                       can_commit=self._ready_reason(draft) is None, commit_blocked_reason=self._ready_reason(draft))
         job = self.c.store.get("jobs", draft.get("active_job_id") or "")
-        if job: result["active_job"] = {key: job.get(key) for key in ("id", "status", "worker_id", "machine", "harness", "attempt", "started_at")}
+        if job:
+            result["active_job"] = {key: job.get(key) for key in ("id", "status", "worker_id", "machine", "harness", "attempt", "started_at", "recovery_not_before", "brainstorm_wait_deadline", "brainstorm_retry_reason")}
+            result["active_job"]["max_attempts"] = min(3, job["max_attempts"])
         result["session_continuity"] = "Durable main-brain conversation; individual provider sessions are recorded per round"
         result.setdefault("ci_autofix", self.c.project(draft["project"]).get("ci_autofix", True))
         return result
@@ -209,7 +215,8 @@ class BrainstormManager:
         run.update(status="brainstorming", summary="Main brain is preparing the next planning round", updated_at=now())
         self.c.store.put("runs", run)
         job = self.c._job(run, "brainstorm", prompt, harness=draft["brain_harness"])
-        job.update(brainstorm_id=draft["id"], brainstorm_revision=draft["revision"])
+        job.update(brainstorm_id=draft["id"], brainstorm_revision=draft["revision"],
+                   brainstorm_wait_deadline=time.time() + BRAINSTORM_WAIT_SECONDS)
         if draft.get("brain_worker_id"): job["brainstorm_preferred_worker"] = draft["brain_worker_id"]
         self.c.store.put("jobs", job)
         draft.update(active_job_id=job["id"], status="thinking")
@@ -336,7 +343,9 @@ class BrainstormManager:
 
     def failure(self, run, job):
         draft = self._raw(run["brainstorm_id"])
-        if draft.get("active_job_id") != job["id"]: return
+        if (draft.get("active_job_id") != job["id"] or draft["revision"] != job.get("brainstorm_revision")
+                or run.get("status") == "cancelled" or draft.get("status") == "committed"): return
+        if self._retry_infrastructure(run, job, draft): return
         draft.update(active_job_id=None, status="blocked", revision=draft["revision"] + 1)
         draft.pop("brain_worker_id", None)
         from .adapters import redact
@@ -344,6 +353,37 @@ class BrainstormManager:
         draft["messages"].append({"id": uid("message"), "role": "assistant", "text": summary, "status": "failed", "created_at": now()})
         self._put(draft)
         run.update(status="blocked", summary=summary, updated_at=now()); self.c.store.put("runs", run)
+
+    def _retry_infrastructure(self, run, job, draft):
+        """Repeat only an unchanged read-only round with the chosen provider."""
+        from .recovery import classify_failure
+        policy = self.c.project(run["project"]).get("recovery", {})
+        if isinstance(policy, dict) and policy.get("enabled") is False: return False
+        if (job.get("stage") != "brainstorm" or run.get("kind") != "brainstorm"
+                or job.get("run_id") != run["id"] or job.get("project") != draft["project"]
+                or job.get("brainstorm_revision") != draft["revision"]
+                or job.get("harness") != draft["brain_harness"]
+                or job.get("attempt", 0) >= min(3, job.get("max_attempts", 1))
+                or job.get("brainstorm_wait_deadline", 0) <= time.time()
+                or self.c._work_block_reason(run)):
+            return False
+        classification = classify_failure(job)
+        safe = {"authentication", "quota", "model", "network", "runtime", "sandbox", "lease"}
+        typed = classification.get("failure_kind") in safe
+        timeout = job.get("result", {}).get("error") == "timeout" and classification.get("reason") == "timeout"
+        if classification.get("category") != "infrastructure" or not (typed or timeout): return False
+        self.c._retry(run, job, "brainstorm_infrastructure", preserve_harness=True)
+        if job.get("status") != "queued": return False
+        job["recovery_not_before"] = time.time() + BRAINSTORM_RETRY_BACKOFF
+        job["brainstorm_retry_reason"] = classification["reason"]
+        job.pop("brainstorm_preferred_worker", None)
+        self.c.store.put("jobs", job)
+        run.update(status="brainstorming", summary="The selected main brain is temporarily unavailable; retrying the same planning round on an eligible machine", updated_at=now())
+        self.c.store.put("runs", run)
+        self.c.store.event("brainstorm.retry_queued", {"draft_id": draft["id"], "job_id": job["id"], "harness": draft["brain_harness"],
+            "attempt": job["attempt"], "limit": min(3, job["max_attempts"]), "not_before": job["recovery_not_before"],
+            "deadline": job["brainstorm_wait_deadline"], "reason": classification["reason"]}, run["id"])
+        return True
 
     def commit(self, draft_id, body, action_context=None):
         if not isinstance(body, dict) or set(body) != {"revision", "idempotency_key"}: raise ValueError("Commit requires revision and idempotency_key")

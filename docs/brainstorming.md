@@ -31,6 +31,15 @@ does not claim that every round resumes the same provider process or session.
 The controller supplies bounded recent context, current questions, answers and
 plan to each round. A waiting worker or failed round stays visible.
 
+Known infrastructure failures can retry that same read-only round on an
+eligible machine using the selected harness. Questions, answers, the prompt and
+draft revision stay unchanged. Retries respect the project recovery switch and
+attempt limit, capped at three attempts, with a 15-second backoff and a
+15-minute worker wait budget. Invalid output, changed source or missing
+authority stops the round for attention. Expired leases reject late results;
+the retry history remains recorded. Recovery never commits a draft or starts
+implementation.
+
 Only **Add N tasks to To do** creates executable cards. The owner must use this
 action explicitly after required answers and a valid saved plan are ready and
 the current brain round has finished. One atomic commit creates the whole set

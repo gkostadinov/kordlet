@@ -20,6 +20,7 @@ import { ExternalSession } from "../../components/ExternalSession";
 import { HistorySession } from "../../components/HistorySession";
 import { RetryAction } from "../../components/RetryAction";
 import { RecoveryStatus } from "../../components/RecoveryStatus";
+import { visibleRecovery } from "../../lib/recovery";
 import { CIRecoveryStatus } from "../../components/CIRecoveryStatus";
 import { PublicationEvidence } from "../../components/PublicationEvidence";
 import { PlanView } from "../../components/PlanView";
@@ -169,7 +170,7 @@ export default function CardScreen() {
           {card.deletion?.status === "cancellation_requested" && <Note>Cancellation requested. The previous worker has not yet acknowledged stopping.</Note>}
           {card.status === "waiting_dependencies" && <Note>{card.dependency_blocked_reason || card.transition_blocked?.plan || "A prerequisite card must finish before this card can start."}</Note>}
           {!!card.depends_on_cards?.length && <><SectionTitle>Prerequisite cards</SectionTitle>{card.depends_on_cards.map((dependency, index) => <Button key={dependency} title={`Open prerequisite ${index + 1}`} variant="quiet" onPress={() => router.push({ pathname: "/card/[id]", params: { id: dependency } })} />)}</>}
-          {!external && <RecoveryStatus recovery={recovery} runId={runId} refresh={() => Promise.all([resource.refresh(), run.refresh()])} onHistory={runId ? () => router.push({ pathname: "/run/[id]", params: { id: runId, view: "details" } }) : undefined} />}
+          {!external && <RecoveryStatus recovery={visibleRecovery(card, recovery)} runId={runId} refresh={() => Promise.all([resource.refresh(), run.refresh()])} onHistory={runId ? () => router.push({ pathname: "/run/[id]", params: { id: runId, view: "details" } }) : undefined} />}
           {!external && !card.deleted_at && !card.restore_paused && <CIRecoveryStatus recovery={card.ci_recovery ?? run.data?.ci_recovery} runId={runId} onActivity={runId ? () => router.push({ pathname: "/run/[id]", params: { id: runId, view: "details" } }) : undefined} />}
           <RetryAction recovery={recovery} runId={runId} retry={card.retry ?? run.data?.retry} refresh={resource.refresh} />
           {!external && <PublicationEvidence receipt={card.publication} />}

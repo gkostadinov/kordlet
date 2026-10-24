@@ -57,6 +57,13 @@ function completionText(value) {
   if (receipt?.action === 'deploy') return 'Deployed';
   return 'Completed';
 }
+function hasPublishedTarget(run, target) {
+  const source = run.followup_actions?.merge?.source_head || run.verified_commit;
+  if (!target || !/^[a-f0-9]{40}$/.test(source || '')) return false;
+  const receipt = run.completion, publication = run.publication;
+  return !!(publication?.status === 'merged' && publication.target_branch === target && [publication.source_head, publication.integrated_head].includes(source)
+    || ['merge','deploy'].includes(receipt?.action) && receipt.head === source && receipt.target_branch === target);
+}
 function followupKind(run = state.detail) {
   const kind = state.messageModes.get(run?.id);
   return kind === 'task' ? 'task' : isHistory(run) ? 'question' : 'auto';
@@ -282,6 +289,10 @@ async function requestRetry(runId, job) {
 function recoveryLabel(recovery) {
   const labels = {queued:'Recovery queued',running:'Recovery in progress',waiting:'Recovery waiting',recovered:'Recovery completed',needs_owner:'Needs your attention'};
   return recovery && Object.hasOwn(labels, recovery.status) ? labels[recovery.status] : null;
+}
+function visibleRecovery(value, recovery = value?.recovery) {
+  const history = value?.kind === 'session_history' || value?.origin?.source === 'session_history';
+  return !history && value?.status === 'completed' && recovery?.status === 'recovered' ? null : recovery;
 }
 function recoveryActive(recovery) { return !!recovery && ['queued','running','waiting'].includes(recovery.status); }
 function recoveryAttempts(recovery) {
@@ -607,15 +618,18 @@ function renderCompletion(run) {
   box.hidden = isHistory(run) || run.status !== 'completed' || !['verify','merge','deploy'].includes(receipt?.action);
   if (box.hidden) return;
   const target = state.card?.run_id === run.id ? state.card.target_branch : run.target_branch || run.followup_actions?.merge?.target_branch;
+  const mergeTarget = run.followup_actions?.merge?.target_branch || target;
   if (!changed('completion-receipt', [run.id, receipt, run.publication, target, run.followup_actions?.merge])) return;
   const title = el('strong', 'completion-title', completionText(run)), facts = el('div', 'completion-facts');
   if (/^[a-f0-9]{40}$/.test(receipt.head || '')) facts.append(el('span', '', 'Verified source ' + receipt.head.slice(0, 8)));
   if (run.publication?.status === 'merged' && run.publication.integrated_head !== receipt.head && /^[a-f0-9]{40}$/.test(run.publication.integrated_head || '')) facts.append(el('span', '', 'Integrated source ' + run.publication.integrated_head.slice(0, 8)));
   if (target) facts.append(el('span', '', 'Target branch: ' + target));
+  if (run.followup_actions?.merge?.available === true && mergeTarget && mergeTarget !== target) facts.append(el('span', '', 'Merge destination: ' + mergeTarget));
   box.replaceChildren(title, facts);
-  if (run.publication?.status === 'merged') {
-    if (/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(run.publication.run_id || '')) { const link = el('a', 'button quiet', 'View merge result'); link.href = '#run/' + encodeURIComponent(run.publication.run_id); box.append(link); }
-  } else if (run.followup_actions?.merge?.available === true) {
+  if (run.publication?.status === 'merged' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(run.publication.run_id || '')) {
+    const link = el('a', 'button quiet', 'View merge result'); link.href = '#run/' + encodeURIComponent(run.publication.run_id); box.append(link);
+  }
+  if (!hasPublishedTarget(run, mergeTarget) && run.followup_actions?.merge?.available === true) {
     const merge = el('button', 'button quiet', 'Merge verified result'); merge.type = 'button'; merge.dataset.mergeFollowup = 'true';
     merge.addEventListener('click', () => sendMessage('merge results', false, 'merge')); box.append(merge);
   }
@@ -1037,7 +1051,8 @@ function renderDetail() {
   $('copy-run-id').textContent = run.id;
   $('run-overview').hidden = history;
   const candidate = retryCandidate(run), info = run.retry || (candidate ? { available:true, job_id:candidate.id, stage:candidate.stage } : null);
-  if (changed('run-recovery', [run.id, run.recovery, history])) $('run-recovery').replaceChildren(recoveryStatus(run.recovery, run.id, false, !history)); $('run-recovery').hidden = !!state.card || !recoveryLabel(run.recovery);
+  const recovery = visibleRecovery(run);
+  if (changed('run-recovery', [run.id, recovery, history])) $('run-recovery').replaceChildren(recoveryStatus(recovery, run.id, false, !history)); $('run-recovery').hidden = !!state.card || !recoveryLabel(recovery);
   $('run-retry').replaceChildren(retryControl(run.id, info, candidate, run.recovery)); $('run-retry').hidden = !!state.card || (!candidate && (!['failed','blocked'].includes(run.status) || !(info?.reason || info?.blocked_reason)));
   $('chat-controls').hidden = !!run.deleted_at || !!state.card?.deleted_at || !!state.card?.restore_paused;
   $('run-summary').hidden = history || !run.summary || (run.messages || []).some((item) => item.role !== 'user' && messageText(item) === run.summary);
@@ -1309,7 +1324,7 @@ function renderBoard() {
       metadata.append(agent);
       metadata.append(el('span', 'card-mode', isBrainstorm(card) ? 'Draft' : isHistory(card) ? 'Session history' : card.managed_externally ? 'External session' : card.autopilot ? 'Auto' : 'Manual'));
       article.append(open, metadata);
-      if (!card.managed_externally && !card.restore_paused && recoveryLabel(card.recovery)) article.append(recoveryStatus(card.recovery, card.run_id, true));
+      if (!card.managed_externally && !card.restore_paused && recoveryLabel(visibleRecovery(card))) article.append(recoveryStatus(card.recovery, card.run_id, true));
       const machine = card.origin?.machine || (card.assignee?.worker_id ? state.snapshot?.workers?.find((worker) => worker.id === card.assignee.worker_id)?.machine || card.assignee.worker_id : null);
       if (machine) article.append(el('p', 'card-machine', machine));
       if (card.target_branch) { const branch = el('p', 'card-branch'); branch.append(icon('branch'), document.createTextNode(card.target_branch)); article.append(branch); }
@@ -1390,7 +1405,7 @@ function renderCardContext() {
   const card = state.card; if (!card) return;
   syncProjectContext(card.project);
   const ci=card.deleted_at||card.restore_paused?null:card.ci_recovery || (state.detail?.id===card.run_id?state.detail.ci_recovery:null);if(changed('card-ci-recovery',[card.id,ci]))$('card-ci-recovery').replaceChildren(ciRecoveryStatus(ci,card.run_id));$('card-ci-recovery').hidden=!ciRecoveryLabel(ci);
-  const recovery = card.deleted_at||card.restore_paused?null:card.recovery || (state.detail?.id === card.run_id ? state.detail.recovery : null);
+  const recovery = card.deleted_at||card.restore_paused?null:visibleRecovery(card, card.recovery || (state.detail?.id === card.run_id ? state.detail.recovery : null));
   if (changed('card-recovery', [card.id, card.run_id, recovery, card.managed_externally])) $('card-recovery').replaceChildren(!card.managed_externally ? recoveryStatus(recovery, card.run_id) : document.createTextNode('')); $('card-recovery').hidden = !!card.managed_externally || !recoveryLabel(recovery);
   $('card-retry').replaceChildren(['failed','blocked'].includes(card.status) ? retryControl(card.run_id, card.retry, null, recovery) : document.createTextNode(''));
   $('card-context').hidden = false; $('page-title').textContent = card.title; $('page-title').title = card.title;
@@ -2095,6 +2110,7 @@ $('project-publication').addEventListener('change', renderPublicationNote);
 for (const id of ['project-name', 'project-check']) $(id).addEventListener('input', () => { $(id).dataset.edited = 'true'; });
 $('project-form').addEventListener('submit', saveProject);
 for (const [id, label] of lanes) { const option = el('option', '', label); option.value = id; $('board-lane').append(option); }
+$('board-lane').value = state.boardLane;
 $('board-search').addEventListener('input', () => searchBoard());
 $('clear-board-search').addEventListener('click', () => { $('board-search').value = ''; searchBoard(true); $('board-search').focus(); });
 $('browse-completed-sessions').addEventListener('click', () => { state.boardHistoryOpen = true; state.boardLane = 'done'; $('board-lane').value = 'done'; changeBoardScope(true); });

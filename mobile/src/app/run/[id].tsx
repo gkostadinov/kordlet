@@ -30,7 +30,7 @@ import { ArtifactEvidence } from "../../components/ArtifactEvidence";
 import { SessionEvidence } from "../../components/SessionEvidence";
 import { HistorySession } from "../../components/HistorySession";
 import { Markdown, RawResponse } from "../../components/Markdown";
-import { recoveryActive, recoveryLabel } from "../../lib/recovery";
+import { recoveryActive, recoveryLabel, visibleRecovery } from "../../lib/recovery";
 import { RetryAction } from "../../components/RetryAction";
 import { RecoveryStatus } from "../../components/RecoveryStatus";
 import { CIRecoveryStatus } from "../../components/CIRecoveryStatus";
@@ -42,7 +42,7 @@ import { errorMessage } from "../../lib/security";
 import { relativeTime } from "../../lib/format";
 import type { FollowupKind, Job } from "../../lib/types";
 import { conversationMessages, followupState } from "../../lib/conversation";
-import { acceptFollowup, actionAvailable, beginFollowup, completionText, editFollowup, failFollowup, followupDraft, subscribeFollowup } from "../../lib/followups";
+import { acceptFollowup, actionAvailable, beginFollowup, completionText, editFollowup, failFollowup, followupDraft, subscribeFollowup, hasPublishedTarget } from "../../lib/followups";
 
 const stages = [
   ["plan", "Plan"],
@@ -185,6 +185,7 @@ export default function RunScreen() {
     data &&
     ["completed", "failed", "blocked", "cancelled"].includes(data.status) && !recoveryActive(data.recovery);
   const history = data?.kind === "session_history";
+  const mergeTarget = data?.followup_actions?.merge?.target_branch ?? data?.target_branch;
   const messages = data ? conversationMessages(data) : [];
   const answers = data?.jobs.filter((job) => job.stage === "answer") ?? [];
   return (
@@ -268,7 +269,7 @@ export default function RunScreen() {
               {!history && <Text selectable style={s.bodyMuted}>Target branch: {data.target_branch ?? data.followup_actions?.merge.target_branch ?? "Not selected"}</Text>}
               {!history && <PublicationEvidence receipt={data.publication} />}
               {!history && <PlanView value={data.plan} pending={["queued", "planning"].includes(data.status)} />}
-              <RecoveryStatus recovery={data.recovery} runId={data.id} refresh={refresh} allowRepair={!history} onHistory={() => { setTab("details"); scroll.current?.scrollTo({ y: 0, animated: true }); }} />
+              <RecoveryStatus recovery={visibleRecovery(data)} runId={data.id} refresh={refresh} allowRepair={!history} onHistory={() => { setTab("details"); scroll.current?.scrollTo({ y: 0, animated: true }); }} />
               {!history && !data.task_deleted && !data.restore_paused && <CIRecoveryStatus recovery={data.ci_recovery} runId={data.id} onActivity={() => { setTab("details"); scroll.current?.scrollTo({ y: 0, animated: true }); }} />}
               <RetryAction recovery={data.recovery} runId={data.id} retry={data.retry} refresh={refresh} />
               {history ? <HistorySession origin={data.origin} collapsible /> : <ScrollView
@@ -550,8 +551,9 @@ export default function RunScreen() {
               </View>
               <View style={[s.row, { flexWrap: "wrap" }]}>
                 <Button title="New task" variant="secondary" disabled={busy || !text.trim() || !actionAvailable(data.followup_actions?.task)} onPress={() => { void send(undefined, "task"); }} />
-                {actionAvailable(data.followup_actions?.merge) && <Button title="Merge verified result" variant="secondary" disabled={busy} onPress={() => { void send("Merge the verified result into its configured target branch.", "merge"); }} />}
+                {actionAvailable(data.followup_actions?.merge) && !hasPublishedTarget(data, mergeTarget) && <Button title="Merge verified result" variant="secondary" disabled={busy} onPress={() => { void send("Merge the verified result into its configured target branch.", "merge"); }} />}
               </View>
+              {actionAvailable(data.followup_actions?.merge) && mergeTarget && mergeTarget !== data.target_branch && <Text selectable style={s.tiny}>Merge destination: {mergeTarget}</Text>}
               {!actionAvailable(data.followup_actions?.task) && data.followup_actions?.task.reason && <Text style={s.tiny}>New task: {data.followup_actions.task.reason}</Text>}
               {!actionAvailable(data.followup_actions?.merge) && data.followup_actions?.merge.reason && <Text style={s.tiny}>Merge: {data.followup_actions.merge.reason}</Text>}
               <Text

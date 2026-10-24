@@ -398,6 +398,10 @@ class Controller(Management):
     def _eligible(self, job: dict, run: dict, workers: list[dict], jobs: list[dict]) -> list[dict]:
         if self._work_block_reason(run):
             return []
+        if job.get("stage") == "brainstorm":
+            if job.get("brainstorm_wait_deadline", float("inf")) <= time.time(): return []
+            policy = self.config.get("projects", {}).get(run["project"], {}).get("recovery", {})
+            if job.get("attempt", 0) and isinstance(policy, dict) and policy.get("enabled") is False: return []
         evidence = job.get("evidence_only") is True
         if evidence and (job["stage"] != "answer" or not job.get("evidence_context_sha256")):
             return []
@@ -777,6 +781,27 @@ class Controller(Management):
 
     def _recover(self):
         for job in self.store.all("jobs"):
+            if job.get("stage") == "brainstorm" and "brainstorm_wait_deadline" not in job:
+                from .brainstorm import BRAINSTORM_WAIT_SECONDS
+                try:
+                    created = datetime.fromisoformat(job["created_at"].replace("Z", "+00:00"))
+                    if created.tzinfo is None: raise ValueError("Brainstorm creation time is not scoped to UTC")
+                    job["brainstorm_wait_deadline"] = created.timestamp() + BRAINSTORM_WAIT_SECONDS
+                except (ValueError, TypeError, KeyError, OverflowError):
+                    job["brainstorm_wait_deadline"] = 0
+                self.store.put("jobs", job)
+            brain_policy = self.config.get("projects", {}).get(job.get("project"), {}).get("recovery", {})
+            brain_disabled = job.get("attempt", 0) and isinstance(brain_policy, dict) and brain_policy.get("enabled") is False
+            if (job.get("stage") == "brainstorm" and job["status"] == "queued"
+                    and (job.get("brainstorm_wait_deadline", float("inf")) <= time.time() or brain_disabled)):
+                job.update(status="blocked", completed_at=now(), result={"ok": False, "error": "brainstorm_wait_expired",
+                    "summary": ("Automatic main-brain retry is disabled for this project. Your questions, answers and plan are retained." if brain_disabled else
+                        "The selected main brain did not become available within the bounded wait. Your questions, answers and plan are retained."),
+                    "data": {"failure": {"category": "runtime", "reason": "worker_unavailable"}}})
+                self.store.put("jobs", job)
+                from .brainstorm import get_brainstorms
+                get_brainstorms(self).failure(self.store.get("runs", job["run_id"]), job)
+                continue
             if job["status"] == "running" and job.get("lease_until", 0) < time.time():
                 expired_worker = job.get("worker_id")
                 previous = job.get("result", {})
@@ -789,6 +814,7 @@ class Controller(Management):
                 if run.get("kind") == "brainstorm":
                     from .brainstorm import get_brainstorms
                     get_brainstorms(self).failure(run, job)
+                    self.store.event("job.lease_expired", {"job_id": job["id"], "worker_id": expired_worker}, run["id"])
                     continue
                 if self._recover_failure(run, job):
                     self.store.event("job.lease_expired", {"job_id": job["id"], "worker_id": expired_worker}, run["id"])
@@ -1202,6 +1228,10 @@ class Controller(Management):
                     self._publication_stop(run, job, "Publication stopped on the existing PR: " + result["summary"][:1000])
                 else:
                     self._failure(run, job)
+                    if job.get("stage") == "brainstorm" and job.get("status") == "queued" and completion_key:
+                        # The same old lease/body may be replayed after a lost
+                        # response; a different body remains fenced by _lease.
+                        self.store.set_setting(completion_key, {"accepted": True})
             if run.get("ci_recovery_root_run_id"):
                 from .ci_recovery import tick as ci_tick
                 ci_tick(self)
@@ -2043,7 +2073,7 @@ class Controller(Management):
                              "next_attempt": response["next_attempt"], "resumed_jobs": resumed, "actor": "operator"}, run_id)
             return response
 
-    def _retry(self, run: dict, job: dict, reason: str):
+    def _retry(self, run: dict, job: dict, reason: str, *, preserve_harness=False):
         blocked = self._work_block_reason(run)
         if blocked:
             job.update(status="blocked"); self.store.put("jobs", job)
@@ -2057,6 +2087,9 @@ class Controller(Management):
                     "session_id": prior_result.get("session_id"), "checkpoint": prior_result.get("data", {}).get("git", {}),
                     "result": prior_result}
         job.setdefault("attempt_history", []).append(previous)
+        # A new lease cannot inherit the previous attempt's completion identity.
+        # Otherwise identical failures on that lease look like HTTP replays.
+        job.pop("result_hash", None)
         if run.get("kind") == "session_history":
             from .session_history import refresh_question_reference
             refresh_question_reference(self, run, job)
@@ -2065,7 +2098,7 @@ class Controller(Management):
         permitted = project.get("allowed_harnesses", ["codex", "claude"])
         failover = project.get("failover_harnesses", permitted)
         allowed = [h for h in failover if h in permitted and h in {"codex", "claude"}]
-        if job.get("harness") and job["harness"] in allowed:
+        if not preserve_harness and job.get("harness") and job["harness"] in allowed:
             # Ignore capacity, but retain every enrollment, stage and machine
             # constraint while choosing a retry harness.
             matching = self._eligible({**job, "harness": None, "failed_workers": []}, run,

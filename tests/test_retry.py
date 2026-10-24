@@ -67,6 +67,21 @@ class RetryTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             self.c.retry(run["id"], {**body, "job_id": "different-job"})
 
+    def test_identical_failures_on_different_leases_are_not_http_replays(self):
+        run = self.c.submit({"project": "demo", "idea": "Read-only planner failover", "idempotency_key": "same-result"})
+        first = self.c.claim("worker")["job"]
+        result = {"ok": False, "summary": "Temporary network unavailable", "error": "network",
+                  "data": {"failure": {"category": "network", "reason": "transport_unavailable"}}}
+        self.c.complete("worker", {"job_id": first["id"], "lease_token": first["lease_token"], "result": result})
+        second = self.c.claim("worker")["job"]
+        self.assertEqual(second["attempt"], 2); self.assertNotEqual(second["lease_token"], first["lease_token"])
+        response = self.c.complete("worker", {"job_id": second["id"], "lease_token": second["lease_token"], "result": result})
+        self.assertFalse(response.get("idempotent", False))
+        self.assertEqual(self.c.store.get("jobs", second["id"])["status"], "failed")
+        self.assertEqual(self.c.store.get("runs", run["id"])["status"], "failed")
+        repeated = self.c.complete("worker", {"job_id": second["id"], "lease_token": second["lease_token"], "result": result})
+        self.assertTrue(repeated["idempotent"])
+
     def test_explicit_third_attempt_does_not_increase_automatic_budget(self):
         run, old = self.failed_test()
         with self.c.store.transaction():

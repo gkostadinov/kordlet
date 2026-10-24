@@ -1,10 +1,17 @@
-import type { FollowupAction, FollowupAvailability, FollowupKind, Message, PublicationReceipt } from "./types";
+import type { FollowupAction, FollowupAvailability, FollowupKind, Message, PublicationReceipt, Run } from "./types";
 
 export function completionText(receipt?: { action: string; target_branch?: string }, publication?: PublicationReceipt): string {
   if (publication?.status === "merged") return publication.target_branch ? `Merged into ${publication.target_branch}` : "Merged";
   return receipt?.action === "verify" ? "Verified only · not merged"
     : receipt?.action === "merge" ? receipt.target_branch ? `Merged into ${receipt.target_branch}` : "Merged"
     : receipt?.action === "deploy" ? "Deployed" : "Complete";
+}
+export function hasPublishedTarget(run: Pick<Run, "completion" | "publication" | "followup_actions" | "verified_commit">, target?: string | null): boolean {
+  const source = run.followup_actions?.merge?.source_head || run.verified_commit;
+  if (!target || !/^[a-f0-9]{40}$/.test(source || "")) return false;
+  const receipt = run.completion, publication = run.publication;
+  return !!(publication?.status === "merged" && publication.target_branch === target && [publication.source_head, publication.integrated_head].includes(source)
+    || ["merge", "deploy"].includes(receipt?.action ?? "") && receipt?.head === source && receipt?.target_branch === target);
 }
 export function actionTitle(action: FollowupAction): string {
   const kind = action.kind === "merge" ? "Merge request" : action.kind === "task" ? "New task" : "Follow-up";

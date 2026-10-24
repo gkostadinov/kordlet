@@ -89,6 +89,76 @@ def verified_source(c, parent, *, verify_bytes=False):
             "test_job_id": test["id"], "review_job_id": review["id"]}
 
 
+def merged_publication(c, parent, source, target):
+    """Return only a stored successful publication of this exact source/target.
+
+    A public overlay, a model summary or an arbitrary delegated run ID is not a
+    publication receipt. Same-target conflicting claims require reconciliation.
+    """
+    completion = parent.get("completion", {})
+    owner = None
+    if completion.get("action") in {"merge", "deploy"} and completion.get("target_branch") == target:
+        if completion.get("head") != source["head"]:
+            raise ValueError("Recorded completion differs from the verified source; reconcile publication")
+        if completion.get("via_run_id"):
+            from .ci_recovery import resolve_delegate
+            owner = resolve_delegate(c, parent)
+        else:
+            owner = parent
+    else:
+        publication = parent.get("publication", {})
+        if publication.get("status") == "merged" and publication.get("target_branch") == target:
+            if publication.get("source_head") != source["head"]:
+                raise ValueError("Recorded publication differs from the verified source; reconcile publication")
+            owner = c.store.get("runs", publication.get("run_id") or "")
+        else:
+            # A linked CI repair may finish the publication before a parent
+            # overlay has been refreshed. Resolve the same trusted lineage.
+            linked = [run for run in c.store.all("runs") if run.get("project") == parent["project"]
+                      and run.get("status") == "completed" and run.get("target_branch") == target
+                      and run.get("continuation", {}).get("source_run_id") == parent["id"]
+                      and run.get("continuation", {}).get("source_head") == source["head"]
+                      and run.get("completion", {}).get("action") in {"merge", "deploy"}]
+            if not linked: return None
+            owner = linked[-1]
+        continuation = (owner or {}).get("continuation", {})
+        if (not owner or owner.get("project") != parent["project"]
+                or continuation.get("source_run_id") != parent["id"] or continuation.get("source_head") != source["head"]
+                or continuation.get("source_base_commit") != source["base_commit"]):
+            raise ValueError("Recorded publication lacks its exact linked source proof")
+    if not owner or owner.get("project") != parent["project"] or owner.get("status") != "completed":
+        raise ValueError("Recorded publication has no completed verified source owner")
+    if owner.get("completion", {}).get("via_run_id"):
+        from .ci_recovery import resolve_delegate
+        owner = resolve_delegate(c, owner)
+    owner_completion = owner.get("completion", {})
+    if (owner_completion.get("action") not in {"merge", "deploy"} or owner_completion.get("target_branch") != target
+            or owner.get("target_branch") != target):
+        raise ValueError("Recorded publication destination changed")
+    owner_source = verified_source(c, owner)
+    job_id = owner_completion.get("merge_job_id") or owner.get("merge_job_id")
+    job = c.store.get("jobs", job_id or "")
+    result = (job or {}).get("result", {})
+    proof = result.get("data", {}).get("merge", {})
+    git = result.get("data", {}).get("git", {})
+    number = proof.get("pr_number")
+    repo = c.project(parent["project"]).get("github_repo", "")
+    if (not job or job.get("run_id") != owner["id"] or job.get("project") != parent["project"] or job.get("stage") != "merge"
+            or job.get("status") != "succeeded" or result.get("ok") is not True or proof.get("merged") is not True
+            or proof.get("head") != owner_source["head"] or owner_completion.get("head") != owner_source["head"]
+            or git.get("head") != owner_source["head"] or git.get("base_commit") != owner_source["base_commit"]
+            or proof.get("target_branch") != target or proof.get("verified_via") != "github_api"
+            or isinstance(number, bool) or not isinstance(number, int) or number <= 0
+            or proof.get("pr_url") != "https://github.com/" + repo + "/pull/" + str(number)):
+        raise ValueError("Recorded publication receipt could not be verified; inspect it before merging again")
+    commands = result.get("data", {}).get("commands")
+    if not isinstance(commands, list) or not commands or any(not isinstance(item, dict) or item.get("returncode") != 0
+            or item.get("error") not in (None, "") for item in commands):
+        raise ValueError("Recorded publication lacks successful trusted command evidence")
+    return {"run_id": owner["id"], "head": owner_source["head"], "target_branch": target,
+            "pr_number": number, "pr_url": proof["pr_url"]}
+
+
 def actions(c, parent, context=None):
     task = {"available": False}; merge = {"available": False}
     project = c.config.get("projects", {}).get(parent["project"], {})
