@@ -310,6 +310,10 @@ class BoardManager:
             card["recovery"] = dict(run["recovery"])
         if run and isinstance(run.get("ci_recovery"), dict):
             card["ci_recovery"] = dict(run["ci_recovery"])
+        if run and (run.get("deployments") or run.get("approvals")):
+            card["deployments"] = run.get("deployments", [])[-6:]
+            card["deployment"] = run.get("deployment")
+            card["pending_approvals"] = [a for a in run.get("approvals", []) if a.get("status") == "pending"]
         card["dispatch_at"] = None
         card["first_action_at"] = None
         card["current_stage_dispatched_at"] = None
