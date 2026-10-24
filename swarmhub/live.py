@@ -204,6 +204,13 @@ def _headline(run, card, limit=160):
     return title if len(title) <= limit else title[:limit - 1].rstrip() + "…"
 
 
+def short_command(text, limit=120) -> str:
+    """Readable command line: absolute executable/script paths shrink to their file names."""
+    words = [re.split(r"[\\/]", word)[-1] if re.match(r"^([A-Za-z]:)?[\\/]", word) and len(word) > 24 else word for word in str(text).split()]
+    line = " ".join(words).replace("`", "'")
+    return line if len(line) <= limit else line[:limit - 1] + "…"
+
+
 def describe(entry) -> str:
     """One readable line for an entry, used by tiles and instant replies."""
     if not entry:
@@ -218,7 +225,7 @@ def describe(entry) -> str:
             title = ", ".join(f["path"] for f in entry["files"][:3])
         return (verb + (" `" + title[:120].replace("`", "'") + "`" if title else "")).strip()
     if kind == "command":
-        return ("running" if entry.get("status") == "running" else "ran") + " `" + str((tool or {}).get("title") or entry.get("text") or "a check")[:120].replace("`", "'") + "`"
+        return ("running" if entry.get("status") == "running" else "ran") + " `" + short_command((tool or {}).get("title") or entry.get("text") or "a check") + "`"
     if kind == "todo":
         items = entry.get("items", [])
         return f"plan: {sum(i.get('done') for i in items)} of {len(items)} steps done" if items else "updating its plan"
