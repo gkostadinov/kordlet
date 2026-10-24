@@ -69,12 +69,15 @@ def download_review_inputs(job, head, output, fetch):
     """Only verified PNG/JSON from successful stages at this exact head."""
     references = []
     seen = set()
+    names = set()
     for context in reversed(job.get('context', [])):
         if context.get('status') != 'succeeded' or context.get('stage') not in ('implement', 'test') or context.get('git', {}).get('head') != head:
             continue
         for item in context.get('artifacts', []):
-            if item.get('id') not in seen and item.get('suffix') in ('.png', '.json'):
+            name = (item.get('name', item.get('id')), item.get('suffix'))
+            if item.get('id') not in seen and name not in names and item.get('suffix') in ('.png', '.json'):
                 references.append(item); seen.add(item.get('id'))
+                names.add(name)
     if len(references) > MAX_FILES:
         raise ReviewEvidenceError('Review evidence exceeds the file limit')
     if not references:

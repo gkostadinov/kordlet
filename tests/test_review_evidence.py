@@ -54,6 +54,18 @@ class ReviewEvidenceTests(unittest.TestCase):
                     download_review_inputs(job, 'b' * 40, Path(d) / 'evidence', lambda _: {**response, **change})
                 self.assertFalse(list(Path(d).rglob('*.png')))
 
+    def test_repeated_named_evidence_uses_the_newer_committed_test_capture(self):
+        job, response = self.fixture()
+        old = {**job['context'][0], 'artifacts': [{**job['context'][0]['artifacts'][0], 'id': 'artifact-older'}]}
+        job['context'].insert(0, old)
+        job['context'][-1]['stage'] = 'test'
+        calls = []
+        def fetch(path): calls.append(path); return response
+        with tempfile.TemporaryDirectory() as d:
+            files = download_review_inputs(job, 'b' * 40, Path(d) / 'evidence', fetch)
+        self.assertEqual(len(files), 1)
+        self.assertEqual(calls, ['/api/v1/artifacts/artifact-one'])
+
     def test_json_is_bounded_validated_and_no_old_or_failed_inputs_are_fetched(self):
         job, response = self.fixture(b'{"fixture":true}')
         job['context'][0]['artifacts'][0]['suffix'] = response['suffix'] = '.json'
