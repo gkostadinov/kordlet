@@ -691,6 +691,13 @@ class Worker:
     def _command_stage(self, job, cwd, local, cancelled, emit):
         stage = job["stage"]
         remote = job.get("project_config", {})
+        if job.get("environment") is not None:
+            # Named environments deploy with their own locally enrolled commands and health check.
+            environment = job["environment"]
+            enrolled = local.get("environments", {}).get(environment) if isinstance(local.get("environments"), dict) else None
+            if stage != "deploy" or not isinstance(enrolled, dict) or remote.get("environment") != environment:
+                raise WorkerError("Deployment environment " + str(environment)[:40] + " is not enrolled on this worker")
+            local = {**local, "auto_deploy": True, **{key: enrolled.get(key) for key in ("deploy_commands", "health_url", "health_commit_field")}}
         key = {"test": "test_commands", "deploy": "deploy_commands", "merge": "merge_commands"}[stage]
         expected = commands(local.get(key, []))
         if not expected or remote.get(key) != expected:
