@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 from typing import Callable
+import uuid
 
 from .worker_modes import effective_permission_mode, validate_permission_mode
 from .execution_settings import validate_model, validate_reasoning_effort
@@ -187,23 +188,64 @@ def session_label(title, stage) -> str:
     return ("Kordlet " + clean(title))[:80 - len(suffix)].rstrip() + suffix
 
 
-@lru_cache(maxsize=16)
-def _claude_names_sessions(binary, modified):
+@lru_cache(maxsize=32)
+def _help_text(binary, modified, *subcommand) -> str:
+    """Cached ``--help`` probe; failures read as an unsupported feature, never an error."""
     try:
-        result = subprocess.run([binary, "--help"], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+        result = subprocess.run([binary, *subcommand, "--help"], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
-        return False
-    return result.returncode == 0 and re.search(r"(?m)^\s*-n, --name\b", result.stdout[:60000]) is not None
+        return ""
+    return result.stdout[:60000] if result.returncode == 0 else ""
 
 
-def build_command(harness: str, settings: dict, cwd: Path, stage: str, resume: str | None = None) -> list[str]:
-    """Managed argv for one turn; ``resume`` continues that provider session."""
+def _claude_names_sessions(binary, modified):
+    return re.search(r"(?m)^\s*-n, --name\b", _help_text(binary, modified)) is not None
+
+
+def harness_transport(harness: str, settings: dict, stage: str) -> str:
+    """``exec`` (one process per turn) or the harness's native session transport.
+
+    Codex steerable stages use ``codex app-server`` (threads appear in the Codex
+    app; turn/steer and turn/interrupt) and Claude uses stream-json input (one
+    process, native steering, Remote Control). Context-only answers, brainstorming
+    and enrollments with extra harness args keep their exact exec isolation.
+    """
+    if harness not in ("codex", "claude") or stage not in STEERABLE_STAGES or settings.get("args") or settings.get("enabled", True) is False:
+        return "exec"
+    choice = settings.get("transport", "auto")
+    native = "app-server" if harness == "codex" else "stream-json"
+    if choice == native:
+        return native
+    if choice != "auto":
+        return "exec"
+    try:
+        binary = resolve_binary(harness, settings)
+        modified = Path(binary).stat().st_mtime_ns
+    except (OSError, ValueError):
+        return "exec"
+    if harness == "codex":
+        return native if re.search(r"(?m)^Usage: \S+ app-server\b", _help_text(binary, modified, "app-server")) else "exec"
+    text = _help_text(binary, modified)
+    return native if all(flag in text for flag in ("--input-format", "--replay-user-messages", "--session-id")) else "exec"
+
+
+def build_command(harness: str, settings: dict, cwd: Path, stage: str, resume: str | None = None,
+                  transport: str = "exec") -> list[str]:
+    """Managed argv for one turn; ``resume`` continues that provider session.
+
+    ``transport`` (see harness_transport) selects ``codex app-server`` or Claude
+    stream-json input; their per-session settings travel over the protocol.
+    """
     if harness not in ("codex", "claude"):
         raise ValueError("Unsupported harness")
+    if transport not in ("exec", "app-server" if harness == "codex" else "stream-json"):
+        raise ValueError("Unsupported harness transport")
     if resume is not None:
         from .session_links import valid_session_id
-        if stage not in STEERABLE_STAGES or not valid_session_id(resume):
+        if stage not in STEERABLE_STAGES or not valid_session_id(resume) or transport != "exec":
             raise ValueError("Only a provider session of a steerable stage can be resumed")
+    if transport != "exec" and stage not in STEERABLE_STAGES:
+        raise ValueError("Native session transports are reserved for steerable stages")
     if settings.get("enabled", True) is False:
         raise ValueError("Harness executor is disabled in local enrollment")
     binary = resolve_binary(harness, settings)
@@ -227,6 +269,11 @@ def build_command(harness: str, settings: dict, cwd: Path, stage: str, resume: s
     mode = effective_permission_mode(harness, settings.get("permission_mode"), stage)
     model = validate_model(settings.get("model"))
     reasoning = validate_reasoning_effort(harness, settings.get("reasoning_effort"))
+    if harness == "codex" and transport == "app-server":
+        if args:
+            raise ValueError("Codex app-server transport does not take enrollment args")
+        # Sandbox, approvals, model and effort are thread/turn parameters (_CodexAppServer).
+        return [binary, "app-server"]
     if harness == "codex":
         command = [binary, "exec", "--json", "--color", "never", "--skip-git-repo-check"]
         if mode == "full_access":
@@ -255,6 +302,11 @@ def build_command(harness: str, settings: dict, cwd: Path, stage: str, resume: s
         # every managed option therefore stays on the parent exec command.
         return command + args + (["resume", resume, "-"] if resume else ["-"])
     command = [binary, "-p", *(["--resume", resume] if resume else []), "--output-format", "stream-json", "--verbose"]
+    if transport == "stream-json":
+        # The prompt and steering arrive as stream-json user messages on an open
+        # stdin; replays confirm consumption and the session id is known up front.
+        command[2:2] = ["--input-format", "stream-json"]
+        command += ["--replay-user-messages", "--session-id", str(uuid.uuid4())]
     if mode != "default":
         command += ["--permission-mode", {"plan": "plan", "bypass_permissions": "bypassPermissions", "accept_edits": "acceptEdits"}[mode]]
     if evidence_only:
@@ -302,6 +354,41 @@ def _plan_schema():
         "properties": {"summary": {"type": "string", "maxLength": 2000},
             "tasks": {"type": "array", "items": task, "minItems": 1, "maxItems": 12}},
         "required": ["summary", "tasks"]}
+
+
+def _review_schema():
+    """The controller's review verdict contract: {"approved": boolean, "summary": string}."""
+    return {"type": "object", "additionalProperties": False,
+            "properties": {"approved": {"type": "boolean"}, "summary": {"type": "string", "maxLength": 12000}},
+            "required": ["approved", "summary"]}
+
+
+def strict_schema(schema):
+    """OpenAI strict structured output: every key required, optional keys nullable.
+
+    Verified with codex 0.164: the plain plan schema is rejected ("required is
+    required to include every key"); nulls are dropped again before validation.
+    """
+    if isinstance(schema, list):
+        return [strict_schema(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    result = {key: strict_schema(value) for key, value in schema.items() if key != "properties"}
+    if isinstance(schema.get("properties"), dict):
+        required = set(schema.get("required", []))
+        result["properties"] = {key: strict_schema(value) if key in required else {"anyOf": [strict_schema(value), {"type": "null"}]}
+                                for key, value in schema["properties"].items()}
+        result["required"] = list(schema["properties"])
+        result["additionalProperties"] = False
+    return result
+
+
+def _drop_nulls(value):
+    if isinstance(value, dict):
+        return {key: _drop_nulls(item) for key, item in value.items() if item is not None}
+    if isinstance(value, list):
+        return [_drop_nulls(item) for item in value]
+    return value
 
 
 def _posix_processes():
@@ -403,12 +490,33 @@ def _stop_process(process: subprocess.Popen, descendants=None) -> bool:
     return identity_reads_ok
 
 
+class StdinFeed:
+    """Lines for a long-lived child's stdin (JSON-RPC or stream-json); close() sends EOF."""
+    def __init__(self):
+        self.queue: queue.Queue = queue.Queue()
+        self.closed = False
+
+    def write(self, line: str):
+        if not self.closed:
+            self.queue.put(line if line.endswith("\n") else line + "\n")
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.queue.put(None)
+
+
 def run_process(argv: list[str], cwd: Path, *, stdin: str = "", timeout_s: float = 1800,
                 on_line: Callable[[str, str], None] | None = None,
                 cancelled: Callable[[], bool] | None = None,
                 completed: Callable[[], bool] | None = None,
-                env: dict | None = None, max_bytes: int = MAX_STREAM_BYTES) -> dict:
-    """Stream a trusted argv without a shell; terminate its whole process group."""
+                env: dict | None = None, max_bytes: int = MAX_STREAM_BYTES,
+                stdin_feed: StdinFeed | None = None) -> dict:
+    """Stream a trusted argv without a shell; terminate its whole process group.
+
+    With ``stdin_feed`` the child's stdin stays open after ``stdin`` and receives
+    each fed line until the feed is closed (or this call returns).
+    """
     if not argv or not all(isinstance(a, str) and "\0" not in a for a in argv):
         raise ValueError("Command must be a nonempty argv list")
     options = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
@@ -430,6 +538,13 @@ def run_process(argv: list[str], cwd: Path, *, stdin: str = "", timeout_s: float
     def write_input():
         try:
             process.stdin.write(stdin.encode("utf-8"))
+            process.stdin.flush()
+            while stdin_feed is not None:
+                line = stdin_feed.queue.get()
+                if line is None:
+                    break
+                process.stdin.write(line.encode("utf-8"))
+                process.stdin.flush()
             process.stdin.close()
         except (BrokenPipeError, OSError, ValueError):
             pass
@@ -490,6 +605,8 @@ def run_process(argv: list[str], cwd: Path, *, stdin: str = "", timeout_s: float
             elif reason == "completed_cleanup" and time.monotonic() - start > timeout_s:
                 reason = "timeout"
     finally:
+        if stdin_feed is not None:
+            stdin_feed.close()
         if process.poll() is None:
             _stop_process(process, descendants)
     return {"returncode": process.returncode, "error": reason,
@@ -801,8 +918,8 @@ def _codex_entries(event, state) -> list:
         if not isinstance(item, dict):
             return []
         raw = entry_id(item.get("id")) or _serial(state, "item")
-        # Codex restarts item ids (item_0, ...) on every resumed turn.
-        identifier = raw if turn == 0 else "t" + str(turn) + ":" + raw
+        # codex exec restarts item ids (item_0, ...) on every resumed turn; app-server ids are unique.
+        identifier = raw if turn == 0 or state.get("unique_ids") else "t" + str(turn) + ":" + raw
         done, item_type, status = kind == "item.completed", item.get("type"), item.get("status")
         settled = "error" if status in {"failed", "declined", "error"} else "ok" if done or status == "completed" else "running"
         if item_type in ("agent_message", "reasoning"):
@@ -889,13 +1006,450 @@ def transcript_entries(harness: str, event: dict, state: dict) -> list[dict]:
         return []
 
 
-def _steer_prompt(batch: list[dict], stage: str, interrupted: bool) -> str:
-    lead = ("The owner interrupted your previous turn with the message below." if interrupted else
-            "The owner sent the message below after your previous turn.")
-    text = lead + " Continue this same job within its original scope and rules.\n\n" + "\n\n".join(item["text"] for item in batch)
+_STEER_LEADS = {"interrupted": "The owner interrupted your previous turn with the message below.",
+                "live": "The owner sent the guidance below while you are working.",
+                "queued": "The owner sent the message below after your previous turn."}
+_REMOTE_URL = re.compile(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?/[A-Za-z0-9._~/%:@+-]{0,400}")
+
+
+def _steer_prompt(batch: list[dict], stage: str, how: str = "queued") -> str:
+    text = _STEER_LEADS[how] + " Continue this same job within its original scope and rules.\n\n" + "\n\n".join(item["text"] for item in batch)
     if stage in {"plan", "review"}:
         text += "\n\nYour final answer must still use the original required JSON format for this " + stage + " stage."
     return text
+
+
+class _Steering:
+    """Owner steers accepted for one harness run; each delivered batch is one steering turn."""
+    def __init__(self, source, stage, secrets, publish, transcript):
+        self.source, self.stage, self.secrets, self.publish, self.transcript = source, stage, secrets, publish, transcript
+        self.pending: list = []
+        self.seen: set = set()
+        self.turns = 0
+        self.last_poll = 0.0
+
+    @property
+    def interrupt(self) -> bool:
+        return any(item["mode"] == "interrupt" for item in self.pending)
+
+    def poll(self, force=False):
+        current = time.monotonic()
+        if self.source is None or not force and current - self.last_poll < 0.2:
+            return
+        self.last_poll = current
+        try:
+            arrived = self.source() or []
+        except Exception:
+            arrived = []
+        for raw in list(arrived)[:32] if isinstance(arrived, (list, tuple)) else []:
+            item = normalize_steer(raw)
+            if item is None or item["id"] in self.seen:
+                continue
+            self.seen.add(item["id"])
+            reason = (None if self.stage in STEERABLE_STAGES else "context-only answers cannot be steered"
+                      if self.stage == "evidence_answer" else "the " + self.stage + " stage cannot be steered")
+            if reason is None and self.turns >= MAX_STEERING_TURNS:
+                reason = "this job reached the limit of " + str(MAX_STEERING_TURNS) + " steering turns"
+            if reason:
+                self.reject([item], reason)
+            else:
+                self.pending.append(item)
+
+    def take(self) -> list:
+        batch, self.pending = self.pending, []
+        return batch
+
+    def ack(self, batch):
+        self.turns += 1
+        self.transcript["turn"] = self.turns
+        for item in batch:
+            self.publish(steer_entry(item, self.turns, self.secrets))
+
+    def reject(self, batch, reason):
+        for item in batch:
+            self.publish(steer_entry(item, self.transcript["turn"], self.secrets, reason))
+
+
+class _ClaudeStream:
+    """One ``claude -p --input-format stream-json`` process for the whole job.
+
+    Verified with Claude Code 2.1.310: a user message written during a turn is
+    consumed at the next tool boundary (replayed with isReplay) and the turn
+    ends with one result; control_request ``interrupt`` ends the turn with an
+    error_during_execution result; ``remote_control`` answers with session_url.
+    """
+    def __init__(self, steer, publish, new_turn, remaining, *, session_id, stage, label, remote_control, secrets):
+        self.steer, self.publish, self.new_turn, self.remaining = steer, publish, new_turn, remaining
+        self.session_id, self.stage, self.label, self.remote_control, self.secrets = session_id, stage, label, remote_control, secrets
+        self.feed = StdinFeed()
+        self.outstanding: set = set()
+        self.in_turn = True
+        self.interrupt_sent = 0.0
+        self.interrupt_request = self.remote_request = self.remote_url = None
+        self.initialized = False
+        self.awaiting = 0.0
+
+    def _user(self, text, track=True) -> str:
+        identifier = str(uuid.uuid4())
+        if track:
+            self.outstanding.add(identifier)  # until its replay shows Claude consumed it
+        return json.dumps({"type": "user", "uuid": identifier, "session_id": self.session_id, "parent_tool_use_id": None,
+                           "message": {"role": "user", "content": [{"type": "text", "text": text}]}}, ensure_ascii=False)
+
+    def _control(self, request) -> str:
+        identifier = "kordlet-" + uuid.uuid4().hex[:16]
+        self.feed.write(json.dumps({"type": "control_request", "request_id": identifier, "request": request}, ensure_ascii=False))
+        return identifier
+
+    def initial(self, prompt) -> str:
+        return self._user(prompt, track=False) + "\n"
+
+    def receive(self, message) -> list:
+        return [message]
+
+    def _deliver(self, how) -> bool:
+        batch = self.steer.take()
+        if not self.in_turn and self.remaining() < 30:
+            self.steer.reject(batch, "not enough job time remains for another turn")
+            return False
+        self.feed.write(self._user(_steer_prompt(batch, self.stage, how)))
+        if not self.in_turn:
+            self.new_turn()
+            self.in_turn = True
+        self.steer.ack(batch)
+        return True
+
+    def tick(self):
+        if self.feed.closed:
+            return
+        if self.awaiting and time.monotonic() - self.awaiting > 30:
+            self.feed.close()  # a written message never started a turn; end the session
+            return
+        self.steer.poll()
+        if not self.steer.pending or not self.initialized:
+            return
+        if self.steer.interrupt and self.in_turn:
+            if not self.interrupt_sent:
+                self.interrupt_request, self.interrupt_sent = self._control({"subtype": "interrupt"}), time.monotonic()
+            if time.monotonic() - self.interrupt_sent < 20:
+                return  # the interrupted turn's result delivers the guidance
+        self._deliver("live" if self.in_turn else "queued")
+
+    def after(self, event):
+        kind = event.get("type")
+        if kind in ("assistant", "user"):
+            self.awaiting = 0.0  # the next turn started
+        if kind == "system" and event.get("subtype") == "init":
+            self.initialized = True
+            if self.remote_control and self.remote_request is None:
+                self.remote_request = self._control({"subtype": "remote_control", "enabled": True, "name": self.label})
+        elif kind == "control_response" and isinstance(event.get("response"), dict):
+            response = event["response"]
+            if response.get("request_id") == self.remote_request:
+                self._remote(response)
+            elif response.get("request_id") == self.interrupt_request and response.get("subtype") != "success":
+                self.interrupt_sent = 1.0  # stale timestamp: deliver now as live guidance
+        elif kind == "user" and event.get("isReplay") is True:
+            self.outstanding.discard(event.get("uuid"))
+        elif kind == "result":
+            self._settle(bool(event.get("is_error")) or event.get("subtype") not in (None, "success"))
+
+    def _settle(self, error):
+        interrupted, self.interrupt_sent, self.in_turn = bool(self.interrupt_sent), 0.0, False
+        if interrupted and error:
+            self.publish({"id": "interrupted-" + str(self.steer.turns), "kind": "system", "ts": round(time.time(), 3),
+                          "turn": self.steer.turns, "status": "ok", "text": "Turn interrupted for the owner's guidance"})
+        self.steer.poll(force=True)
+        if self.steer.pending:
+            if error and not interrupted:
+                self.steer.reject(self.steer.take(), "the agent turn did not finish successfully")
+            elif self._deliver("interrupted" if interrupted else "queued"):
+                return
+        if self.outstanding:
+            # A message written as the turn ended starts the next turn by itself.
+            self.new_turn()
+            self.in_turn, self.awaiting = True, time.monotonic()
+            return
+        self.feed.close()
+
+    def _remote(self, response):
+        payload = response.get("response") if isinstance(response.get("response"), dict) else {}
+        url = payload.get("session_url")
+        entry = {"id": "remote-control", "kind": "system", "ts": round(time.time(), 3), "turn": self.steer.turns}
+        if response.get("subtype") == "success" and isinstance(url, str) and _REMOTE_URL.fullmatch(url):
+            self.remote_url = url
+            self.publish(dict(entry, status="ok", text="Remote Control: " + url, url=url))
+        else:
+            reason = response.get("error") if response.get("subtype") != "success" else "no session URL returned"
+            self.publish(dict(entry, status="error", text="Remote Control unavailable: " + one_line(reason or "unknown error", self.secrets, 300)))
+
+
+def _app_item(item):
+    """Map a codex app-server ThreadItem onto the codex exec item shape."""
+    if not isinstance(item, dict) or not isinstance(item.get("type"), str):
+        return None
+    kind, identifier = item["type"], item.get("id")
+    status = {"inProgress": "in_progress"}.get(item.get("status"), item.get("status"))
+    if kind in {"userMessage", "hookPrompt", "contextCompaction", "enteredReviewMode", "exitedReviewMode", "sleep"}:
+        return None
+    if kind == "agentMessage":
+        return {"id": identifier, "type": "agent_message", "text": item.get("text") or ""}
+    if kind in {"reasoning", "plan"}:
+        parts = item.get("summary") or item.get("content") if kind == "reasoning" else [item.get("text")]
+        return {"id": identifier, "type": "reasoning", "text": "\n".join(part for part in (parts or []) if isinstance(part, str))}
+    if kind == "commandExecution":
+        return {"id": identifier, "type": "command_execution", "command": item.get("command"), "status": status,
+                "aggregated_output": item.get("aggregatedOutput") or "", "exit_code": item.get("exitCode")}
+    if kind == "fileChange":
+        return {"id": identifier, "type": "file_change", "status": status, "changes": item.get("changes")}
+    if kind == "mcpToolCall":
+        result = item.get("result")
+        return {"id": identifier, "type": "mcp_tool_call", "server": item.get("server"), "tool": item.get("tool"),
+                "arguments": item.get("arguments"), "status": status, "error": item.get("error"),
+                "result": {"content": result.get("content"), "structured_content": result.get("structuredContent")} if isinstance(result, dict) else None}
+    if kind == "webSearch":
+        action = item.get("action") if isinstance(item.get("action"), dict) else {}
+        return {"id": identifier, "type": "web_search", "query": item.get("query") or action.get("query") or action.get("url")}
+    return {key: value for key, value in item.items() if key not in {"type", "status"}} | {"type": kind, "status": status}
+
+
+_CODEX_USAGE = {"inputTokens": "input_tokens", "cachedInputTokens": "cached_input_tokens", "outputTokens": "output_tokens",
+                "reasoningOutputTokens": "reasoning_output_tokens", "totalTokens": "total_tokens"}
+_DECLINE = {"item/commandExecution/requestApproval": {"decision": "decline"}, "item/fileChange/requestApproval": {"decision": "decline"},
+            "applyPatchApproval": {"decision": "denied"}, "execCommandApproval": {"decision": "denied"}}
+
+
+class _CodexAppServer:
+    """JSON-RPC client for ``codex app-server`` over stdio, translated to exec events.
+
+    Threads started here are recorded with source ``vscode`` and appear in the
+    Codex app; queue steers use turn/steer (native mid-turn guidance), interrupt
+    steers use turn/interrupt followed by turn/start on the same thread.
+    """
+    def __init__(self, steer, publish, new_turn, remaining, *, cwd, stage, prompt, sandbox, model, effort, schema, label, secrets):
+        self.steer, self.publish, self.new_turn, self.remaining = steer, publish, new_turn, remaining
+        self.cwd, self.stage, self.prompt, self.sandbox, self.model = str(cwd), stage, prompt, sandbox, model
+        self.effort, self.schema, self.label, self.secrets = effort, schema, label, secrets
+        self.feed = StdinFeed()
+        self.calls: dict = {}
+        self.next_id = 0
+        self.thread = self.active = self.fallback = self.completion = None
+        self.started = self.starting = self.interrupting = False
+        self.steering = None
+        self.deferred: list = []
+        self.items: OrderedDict = OrderedDict()
+        self.deltas: OrderedDict = OrderedDict()
+        self.usage_total: dict = {}
+        self.usage_reported: dict = {}
+        self.warnings: set = set()
+        self.born = time.monotonic()
+
+    def _send(self, method, params, batch=None):
+        self.next_id += 1
+        self.calls[self.next_id] = (method, batch)
+        self.feed.write(json.dumps({"id": self.next_id, "method": method, "params": params}, ensure_ascii=False))
+
+    @staticmethod
+    def _input(text):
+        return [{"type": "text", "text": text, "text_elements": []}]
+
+    def initial(self, prompt) -> str:
+        self._send("initialize", {"clientInfo": {"name": "kordlet", "title": "Kordlet", "version": "0.1.0"}})
+        self.feed.write(json.dumps({"method": "initialized"}))
+        self._send("thread/start", {"cwd": self.cwd, "sandbox": self.sandbox, "approvalPolicy": "never", "ephemeral": False,
+                                    **({"model": self.model} if self.model else {})})
+        return ""
+
+    def _start_turn(self, text, batch=None):
+        params = {"threadId": self.thread, "input": self._input(text)}
+        if self.effort:
+            params["effort"] = self.effort
+        if self.schema:
+            params["outputSchema"] = self.schema
+        self.starting = True
+        self._send("turn/start", params, batch)
+
+    def _fail(self, reason):
+        if not self.started:
+            self.fallback = reason
+            self.feed.close()
+
+    def receive(self, message) -> list:
+        if "method" in message and "id" in message:
+            # approvalPolicy=never should make these impossible; never approve here.
+            decision = _DECLINE.get(message["method"])
+            self.feed.write(json.dumps({"id": message["id"], "result": decision} if decision else
+                                       {"id": message["id"], "error": {"code": -32601, "message": "Not supported by the Kordlet worker"}}))
+            return []
+        if "id" in message:
+            return self._response(message)
+        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        return self._notification(message.get("method"), params)
+
+    def _response(self, message) -> list:
+        method, batch = self.calls.pop(message.get("id"), (None, None))
+        error = message.get("error")
+        result = message.get("result") if isinstance(message.get("result"), dict) else {}
+        if method == "initialize" and error:
+            self._fail("initialize_failed")
+        elif method == "thread/start":
+            thread = (result.get("thread") or {}).get("id") if not error and isinstance(result.get("thread"), dict) else None
+            from .session_links import valid_session_id
+            if not valid_session_id(thread):
+                self._fail("thread_start_failed")
+                return []
+            self.thread = thread
+            if self.label:
+                self._send("thread/name/set", {"threadId": thread, "name": self.label})
+            self._start_turn(self.prompt)
+            return [{"type": "thread.started", "thread_id": thread}]
+        elif method == "turn/start":
+            self.starting = False
+            turn = (result.get("turn") or {}).get("id") if isinstance(result.get("turn"), dict) else None
+            if error or not isinstance(turn, str):
+                if not self.started:
+                    self._fail("turn_start_failed")
+                else:
+                    self.steer.reject(batch or [], "Codex did not accept the steering turn")
+                    self.feed.close()
+                return []
+            self.active, self.started = turn, True
+            if batch:
+                # The response precedes the turn's own events, so the old turn's result stands until here.
+                self.new_turn()
+                self.steer.ack(batch)
+        elif method == "turn/steer":
+            self.steering = None
+            if error:
+                self.deferred.extend(batch or [])  # the turn ended first: start a new one instead
+            else:
+                self.steer.ack(batch or [])
+        elif method == "turn/interrupt" and error:
+            self.interrupting = False
+        return []
+
+    def _turn_usage(self) -> dict:
+        usage = {key: max(0, value - self.usage_reported.get(key, 0)) for key, value in self.usage_total.items()}
+        self.usage_reported = dict(self.usage_total)
+        return usage
+
+    def _throttled(self, identifier, interval) -> bool:
+        now = time.monotonic()
+        entry = self.deltas.get(identifier)
+        if entry is None or now - entry[1] < interval:
+            return False
+        entry[1] = now
+        return True
+
+    def _delta(self, params, limit, tail):
+        identifier = entry_id(params.get("itemId"))
+        delta = params.get("delta")
+        if not identifier or not isinstance(delta, str):
+            return None
+        entry = self.deltas.setdefault(identifier, ["", 0.0])
+        entry[0] = (entry[0] + delta)[-limit:] if tail else (entry[0] + delta)[:limit]
+        _remember(self.deltas, identifier, entry, 64)
+        return identifier
+
+    def _notification(self, method, params) -> list:
+        if method == "turn/started" and isinstance(params.get("turn"), dict):
+            self.active, self.started = params["turn"].get("id") or self.active, True
+        elif method in ("item/started", "item/completed"):
+            item = _app_item(params.get("item"))
+            if item is None or not entry_id(item.get("id")):
+                return []
+            if method == "item/started":
+                _remember(self.items, item["id"], item, 64)
+            else:
+                self.items.pop(item["id"], None)
+                self.deltas.pop(item["id"], None)
+            return [{"type": "item.started" if method == "item/started" else "item.completed", "item": item}]
+        elif method == "item/agentMessage/delta":
+            identifier = self._delta(params, TEXT_CHARS + 2048, tail=False)
+            if identifier and self._throttled(identifier, 0.5):
+                return [{"type": "item.updated", "item": {"id": identifier, "type": "agent_message", "text": self.deltas[identifier][0]}}]
+        elif method == "item/commandExecution/outputDelta":
+            identifier = self._delta(params, OUTPUT_CHARS + 2048, tail=True)
+            base = self.items.get(identifier) if identifier else None
+            if base and self._throttled(identifier, 1.0):
+                return [{"type": "item.updated", "item": dict(base, aggregated_output=self.deltas[identifier][0])}]
+        elif method == "turn/plan/updated" and isinstance(params.get("plan"), list):
+            steps = [{"text": step.get("step", ""), "completed": step.get("status") == "completed"}
+                     for step in params["plan"][:LIST_ITEMS] if isinstance(step, dict)]
+            return [{"type": "item.updated", "item": {"id": "plan-" + str(params.get("turnId", "")), "type": "todo_list", "items": steps}}]
+        elif method == "thread/tokenUsage/updated":
+            total = (params.get("tokenUsage") or {}).get("total") if isinstance(params.get("tokenUsage"), dict) else None
+            if isinstance(total, dict):
+                self.usage_total = {name: total[key] for key, name in _CODEX_USAGE.items()
+                                    if isinstance(total.get(key), int) and not isinstance(total.get(key), bool)}
+        elif method == "error" and isinstance(params.get("error"), dict):
+            if params.get("willRetry") is True:
+                self._warning("Retrying: " + str(params["error"].get("message", "")))
+                return []
+            return [{"type": "error", "message": params["error"].get("message")}]
+        elif method == "warning" and isinstance(params.get("message"), str):
+            self._warning(params["message"])
+        elif method == "turn/completed" and isinstance(params.get("turn"), dict):
+            turn = params["turn"]
+            self.active, self.completion = None, turn.get("status")
+            # Items an interrupt cut short never complete on their own.
+            events = [{"type": "item.completed", "item": dict(item, status="failed")} for item in self.items.values()
+                      if item.get("type") not in {"agent_message", "reasoning"}]
+            self.items.clear()
+            self.deltas.clear()
+            if self.completion == "completed":
+                return events + [{"type": "turn.completed", "usage": self._turn_usage()}]
+            if self.completion == "interrupted":
+                self.publish({"id": "interrupted-" + str(self.steer.turns), "kind": "system", "ts": round(time.time(), 3),
+                              "turn": self.steer.turns, "status": "ok", "text": "Turn interrupted for the owner's guidance"})
+                return events
+            message = turn.get("error", {}).get("message") if isinstance(turn.get("error"), dict) else None
+            return events + [{"type": "turn.failed", "error": {"message": message or "Codex turn failed"}}]
+        return []
+
+    def _warning(self, message):
+        key = message[:200]
+        if key not in self.warnings and len(self.warnings) < 32:
+            self.warnings.add(key)
+            self.publish({"id": "warning-" + str(len(self.warnings)), "kind": "system", "ts": round(time.time(), 3),
+                          "turn": self.steer.turns, "status": "error", "text": clip(message, TEXT_CHARS, self.secrets)})
+
+    def tick(self):
+        if self.feed.closed:
+            return
+        if not self.started and time.monotonic() - self.born > 90:
+            self._fail("startup_timeout")
+            return
+        self.steer.poll()
+        if not self.steer.pending or self.active is None or self.starting or self.steering is not None:
+            return  # between turns, after(None) delivers pending guidance
+        if self.steer.interrupt:
+            if not self.interrupting:
+                self.interrupting = True
+                self._send("turn/interrupt", {"threadId": self.thread, "turnId": self.active})
+            return
+        if not self.interrupting:
+            self.steering = self.steer.take()
+            self._send("turn/steer", {"threadId": self.thread, "expectedTurnId": self.active,
+                                      "input": self._input(_steer_prompt(self.steering, self.stage, "live"))}, self.steering)
+
+    def after(self, message):
+        """Decide what follows a finished turn, once its events were handled."""
+        if self.completion is None or self.steering is not None or self.feed.closed:
+            return
+        status, self.completion, self.interrupting = self.completion, None, False
+        self.steer.poll(force=True)
+        batch = self.deferred + self.steer.take()
+        self.deferred = []
+        if batch:
+            if status == "failed":
+                self.steer.reject(batch, "the agent turn did not finish successfully")
+            elif self.remaining() < 30:
+                self.steer.reject(batch, "not enough job time remains for another turn")
+            else:
+                self._start_turn(_steer_prompt(batch, self.stage, "interrupted" if status == "interrupted" else "queued"), batch)
+                return
+        self.feed.close()
 
 
 def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str,
@@ -904,9 +1458,12 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
                 secrets: tuple[str, ...] = (), steering: Callable[[], list] | None = None) -> dict:
     """Run one harness stage; ``steering`` returns newly arrived owner steers.
 
-    ``interrupt`` steers stop the running turn (process-group terminate, not a
-    cancellation) and resume the provider session; ``queue`` steers resume it
-    after a successful turn. The last turn supplies the final result.
+    Native transports (harness_transport) keep one session process: Claude
+    stream-json input or ``codex app-server``; steering is delivered in-session
+    and the session is visible in the Claude/Codex apps. With ``exec``,
+    ``interrupt`` terminates the turn's process group (not a cancellation) and
+    resumes the provider session; ``queue`` resumes it after a successful turn.
+    The last turn supplies the final result; usage is summed over turns.
     """
     # A UI policy update applies to the next job, never to an in-flight command
     # or the receipt describing that command's effective permissions.
@@ -929,54 +1486,33 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
     account_observations = []
     evidence_tool_used = False
     transcript = transcript_state(secrets, cwd)
-    pending: list[dict] = []
-    seen: set = set()
-    interrupt = False
-    last_poll = 0.0
-    steering_turns = 0
     started = time.monotonic()
+    driver = None
     from .session_links import command_persistent, valid_session_id
     def publish(entry):
         if on_event and entry:
             on_event("transcript", entry)
+    steer = _Steering(steering, stage, secrets, publish, transcript)
     def remaining():
         return timeout_s - (time.monotonic() - started)
-    def poll_steering(force=False):
-        nonlocal last_poll, interrupt
-        current = time.monotonic()
-        if steering is None or not force and current - last_poll < 0.2:
-            return
-        last_poll = current
-        try:
-            arrived = steering() or []
-        except Exception:
-            arrived = []
-        for raw in list(arrived)[:32] if isinstance(arrived, (list, tuple)) else []:
-            item = normalize_steer(raw)
-            if item is None or item["id"] in seen:
-                continue
-            seen.add(item["id"])
-            reason = (None if stage in STEERABLE_STAGES else "context-only answers cannot be steered"
-                      if stage == "evidence_answer" else "the " + stage + " stage cannot be steered")
-            if reason is None and steering_turns >= MAX_STEERING_TURNS:
-                reason = "this job reached the limit of " + str(MAX_STEERING_TURNS) + " steering turns"
-            if reason:
-                publish(steer_entry(item, transcript["turn"], secrets, reason))
-                continue
-            pending.append(item)
-            interrupt = interrupt or item["mode"] == "interrupt"
+    def new_turn():
+        nonlocal final, finished, failed, structured, usage, total_usage, diagnostic, stderr_diagnostic
+        total_usage = _sum_usage(total_usage, usage if isinstance(usage, dict) else {})
+        final, finished, failed, structured, usage = "", False, False, None, {}
+        diagnostic = stderr_diagnostic = None
     def stop_turn():
         if cancelled and cancelled():
             return True
         if stage == "evidence_answer":
             return evidence_tool_used
-        poll_steering()
+        if driver is not None:
+            driver.tick()  # native steering never stops the session process
+            return False
+        steer.poll()
         # Interrupt only a live, resumable turn with time left for its successor.
-        return interrupt and not finished and valid_session_id(session_id) and remaining() > 30
+        return steer.interrupt and not finished and valid_session_id(session_id) and remaining() > 30
     def line_received(channel, line):
-        nonlocal final, session_id, usage, finished, failed, event_count, last_progress, structured
-        nonlocal diagnostic, stderr_diagnostic, session_announced
-        nonlocal account_observations, evidence_tool_used, returned_model
+        nonlocal stderr_diagnostic
         if channel != "stdout":
             # Only recognizable runtime failures qualify as stderr diagnostics;
             # arbitrary stderr may contain tool output or private source content.
@@ -985,11 +1521,19 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
                 stderr_diagnostic = candidate
             return
         try:
-            event = json.loads(line)
+            message = json.loads(line)
         except (ValueError, TypeError):
             return
-        if not isinstance(event, dict):
+        if not isinstance(message, dict):
             return
+        for event in (driver.receive(message) if driver is not None else [message]):
+            if isinstance(event, dict):
+                handle(event)
+        if driver is not None:
+            driver.after(message)
+    def handle(event):
+        nonlocal final, session_id, usage, finished, failed, event_count, last_progress, structured
+        nonlocal diagnostic, session_announced, account_observations, evidence_tool_used, returned_model
         kind = str(event.get("type", "unknown"))
         if (harness == "claude" and kind == "system" and event.get("subtype") == "init"
                 or harness == "codex" and kind in {"thread.started", "turn.started", "turn.completed"}):
@@ -1076,20 +1620,40 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
             safe_kind = re.sub(r"[^a-zA-Z0-9_.-]", "", kind)[:80]
             on_event("progress", {"harness": harness, "event_type": safe_kind, "events_seen": event_count})
             last_progress = now
-    turn_prompt, resume, persistent = prompt, None, False
+    transport = harness_transport(harness, settings, stage)
+    turn_prompt, resume, persistent, fallback, remote_url = prompt, None, False, None, None
     while True:
-        final, finished, failed, structured, usage, interrupt = "", False, False, None, {}, False
-        diagnostic = stderr_diagnostic = None
+        new_turn()
+        native = transport != "exec" and resume is None
         try:
             environment = _job_environment(settings, stage)
-            command = build_command(harness, settings, Path(cwd), stage, **({"resume": resume} if resume else {}))
+            # Positional extras keep patched build_command(harness, *_) doubles working.
+            command = build_command(harness, settings, Path(cwd), stage, *((resume,) if resume else (None, transport) if native else ()))
+            driver = None
+            if native and harness == "codex" and command[1:2] == ["app-server"]:
+                mode = effective_permission_mode("codex", settings.get("permission_mode"), stage)
+                transcript["unique_ids"] = True
+                driver = _CodexAppServer(steer, publish, new_turn, remaining, cwd=cwd, stage=stage, prompt=turn_prompt,
+                    sandbox={"full_access": "danger-full-access", "read_only": "read-only"}.get(mode, "workspace-write"),
+                    model=validate_model(settings.get("model")), effort=validate_reasoning_effort("codex", settings.get("reasoning_effort")),
+                    schema=strict_schema(_plan_schema() if stage == "plan" else _review_schema()) if stage in {"plan", "review"} else None,
+                    label=session_label(settings.get("_session_name") or "", stage), secrets=secrets)
+            elif native and harness == "claude" and "--input-format" in command and "--session-id" in command:
+                driver = _ClaudeStream(steer, publish, new_turn, remaining, session_id=command[command.index("--session-id") + 1],
+                    stage=stage, label=session_label(settings.get("_session_name") or "", stage),
+                    remote_control=settings.get("remote_control", True) is not False, secrets=secrets)
             if resume is None:
                 persistent = command_persistent(harness, command)
-            outcome = run_process(command, Path(cwd), stdin=turn_prompt, timeout_s=max(0.1, remaining()),
-                                  on_line=line_received, env=environment,
-                                  completed=lambda: finished, cancelled=stop_turn)
+            outcome = run_process(command, Path(cwd), stdin=driver.initial(turn_prompt) if driver else turn_prompt,
+                                  timeout_s=max(0.1, remaining()), on_line=line_received, env=environment,
+                                  completed=(lambda: driver.feed.closed) if driver else (lambda: finished), cancelled=stop_turn,
+                                  stdin_feed=driver.feed if driver else None)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             detail = _diagnostic(str(error), source="process_start", secrets=secrets)
+            driver = None
+            if native and harness == "codex" and not isinstance(error, ValueError):
+                transport, fallback = "exec", "app_server_start_failed"
+                continue
             if resume is None:
                 return {"ok": False, "summary": "Agent process could not start.",
                         "error": "process_start_failed", "session_persistent": False,
@@ -1098,30 +1662,37 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
             diagnostic = detail or {"category": "runtime", "message": "Steering turn could not start", "source": "process_start"}
             outcome = {"returncode": None, "error": "resume_failed", "duration_s": 0, "output_bytes": 0}
             break
-        total_usage = _sum_usage(total_usage, usage if isinstance(usage, dict) else {})
+        used, driver = driver, None
         owner_cancelled = bool(cancelled and cancelled())
-        interrupted = interrupt and outcome["error"] == "cancelled" and not owner_cancelled
+        unstarted = (isinstance(used, _CodexAppServer) and (used.fallback or not used.started)
+                     or isinstance(used, _ClaudeStream) and not used.initialized)
+        if unstarted and not owner_cancelled and outcome["error"] != "timeout" and remaining() > 30:
+            # Nothing ran yet: the per-turn exec transport takes the same prompt.
+            fallback = (getattr(used, "fallback", None) or "session_exited_before_start")
+            publish({"id": "transport-fallback", "kind": "system", "ts": round(time.time(), 3), "turn": 0, "status": "error",
+                     "text": ("Codex app-server" if harness == "codex" else "Claude stream-json") + " unavailable (" + fallback + "); using the per-turn CLI"})
+            transport = "exec"
+            transcript.pop("unique_ids", None)
+            continue
+        if isinstance(used, _ClaudeStream):
+            remote_url = used.remote_url or remote_url
+        interrupted = used is None and steer.interrupt and outcome["error"] == "cancelled" and not owner_cancelled
         turn_ok = (outcome["returncode"] == 0 or outcome["error"] == "completed_cleanup") and finished and not failed and outcome["error"] in (None, "completed_cleanup")
-        poll_steering(force=True)
-        if not pending:
+        steer.poll(force=True)
+        if not steer.pending:
             break
+        # Steers left after a session ended (or with exec) resume the provider session.
         reason = ("the job was cancelled" if owner_cancelled else
                   "the agent turn did not finish successfully" if not interrupted and not turn_ok else
                   "no provider session to resume" if not valid_session_id(session_id) else
                   "not enough job time remains for another turn" if remaining() < 30 else None)
         if reason:
-            for item in pending:
-                publish(steer_entry(item, transcript["turn"], secrets, reason))
-            pending.clear()
+            steer.reject(steer.take(), reason)
             break
-        steering_turns += 1
-        transcript["turn"] = steering_turns
-        batch = list(pending)
-        pending.clear()
-        turn_prompt, resume = _steer_prompt(batch, stage, interrupted), session_id
-        for item in batch:
-            publish(steer_entry(item, steering_turns, secrets))
-    usage = total_usage
+        batch = steer.take()
+        steer.ack(batch)
+        turn_prompt, resume = _steer_prompt(batch, stage, "interrupted" if interrupted else "queued"), session_id
+    usage = _sum_usage(total_usage, usage if isinstance(usage, dict) else {})
     terminal_cleanup = outcome["error"] == "completed_cleanup"
     ok = (outcome["returncode"] == 0 or terminal_cleanup) and finished and not failed and outcome["error"] in (None, "completed_cleanup") and bool(final.strip())
     summary = ("Structured planning response" if stage in {"plan", "brainstorm"} and ok else redact(final, secrets)[:MAX_SUMMARY_CHARS]) if final else "Agent returned no final result."
@@ -1130,7 +1701,13 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
               "data": {"harness": harness, "duration_s": round(time.monotonic() - started, 3), "events_seen": event_count,
                        "permission_mode": effective_permission_mode(harness, settings.get("permission_mode"), stage)}}
     if steering is not None:
-        result["data"]["steering_turns"] = steering_turns
+        result["data"]["steering_turns"] = steer.turns
+    if transport != "exec":
+        result["data"]["transport"] = transport
+    if fallback:
+        result["data"]["transport_fallback"] = fallback
+    if remote_url:
+        result["data"]["remote_url"] = remote_url
     if stage in {"plan", "brainstorm"} and ok:
         from .brainstorm import decode_response, ResponseFormatError
         try:
@@ -1139,6 +1716,8 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
                 if isinstance(item, list): return [safe(value) for value in item]
                 return redact(item, secrets) if isinstance(item, str) else item
             value = decode_response(safe(decode_response(structured if structured is not None else final)))
+            if stage == "plan":
+                value = _drop_nulls(value)  # strict structured output marks absent optional keys as null
             if stage == "brainstorm":
                 result["data"]["brainstorm"] = value
                 result["summary"] = value.get("summary", "Structured planning response")[:8000] if isinstance(value.get("summary"), str) else "Structured planning response"

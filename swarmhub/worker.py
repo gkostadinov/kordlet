@@ -1350,9 +1350,9 @@ class Worker:
                     if harness not in self.harnesses:
                         raise WorkerError("Requested harness is not locally enrolled")
                     harness_settings = self._harness_settings(job, harness)
-                    if harness == "claude":
-                        # Recognizable in Claude's /resume picker; the adapter sanitizes and bounds it.
-                        harness_settings["_session_name"] = str(job.get("title") or job["id"])[:240]
+                    # Names the Claude session (/resume picker, Remote Control) and the
+                    # Codex app-server thread; the adapter sanitizes and bounds it.
+                    harness_settings["_session_name"] = str(job.get("title") or job["id"])[:240]
                     prompt = job.get("prompt")
                     if not isinstance(prompt, str) or len(prompt) > 30000:
                         raise WorkerError("Invalid agent prompt")

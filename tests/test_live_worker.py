@@ -562,7 +562,7 @@ class LiveWorkerTests(unittest.TestCase):
         self.assertTrue(callable(seen["review"][0]))
         self.assertEqual(seen["review"][1], "Live feed")
         self.assertIsNone(seen["brainstorm"][0])
-        self.assertEqual(seen["implement"], (None, None))  # no steering source, codex has no -n
+        self.assertEqual(seen["implement"], (None, "Live feed"))  # no steering source; the title also names Codex threads
 
     def test_interactive_lane_claims_answers_and_hands_other_work_to_the_main_lane(self):
         claims, ran = [], []
