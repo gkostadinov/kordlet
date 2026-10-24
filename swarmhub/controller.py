@@ -374,6 +374,12 @@ class Controller(Management):
                 raise PermissionError("Node enrollment does not allow these projects")
             self.store.put("workers", worker)
             self.store.event("worker.registered", {"worker_id": worker_id, "machine": worker["machine"]})
+            for job in self.store.all("jobs"):
+                # A fresh registration proves the worker's previous process is gone, so its fenced attempts can be retried.
+                if (job.get("worker_id") == worker_id and job.get("lease_fenced") and job["status"] in {"blocked", "lost", "failed"}
+                        and not job.get("outcome_reconciled")):
+                    job.update(outcome_reconciled=True, outcome_reconciled_by="worker_restart")
+                    self.store.put("jobs", job)
         return {"worker": worker}
 
     def _lease(self, worker_id: str, body: dict, *, allow_cancelled=False) -> dict:
@@ -840,6 +846,11 @@ class Controller(Management):
             if job["status"] == "running" and job.get("lease_until", 0) < time.time():
                 expired_worker = job.get("worker_id")
                 previous = job.get("result", {})
+                owner = self.store.get("workers", expired_worker) if expired_worker else None
+                if owner and (owner.get("registered_at") or "") > (job.get("started_at") or "~"):
+                    # The worker re-registered after this attempt began, so its old process (and lease) is gone;
+                    # a retry runs in a fresh attempt worktree.
+                    job.update(outcome_reconciled=True, outcome_reconciled_by="worker_restart")
                 job.update(status="blocked", completed_at=now(), lease_fenced=True, result={"ok": False,
                     "summary": "Worker lease expired. Outcome is uncertain; inspect worker before resuming.",
                     "data": {"failure": {"category": "lease", "reason": "lease_expired"},
