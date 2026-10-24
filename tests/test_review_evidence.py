@@ -4,8 +4,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import urllib.error
 
-from swarmhub.review_evidence import recorded_context, download_review_inputs
+from swarmhub.review_evidence import recorded_context, download_review_inputs, ReviewEvidenceError
 
 
 class ReviewEvidenceTests(unittest.TestCase):
@@ -84,3 +85,26 @@ class ReviewEvidenceTests(unittest.TestCase):
             job, response = self.fixture()
             with self.assertRaises(ValueError): download_review_inputs(job, 'b' * 40, path / 'link', lambda _: response)
             self.assertEqual(list((path / 'actual').iterdir()), [])
+
+    def test_only_temporary_fetch_errors_are_transport_failures(self):
+        errors = [(TimeoutError(), 'transport_unavailable'),
+                  (urllib.error.URLError('offline'), 'transport_unavailable'),
+                  (urllib.error.HTTPError('private', 503, 'busy', {}, None), 'transport_unavailable'),
+                  (urllib.error.HTTPError('private', 403, 'denied', {}, None), 'evidence_unverified'),
+                  (ValueError('bad json'), 'evidence_unverified')]
+        for error, reason in errors:
+            with self.subTest(reason=reason, error=type(error).__name__), tempfile.TemporaryDirectory() as d:
+                job, _ = self.fixture()
+                def fetch(_): raise error
+                with self.assertRaises(ReviewEvidenceError) as caught:
+                    download_review_inputs(job, 'b' * 40, Path(d) / 'evidence', fetch)
+                self.assertEqual(caught.exception.reason, reason)
+                self.assertNotIn('private', str(caught.exception))
+
+    def test_invalid_success_response_never_becomes_transport_retry(self):
+        for change in ({'data': '!invalid-base64'}, {'data': 42}, {'sha256': 'f' * 64}):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as d:
+                job, response = self.fixture()
+                with self.assertRaises(ReviewEvidenceError) as caught:
+                    download_review_inputs(job, 'b' * 40, Path(d) / 'evidence', lambda _: {**response, **change})
+                self.assertEqual(caught.exception.reason, 'evidence_unverified')

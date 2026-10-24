@@ -147,7 +147,8 @@ def _javascript(root, package):
     return files, argv, package / "node_modules", "npm"
 
 
-def prepare(cwd, trusted_commands, state, *, cancelled=lambda: False, emit=lambda *_: None, env=None, secrets=(), runner=None):
+def prepare(cwd, trusted_commands, state, *, cancelled=lambda: False, emit=lambda *_: None, env=None, secrets=(), runner=None,
+            command_resolver=None, python_executable=None):
     """Install declared dependencies once per manifest digest in one worktree."""
     runner = runner or run_process
     root = Path(cwd).resolve(); state = Path(state)
@@ -202,7 +203,7 @@ def prepare(cwd, trusted_commands, state, *, cancelled=lambda: False, emit=lambd
             def line(channel, text):
                 tail.append(redact(text, secrets)[:700]); del tail[:-6]
             if manager == "python" and not artifact.is_file():
-                outcome = runner([sys.executable, "-m", "venv", str(root / ".kordlet-dependencies/python")], root,
+                outcome = runner([python_executable or sys.executable, "-m", "venv", str(root / ".kordlet-dependencies/python")], root,
                     env=environment, timeout_s=120, cancelled=cancelled, on_line=line)
                 if outcome["returncode"] or outcome["error"]:
                     raise DependencyError("dependency_install_failed", "Python environment setup failed. " + "\n".join(tail))
@@ -210,7 +211,7 @@ def prepare(cwd, trusted_commands, state, *, cancelled=lambda: False, emit=lambd
                 command += ["--cache", str(state / "npm-cache")]
             elif manager == "pnpm":
                 command += ["--store-dir", str(state / "pnpm-store")]
-            executable = resolve_command(command)
+            executable = command if manager == "python" else command_resolver(command) if command_resolver else resolve_command(command)
             if time.monotonic() - started >= 600:
                 raise DependencyError("dependency_timeout", "Dependency setup exceeded its bounded time budget")
             remaining = max(1, 600 - (time.monotonic() - started))

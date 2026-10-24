@@ -42,6 +42,7 @@
         <div class="run-meta"><span id="run-brain"></span><span id="run-started"></span><button id="copy-run-id" class="text-button" type="button" title="Copy run ID"></button></div>
         <ol id="pipeline" class="pipeline" aria-label="Delivery stages"></ol><button id="mobile-progress" class="mobile-progress" type="button" aria-label="Open run progress and evidence"><span id="mobile-progress-track" class="mobile-progress-track" aria-hidden="true"></span><span id="mobile-progress-label">Waiting</span><span aria-hidden="true"><svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16 16 4M5 4h11v11"/></svg></span></button>
       </section>
+      <div id="run-recovery" hidden></div>
       <div id="run-retry" class="retry-banner" hidden></div>
       <p id="history-sync" class="history-sync" hidden role="status"></p>
       <section id="board-view" aria-label="Project board">
@@ -56,7 +57,7 @@
       </section>
       <div id="workspace-view" class="workspace-grid">
         <div class="center-column">
-          <section id="card-context" class="card-context" hidden><div class="card-context-top"><button id="back-board" class="text-button" type="button"><svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M16 10H4M9 5l-5 5 5 5"/></svg> Board</button><div class="card-context-actions"><label class="sr-only" for="card-lane-move">Move card</label><select id="card-lane-move" aria-label="Move selected card"></select><button id="edit-card" class="button quiet" type="button">Edit card</button></div></div><div class="card-context-bottom"><div id="card-assignment" class="card-assignment"></div><label class="mode-toggle"><input id="card-mode" type="checkbox"><span>Auto</span></label></div><div id="card-retry" class="retry-banner"></div><p id="card-transition-note" class="card-transition-note" hidden></p></section>
+          <section id="card-context" class="card-context" hidden><div class="card-context-top"><button id="back-board" class="text-button" type="button"><svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M16 10H4M9 5l-5 5 5 5"/></svg> Board</button><div class="card-context-actions"><label class="sr-only" for="card-lane-move">Move card</label><select id="card-lane-move" aria-label="Move selected card"></select><button id="edit-card" class="button quiet" type="button">Edit card</button></div></div><div class="card-context-bottom"><div id="card-assignment" class="card-assignment"></div><label class="mode-toggle"><input id="card-mode" type="checkbox"><span>Auto</span></label></div><div id="card-recovery" hidden></div><div id="card-retry" class="retry-banner"></div><p id="card-transition-note" class="card-transition-note" hidden></p></section>
           <section id="history-context" class="history-context" hidden aria-label="Original session metadata"></section>
           <section id="intake" class="intake">
             <form id="idea-form" class="idea-composer">

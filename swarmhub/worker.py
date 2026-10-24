@@ -37,13 +37,17 @@ LOG = logging.getLogger(__name__)
 
 
 class WorkerError(RuntimeError):
-    pass
+    def __init__(self, message, *, reason="authority_required", category="configuration"):
+        super().__init__(message)
+        self.reason, self.category = reason, category
 
 
 class ControllerError(WorkerError):
-    def __init__(self, message, status=None):
-        super().__init__(message)
+    def __init__(self, message, status=None, *, transient=False):
+        super().__init__(message, reason="transport_unavailable" if transient else "permission_denied" if status in {401, 403} else "artifact_invalid",
+                         category="network" if transient else "configuration" if status in {401, 403} else "integrity")
         self.status = status
+        self.transient = transient
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -53,7 +57,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _revision(value) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{40}", value):
-        raise WorkerError("Invalid Git revision in job workspace")
+        raise WorkerError("Invalid Git revision in job workspace", reason="reference_mismatch", category="integrity")
     return value
 
 
@@ -233,9 +237,13 @@ class Worker:
                 return value
         except urllib.error.HTTPError as exc:
             # Do not forward upstream bodies, URLs or credentials into logs.
-            raise ControllerError(f"Controller rejected worker request ({exc.code})", exc.code) from None
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-            raise ControllerError("Controller unavailable or returned an invalid response") from None
+            status = exc.code; exc.close()
+            raise ControllerError(f"Controller rejected worker request ({status})", status,
+                                  transient=status in {408, 429} or 500 <= status <= 599) from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise ControllerError("Controller transport is unavailable", transient=True) from None
+        except (ValueError, WorkerError):
+            raise ControllerError("Controller returned an invalid response", transient=False) from None
 
     def _api(self, action):
         return "/api/v1/workers/" + self.id + "/" + action
@@ -355,9 +363,9 @@ class Worker:
             result = subprocess.CompletedProcess(command, outcome["returncode"],
                         "\n".join(output["stdout"]), "\n".join(output["stderr"]))
             if outcome["error"]:
-                raise WorkerError("Git command interrupted: " + outcome["error"])
+                raise WorkerError("Git command interrupted: " + outcome["error"], reason="cancelled" if outcome["error"] == "cancelled" else "timeout" if outcome["error"] == "timeout" else "runtime_probe_failed", category="runtime")
         except (OSError, subprocess.SubprocessError):
-            raise WorkerError("Git command unavailable or timed out") from None
+            raise WorkerError("Git command unavailable or timed out", reason="runtime_missing", category="runtime") from None
         if check and result.returncode:
             detail = redact(result.stderr.strip() or result.stdout.strip(), self._secrets)[-1200:]
             raise WorkerError("Git operation failed: " + detail)
@@ -389,10 +397,10 @@ class Worker:
     def _workspace(self, job, local):
         root = Path(local["root"]).expanduser().resolve()
         if not root.is_dir():
-            raise WorkerError("Enrolled project root is unavailable")
+            raise WorkerError("Enrolled project root is unavailable", reason="runtime_missing", category="runtime")
         workspace = job.get("workspace", {})
         if not isinstance(workspace, dict):
-            raise WorkerError("Invalid job workspace")
+            raise WorkerError("Invalid job workspace", reason="artifact_invalid", category="integrity")
         parent = self.worktrees / identifier(job["project"], "project") / identifier(job["run_id"], "run id")
         path = parent / self._attempt_name(job)
         if path.exists():
@@ -400,7 +408,7 @@ class Worker:
         base = workspace.get("base_commit")
         if workspace.get("source_context") is not None:
             if base is None and job.get("stage") != "plan":
-                raise WorkerError("Source-synchronized stages require the accepted planner's pinned base commit")
+                raise WorkerError("Source-synchronized stages require the accepted planner's pinned base commit", reason="reference_mismatch", category="integrity")
             from .source_sync import synchronize
             try:
                 base = synchronize(self._git, root, local, workspace["source_context"], base, job["run_id"])
@@ -415,7 +423,7 @@ class Worker:
             base = self._git(root, "rev-parse", "--verify", ref + "^{commit}").stdout.strip()
         base = _revision(base)
         if self._git(root, "cat-file", "-e", base + "^{commit}", check=False).returncode:
-            raise WorkerError("Run base commit is missing from this worker; synchronize the enrolled repository")
+            raise WorkerError("Run base commit is missing from this worker; synchronize the enrolled repository", reason="runtime_missing", category="runtime")
         if self._external_worktrees:
             # Python 3.13+ applies a restrictive Windows ACL for mode 0700.
             # Agent source directories must inherit the enrolled Development
@@ -427,42 +435,46 @@ class Worker:
         self._git(root, "worktree", "add", "-b", branch, str(path), base)
         bundles = workspace.get("bundles", [])
         if not isinstance(bundles, list) or len(bundles) > 24:
-            raise WorkerError("Invalid workspace bundles")
+            raise WorkerError("Invalid workspace bundles", reason="artifact_invalid", category="integrity")
         imported = set()
         for metadata in bundles:
             if not isinstance(metadata, dict):
-                raise WorkerError("Invalid dependency bundle")
+                raise WorkerError("Invalid dependency bundle", reason="artifact_invalid", category="integrity")
             artifact = identifier(metadata.get("id"), "artifact id")
             head = _revision(metadata.get("head"))
             if metadata.get("base_commit") != base:
-                raise WorkerError("Dependency bundle has a different base commit")
+                raise WorkerError("Dependency bundle has a different base commit", reason="source_mismatch", category="integrity")
             if head in imported:
                 continue
             response = self._request("/api/v1/artifacts/" + artifact)
             digest = metadata.get("sha256")
             if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
-                raise WorkerError("Invalid bundle digest")
+                raise WorkerError("Invalid bundle digest", reason="checksum_mismatch", category="integrity")
             try:
                 raw = base64.b64decode(response.get("data", ""), validate=True)
             except (ValueError, TypeError):
-                raise WorkerError("Invalid bundle encoding") from None
+                raise WorkerError("Invalid bundle encoding", reason="artifact_invalid", category="integrity") from None
             if not 1 <= len(raw) <= MAX_BUNDLE or hashlib.sha256(raw).hexdigest() != digest or response.get("sha256") != digest:
-                raise WorkerError("Dependency bundle checksum or size mismatch")
+                raise WorkerError("Dependency bundle checksum or size mismatch", reason="checksum_mismatch", category="integrity")
             if response.get("run_id") != job["run_id"] or response.get("project") != job["project"]:
-                raise WorkerError("Dependency bundle is outside this run")
+                raise WorkerError("Dependency bundle is outside this run", reason="reference_mismatch", category="integrity")
             cache = self.state / "bundles"
             cache.mkdir(exist_ok=True, mode=0o700)
             bundle_path = cache / (digest + ".bundle")
             fd = os.open(bundle_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "wb") as f:
                 f.write(raw)
-            self._git(path, "bundle", "verify", str(bundle_path))
+            try:
+                self._git(path, "bundle", "verify", str(bundle_path))
+            except WorkerError as exc:
+                if exc.category == "runtime": raise
+                raise WorkerError("Dependency bundle could not be verified", category="integrity", reason="artifact_invalid") from None
             listed = self._git(path, "bundle", "list-heads", str(bundle_path)).stdout.splitlines()
             if not any(line.split(" ", 1)[0] == head for line in listed):
-                raise WorkerError("Dependency bundle does not contain its declared head")
+                raise WorkerError("Dependency bundle does not contain its declared head", reason="source_mismatch", category="integrity")
             self._git(path, "fetch", "--no-tags", str(bundle_path), head)
             if self._git(path, "merge-base", "--is-ancestor", base, head, check=False).returncode:
-                raise WorkerError("Dependency head does not descend from run base")
+                raise WorkerError("Dependency head does not descend from run base", reason="source_mismatch", category="integrity")
             merged = self._git(path, "merge", "--no-edit", head, check=False)
             if merged.returncode:
                 conflicts = self._git(path, "diff", "--name-only", "--diff-filter=U", check=False).stdout.strip()
@@ -471,7 +483,7 @@ class Worker:
             imported.add(head)
         expected = workspace.get("expected_commit")
         if expected and self._git(path, "rev-parse", "HEAD").stdout.strip() != _revision(expected):
-            raise WorkerError("Workspace does not match exact tested commit")
+            raise WorkerError("Workspace does not match exact tested commit", reason="source_mismatch", category="integrity")
         return path, base
 
     def _upload_bundle(self, job, cwd, base):
@@ -480,23 +492,23 @@ class Worker:
         if head == base:
             return evidence
         if self._git(cwd, "merge-base", "--is-ancestor", base, head, check=False).returncode:
-            raise WorkerError("Implementation changed Git history outside its run base")
+            raise WorkerError("Implementation changed Git history outside its run base", reason="source_mismatch", category="integrity")
         output = self.state / "bundles" / (job["id"] + ".bundle")
         output.parent.mkdir(exist_ok=True, mode=0o700)
         self._git(cwd, "bundle", "create", str(output), base + "..HEAD")
         if output.stat().st_size > MAX_BUNDLE:
-            raise WorkerError("Git bundle exceeds 20 MiB; use enrolled artifact storage for large assets")
+            raise WorkerError("Git bundle exceeds 20 MiB; use enrolled artifact storage for large assets", reason="artifact_invalid", category="integrity")
         raw = output.read_bytes()
         metadata = self._request(self._api("artifacts"), {"job_id": job["id"], "lease_token": job["lease_token"],
                  "name": job["id"] + ".bundle", "data": base64.b64encode(raw).decode()})
         digest = hashlib.sha256(raw).hexdigest()
         if metadata.get("sha256") != digest or metadata.get("run_id") != job["run_id"]:
-            raise WorkerError("Controller did not confirm uploaded bundle")
+            raise WorkerError("Controller did not confirm uploaded bundle", reason="checksum_mismatch", category="integrity")
         evidence["bundle"] = {"id": identifier(metadata.get("id"), "artifact id"), "sha256": digest,
                               "head": head, "base_commit": base}
         return evidence
 
-    def _resolve_command(self, logical, local):
+    def _expand_command(self, logical, local):
         """Resolve only an exact enrolled command; model text supplies no argv."""
         commands([logical])
         argv = list(logical)
@@ -510,14 +522,52 @@ class Worker:
             argv = list(commands([registry[name]])[0])
             if argv[0].startswith("@") and argv[0] != "@python":
                 raise WorkerError("Trusted command adapters may not recurse")
+        return argv
+
+    def _resolve_command(self, logical, local):
+        argv = self._expand_command(logical, local)
         if argv[0] == "@python":
-            return [getattr(self, "_dependency_python", None) or sys.executable, *argv[1:]]
+            runtime = getattr(self, "_runtime", None)
+            selected = runtime.tools.get("python", [None])[0] if runtime and runtime.ready else None
+            return [getattr(self, "_dependency_python", None) or selected or sys.executable, *argv[1:]]
         if argv[0].startswith("@"):
             raise WorkerError("Unknown trusted command marker")
-        if getattr(self, "_dependency_python", None) and Path(argv[0]).name in {"python", "python3", "pytest"}:
+        if getattr(self, "_dependency_python", None) and not Path(argv[0]).is_absolute() and Path(argv[0]).name in {"python", "python3", "pytest"}:
             return [self._dependency_python, *(["-m", "pytest"] if Path(argv[0]).name == "pytest" else []), *argv[1:]]
+        if getattr(self, "_runtime", None) and self._runtime.ready:
+            return self._runtime.command(argv)
         from .dependencies import resolve_command
         return resolve_command(argv)
+
+    def _prepare_runtime(self, job, cwd, local, cancelled):
+        if job["stage"] not in {"implement", "test"}:
+            return None
+        settings = deepcopy(self.config.get("runtime_preflight", {}))
+        if isinstance(settings, bool): settings = {"enabled": settings}
+        if not isinstance(settings, dict):
+            raise WorkerError("Invalid local runtime preflight settings")
+        override = local.get("runtime_preflight")
+        if isinstance(override, bool): settings["enabled"] = override
+        elif isinstance(override, dict): settings.update(deepcopy(override))
+        elif override is not None: raise WorkerError("Invalid project runtime preflight settings")
+        if settings.get("enabled", local.get("managed") is True) is not True:
+            return None
+        from .runtime_preflight import preflight
+        enrolled = list(local.get("test_commands", []))
+        if job["stage"] == "implement": enrolled += list(local.get("evidence_commands", []))
+        expanded = [self._expand_command(argv, local) for argv in enrolled]
+        self._runtime = preflight(cwd, expanded, settings, env=self._command_environment(job, local), cancelled=cancelled)
+        return self._runtime
+
+    def _failure_result(self, error):
+        result = {"ok": False, "summary": redact(str(error), self._secrets)[:2000],
+                  "error": error.reason if isinstance(error, WorkerError) else "authority_required",
+                  "data": {"failure": {"category": error.category if isinstance(error, WorkerError) else "configuration",
+                                       "reason": error.reason if isinstance(error, WorkerError) else "authority_required",
+                                       "repair_code": False}}}
+        runtime = getattr(self, "_runtime", None)
+        if runtime: result["data"]["runtime"] = runtime.public()
+        return result
 
     def _prepare_dependencies(self, job, cwd, local, cancelled, emit):
         if job["stage"] not in {"implement", "test"}:
@@ -532,8 +582,11 @@ class Worker:
         if not cwd.resolve().is_relative_to(self.worktrees.resolve()) or cwd.resolve() == Path(local["root"]).expanduser().resolve():
             raise DependencyError("dependency_scope", "Dependency setup may only use this worker's isolated job directory")
         self._dependency_enabled = True
-        result = prepare(cwd, local.get("test_commands", []), self.state / "dependency-cache", cancelled=cancelled,
-                         emit=emit, env=self._command_environment(job, local), secrets=self._secrets)
+        runtime = getattr(self, "_runtime", None)
+        result = prepare(cwd, [self._expand_command(argv, local) for argv in local.get("test_commands", [])], self.state / "dependency-cache", cancelled=cancelled,
+                         emit=emit, env=self._command_environment(job, local), secrets=self._secrets,
+                         command_resolver=runtime.command if runtime and runtime.ready else None,
+                         python_executable=runtime.tools.get("python", [None])[0] if runtime and runtime.ready else None)
         self._dependency_python = result.pop("python", None)
         return result
 
@@ -654,13 +707,14 @@ class Worker:
         parent = self.state / "evidence"
         path = parent / self._attempt_name(job)
         if parent.is_symlink() or path.is_symlink():
-            raise WorkerError("Evidence output may not redirect to a symlink")
+            raise WorkerError("Evidence output may not redirect to a symlink", reason="artifact_invalid", category="integrity")
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
         return path
 
     def _command_environment(self, job, local, source_commit=None):
         # Trusted adapter context is generated by the worker, never by model text.
-        env = dict(os.environ)
+        runtime = getattr(self, "_runtime", None)
+        env = dict(runtime.environment if runtime and runtime.ready and job["stage"] in {"implement", "test"} else os.environ)
         env.update(KORDLET_JOB_ID=job["id"], KORDLET_RUN_ID=job["run_id"],
                    KORDLET_EVIDENCE_DIR=str(self._evidence_dir(job)),
                    KORDLET_EXPECTED_COMMIT=str(job.get("workspace", {}).get("expected_commit") or source_commit or ""),
@@ -677,16 +731,16 @@ class Worker:
                 raise WorkerError("Invalid enrolled evidence pattern")
             for path in sorted(root.glob(pattern)):
                 if len(artifacts) >= 12:
-                    raise WorkerError("Too many evidence artifacts")
+                    raise WorkerError("Too many evidence artifacts", reason="artifact_invalid", category="integrity")
                 if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root):
-                    raise WorkerError("Evidence artifact must remain within its private output directory")
+                    raise WorkerError("Evidence artifact must remain within its private output directory", reason="artifact_invalid", category="integrity")
                 if not 1 <= path.stat().st_size <= MAX_BUNDLE:
-                    raise WorkerError("Evidence artifact exceeds limit")
+                    raise WorkerError("Evidence artifact exceeds limit", reason="artifact_invalid", category="integrity")
                 raw = path.read_bytes()
                 response = self._request(self._api("artifacts"), {"job_id": job["id"], "lease_token": job["lease_token"],
                              "name": path.name, "data": base64.b64encode(raw).decode()})
                 if response.get("sha256") != hashlib.sha256(raw).hexdigest() or response.get("job_id") != job["id"]:
-                    raise WorkerError("Controller did not confirm evidence artifact")
+                    raise WorkerError("Controller did not confirm evidence artifact", reason="checksum_mismatch", category="integrity")
                 artifacts.append(response)
         return artifacts
 
@@ -704,7 +758,7 @@ class Worker:
             raise WorkerError("Invalid evidence answer context")
         digest = hashlib.sha256(prompt.encode()).hexdigest()
         if digest != job.get("evidence_context_sha256"):
-            raise WorkerError("Evidence answer context checksum differs from the lease")
+            raise WorkerError("Evidence answer context checksum differs from the lease", reason="checksum_mismatch", category="integrity")
         harness = job.get("harness")
         if harness not in self.harnesses:
             raise WorkerError("Requested harness does not support context-only evidence answers")
@@ -804,6 +858,7 @@ class Worker:
             identifier(job.get(key), key)
         self._dependency_python = None
         self._dependency_enabled = False
+        self._runtime = None
         if job.get("history_project") or "private_context_ref" in job:
             if job.get("evidence_only") is not True or job.get("stage") != "answer" or not job.get("private_context_ref"):
                 raise WorkerError("Private history requires a bound context-only answer lease")
@@ -828,6 +883,8 @@ class Worker:
                     return {"ok": False, "summary": redact(str(exc), self._secrets)[:2000], "error": "private_context_" + exc.reason,
                             "data": {"failure": {"category": "context", "reason": exc.reason, "transient": exc.transient,
                                                   "message": "Private archived context could not be read"}}}
+                if isinstance(exc, WorkerError):
+                    return self._failure_result(exc)
                 return {"ok": False, "summary": redact(str(exc), self._secrets)[:2000], "error": type(exc).__name__,
                         "data": {"failure": {"category": "runtime", "message": "Context-only evidence executor unavailable"}}}
         local = self.projects[job["project"]]
@@ -853,9 +910,14 @@ class Worker:
                 cwd, base = self._workspace(job, local)
                 git_marker = cwd / ".git"
                 if git_marker.is_symlink() or not git_marker.is_file() or git_marker.stat().st_size > 8192:
-                    raise WorkerError("Job must use its worker-created Git worktree metadata")
+                    raise WorkerError("Job must use its worker-created Git worktree metadata", reason="reference_mismatch", category="integrity")
                 expected_marker = git_marker.read_bytes()
                 emit("workspace.ready", {"base_commit": base})
+                runtime = self._prepare_runtime(job, cwd, local, cancelled)
+                if runtime and not runtime.ready:
+                    result = runtime.failure_result()
+                    result["data"]["git"] = self._upload_bundle(job, cwd, base)
+                    return result
                 if job["stage"] in {"test", "deploy", "merge"}:
                     result = self._command_stage(job, cwd, local, cancelled, emit)
                 else:
@@ -887,12 +949,20 @@ class Worker:
                             "this job's resulting source checkpoint; screenshots alone do not prove tests passed.\n")
                     if self._dependency_python:
                         preamble += "Trusted project Python environment: " + self._dependency_python + "\n"
+                    if runtime:
+                        harness_settings["_runtime_path"] = runtime.path_prefixes
+                        if self._dependency_python:
+                            harness_settings["_runtime_path"].append(str(Path(self._dependency_python).parent))
+                        tool_paths = {key: value for key, value in runtime.tools.items() if key in {"node", "npm", "npx", "corepack", "pnpm", "yarn", "python"}}
+                        preamble += "Trusted installed tools (absolute argv prefixes; use these for commands): " + json.dumps(tool_paths)[:8000] + "\n"
                     context_text = json.dumps(context, ensure_ascii=False)[:24000]
                     if job["stage"] == "review":
                         from .review_evidence import download_review_inputs, ReviewEvidenceError
                         try:
                             review_inputs = download_review_inputs(job, self._git(cwd, "rev-parse", "HEAD").stdout.strip(),
                                 self.state / "review-inputs" / self._attempt_name(job), self._request)
+                        except ReviewEvidenceError:
+                            raise
                         except Exception:
                             raise ReviewEvidenceError("Recorded review evidence could not be downloaded or verified") from None
                         if review_inputs:
@@ -917,8 +987,10 @@ class Worker:
                             job["stage"], result["session_persistent"])
                     if (cwd.is_symlink() or git_marker.is_symlink() or not git_marker.is_file()
                             or git_marker.stat().st_size > 8192 or git_marker.read_bytes() != expected_marker):
-                        raise WorkerError("Agent changed Git worktree metadata; no source operation was accepted")
+                        raise WorkerError("Agent changed Git worktree metadata; no source operation was accepted", reason="source_mismatch", category="integrity")
                     self._merge_accounts(result.get("account_observations", []))
+                if runtime:
+                    result.setdefault("data", {})["runtime"] = runtime.public()
                 if cancelled():
                     return {"ok": False, "summary": "Job cancelled; any local changes are retained for inspection.", "error": "cancelled"}
                 if result.get("ok") and job["stage"] == "implement":
@@ -939,14 +1011,25 @@ class Worker:
                             del tail[:-8]
                         executable_command = self._resolve_command(command, local)
                         emit("command.started", {"stage": "evidence", "index": index + 1})
-                        outcome = run_process(executable_command, cwd, env=self._command_environment(job, local, self._git(cwd, "rev-parse", "HEAD").stdout.strip()),
-                                              timeout_s=120, cancelled=cancelled, on_line=evidence_line)
+                        try:
+                            outcome = run_process(executable_command, cwd, env=self._command_environment(job, local, self._git(cwd, "rev-parse", "HEAD").stdout.strip()),
+                                                  timeout_s=120, cancelled=cancelled, on_line=evidence_line)
+                        except OSError:
+                            outcome = {"returncode": 127, "error": "executable_missing", "duration_s": 0}
                         result["data"].setdefault("evidence_commands", []).append({"argv": command, "returncode": outcome["returncode"],
                             "duration_s": outcome["duration_s"], "error": outcome["error"]})
                         emit("command.completed", {"stage": "evidence", "index": index + 1, "returncode": outcome["returncode"]})
+                        if (self._git(cwd, "diff", "--name-only", "HEAD").stdout.strip()
+                                or self._git(cwd, "rev-parse", "HEAD").stdout.strip() != result["data"]["git"]["head"]):
+                            result.update(ok=False, error="evidence_modified_source", summary="Trusted evidence changed the recorded source; evidence is not valid for this checkpoint.")
+                            result["data"]["failure"] = {"category": "integrity", "reason": "evidence_modified_source"}
+                            return result
                         if outcome["returncode"] or outcome["error"]:
                             result.update(ok=False, error="evidence_command_failed", summary="Enrolled evidence command " + str(index + 1) + " failed.\n" + "\n".join(tail) +
                                 "\nAgent result:\n" + result.get("summary", "")[:1500])
+                            ordinary = outcome["returncode"] is not None and outcome["returncode"] > 0 and not outcome["error"]
+                            result["data"]["failure"] = {"category": "code" if ordinary else "runtime",
+                                "reason": "code_findings" if ordinary else "cancelled" if outcome["error"] == "cancelled" else "timeout" if outcome["error"] == "timeout" else "runtime_missing" if outcome["error"] == "executable_missing" else "runtime_probe_failed"}
                             return result
                     if (self._git(cwd, "diff", "--name-only", "HEAD").stdout.strip()
                             or self._git(cwd, "rev-parse", "HEAD").stdout.strip() != result["data"]["git"]["head"]):
@@ -960,6 +1043,8 @@ class Worker:
                 else:
                     git_data = {"base_commit": base, "head": _revision(self._git(cwd, "rev-parse", "HEAD").stdout.strip())}
                 result.setdefault("data", {})["git"] = git_data
+                if runtime:
+                    result["data"]["runtime"] = runtime.public()
                 if local.get("evidence_globs"):
                     result["artifacts"] = self._gather_evidence(job, local)
                 return result
@@ -968,12 +1053,14 @@ class Worker:
             from .review_evidence import ReviewEvidenceError
             if isinstance(exc, ReviewEvidenceError):
                 return {"ok": False, "summary": str(exc), "error": "review_evidence_unavailable",
-                        "data": {"failure": {"category": "evidence", "message": str(exc)}}}
+                        "data": {"failure": {"category": "evidence", "reason": exc.reason, "message": str(exc)}}}
             from .dependencies import DependencyError
             if isinstance(exc, DependencyError):
-                return {"ok": False, "summary": redact(str(exc), self._secrets)[:4000], "error": exc.reason,
-                        "data": {"failure": {"category": "dependency", "reason": exc.reason, "message": "Declared dependency setup did not complete"}}}
-            return {"ok": False, "summary": redact(str(exc), (self.token,))[:2000], "error": type(exc).__name__}
+                result = {"ok": False, "summary": redact(str(exc), self._secrets)[:4000], "error": exc.reason,
+                          "data": {"failure": {"category": "dependency", "reason": exc.reason, "message": "Declared dependency setup did not complete"}}}
+                if getattr(self, "_runtime", None): result["data"]["runtime"] = self._runtime.public()
+                return result
+            return self._failure_result(exc)
         finally:
             if resource and bridge and resource in getattr(bridge, "_owned", set()):
                 try:
@@ -1054,7 +1141,10 @@ class Worker:
                 # Slow monitoring must not delay subprocess cancellation or leases.
                 pass
         try:
-            result = self.execute(job, lambda: cancelled.is_set() or self.stop.is_set() or time.time() >= lease_deadline - 10, emit)
+            try:
+                result = self.execute(job, lambda: cancelled.is_set() or self.stop.is_set() or time.time() >= lease_deadline - 10, emit)
+            except Exception as exc:
+                result = self._failure_result(exc)
             body = {"job_id": job["id"], "lease_token": job["lease_token"], "result": result}
             receipt = self.receipts / (identifier(job["id"]) + ".json")
             _atomic_json(receipt, body)

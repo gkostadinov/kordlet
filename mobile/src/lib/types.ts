@@ -48,6 +48,7 @@ export interface ProjectPreview {
 }
 export interface Run {
   retry?: RetryInfo;
+  recovery?: RecoveryInfo;
   kind?: "session_history";
   source_card_id?: string;
   origin?: SessionOrigin;
@@ -225,6 +226,7 @@ export type Lane =
   | "done";
 export interface BoardCard {
   retry?: RetryInfo;
+  recovery?: RecoveryInfo;
   id: string;
   project: string;
   title: string;
@@ -313,4 +315,18 @@ export interface RetryInfo {
   stage?: string;
   reason?: string;
   blocked_reason?: string;
+}
+
+export interface RecoveryInfo {
+  status: "queued" | "running" | "waiting" | "recovered" | "needs_owner";
+  reason_code: string;
+  summary: string;
+  next_action?: "retry" | "repair" | "settings" | null;
+  job_id?: string;
+  attempt: number;
+  limit: number;
+  not_before?: number;
+  stage?: string;
+  requires_owner: boolean;
+  updated_at: string;
 }

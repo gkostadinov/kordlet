@@ -30,7 +30,9 @@ import { ArtifactEvidence } from "../../components/ArtifactEvidence";
 import { SessionEvidence } from "../../components/SessionEvidence";
 import { HistorySession } from "../../components/HistorySession";
 import { Markdown, RawResponse } from "../../components/Markdown";
+import { recoveryActive, recoveryLabel } from "../../lib/recovery";
 import { RetryAction } from "../../components/RetryAction";
+import { RecoveryStatus } from "../../components/RecoveryStatus";
 import { useResource } from "../../lib/useResource";
 import { errorMessage } from "../../lib/security";
 import { relativeTime } from "../../lib/format";
@@ -116,7 +118,7 @@ function JobDetail({ job }: { job: Job }) {
 }
 
 export default function RunScreen() {
-  const params = useLocalSearchParams<{ id: string }>();
+  const params = useLocalSearchParams<{ id: string; view?: string }>();
   const id = typeof params.id === "string" ? params.id : "";
   const { api } = useSession();
   const loader = useCallback(() => api!.run(id), [api, id]);
@@ -124,7 +126,7 @@ export default function RunScreen() {
     api && id ? loader : undefined,
     3000,
   );
-  const [tab, setTab] = useState<"conversation" | "details">("conversation");
+  const [tab, setTab] = useState<"conversation" | "details">(params.view === "details" ? "details" : "conversation");
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [submittedJob, setSubmittedJob] = useState<string | null>(null);
@@ -183,7 +185,7 @@ export default function RunScreen() {
   }
   const terminal =
     data &&
-    ["completed", "failed", "blocked", "cancelled"].includes(data.status);
+    ["completed", "failed", "blocked", "cancelled"].includes(data.status) && !recoveryActive(data.recovery);
   const history = data?.kind === "session_history";
   const messages = data ? conversationMessages(data) : [];
   const answers = data?.jobs.filter((job) => job.stage === "answer") ?? [];
@@ -251,7 +253,7 @@ export default function RunScreen() {
           ) : (
             <>
               <View style={s.spread}>
-                <Pill status={history ? "idle" : data.status} label={history ? "Imported history · unverified" : undefined} />
+                <Pill status={history ? "idle" : data.status} label={history ? "Imported history · unverified" : data.recovery?.status !== "recovered" ? recoveryLabel(data.recovery) ?? undefined : undefined} />
                 <Text style={s.tiny}>{relativeTime(data.updated_at)}</Text>
               </View>
               <Text
@@ -265,7 +267,8 @@ export default function RunScreen() {
               >
                 {data.idea}
               </Text>
-              <RetryAction runId={data.id} retry={data.retry} refresh={refresh} />
+              <RecoveryStatus recovery={data.recovery} runId={data.id} refresh={refresh} allowRepair={!history} onHistory={() => { setTab("details"); scroll.current?.scrollTo({ y: 0, animated: true }); }} />
+              <RetryAction recovery={data.recovery} runId={data.id} retry={data.retry} refresh={refresh} />
               {history ? <HistorySession origin={data.origin} collapsible /> : <ScrollView
                 horizontal
                 showsHorizontalScrollIndicator={false}
@@ -404,7 +407,7 @@ export default function RunScreen() {
                         }
                       >
                         {message.role === "user" ? <Text selectable style={s.body}>{message.text}</Text> : <Markdown text={message.text} />}
-                        {message.role !== "user" && message.job_id && <RetryAction runId={data.id} retry={answers.find((job)=>job.id===message.job_id)?.retry ?? (data.retry?.job_id===message.job_id ? data.retry : undefined)} refresh={refresh} />}
+                        {message.role !== "user" && message.job_id && <RetryAction recovery={data.recovery} runId={data.id} retry={answers.find((job)=>job.id===message.job_id)?.retry ?? (data.retry?.job_id===message.job_id ? data.retry : undefined)} refresh={refresh} />}
                       </View>
                     </View>
                   ))}
@@ -418,7 +421,7 @@ export default function RunScreen() {
                       <View key={job.id} accessibilityLiveRegion="polite" style={{ gap: 8 }}>
                         <Text style={[s.body, { fontWeight: "600", color: status.error ? colors.red : colors.ink }]}>{status.title}</Text>
                         <Note tone={status.error ? "error" : undefined}>{status.detail}</Note>
-                        {status.error && <><RetryAction runId={data.id} retry={job.retry ?? (data.retry?.job_id === job.id ? data.retry : undefined)} refresh={refresh} /><Button title="View worker details" variant="quiet" onPress={() => setTab("details")} /></>}
+                        {status.error && <><RetryAction recovery={data.recovery} runId={data.id} retry={job.retry ?? (data.retry?.job_id === job.id ? data.retry : undefined)} refresh={refresh} /><Button title="View worker details" variant="quiet" onPress={() => setTab("details")} /></>}
                       </View>
                     ) : null;
                   })}

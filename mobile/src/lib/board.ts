@@ -1,4 +1,5 @@
 import type { Board, BoardCard, Lane, Worker } from "./types";
+import { recoveryLabel } from "./recovery.ts";
 
 /** Every page refreshes ordinary cards; retain only explicitly loaded session history. */
 export function mergeBoardPage(previous: Board | null, incoming: Board, append = false, preserveCursor = false): Board {
@@ -54,9 +55,10 @@ export function externalProvider(card: Pick<BoardCard, "origin" | "assignee">): 
   return ["codex", "codex-subagent"].includes(name || "") ? "Codex" : ["claude", "claude-code", "claude_code", "claude-subagent"].includes(name || "") ? "Claude" : name || "Agent not reported";
 }
 
-export function activityLabel(card: Pick<BoardCard, "status" | "current_stage_dispatched_at" | "current_stage_started_at" | "managed_externally" | "external_status">): string | undefined {
+export function activityLabel(card: Pick<BoardCard, "status" | "current_stage_dispatched_at" | "current_stage_started_at" | "managed_externally" | "external_status" | "recovery">): string | undefined {
   if (card.status === "imported_history") return "Imported history · unverified";
   if (card.managed_externally) return ({ active: "Reported active", queued: "Reported queued", blocked: "Reported blocked", failed: "Reported failed", cancelled: "Reported stopped", done: "Reported complete · unverified" } as Record<string, string>)[card.external_status || ""] || "External session";
+  if (card.recovery && card.recovery.status !== "recovered" && recoveryLabel(card.recovery)) return recoveryLabel(card.recovery)!;
   if (!["planning", "implementing", "testing", "reviewing", "merging", "deploying", "queued", "running"].includes(card.status)) return undefined;
   if (card.current_stage_started_at) return "Processing";
   return card.current_stage_dispatched_at ? "Starting agent" : "Waiting for worker";

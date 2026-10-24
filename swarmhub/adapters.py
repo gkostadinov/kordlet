@@ -397,9 +397,15 @@ def run_process(argv: list[str], cwd: Path, *, stdin: str = "", timeout_s: float
 
 def _job_environment(settings: dict, stage: str) -> dict | None:
     """Pass worker-owned artifact metadata without accepting general env overrides."""
-    if "_job_env" not in settings:
+    runtime = settings.get("_runtime_path")
+    if runtime is not None:
+        if (stage != "implement" or not isinstance(runtime, list) or len(runtime) > 8
+                or any(not isinstance(value, str) or not Path(value).is_absolute() or not Path(value).is_dir()
+                       or len(value) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in value) for value in runtime)):
+            raise ValueError("Invalid internal implementation runtime path")
+    if "_job_env" not in settings and runtime is None:
         return None
-    metadata = settings["_job_env"]
+    metadata = settings.get("_job_env", {})
     if stage != "implement":
         raise ValueError("Job environment metadata is only available during implementation")
     if (not isinstance(metadata, dict) or not set(metadata) <= JOB_ENV_LIMITS.keys()
@@ -408,7 +414,10 @@ def _job_environment(settings: dict, stage: str) -> dict | None:
                    or any(ord(character) < 32 or ord(character) == 127 for character in value)
                    for key, value in metadata.items())):
         raise ValueError("Invalid implementation job environment metadata")
-    return {**os.environ, **metadata}
+    environment = {**os.environ, **metadata}
+    if runtime:
+        environment["PATH"] = os.pathsep.join([*dict.fromkeys(runtime), environment.get("PATH", "")])
+    return environment
 
 
 def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str,

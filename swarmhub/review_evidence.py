@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import urllib.error
 
 from .adapters import redact
 from .config import identifier
@@ -16,7 +17,26 @@ MAX_BYTES = 20 * 1024 * 1024
 
 
 class ReviewEvidenceError(ValueError):
-    pass
+    def __init__(self, message, reason='evidence_unverified'):
+        super().__init__(message)
+        self.reason = reason
+
+
+def _fetch(fetch, path):
+    # Only transport failures from the read itself can be retried. A valid HTTP
+    # response with the wrong identity or bytes remains an integrity failure.
+    try:
+        return fetch(path)
+    except Exception as exc:
+        status = getattr(exc, 'status', getattr(exc, 'code', None))
+        temporary = status in (408, 429, 500, 502, 503, 504)
+        network = status is None and (isinstance(exc, (urllib.error.URLError, ConnectionError, TimeoutError, OSError))
+                                      or getattr(exc, 'transient', False) is True)
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
+        reason = 'transport_unavailable' if temporary or network else 'evidence_unverified'
+        raise ReviewEvidenceError('Recorded review evidence could not be read' if reason == 'transport_unavailable'
+                                  else 'Recorded review evidence could not be verified', reason) from None
 
 
 def recorded_context(jobs, artifact_metadata):
@@ -67,6 +87,15 @@ def recorded_context(jobs, artifact_metadata):
 
 def download_review_inputs(job, head, output, fetch):
     """Only verified PNG/JSON from successful stages at this exact head."""
+    try:
+        return _download_review_inputs(job, head, output, fetch)
+    except ReviewEvidenceError:
+        raise
+    except (ValueError, TypeError, KeyError, OSError, RecursionError):
+        raise ReviewEvidenceError('Recorded review evidence is invalid or its private output is unavailable') from None
+
+
+def _download_review_inputs(job, head, output, fetch):
     references = []
     seen = set()
     names = set()
@@ -92,7 +121,9 @@ def download_review_inputs(job, head, output, fetch):
         digest = item.get('sha256')
         if not isinstance(digest, str) or not re.fullmatch('[a-f0-9]{64}', digest):
             raise ReviewEvidenceError('Invalid review evidence checksum')
-        response = fetch('/api/v1/artifacts/' + artifact)
+        response = _fetch(fetch, '/api/v1/artifacts/' + artifact)
+        if not isinstance(response, dict):
+            raise ReviewEvidenceError('Invalid recorded review evidence response')
         if any(response.get(key) != value for key, value in (
                 ('id', artifact), ('sha256', digest), ('run_id', job['run_id']),
                 ('project', job['project']), ('job_id', item.get('job_id')), ('suffix', item['suffix']))):

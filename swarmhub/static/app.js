@@ -9,7 +9,7 @@ const session = {
 const state = {
   token: session.get('swarmhub.token') || '', epoch: 0, snapshot: null, selected: null,
   detail: null, view: 'runs', online: false, refreshing: null, managementRefresh: null,
-  submitting: false, sending: false, controlling: false, cancelling: false, retrying: false, retryKeys: new Map(),
+  submitting: false, sending: false, controlling: false, cancelling: false, retrying: false, repairing: false, retryKeys: new Map(),
   drafts: new Map(), fingerprints: new Map(), nodes: [], nodePermissions: new Map(), executionSettings: null, executionDraft: null, tab: 'work', lastSync: null,
   authenticated: false, authStatus: null, signingIn: false, accessRefresh: null, passkeyAbort: null,
   projectEditing: null, projectSaving: false, projectPreviewEpoch: 0,
@@ -51,6 +51,7 @@ function cardState(card) {
     if (card.external_status === 'queued') return ['waiting','Queued in Agent Hub'];
     return [card.status === 'failed' ? 'failed' : card.status === 'blocked' ? 'blocked' : 'cancelled', human(card.external_status) + ' · external'];
   }
+  if (card.recovery?.status !== 'recovered' && recoveryLabel(card.recovery)) return [card.recovery.requires_owner ? 'blocked' : 'waiting', recoveryLabel(card.recovery)];
   if (['planning','implementing','testing','reviewing','merging','deploying'].includes(card.status)) return card.current_stage_started_at ? ['processing','Processing'] : card.current_stage_dispatched_at ? ['waiting','Starting agent'] : ['waiting','Waiting for a worker'];
   if (['planned','implemented','tested','verified'].includes(card.status)) return ['ready',card.autopilot ? 'Stage complete' : 'Ready for next stage'];
   if (card.status === 'queued' || card.queued_for_auto) return ['waiting','Waiting for a worker'];
@@ -117,9 +118,10 @@ function syncControls() {
   $('submit-message').disabled = !state.online || state.sending || !state.detail;
   for (const button of document.querySelectorAll('[data-message]')) button.disabled = !state.online || state.sending || !state.detail;
   $('retry-run').hidden = true;
-  for (const button of document.querySelectorAll('[data-retry-job]')) { button.disabled = !state.online || state.retrying; }
-  $('cancel-run').hidden = !!state.detail && terminal.has(state.detail.status);
-  $('cancel-run').disabled = !state.online || !state.detail || terminal.has(state.detail?.status) || state.cancelling;
+  for (const button of document.querySelectorAll('[data-retry-job], [data-recovery-action]')) { button.disabled = !state.online || state.retrying || state.repairing; }
+  const finished = terminal.has(state.detail?.status) && !recoveryActive(state.detail?.recovery);
+  $('cancel-run').hidden = !!state.detail && finished;
+  $('cancel-run').disabled = !state.online || !state.detail || finished || state.cancelling;
   $('show-enroll').disabled = !state.online;
   $('refresh').disabled = !!state.refreshing;
   $('add-passkey').disabled = !state.online || !passkeysAvailable() || !state.authStatus?.passkeys_enabled;
@@ -138,6 +140,7 @@ function syncControls() {
   $('card-mode').disabled = !state.online || !state.card || !!state.card.managed_externally || state.card.lane === 'done';
 }
 function retryCandidate(run) {
+  if (recoveryActive(run?.recovery)) return null;
   if (run?.retry) { const info = run.retry; const job = run.jobs?.find((item) => item.id === info.job_id); return info.available && info.job_id && ['plan','implement','test','review','answer'].includes(info.stage || job?.stage) ? { id: info.job_id, stage: info.stage || job.stage, attempt: job?.attempt || 0 } : null; }
   if (!run || isHistory(run) || !['failed','blocked'].includes(run.status)) return null;
   const jobs = run.jobs || [];
@@ -150,8 +153,9 @@ function retryCandidate(run) {
   if (jobs.some((job) => job.id !== candidate.id && job.stage === 'implement' && (job.cycle || 0) === (run.cycle || 0) && ['failed','lost','blocked'].includes(job.status))) return null;
   return candidate;
 }
-function retryControl(runId, info, job = null) {
+function retryControl(runId, info, job = null, recovery = null) {
   const box = el('div', 'retry-control');
+  if (recoveryActive(recovery) || recoveryAction(recovery)) return box;
   const stage = info?.stage || job?.stage;
   if (runId && info?.available && info.job_id && ['plan','implement','test','review','answer'].includes(stage)) {
     const button = el('button', 'button quiet retry-button', stage === 'answer' ? 'Retry question' : 'Retry failed stage'); button.type = 'button'; button.dataset.retryJob = info.job_id; button.disabled = !state.online || state.retrying;
@@ -160,7 +164,7 @@ function retryControl(runId, info, job = null) {
   return box;
 }
 async function requestRetry(runId, job) {
-  if (!runId || !job || !state.online || state.retrying) return;
+  if (!runId || !job || !state.online || state.retrying || state.repairing) return;
   const identity = runId + ':' + job.id, epoch = state.epoch;
   if (!state.retryKeys.has(identity)) state.retryKeys.set(identity, uuid());
   state.retrying = true; syncControls(); notice('Requesting retry…');
@@ -172,6 +176,70 @@ async function requestRetry(runId, job) {
     state.fingerprints.delete('messages'); state.fingerprints.delete('board'); await refreshAfterMutation();
   } catch (error) { if (state.epoch === epoch) notice(error.message + ' The retry key is kept; retrying this request will not duplicate work.', 'error'); }
   finally { state.retrying = false; syncControls(); }
+}
+function recoveryLabel(recovery) {
+  const labels = {queued:'Recovery queued',running:'Recovery in progress',waiting:'Recovery waiting',recovered:'Recovery completed',needs_owner:'Needs your attention'};
+  return recovery && Object.hasOwn(labels, recovery.status) ? labels[recovery.status] : null;
+}
+function recoveryActive(recovery) { return !!recovery && ['queued','running','waiting'].includes(recovery.status); }
+function recoveryAttempts(recovery) {
+  return recovery && Number.isInteger(recovery.attempt) && recovery.attempt >= 0 && Number.isInteger(recovery.limit) && recovery.limit > 0 ? `Attempts: ${recovery.attempt} of ${recovery.limit}` : null;
+}
+function recoveryAction(recovery) {
+  if (!recoveryLabel(recovery) || !recovery.requires_owner || recoveryActive(recovery) || recovery.status === 'recovered') return null;
+  if (recovery.next_action === 'settings') return 'settings';
+  if (!recovery.job_id || ['merge','deploy','health'].includes(recovery.stage)) return null;
+  if (recovery.next_action === 'repair' && recovery.stage !== 'answer') return 'repair';
+  return recovery.next_action === 'retry' ? 'retry' : null;
+}
+function recoveryStatus(recovery, runId, compact = false, allowRepair = true) {
+  const box = el('div');
+  const label = recoveryLabel(recovery); if (!label) return box;
+  const tone = recovery.status === 'needs_owner' ? 'needs-owner' : recovery.status === 'recovered' ? 'recovered' : 'pending';
+  box.className = 'recovery-status ' + tone + (compact ? ' compact' : '');
+  const attempts = recoveryAttempts(recovery);
+  if (compact) {
+    const text = [label, attempts ? `${recovery.attempt}/${recovery.limit}` : '', recovery.summary].filter(Boolean).join(' · ');
+    box.append(el('p', 'recovery-line', text)); box.title = text; return box;
+  }
+  box.setAttribute('role', 'status');
+  box.append(el('p', 'recovery-heading', label));
+  if (recovery.summary) box.append(el('p', 'recovery-summary', recovery.summary));
+  if (attempts) box.append(el('p', 'recovery-meta', attempts + (recovery.stage ? ' · ' + human(recovery.stage) : '')));
+  if (typeof recovery.not_before === 'number' && Number.isFinite(recovery.not_before) && recovery.not_before > 0) box.append(el('p', 'recovery-meta', 'Scheduled for ' + date(recovery.not_before).toLocaleString()));
+  const actions = el('div', 'recovery-actions');
+  const action = recoveryAction(recovery);
+  if (action && (action !== 'repair' || allowRepair) && (runId || action === 'settings')) {
+    const button = el('button', 'button quiet', action === 'repair' ? 'Repair in Implement' : action === 'retry' ? recovery.stage === 'answer' ? 'Retry question' : 'Retry failed stage' : 'Machines & usage');
+    button.type = 'button'; button.dataset.recoveryAction = action;
+    button.disabled = !state.online || state.retrying || state.repairing;
+    button.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (action === 'settings') $('machines-nav').click();
+      else if (action === 'repair') void requestRepair(runId, recovery.job_id);
+      else void requestRetry(runId, {id:recovery.job_id,stage:recovery.stage});
+    }); actions.append(button);
+  }
+  if (runId) {
+    const history = el('button', 'text-button', 'View recovery history'); history.type = 'button';
+    history.addEventListener('click', () => { if (window.matchMedia('(max-width:700px)').matches && !$('inspector-sheet').open) openEvidence(); setTab('activity', true); }); actions.append(history);
+  }
+  if (actions.childElementCount) box.append(actions);
+  return box;
+}
+async function requestRepair(runId, jobId) {
+  if (!runId || !jobId || !state.online || state.retrying || state.repairing) return;
+  const identity = 'repair:' + runId + ':' + jobId, epoch = state.epoch;
+  if (!state.retryKeys.has(identity)) state.retryKeys.set(identity, uuid());
+  state.repairing = true; syncControls(); notice('Requesting repair in Implement…');
+  try {
+    const result = await api('/runs/' + encodeURIComponent(runId) + '/repair', {method:'POST',body:{job_id:jobId,idempotency_key:state.retryKeys.get(identity)}});
+    if (state.epoch !== epoch) return;
+    if (result.ok !== true) throw new Error('The controller did not confirm the repair.');
+    state.retryKeys.delete(identity); notice('Repair accepted by the controller. Follow the recorded status for progress.', 'success');
+    state.fingerprints.delete('messages'); state.fingerprints.delete('board'); await refreshAfterMutation();
+  } catch (error) { if (state.epoch === epoch) notice(error.message + ' The request identity is kept; retrying will not duplicate work.', 'error'); }
+  finally { state.repairing = false; syncControls(); }
 }
 function showLogin(reason = '') {
   $('login-error').textContent = reason;
@@ -392,7 +460,7 @@ function message(role, body, at, evidence, key) {
 function renderMessages(run) {
   const messages = [...(run.messages || [])];
   const answerJobs = (run.jobs || []).filter((job) => job.stage === 'answer');
-  if (!changed('messages', [run.id, messages, run.retry, answerJobs.map((j) => [j.id, j.status, j.result, j.dispatch, j.retry])])) return;
+  if (!changed('messages', [run.id, messages, run.retry, run.recovery, answerJobs.map((j) => [j.id, j.status, j.result, j.dispatch, j.retry])])) return;
   const previousRun = $('messages').dataset.run;
   const nearBottom = $('messages').scrollHeight - $('messages').scrollTop - $('messages').clientHeight < 90;
   const items = [];
@@ -403,14 +471,14 @@ function renderMessages(run) {
     if (body) {
       const rendered = message(item.role === 'user' || item.sender === 'user' ? 'user' : 'assistant', body, item.created_at || item.at, item.evidence, 'message-' + item.id);
       if (item.source === 'controller_evidence') rendered.querySelector('.message-meta strong').textContent = 'Recorded evidence';
-      if (item.role !== 'user' && item.job_id) { const job = answerJobs.find((candidate) => candidate.id === item.job_id); const info = job?.retry || (run.retry?.job_id === item.job_id ? run.retry : null); if (info) rendered.append(retryControl(run.id, info, job)); }
+      if (item.role !== 'user' && item.job_id) { const job = answerJobs.find((candidate) => candidate.id === item.job_id); const info = job?.retry || (run.retry?.job_id === item.job_id ? run.retry : null); if (info) rendered.append(retryControl(run.id, info, job, run.recovery)); }
       items.push(rendered);
     }
   }
   for (const job of answerJobs) {
     if (job.status === 'succeeded' && job.result?.summary && !messages.some((item) => messageText(item) === job.result.summary)) items.push(message('assistant', job.result.summary, job.completed_at || run.updated_at, job.result.data, 'answer-' + job.id));
     if (['queued', 'running'].includes(job.status)) items.push(el('div', 'pending-message', job.dispatch?.message || (job.status === 'running' ? 'An agent is reading the run’s evidence…' : 'Follow-up queued for an agent.')));
-    if (['failed', 'blocked', 'cancelled', 'lost'].includes(job.status) && !messages.some((item) => item.job_id === job.id && item.role !== 'user')) { const item = message('system', 'Follow-up ' + human(job.status) + '. ' + (job.result?.summary || job.result?.error || 'No answer was recorded.'), job.completed_at); item.append(retryControl(run.id, job.retry || (run.retry?.job_id === job.id ? run.retry : null), job)); items.push(item); }
+    if (['failed', 'blocked', 'cancelled', 'lost'].includes(job.status) && !messages.some((item) => item.job_id === job.id && item.role !== 'user')) { const item = message('system', 'Follow-up ' + human(job.status) + '. ' + (job.result?.summary || job.result?.error || 'No answer was recorded.'), job.completed_at); item.append(retryControl(run.id, job.retry || (run.retry?.job_id === job.id ? run.retry : null), job, run.recovery)); items.push(item); }
   }
   replacePreserving($('messages'), items);
   $('messages').dataset.run = run.id;
@@ -593,14 +661,15 @@ function renderDetail() {
   $('page-title').title = run.idea || run.title || run.id;
   $('workspace-label').textContent = p?.name || run.project;
   $('page-context').textContent = history ? 'Session questions' : 'Run';
-  $('run-status').replaceWith(Object.assign(history ? el('span', 'history-status', 'History · unverified') : badge(run.status), { id: 'run-status' }));
+  $('run-status').replaceWith(Object.assign(history ? el('span', 'history-status', 'History · unverified') : run.recovery?.status !== 'recovered' && recoveryLabel(run.recovery) ? el('span', 'badge', recoveryLabel(run.recovery)) : badge(run.status), { id: 'run-status' }));
   $('run-brain').textContent = (run.brain_harness ? harnessName(run.brain_harness) : 'Project default') + ' · lead agent';
   const firstStarted = (run.jobs || []).map((job) => job.started_at).filter(Boolean).sort()[0];
   $('run-started').textContent = firstStarted ? 'Worker started ' + when(firstStarted, true) : 'Accepted ' + when(run.created_at, true) + ' · awaiting worker';
   $('copy-run-id').textContent = run.id;
   $('run-overview').hidden = history;
   const candidate = retryCandidate(run), info = run.retry || (candidate ? { available:true, job_id:candidate.id, stage:candidate.stage } : null);
-  $('run-retry').replaceChildren(retryControl(run.id, info, candidate)); $('run-retry').hidden = !!state.card || (!candidate && (!['failed','blocked'].includes(run.status) || !(info?.reason || info?.blocked_reason)));
+  if (changed('run-recovery', [run.id, run.recovery, history])) $('run-recovery').replaceChildren(recoveryStatus(run.recovery, run.id, false, !history)); $('run-recovery').hidden = !!state.card || !recoveryLabel(run.recovery);
+  $('run-retry').replaceChildren(retryControl(run.id, info, candidate, run.recovery)); $('run-retry').hidden = !!state.card || (!candidate && (!['failed','blocked'].includes(run.status) || !(info?.reason || info?.blocked_reason)));
   $('chat-controls').hidden = false;
   $('run-summary').hidden = history || !run.summary || (run.messages || []).some((item) => item.role !== 'user' && messageText(item) === run.summary);
   if (changed('run-summary', [run.id, run.summary])) $('run-summary').replaceChildren(formattedResponse(run.summary || ''));
@@ -629,7 +698,7 @@ function sidebar(open, focus = true) {
 }
 function saveDraft() { if (state.selected) state.drafts.set(state.selected, $('message').value); }
 function setView(view) {
-  $('run-retry').hidden = true;
+  $('run-retry').hidden = true; $('run-recovery').hidden = true;
   state.view = view;
   $('history-context').hidden = true;
   $('board-view').hidden = view !== 'board';
@@ -849,6 +918,7 @@ function renderBoard() {
       metadata.append(agent);
       metadata.append(el('span', 'card-mode', isHistory(card) ? 'Session history' : card.managed_externally ? 'External session' : card.autopilot ? 'Auto' : 'Manual'));
       article.append(open, metadata);
+      if (!card.managed_externally && recoveryLabel(card.recovery)) article.append(recoveryStatus(card.recovery, card.run_id, true));
       const machine = card.origin?.machine || (card.assignee?.worker_id ? state.snapshot?.workers?.find((worker) => worker.id === card.assignee.worker_id)?.machine || card.assignee.worker_id : null);
       if (machine) article.append(el('p', 'card-machine', machine));
       if (card.target_branch) { const branch = el('p', 'card-branch'); branch.append(icon('branch'), document.createTextNode(card.target_branch)); article.append(branch); }
@@ -859,7 +929,7 @@ function renderBoard() {
       article.addEventListener('dragstart', (event) => { state.dragCard = card.id; event.dataTransfer.setData('text/plain', card.id); event.dataTransfer.effectAllowed = 'move'; article.classList.add('dragging'); });
       article.addEventListener('dragend', () => { state.dragCard = null; article.classList.remove('dragging'); renderBoard(); for (const lane of $('kanban-board').querySelectorAll('.drop-target')) lane.classList.remove('drop-target'); });
       list.append(article);
-      if (['failed','blocked'].includes(card.status) && card.retry) article.append(retryControl(card.run_id, card.retry));
+      if (['failed','blocked'].includes(card.status) && card.retry) article.append(retryControl(card.run_id, card.retry, null, card.recovery));
     }
     if (!items.length) list.append(el('p', 'lane-empty', state.boardSearching ? 'Searching…' : state.boardLoading && !cards.length ? 'Loading cards…' : state.boardQuery.trim() ? 'No matches in this lane' : id === 'done' && !state.boardHistoryOpen && state.boardHistoryTotal ? `${state.boardHistoryTotal} completed sessions are collapsed. Browse or search them above.` : 'No cards'));
     if (items.length > limit) {
@@ -925,7 +995,9 @@ async function moveCard(id, lane) {
 function renderCardContext() {
   const card = state.card; if (!card) return;
   syncProjectContext(card.project);
-  $('card-retry').replaceChildren(['failed','blocked'].includes(card.status) ? retryControl(card.run_id, card.retry) : document.createTextNode(''));
+  const recovery = card.recovery || (state.detail?.id === card.run_id ? state.detail.recovery : null);
+  if (changed('card-recovery', [card.id, card.run_id, recovery, card.managed_externally])) $('card-recovery').replaceChildren(!card.managed_externally ? recoveryStatus(recovery, card.run_id) : document.createTextNode('')); $('card-recovery').hidden = !!card.managed_externally || !recoveryLabel(recovery);
+  $('card-retry').replaceChildren(['failed','blocked'].includes(card.status) ? retryControl(card.run_id, card.retry, null, recovery) : document.createTextNode(''));
   $('card-context').hidden = false; $('page-title').textContent = card.title; $('page-title').title = card.title;
   $('workspace-label').textContent = findProject(card.project)?.name || card.project; $('page-context').textContent = lanes.find(([id]) => id === card.lane)?.[1] || human(card.lane);
   laneOptions($('card-lane-move'), card);
@@ -1528,7 +1600,7 @@ $('passkey-form').addEventListener('submit', async (event) => {
 $('passkey-setup').addEventListener('close', () => state.passkeyAbort?.abort());
 function clearSession() {
   state.nodePermissions.clear(); state.executionSettings = null; state.executionDraft = null; $('execution-defaults').replaceChildren();
-  state.retryKeys.clear(); state.retrying = false;
+  state.retryKeys.clear(); state.retrying = false; state.repairing = false;
   state.messageSignature = null; state.messageKey = null;
   state.projectPreviewEpoch += 1; state.projectEditing = null; state.projectSaving = false;
   $('project-form').reset(); delete $('project-form').dataset.submission; delete $('project-form').dataset.key;
@@ -1540,7 +1612,7 @@ function clearSession() {
   state.drafts.clear(); state.fingerprints.clear(); session.remove('swarmhub.token');
   $('idea').value = ''; $('message').value = ''; $('quick-task').value = '';
   delete $('quick-form').dataset.submission; delete $('quick-form').dataset.key; delete $('quick-form').dataset.signature; $('run-search').value = ''; $('enrollment-result').replaceChildren();
-  for (const id of ['messages', 'jobs', 'timeline', 'nodes', 'usage-accounts', 'usage-totals', 'pipeline', 'sheet-pipeline', 'passkeys', 'auth-sessions', 'kanban-board', 'history-context', 'history-sync']) $(id).replaceChildren();
+  for (const id of ['messages', 'jobs', 'timeline', 'nodes', 'usage-accounts', 'usage-totals', 'pipeline', 'sheet-pipeline', 'passkeys', 'auth-sessions', 'kanban-board', 'history-context', 'history-sync', 'run-recovery', 'card-recovery']) $(id).replaceChildren();
   $('enrollment-result').hidden = true; $('enroll-panel').hidden = true; $('history-context').hidden = true; $('history-sync').hidden = true;
   if ($('inspector-sheet').open) $('inspector-sheet').close();
   if ($('passkey-setup').open) $('passkey-setup').close();

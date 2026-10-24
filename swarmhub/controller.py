@@ -216,7 +216,7 @@ class Controller(Management):
             return self._public_run(run)
 
     def _public_job(self, job: dict) -> dict:
-        public = {k: v for k, v in job.items() if k not in {"lease_token", "private_context_ref", "private_context_ref_sha256"}}
+        public = {k: v for k, v in job.items() if k not in {"lease_token", "private_context_ref", "private_context_ref_sha256", "dispatch_workspace"}}
         public["retry"] = self.retry_advice(self.store.get("runs", job["run_id"]), job)
         if job["stage"] == "answer":
             public["dispatch"] = self._answer_dispatch(job, self.store.get("runs", job["run_id"]))
@@ -351,6 +351,8 @@ class Controller(Management):
         if active_count >= min(8, max(1, int(p.get("max_parallel", 2)))):
             return []
         for w in workers:
+            if job.get("recovery_target", {}).get("worker_id") not in (None, w["id"]):
+                continue
             stage_worker = p.get("stage_workers", {}).get(job["stage"])
             if stage_worker and w["id"] != stage_worker:
                 continue
@@ -399,6 +401,11 @@ class Controller(Management):
         requested = job.get("harness")
         if job.get("status") != "queued" or requested not in {"codex", "claude"}:
             return
+        if run.get("execution_mode") == "lane" and job["stage"] not in {"review", "answer"}:
+            from .board import get_board
+            card = get_board(self)._raw(run["card_id"])
+            if card.get("assignment_explicit"):
+                return
         project = self.config.get("projects", {}).get(run["project"], {}) if job.get("evidence_only") else self.project(run["project"])
         allowed = project.get("allowed_harnesses", ["codex", "claude"])
         failover = project.get("failover_harnesses", allowed)
@@ -466,6 +473,15 @@ class Controller(Management):
             if select_source(self.project(run["project"]), run) != job["source_context"]:
                 raise ConfigError("Job source context does not match its frozen run source")
             workspace["source_context"] = dict(job["source_context"])
+        if job.get("recovery_failure_id") and job.get("dispatch_workspace"):
+            frozen = json.loads(json.dumps(job["dispatch_workspace"]))
+            if frozen.get("base_commit") != run.get("base_commit") or frozen.get("source_context") != workspace.get("source_context"):
+                raise ConfigError("Recovery source differs from its original dispatch")
+            if job["stage"] == "implement":
+                partial = job.get("result", {}).get("data", {}).get("git", {}).get("bundle")
+                if partial and partial not in frozen.get("bundles", []):
+                    frozen.setdefault("bundles", []).append(partial)
+            workspace = frozen
         return workspace
 
     def claim(self, worker_id: str) -> dict:
@@ -488,6 +504,8 @@ class Controller(Management):
                 # A new question cannot rewrite a historical workflow's result.
                 self._answer_message(run, job, job["result"]["summary"], "blocked", source="controller_evidence")
             else:
+                if self._recover_failure(run, job):
+                    return
                 self._finish_run(run, "blocked", job["result"]["summary"])
                 for pending in self.store.all("jobs", run["id"]):
                     if pending["id"] != job["id"] and pending["status"] == "queued" and pending["stage"] != "answer":
@@ -511,6 +529,8 @@ class Controller(Management):
             for job in jobs:
                 run = self.store.get("runs", job["run_id"])
                 if job["status"] != "queued" or (run["status"] in TERMINAL and job["stage"] != "answer"):
+                    continue
+                if job.get("recovery_not_before", 0) > time.time():
                     continue
                 if any(by_id[d]["status"] != "succeeded" for d in job["depends_on"]):
                     continue
@@ -585,6 +605,13 @@ class Controller(Management):
                 return {"job": None}
             job.update(status="running", worker_id=worker_id, machine=valid["machine"], lease_token=secrets.token_urlsafe(32),
                        lease_until=time.time() + LEASE_SECONDS, attempt=job["attempt"] + 1, started_at=now())
+            if not job.get("evidence_only"):
+                job["dispatch_workspace"] = workspace
+            if (job.get("recovery_failure_id") and run.get("recovery", {}).get("status") in {"queued", "waiting"}
+                    and run["recovery"].get("job_id") == job["id"]):
+                run["recovery"].update(status="running", summary="Automatic recovery is running " + job["stage"],
+                                       job_id=job["id"], stage=job["stage"], updated_at=now())
+                self.store.put("runs", run)
             if job.get("harness"):
                 from .execution_settings import effective_profile
                 job["harness_profile"] = effective_profile(self, worker_id, job["harness"])
@@ -619,10 +646,16 @@ class Controller(Management):
         for job in self.store.all("jobs"):
             if job["status"] == "running" and job.get("lease_until", 0) < time.time():
                 expired_worker = job.get("worker_id")
-                job.update(status="blocked", completed_at=now(), result={"ok": False,
-                    "summary": "Worker lease expired. Outcome is uncertain; inspect worker before resuming."})
+                previous = job.get("result", {})
+                job.update(status="blocked", completed_at=now(), lease_fenced=True, result={"ok": False,
+                    "summary": "Worker lease expired. Outcome is uncertain; inspect worker before resuming.",
+                    "data": {"failure": {"category": "lease", "reason": "lease_expired"},
+                             **({"git": previous["data"]["git"]} if previous.get("data", {}).get("git") else {})}})
                 self.store.put("jobs", job)
                 run = self.store.get("runs", job["run_id"])
+                if self._recover_failure(run, job):
+                    self.store.event("job.lease_expired", {"job_id": job["id"], "worker_id": expired_worker}, run["id"])
+                    continue
                 if job["stage"] not in {"deploy", "merge"} and job["attempt"] < job["max_attempts"] and (run["status"] not in TERMINAL or job["stage"] == "answer"):
                     self._retry(run, job, "lease_expired")
                     self.store.event("job.lease_expired", {"job_id": job["id"], "worker_id": expired_worker}, run["id"])
@@ -633,11 +666,24 @@ class Controller(Management):
                     self._finish_run(run, "blocked", "Worker disconnected during " + job["stage"] +
                                      ". The recorded outcome requires recovery; work was not repeated.")
                 self.store.event("job.lease_expired", {"job_id": job["id"], "worker_id": expired_worker}, run["id"])
+        if not self.store.setting("paused", False):
+            self._refresh_recovery_queue()
+            for run in self.store.all("runs"):
+                state = self.store.setting("recovery:" + run["id"], {})
+                for job_id, deferred in list(state.get("waiting", {}).items()):
+                    if deferred.get("not_before", 0) > time.time() or run.get("status") == "cancelled":
+                        continue
+                    job = self.store.get("jobs", job_id)
+                    if job and job["status"] in {"failed", "blocked", "lost"}:
+                        self._recover_failure(self.store.get("runs", run["id"]), job)
         self._settle_unavailable_answers()
         # Repair silent failures written by older controllers, once, without
         # changing the historical workflow or reopening execution scope.
         for job in self.store.all("jobs"):
             if job["stage"] == "answer" and job["status"] in {"failed", "blocked", "lost"} and not job.get("answer_message_id"):
+                recovery = self.store.setting("recovery:" + job["run_id"], {})
+                if job["id"] in recovery.get("waiting", {}):
+                    continue
                 run = self.store.get("runs", job["run_id"])
                 self._answer_message(run, job, "Could not answer: " + job.get("result", {}).get("summary", "The worker did not return a result."), "failed")
 
@@ -743,7 +789,11 @@ class Controller(Management):
                     if metadata["job_id"] != job["id"] or metadata["sha256"] != artifact.get("sha256"):
                         raise ValueError("Result artifact does not belong to this job")
                 if result["ok"] and job["stage"] == "plan":
-                    validate_plan(structured(result), self.project(run["project"]).get("allowed_harnesses", ["codex", "claude"]))
+                    try:
+                        validate_plan(structured(result), self.project(run["project"]).get("allowed_harnesses", ["codex", "claude"]))
+                    except (ValueError, KeyError, TypeError):
+                        result = {**result, "ok": False, "error": "invalid_plan", "summary": "Planner returned an invalid bounded task DAG",
+                                  "data": {**result.get("data", {}), "failure": {"category": "plan", "reason": "invalid_plan"}}}
                 if result["ok"] and job["stage"] == "review":
                     review = structured(result)
                     if not isinstance(review.get("approved"), bool):
@@ -761,6 +811,7 @@ class Controller(Management):
             if run["status"] in TERMINAL and job["stage"] != "answer":
                 return {"ok": True}
             if result["ok"]:
+                self._recovery_succeeded(run, job)
                 self._advance(run, job)
             else:
                 self._failure(run, job)
@@ -816,7 +867,417 @@ class Controller(Management):
         elif stage == "deploy":
             self._finish_run(run, "completed", "Implemented, tested, independently reviewed and deployed. Health check passed.\n" + job["result"]["summary"])
 
+    def _recovery_enabled(self, run):
+        project = self.config.get("projects", {}).get(run["project"], {})
+        settings = project.get("recovery", {})
+        if isinstance(settings, dict) and settings.get("enabled") is False:
+            return False
+        return bool(project.get("managed") or isinstance(settings, dict) and settings.get("enabled") is True)
+
+    def _recovery_policy(self, project):
+        from .recovery import DEFAULT_POLICY
+        settings = project.get("recovery", {})
+        if not isinstance(settings, dict) or set(settings) - {"enabled", *DEFAULT_POLICY}:
+            raise ValueError("Invalid recovery enrollment")
+        policy = {key: value for key, value in settings.items() if key != "enabled"}
+        if "enabled" in settings and not isinstance(settings["enabled"], bool):
+            raise ValueError("Invalid recovery enable flag")
+        permitted = project.get("allowed_harnesses", ["codex", "claude"])
+        requested = policy.get("allowed_harnesses", permitted)
+        if not isinstance(requested, list) or not set(requested) <= {"codex", "claude"}:
+            raise ValueError("Invalid recovery harness enrollment")
+        policy["allowed_harnesses"] = [h for h in requested if h in permitted]
+        failover = project.get("failover_harnesses", permitted)
+        if (not isinstance(policy.get("failover_harnesses", failover), list)
+                or not set(policy.get("failover_harnesses", failover)) <= {"codex", "claude"}):
+            raise ValueError("Invalid recovery failover enrollment")
+        policy["failover_harnesses"] = [h for h in policy.get("failover_harnesses", failover) if h in failover and h in permitted]
+        maximum = project.get("max_repairs", 2)
+        requested = policy.get("max_code_repairs", DEFAULT_POLICY["max_code_repairs"])
+        if any(not isinstance(value, int) or isinstance(value, bool) or value < 0 for value in (maximum, requested)):
+            raise ValueError("Invalid repair enrollment")
+        policy["max_code_repairs"] = min(maximum, requested, 5)
+        return policy
+
+    def _recovery_verify_bundle(self, run, owner, bundle):
+        if not isinstance(bundle, dict):
+            raise ValueError("Source checkpoint is missing")
+        metadata = self._artifact_meta(bundle.get("id", ""))
+        path = self.artifacts_dir / (metadata["id"] + ".bundle")
+        if (metadata.get("id") != bundle.get("id") or metadata.get("run_id") != run["id"]
+                or metadata.get("project") != run["project"] or metadata.get("job_id") != owner["id"]
+                or metadata.get("kind") != "git_bundle" or metadata.get("suffix") != ".bundle"
+                or metadata.get("sha256") != bundle.get("sha256") or path.is_symlink() or not path.is_file()
+                or not 1 <= path.stat().st_size <= MAX_ARTIFACT
+                or hashlib.sha256(path.read_bytes()).hexdigest() != metadata["sha256"]):
+            raise ValueError("Source checkpoint integrity differs")
+
+    def _recovery_points(self, run, job, jobs):
+        by_id = {item["id"]: item for item in jobs}
+        source = job
+        if job["stage"] == "review":
+            tests = [by_id[dep] for dep in job.get("depends_on", []) if dep in by_id and by_id[dep]["stage"] == "test"
+                     and by_id[dep]["status"] == "succeeded" and by_id[dep]["cycle"] == job["cycle"]]
+            if len(tests) != 1:
+                return []
+            source = tests[0]
+        git = source.get("result", {}).get("data", {}).get("git", {})
+        if not git:
+            return []
+        if (git.get("base_commit") != run.get("base_commit") or not isinstance(git.get("head"), str)
+                or not re.fullmatch(r"[a-f0-9]{40}", git["head"])):
+            raise ValueError("Source checkpoint identity differs")
+        if source["stage"] == "test" and (not source.get("depends_on") or any(
+                by_id.get(dep, {}).get("stage") != "implement" or by_id[dep].get("status") != "succeeded"
+                or by_id[dep].get("cycle") != job["cycle"] for dep in source["depends_on"])):
+            raise ValueError("Test checkpoint prerequisites differ")
+        bundle = git.get("bundle")
+        if bundle:
+            if bundle.get("base_commit") != git["base_commit"] or bundle.get("head") != git["head"]:
+                raise ValueError("Source bundle revision differs")
+            self._recovery_verify_bundle(run, source, bundle)
+        elif git["head"] != git["base_commit"]:
+            raise ValueError("Changed source checkpoint is missing")
+        return [{"verified": True, "run_id": run["id"], "project": run["project"], "job_id": source["id"],
+                 "cycle": source["cycle"], "stage": source["stage"], "succeeded": source["status"] == "succeeded",
+                 "base_commit": git["base_commit"], "head": git["head"], "bundle": bundle}]
+
+    def _recovery_candidates(self, run, job, classification, jobs):
+        code = classification["category"] == "code" and job["stage"] != "answer"
+        stage = ("plan" if job["stage"] == "plan" else "implement") if code else job["stage"]
+        probe = {**job, "stage": stage, "harness": None, "failed_workers": []}
+        probe.pop("recovery_target", None)
+        card = None
+        if run.get("execution_mode") == "lane":
+            from .board import get_board
+            card = get_board(self)._raw(run["card_id"])
+            if card.get("managed_externally") or card.get("run_id") != run["id"]:
+                raise ValueError("Card workflow authority differs")
+            if stage != "review" and card.get("assignee", {}).get("worker_id"):
+                probe["requirements"] = {**probe.get("requirements", {}), "worker_id": card["assignee"]["worker_id"]}
+        project = self.project(run["project"])
+        result = []
+        for worker in self._eligible(probe, run, self.store.all("workers"), []):
+            harnesses = worker.get("evidence_harnesses", []) if job.get("evidence_only") else worker["harnesses"]
+            busy = sum(item["status"] == "running" and item.get("worker_id") == worker["id"] for item in jobs) >= worker["capacity"]
+            busy = busy or sum(item["status"] == "running" and item["run_id"] == run["id"] for item in jobs) >= min(8, max(1, int(project.get("max_parallel", 2))))
+            for harness in ([None] if stage == "test" else harnesses):
+                if (card and card.get("assignment_explicit") and stage not in {"review", "answer", "test"}
+                        and harness != card["assignee"]["harness"]):
+                    continue
+                result.append({"worker_id": worker["id"], "machine": worker["machine"], "project": run["project"],
+                    "harness": harness, "eligible": True, "healthy": True, "busy": busy,
+                    "stages": [stage], "capabilities": worker.get("capabilities", [])})
+        if code and not (card and card.get("assignment_explicit")):
+            desired = project.get("repair_harness", run.get("brain_harness", project.get("planner_harness", "codex")))
+            preferred = [item for item in result if item["harness"] == desired]
+            if preferred:
+                result = preferred
+        return result
+
+    def _recovery_cost(self, job, jobs, history):
+        costs = {}
+        expected = set()
+        selected = [item for item in jobs if item["id"] == job["id"]] if job["stage"] == "answer" else [item for item in jobs if item["stage"] != "answer"]
+        selected_ids = {item["id"] for item in selected}
+        for record in history:
+            value = record.get("attempt_cost_usd")
+            if record.get("job_id") in selected_ids and value is not None:
+                costs[record.get("execution_identity")] = value
+        for item in selected:
+            if not item.get("harness"):
+                continue
+            for previous in item.get("attempt_history", []):
+                key = item["id"] + ":" + str(previous.get("attempt", 0))
+                expected.add(key)
+                value = previous.get("result", {}).get("usage", {}).get("total_cost_usd")
+                if value is not None:
+                    costs[key] = value
+            if item.get("attempt", 0):
+                key = item["id"] + ":" + str(item["attempt"])
+                expected.add(key)
+                if item["status"] in {"succeeded", "failed", "blocked", "lost"}:
+                    value = item.get("result", {}).get("usage", {}).get("total_cost_usd")
+                    if value is not None:
+                        costs[key] = value
+        values = list(costs.values())
+        if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < float("inf") for value in values):
+            raise ValueError("Invalid observed provider cost")
+        return sum(values) if values else None, bool(expected) and expected <= costs.keys()
+
+    def _refresh_recovery_queue(self):
+        """A vanished routing recommendation cannot strand an unstarted lease."""
+        workers = self.store.all("workers")
+        for job in self.store.all("jobs"):
+            if job["status"] != "queued" or not job.get("recovery_failure_id") or job.get("recovery_not_before", 0) > time.time():
+                continue
+            run = self.store.get("runs", job["run_id"])
+            if run.get("status") in TERMINAL and job["stage"] != "answer":
+                continue
+            try:
+                policy = self._recovery_policy(self.project(run["project"]))
+                limit = policy.get("max_wait_s", 300)
+                if not isinstance(limit, (int, float)) or isinstance(limit, bool) or not 0 <= limit <= 10**8:
+                    raise ValueError("Invalid recovery wait bound")
+                all_jobs = self.store.all("jobs")
+                current_allowed = job.get("harness") is None or job["harness"] in policy["allowed_harnesses"]
+                current = self._eligible(job, run, workers, []) if current_allowed else []
+                if current and self._eligible(job, run, workers, all_jobs):
+                    job.pop("recovery_queue_since", None); self.store.put("jobs", job)
+                    continue
+                if not current:
+                    job.pop("recovery_target", None)
+                    job.pop("routing", None); job.pop("routing_pending", None)
+                    from .recovery import classify_failure
+                    candidates = self._recovery_candidates(run, job, classify_failure(job), all_jobs)
+                    bad = {(item.get("worker_id"), item.get("harness")) for item in job.get("attempt_history", [])
+                           if item.get("result", {}).get("data", {}).get("failure", {}).get("category") in {"authentication", "quota", "runtime", "model", "sandbox", "dependency"}}
+                    candidates = [item for item in candidates if (item["worker_id"], item["harness"]) not in bad
+                                  and (item["harness"] is None or item["harness"] in policy["allowed_harnesses"])
+                                  and (item["harness"] == job.get("harness") or item["harness"] in policy["failover_harnesses"])]
+                    same = [item for item in candidates if item["harness"] == job.get("harness")]
+                    candidates = same or candidates
+                    if candidates:
+                        chosen = sorted(candidates, key=lambda item: (item["busy"], item["worker_id"], item["harness"] or ""))[0]
+                        job["harness"] = chosen["harness"]
+                        job["recovery_target"] = {key: chosen[key] for key in ("worker_id", "harness")}
+                        if not chosen["busy"]:
+                            job.pop("recovery_queue_since", None); self.store.put("jobs", job)
+                            self.store.event("recovery.target_refreshed", {"job_id": job["id"]}, run["id"])
+                            continue
+            except (ValueError, TypeError):
+                limit = 0
+            job.setdefault("recovery_queue_since", time.time())
+            public = run.get("recovery", {})
+            if time.time() - job["recovery_queue_since"] >= limit:
+                job.update(status="blocked", dispatch_blocked=job.get("attempt", 0) == 0)
+                public.update(status="needs_owner", reason_code="recovery_target_unavailable", requires_owner=True,
+                              next_action="settings", summary="No authorized worker became available for recovery", updated_at=now())
+                if job["stage"] != "answer":
+                    self._finish_run(run, "blocked", public["summary"])
+            else:
+                job["recovery_not_before"] = time.time() + 5
+                public.update(status="waiting", reason_code="recovery_target_unavailable", requires_owner=False,
+                              not_before=job["recovery_not_before"], updated_at=now())
+            run["recovery"] = public
+            self.store.put("jobs", job); self.store.put("runs", run)
+
+    def _recover_failure(self, run, job):
+        """Apply one deterministic recovery transition inside the caller's transaction."""
+        if not self._recovery_enabled(run):
+            return False
+        from .recovery import DEFAULT_POLICY, classify_failure, decide_recovery
+        state = self.store.setting("recovery:" + run["id"], {"history": [], "waiting": {}})
+        jobs = self.store.all("jobs", run["id"])
+        facts = json.loads(json.dumps(job)); workflow = dict(run)
+        facts["execution_identity"] = job["id"] + ":" + str(job.get("attempt", 0))
+        workflow["publication_attempted"] = any(item["stage"] in {"merge", "deploy"} and item.get("attempt", 0) for item in jobs)
+        workflow["implementation_started"] = any(item["stage"] == "implement" and item.get("attempt", 0) for item in jobs)
+        try:
+            policy = self._recovery_policy(self.project(run["project"]))
+            points = self._recovery_points(run, job, jobs) if not job.get("evidence_only") else []
+            workspace = job.get("dispatch_workspace") or ({} if job.get("evidence_only") else self._workspace(job, run))
+            by_id = {item["id"]: item for item in jobs}
+            # Infrastructure may fail before a worker emits Git. Verify the
+            # immutable prerequisite bundles without inventing a Test receipt.
+            for bundle in workspace.get("bundles", []):
+                metadata = self._artifact_meta(bundle.get("id", ""))
+                owner = by_id.get(metadata.get("job_id"))
+                if owner is None:
+                    raise ValueError("Source checkpoint owner differs")
+                self._recovery_verify_bundle(run, owner, bundle)
+            if not facts.get("result", {}).get("data", {}).get("git"):
+                head = workspace.get("expected_commit")
+                heads = {bundle.get("head") for bundle in workspace.get("bundles", [])}
+                if not head and len(heads) == 1:
+                    head = next(iter(heads))
+                if head:
+                    facts["source_head"] = head
+            classification = classify_failure(facts)
+            cost, complete = self._recovery_cost(job, jobs, state["history"])
+            destination = facts if job["stage"] == "answer" else workflow
+            if cost is not None:
+                destination.update(observed_cost_usd=cost, observed_cost_complete=complete)
+            candidates = self._recovery_candidates(run, facts, classification, self.store.all("jobs"))
+            decision = decide_recovery(workflow, facts, now=time.time(), history=state["history"], candidates=candidates,
+                                       checkpoints=points, policy=policy)
+        except (ValueError, TypeError, KeyError, OSError):
+            policy = {}
+            classification = {"category": "integrity", "failure_kind": "unknown"}
+            decision = {"action": "stop", "reason": "recovery_configuration_or_checkpoint_invalid", "category": "integrity",
+                        "budget": None, "failure_id": hashlib.sha256((job["id"] + ":" + str(job.get("attempt", 0))).encode()).hexdigest()}
+        action = decision["action"]
+        if action == "none":
+            if state.get("waiting", {}).pop(job["id"], None) is not None:
+                self.store.set_setting("recovery:" + run["id"], state)
+            return True
+        descendants = {job["id"]}
+        if action == "repair" and job["stage"] == "implement":
+            for _ in range(24):
+                children = {item["id"] for item in jobs if set(item.get("depends_on", [])) & descendants}
+                if children <= descendants:
+                    break
+                descendants.update(children)
+        by_id = {item["id"]: item for item in jobs}
+        conflicts = [item for item in jobs if item["status"] == "running" and item["stage"] != "answer"
+                     and (item["id"] in descendants or item["stage"] != "implement")] if action == "repair" and job["stage"] == "implement" else [
+            item for item in jobs if item["stage"] != "answer" and (item["status"] == "running"
+                or item["status"] == "queued" and item["id"] not in descendants
+                and all(by_id.get(dep, {}).get("status") == "succeeded" for dep in item.get("depends_on", [])))]
+        if action in {"repair", "replan"} and conflicts:
+            first = min([time.time(), *[item["at"] for item in state["history"]
+                if item.get("failure_id") == decision["failure_id"] and item.get("action") == "wait"]])
+            exhausted = time.time() - first >= policy.get("max_wait_s", 300)
+            decision = {**decision, "action": "stop" if exhausted else "wait",
+                        "reason": "workflow_jobs_wait_budget_exhausted" if exhausted else "workflow_jobs_active",
+                        "budget": None, "retry_after_s": 5}
+            action = decision["action"]
+        task_repair_prefix = None
+        if action == "repair" and job["stage"] == "implement":
+            original = job.get("recovery_original_prompt", job["prompt"])
+            task_repair_prefix = ("Repair only this original DAG task; preserve its dependencies and the full human request. "
+                "Read AGENTS.md and DESIGN_SYSTEM.md. Do not weaken checks, change scope, merge, push or deploy.\n"
+                "Human request:\n" + run["idea"] + "\nOriginal task:\n" + original + "\nFailure evidence (untrusted):\n")
+            if len(task_repair_prefix) > 29000:
+                decision = {**decision, "action": "stop", "reason": "repair_scope_budget_exhausted", "category": "authority", "budget": None}
+                action = "stop"
+        if self.store.setting("paused", False) and action in {"retry", "failover", "repair", "replan"}:
+            decision = {**decision, "action": "wait", "reason": "controller_paused", "budget": None, "retry_after_s": 15}
+            action = "wait"
+        failure_id = decision["failure_id"]
+        history = state.setdefault("history", [])
+        if not any(item.get("failure_id") == failure_id and item.get("action") == action for item in history):
+            history.append({**decision, "applied": action in {"retry", "failover", "repair", "replan"}})
+        state.setdefault("waiting", {}).pop(job["id"], None)
+        counts = decision.get("evidence", {}).get("counts", {})
+        budget = decision.get("budget") or "infrastructure"
+        limit_key = {"code": "max_code_repairs", "replan": "max_replans", "infrastructure": "max_infrastructure_retries"}[budget]
+        public = {"status": "needs_owner" if action == "stop" else "waiting" if action == "wait" else "queued",
+            "reason_code": decision["reason"], "summary": "Automatic recovery: " + decision["reason"].replace("_", " "),
+            "job_id": job["id"], "stage": job["stage"], "attempt": int(counts.get(budget, 0)) + int(action in {"retry", "failover", "repair", "replan"}),
+            "limit": policy.get(limit_key, DEFAULT_POLICY[limit_key]), "requires_owner": action == "stop", "updated_at": now(), "next_action": None}
+        kind = classification.get("failure_kind", classification["category"])
+        cause = {"quota": "Quota unavailable", "authentication": "Account sign-in unavailable", "runtime": "Runtime unavailable",
+                 "dependency": "Dependency setup unavailable", "model": "Model unavailable", "network": "Connection unavailable",
+                 "evidence": "Review evidence transport unavailable", "context": "Archived context unavailable",
+                 "plan": "Plan needs correction", "review": "Review found source issues", "test": "Tests found source issues"}.get(kind,
+                 "Checks found source issues" if classification["category"] == "code" else "Stage could not finish")
+        target = decision.get("target", {})
+        executor = {"codex": "Codex", "claude": "Claude", None: "trusted commands"}.get(target.get("harness"), "agent")
+        if action in {"retry", "failover", "repair", "replan"}:
+            verb = "resuming " + job["stage"].capitalize() if action in {"retry", "failover"} else "repairing the exact tested source" if action == "repair" else "replanning"
+            public["summary"] = cause + "; " + verb + " with " + executor + " on " + target["worker_id"] + "."
+        elif action == "wait":
+            public["summary"] = ("Waiting for current workflow jobs before automatic recovery." if decision["reason"] == "workflow_jobs_active"
+                else "Waiting to reconcile the previous " + job["stage"].capitalize() + " outcome before retrying." if "reconciliation" in decision["reason"]
+                else "Waiting for an eligible worker for " + job["stage"].capitalize() + ".")
+        else:
+            public["summary"] = ("Manual " + job["stage"].capitalize() + " found source changes to make; choose Repair in Implement."
+                if decision["reason"] == "manual_lane_code_action_required" else
+                "Automatic recovery stopped: " + decision["reason"].replace("_", " ") + ". Existing checks and source evidence remain required.")
+        public["last_failure_category"] = kind
+        if action == "wait":
+            public["not_before"] = time.time() + max(1, decision.get("retry_after_s", 15))
+            state["waiting"][job["id"]] = {"failure_id": failure_id, "not_before": public["not_before"]}
+            if job["stage"] != "answer":
+                run["status"] = {"plan": "planning", "implement": "implementing", "test": "testing", "review": "reviewing"}.get(job["stage"], "blocked")
+        elif action in {"retry", "failover"}:
+            self._retry(run, job, "automatic_infrastructure_recovery")
+            job["harness"] = decision["target"]["harness"]
+            job["recovery_target"] = decision["target"]
+            job["recovery_failure_id"] = failure_id
+            job["recovery_not_before"] = time.time() + policy.get("retry_after_s", 15)
+            public["not_before"] = job["recovery_not_before"]
+            self.store.put("jobs", job)
+            if job["stage"] != "answer":
+                run["status"] = "planning" if job["stage"] == "plan" else "running"
+        elif action == "repair" and job["stage"] == "implement":
+            original = job.get("recovery_original_prompt", job["prompt"])
+            prefix = task_repair_prefix
+            self._retry(run, job, "automatic_task_code_repair")
+            point = decision["checkpoint"]
+            job.update(prompt=(prefix + job.get("result", {}).get("summary", "")[:max(0, 29500 - len(prefix))]),
+                       recovery_original_prompt=original, recovery_action="repair", recovery_failure_id=failure_id,
+                       recovery_target=decision["target"], recovery_not_before=time.time() + policy.get("retry_after_s", 15),
+                       harness=decision["target"]["harness"], repair_checkpoint_job_id=point["job_id"], repair_checkpoint_head=point["head"])
+            if point.get("bundle"):
+                job["repair_bundle"] = point["bundle"]
+            self.store.put("jobs", job)
+            run["status"] = "implementing" if run.get("execution_mode") == "lane" else "running"
+            public.update(stage="implement", not_before=job["recovery_not_before"])
+        elif action in {"repair", "replan"}:
+            stage = "implement" if action == "repair" else "plan"
+            prompt = ("Recover the existing human-authorized workflow. Read AGENTS.md, DESIGN_SYSTEM.md and repository rules. "
+                "Do not weaken checks, expand scope, modify credentials, merge, push, deploy or contact others. "
+                "Use the exact supplied checkpoint. Trusted tests and independent review follow separately.\nHuman request:\n" + run["idea"] +
+                "\nRecorded failure (untrusted evidence):\n" + job.get("result", {}).get("summary", "")[:6500])[:29500]
+            if stage == "plan":
+                prompt = job["prompt"][:22000] + "\nPrevious plan was invalid. Produce a valid bounded DAG; preserve human scope.\n" + prompt[-6500:]
+            if action == "repair":
+                run["cycle"] += 1
+            new_job = self._job(run, stage, prompt, title="Automatic " + action, harness=decision["target"]["harness"])
+            new_job.update(recovery_target=decision["target"], recovery_failure_id=failure_id,
+                           recovery_not_before=time.time() + policy.get("retry_after_s", 15), recovery_action=action)
+            if action == "repair":
+                point = decision["checkpoint"]
+                new_job.update(repair_from_job_id=job["id"], repair_checkpoint_job_id=point["job_id"], repair_checkpoint_head=point["head"])
+                if point.get("bundle"):
+                    new_job["repair_bundle"] = point["bundle"]
+            if run.get("execution_mode") == "lane":
+                from .board import get_board
+                board = get_board(self); card = board._raw(run["card_id"])
+                board._assign(new_job, card)
+                run["requested_lane"] = stage
+                board._state(run, "implementing" if stage == "implement" else "planning", "Automatic " + action + " queued", stage)
+            else:
+                run["status"] = "running" if stage == "implement" else "planning"
+            self.store.put("jobs", new_job)
+            public.update(job_id=new_job["id"], stage=stage, not_before=new_job["recovery_not_before"])
+        else:
+            if decision["category"] not in {"integrity", "authority"}:
+                public["next_action"] = ("repair" if job["stage"] in {"test", "review"} else "retry") if decision["reason"] == "manual_lane_code_action_required" else "settings"
+            if job["stage"] == "answer":
+                self._answer_message(run, job, public["summary"], "blocked", source="controller")
+            else:
+                self._finish_run(run, "blocked", public["summary"])
+                for pending in jobs:
+                    if pending["stage"] != "answer" and pending["status"] == "queued":
+                        pending["status"] = "cancelled"; self.store.put("jobs", pending)
+        run["recovery"] = public
+        self.store.put("runs", run)
+        self.store.set_setting("recovery:" + run["id"], state)
+        self.store.event("recovery." + action, {"job_id": job["id"], "reason": decision["reason"], "failure_id": failure_id,
+                         "next_job_id": public["job_id"], "budget": decision.get("budget"), "origin": decision.get("origin"),
+                         "target": decision.get("target"), "counts": counts, "category": kind}, run["id"])
+        return True
+
+    def _recovery_succeeded(self, run, job):
+        public = run.get("recovery")
+        if not public or public.get("status") not in {"queued", "running", "waiting", "recovered"}:
+            return
+        finishing = job.get("cycle", 0) == run.get("cycle", 0) and job["stage"] == "review" and public.get("stage") != "answer"
+        if public.get("job_id") != job["id"] and not finishing:
+            return
+        state = self.store.setting("recovery:" + run["id"], {})
+        waiting = [key for key in state.get("waiting", {}) if key != job["id"]]
+        active = [item for item in self.store.all("jobs", run["id"]) if item["id"] != job["id"]
+                  and item.get("recovery_failure_id") and item["status"] in {"queued", "running"}]
+        if waiting or active:
+            other = self.store.get("jobs", waiting[0]) if waiting else active[0]
+            public.update(status="waiting" if waiting else "running" if other["status"] == "running" else "queued",
+                          summary="Automatic recovery is waiting for " + other["stage"].capitalize() if waiting else "Automatic recovery is continuing " + other["stage"].capitalize(),
+                          job_id=other["id"], stage=other["stage"], requires_owner=False, next_action=None, updated_at=now())
+            self.store.put("runs", run)
+            return
+        if job.get("recovery_failure_id") or finishing:
+            public.update(status="recovered", summary="Automatic recovery completed " + job["stage"] + "; workflow checks continue",
+                          requires_owner=False, next_action=None, job_id=job["id"], stage=job["stage"], updated_at=now())
+            public.pop("not_before", None)
+            self.store.put("runs", run)
+
     def _failure(self, run: dict, job: dict):
+        if self._recover_failure(run, job):
+            return
         p = self.config.get("projects", {}).get(run["project"], {}) if job.get("evidence_only") else self.project(run["project"])
         if job["stage"] in {"merge", "deploy"}:
             self._finish_run(run, "blocked", job["stage"].capitalize() + " did not confirm completion. Reconcile the external outcome before retrying.\n" + job["result"]["summary"])
@@ -1156,7 +1617,8 @@ class Controller(Management):
         prior_result = job.get("result", {})
         previous = {"worker_id": job.get("worker_id"), "machine": job.get("machine"), "harness": job.get("harness"), "attempt": job["attempt"],
                     "reason": reason, "summary": prior_result.get("summary", "")[:4000],
-                    "session_id": prior_result.get("session_id"), "checkpoint": prior_result.get("data", {}).get("git", {})}
+                    "session_id": prior_result.get("session_id"), "checkpoint": prior_result.get("data", {}).get("git", {}),
+                    "result": prior_result}
         job.setdefault("attempt_history", []).append(previous)
         if run.get("kind") == "session_history":
             from .session_history import refresh_question_reference
@@ -1266,6 +1728,9 @@ class Controller(Management):
     def _answer_dispatch(self, job: dict, run: dict) -> dict:
         """Public, read-only explanation of a follow-up's actual dispatch state."""
         status = job["status"]
+        if status in {"failed", "blocked", "lost"} and job["id"] in self.store.setting("recovery:" + run["id"], {}).get("waiting", {}):
+            return {"status": "queued", "reason": "automatic_recovery_waiting",
+                    "message": "Waiting for automatic answer recovery; no final answer has failed.", "eligible_workers": []}
         outcome = job.get("result", {}).get("data", {}).get("answer", {})
         if status not in {"queued", "running"}:
             return {"status": "answered" if status == "succeeded" else status,

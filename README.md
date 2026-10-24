@@ -45,7 +45,7 @@ Managed projects collect PNG screenshots and JSON receipts written directly into
 
 Managed projects enable declared dependency setup by default before implementation and trusted tests. Installation stays inside each isolated job worktree and must be allowed by both project and worker enrollment. The project API’s `auto_install_dependencies` setting controls this behavior; manually enrolled projects need the matching private worker setting.
 
-Supported setup uses npm lockfiles, pinned pnpm/Yarn versions with their lockfiles, or pinned `requirements.txt` packages installed as wheels in a private Python environment. JavaScript lifecycle scripts are disabled, manifests and lockfiles must remain unchanged, and completed setup can be reused for the same manifest digest. Planning, review and private-history questions do not install dependencies. Required host runtimes and package-manager executables must already exist on the worker. Missing tools, unsupported declarations and installation errors are recorded as failures; correct the worker or project configuration, then use **Retry failed stage**.
+Supported setup uses npm lockfiles, pinned pnpm/Yarn versions with their lockfiles, or pinned `requirements.txt` packages installed as wheels in a private Python environment. JavaScript lifecycle scripts are disabled, manifests and lockfiles must remain unchanged, and completed setup can be reused for the same manifest digest. Planning, review and private-history questions do not install dependencies. A runtime preflight selects compatible existing tools for each managed implementation/test job without editing shell profiles. Missing tools can route the job to another enrolled worker; unsupported or contradictory project declarations require attention.
 
 ## Durable execution
 
@@ -57,6 +57,8 @@ from a different source, return the card to To do and make a new plan.
 Each job uses an isolated Git worktree. Immutable bundles transfer source between machines; trusted tests combine the implementation before independent read-only review. Completion policy is enrolled per project: verify only, merge the exact verified head, or merge and deploy it with a revision health check. Publication requires matching local and controller authorization. Agent text cannot supply commands or expand those permissions.
 
 Lease fencing prevents stale completions from taking ownership. Safe agent stages can fail over to another available worker or harness. Publication with an uncertain outcome blocks for reconciliation. A supervisor restarts the controller over its local SQLite state; [backup/restore](docs/migration.md) moves the controller without moving model credentials. Run one controller per state directory.
+
+Managed workflows use [automatic recovery](docs/recovery.md): temporary infrastructure failures have a separate retry budget, code repairs resume verified source checkpoints, and controller restarts retain decisions and wait deadlines. The board and run show what recovery is doing. Manual cards keep their lane boundaries; an uncertain publication, invalid evidence or unresolved execution outcome asks for attention instead of silently repeating work.
 
 Existing direct Codex/Claude work can also appear as [read-only Agent Hub cards](docs/agent-hub-intake.md), with reported stages and explicitly unverified completion. Normal worker results include [saved-session resume instructions](docs/sessions.md).
 

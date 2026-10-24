@@ -149,6 +149,7 @@ export class ApiClient {
   cancel = (id: string) =>
     this.request(`/api/v1/runs/${encodeURIComponent(id)}/cancel`, "POST", {});
   retry = (id: string, job: string, key: string) => this.request<{ ok: boolean }>(`/api/v1/runs/${encodeURIComponent(id)}/retry`, "POST", { job_id: job, idempotency_key: key });
+  repair = (id: string, job: string, key: string) => this.request<{ ok: boolean }>(`/api/v1/runs/${encodeURIComponent(id)}/repair`, "POST", { job_id: job, idempotency_key: key });
   control = (paused: boolean) =>
     this.request("/api/v1/control", "POST", { paused });
   machines = () => this.request<{ nodes: Machine[] }>("/api/v1/nodes");

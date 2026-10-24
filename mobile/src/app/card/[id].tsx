@@ -18,6 +18,7 @@ import { CardForm } from "../../components/CardForm";
 import { ExternalSession } from "../../components/ExternalSession";
 import { HistorySession } from "../../components/HistorySession";
 import { RetryAction } from "../../components/RetryAction";
+import { RecoveryStatus } from "../../components/RecoveryStatus";
 import { useSession } from "../../lib/session";
 import { useResource } from "../../lib/useResource";
 import { activityLabel, completionLabel, laneDescriptions, laneNames } from "../../lib/board";
@@ -43,6 +44,7 @@ export default function CardScreen() {
   const runId = external ? null : card?.run_id;
   const runLoader = useCallback(() => api!.run(runId!), [api, runId]);
   const run = useResource(api && runId ? runLoader : undefined, 3000);
+  const recovery = card?.recovery ?? run.data?.recovery;
   const firstAgent = card
     ? firstAgentEvidence(
         card.created_at,
@@ -140,7 +142,8 @@ export default function CardScreen() {
           >
             {card.title}
           </Text>
-          <RetryAction runId={runId} retry={card.retry ?? run.data?.retry} refresh={resource.refresh} />
+          {!external && <RecoveryStatus recovery={recovery} runId={runId} refresh={() => Promise.all([resource.refresh(), run.refresh()])} onHistory={runId ? () => router.push({ pathname: "/run/[id]", params: { id: runId, view: "details" } }) : undefined} />}
+          <RetryAction recovery={recovery} runId={runId} retry={card.retry ?? run.data?.retry} refresh={resource.refresh} />
           <View style={s.row}>
             <View
               style={{

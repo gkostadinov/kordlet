@@ -51,6 +51,20 @@ class BoardTests(unittest.TestCase):
         self.plan(card)
         self.assertEqual(self.c.claim("worker")["job"]["stage"], "implement")
 
+    def test_recovery_status_is_shared_by_card_and_run_without_mutating_storage(self):
+        card = self.board.create_card({"description": "Recover a temporary worker failure"})
+        run = self.c.store.get("runs", card["run_id"])
+        recovery = {"status": "waiting", "reason_code": "worker_unavailable", "summary": "Waiting for an eligible worker",
+                    "attempt": 1, "limit": 8, "not_before": 123, "requires_owner": False, "stage": "plan"}
+        run["recovery"] = recovery
+        self.c.store.put("runs", run)
+        self.c.store.set_setting("recovery:" + run["id"], {"history": [{"private": "internal-decision"}]})
+        public = self.board.card(card["id"])
+        self.assertEqual(public["recovery"], self.c.get_run(run["id"])["recovery"])
+        self.assertNotIn("internal-decision", json.dumps(public))
+        public["recovery"]["summary"] = "Changed by client"
+        self.assertEqual(self.c.store.get("runs", run["id"])["recovery"]["summary"], recovery["summary"])
+
     def test_manual_lane_context_stops_until_requested_transition(self):
         card = self.board.create_card({"description": "Add CSV export", "autopilot": False, "lane": "plan"})
         card = self.plan(card)

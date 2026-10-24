@@ -1,0 +1,90 @@
+# Automatic recovery
+
+Managed projects recover automatically within their existing authorization. A
+project with static enrollment can opt in with `recovery: {"enabled": true}` in its private
+controller enrollment. An explicit `enabled: false` disables this policy.
+Private enrollment files belong outside the repository.
+
+The controller records each recovery decision in local SQLite in the same
+transaction as the job transition. Repeated completion requests and controller
+restarts cannot apply the same decision twice. A wait retains its first deadline
+and is reconsidered when eligible workers or other facts change.
+
+## What recovers
+
+| Failure | Automatic response |
+| --- | --- |
+| Temporary network or evidence download outage | Retry the same stage from its recorded source. |
+| Unavailable account, quota, model or runtime | Prefer another healthy enrolled worker or allowed harness. |
+| Missing or incompatible runtime | Select a compatible installed tool per job; otherwise try an eligible alternative. |
+| Declared dependencies absent in an isolated checkout | Install from supported lockfiles before implementation or tests. |
+| Trusted tests or independent review find a code problem | In Auto mode, repair the verified checkpoint, then rerun tests and review. |
+| Invalid planning response | Request a bounded new plan before implementation starts. |
+| A fresh follow-up fails temporarily | Retry only that question; historical project results stay unchanged. |
+
+Every candidate still has to satisfy project enrollment, enabled node status,
+stage and machine restrictions, capacity, harness policy and private-history
+scope. A busy eligible worker causes a bounded wait. Recovery does not enable a
+disabled worker or choose a different repository.
+
+Infrastructure attempts and code repairs use separate counters. Defaults cap
+infrastructure retries at eight, code repairs at three, replanning at one, and
+unchanged repeated failures at three. Existing project repair limits remain an
+upper bound. The policy also bounds elapsed time and waiting; available provider
+cost receipts can enforce an observed-cost limit. Missing cost data remains
+unknown, rather than being reported as zero or as an accurate spending cap.
+
+## Source and evidence
+
+Repair requires a controller-verified bundle bound to the run, cycle, base and
+exact source head. A review repair uses the successful test checkpoint. Source
+changes invalidate earlier verification: tests and independent review run again.
+The controller never substitutes a screenshot for a successful trusted check.
+
+Only a failed artifact read with a normalized temporary transport error can
+retry automatically. Identity, checksum, signature and source mismatches remain
+integrity failures. Their evidence is not accepted or silently regenerated.
+
+Expired leases are fenced. Read-only stages can resume when their prerequisites
+are verified. An implementation with an uncertain outcome must first be
+reconciled; timeout or failed process cleanup does not prove that execution has
+stopped. Existing machine reservations and NAS resource locks remain authoritative.
+
+## Manual mode and attention
+
+An infrastructure retry stays in the current Manual lane. A code finding does
+not move a Manual card back to implementation automatically. The owner can use
+**Repair in Implement** when a verified checkpoint and remaining owner repair
+budget are available.
+
+Merge/deploy failures require publication reconciliation. Recovery never guesses
+whether an external operation succeeded. Invalid configuration, revoked scope,
+unverified source, exhausted budgets and unresolved execution outcomes display
+**Needs your attention** with the recorded reason. Stop and Pause retain their
+meaning during recovery.
+
+The web board, run detail and native clients use the same server-owned status:
+queued, running, waiting, recovered or needs attention. The summary includes the
+stage and bounded attempt count. Duplicate Retry buttons are hidden while an
+automatic recovery is already active.
+
+## Runtime scope
+
+Runtime checks read bounded project declarations and direct tool constraints;
+they do not run project code to discover requirements. Selected executable paths
+and environment stay private to that job. Public receipts contain versions,
+reason codes and a requirements digest, never an environment dump.
+
+The worker uses existing tools from enrolled or recognized runtime locations.
+It does not download arbitrary runtimes, change account authentication, edit
+shell profiles or weaken project pins. Static worker projects can opt in with
+private `runtime_preflight: {"enabled": true}` settings. Unsupported provisioning
+requires an explicit trusted installation adapter or owner setup.
+
+## Verification
+
+Policy tests cover budgets, authorization, Manual lanes, stale cycles, private
+history, finite waits and exact checkpoints. Integration tests use isolated Git
+repositories, real CLI fixture processes, actual trusted checks, HTTP worker
+traffic and reopened SQLite state. Deterministic CLI fixtures test orchestration;
+they do not claim model quality or native application validation.

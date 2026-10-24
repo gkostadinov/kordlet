@@ -160,6 +160,8 @@ class BoardManager:
             card["status"] = "queued"
         card["summary"] = run.get("summary", "") if run else ""
         card["source_context"] = dict(run["source_context"]) if run and run.get("source_context") else None
+        if run and isinstance(run.get("recovery"), dict):
+            card["recovery"] = dict(run["recovery"])
         card["dispatch_at"] = None
         card["first_action_at"] = None
         card["current_stage_dispatched_at"] = None

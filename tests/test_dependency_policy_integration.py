@@ -98,7 +98,7 @@ class DependencyPolicyIntegrationTests(unittest.TestCase):
                 projects.update(self.c, project["id"], {"auto_install_dependencies": value})
             self.assert_policy(project["id"], False)
 
-    def test_dependency_test_failure_stops_autopilot_without_repair_or_more_source_jobs(self):
+    def test_dependency_test_failure_retries_infrastructure_without_code_repair(self):
         project = self.create(); self.advertise(project["id"])
         card = get_board(self.c).create_card({"project": project["id"], "description": "Implement approved dependency fixture", "autopilot": True,
                                             "external_plan": deepcopy(PLAN), "base_commit": BASE})
@@ -112,16 +112,24 @@ class DependencyPolicyIntegrationTests(unittest.TestCase):
         self.finish(test, {"ok": False, "summary": "Declared dependency setup could not finish", "error": "dependency_install_failed",
                            "data": {"failure": {"category": "dependency", "reason": "dependency_install_failed"}}})
         state = self.c.get_run(card["run_id"])
-        self.assertEqual(state["status"], "failed")
+        self.assertEqual(state["status"], "running")
         self.assertEqual(state["cycle"], 0)
-        self.assertIn("Dependency setup did not complete", state["summary"])
+        self.assertEqual(state["recovery"]["status"], "queued")
+        self.assertEqual(state["recovery"]["stage"], "test")
+        self.assertFalse(state["recovery"]["requires_owner"])
         self.assertEqual(len([job for job in state["jobs"] if job["stage"] == "implement"]), 1)
         self.assertFalse(any(event["kind"] == "repair.queued" for event in state["events"]))
-        self.assertFalse(any(job["status"] in {"queued", "running"} for job in state["jobs"]))
+        queued = [job for job in state["jobs"] if job["status"] in {"queued", "running"}]
+        self.assertEqual([(job["id"], job["stage"]) for job in queued], [(test["id"], "test")])
+        decisions = self.c.store.setting("recovery:" + state["id"])["history"]
+        self.assertEqual([item["budget"] for item in decisions if item.get("applied")], ["infrastructure"])
         self.assertIsNone(self.c.claim("worker")["job"])
-        self.assertEqual(get_board(self.c).card(card["id"])["status"], "failed")
+        self.assertEqual(get_board(self.c).card(card["id"])["recovery"]["status"], "queued")
+        deadline = queued[0]["recovery_not_before"]
+        self.restart()
+        self.assertEqual(self.c.store.get("jobs", test["id"])["recovery_not_before"], deadline)
 
-    def test_dependency_failure_before_implementation_never_retries_model_work(self):
+    def test_missing_dependency_tool_waits_for_healthy_alternative_without_model_replay(self):
         project = self.create(); self.advertise(project["id"])
         run = self.c.submit({"project": project["id"], "idea": "Implement approved fixture", "idempotency_key": "run-setup-failure",
                              "external_plan": deepcopy(PLAN), "base_commit": BASE})
@@ -129,11 +137,15 @@ class DependencyPolicyIntegrationTests(unittest.TestCase):
         self.finish(implementation, {"ok": False, "summary": "Node.js is missing from this worker", "error": "dependency_tool_missing",
                                     "data": {"failure": {"category": "dependency", "reason": "dependency_tool_missing"}}})
         state = self.c.get_run(run["id"])
-        self.assertEqual(state["status"], "failed")
+        self.assertEqual(state["status"], "implementing")
         self.assertEqual(state["cycle"], 0)
+        self.assertEqual(state["recovery"]["status"], "waiting")
+        self.assertEqual(state["recovery"]["stage"], "implement")
+        self.assertFalse(state["recovery"]["requires_owner"])
         self.assertEqual(len([job for job in state["jobs"] if job["stage"] == "implement"]), 1)
         self.assertEqual(state["jobs"][-1]["attempt"], 1)
         self.assertFalse(state["jobs"][-1].get("attempt_history"))
+        self.assertFalse(any(job["status"] in {"queued", "running"} for job in state["jobs"]))
         self.assertIsNone(self.c.claim("worker")["job"])
 
 
