@@ -79,6 +79,33 @@ test("failed mutations are not retried automatically", async () => {
   );
   assert.equal(calls, 1);
 });
+test("follow-up retries keep the caller's durable question identity", async () => {
+  const requests = [];
+  const client = new ApiClient(connection, async (_url, options) => {
+    requests.push(JSON.parse(options.body));
+    return new Response(JSON.stringify({ message: { text: "Recorded evidence" }, job: { id: "answer-1", status: "blocked" } }));
+  });
+  await client.message("run-test", "Which machine ran the test?", "same-question");
+  await client.message("run-test", "Which machine ran the test?", "same-question");
+  assert.deepEqual(requests[0], requests[1]);
+  assert.equal(requests[0].idempotency_key, "same-question");
+});
+test("project onboarding uses the managed API without publication or credential fields", async () => {
+  const requests = [];
+  const client = new ApiClient(connection, async (url, options) => {
+    requests.push({ path: new URL(url).pathname, body: options.body && JSON.parse(options.body) });
+    return new Response(JSON.stringify({ project: { id:"project-one", completion_action:"verify" }, created:true }));
+  });
+  await client.previewProject("https://github.com/owner/repo");
+  await client.createProject({ github_repo:"owner/repo", test_command:"npm test", worker_ids:["worker-a"] }, "project-create-once");
+  await client.updateProject("project-one", { name:"Renamed", test_command:"npm run test:ci" }, "project-update-once");
+  assert.equal(requests[0].path, "/api/v1/projects/preview");
+  assert.equal(requests[1].body.idempotency_key, "project-create-once");
+  assert.equal(requests[2].path, "/api/v1/projects/project-one");
+  assert.equal(requests[2].body.idempotency_key, "project-update-once");
+  assert.ok(!Object.hasOwn(requests[2].body, "github_repo"));
+  for (const request of requests) for (const key of ["completion_action", "auto_merge", "auto_deploy", "token", "token_file"]) assert.ok(!Object.hasOwn(request.body, key));
+});
 test("authentication failures do not show a proxy body", async () => {
   const client = new ApiClient(
     connection,

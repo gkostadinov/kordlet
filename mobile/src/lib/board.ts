@@ -14,17 +14,24 @@ export const laneDescriptions: Record<Lane, string> = {
   implement: "Assigned agents work on the implementation.",
   test: "The configured tests verify the implementation.",
   review: "Independent review and configured completion checks.",
-  done: "Work completed under the project’s verification, merge or deployment policy.",
+  done: "Finished work and external completion reports. Each card states what was verified.",
 };
 
-export function completionLabel(card: Pick<BoardCard, "lane" | "completion">): string | undefined {
+export function completionLabel(card: Pick<BoardCard, "lane" | "completion" | "managed_externally">): string | undefined {
   if (card.lane !== "done") return undefined;
+  if (card.managed_externally || card.completion?.action === "externally_reported") return "Reported complete · unverified";
   return card.completion?.action === "verify" ? "Verified"
     : card.completion?.action === "merge" ? "Merged"
     : card.completion?.action === "deploy" ? "Deployed" : "Complete";
 }
 
-export function activityLabel(card: Pick<BoardCard, "status" | "current_stage_dispatched_at" | "current_stage_started_at">): string | undefined {
+export function externalProvider(card: Pick<BoardCard, "origin" | "assignee">): string {
+  const name = card.origin?.tool || card.assignee.harness;
+  return ["codex", "codex-subagent"].includes(name || "") ? "Codex" : ["claude", "claude-code", "claude_code", "claude-subagent"].includes(name || "") ? "Claude" : name || "Agent not reported";
+}
+
+export function activityLabel(card: Pick<BoardCard, "status" | "current_stage_dispatched_at" | "current_stage_started_at" | "managed_externally" | "external_status">): string | undefined {
+  if (card.managed_externally) return ({ active: "Reported active", queued: "Reported queued", blocked: "Reported blocked", failed: "Reported failed", cancelled: "Reported stopped", done: "Reported complete · unverified" } as Record<string, string>)[card.external_status || ""] || "External session";
   if (!["planning", "implementing", "testing", "reviewing", "merging", "deploying", "queued", "running"].includes(card.status)) return undefined;
   if (card.current_stage_started_at) return "Processing";
   return card.current_stage_dispatched_at ? "Starting agent" : "Waiting for worker";

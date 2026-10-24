@@ -7,12 +7,42 @@ export type RunStatus =
   | "succeeded"
   | "failed"
   | "blocked"
+  | "lost"
   | "cancelled";
 export interface Project {
   id: string;
   name: string;
   auto_deploy: boolean;
   allowed_harnesses?: Harness[];
+  planner_harness?: Harness;
+  completion_action?: "verify" | "merge" | "deploy";
+  default_branch?: string | null;
+  github_repo?: string | null;
+  managed?: boolean;
+  kind?: "managed" | "fixture" | "operator";
+  test_command?: string;
+  selected_workers?: string[];
+  readiness?: {
+    status: "connecting" | "ready" | "needs_workers" | "needs_checks" | "fixture";
+    message: string;
+    workers: { id: string; online: boolean; enabled: boolean; ready: boolean; status: string; reason: string }[];
+  };
+}
+export interface ProjectDraft {
+  github_repo: string;
+  name?: string;
+  planner_harness?: Harness;
+  test_command?: string;
+  worker_ids?: string[];
+}
+export interface ProjectPreview {
+  github_repo: string;
+  name: string;
+  default_branch: string | null;
+  branches: { name: string; protected: boolean }[];
+  suggested_test_command?: string;
+  available: boolean;
+  reason?: string;
 }
 export interface Run {
   id: string;
@@ -36,23 +66,47 @@ export interface Job {
   worker_id?: string;
   attempt: number;
   started_at?: string;
+  completed_at?: string;
+  error?: string;
+  dispatch?: { status: string; reason: string; message: string; eligible_workers: string[] };
   result?: {
     ok: boolean;
     summary: string;
+    error?: string;
     session_id?: string;
     usage?: Record<string, number>;
     data?: {
+      session?: HarnessSession;
       git?: { head?: string; base_commit?: string };
       commands?: { argv: string[]; returncode: number }[];
       health?: { ok: boolean; status?: number; url?: string };
     };
   };
 }
+export interface HarnessSession {
+  harness: Harness;
+  id: string;
+  session_id: string;
+  machine: string;
+  worker_id: string;
+  cwd: string;
+  stage: string;
+  persistent: boolean;
+  resumable: boolean;
+  shell: "posix" | "powershell";
+  resume_argv: string[];
+  copy_command: string | null;
+  desktop_hint?: string;
+}
 export interface Message {
   id?: string;
   role: string;
   text: string;
   created_at?: string;
+  job_id?: string;
+  in_reply_to?: string;
+  status?: "answered" | "failed" | "blocked";
+  source?: "agent" | "controller_evidence";
 }
 export interface RunEvent {
   id: number;
@@ -86,6 +140,7 @@ export interface Worker {
   capacity: number;
   online: boolean;
   active_jobs: number;
+  enabled?: boolean;
 }
 export interface Snapshot {
   runs: Run[];
@@ -153,10 +208,11 @@ export interface BoardCard {
   title: string;
   description: string;
   lane: Lane;
-  assignee: { harness: Harness; worker_id?: string };
+  assignee: { harness?: Harness; worker_id?: string };
   assignment_explicit?: boolean;
   completion_action?: "verify" | "merge" | "deploy";
-  completion?: { action: "verify" | "merge" | "deploy"; head: string };
+  completion?: { action: "verify" | "merge" | "deploy"; head: string }
+    | { action: "externally_reported"; verified: false; reported_at?: string };
   target_branch: string | null;
   autopilot: boolean;
   run_id: string | null;
@@ -172,6 +228,14 @@ export interface BoardCard {
   current_stage_dispatched_at?: string | null;
   current_stage_started_at?: string | null;
   active_jobs?: Pick<Job, "id" | "stage" | "status" | "worker_id" | "harness" | "started_at">[];
+  managed_externally?: boolean;
+  read_only?: boolean;
+  mutation_blocked?: string;
+  origin?: { source: "agent_hub"; task_id: string; agent_id?: string; machine?: string; tool?: string; thread_id?: string; task_reference?: string; task_show_argv?: string[] };
+  external_status?: string;
+  external_stage?: "plan" | "implement" | "test" | "review" | null;
+  external_progress?: string;
+  external_reported_at?: string;
 }
 export interface Board {
   cards: BoardCard[];
@@ -181,6 +245,9 @@ export interface Branches {
   available: boolean;
   branches: { name: string; protected: boolean }[];
   reason?: string;
+  default_branch?: string | null;
+  source?: string;
+  observed_at?: string;
 }
 export interface CardDraft {
   title: string;

@@ -135,6 +135,14 @@ class BoardManager:
 
     def _public(self, card):
         card = dict(card)
+        if card.get("managed_externally"):
+            from .hub_intake import EXTERNAL_REASON
+            card.update(read_only=True, autopilot=False, queued_for_auto=False, run_id=None,
+                        available_transitions=[], mutation_blocked=EXTERNAL_REASON,
+                        transition_blocked={lane: EXTERNAL_REASON for lane in LANES}, active_jobs=[],
+                        dispatch_at=None, first_action_at=None, current_stage_dispatched_at=None,
+                        current_stage_started_at=None, started_at=None)
+            return card
         card.setdefault("completion_action", "merge")
         run = self.c.store.get("runs", card["run_id"]) if card.get("run_id") else None
         card["status"] = run.get("status", "idle") if run else "idle"
@@ -289,6 +297,9 @@ class BoardManager:
             raise ValueError("Unsupported card fields")
         with self.c.lock, self.c.store.transaction():
             card = self._raw(card_id)
+            if card.get("managed_externally"):
+                from .hub_intake import EXTERNAL_REASON
+                raise ValueError(EXTERNAL_REASON)
             jobs = self.c.store.all("jobs", card["run_id"]) if card.get("run_id") else []
             if set(body) != {"autopilot"} and any(job["status"] in {"running", "queued"} for job in jobs):
                 raise ValueError("Wait for active card work before changing its assignment or scope")
@@ -391,6 +402,9 @@ class BoardManager:
             raise ValueError("Unknown board lane")
         # External metadata reads must not hold the controller transaction/lease lock.
         before = self.card(card_id)
+        if before.get("managed_externally"):
+            from .hub_intake import EXTERNAL_REASON
+            raise Conflict(EXTERNAL_REASON)
         if (before["lane"] == lane and before["status"] in {"planning", "implementing", "testing", "reviewing", "completed"}) or (lane == "done" and before.get("requested_lane") == "done" and before["status"] in {"merging", "deploying"}):
             return before
         branches = self.branches(before["project"]) if lane == "done" and before["completion_action"] != "verify" else None
@@ -489,7 +503,7 @@ class BoardManager:
         # Polling this hook is safe: transitions are checked again under the lock,
         # and unconfigured merging stays verified rather than becoming fake Done.
         for card in self.board()["cards"]:
-            if not card["autopilot"] or time.monotonic() - self._auto_checked.get(card["id"], 0) < 30:
+            if card.get("managed_externally") or not card["autopilot"] or time.monotonic() - self._auto_checked.get(card["id"], 0) < 30:
                 continue
             next_lane = {"queued": "plan", "planned": "implement", "implemented": "test", "tested": "review", "verified": "done"}.get(card["status"])
             if not next_lane:

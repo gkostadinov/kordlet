@@ -19,7 +19,7 @@ Python 3.10+ and Git are required. The controller core uses the standard library
     python3 -m swarmhub controller --config /private/kordlet/controller.json
     python3 -m swarmhub worker --config /private/kordlet/worker.json
 
-Enroll project scope and matching trusted command lists in private controller and worker configs first; sanitized examples are in examples/. Open http://127.0.0.1:8787 locally or through SSH. For phones, use a stable private HTTPS hostname and [passkeys](docs/auth.md). The initial operator key bootstraps an owner passkey; normal browser use keeps a revocable HttpOnly device session.
+Use **Add project** in the top bar to connect a GitHub repository, choose workers and set its verification command. Repository discovery uses the controller’s existing GitHub CLI login; selected workers opt in to isolated managed checkouts using their own existing repository access. New projects verify work without publication. Enroll deployment/merge commands separately in private configuration; sanitized examples are in examples/. Open http://127.0.0.1:8787 locally or through SSH. For phones, use a stable private HTTPS hostname and [passkeys](docs/auth.md). The initial operator key bootstraps an owner passkey; normal browser use keeps a revocable HttpOnly device session.
 
     python3 -m swarmhub submit --config /private/kordlet/controller.json --project demo --brain claude --idea 'Add CSV export'
     python3 -m swarmhub status --config /private/kordlet/controller.json
@@ -32,6 +32,8 @@ No global Codex or Claude configuration is changed. Workers use explicit local e
 Each job uses an isolated Git worktree. Immutable bundles transfer source between machines; trusted tests combine the implementation before independent read-only review. Completion policy is enrolled per project: verify only, merge the exact verified head, or merge and deploy it with a revision health check. Publication requires matching local and controller authorization. Agent text cannot supply commands or expand those permissions.
 
 Lease fencing prevents stale completions from taking ownership. Safe agent stages can fail over to another available worker or harness. Publication with an uncertain outcome blocks for reconciliation. A supervisor restarts the controller over its local SQLite state; [backup/restore](docs/migration.md) moves the controller without moving model credentials. Run one controller per state directory.
+
+Existing direct Codex/Claude work can also appear as [read-only Agent Hub cards](docs/agent-hub-intake.md), with reported stages and explicitly unverified completion. Normal worker results include [saved-session resume instructions](docs/sessions.md).
 
 Existing NAS hub registrations and canonical resource locks are supported through a bounded bridge. Existing conversations and interrupted locks are never seized. Worktrees provide source isolation, not an OS security boundary; enroll trusted repositories or use dedicated unprivileged VMs.
 

@@ -1,4 +1,21 @@
-import type { CardDraft } from "./types";
+import type { Branches, CardDraft, HarnessSession } from "./types";
+
+export function sessionResume(session: HarnessSession) {
+  const contextOnly = session.stage === "evidence_answer";
+  const command = !contextOnly && session.persistent === true && session.resumable === true
+    && typeof session.copy_command === "string" && session.copy_command.trim()
+    ? session.copy_command : null;
+  return {
+    command,
+    label: contextOnly ? "Context only · not saved" : session.persistent === false
+      ? "Ephemeral · not saved" : command ? "Saved session" : "Resume unavailable",
+  };
+}
+
+export function repositoryDefault(branches?: Branches | null): string | undefined {
+  return branches?.available && branches.default_branch && branches.branches.some((branch) => branch.name === branches.default_branch)
+    ? branches.default_branch : undefined;
+}
 
 export function quickDraft(
   text: string,

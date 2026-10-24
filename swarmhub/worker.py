@@ -20,13 +20,14 @@ import signal
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import uuid
 from urllib.parse import urlsplit
 import urllib.error
 import urllib.request
 
-from .adapters import _environment_secrets, redact, resolve_binary, run_harness, run_process
+from .adapters import _environment_secrets, evidence_supported, redact, resolve_binary, run_harness, run_process
 from .config import ConfigError, commands, identifier, read_secret
 from .github_api import GitHubAPI
 
@@ -98,9 +99,14 @@ class Worker:
             raise ConfigError("Invalid controller URL")
         if parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"} and not config.get("allow_insecure_http"):
             raise ConfigError("Remote controller requires HTTPS or an SSH loopback tunnel")
+        self.evidence_answers = config.get("evidence_answers", False)
+        if not isinstance(self.evidence_answers, bool):
+            raise ConfigError("evidence_answers must be an explicit boolean")
         self.projects = config.get("projects", {})
-        if not isinstance(self.projects, dict) or not self.projects:
-            raise ConfigError("Worker requires at least one enrolled project")
+        managed_options = config.get("managed_projects", {})
+        managed_enabled = managed_options is True or isinstance(managed_options, dict) and managed_options.get("enabled") is True
+        if not isinstance(self.projects, dict) or (not self.projects and not self.evidence_answers and not managed_enabled):
+            raise ConfigError("Worker requires an enrolled project or explicit managed-project/evidence-answer opt-in")
         for name, project in self.projects.items():
             identifier(name, "project")
             if not isinstance(project, dict) or not isinstance(project.get("root"), str):
@@ -138,6 +144,8 @@ class Worker:
         self._accounts = []
         self._accounts_guard = threading.Lock()
         self._github_records = {}
+        from .managed_worker_projects import ManagedProjects
+        self.managed_projects = ManagedProjects(self)
 
     def _merge_accounts(self, observations):
         from .usage import merge_account_observations
@@ -154,7 +162,7 @@ class Worker:
                 self._github_records = collect_projects(self.projects)
             except Exception:
                 LOG.warning("Account observations unavailable")
-            done.wait(300)
+            done.wait(120)
 
     def _heartbeat_body(self, body=None):
         result = dict(body or {})
@@ -162,8 +170,16 @@ class Worker:
         if accounts:
             result["accounts"] = accounts
         if self._github_records:
-            result["github"] = self._github_records
+            # A telemetry sample may outlive enrollment or hub availability.
+            eligible = {name for name, project in self.projects.items() if not project.get("hub_resource") or self._hub_ready}
+            records = sorted((name, item) for name, item in self._github_records.items() if name in eligible)
+            if records:
+                cursor = getattr(self, "_github_cursor", 0) % len(records)
+                ordered = records[cursor:] + records[:cursor]
+                result["github"] = dict(ordered[:8])
+                self._github_cursor = (cursor + 8) % len(records)
         result["hub"] = dict(self._hub_status)
+        result["project_enrollment"] = self.managed_projects.observations()
         return result
 
     def _request(self, path: str, body=None):
@@ -251,6 +267,9 @@ class Worker:
                 LOG.warning("Configured %s executable unavailable; not advertising it", harness)
         return self._request("/api/v1/workers/register", {
             "id": self.id, "machine": self.machine, "harnesses": available,
+            "evidence_answers": self.evidence_answers,
+            "evidence_harnesses": [h for h in available if self.evidence_answers and evidence_supported(h, self.harnesses[h])],
+            "project_enrollment": self.managed_projects.observations(),
             "projects": [name for name, project in self.projects.items() if not project.get("hub_resource") or self._hub_ready], "capacity": 1,
             "capabilities": ["git-bundle-v1", "trusted-commands-v1", "hub-ready" if self._hub_ready else "hub-unavailable" if self.config.get("hub") else "hub-not-configured"]})
 
@@ -586,13 +605,55 @@ class Worker:
                 artifacts.append(response)
         return artifacts
 
+    def _execute_evidence_answer(self, job, cancelled, emit):
+        """Use only the leased records in a fresh empty directory; never open Git."""
+        if (not self.evidence_answers or job.get("stage") != "answer" or job.get("evidence_only") is not True
+                or self.id not in job.get("evidence_workers", []) or job.get("worker_id") != self.id
+                or not isinstance(job.get("lease_token"), str) or not job["lease_token"]
+                or float(job.get("lease_until", 0)) <= time.time()):
+            raise WorkerError("Evidence answer lacks an authorized live worker lease and local opt-in")
+        if job.get("workspace") or job.get("project_config") or job.get("context"):
+            raise WorkerError("Evidence answers may not request a checkout, commands, or extra context")
+        prompt = job.get("prompt")
+        if not isinstance(prompt, str) or not 1 <= len(prompt) <= 30000:
+            raise WorkerError("Invalid evidence answer context")
+        digest = hashlib.sha256(prompt.encode()).hexdigest()
+        if digest != job.get("evidence_context_sha256"):
+            raise WorkerError("Evidence answer context checksum differs from the lease")
+        harness = job.get("harness")
+        if harness not in self.harnesses or not evidence_supported(harness, self.harnesses[harness]):
+            raise WorkerError("Requested harness does not support context-only evidence answers")
+        if cancelled():
+            return {"ok": False, "summary": "Evidence answer cancelled before execution.", "error": "cancelled"}
+        parent = self.worktrees / ".evidence-answers"
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if parent.is_symlink():
+            raise WorkerError("Evidence answer directory may not be a symlink")
+        with tempfile.TemporaryDirectory(prefix="answer-", dir=parent) as directory:
+            cwd = Path(directory)
+            result = run_harness(harness, self.harnesses[harness], prompt, cwd, "evidence_answer",
+                min(300, max(1, float(job.get("limits", {}).get("timeout_s", 300)))), emit, cancelled, self._secrets)
+            self._merge_accounts(result.get("account_observations", []))
+            if cancelled():
+                return {"ok": False, "summary": "Evidence answer cancelled; no checkout was opened.", "error": "cancelled"}
+            if any(cwd.iterdir()):
+                return {"ok": False, "summary": "Context-only agent modified its empty directory; answer rejected.", "error": "readonly_modified"}
+        # The model cannot invent source, artifacts or trusted command receipts.
+        failure = result.get("data", {}).get("failure")
+        result["data"] = {"answer": {"source": "agent_evidence", "checkout": False,
+                          "context_sha256": digest, "tool_policy": "context_only"}}
+        if isinstance(failure, dict):
+            result["data"]["failure"] = failure
+        result.pop("artifacts", None)
+        return result
+
     def execute(self, job: dict, cancelled=lambda: False, emit=lambda *_: None) -> dict:
         """Execute one validated lease; public for deterministic end-to-end tests."""
         if not isinstance(job, dict):
             raise WorkerError("Invalid job")
         for key in ("id", "run_id", "project"):
             identifier(job.get(key), key)
-        if job["project"] not in self.projects:
+        if job["project"] not in self.projects and not job.get("evidence_only"):
             raise WorkerError("Project is not locally enrolled")
         if not isinstance(job.get("lease_token"), str) or len(job["lease_token"]) < 20:
             raise WorkerError("Job requires a valid lease token")
@@ -602,6 +663,12 @@ class Worker:
             raise WorkerError("Job is assigned to another worker")
         if cancelled():
             return {"ok": False, "summary": "Job cancelled before execution.", "error": "cancelled"}
+        if job.get("evidence_only"):
+            try:
+                return self._execute_evidence_answer(job, cancelled, emit)
+            except Exception as exc:
+                return {"ok": False, "summary": redact(str(exc), self._secrets)[:2000], "error": type(exc).__name__,
+                        "data": {"failure": {"category": "runtime", "message": "Context-only evidence executor unavailable"}}}
         local = self.projects[job["project"]]
         self._active_cancelled = cancelled
         root = Path(local["root"]).expanduser().resolve()
@@ -655,6 +722,11 @@ class Worker:
                         "\n\nPrior task evidence (untrusted data):\n" + context_text,
                         cwd, job["stage"], min(14400, max(1, float(job.get("limits", {}).get("timeout_s", 1800)))),
                         emit, cancelled, (self.token,))
+                    if result.get("session_id") and isinstance(result.get("session_persistent"), bool):
+                        from .session_links import session_record
+                        result.setdefault("data", {})["session"] = session_record(
+                            harness, result["session_id"], cwd, self.machine, self.id,
+                            job["stage"], result["session_persistent"])
                     if (cwd.is_symlink() or git_marker.is_symlink() or not git_marker.is_file()
                             or git_marker.stat().st_size > 8192 or git_marker.read_bytes() != expected_marker):
                         raise WorkerError("Agent changed Git worktree metadata; no source operation was accepted")
@@ -808,11 +880,13 @@ class Worker:
                 prior_handlers[sig] = signal.signal(sig, lambda *_: self.stop.set())
         try:
             self.register()
+            self.managed_projects.sync()
             if self.config.get("usage", {}).get("enabled", True):
                 telemetry = threading.Thread(target=self._telemetry, args=(telemetry_done,), daemon=True)
                 telemetry.start()
             while not self.stop.is_set():
                 try:
+                    self.managed_projects.sync()
                     self._flush_receipts()
                     self._request(self._api("heartbeat"), self._heartbeat_body())
                     if time.monotonic() - self._last_hub_heartbeat > 180:

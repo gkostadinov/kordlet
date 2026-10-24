@@ -15,6 +15,7 @@ import {
 } from "../../components/ui";
 import { Sheet } from "../../components/Sheet";
 import { CardForm } from "../../components/CardForm";
+import { ExternalSession } from "../../components/ExternalSession";
 import { useSession } from "../../lib/session";
 import { useResource } from "../../lib/useResource";
 import { activityLabel, completionLabel, laneDescriptions, laneNames } from "../../lib/board";
@@ -34,7 +35,9 @@ export default function CardScreen() {
   const [error, setError] = useState<string | null>(null);
   const pending = useRef(false);
   const card = resource.data;
-  const runId = card?.run_id;
+  const external = !!card?.managed_externally;
+  const readOnly = external || !!card?.read_only;
+  const runId = external ? null : card?.run_id;
   const runLoader = useCallback(() => api!.run(runId!), [api, runId]);
   const run = useResource(api && runId ? runLoader : undefined, 3000);
   const firstAgent = card
@@ -48,7 +51,7 @@ export default function CardScreen() {
     run.data?.jobs.find((job) => activeIds.has(job.id) && job.status === "running") ??
     run.data?.jobs.find((job) => activeIds.has(job.id) && job.status === "queued");
   async function save(draft: CardDraft) {
-    if (!api || pending.current) return;
+    if (!api || pending.current || readOnly) return;
     pending.current = true;
     setBusy(true);
     setError(null);
@@ -76,7 +79,7 @@ export default function CardScreen() {
     }
   }
   async function move(lane: Lane) {
-    if (!api || pending.current) return;
+    if (!api || pending.current || readOnly) return;
     pending.current = true;
     setBusy(true);
     setError(null);
@@ -150,13 +153,13 @@ export default function CardScreen() {
               </Text>
             </View>
             <Text style={s.tiny}>
-              {card.autopilot
+              {external ? "Controlled by the source session" : card.autopilot
                 ? "Auto · agents advance the work"
                 : "Manual · one lane at a time"}
             </Text>
           </View>
           {resource.error && <Note tone="error">{resource.error}</Note>}
-          {card.run_id && (
+          {runId && (
             <View
               style={[
                 s.card,
@@ -188,7 +191,11 @@ export default function CardScreen() {
               {run.error && <Text style={s.tiny}>{run.error}</Text>}
             </View>
           )}
-          <Text style={s.bodyMuted}>{laneDescriptions[card.lane]}</Text>
+          {external ? <>
+            <Note>{card.mutation_blocked || "This card mirrors a session reported through the agent hub. Update its source task to change progress; Kordlet cannot edit, move or switch its mode."}</Note>
+            {card.lane === "done" && <Text style={s.bodyMuted}>The source session reported completion. Kordlet has not verified this work.</Text>}
+            <View style={s.card}><ExternalSession card={card} /></View>
+          </> : <Text style={s.bodyMuted}>{laneDescriptions[card.lane]}</Text>}
           {!!card.description && (
             <>
               <SectionTitle>Outcome & requirements</SectionTitle>
@@ -197,7 +204,7 @@ export default function CardScreen() {
               </Text>
             </>
           )}
-          {!!card.summary && (
+          {!!card.summary && !external && (
             <View
               style={{
                 borderLeftWidth: 2,
@@ -210,7 +217,7 @@ export default function CardScreen() {
               </Text>
             </View>
           )}
-          <View style={s.card}>
+          {!external && <View style={s.card}>
             <View style={s.spread}>
               <Text style={s.tiny}>Assigned harness</Text>
               <Text style={s.body}>
@@ -232,15 +239,15 @@ export default function CardScreen() {
                 {card.target_branch ?? "Not selected"}
               </Text>
             </View>
-          </View>
-          {card.run_id && (
+          </View>}
+          {runId && (
             <Button
               title="Open conversation & evidence"
               icon="runs"
               onPress={() =>
                 router.push({
                   pathname: "/run/[id]",
-                  params: { id: card.run_id! },
+                  params: { id: runId },
                 })
               }
             />
@@ -249,7 +256,7 @@ export default function CardScreen() {
             <Button
               title="Move card"
               icon="arrow"
-              disabled={!card.available_transitions.length}
+              disabled={readOnly || !card.available_transitions.length}
               onPress={() => {
                 setError(null);
                 setSheet("move");
@@ -259,6 +266,7 @@ export default function CardScreen() {
             <Button
               title="Edit"
               variant="secondary"
+              disabled={readOnly}
               onPress={() => {
                 setError(null);
                 setSheet("edit");
@@ -276,13 +284,13 @@ export default function CardScreen() {
         </>
       )}
       <Sheet
-        visible={sheet === "move"}
+        visible={sheet === "move" && !readOnly}
         title="Move card"
         onClose={() => {
           if (!busy) setSheet(null);
         }}
       >
-        {card && (
+        {card && !readOnly && (
           <>
             <Text style={s.bodyMuted}>
               Only the controller’s available transitions are shown. A move to
@@ -312,13 +320,13 @@ export default function CardScreen() {
         )}
       </Sheet>
       <Sheet
-        visible={sheet === "edit"}
+        visible={sheet === "edit" && !readOnly}
         title="Edit card"
         onClose={() => {
           if (!busy) setSheet(null);
         }}
       >
-        {card && sheet === "edit" && (
+        {card && !readOnly && sheet === "edit" && (
           <CardForm
             key={card.id}
             project={card.project}

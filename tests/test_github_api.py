@@ -7,9 +7,50 @@ from unittest.mock import patch
 import urllib.error
 
 from swarmhub.github_api import GitHubAPI, GitHubUnavailable, branch_name
+from swarmhub.project_metadata import collect
 
 
 class GitHubAPITests(unittest.TestCase):
+    def test_worker_metadata_uses_fixed_github_host_and_real_default(self):
+        import subprocess
+        outputs = [subprocess.CompletedProcess([], 0, b'{"default_branch":"preview"}'),
+                   subprocess.CompletedProcess([], 0, b'[{"name":"preview","protected":false}]')]
+        with patch("swarmhub.project_metadata.shutil.which", return_value="/local/gh"), patch("swarmhub.project_metadata.subprocess.run", side_effect=outputs) as run:
+            result = collect({"demo": {"github_repo": "owner/repo", "github_metadata": True}})
+        self.assertEqual(result["demo"]["default_branch"], "preview")
+        self.assertEqual(result["demo"]["branches"], [{"name": "preview", "protected": False}])
+        self.assertEqual(run.call_args_list[0].args[0], ["/local/gh", "api", "--hostname", "github.com", "repos/owner/repo"])
+        self.assertNotIn("shell", run.call_args.kwargs)
+
+    def test_worker_metadata_never_fabricates_protection_or_branch_refs(self):
+        import subprocess
+        for invalid in ([{"name": "main", "protected": None}], [{"name": "../main", "protected": False}],
+                        [{"name": "main", "protected": "false"}]):
+            outputs = [subprocess.CompletedProcess([], 0, b'{"default_branch":"main"}'),
+                       subprocess.CompletedProcess([], 0, json.dumps(invalid).encode())]
+            with patch("swarmhub.project_metadata.shutil.which", return_value="/local/gh"), patch("swarmhub.project_metadata.subprocess.run", side_effect=outputs):
+                self.assertEqual(collect({"demo": {"github_repo": "owner/repo", "github_metadata": True}}), {})
+
+    def test_bad_worker_project_does_not_abort_other_enrolled_metadata(self):
+        import subprocess
+        outputs = [subprocess.CompletedProcess([], 0, b'{"default_branch":"main"}'),
+                   subprocess.CompletedProcess([], 0, b'[{"name":"main","protected":true}]')]
+        projects = {"bad": {"github_repo": "owner/repo", "github_metadata": True, "github_cli": []},
+                    "path": {"github_repo": "owner/..", "github_metadata": True},
+                    "demo": {"github_repo": "owner/repo", "github_metadata": True}}
+        with patch("swarmhub.project_metadata.shutil.which", return_value="/local/gh"), patch("swarmhub.project_metadata.subprocess.run", side_effect=outputs) as run:
+            result = collect(projects)
+        self.assertEqual(set(result), {"demo"})
+        self.assertEqual(run.call_count, 2)
+
+    def test_worker_api_failure_returns_no_private_stderr_or_synthetic_branch(self):
+        import subprocess
+        output = subprocess.CompletedProcess([], 1, b'', b'private credential material NEVER_PUBLISH')
+        with patch("swarmhub.project_metadata.shutil.which", return_value="/local/gh"), patch("swarmhub.project_metadata.subprocess.run", return_value=output):
+            result = collect({"demo": {"github_repo": "owner/repo", "github_metadata": True}})
+        self.assertEqual(result, {})
+        self.assertNotIn("NEVER_PUBLISH", json.dumps(result))
+
     def test_branch_names_are_git_refs_not_commands_or_paths(self):
         self.assertEqual(branch_name("releases/v2.0"), "releases/v2.0")
         for value in ("--force", "../main", "main.lock", "a//b", "a@{b", "a b", "a\\b", "a\ncommand"):

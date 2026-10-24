@@ -7,6 +7,7 @@ leave the adapter. Raw tool arguments and tool output are never published.
 from __future__ import annotations
 
 import json
+from functools import lru_cache
 import os
 from pathlib import Path
 import queue
@@ -98,6 +99,43 @@ def resolve_binary(harness: str, settings: dict) -> str:
     return resolved
 
 
+EVIDENCE_CODEX_FEATURES = (
+    "shell_tool", "unified_exec", "apps", "plugins", "hooks", "multi_agent",
+    "browser_use", "computer_use", "in_app_browser", "image_generation",
+    "memories", "workspace_dependencies", "code_mode_host", "code_mode",
+    "goals", "request_permissions_tool", "tool_suggest", "enable_mcp_apps",
+)
+
+
+@lru_cache(maxsize=16)
+def _evidence_capabilities(harness, binary, modified):
+    """Probe help/features only; unsupported isolation fails before any model call."""
+    argv = [binary, "exec", "--help"] if harness == "codex" else [binary, "--help"]
+    help_result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+    help_text = help_result.stdout[:60000]
+    required = (("--ignore-user-config", "--ignore-rules", "--ephemeral", "--strict-config", "--disable")
+                if harness == "codex" else ("--tools", "--strict-mcp-config", "--mcp-config", "--safe-mode",
+                    "--restricted", "--no-chrome", "--disable-slash-commands", "--no-session-persistence"))
+    if help_result.returncode or any(flag not in help_text for flag in required):
+        raise ValueError("Installed harness does not support context-only evidence isolation")
+    if harness == "codex":
+        features = subprocess.run([binary, "features", "list"], capture_output=True, text=True, timeout=10)
+        names = {line.split()[0] for line in features.stdout[:60000].splitlines() if line.split()}
+        if features.returncode or not set(EVIDENCE_CODEX_FEATURES) <= names:
+            raise ValueError("Installed Codex lacks required evidence isolation features")
+    return True
+
+
+def evidence_supported(harness, settings):
+    try:
+        if settings.get("enabled", True) is False or settings.get("args"):
+            return False
+        binary = resolve_binary(harness, settings)
+        return _evidence_capabilities(harness, binary, Path(binary).stat().st_mtime_ns)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return False
+
+
 def build_command(harness: str, settings: dict, cwd: Path, stage: str) -> list[str]:
     if harness not in ("codex", "claude"):
         raise ValueError("Unsupported harness")
@@ -110,17 +148,29 @@ def build_command(harness: str, settings: dict, cwd: Path, stage: str) -> list[s
     forbidden = ("danger", "bypass", "permission", "sandbox", "--cd", "--config", "--output", "--tools", "--allowed", "--add-dir", "--mcp", "--settings", "--system-prompt")
     if any(a in ("-c", "-C", "-o", "-s") or any(word in a.lower() for word in forbidden) for a in args):
         raise ValueError("Harness args may not override isolation, permissions, output, or tools")
-    read_only = stage in ("plan", "review", "answer")
+    evidence_only = stage == "evidence_answer"
+    if evidence_only and not evidence_supported(harness, settings):
+        raise ValueError("Installed harness cannot safely answer from evidence without tools")
+    read_only = stage in ("plan", "review", "answer", "evidence_answer")
     if harness == "codex":
         command = [binary, "exec", "--json", "--color", "never", "--skip-git-repo-check",
                    "--sandbox", "read-only" if read_only else "workspace-write",
                    "-c", 'approval_policy="never"', "-C", str(cwd)]
+        if evidence_only:
+            command += ["--ignore-user-config", "--ignore-rules", "--ephemeral", "--strict-config"]
+            for feature in EVIDENCE_CODEX_FEATURES:
+                command += ["--disable", feature]
+            command += ["-c", "mcp_servers={}", "-c", 'web_search="disabled"',
+                        "-c", "skills.bundled.enabled=false", "-c", "skills.include_instructions=false"]
         if settings.get("model"):
             command += ["--model", str(settings["model"])]
         return command + args + ["-"]
     command = [binary, "-p", "--output-format", "stream-json", "--verbose",
                "--permission-mode", "plan" if read_only else "acceptEdits"]
-    if read_only:
+    if evidence_only:
+        command += ["--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+                    "--safe-mode", "--restricted", "--no-chrome", "--disable-slash-commands", "--no-session-persistence"]
+    elif read_only:
         command += ["--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob"]
     elif settings.get("allowed_tools"):
         allowed = settings["allowed_tools"]
@@ -245,10 +295,12 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
     stderr_diagnostic = None
     session_announced = False
     account_observations = []
+    evidence_tool_used = False
+    from .session_links import command_persistent, valid_session_id
     def line_received(channel, line):
         nonlocal final, session_id, usage, finished, failed, event_count, last_progress, structured
         nonlocal diagnostic, stderr_diagnostic, session_announced
-        nonlocal account_observations
+        nonlocal account_observations, evidence_tool_used
         if channel != "stdout":
             # Only recognizable runtime failures qualify as stderr diagnostics;
             # arbitrary stderr may contain tool output or private source content.
@@ -263,12 +315,29 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
         if not isinstance(event, dict):
             return
         kind = str(event.get("type", "unknown"))
+        if stage == "evidence_answer":
+            item = event.get("item", {})
+            contents = event.get("message", {}).get("content", []) if isinstance(event.get("message"), dict) else []
+            block = event.get("content_block", {})
+            unexpected = (harness == "codex" and kind in {"item.started", "item.completed"}
+                          and isinstance(item, dict) and item.get("type") not in {"agent_message", "reasoning"})
+            unexpected = unexpected or (harness == "claude" and (
+                kind == "system" and event.get("subtype") == "init" and bool(event.get("tools"))
+                or isinstance(block, dict) and block.get("type") == "tool_use"
+                or isinstance(contents, list) and any(isinstance(part, dict) and part.get("type") == "tool_use" for part in contents)))
+            if unexpected:
+                evidence_tool_used = True
+                failed = True
+                diagnostic = {"category": "runtime", "message": "Context-only harness exposed or attempted a tool; answer rejected", "source": "isolation"}
+                return
         event_count += 1
         started_session = None
         if harness == "codex":
             if kind == "thread.started":
-                session_id = event.get("thread_id")
-                started_session = session_id
+                candidate_session = event.get("thread_id")
+                if valid_session_id(candidate_session):
+                    session_id = candidate_session
+                    started_session = session_id
             if kind == "item.completed":
                 item = event.get("item", {})
                 if isinstance(item, dict) and item.get("type") == "agent_message":
@@ -287,7 +356,7 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
             if kind == "rate_limit_event" and settings.get("usage_enabled", True) is not False:
                 from .usage import merge_account_observations, normalize_claude_rate_limit
                 account_observations = merge_account_observations(account_observations, [normalize_claude_rate_limit(event)])
-            if isinstance(event.get("session_id"), str):
+            if valid_session_id(event.get("session_id")):
                 session_id = event["session_id"]
                 if kind == "system" and event.get("subtype") == "init":
                     started_session = session_id
@@ -322,15 +391,17 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
             last_progress = now
     try:
         command = build_command(harness, settings, Path(cwd), stage)
+        persistent = command_persistent(harness, command)
         outcome = run_process(command, Path(cwd), stdin=prompt, timeout_s=timeout_s,
-                              on_line=line_received, cancelled=cancelled)
+                              on_line=line_received, cancelled=(lambda: evidence_tool_used or bool(cancelled and cancelled())) if stage == "evidence_answer" else cancelled)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         detail = _diagnostic(str(error), source="process_start", secrets=secrets)
         return {"ok": False, "summary": "Agent process could not start.",
-                "error": "process_start_failed", "data": {"harness": harness, "failure": detail}}
+                "error": "process_start_failed", "session_persistent": False,
+                "data": {"harness": harness, "failure": detail}}
     ok = outcome["returncode"] == 0 and finished and not failed and not outcome["error"] and bool(final.strip())
     summary = redact(final, secrets)[:MAX_SUMMARY_CHARS] if final else "Agent returned no final result."
-    result = {"ok": ok, "summary": summary, "session_id": session_id,
+    result = {"ok": ok, "summary": summary, "session_id": session_id, "session_persistent": persistent,
               "usage": usage if isinstance(usage, dict) else {},
               "data": {"harness": harness, "duration_s": outcome["duration_s"], "events_seen": event_count}}
     if account_observations:

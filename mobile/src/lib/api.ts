@@ -11,6 +11,10 @@ import type {
   Snapshot,
   Usage,
   Artifact,
+  Job,
+  Project,
+  ProjectDraft,
+  ProjectPreview,
 } from "./types";
 import { MAX_PREVIEW_BYTES, validateImageArtifact } from "./images.ts";
 
@@ -83,6 +87,10 @@ export class ApiClient {
   }
 
   snapshot = () => this.request<Snapshot>("/api/v1/snapshot");
+  projects = () => this.request<{ projects: Project[] }>("/api/v1/projects");
+  previewProject = (github_repo: string) => this.request<ProjectPreview>("/api/v1/projects/preview", "POST", { github_repo });
+  createProject = (draft: ProjectDraft, key: string) => this.request<{ project: Project; created: boolean }>("/api/v1/projects", "POST", { ...draft, idempotency_key: key });
+  updateProject = (id: string, draft: Omit<ProjectDraft, "github_repo">, key: string) => this.request<{ project: Project; created?: false }>(`/api/v1/projects/${encodeURIComponent(id)}`, "POST", { ...draft, idempotency_key: key });
   async artifactImage(runId: string, artifact: Artifact, signal?: AbortSignal): Promise<Uint8Array> {
     validateImageArtifact(runId, artifact);
     const abort = new AbortController();
@@ -122,11 +130,11 @@ export class ApiClient {
       idempotency_key: key,
       source: "kordlet-mobile",
     });
-  message = (id: string, text: string) =>
-    this.request<{ message: { text: string }; job?: unknown }>(
+  message = (id: string, text: string, key?: string) =>
+    this.request<{ message: { text: string }; job?: Job }>(
       `/api/v1/runs/${encodeURIComponent(id)}/messages`,
       "POST",
-      { text },
+      { text, ...(key ? { idempotency_key: key } : {}) },
     );
   cancel = (id: string) =>
     this.request(`/api/v1/runs/${encodeURIComponent(id)}/cancel`, "POST", {});

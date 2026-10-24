@@ -24,36 +24,54 @@ import {
 } from "../../components/ui";
 import { Sheet } from "../../components/Sheet";
 import { CardForm } from "../../components/CardForm";
+import { ProjectForm } from "../../components/ProjectForm";
+import { ExternalSession } from "../../components/ExternalSession";
 import { useSession } from "../../lib/session";
 import { useResource } from "../../lib/useResource";
 import { errorMessage } from "../../lib/security";
 import { activityLabel, completionLabel, laneDescriptions, laneNames } from "../../lib/board";
 import { relativeTime } from "../../lib/format";
-import { quickDraft } from "../../lib/evidence";
-import type { CardDraft, Lane } from "../../lib/types";
+import { quickDraft, repositoryDefault } from "../../lib/evidence";
+import type { CardDraft, Lane, Project, ProjectDraft } from "../../lib/types";
 
 export default function BoardScreen() {
   const { api, preferences, remember } = useSession();
   const snapshot = useResource(api?.snapshot);
+  const catalog = useResource(api?.projects, 15000);
+  const [addedProject, setAddedProject] = useState<Project | null>(null);
+  const allProjects = useMemo(() => [...new Map([
+    ...(snapshot.data?.projects ?? []), ...(addedProject ? [addedProject] : []), ...(catalog.data?.projects ?? []),
+  ].map((item) => [item.id, item])).values()], [snapshot.data?.projects, catalog.data?.projects, addedProject]);
   const [project, setProject] = useState("");
   const selected =
-    snapshot.data?.projects.find(
+    allProjects.find(
       (item) => item.id === (project || preferences.project),
-    ) ?? snapshot.data?.projects[0];
+    ) ?? allProjects[0];
   const selectedId = selected?.id;
+  const setupRequired = !!selected?.managed && selected.readiness?.status !== "ready";
   const loader = useCallback(() => api!.board(selectedId!), [api, selectedId]);
   const board = useResource(api && selected ? loader : undefined, 4000);
+  const branchLoader = useCallback(() => api!.branches(selectedId!), [api, selectedId]);
+  const branches = useResource(api && selected ? branchLoader : undefined, 30000);
   const [lane, setLane] = useState<Lane | "all">("all");
   const [task, setTask] = useState("");
   const [search, setSearch] = useState("");
   const [projectPicker, setProjectPicker] = useState(false);
+  const [addingProject, setAddingProject] = useState(false);
+  const [editingProject, setEditingProject] = useState<Project | null>(null);
+  const [projectBusy, setProjectBusy] = useState(false);
+  const [projectError, setProjectError] = useState<string | null>(null);
+  const projectSubmission = useRef<{ fingerprint: string; key: string; draft: ProjectDraft } | null>(null);
+  const projectSaving = useRef(false);
   const [creating, setCreating] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const creatingRef = useRef(false);
   const submission = useRef<{ fingerprint: string; key: string } | null>(null);
+  const quickSubmission = useRef<{ signature: string; draft: CardDraft } | null>(null);
   const quickInput = useRef<React.ElementRef<typeof TextInput>>(null);
   const defaults = preferences.projects?.[selectedId ?? ""];
+  const defaultTarget = defaults?.target_branch ?? repositoryDefault(branches.data);
   const cards = useMemo(
     () =>
       (board.data?.cards ?? []).filter(
@@ -66,11 +84,40 @@ export default function BoardScreen() {
     [board.data, search],
   );
   const visible = cards.filter((card) => lane === "all" || card.lane === lane);
+  function addProject() {
+    setProjectPicker(false); setEditingProject(null); setProjectError(null); setAddingProject(true);
+  }
+  function editProject() {
+    if (!selected?.managed) return;
+    setProjectPicker(false); setEditingProject(selected); setProjectError(null); setAddingProject(true);
+  }
+  async function saveProject(draft: ProjectDraft) {
+    if (!api || projectSaving.current) return;
+    projectSaving.current = true; setProjectBusy(true); setProjectError(null);
+    try {
+      const fingerprint = JSON.stringify([editingProject?.id, draft]);
+      if (projectSubmission.current?.fingerprint !== fingerprint) projectSubmission.current = { fingerprint, key: Crypto.randomUUID(), draft };
+      const { github_repo: _repository, ...updates } = projectSubmission.current.draft;
+      const result = editingProject
+        ? await api.updateProject(editingProject.id, updates, projectSubmission.current.key)
+        : await api.createProject(projectSubmission.current.draft, projectSubmission.current.key);
+      projectSubmission.current = null;
+      setAddedProject(result.project); setProject(result.project.id); setAddingProject(false);
+      setLane("all");
+      void remember({ project: result.project.id }).catch(() => setError("Project added. This device could not remember the selection."));
+      void snapshot.refresh(); void catalog.refresh();
+    } catch (cause) { setProjectError(errorMessage(cause)); }
+    finally { projectSaving.current = false; setProjectBusy(false); }
+  }
   async function create(
     draft: CardDraft,
     initialLane: "backlog" | "plan" = "backlog",
   ) {
     if (!api || !selected || creatingRef.current) return;
+    if (setupRequired && (draft.autopilot !== false || initialLane === "plan")) {
+      setError(selected.readiness?.message || "Finish project setup before starting work.");
+      return;
+    }
     creatingRef.current = true;
     setBusy(true);
     setError(null);
@@ -85,6 +132,7 @@ export default function BoardScreen() {
         submission.current.key,
       );
       submission.current = null;
+      quickSubmission.current = null;
       await remember({
         project: selected.id,
         harness: card.assignee.harness,
@@ -111,21 +159,22 @@ export default function BoardScreen() {
     }
   }
   function quickStart(manual = false) {
-    if (!selected || !task.trim()) return;
-    const draft = quickDraft(
-      task,
-      defaults?.target_branch,
-    );
-    void create({ ...draft, autopilot: !manual }, "backlog");
+    if (!selected || !task.trim() || (!manual && setupRequired)) return;
+    const signature = JSON.stringify([selected.id, task.trim(), manual]);
+    if (quickSubmission.current?.signature !== signature) quickSubmission.current = {
+      signature,
+      draft: { ...quickDraft(task, defaultTarget), autopilot: !manual },
+    };
+    void create(quickSubmission.current.draft, "backlog");
   }
   const advancedInitial = selected
     ? {
         title: task.trim().split(/\r?\n/)[0].slice(0, 180),
         description: task,
         assignee: {
-          harness: defaults?.harness ?? preferences.harness ?? "codex",
+          harness: defaults?.harness ?? selected.planner_harness ?? "codex",
         },
-        target_branch: defaults?.target_branch ?? null,
+        target_branch: defaultTarget ?? null,
         autopilot: true,
       }
     : undefined;
@@ -139,6 +188,7 @@ export default function BoardScreen() {
           onRefresh={() => {
             void board.refresh();
             void snapshot.refresh();
+            void catalog.refresh();
           }}
           tintColor={colors.accent}
         />
@@ -190,6 +240,11 @@ export default function BoardScreen() {
         </View>
         <Icon name="chevron" size={17} color={colors.muted} />
       </Pressable>
+      {selected?.readiness && !["ready", "fixture"].includes(selected.readiness.status) && (
+        <View style={{ gap: 8 }}><Note>{selected.readiness.message}</Note>
+          {selected.managed && <Button title="Project setup" variant="quiet" onPress={editProject} />}
+        </View>
+      )}
       <View style={[s.card, { padding: 15, gap: 11 }]}>
         <TextInput
           ref={quickInput}
@@ -228,7 +283,7 @@ export default function BoardScreen() {
             title="Start swarm"
             icon="arrow"
             busy={busy}
-            disabled={!task.trim() || !selected}
+            disabled={!task.trim() || !selected || setupRequired}
             onPress={() => quickStart()}
             style={{
               minHeight: 44,
@@ -342,11 +397,11 @@ export default function BoardScreen() {
       {!board.data && board.loading ? (
         <Loading />
       ) : !selected ? (
-        <Empty
-          title="Choose your first project"
-          text="Enroll a repository on the controller, then its board will appear here."
+        <View style={{ gap: 12 }}><Empty
+          title="Add your first project"
+          text="Connect a GitHub repository, then give your agents a task."
           icon="runs"
-        />
+        /><Button title="Add project" icon="plus" onPress={addProject} /></View>
       ) : visible.length ? (
         visible.map((card) => (
           <Pressable
@@ -369,7 +424,7 @@ export default function BoardScreen() {
               </Text>
             )}
             <View style={s.divider} />
-            <View style={s.spread}>
+            {card.managed_externally ? <ExternalSession card={card} compact /> : <View style={s.spread}>
               <View style={s.row}>
                 <View
                   style={{
@@ -400,7 +455,7 @@ export default function BoardScreen() {
                 {laneNames[card.lane]} ·{" "}
                 {card.completion_action === "verify" ? "Verification only" : card.target_branch ?? "Target pending"}
               </Text>
-            </View>
+            </View>}
           </Pressable>
         ))
       ) : (
@@ -427,7 +482,7 @@ export default function BoardScreen() {
         title="Choose a project"
         onClose={() => setProjectPicker(false)}
       >
-        {snapshot.data?.projects.map((item) => (
+        {allProjects.map((item) => (
           <Choice
             key={item.id}
             title={item.name}
@@ -439,6 +494,11 @@ export default function BoardScreen() {
             }}
           />
         ))}
+        {selected?.managed && <Button title="Edit current project" icon="settings" variant="quiet" onPress={editProject} />}
+        <Button title="Add project" icon="plus" variant="secondary" onPress={addProject} />
+      </Sheet>
+      <Sheet visible={addingProject} title={editingProject ? "Edit project" : "Add project"} onClose={() => { if (!projectBusy) setAddingProject(false); }}>
+        {addingProject && <ProjectForm initial={editingProject ?? undefined} workers={snapshot.data?.workers ?? []} busy={projectBusy} error={projectError} onSave={(draft) => { void saveProject(draft); }} />}
       </Sheet>
       <Sheet
         visible={creating}
@@ -451,6 +511,8 @@ export default function BoardScreen() {
           <CardForm
             project={selected.id}
             projectName={selected.name}
+            completionAction={selected.completion_action}
+            startBlocked={setupRequired ? selected.readiness?.message || "Finish project setup before starting work." : undefined}
             workers={snapshot.data?.workers ?? []}
             defaults={advancedInitial}
             busy={busy}

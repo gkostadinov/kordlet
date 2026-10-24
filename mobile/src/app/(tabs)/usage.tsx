@@ -14,6 +14,7 @@ import { useSession } from "../../lib/session";
 import { useResource } from "../../lib/useResource";
 import { quotaRemaining } from "../../lib/security";
 import { number, relativeTime } from "../../lib/format";
+import { providerAvailabilityReason } from "../../lib/conversation";
 
 function resetTime(value?: number | string): string {
   if (!value) return "Reset time unavailable";
@@ -157,8 +158,7 @@ export default function UsageScreen() {
                     <Note>
                       {!fresh && account.observed_at
                         ? "This observation is stale. Refresh requires a connected worker with supported provider telemetry."
-                        : account.reason ||
-                          "The provider has not supplied a supported remaining-limit observation. This does not mean your quota is empty."}
+                        : providerAvailabilityReason(account.provider, account.worker_id, account.reason)}
                     </Note>
                   )}
                   <Text style={s.tiny}>

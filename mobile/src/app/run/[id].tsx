@@ -12,6 +12,7 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams } from "expo-router";
+import * as Crypto from "expo-crypto";
 import {
   Button,
   colors,
@@ -26,10 +27,12 @@ import {
 } from "../../components/ui";
 import { useSession } from "../../lib/session";
 import { ArtifactEvidence } from "../../components/ArtifactEvidence";
+import { SessionEvidence } from "../../components/SessionEvidence";
 import { useResource } from "../../lib/useResource";
 import { errorMessage } from "../../lib/security";
 import { relativeTime } from "../../lib/format";
 import type { Job } from "../../lib/types";
+import { conversationMessages, followupState } from "../../lib/conversation";
 
 const stages = [
   ["plan", "Plan"],
@@ -75,11 +78,12 @@ function JobDetail({ job }: { job: Job }) {
               Machine: {job.worker_id}
             </Text>
           )}
-          {job.result?.session_id && (
+          {job.result?.session_id && !job.result?.data?.session && (
             <Text selectable style={s.monospaced}>
               Session: {job.result.session_id}
             </Text>
           )}
+          {job.result?.data?.session && <SessionEvidence session={job.result.data.session} />}
           {job.result?.data?.git?.head && (
             <Text selectable style={s.monospaced}>
               Snapshot: {job.result.data.git.head}
@@ -121,27 +125,29 @@ export default function RunScreen() {
   const [tab, setTab] = useState<"conversation" | "details">("conversation");
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [submittedJob, setSubmittedJob] = useState<string | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const sending = useRef(false);
+  const submission = useRef<{ fingerprint: string; key: string } | null>(null);
   const scroll = useRef<React.ElementRef<typeof ScrollView>>(null);
   const followBottom = useRef(false);
   async function send(quick?: string) {
     const message = quick ?? text.trim();
+    const draft = text;
     if (!message || !api || sending.current) return;
     sending.current = true;
     setBusy(true);
     setFailure(null);
-    setNotice(null);
+    setSubmittedJob(null);
     try {
-      const result = await api.message(id, message);
-      if (!quick) setText("");
+      const fingerprint = JSON.stringify([id, message]);
+      if (submission.current?.fingerprint !== fingerprint) submission.current = { fingerprint, key: Crypto.randomUUID() };
+      const result = await api.message(id, message, submission.current.key);
+      submission.current = null;
+      if (!quick) setText((current) => current === draft ? "" : current);
       followBottom.current = true;
-      setNotice(
-        result.job
-          ? "Your question is with the brain. Its reply will appear in this conversation."
-          : null,
-      );
+      setTab("conversation");
+      setSubmittedJob(result.job?.id ?? null);
       await refresh();
     } catch (cause) {
       setFailure(errorMessage(cause));
@@ -176,6 +182,8 @@ export default function RunScreen() {
   const terminal =
     data &&
     ["completed", "failed", "blocked", "cancelled"].includes(data.status);
+  const messages = data ? conversationMessages(data) : [];
+  const answers = data?.jobs.filter((job) => job.stage === "answer") ?? [];
   return (
     <Screen
       title="The work"
@@ -259,7 +267,7 @@ export default function RunScreen() {
                 showsHorizontalScrollIndicator={false}
                 contentContainerStyle={{ gap: 8, paddingVertical: 2 }}
               >
-                {stages.map(([key, title], index) => {
+                {stages.filter(([key]) => data.completion_action === "verify" ? !["merge", "deploy"].includes(key) : data.completion_action === "merge" ? key !== "deploy" : true).map(([key, title], index) => {
                   const jobs = data.jobs.filter((job) => job.stage === key);
                   const latest = jobs[jobs.length - 1];
                   const status = latest?.status;
@@ -362,7 +370,7 @@ export default function RunScreen() {
               {error && <Note tone="error">{error}</Note>}
               {tab === "conversation" ? (
                 <View style={{ gap: 24 }}>
-                  {data.messages.slice(-50).map((message, i) => (
+                  {messages.slice(-50).map((message, i) => (
                     <View key={message.id ?? i} style={{ gap: 8 }}>
                       <View style={s.spread}>
                         <Text
@@ -376,7 +384,7 @@ export default function RunScreen() {
                             },
                           ]}
                         >
-                          {message.role === "user" ? "YOU" : "KORDLET"}
+                          {message.role === "user" ? "You" : message.source === "controller_evidence" ? "Recorded evidence" : message.role === "system" ? "Run status" : "Kordlet"}
                         </Text>
                         <Text style={s.tiny}>
                           {relativeTime(message.created_at)}
@@ -399,23 +407,20 @@ export default function RunScreen() {
                       </View>
                     </View>
                   ))}
-                  {data.messages.length > 50 && (
+                  {messages.length > 50 && (
                     <Text style={s.tiny}>Showing the latest 50 messages.</Text>
                   )}
-                  {data.jobs.some(
-                    (job) =>
-                      job.stage === "answer" &&
-                      ["queued", "running"].includes(job.status),
-                  ) && (
-                    <View style={[s.row, { paddingVertical: 5 }]}>
-                      <View
-                        style={[s.dot, { backgroundColor: colors.accent }]}
-                      />
-                      <Text style={s.tiny}>
-                        The brain is reviewing this run’s evidence…
-                      </Text>
-                    </View>
-                  )}
+                  {answers.map((job) => {
+                    if (!["queued", "running"].includes(job.status) && messages.some((message) => message.job_id === job.id)) return null;
+                    const status = followupState(job);
+                    return status ? (
+                      <View key={job.id} accessibilityLiveRegion="polite" style={{ gap: 8 }}>
+                        <Text style={[s.body, { fontWeight: "600", color: status.error ? colors.red : colors.ink }]}>{status.title}</Text>
+                        <Note tone={status.error ? "error" : undefined}>{status.detail}</Note>
+                        {status.error && <Button title="View worker details" variant="quiet" onPress={() => setTab("details")} />}
+                      </View>
+                    ) : null;
+                  })}
                 </View>
               ) : (
                 <View style={{ gap: 14 }}>
@@ -483,7 +488,7 @@ export default function RunScreen() {
               }}
             >
               {failure && <Note tone="error">{failure}</Note>}
-              {notice && <Text style={s.tiny}>{notice}</Text>}
+              {submittedJob && !answers.some((job) => job.id === submittedJob) && <Text style={s.tiny}>Question saved. Loading its status…</Text>}
               <View style={s.row}>
                 <Button
                   title="Summary"
@@ -536,7 +541,7 @@ export default function RunScreen() {
                 />
               </View>
               <Text
-                style={{ color: colors.muted, fontSize: 10, lineHeight: 15 }}
+                style={{ color: colors.muted, fontSize: 12, lineHeight: 18 }}
               >
                 Follow-up questions use this run’s saved evidence. New
                 implementation starts from Work.

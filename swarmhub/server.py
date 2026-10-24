@@ -206,12 +206,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._reply(404, {"error": "Unknown route"})
             route = parts[2:]
             c = self.server.controller
+            from . import projects
+            if method == "GET" and len(route) == 3 and route[0] == "workers" and route[2] == "projects":
+                if role != "worker" or route[1] != worker:
+                    raise PermissionError("Worker credential does not match project enrollment")
+                return self._reply(200, projects.manifests(c, worker))
             if route[:1] == ["workers"] and method == "POST":
                 body = self._body(artifact=route[-1:] == ["artifacts"])
                 if role != "worker":
                     raise PermissionError("Worker-scoped credential required")
                 if route == ["workers", "register"]:
-                    return self._reply(200, c.register_worker(body, worker))
+                    result = c.register_worker(body, worker)
+                    projects.record_worker_status(c, worker, body.get("project_enrollment", {}))
+                    return self._reply(200, result)
                 if len(route) != 3 or route[1] != worker:
                     raise PermissionError("Worker credential does not match path")
                 action = route[2]
@@ -219,7 +226,10 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "claim":
                     return self._reply(200, c.claim(worker))
                 if action in methods:
-                    return self._reply(200, methods[action](worker, body))
+                    result = methods[action](worker, body)
+                    if action == "heartbeat":
+                        projects.record_worker_status(c, worker, body.get("project_enrollment", {}))
+                    return self._reply(200, result)
                 return self._reply(404, {"error": "Unknown worker route"})
             if method == "GET" and len(route) in {2, 3} and route[0] == "artifacts" and (len(route) == 2 or route[2] == "file"):
                 if role == "brain":
@@ -233,6 +243,24 @@ class Handler(BaseHTTPRequestHandler):
             if role not in {"admin", "brain"}:
                 raise PermissionError("Controller credential required")
             board = get_board(c)
+            if route[:1] == ["projects"] and (len(route) == 1 or len(route) == 2):
+                if role != "admin":
+                    if method != "GET":
+                        raise PermissionError("Project setup requires owner access")
+                    self._brain_scope(worker, "runs:read")
+                    value = projects.list_projects(c)
+                    allowed = self.server.brain_tokens[worker].get("projects", [])
+                    value["projects"] = [p for p in value["projects"] if p["id"] in allowed]
+                    return self._reply(200, value)
+                if method == "GET" and len(route) == 1:
+                    return self._reply(200, projects.list_projects(c))
+                if method == "POST":
+                    body = self._body()
+                    if route == ["projects", "preview"]:
+                        return self._reply(200, projects.preview(c, body))
+                    if len(route) == 1:
+                        return self._reply(200, projects.create(c, body))
+                    return self._reply(200, projects.update(c, route[1], body))
             if method == "GET" and route == ["board"]:
                 project = parse_qs(parsed.query).get("project", [None])[0]
                 if role == "brain":
@@ -317,6 +345,7 @@ class Handler(BaseHTTPRequestHandler):
                         self._brain_scope(worker, "runs:read")
                 if route == ["snapshot"]:
                     snapshot = c.snapshot()
+                    snapshot["projects"] = projects.list_projects(c)["projects"]
                     if role == "brain":
                         projects = self.server.brain_tokens[worker].get("projects", [])
                         snapshot["runs"] = [r for r in snapshot["runs"] if r["project"] in projects]
@@ -399,6 +428,8 @@ def serve(config: dict):
             try:
                 c.tick()
                 get_board(c).tick()
+                from .hub_intake import poll as poll_hub
+                poll_hub(c)
             except Exception:
                 # Exit rather than keep accepting work without durable recovery checks.
                 clock_failed.set()

@@ -1,0 +1,96 @@
+import React, { useRef, useState } from "react";
+import { Pressable, Text, TextInput, View } from "react-native";
+import { Button, Choice, colors, Icon, Note, s } from "./ui";
+import { useSession } from "../lib/session";
+import { errorMessage } from "../lib/security";
+import type { Harness, Project, ProjectDraft, ProjectPreview, Worker } from "../lib/types";
+
+export function ProjectForm({ busy, error, onSave, initial, workers }: {
+  busy: boolean;
+  error: string | null;
+  onSave: (draft: ProjectDraft) => void;
+  initial?: Project;
+  workers: Worker[];
+}) {
+  const { api } = useSession();
+  const [repository, setRepository] = useState(initial?.github_repo ?? "");
+  const [name, setName] = useState(initial?.name ?? "");
+  const [command, setCommand] = useState(initial?.test_command ?? "");
+  const [harness, setHarness] = useState<Harness>(initial?.planner_harness ?? "codex");
+  const [settings, setSettings] = useState(!!initial);
+  const [workerIds, setWorkerIds] = useState<string[] | undefined>(initial?.selected_workers);
+  const workersEdited = useRef(false);
+  const [preview, setPreview] = useState<ProjectPreview | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const generation = useRef(0);
+  const commandEdited = useRef(!!initial);
+  const lastPreview = useRef("");
+  async function inspect() {
+    const value = repository.trim();
+    if (!value || !api || value === lastPreview.current) return;
+    const current = ++generation.current;
+    setChecking(true); setPreviewError(null);
+    try {
+      const result = await api.previewProject(value);
+      if (generation.current !== current) return;
+      lastPreview.current = value;
+      setPreview(result);
+      if (!commandEdited.current && result.suggested_test_command) setCommand(result.suggested_test_command);
+    } catch (cause) {
+      if (generation.current === current) setPreviewError(errorMessage(cause));
+    } finally {
+      if (generation.current === current) setChecking(false);
+    }
+  }
+  function save() {
+    if (!repository.trim() || busy) return;
+    commandEdited.current = true;
+    onSave({ github_repo: repository.trim(), planner_harness: harness,
+      ...(name.trim() ? { name: name.trim() } : {}),
+      ...(command.trim() || initial ? { test_command: command.trim() } : {}),
+      ...(workersEdited.current ? { worker_ids: workerIds ?? [] } : {}),
+    });
+  }
+  return <>
+    <View style={{ gap: 8 }}>
+      <Text style={s.body}>GitHub repository</Text>
+      <TextInput accessibilityLabel="GitHub repository" value={repository} onChangeText={(value) => {
+        generation.current += 1; setRepository(value); setPreview(null); setPreviewError(null); setChecking(false);
+        lastPreview.current = "";
+        if (!commandEdited.current) setCommand("");
+      }} onBlur={() => { void inspect(); }} placeholder="github.com/owner/repository" placeholderTextColor={colors.muted}
+        autoCapitalize="none" autoCorrect={false} keyboardType="url" autoFocus={!initial} editable={!busy && !initial} maxLength={500} style={s.input} />
+      {checking && <Text accessibilityLiveRegion="polite" style={s.tiny}>Checking the repository…</Text>}
+      {preview?.available && <Text style={s.bodyMuted}>{preview.name}{preview.default_branch ? ` · Default branch: ${preview.default_branch}` : " · Default branch unavailable"}</Text>}
+      {preview && !preview.available && <Note>{preview.reason || "Repository details are unavailable. You can save the project and finish connecting it later."}</Note>}
+      {previewError && <Note>{previewError}</Note>}
+    </View>
+    <View style={{ gap: 8 }}>
+      <Text style={s.body}>Verification command</Text>
+      <TextInput accessibilityLabel="Verification command" value={command} onChangeText={(value) => { commandEdited.current = true; setCommand(value); }}
+        placeholder="Command used to test this repository" placeholderTextColor={colors.muted} autoCapitalize="none" autoCorrect={false} editable={!busy} maxLength={2000} style={s.input} />
+      <Text style={s.tiny}>{command.trim() ? "Trusted workers run this command before independent review." : "Optional now. Choose a verification command before starting work."}</Text>
+    </View>
+    <Pressable accessibilityRole="button" accessibilityState={{ expanded: settings }} onPress={() => setSettings(!settings)} style={[s.spread, { minHeight: 44 }]}>
+      <Text style={s.body}>Project settings</Text><Icon name={settings ? "close" : "plus"} color={colors.muted} size={18} />
+    </Pressable>
+    {settings && <View style={{ gap: 12 }}>
+      <Text style={s.body}>Display name</Text>
+      <TextInput accessibilityLabel="Project display name" value={name} onChangeText={setName} placeholder={preview?.name || "Use the repository name"} placeholderTextColor={colors.muted} editable={!busy} maxLength={120} style={s.input} />
+      <Text style={s.body}>Lead agent</Text>
+      {(["codex", "claude"] as Harness[]).map((value) => <Choice key={value} title={value === "codex" ? "Codex" : "Claude"} selected={harness === value} onPress={() => { if (!busy) setHarness(value); }} />)}
+      <Text style={s.body}>Workers</Text>
+      {workerIds === undefined && <Text style={s.tiny}>The controller selects available workers unless you choose them here.</Text>}
+      {workers.map((worker) => <Pressable key={worker.id} accessibilityRole="checkbox" accessibilityState={{ checked: workerIds?.includes(worker.id) ?? false, disabled: busy }} disabled={busy}
+        onPress={() => { workersEdited.current = true; setWorkerIds((prior) => prior?.includes(worker.id) ? prior.filter((id) => id !== worker.id) : [...(prior ?? []), worker.id]); }} style={[s.spread, { paddingVertical: 10 }]}>
+        <View style={{ flex: 1, gap: 4 }}><Text style={s.body}>{worker.machine}</Text><Text style={s.tiny}>{worker.harnesses.join(" · ")} · {worker.online ? "Online" : "Offline"}</Text></View>
+        <Icon name={workerIds?.includes(worker.id) ? "check" : "plus"} color={workerIds?.includes(worker.id) ? colors.accent : colors.muted} size={18} />
+      </Pressable>)}
+      {!workers.length && <Note>No workers have been reported. You can save the project and connect a worker later.</Note>}
+    </View>}
+    <Text style={s.bodyMuted}>New projects verify changes without merging or deploying. Worker readiness is checked after enrollment.</Text>
+    {error && <Note tone="error">{error}</Note>}
+    <Button title={initial ? "Save project" : "Add project"} icon={initial ? "check" : "plus"} onPress={save} busy={busy} disabled={!repository.trim()} />
+  </>;
+}

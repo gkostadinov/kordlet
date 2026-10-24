@@ -21,6 +21,8 @@ export function CardForm({
   busy,
   error,
   onSave,
+  completionAction,
+  startBlocked,
 }: {
   project: string;
   projectName: string;
@@ -30,11 +32,14 @@ export function CardForm({
   busy: boolean;
   error: string | null;
   onSave: (draft: CardDraft, lane?: "backlog" | "plan") => void;
+  completionAction?: "verify" | "merge" | "deploy";
+  startBlocked?: string;
 }) {
   const { api } = useSession();
   const loader = useCallback(() => api!.branches(project), [api, project]);
   const branches = useResource(api ? loader : undefined, 30000);
   const seed = initial ?? defaults;
+  const verificationOnly = (initial?.completion_action ?? completionAction) === "verify";
   const [title, setTitle] = useState(seed?.title ?? "");
   const [description, setDescription] = useState(seed?.description ?? "");
   const [harness, setHarness] = useState<Harness>(
@@ -157,8 +162,8 @@ export function CardForm({
         style={s.spread}
       >
         <View style={{ flex: 1 }}>
-          <Text style={s.fieldLabel}>TARGET BRANCH</Text>
-          <Text style={s.body}>{target || "Choose before merging"}</Text>
+          <Text style={s.fieldLabel}>{verificationOnly ? "TARGET BRANCH · OPTIONAL" : "TARGET BRANCH"}</Text>
+          <Text style={s.body}>{target || (verificationOnly ? "Not needed for verification" : "Choose before merging")}</Text>
         </View>
         <Icon name="chevron" size={17} color={colors.muted} />
       </Pressable>
@@ -197,14 +202,15 @@ export function CardForm({
               ))}
             </ScrollView>
           ) : (
-            <Note>
+            <View style={{ gap: 8 }}><Note>
               {branches.data?.reason ??
                 branches.error ??
-                "The repository branch list is unavailable. No branch names have been invented."}
-            </Note>
+                "Repository branches are unavailable. Check the project’s repository connection."}
+            </Note><Button title="Refresh branches" variant="quiet" onPress={() => { void branches.refresh(); }} busy={branches.loading} /></View>
           )}
         </View>
       )}
+      {verificationOnly && <Text style={s.tiny}>This project verifies changes without merging or deploying.</Text>}
       <View style={s.spread}>
         <View style={{ flex: 1 }}>
           <Text style={s.body}>
@@ -224,6 +230,7 @@ export function CardForm({
         />
       </View>
       {error && <Note tone="error">{error}</Note>}
+      {!initial && startBlocked && <Note>{startBlocked}</Note>}
       {initial ? (
         <Button
           title="Save card changes"
@@ -237,7 +244,7 @@ export function CardForm({
           <Button
             title={autopilot ? "Start swarm" : "Plan this lane"}
             busy={busy}
-            disabled={!title.trim()}
+            disabled={!title.trim() || !!startBlocked}
             icon="arrow"
             onPress={() => onSave(draft(), autopilot ? "backlog" : "plan")}
           />
