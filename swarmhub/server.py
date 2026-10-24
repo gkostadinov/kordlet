@@ -429,6 +429,10 @@ class Handler(BaseHTTPRequestHandler):
                         raise PermissionError("Controller credential required")
                     return self._reply(200, c.control(body))
                 if len(route) == 3 and route[0] == "runs":
+                    if route[2] == "repair":
+                        if role != "admin":
+                            raise PermissionError("Administrator credential required for explicit repair")
+                        return self._reply(200, c.repair(route[1], body))
                     if route[2] == "retry":
                         if role != "admin":
                             raise PermissionError("Administrator credential required for explicit retry")

@@ -90,19 +90,32 @@ def _text(value, name, limit=120):
 def _command(value):
     if value is None or value == "":
         return "", []
-    text = _text(value, "verification command", 2000)
-    try:
-        argv = shlex.split(text)
-    except ValueError:
-        raise ValueError("Use one verification command with quoted arguments") from None
-    if (not argv or len(argv) > 100 or any(item in {";", "&&", "||", "|", ">", ">>", "<", "&"} for item in argv)
-            or any(ch in text for ch in ("\x00", "\r", "\n")) or "=" in argv[0]
-            or argv[0].startswith("-")):
-        raise ValueError("Use one executable and its arguments; shell pipelines are not supported")
-    # Portable interpreter marker resolved by each worker's trusted runtime.
-    if argv[0] in {"python", "python3"}:
-        argv[0] = "@python"
-    return text, [argv]
+    if not isinstance(value, str) or len(value) > 12000:
+        raise ValueError("Verification commands must contain at most 12000 characters")
+    text = value.replace("\r\n", "\n")
+    if any((ord(ch) < 32 and ch != "\n") or 127 <= ord(ch) <= 159 for ch in text):
+        raise ValueError("Verification commands cannot contain control characters")
+    lines = [line for line in text.split("\n") if line.strip()]
+    if len(lines) > 30:
+        raise ValueError("Use at most 30 verification commands, one per line")
+    normalized, commands = [], []
+    for index, line in enumerate(lines, 1):
+        if len(line) > 2000:
+            raise ValueError("Verification command " + str(index) + " exceeds 2000 characters")
+        line = line.strip()
+        try:
+            argv = shlex.split(line)
+        except ValueError:
+            raise ValueError("Verification command " + str(index) + " has invalid quoted arguments") from None
+        if (not argv or len(argv) > 100 or any(item in {";", "&&", "||", "|", ">", ">>", "<", "&"} for item in argv)
+                or "=" in argv[0] or argv[0].startswith("-")):
+            raise ValueError("Use one executable and its arguments per line; shell pipelines are not supported")
+        # Portable interpreter marker resolved by each worker's trusted runtime.
+        if argv[0] in {"python", "python3"}:
+            argv[0] = "@python"
+        normalized.append(line)
+        commands.append(argv)
+    return "\n".join(normalized), commands
 
 
 def _cli(c):
@@ -260,6 +273,7 @@ def initialize(c):
         definitions = c.store.setting(_KEY, {})
         for project_id, project in definitions.items():
             project.setdefault("auto_install_dependencies", True)
+            project.setdefault("evidence_globs", ["*.png", "*.json"])
             current = c.config.setdefault("projects", {}).get(project_id)
             if current is not None and not current.get("managed"):
                 raise ValueError("Managed project ID conflicts with operator configuration")
@@ -523,7 +537,7 @@ def create(c, body):
             "completion_action": "verify", "merge_policy": "never", "merge_enabled": False, "auto_merge": False,
             "auto_deploy": False, "authorization": "Owner connected this GitHub repository for implementation and verification only; publication is not authorized.",
             "test_command": command, "test_commands": argv, "selected_workers": selected, "github_metadata": True,
-            "auto_install_dependencies": auto_install,
+            "auto_install_dependencies": auto_install, "evidence_globs": ["*.png", "*.json"],
             "source_sync": {"remote": "origin", "branches": branches[:100], "default_branch": metadata["default_branch"]},
             "created_at": now(), "updated_at": now()}
         definitions[project_id] = project
@@ -652,6 +666,7 @@ def _public(c, project_id, project):
         "completion_action": project.get("completion_action", "deploy" if project.get("auto_deploy") else "merge"),
         "auto_deploy": bool(project.get("auto_deploy")), "selected_workers": list(selected),
         "auto_install_dependencies": bool(project.get("auto_install_dependencies", managed)),
+        **({"evidence_globs": list(project.get("evidence_globs", ["*.png", "*.json"]))} if managed else {}),
         "test_command": project.get("test_command", ""), "readiness": {"status": status, "message": message, "workers": details}}
 
 
@@ -670,7 +685,7 @@ def manifests(c, worker_id):
         output = []
         fields = {"name", "managed", "github_repo", "default_branch", "authorization", "completion_action", "merge_policy",
                   "merge_enabled", "auto_deploy", "auto_merge", "allowed_harnesses", "planner_harness", "review_harness",
-                  "test_commands", "github_metadata", "source_sync", "auto_install_dependencies"}
+                  "test_commands", "github_metadata", "source_sync", "auto_install_dependencies", "evidence_globs"}
         for project_id, project in c.store.setting(_KEY, {}).items():
             if worker_id in project.get("selected_workers", []) and project_id in node.get("projects", []):
                 output.append({"id": project_id, **{key: deepcopy(value) for key, value in project.items() if key in fields}})

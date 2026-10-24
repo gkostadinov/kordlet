@@ -65,12 +65,15 @@ class ManagedProjects:
         auto_install = entry.get("auto_install_dependencies", True)
         if not isinstance(auto_install, bool):
             raise ValueError("Invalid managed dependency policy")
+        evidence = entry.get("evidence_globs", ["*.png", "*.json"])
+        if evidence != ["*.png", "*.json"]:
+            raise ValueError("Managed evidence collection accepts only private PNG and JSON outputs")
         return {"root": str(self._path(entry)), "managed": True,
                 "github_repo": settings["github_repo"], "github_metadata": True,
                 "source_sync": dict(entry["source_sync"]), "test_commands": checks,
                 "completion_action": "verify", "auto_deploy": False, "merge_policy": "never",
                 "merge_commands": [], "deploy_commands": [], "environment": {"CI": "true"},
-                "auto_install_dependencies": auto_install,
+                "auto_install_dependencies": auto_install, "evidence_globs": list(evidence),
                 **({"hub_resource": "kordlet:managed:{worker_id}:{project_id}"} if self.worker.config.get("hub") else {})}
 
     def _publish(self):

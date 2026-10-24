@@ -67,10 +67,11 @@ export function ProjectForm({ busy, error, onSave, initial, workers }: {
       {previewError && <Note>{previewError}</Note>}
     </View>
     <View style={{ gap: 8 }}>
-      <Text style={s.body}>Verification command</Text>
-      <TextInput accessibilityLabel="Verification command" value={command} onChangeText={(value) => { commandEdited.current = true; setCommand(value); }}
-        placeholder="Command used to test this repository" placeholderTextColor={colors.muted} autoCapitalize="none" autoCorrect={false} editable={!busy} maxLength={2000} style={s.input} />
-      <Text style={s.tiny}>{command.trim() ? "Trusted workers run this command before independent review." : "Optional now. Choose a verification command before starting work."}</Text>
+      <Text style={s.body}>Verification commands</Text>
+      <TextInput accessibilityLabel="Verification commands" accessibilityHint="One command per line. Commands run in order without shell pipelines." value={command} onChangeText={(value) => { commandEdited.current = true; setCommand(value); }}
+        placeholder={"npm run check\nnpm test"} placeholderTextColor={colors.muted} autoCapitalize="none" autoCorrect={false} editable={!busy} multiline numberOfLines={3} textAlignVertical="top" maxLength={12000} style={[s.input, { minHeight: 104, lineHeight: 23 }]} />
+      <Text style={s.tiny}>One command per line, run in order before independent review. Quote arguments with spaces; shell pipelines are not supported. Up to 30 commands.</Text>
+      {!command.trim() && <Text style={s.tiny}>Optional now. Choose verification commands before starting work.</Text>}
     </View>
     <Pressable accessibilityRole="button" accessibilityState={{ expanded: settings }} onPress={() => setSettings(!settings)} style={[s.spread, { minHeight: 44 }]}>
       <Text style={s.body}>Project settings</Text><Icon name={settings ? "close" : "plus"} color={colors.muted} size={18} />

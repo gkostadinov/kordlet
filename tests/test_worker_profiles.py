@@ -1,5 +1,6 @@
 """Owner job defaults never mutate local harness configuration or private settings."""
 from copy import deepcopy
+import base64
 from pathlib import Path
 import subprocess
 import sys
@@ -51,6 +52,43 @@ class WorkerProfileTests(unittest.TestCase):
         settings = self.worker._harness_settings(self.job(harness_profile={"model": None, "reasoning_effort": None}), "codex")
         self.assertEqual(settings["model"], "local-model")
         self.assertEqual(settings["reasoning_effort"], "low")
+
+    def test_implementation_exports_only_artifact_metadata_and_uploads_private_receipts(self):
+        self.worker.projects["demo"].update(evidence_globs=["*.png", "*.json"], env={"DEPLOY_ONLY": "must-stay-out-of-model-env"})
+        def harness(*args):
+            env = args[1]["env"]
+            self.assertNotIn("DEPLOY_ONLY", env)
+            self.assertEqual(env["KORDLET_BASE_COMMIT"], self.base)
+            output = Path(env["KORDLET_EVIDENCE_DIR"])
+            self.assertFalse(output.is_relative_to(args[3]))
+            (output / "fixture.png").write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+            (output / "verification.json").write_text('{"fixture":true}')
+            return {"ok": True, "summary": "Fixture rendered", "data": {}}
+        def request(path, body=None):
+            raw = base64.b64decode(body["data"])
+            return {"id": "artifact-" + body["name"].replace('.', '-'), "job_id": body["job_id"],
+                    "sha256": hashlib.sha256(raw).hexdigest(), "name": body["name"]}
+        with patch("swarmhub.worker.run_harness", side_effect=harness), patch.object(self.worker, "_request", side_effect=request):
+            result = self.worker.execute(self.job())
+        self.assertTrue(result["ok"], result)
+        self.assertEqual({x["name"] for x in result["artifacts"]}, {"fixture.png", "verification.json"})
+        self.assertEqual(result["data"]["git"]["head"], self.base)
+
+    def test_reviewer_receives_validated_images_for_exact_source_without_checkout_changes(self):
+        raw = b"\x89PNG\r\n\x1a\nfixture"
+        artifact = {"id": "artifact-view", "name": "view.png", "job_id": "job-implementation", "run_id": "run-profile",
+                    "project": "demo", "suffix": ".png", "sha256": hashlib.sha256(raw).hexdigest()}
+        job = self.job(stage="review", context=[{"id": "job-implementation", "stage": "implement", "status": "succeeded",
+            "git": {"head": self.base}, "artifacts": [artifact]}])
+        def harness(*args):
+            self.assertIn("Private review evidence files for this exact source head", args[2])
+            image = self.worker.state / "review-inputs/job-profile-attempt-1/artifact-view.png"
+            self.assertEqual(image.read_bytes(), raw)
+            self.assertNotIn("KORDLET_EVIDENCE_DIR", args[1].get("env", {}))
+            return {"ok": True, "summary": '{"approved":true,"summary":"Fixture reviewed"}', "data": {}}
+        with patch("swarmhub.worker.run_harness", side_effect=harness), patch.object(self.worker, "_request", return_value={**artifact, "data": base64.b64encode(raw).decode()}):
+            result = self.worker.execute(job)
+        self.assertTrue(result["ok"], result)
 
     def test_evidence_answer_uses_owner_model_and_effort_with_same_strict_stage(self):
         prompt = "Controller facts only"

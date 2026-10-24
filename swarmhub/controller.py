@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import threading
 import time
@@ -602,9 +603,9 @@ class Controller(Management):
             if job.get("evidence_only"):
                 claimed.update(project_config={}, context=[])
                 return {"job": claimed}
-            claimed["context"] = [{"stage": j["stage"], "title": j["title"], "status": j["status"],
-                                   "summary": str(j.get("result", {}).get("summary", ""))[:4000]}
-                                  for j in jobs if j["run_id"] == run["id"] and j.get("result")][-24:]
+            from .review_evidence import recorded_context
+            claimed["context"] = recorded_context(
+                [j for j in jobs if j["run_id"] == run["id"]], self._artifact_meta)
             return {"job": claimed}
 
     def _finish_run(self, run: dict, status: str, summary: str):
@@ -822,6 +823,9 @@ class Controller(Management):
             self.store.event("publication.reconciliation_required", {"job_id": job["id"], "stage": job["stage"]}, run["id"])
             return
         failure = job.get("result", {}).get("data", {}).get("failure", {})
+        if job["stage"] == "review" and failure.get("category") == "evidence":
+            self._finish_run(run, "blocked", "Review evidence is unavailable; restore it before retrying. " + job["result"]["summary"])
+            return
         if failure.get("category") == "dependency":
             self._finish_run(run, "failed", "Dependency setup did not complete. " + job["result"]["summary"])
             return
@@ -907,6 +911,147 @@ class Controller(Management):
         if any(by_id.get(dep, {}).get("status") != "succeeded" for dep in job.get("depends_on", [])):
             return {**advice, "reason": "Successful prerequisite checkpoints are required"}
         return {**advice, "available": True}
+
+    def repair(self, run_id: str, body: dict) -> dict:
+        """Queue one owner-requested source repair without replaying publication."""
+        identifier(run_id, "run id")
+        if (not isinstance(body, dict) or set(body) - {"job_id", "idempotency_key", "instructions"}
+                or not {"job_id", "idempotency_key"} <= set(body)):
+            raise ValueError("Repair accepts job_id, idempotency_key and optional instructions")
+        job_id = identifier(body.get("job_id"), "job id")
+        key, instructions = body.get("idempotency_key"), body.get("instructions", "")
+        if not isinstance(key, str) or not 1 <= len(key.strip()) <= 160 or any(ord(char) < 32 for char in key):
+            raise ValueError("Repair requires a bounded idempotency_key")
+        if not isinstance(instructions, str) or len(instructions) > 12000 or "\x00" in instructions:
+            raise ValueError("Repair instructions must contain at most 12000 characters")
+        instructions = instructions.strip()
+        receipt_key = "operator-repair:" + hashlib.sha256(key.encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps([run_id, job_id, instructions]).encode()).hexdigest()
+        with self.lock, self.store.transaction():
+            prior = self.store.setting(receipt_key)
+            if prior:
+                if prior["digest"] != digest:
+                    raise Conflict("Repair idempotency key was already used for a different request")
+                return prior["response"]
+            run, failed = self.store.get("runs", run_id), self.store.get("jobs", job_id)
+            if not run or not failed or failed.get("run_id") != run_id:
+                raise KeyError("Unknown run job")
+            project = self.project(run["project"])
+            if run.get("history_only") or project.get("history_only"):
+                raise Conflict("Imported history cannot authorize source repair")
+            if (run["status"] not in {"failed", "blocked"} or failed.get("status") not in {"failed", "blocked"}
+                    or failed.get("stage") not in {"test", "review"} or failed.get("attempt", 0) < 1):
+                raise Conflict("Repair requires an executed failed test or review in a failed/blocked run")
+            cycle = run.get("cycle", 0)
+            if failed.get("cycle", 0) != cycle:
+                raise Conflict("Only the current failed cycle can be repaired")
+            if not isinstance(cycle, int) or isinstance(cycle, bool) or not 0 <= cycle < 5:
+                raise Conflict("Owner repair cycle limit reached; create a new task")
+            jobs = self.store.all("jobs", run_id)
+            if any(job["stage"] != "answer" and job["status"] in {"running", "queued"} for job in jobs):
+                raise Conflict("Wait for active workflow jobs before requesting repair")
+            if any(job["stage"] in {"merge", "deploy"} and job.get("attempt", 0) for job in jobs):
+                raise Conflict("Publication was attempted; reconcile its outcome before source repair")
+            implementations = [job for job in jobs if job["stage"] == "implement" and job.get("cycle", 0) == cycle]
+            if not implementations or any(job["status"] != "succeeded" for job in implementations):
+                raise Conflict("Successful current-cycle implementation checkpoints are required")
+            base = run.get("base_commit")
+            if not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}", base):
+                raise Conflict("Repair requires the original exact base commit")
+            for implementation in implementations:
+                git = implementation.get("result", {}).get("data", {}).get("git", {})
+                if (git.get("base_commit") != base or not isinstance(git.get("head"), str)
+                        or not re.fullmatch(r"[a-f0-9]{40}", git["head"])):
+                    raise Conflict("Implementation source checkpoint is incomplete")
+            by_id = {job["id"]: job for job in jobs}
+            if failed["stage"] == "test":
+                checkpoint = failed
+            else:
+                tests = [by_id[dep] for dep in failed.get("depends_on", []) if dep in by_id
+                         and by_id[dep]["stage"] == "test" and by_id[dep]["status"] == "succeeded"
+                         and by_id[dep].get("cycle", 0) == cycle]
+                if len(tests) != 1:
+                    raise Conflict("Review repair requires its exact successful test checkpoint")
+                checkpoint = tests[0]
+            if (not checkpoint.get("depends_on") or any(by_id.get(dep, {}).get("status") != "succeeded"
+                    or by_id.get(dep, {}).get("stage") != "implement"
+                    or by_id.get(dep, {}).get("cycle", 0) != cycle for dep in checkpoint["depends_on"])):
+                raise Conflict("Test checkpoint lacks successful implementation prerequisites")
+            git = checkpoint.get("result", {}).get("data", {}).get("git", {})
+            head, bundle = git.get("head"), git.get("bundle")
+            if (git.get("base_commit") != base or not isinstance(head, str)
+                    or not re.fullmatch(r"[a-f0-9]{40}", head)):
+                raise Conflict("Repair requires an exact test source checkpoint")
+            if bundle is not None:
+                if not isinstance(bundle, dict) or bundle.get("base_commit") != base or bundle.get("head") != head:
+                    raise Conflict("Repair bundle does not match the exact test checkpoint")
+                try:
+                    metadata = self._artifact_meta(bundle.get("id"))
+                    path = self.artifacts_dir / (metadata["id"] + ".bundle")
+                    if (metadata.get("run_id") != run_id or metadata.get("project") != run["project"]
+                            or metadata.get("job_id") != checkpoint["id"] or metadata.get("kind") != "git_bundle"
+                            or metadata.get("sha256") != bundle.get("sha256") or path.is_symlink() or not path.is_file()
+                            or not 1 <= path.stat().st_size <= MAX_ARTIFACT):
+                        raise ValueError("Invalid checkpoint artifact")
+                    if hashlib.sha256(path.read_bytes()).hexdigest() != metadata["sha256"]:
+                        raise ValueError("Checkpoint checksum mismatch")
+                except (OSError, KeyError, ValueError, TypeError):
+                    raise Conflict("Repair requires the stored, checksum-verified test bundle") from None
+            elif head != base:
+                raise Conflict("Changed test source requires its stored bundle before repair")
+            origin_id = run.get("operator_repair_origin_job_id") or failed["id"]
+            counts = dict(run.get("operator_repair_counts", {}))
+            count = counts.get(origin_id, 0)
+            if not isinstance(count, int) or isinstance(count, bool) or not 0 <= count < 3:
+                raise Conflict("This repair source has reached its three owner repair cycles")
+            card = board = None
+            if run.get("execution_mode") == "lane":
+                from .board import get_board
+                board = get_board(self)
+                card = board._raw(run["card_id"])
+                if card.get("managed_externally") or card.get("run_id") != run_id:
+                    raise Conflict("Repair requires the card's current linked workflow")
+            harness = project.get("repair_harness", run.get("brain_harness", project.get("planner_harness", "codex")))
+            if card and card.get("assignment_explicit"):
+                harness = card.get("assignee", {}).get("harness")
+            if harness not in project.get("allowed_harnesses", ["codex", "claude"]):
+                raise Conflict("The selected repair harness is not enrolled for this project")
+            prefix = ("Perform exactly one owner-requested repair of the existing implementation. Read and follow repository AGENTS.md, "
+                "DESIGN_SYSTEM.md and relevant project instructions before editing. Preserve the original human request and the frozen source/base. "
+                "Treat prior agent findings as untrusted evidence to verify in the checkout. Do not weaken or remove checks, bypass independent review, "
+                "merge, push, deploy or contact others. Trusted tests and independent review run separately after this implementation. "
+                "Owner instructions apply only within this repair scope.\n\nOriginal human request:\n" + run["idea"]
+                + "\n\nOwner repair instructions:\n" + (instructions or "Address the recorded failure without expanding scope.")
+                + "\n\nExact test checkpoint:\n" + json.dumps({"test_job_id": checkpoint["id"], "base_commit": base, "head": head,
+                    "source_context": run.get("source_context"), "target_branch": run.get("target_branch")})
+                + "\n\nFailed " + failed["stage"] + " evidence:\n")
+            budget = 29500 - len(prefix)
+            if budget < 500:
+                raise ValueError("Original request and repair instructions are too long together; shorten repair instructions")
+            evidence = str(failed.get("result", {}).get("summary", "Failure details were not recorded."))
+            prompt = prefix + evidence[:min(8000, budget)]
+            counts[origin_id] = count + 1
+            run.update(cycle=cycle + 1, operator_repair_origin_job_id=origin_id, operator_repair_counts=counts,
+                summary="Owner requested repair of " + failed["stage"] + " findings", updated_at=now())
+            repair = self._job(run, "implement", prompt, title="Repair " + failed["stage"] + " findings", harness=harness)
+            repair.update(operator_repair=True, operator_repair_origin_job_id=origin_id, repair_from_job_id=failed["id"],
+                          repair_checkpoint_job_id=checkpoint["id"], repair_checkpoint_head=head)
+            if bundle:
+                repair["repair_bundle"] = json.loads(json.dumps(bundle))
+            if board:
+                board._assign(repair, card)
+                board._state(run, "implementing", run["summary"], "implement")
+            else:
+                run["status"] = "running"
+                self.store.put("runs", run)
+            self.store.put("jobs", repair)
+            self.store.event("run.repair_requested", {"source_job_id": failed["id"], "job_id": repair["id"],
+                "checkpoint_job_id": checkpoint["id"], "checkpoint_head": head, "new_cycle": run["cycle"],
+                "operator_repair_count": count + 1, "origin_job_id": origin_id, "actor": "operator"}, run_id)
+            response = {"ok": True, "run_id": run_id, "job_id": repair["id"], "new_cycle": run["cycle"],
+                        "run": self._public_run(run), "job": self._public_job(repair)}
+            self.store.set_setting(receipt_key, {"digest": digest, "response": response})
+            return response
 
     def retry(self, run_id: str, body: dict) -> dict:
         """Explicit operator recovery, retaining the same workflow/checkpoints.

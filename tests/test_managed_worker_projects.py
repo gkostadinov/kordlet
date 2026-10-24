@@ -52,6 +52,16 @@ class ManagedWorkerProjectsTests(unittest.TestCase):
             self.manager._clone(self.entry)
         self.assertEqual((target / "keep").read_text(), "personal data")
 
+    def test_private_evidence_default_survives_enrollment_and_rejects_custom_paths(self):
+        expected = ["*.png", "*.json"]
+        self.assertEqual(self.manager._local(self.entry)["evidence_globs"], expected)
+        self.manager.managed["repo-demo"] = {**self.entry, "evidence_globs": expected}
+        self.manager._publish()
+        self.assertEqual(self.worker.projects["repo-demo"]["evidence_globs"], expected)
+        for patterns in (["/private/*.png"], ["../*.json"], ["**/*.png"], "*.png", None):
+            with self.subTest(patterns=patterns), self.assertRaises(ValueError):
+                self.manager._local({**self.entry, "evidence_globs": patterns})
+
     def test_clone_pins_github_and_does_not_checkout_personal_branch(self):
         calls = []
         def run(argv, **kwargs):

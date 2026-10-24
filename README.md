@@ -37,6 +37,10 @@ Open a machine’s **Agent settings** for optional overrides. **Inherit workspac
 
 Owner integrations use `GET/POST /api/v1/execution/defaults`, `POST /api/v1/nodes/{id}/permissions`, and `POST /api/v1/runs/{id}/retry`. For node profiles, omitted model/reasoning fields inherit the workspace; explicit `null` selects the worker/provider default. Sending `modes: {codex: null}` and `profiles: {codex: null}` clears all Codex overrides. Mutations accept an `idempotency_key`; retry requires it together with `job_id`.
 
+In **Edit project → Verification commands**, enter one executable and its arguments per line. Commands run in order from the isolated repository root; use a package manager’s directory option for a subproject. Quoted arguments keep spaces, but shell pipelines and command chaining are unsupported. The field accepts up to 30 nonempty lines, 2,000 characters per line and 12,000 total. Existing single-command projects keep working. The project API uses the same newline-separated `test_command` string; worker enrollment receives separate argument arrays in `test_commands`.
+
+Managed projects collect PNG screenshots and JSON receipts written directly into the job’s private `KORDLET_EVIDENCE_DIR`. Collection stays bounded to that directory; the project editor cannot supply filesystem paths or custom evidence patterns.
+
 ## Automatic dependency setup
 
 Managed projects enable declared dependency setup by default before implementation and trusted tests. Installation stays inside each isolated job worktree and must be allowed by both project and worker enrollment. The project API’s `auto_install_dependencies` setting controls this behavior; manually enrolled projects need the matching private worker setting.
