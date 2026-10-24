@@ -1,7 +1,10 @@
 'use strict';
 // Only this public shell is cached. API requests, credentials, messages and artifacts never enter Cache Storage.
-const CACHE = 'kordlet-public-shell-v13';
-const SHELL = ['/', '/style.css', '/markdown.js', '/conversation.js', '/app.js', '/manifest.webmanifest', '/icon.svg', '/fonts/InterVariable.woff2'];
+const CACHE = 'kordlet-public-shell-v14';
+const HUB = ['hub.css', 'markdown.js', 'app.js', 'api.js', 'store.js', 'actions.js', 'model.js', 'ui.js', 'cards.js', 'chat.js', 'agent.js',
+  'transcript.js', 'composer.js', 'palette.js', 'auth.js', 'view-home.js', 'view-task.js', 'view-board.js', 'view-live.js',
+  'view-brainstorms.js', 'view-machines.js', 'view-settings.js'].map((name) => '/hub/' + name);
+const SHELL = ['/', ...HUB, '/manifest.webmanifest', '/icon.svg', '/fonts/InterVariable.woff2'];
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)));
   self.skipWaiting();
@@ -12,6 +15,7 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const request = event.request;
   const url = new URL(request.url);
+  // Network first; the cache only answers when the controller is unreachable.
   if (request.method !== 'GET' || url.origin !== self.location.origin || request.headers.has('Authorization') || url.search || !SHELL.includes(url.pathname)) return;
   event.respondWith(fetch(request).then((response) => {
     if (response.ok && response.type === 'basic') {

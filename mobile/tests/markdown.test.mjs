@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import * as native from '../src/lib/markdown.ts';
-const browser = createRequire(import.meta.url)('../../swarmhub/static/markdown.js');
+const browser = createRequire(import.meta.url)('../../swarmhub/static/hub/markdown.js');
 const sample = '# Result\n\nA **bold** and *careful* answer with `x < 2`.\n\n1. First\n2. Second\n   - Nested\n\n> Recorded evidence\n\n```sh\nprintf "<script>literal</script>"\nnpm test\n```\n\n| Check | Result |\n| --- | --- |\n| Build | **Passed** |';
 for (const [name, parser] of [['native',native],['browser',browser]]) {
   test(name+': paragraphs, emphasis, nested lists, code and tables remain structured text',()=>{

@@ -22,7 +22,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: node --check swarmhub/static/app.js
+      - run: for f in swarmhub/static/hub/*.js; do node --input-type=module --check < "$f" || exit 1; done
       - run: node --check swarmhub/static/sw.js
   passkeys:
     runs-on: ubuntu-latest

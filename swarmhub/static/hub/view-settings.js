@@ -1,0 +1,178 @@
+// Settings: projects (add / edit with GitHub preview), sign-in & devices, and Trash.
+// Routes: #/settings[/projects[/new|/<id>]] · #/settings/access · #/trash
+
+import { h, icon, chip, pill, emptyState, loadingState, errorState, toast, harnessLabel, fmtDateTime, human } from './ui.js';
+import { state, on, loadProjects, loadNodes, projectName, loadBoard } from './store.js';
+import { previewProject, saveProject, loadTrash, restoreCard } from './actions.js';
+import { devicesPanel } from './auth.js';
+import { needsSetup } from './composer.js';
+
+const PUBLICATION = {
+  verify: ['Verify only', 'Stop after trusted tests and independent review. Nothing is merged or deployed.'],
+  auto_merge: ['Merge into the task branch', 'Merge after tests and review. Needs an enrolled publishing worker and normal branch protection.'],
+  manual_merge: ['Manual merge (current policy)', 'Keeps the existing manual merge policy.'],
+};
+
+function tabsNav(active) {
+  const item = (id, label, href) => h('a', { class: 'tab-btn' + (active === id ? ' active' : ''), href, 'aria-current': active === id ? 'page' : null, text: label });
+  return h('nav', { class: 'tabs settings-tabs', 'aria-label': 'Settings' }, item('projects', 'Projects', '#/settings/projects'), item('access', 'Sign-in & devices', '#/settings/access'), item('trash', 'Trash', '#/trash'));
+}
+
+export function mount(root, route, { setTitle }) {
+  const cleanups = [];
+  const page = h('div', { class: 'page settings-page' });
+  root.append(page);
+
+  function show(next) {
+    for (const off of cleanups.splice(0)) off();
+    const section = next.name === 'trash' ? 'trash' : next.parts[1] === 'access' ? 'access' : 'projects';
+    const body = h('div', { class: 'settings-body' });
+    page.replaceChildren(tabsNav(section), body);
+    if (section === 'access') { setTitle('Sign-in & devices', [{ label: 'Settings' }]); body.append(devicesPanel()); }
+    else if (section === 'trash') { setTitle('Trash', [{ label: 'Settings' }]); trash(body); }
+    else if (next.parts[2]) projectForm(body, next.parts[2] === 'new' ? null : next.parts[2]);
+    else { setTitle('Projects', [{ label: 'Settings' }]); projectList(body); }
+  }
+
+  // ---------------------------------------------------------------- projects
+  function projectList(body) {
+    const render = () => {
+      if (!state.projectsLoaded) { body.replaceChildren(loadingState('Loading projects…')); return; }
+      if (state.projectsError && !state.projects.length) { body.replaceChildren(errorState(state.projectsError, loadProjects)); return; }
+      body.replaceChildren(
+        h('div', { class: 'page-head' }, h('p', { class: 'muted', text: 'Projects connect a GitHub repository, its verification checks and the machines that may work on it.' }),
+          h('span', { class: 'spacer' }), h('a', { class: 'btn primary sm', href: '#/settings/projects/new' }, icon('plus'), h('span', { text: 'Add project' }))),
+        state.projects.length ? h('div', { class: 'project-list' }, state.projects.map((project) => {
+          const ready = !needsSetup(project) && project.readiness?.status !== 'error';
+          return h('article', { class: 'panel project' },
+            h('div', { class: 'panel-head' },
+              h('div', null, h('h2', { text: project.name || project.id }), h('span', { class: 'muted small mono', text: project.github_repo || project.id })),
+              h('span', { class: 'spacer' }),
+              pill(ready ? 'success' : 'attention', ready ? 'Ready' : human(project.readiness?.status || 'Needs setup')),
+              project.managed ? h('a', { class: 'btn sm', href: '#/settings/projects/' + encodeURIComponent(project.id), text: 'Edit' })
+                : project.catalog || project.history_only ? h('a', { class: 'btn sm', href: '#/settings/projects/new', title: 'History is imported; connect its GitHub repository and checks before starting work', text: 'Connect repository' })
+                  : chip(project.kind === 'fixture' ? 'Operator-managed' : human(project.kind || 'config'), 'muted')),
+            project.readiness?.message ? h('p', { class: 'muted small', text: project.readiness.message }) : null,
+            h('dl', { class: 'kv compact' },
+              h('dt', { text: 'Lead' }), h('dd', { text: harnessLabel(project.planner_harness) + ' · ' + (project.allowed_harnesses || []).map(harnessLabel).join(', ') }),
+              h('dt', { text: 'When done' }), h('dd', { text: (PUBLICATION[project.publication?.mode]?.[0] || human(project.completion_action)) + (project.publication?.reason ? ' — ' + project.publication.reason : '') }),
+              project.default_branch ? [h('dt', { text: 'Default branch' }), h('dd', { class: 'mono', text: project.default_branch })] : null,
+              project.test_command ? [h('dt', { text: 'Checks' }), h('dd', null, h('pre', { class: 'tx-pre compact', text: project.test_command }))] : null,
+              project.selected_workers?.length ? [h('dt', { text: 'Machines' }), h('dd', null, project.selected_workers.map((id) => chip(state.nodes.list.find((n) => n.id === id)?.machine || id, 'chip-machine')))] : null));
+        })) : emptyState('No projects yet', 'Add a GitHub repository to start giving the swarm work.'));
+    };
+    cleanups.push(on('projects', render), on('nodes', render));
+    loadProjects(); loadNodes();
+    render();
+  }
+
+  function projectForm(body, projectId) {
+    const existing = projectId ? state.projects.find((project) => project.id === projectId) : null;
+    if (projectId && !existing) {
+      body.replaceChildren(state.projectsLoaded ? emptyState('Project not found', 'Only owner-managed GitHub projects can be edited here.') : loadingState());
+      if (!state.projectsLoaded) { const off = on('projects', () => { off(); show({ name: 'settings', parts: ['settings', 'projects', projectId] }); }); cleanups.push(off); }
+      return;
+    }
+    if (existing && !existing.managed) { body.replaceChildren(emptyState('This project is operator-managed', 'Its settings live in the controller configuration file.')); return; }
+    setTitle(existing ? 'Edit ' + (existing.name || existing.id) : 'Add project', [{ label: 'Settings' }, { label: 'Projects', href: '#/settings/projects' }]);
+    const repo = h('input', { class: 'input', type: 'text', required: !existing, readOnly: !!existing, value: existing?.github_repo ? 'https://github.com/' + existing.github_repo : '', placeholder: 'owner/repository or https://github.com/owner/repository', autocomplete: 'off', spellcheck: 'false' });
+    const preview = h('p', { class: 'muted small', role: 'status', text: existing ? [existing.github_repo, existing.default_branch ? 'Default branch ' + existing.default_branch : ''].filter(Boolean).join(' · ') : 'Uses your machines’ existing GitHub access to read the repository.' });
+    const name = h('input', { class: 'input', type: 'text', maxlength: 120, value: existing?.name || '' });
+    const lead = h('select', { class: 'select' }, ['codex', 'claude'].map((id) => h('option', { value: id, text: harnessLabel(id) })));
+    lead.value = existing?.planner_harness || 'codex';
+    const checks = h('textarea', { class: 'input mono', rows: 3, value: existing?.test_command || '', placeholder: 'npm test', spellcheck: 'false' });
+    const install = h('input', { type: 'checkbox', checked: existing ? existing.auto_install_dependencies !== false : true });
+    const initialMode = existing?.publication?.mode || (existing ? (existing.completion_action === 'verify' ? 'verify' : 'manual_merge') : 'auto_merge');
+    const publication = h('select', { class: 'select' }, Object.entries(PUBLICATION).filter(([id]) => id !== 'manual_merge' || initialMode === 'manual_merge').map(([id, [label]]) => h('option', { value: id, text: label })));
+    publication.value = initialMode;
+    const publicationNote = h('p', { class: 'muted small' });
+    const syncNote = () => { publicationNote.textContent = existing?.publication?.mode === publication.value && existing.publication.reason ? existing.publication.reason : PUBLICATION[publication.value][1]; };
+    publication.addEventListener('change', syncNote); syncNote();
+    const workers = h('div', { class: 'choices' });
+    const renderWorkers = () => {
+      const selected = new Set(existing?.selected_workers || state.nodes.list.filter((node) => node.online && node.enabled !== false).map((node) => node.id));
+      workers.replaceChildren(...(state.nodes.list.length ? state.nodes.list.map((node) => h('label', { class: 'choice compact' },
+        h('input', { type: 'checkbox', value: node.id, checked: selected.has(node.id), disabled: node.status === 'revoked' }),
+        h('span', { text: (node.machine || node.id) + (node.online ? '' : ' · offline') }))) : [h('p', { class: 'muted small', text: 'Add a machine under Machines first.' })]));
+    };
+    renderWorkers();
+    cleanups.push(on('nodes', renderWorkers));
+    loadNodes();
+    let previewEpoch = 0;
+    repo.addEventListener('blur', async () => {
+      if (existing || !repo.value.trim()) return;
+      const epoch = ++previewEpoch;
+      preview.textContent = 'Reading repository details…';
+      try {
+        const result = await previewProject(repo.value.trim());
+        if (epoch !== previewEpoch) return;
+        if (!name.value) name.value = result.name || '';
+        if (!checks.value && result.suggested_test_command) checks.value = result.suggested_test_command;
+        preview.textContent = result.available ? result.github_repo + ' · default branch ' + result.default_branch + ' · ' + (result.branches || []).length + ' branches' : result.reason || 'Repository details are not available yet.';
+      } catch (error) { if (epoch === previewEpoch) preview.textContent = error.message; }
+    });
+    const error = h('p', { class: 'auth-error', role: 'alert' });
+    const save = h('button', { class: 'btn primary', type: 'submit', text: existing ? 'Save project' : 'Add project' });
+    const field = (label, control, note = null) => h('label', { class: 'field' }, h('span', { class: 'field-label', text: label }), control, note);
+    const form = h('form', { class: 'panel form' },
+      field('GitHub repository', repo, preview),
+      field('Name', name),
+      field('Lead agent', lead, h('p', { class: 'muted small', text: 'Plans and reviews. Implementation tasks can use either allowed agent.' })),
+      field('Verification commands', checks, h('p', { class: 'muted small', text: 'One command per line. These trusted checks run after implementation.' })),
+      h('label', { class: 'check' }, install, h('span', { text: 'Install dependencies automatically before checks' })),
+      field('When a task is done', publication, publicationNote),
+      h('div', { class: 'field' }, h('span', { class: 'field-label', text: 'Machines that may work on it' }), workers),
+      error,
+      h('div', { class: 'form-actions' }, h('a', { class: 'btn ghost', href: '#/settings/projects', text: 'Cancel' }), h('span', { class: 'spacer' }), save));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const payload = { planner_harness: lead.value, test_command: checks.value.trim(), auto_install_dependencies: install.checked,
+        worker_ids: [...workers.querySelectorAll('input:checked')].map((input) => input.value) };
+      if (name.value.trim()) payload.name = name.value.trim();
+      if (!existing) payload.github_repo = repo.value.trim();
+      if (!existing || publication.value !== initialMode) payload.publication = { mode: publication.value };
+      save.disabled = true; error.textContent = '';
+      try {
+        const result = await saveProject(existing, payload);
+        const project = result.project;
+        await loadProjects();
+        loadBoard();
+        toast(project?.readiness?.status === 'ready' ? 'Project saved — ready for tasks.' : 'Project saved. ' + (project?.readiness?.message || 'Connecting machines…'), 'success');
+        location.hash = '#/settings/projects';
+      } catch (failure) {
+        error.textContent = failure.message + ' Your settings are kept; saving again will not create a duplicate.';
+      } finally { save.disabled = false; }
+    });
+    body.replaceChildren(form);
+    (existing ? name : repo).focus();
+  }
+
+  // ---------------------------------------------------------------- trash
+  function trash(body) {
+    const render = async () => {
+      body.replaceChildren(loadingState('Loading Trash…'));
+      try {
+        const value = await loadTrash(state.project || null);
+        const cards = value.cards || [];
+        body.replaceChildren(
+          h('p', { class: 'muted', text: 'Deleted tasks keep their evidence. Restoring leaves Auto off; restart with a new Plan when ready.' }),
+          cards.length ? h('ul', { class: 'rows' }, cards.map((card) => {
+            const restore = h('button', { class: 'btn sm', type: 'button', text: 'Restore' });
+            restore.addEventListener('click', async () => { restore.disabled = true; if (await restoreCard(card)) render(); else restore.disabled = false; });
+            return h('li', { class: 'row' },
+              h('div', { class: 'row-main' }, h('a', { href: '#/task/' + encodeURIComponent(card.id), text: card.title }),
+                h('span', { class: 'muted small', text: [projectName(card.project), 'deleted ' + fmtDateTime(card.deleted_at), card.deletion?.status === 'cancellation_requested' ? 'waiting for agents to stop' : 'evidence kept'].join(' · ') })),
+              restore);
+          })) : emptyState('Trash is empty', state.project ? 'No deleted tasks in ' + projectName(state.project) + '.' : 'No deleted tasks.'));
+      } catch (error) { body.replaceChildren(errorState(error, render)); }
+    };
+    render();
+  }
+
+  show(route);
+  return {
+    update(next) { show(next); return true; },
+    destroy() { for (const off of cleanups) off(); },
+  };
+}
+

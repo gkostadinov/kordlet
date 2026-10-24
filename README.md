@@ -75,7 +75,7 @@ adds the optional WebAuthn package.
     python3 -m swarmhub worker --config /private/kordlet/worker.json
 
 Open http://127.0.0.1:8787 locally or through an SSH tunnel. For phones, use a
-private HTTPS hostname and [passkeys](docs/auth.md). Use **Add project** to connect a
+private HTTPS hostname and [passkeys](docs/auth.md). Use **Settings › Projects › Add project** to connect a
 GitHub repository, choose workers and set verification commands. Sanitized
 example configs are in `examples/`.
 
