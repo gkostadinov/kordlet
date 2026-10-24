@@ -314,25 +314,20 @@ class Handler(BaseHTTPRequestHandler):
                 content_type = "font/woff2" if path.endswith(".woff2") else "text/plain; charset=utf-8"
                 return self._reply(200, Path(__file__).with_name("static").joinpath(path.lstrip("/")).read_bytes(), content_type)
             static = Path(__file__).with_name("static")
-            if method == "GET" and (path in {"/", "/hub", "/hub/"} or path.startswith("/hub/")):
-                # Mission control lives in static/hub; the classic workspace stays at /classic.
-                name = "index.html" if path in {"/", "/hub", "/hub/"} else path[len("/hub/"):]
+            if method == "GET" and (path in {"/", "/index.html", "/hub", "/hub/"} or path.startswith("/hub/")):
+                # Mission control: one page at /, its modules and styles under /hub/.
+                name = "index.html" if path in {"/", "/index.html", "/hub", "/hub/"} else path[len("/hub/"):]
                 types = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                          ".svg": "image/svg+xml", ".json": "application/json; charset=utf-8", ".png": "image/png"}
                 target = static / "hub" / name
                 if (not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,80}", name) or ".." in name or target.suffix not in types
                         or not target.is_file()):
-                    if path == "/" and not (static / "hub" / "index.html").is_file():
-                        return self._reply(200, static.joinpath("index.html").read_bytes(), "text/html; charset=utf-8")
                     return self._reply(404, {"error": "Unknown route"})
                 return self._reply(200, target.read_bytes(), types[target.suffix])
-            if method == "GET" and path in {"/classic", "/classic/"}:
-                return self._reply(200, static.joinpath("index.html").read_bytes(), "text/html; charset=utf-8")
-            if method == "GET" and path in {"/index.html", "/style.css", "/app.js", "/markdown.js", "/conversation.js", "/manifest.webmanifest", "/sw.js", "/icon.svg"}:
-                name = path.lstrip("/") or "index.html"
-                content_type = {"index.html": "text/html; charset=utf-8", "style.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "markdown.js": "text/javascript; charset=utf-8", "conversation.js": "text/javascript; charset=utf-8",
-                                "manifest.webmanifest": "application/manifest+json", "sw.js": "text/javascript; charset=utf-8", "icon.svg": "image/svg+xml"}[name]
-                return self._reply(200, Path(__file__).with_name("static").joinpath(name).read_bytes(), content_type)
+            if method == "GET" and path in {"/manifest.webmanifest", "/sw.js", "/icon.svg"}:
+                content_type = {"/manifest.webmanifest": "application/manifest+json", "/sw.js": "text/javascript; charset=utf-8",
+                                "/icon.svg": "image/svg+xml"}[path]
+                return self._reply(200, static.joinpath(path.lstrip("/")).read_bytes(), content_type)
             role, worker = self._identity()
             parts = path.strip("/").split("/")
             if parts[:2] != ["api", "v1"]:

@@ -111,7 +111,7 @@ function renderTodo(entry) {
 
 function renderUser(entry) {
   const status = entry.status || 'applied';
-  const label = { pending: entry.mode === 'interrupt' ? 'Interrupting…' : 'Queued · delivered when this turn ends', applied: 'Delivered', rejected: 'Not delivered', sending: 'Sending…', failed: 'Failed to send' }[status] || status;
+  const label = { pending: entry.mode === 'interrupt' ? 'Interrupting…' : 'Queued · delivered at its next step', applied: 'Delivered', rejected: 'Not delivered', sending: 'Sending…', failed: 'Failed to send' }[status] || status;
   return h('div', { class: 'tx-user ' + status },
     h('div', { class: 'tx-user-meta' }, h('span', { text: 'You → agent' }), entry.mode === 'interrupt' ? h('span', { class: 'chip warn', text: 'Interrupt' }) : null),
     h('div', { class: 'tx-user-text', text: entry.text || '' }),

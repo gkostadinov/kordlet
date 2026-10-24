@@ -271,7 +271,7 @@ export function mount(root, route, { setTitle }) {
     const target = steerTarget();
     if (!target && chatMode === 'steer') chatMode = 'ask';
     input.placeholder = chatMode === 'steer' ? 'Guide ' + (target?.title || 'the agent') + '…' : view.run ? 'Ask about this task…' : 'This task has no conversation yet';
-    chatHint.textContent = chatMode === 'steer' ? '↵ queues guidance for when its current turn ends · Interrupt from the Agents pane' : '↵ send · progress questions answer instantly · try “deploy to staging”';
+    chatHint.textContent = chatMode === 'steer' ? '↵ sends guidance the agent picks up at its next step · Interrupt from the Agents pane' : '↵ send · progress questions answer instantly · try “deploy to staging”';
     const sig = (target?.id || '') + chatMode;
     if (modeBar.dataset.sig === sig) return;
     modeBar.dataset.sig = sig;

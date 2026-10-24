@@ -247,10 +247,11 @@ def _finding(summary, limit=240) -> str:
 
 
 def _latest(tail):
+    """The agent's own latest action; the owner's steering messages are not agent activity."""
     for entry in reversed(tail):
-        if entry.get("kind") in {"message", "tool", "command", "todo", "error", "result", "user"}:
+        if entry.get("kind") in {"message", "tool", "command", "todo", "error", "result"}:
             return entry
-    return tail[-1] if tail else None
+    return next((entry for entry in reversed(tail) if entry.get("kind") != "user"), None)
 
 
 def job_view(c, job, *, run=None, card=None, workers=None, counts=True) -> dict:

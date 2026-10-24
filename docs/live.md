@@ -90,17 +90,32 @@ The heartbeat response for a leased job also carries `"steer": [Steer]`.
 The controller keeps returning a steer until it is applied or rejected; workers
 deduplicate by id.
 
-- `interrupt`: stop the current harness turn as soon as possible (graceful
-  signal first), then resume the same provider session with the text.
-- `queue`: when the current turn finishes, resume the same session with the
-  text before the job completes.
+Steerable stages (plan, implement, review and checkout-backed answers) run as
+native sessions that also appear in the provider apps:
 
-Resumed turns use `claude -p --resume <session_id>` or
-`codex exec resume <session_id> -` with the same stage permissions, model and
-reasoning settings. The worker acknowledges by emitting a transcript entry
-`{"kind": "user", "id": "steer-<id>", "steer_id": "<id>", "text": "...", "turn": n}`
-when the resumed turn starts. A stage that cannot be steered (trusted commands,
-no provider session, context-only answers) emits
+- Codex runs through `codex app-server`. Its threads are recorded as an
+  interactive source, named "Kordlet <title> · <stage>", and listed in the
+  Codex app. `queue` is delivered with `turn/steer` into the active turn;
+  `interrupt` sends `turn/interrupt`, then `turn/start` with the guidance on
+  the same thread.
+- Claude runs with `--input-format stream-json --session-id <uuid>` and enables
+  Remote Control, so the running session is reachable from claude.ai/code and
+  the Claude apps (the worker reports its URL as a `system` entry with `url`).
+  `queue` writes a user message, which the agent picks up at its next step;
+  `interrupt` sends the `interrupt` control request, then the message.
+
+Either harness falls back to `codex exec` or one-shot `claude -p` when the
+native transport cannot start (`harnesses.codex.transport: "app-server" | "exec"`,
+`harnesses.claude.transport: "stream-json" | "print"`, `harnesses.claude.remote_control`).
+On those paths, and after a native session has closed, steering resumes the
+same session instead: `claude -p --resume <session_id>` or
+`codex exec … resume <session_id> -` with the stage's permissions, model and
+reasoning.
+
+The worker acknowledges each delivered steer with a transcript entry
+`{"kind": "user", "id": "steer-<id>", "steer_id": "<id>", "text": "...", "turn": n}`.
+A stage that cannot be steered (trusted commands, no provider session,
+context-only answers) emits
 `{"kind": "system", "id": "steer-<id>", "steer_id": "<id>", "status": "error", "text": "Steering unavailable: <reason>"}`.
 A job accepts at most 10 steering turns.
 

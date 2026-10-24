@@ -100,10 +100,10 @@ async function confirmCancel(runId) {
   if (await confirmDialog({ title: 'Cancel this task?', body: 'Queued jobs are cancelled and running agents are asked to stop. Evidence is kept.', confirm: 'Cancel task', cancel: 'Keep running', tone: 'danger' })) cancelRun(runId);
 }
 
-/** Steering bar: queue guidance for after the current turn, or interrupt and redirect. */
+/** Steering bar: send guidance the agent picks up at its next step, or interrupt and redirect. */
 function steerBar(job, compact) {
   const textarea = h('textarea', { class: 'steer-input', rows: compact ? 1 : 2, maxlength: 8000,
-    placeholder: compact ? 'Guide this agent…' : 'Guide the agent — delivered when its current turn ends', 'aria-label': 'Guidance for the agent' });
+    placeholder: compact ? 'Guide this agent…' : 'Guide the agent — it picks this up at its next step', 'aria-label': 'Guidance for the agent' });
   const used = (job.steering || []).filter((item) => item.status !== 'rejected').length;
   const hint = h('span', { class: 'steer-hint muted small', text: used ? used + ' of 10 steering messages used' : '↵ send · Shift↵ new line' });
   const send = h('button', { class: 'btn primary sm', type: 'submit' }, icon('send'), h('span', { text: compact ? 'Send' : 'Send guidance' }));

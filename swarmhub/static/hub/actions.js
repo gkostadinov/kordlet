@@ -163,7 +163,7 @@ export function discardPending(runId, localId) {
   emit('run:' + runId, state.runs.get(runId));
 }
 
-/** Steer a running agent. mode: 'queue' (after the current turn) · 'interrupt' (stop and redirect). */
+/** Steer a running agent. mode: 'queue' (at the agent's next step) · 'interrupt' (stop and redirect). */
 export async function steerJob(jobId, text, mode = 'queue') {
   const value = text.trim();
   if (!value) return null;

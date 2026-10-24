@@ -8,8 +8,8 @@ working folder. Kordlet does not execute the command for you.
 
 | Harness | Open in the app | Resume command | Notes |
 | --- | --- | --- | --- |
-| Claude | `claude://resume?session=SESSION_ID` | `claude --resume SESSION_ID` | Headless `claude -p` sessions are hidden from the Desktop session list by design (`entrypoint: sdk-cli`), but the deep link imports them. It needs the job's worktree to still exist. When a worker enables Remote Control, the job also links to the session on claude.ai/code, reachable from any device. |
-| Codex | `codex://threads/SESSION_ID` | `codex resume SESSION_ID` | The Codex app's sidebar lists interactive sources only, so `codex exec` threads don't appear there by default. Open them by link, or use `codex resume --include-non-interactive` in the CLI picker. |
+| Claude | `claude://resume?session=SESSION_ID` | `claude --resume SESSION_ID` | While a job runs, Remote Control makes its session reachable from claude.ai/code and the Claude desktop and mobile apps on any device; the job links to it. Remote Control sessions are archived when the job ends. Afterwards, the deep link imports the saved session into Claude Desktop on the worker's machine (headless sessions are otherwise hidden from its list), as long as the job's worktree still exists. |
+| Codex | `codex://threads/SESSION_ID` | `codex resume SESSION_ID` | Plan, implement and review threads run through `codex app-server`, so they are listed in the Codex app on the worker's machine, named "Kordlet <task> · <stage>". Threads from the `codex exec` fallback, context-only answers and brainstorms stay out of the sidebar; open them by link or with `codex resume --include-non-interactive`. |
 
 App links resolve sessions stored on the machine that ran the job. Open a
 running job's session only to watch it. Writing to it while the worker is

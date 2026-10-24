@@ -61,7 +61,7 @@ export function messageView(message, run, cleanups) {
       h('div', { class: 'msg-meta' }, h('span', { class: 'msg-who', text: 'You → ' + (job?.title || 'agent') }), message.mode === 'interrupt' ? h('span', { class: 'chip xs warn', text: 'Interrupt' }) : null, time(message.created_at)),
       h('div', { class: 'msg-text', text: message.text }),
       h('div', { class: 'msg-status small' }, status === 'applied' ? icon('check') : status === 'rejected' ? icon('alert') : spinner('Pending'),
-        h('span', { text: status === 'applied' ? 'Delivered to the agent' : status === 'rejected' ? 'Not delivered' + (steer?.reason ? ' — ' + steer.reason : '') : message.mode === 'interrupt' ? 'Interrupting…' : 'Delivered when the current turn ends' })));
+        h('span', { text: status === 'applied' ? 'Delivered to the agent' : status === 'rejected' ? 'Not delivered' + (steer?.reason ? ' — ' + steer.reason : '') : message.mode === 'interrupt' ? 'Interrupting…' : 'Delivered at the agent’s next step' })));
   }
   if (message.role === 'user') {
     return h('div', { class: 'msg user', data: { id: message.id } },

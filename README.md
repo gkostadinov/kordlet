@@ -37,7 +37,7 @@ behind implementation work. [Live feed, steering and instant replies](docs/live.
 
 Under any running agent's transcript:
 
-- **Send guidance**: delivered when its current turn ends, before it finishes.
+- **Send guidance**: delivered into the running session at the agent's next step.
 - **Interrupt & redirect**: stops the current turn and resumes the same session
   with your message.
 - **Cancel task**: stops the work.
