@@ -108,6 +108,18 @@ class LiveControllerTests(unittest.TestCase):
         self.assertEqual(claimed["id"], answer["id"])
         self.assertIsNone(self.c.claim("alpha", lane="interactive")["job"])
 
+    def test_workspace_questions_go_to_a_context_only_brain(self):
+        job = self.running_job()
+        self.post(job, [{"id": "m", "kind": "message", "ts": time.time(), "text": "Wiring the CSV writer."}])
+        result = live.ask(self.c, {"text": "Which task should I look at first and why?", "idempotency_key": "w1"})
+        self.assertEqual(result["source"], "agent_pending")
+        answer = self.c.store.get("jobs", result["job"]["id"])
+        self.assertTrue(answer["evidence_only"])
+        self.assertIn("Wiring the CSV writer.", answer["prompt"])
+        self.assertEqual(live.ask(self.c, {"text": "Which task should I look at first and why?", "idempotency_key": "w1"})["job"]["id"], answer["id"])
+        self.assertNotIn(result["run_id"], [run["id"] for run in self.c.snapshot()["runs"]])
+        self.assertEqual(self.c.claim("alpha", lane="interactive")["job"]["id"], answer["id"])
+
     def test_live_payload(self):
         job = self.running_job()
         payload = live.live(self.c)

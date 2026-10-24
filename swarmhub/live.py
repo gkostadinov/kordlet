@@ -425,7 +425,7 @@ def run_status_text(c, run) -> str:
 
 def workspace_status_text(c, project=None) -> str:
     from .controller import TERMINAL
-    runs = [r for r in c.store.all("runs") if r.get("kind") not in {"session_history", "brainstorm"} and (not project or r.get("project") == project)]
+    runs = [r for r in c.store.all("runs") if r.get("kind") not in {"session_history", "brainstorm", "workspace"} and (not project or r.get("project") == project)]
     jobs = c.store.all("jobs")
     running = [j for j in jobs if j["status"] == "running" and j["stage"] != "answer" and (not project or j.get("project") == project)]
     active_runs = [r for r in runs if r["status"] not in TERMINAL]
@@ -455,14 +455,54 @@ def workspace_status_text(c, project=None) -> str:
     return "\n".join(lines)
 
 
+def workspace_run(c, project):
+    """One durable conversation per project for questions that are not about a single task."""
+    run_id = "run-workspace-" + hashlib.sha256(project.encode()).hexdigest()[:20]
+    run = c.store.get("runs", run_id)
+    if not run:
+        settings = c.project(project)
+        run = {"id": run_id, "project": project, "idea": "Workspace conversation", "summary": "", "status": "completed", "kind": "workspace",
+               "source": "workspace", "created_at": now(), "updated_at": now(), "cycle": 0,
+               "brain_harness": settings.get("planner_harness", "codex")}
+        c.store.put("runs", run)
+    return run
+
+
+def workspace_facts(c, project) -> dict:
+    agents = []
+    for job in c.store.all("jobs"):
+        if job["status"] != "running" or job["stage"] == "answer" or job.get("project") != project:
+            continue
+        run = c.store.get("runs", job["run_id"]) or {}
+        agents.append({"task": _headline(run, _card(c, run.get("card_id"))), "run_id": job["run_id"], "stage": job["stage"], "job": job.get("title"),
+                       "harness": job.get("harness"), "machine": job.get("machine"), "recent_activity": live_activity(c, job, 6)})
+    facts = {"project": project, "workspace_status": workspace_status_text(c, project)[:4000], "active_agents": agents}
+    while len(json.dumps(facts, ensure_ascii=False)) > 7500 and facts["active_agents"]:
+        facts["active_agents"].pop()
+        facts["omitted_agents"] = facts.get("omitted_agents", 0) + 1
+    return facts
+
+
+def _default_project(c):
+    projects = list(c.config.get("projects", {}))
+    preferred = c.config.get("project_management", {}).get("default_project")
+    return preferred if preferred in projects else (projects[0] if projects else None)
+
+
 def ask(c, body) -> dict:
+    """Workspace-wide question: progress is answered at once; anything else goes to a context-only brain."""
     text = body.get("text")
     if not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
         raise ValueError("Question must contain 1–4000 characters")
     project = body.get("project") if isinstance(body.get("project"), str) else None
     with c.lock, c.store.transaction():
-        return {"answer": workspace_status_text(c, project), "source": "controller_live", "created_at": now(),
-                "progress_question": is_progress_question(text)}
+        status = workspace_status_text(c, project)
+        if is_progress_question(text) or not (project or _default_project(c)):
+            return {"answer": status, "source": "controller_live", "created_at": now(), "progress_question": True}
+        run = workspace_run(c, project or _default_project(c))
+    result = c.message(run["id"], {"text": text, **({"idempotency_key": body["idempotency_key"]} if isinstance(body.get("idempotency_key"), str) else {})})
+    return {"answer": None, "status_answer": status, "source": "agent_pending", "created_at": now(), "progress_question": False,
+            "run_id": run["id"], "message": result.get("message"), "job": result.get("job")}
 
 
 def live_activity(c, job, limit=8) -> list[str]:

@@ -307,7 +307,7 @@ class Controller(Management):
             activity = {}
             for message in self.store.all("messages"):
                 activity[message["run_id"]] = max(activity.get(message["run_id"], ""), message.get("created_at", ""))
-            runs = [run for run in self.store.all("runs") if run.get("kind") != "session_history" or run["id"] in activity]
+            runs = [run for run in self.store.all("runs") if run.get("kind") != "workspace" and (run.get("kind") != "session_history" or run["id"] in activity)]
             nodes = {n["id"]: n for n in self.store.all("nodes")}
             for worker in workers:
                 node = nodes.get(worker["id"], {})
@@ -2549,6 +2549,9 @@ class Controller(Management):
             recent = [{"role": msg["role"], "text": msg["text"][:500]} for msg in self.store.all("messages", run_id)[-6:]]
             run_info = run_facts(self, run)
             run_info["historical_counts"] = historical_counts
+            if run.get("kind") == "workspace":
+                from .live import workspace_facts
+                run_info, context = workspace_facts(self, run["project"]), []
             while len(json.dumps(run_info, ensure_ascii=False)) > 8000:
                 if not run_info.get("idea") and not run_info.get("summary"):
                     break

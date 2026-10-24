@@ -119,7 +119,7 @@ separate thread.
 | `GET /api/v1/runs/<id>/transcript?after=SEQ&limit=500` | `{entries: [Entry], next_after}` |
 | `GET /api/v1/stream?events_after=N&transcript_after=M` | Server-sent events, see below |
 | `POST /api/v1/jobs/<id>/steer` | `{text, mode, idempotency_key}` → `{steer, job}` |
-| `POST /api/v1/ask` | `{text, project?}` → `{answer, source, created_at}` workspace-wide status |
+| `POST /api/v1/ask` | `{text, project?, idempotency_key?}` → see "Asking the hub" |
 
 `ActiveJob`:
 
@@ -130,9 +130,32 @@ separate thread.
   "status": "running", "harness": "claude", "worker_id": "macbook-worker",
   "machine": "macbook", "attempt": 1, "started_at": "ISO", "finished_at": null,
   "elapsed_s": 93, "session_id": "…", "steerable": true, "pending_steer": 0,
-  "last": Entry, "counts": {"messages": 4, "tools": 12, "edits": 3, "errors": 0}
+  "steering": [{"id": "steer-…", "text": "…", "mode": "queue", "status": "pending | applied | rejected"}],
+  "last": Entry, "activity": "running `npm test`",
+  "counts": {"messages": 4, "tools": 12, "edits": 3, "errors": 0},
+  "links": {"machine": "macbook", "app_url": "claude://resume?session=…", "resume_command": "claude --resume …",
+            "remote_url": "https://claude.ai/code/…"}
 }
 ```
+
+`links.app_url` opens the session in the Claude app (`claude://resume?session=`) or
+the Codex app (`codex://threads/`). Both apps resolve sessions stored on their
+own machine, so the link works on the worker that ran the job. `remote_url`
+appears when a Claude worker enabled Remote Control: the session is then
+reachable from claude.ai/code and the Claude apps on any device. Workers report
+it as a `system` entry with `url`. Entries may also carry `session_id`.
+
+### Asking the hub
+
+`POST /api/v1/ask` answers progress questions at once:
+`{answer, source: "controller_live", created_at, progress_question: true}`.
+Other questions go to the project's workspace conversation (a hidden run of
+kind `workspace`) as a context-only answer with workspace-wide facts and the
+latest activity of every running agent:
+`{answer: null, status_answer, source: "agent_pending", run_id, message, job}`.
+The reply arrives as an assistant message on `run_id` (watch the stream or
+`GET /api/v1/runs/<run_id>`); its text also streams as the answer job's
+transcript.
 
 `LiveWorker`: `{id, machine, online, last_seen_s, capacity, harnesses, enabled, jobs: [ActiveJob]}`.
 
