@@ -22,6 +22,15 @@ bounded controller evidence, with no repository checkout or tools. These session
 are ephemeral and have no resume command. They do not revive a cleaned-up test
 checkout, alter the original result or claim that a new verification ran.
 
+A worker can privately withhold this capability for one harness by setting
+`harnesses.codex.context_only_enabled` to `false` in its enrolled worker
+configuration (the same setting is available for Claude). The default is `true`;
+non-boolean values withhold context-only capability. This opt-out skips the
+capability probe and leaves normal planning, implementation and review enabled.
+Use it when an installed CLI cannot run with every required context-only
+isolation control, such as a mandatory execution feature that cannot be
+disabled. It never relaxes those controls or enables tools for history answers.
+
 Persistence records the CLI invocation policy. History can later be removed, and
 explicit cleanup can remove a test working folder. An ID does not synchronize
 session history across users or machines. Kordlet retains its own task evidence

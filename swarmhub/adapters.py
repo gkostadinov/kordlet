@@ -135,6 +135,11 @@ def _evidence_capabilities(harness, binary, modified):
 
 def evidence_supported(harness, settings):
     try:
+        # This private capability opt-out must precede any binary/help probing.
+        # Only an explicit boolean true (or the default) permits the existing
+        # isolation checks; malformed values cannot enable context access.
+        if settings.get("context_only_enabled", True) is not True:
+            return False
         if settings.get("enabled", True) is False or settings.get("args"):
             return False
         binary = resolve_binary(harness, settings)
