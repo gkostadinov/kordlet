@@ -198,9 +198,10 @@ def _card(c, card_id):
     return json.loads(row[0]) if row else None
 
 
-def _headline(run, card):
+def _headline(run, card, limit=160):
     title = (card or {}).get("title") or (run or {}).get("title") or (run or {}).get("idea") or ""
-    return str(title).strip().splitlines()[0][:160] if str(title).strip() else "Untitled task"
+    title = str(title).strip().splitlines()[0] if str(title).strip() else "Untitled task"
+    return title if len(title) <= limit else title[:limit - 1].rstrip() + "…"
 
 
 def describe(entry) -> str:
@@ -229,6 +230,13 @@ def describe(entry) -> str:
         label = {"error": "error: ", "user": "you: ", "system": ""}.get(kind, "")
         return label + (sentence[:180] + ("…" if len(sentence) > 180 else ""))
     return kind or ""
+
+
+def _finding(summary, limit=240) -> str:
+    """The informative part of a test/review summary, without its "Reviewed <sha>." preamble."""
+    text = re.sub(r"\s+", " ", str(summary or "")).strip()
+    text = re.sub(r"^Reviewed (exact )?tested head [0-9a-f]{7,64}\.\s*", "", text)
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
 def _latest(tail):
@@ -402,11 +410,18 @@ def run_status_text(c, run) -> str:
             where = _harness(job.get("harness")) + (" on " + job["machine"] if job.get("machine") else "") if job.get("harness") else (job.get("machine") or "worker")
             doing = describe(latest)
             lines.append(f"- **{job.get('title') or job['stage'].title()}** — {where}, {elapsed}" + (f": {doing}{_age(latest)}" if doing else ""))
-    implement = [j for j in work if j["stage"] == "implement"]
-    if implement:
-        done = sum(j["status"] == "succeeded" for j in implement)
+    every = [j for j in c.store.all("jobs", run["id"]) if j["stage"] != "answer"]
+    planned = [j for j in every if j["stage"] == "implement" and j.get("cycle", 0) == 0 and j["status"] != "cancelled"]
+    if planned:
+        done = sum(j["status"] == "succeeded" for j in planned)
+        failed = sum(j["status"] == "failed" for j in planned)
         lines.append("")
-        lines.append(f"Implementation: {done} of {len(implement)} tasks done" + (", " + str(sum(j['status'] == 'failed' for j in implement)) + " failed" if any(j["status"] == "failed" for j in implement) else "") + ".")
+        lines.append(f"Plan: {done} of {len(planned)} tasks implemented" + (f", {failed} failed" if failed else "") + ".")
+    if run.get("cycle", 0) > 0:
+        # A failed test or review in the previous cycle sent the work back for repair.
+        prior = [j for j in every if j.get("cycle", 0) == run["cycle"] - 1 and j["stage"] in {"test", "review"} and j["status"] == "failed"]
+        why = _finding((prior[-1].get("result") or {}).get("summary", "")) if prior else ""
+        lines.append(f"Repair round {run['cycle']}: " + ((prior[-1]["stage"] + " asked for changes" + (f" ({why})" if why else "")) if prior else "fixing earlier findings") + ".")
     queued = [j for j in work if j["status"] == "queued"]
     if queued:
         by_id = {j["id"]: j for j in jobs}
@@ -418,9 +433,11 @@ def run_status_text(c, run) -> str:
         if waiting:
             bits.append(f"{len(waiting)} waiting on earlier steps")
         lines.append("Queued: " + "; ".join(bits) + ".")
-    if run["status"] in {"blocked", "failed"} or run.get("recovery", {}).get("status") in {"queued", "waiting", "running"}:
+    if run["status"] in {"blocked", "failed"}:
         lines.append("")
-        lines.append(("Needs attention: " if run["status"] in {"blocked", "failed"} else "Recovery: ") + str(run.get("summary") or "no summary recorded")[:400])
+        lines.append("Needs attention: " + str(run.get("summary") or "no summary recorded")[:400])
+    elif run.get("recovery", {}).get("status") in {"waiting"}:
+        lines.append("Recovery: " + str(run["recovery"].get("summary") or run.get("summary") or "waiting")[:300])
     elif run["status"] == "completed":
         lines.append("")
         lines.append(str(run.get("summary") or "Finished.")[:600])
@@ -453,13 +470,13 @@ def workspace_status_text(c, project=None) -> str:
             run = c.store.get("runs", job["run_id"]) or {}
             latest = _latest(c.store.transcript_tail(job["id"], 30))
             doing = describe(latest)
-            lines.append(f"- **{_headline(run, _card(c, run.get('card_id')))}** · {job['stage']} ({job.get('title') or ''}) — "
+            lines.append(f"- **{_headline(run, _card(c, run.get('card_id')), 80)}** · {job['stage']} ({job.get('title') or ''}) — "
                          f"{_harness(job.get('harness')) if job.get('harness') else 'trusted checks'} on {job.get('machine') or job.get('worker_id')}, "
                          f"{_duration(time.time() - (_ts(job.get('started_at')) or time.time()))}" + (f": {doing}{_age(latest)}" if doing else ""))
     if attention:
         lines += ["", "Needs you:"]
-        for run in attention[:6]:
-            lines.append(f"- **{_headline(run, _card(c, run.get('card_id')))}** — {str(run.get('summary') or run['status'])[:200]}")
+        for run in sorted(attention, key=lambda r: r.get("updated_at") or "", reverse=True)[:6]:
+            lines.append(f"- **{_headline(run, _card(c, run.get('card_id')), 80)}** — {describe({'kind': 'message', 'text': run.get('summary') or run['status']})}")
     if finished:
         lines += ["", f"Finished in the last 24h: {len(finished)}."]
     return "\n".join(lines)
