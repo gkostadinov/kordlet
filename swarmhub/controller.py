@@ -937,7 +937,7 @@ class Controller(Management):
             if job["stage"] == "answer":
                 advice = self.retry_advice(run, job)
                 if not advice["available"]:
-                    raise Conflict(advice["reason"])
+                    raise Conflict(advice.get("reason") or "This question is not in a failed state")
                 previous = json.loads(json.dumps({field: job.get(field) for field in ("result", "status", "started_at", "completed_at")}))
                 self._retry(run, job, "operator_retry")
                 job["attempt_history"][-1].update(previous)
