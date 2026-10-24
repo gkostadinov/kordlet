@@ -4,26 +4,28 @@ import type { BrainstormDraft, PlanningPlan, PlanningTask } from "../lib/types";
 import { draftEdits, draftMessageRevision, editDraftMessage, editDraftPlan, validateEditablePlan } from "../lib/brainstorm";
 import { Button, Choice, colors, Icon, Note, s } from "./ui";
 
-export function BrainstormAnswers({ scope, draft, busy, sending = false, transportBusy = false, send }: { scope: object; draft: BrainstormDraft; busy: boolean; sending?: boolean; transportBusy?: boolean; send: (text: string, answers: Record<string, string | string[]>, revision: number) => void }) {
+export function BrainstormAnswers({ scope, draft, busy, sending = false, transportBusy = false, section = "all", questionOnly = false, onInteract, send }: { scope: object; draft: BrainstormDraft; busy: boolean; sending?: boolean; transportBusy?: boolean; section?: "all" | "questions" | "composer"; questionOnly?: boolean; onInteract?: () => void; send: (text: string, answers: Record<string, string | string[]>, revision: number) => void }) {
   const local = draftEdits(scope, draft.id);
   const [, redraw] = useState(0);
-  const text = local.message?.text ?? "", answers = local.message?.answers ?? draft.answers;
+  const text = local.message?.text ?? "", answers = questionOnly ? {} : local.message?.answers ?? draft.answers;
   function change(nextText: string, nextAnswers: Record<string, string | string[]>, nextMessage = false) {
     editDraftMessage(scope, draft.id, draft.revision, nextText, nextAnswers, nextMessage); redraw(value => value + 1);
   }
   const [showAnswered, setShowAnswered] = useState(false);
   const hasAnswer = (id: string) => Array.isArray(draft.answers[id]) ? !!draft.answers[id].length : !!draft.answers[id]?.trim();
   const answered = draft.questions.filter(question => hasAnswer(question.id)).length;
-  return <View style={{ gap: 16 }}>
-    {!!answered && <Button title={showAnswered ? "Hide answered questions" : `Edit answered questions (${answered})`} variant="quiet" onPress={() => setShowAnswered(value => !value)} />}
+  return <View style={{ gap: section === "composer" ? 7 : 16 }}>
+    {section !== "composer" && <>
+    {!!answered && <Button title={showAnswered ? "Hide answered questions" : `Edit answered questions (${answered})`} variant="quiet" onPress={() => { onInteract?.(); setShowAnswered(value => !value); }} />}
     {draft.questions.filter(question => showAnswered || !hasAnswer(question.id)).map(question => <View key={question.id} style={[s.card, { gap: 10 }]}>
       <Text style={s.cardTitle}>{question.prompt}</Text>
       <Text style={s.tiny}>{hasAnswer(question.id) ? "Answered · change if needed" : question.required ? "Required before adding to To do" : "Optional"}</Text>
-      {question.type === "text" ? <TextInput accessibilityLabel={question.prompt} value={typeof answers[question.id] === "string" ? answers[question.id] as string : ""} onChangeText={value => change(text, { ...answers, [question.id]: value })} multiline maxLength={4000} editable={!busy} placeholder="Your answer…" placeholderTextColor={colors.muted} style={[s.input, { minHeight: 80, textAlignVertical: "top" }]} /> : question.options.map(option => {
+      {question.type === "text" ? <TextInput accessibilityLabel={question.prompt} value={typeof answers[question.id] === "string" ? answers[question.id] as string : ""} onFocus={onInteract} onChangeText={value => change(text, { ...answers, [question.id]: value })} multiline maxLength={4000} editable={!busy} placeholder="Your answer…" placeholderTextColor={colors.muted} style={[s.input, { minHeight: 80, textAlignVertical: "top" }]} /> : question.options.map(option => {
         const value = answers[question.id];
         const selected = question.type === "multi_choice" ? Array.isArray(value) && value.includes(option.id) : value === option.id;
         const choose = () => {
           if (busy) return;
+          onInteract?.();
           change(text, { ...answers, [question.id]: question.type === "multi_choice" ? selected ? (Array.isArray(value) ? value : []).filter(id => id !== option.id) : [...(Array.isArray(value) ? value : []), option.id] : option.id });
         };
         return question.type === "single_choice" ? <View key={option.id}><Choice title={option.label} selected={selected} onPress={choose} />{!!option.description && <Text style={s.tiny}>{option.description}</Text>}</View> : <Pressable key={option.id} accessibilityRole="checkbox" accessibilityState={{ checked: selected, disabled: busy }} aria-checked={selected} disabled={busy} onPress={choose} style={[s.card, { padding: 12, gap: 6 }]}>
@@ -32,9 +34,14 @@ export function BrainstormAnswers({ scope, draft, busy, sending = false, transpo
         </Pressable>;
       })}
     </View>)}
-    <TextInput accessibilityLabel="Message to the main brain" value={text} onChangeText={value => change(value, answers, busy)} placeholder="Clarify, answer, or refine the plan…" placeholderTextColor={colors.muted} multiline maxLength={12000} editable={!transportBusy} style={[s.input, { minHeight: 88, textAlignVertical: "top" }]} />
-    {busy && !transportBusy && <Text style={s.tiny}>You can draft your next message. Send becomes available when this round is confirmed and finished.</Text>}
-    <Button title={sending ? "Sending…" : busy ? "Waiting for the round receipt" : draft.questions.length ? "Send answers to main brain" : "Send to main brain"} icon="send" disabled={busy || !text.trim() && !Object.keys(answers).length} onPress={() => send(text, answers, draftMessageRevision(local, draft.revision))} />
+    </>}
+    {section !== "questions" && <>
+      <View style={[s.row, { alignItems: "flex-end" }]}>
+        <TextInput accessibilityLabel={questionOnly ? "Ask about these tasks" : "Message to the main brain"} value={text} onChangeText={value => change(value, answers, busy)} placeholder={questionOnly ? "Ask about these tasks…" : "Reply to the main brain…"} placeholderTextColor={colors.muted} multiline maxLength={12000} editable={!transportBusy} style={[s.input, { flex: 1, minHeight: 48, maxHeight: 112, textAlignVertical: "top" }]} />
+        <Button title={sending ? "Sending…" : questionOnly ? "Ask" : "Send"} icon="send" disabled={busy || !text.trim() && !Object.keys(answers).length} onPress={() => send(text, answers, questionOnly ? draft.revision : draftMessageRevision(local, draft.revision))} style={{ paddingHorizontal: 12 }} />
+      </View>
+      {busy && !transportBusy && <Text style={s.tiny}>You can draft your next message while this round finishes.</Text>}
+    </>}
   </View>;
 }
 

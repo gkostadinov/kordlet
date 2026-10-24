@@ -13,10 +13,40 @@ const state = {
   drafts: new Map(), messageKeys: new Map(), messageModes: new Map(), fingerprints: new Map(), nodes: [], nodePermissions: new Map(), executionSettings: null, executionDraft: null, tab: 'work', lastSync: null,
   authenticated: false, authStatus: null, signingIn: false, accessRefresh: null, passkeyAbort: null,
   projectEditing: null, projectSaving: false, projectPreviewEpoch: 0,
-  brainstormId: null, brainstorms: new Map(), brainstormTab: 'chat', brainstormLoading: false,
+  brainstormId: null, brainstorms: new Map(), brainstormLoading: false,
   quickCI: new Map(), ciUpdating: new Set(), trash: [], trashProject: null, trashLoading: false, trashError: '', lifecycleVersion: 0, lifecycleKeys: new Map(), lifecycleBusy: new Set(), deleting: null,
   cards: [], boardTotal: 0, boardHistoryTotal: 0, boardHistoryOpen: false, boardAppliedQuery: '', boardSearchTimer: null, boardSearching: false, boardVersion: 0, boardCursor: null, boardExpanded: false, boardLoadingMore: false, boardLoading: false, boardPageError: '', boardLaneLimits: {}, boardQuery: '', boardQueryProject: '', boardProject: session.get('kordlet.project') || '', boardLane: 'backlog', boardRefresh: null, card: null, cardId: null, editCard: null, branches: new Map(), moving: new Set(), dragCard: null, quickSubmitting: false, artifactURLs: new Map(), artifactRun: null
 };
+// One memory-only scroll policy for task and draft conversations.
+let feedController = null, feedKey = null;
+function destroyFeed() { feedController?.destroy(); feedController=null; feedKey=null; }
+function ensureFeed(kind, id) {
+  const key=kind+':'+id;
+  if(feedKey!==key) {
+    destroyFeed(); feedKey=key;
+    const draft=kind==='brainstorm', scroller=$(draft?'brainstorm-feed':'conversation-feed');
+    const latest=$(draft?'brainstorm-latest':'new-messages'); latest.hidden=true;
+    feedController=window.KordletConversation.create({scroller,content:$(draft?'brainstorm-feed-content':'conversation-feed-content'),key,onState:({following,unread})=>{latest.hidden=following;latest.textContent=unread?'New updates · Back to latest ↓':'Back to latest ↓';}});
+  }
+  return feedController;
+}
+function finishFeed(kind,id,signature) {
+  const updated=changed('feed-updates:'+kind+':'+id,signature);
+  feedController?.afterUpdate({kind:updated?'activity':'resize'});
+}
+function feedAnchor(id) {
+  const target=$(id), feed=target?.closest('.conversation-feed'); if(!target||!feed||target.hidden)return;
+  feedController?.pauseFollowing();
+  if(target.tagName==='DETAILS')target.open=true;
+  feed.scrollTop+=target.getBoundingClientRect().top-feed.getBoundingClientRect().top-16;
+  target.focus({preventScroll:true});
+}
+function syncConversationLayout() {
+  document.body.classList.toggle('conversation-mode',(state.view==='brainstorm'&&!!state.brainstormId)||(state.view==='runs'&&!!(state.selected||state.cardId)));
+  document.documentElement.style.setProperty('--conversation-height',(window.visualViewport?.height||window.innerHeight)+'px');
+}
+window.visualViewport?.addEventListener('resize',syncConversationLayout);
+window.addEventListener('resize',syncConversationLayout);
 const lanes = [['brainstorm','Brainstorming'],['backlog','To do'],['plan','Plan'],['implement','Implement'],['test','Test'],['review','Review'],['done','Done']];
 const terminal = new Set(['completed', 'succeeded', 'failed', 'cancelled', 'blocked']);
 const symbols = { queued: '○', running: '◉', planning: '◉', succeeded: '✓', completed: '✓', failed: '×', cancelled: '−', blocked: '!', skipped: '−', waiting: '○' };
@@ -144,6 +174,7 @@ function connection(ok, text) {
   syncControls();
 }
 function syncControls() {
+  $('run-send-activity').hidden=!(state.sending&&state.sendingRun===state.selected);
   $('pause').disabled = !state.online || state.controlling;
   $('submit-idea').disabled = !state.online || state.submitting || !$('project').value || !$('brain').value;
   $('submit-message').disabled = !state.online || state.sending || !state.detail || (followupKind() === 'task' && state.detail.followup_actions?.task?.available !== true);
@@ -191,7 +222,7 @@ function ciRecoveryStatus(recovery, currentRun, compact = false) {
   if(compact){box.append(el('p','recovery-line',[label,attempts?`${recovery.attempt}/${recovery.limit}`:''].filter(Boolean).join(' · ')));box.title=recovery.summary || label;return box;}
   box.setAttribute('role','status');box.append(el('p','recovery-heading',label));if(recovery.summary)box.append(el('p','recovery-summary',recovery.summary));if(attempts)box.append(el('p','recovery-attempts',attempts));
   if(recovery.run_id&&recovery.run_id!==currentRun){const link=el('a','text-button','View CI repair task');link.href='#run/'+encodeURIComponent(recovery.run_id);box.append(link);}
-  if(state.detail?.id===currentRun){const activity=el('button','text-button','View recorded activity');activity.type='button';activity.addEventListener('click',()=>{setTab('activity');if(window.matchMedia('(max-width:700px)').matches)openEvidence();else $('activity-tab').scrollIntoView({block:'nearest'});});box.append(activity);}
+  if(state.detail?.id===currentRun){const activity=el('button','text-button','View recorded activity');activity.type='button';activity.addEventListener('click',()=>{setTab('activity');openEvidence();});box.append(activity);}
   return box;
 }
 function lifecycleLabel(card) { return card?.managed_externally || isHistory(card) ? 'Hide' : 'Delete'; }
@@ -335,7 +366,7 @@ function recoveryStatus(recovery, runId, compact = false, allowRepair = true) {
   }
   if (runId) {
     const history = el('button', 'text-button', 'View recovery history'); history.type = 'button';
-    history.addEventListener('click', () => { if (window.matchMedia('(max-width:700px)').matches && !$('inspector-sheet').open) openEvidence(); setTab('activity', true); }); actions.append(history);
+    history.addEventListener('click', () => { openEvidence(); setTab('activity', true); }); actions.append(history);
   }
   if (actions.childElementCount) box.append(actions);
   return box;
@@ -485,9 +516,9 @@ function renderRuns() {
   const focusedId = document.activeElement?.closest('.run-item')?.dataset.id;
   const content = [];
   for (const run of filtered) {
-    const button = el('button', 'run-item ' + (Object.hasOwn(symbols, run.status) ? run.status : '') + (state.selected === run.id && state.view === 'runs' ? ' selected' : ''));
+    const button = el('button', 'run-item ' + (Object.hasOwn(symbols, run.status) ? run.status : '') + ((state.selected === run.id && state.view === 'runs' || state.view==='brainstorm'&&run.brainstorm_id===state.brainstormId) ? ' selected' : ''));
     button.type = 'button'; button.dataset.id = run.id; button.title = run.idea || run.id;
-    if (state.selected === run.id && state.view === 'runs') button.setAttribute('aria-current', 'page');
+    if ((state.selected === run.id && state.view === 'runs' || state.view==='brainstorm'&&run.brainstorm_id===state.brainstormId)) button.setAttribute('aria-current', 'page');
     const title = el('div', 'run-title');
     const symbol = el('span', 'run-marker', isHistory(run) ? '↗' : symbols[run.status] || '○'); symbol.setAttribute('aria-hidden', 'true');
     title.append(symbol, el('strong', '', short(run.idea || run.title || run.id)));
@@ -638,12 +669,11 @@ function renderMessages(run) {
   const messages = [...(run.messages || [])];
   const answerJobs = (run.jobs || []).filter((job) => job.stage === 'answer');
   if (!changed('messages', [run.id, messages, run.retry, run.recovery, answerJobs.map((j) => [j.id, j.status, j.result, j.dispatch, j.retry])])) return;
-  const previousRun = $('messages').dataset.run;
-  const nearBottom = $('messages').scrollHeight - $('messages').scrollTop - $('messages').clientHeight < 90;
   const items = [];
   if (isHistory(run) && !messages.length && !answerJobs.length) items.push(el('p', 'history-empty', 'Ask a question about this session. Its original conversation is retrieved privately when needed; transcript history is not displayed here.'));
-  if (!isHistory(run) && !messages.some((item) => messageText(item).trim() === String(run.idea).trim() && item.role === 'user')) items.push(message('user', run.idea, run.created_at));
-  for (const item of messages) {
+  const original=messages.findIndex(item=>item.role==='user'&&messageText(item).trim()===String(run.idea).trim());
+  for (const [index,item] of messages.entries()) {
+    if(index===original&&!isHistory(run))continue;
     const body = messageText(item);
     if (body || item.action) {
       const rendered = message(item.role === 'user' || item.sender === 'user' ? 'user' : 'assistant', body, item.created_at || item.at, item.evidence, 'message-' + item.id);
@@ -660,8 +690,6 @@ function renderMessages(run) {
   }
   replacePreserving($('messages'), items);
   $('messages').dataset.run = run.id;
-  if (nearBottom || previousRun !== run.id) { $('messages').scrollTop = $('messages').scrollHeight; $('new-messages').hidden = true; }
-  else $('new-messages').hidden = false;
 }
 function latestStageJobs(run, stage) {
   const jobs = (run.jobs || []).filter((job) => job.stage === stage);
@@ -912,12 +940,12 @@ async function retryBrainstormRound(uncertain = false) {
 async function sendBrainstormReply(retry = false) {
   const id=state.brainstormId,ui=brainstormUI(),draft=ui.data,epoch=state.epoch;
   if(!id||!draft||ui.busy||!state.online)return;
-  const text=ui.text.trim(),answers=structuredClone(ui.answers);
-  if(!retry&&(draft.active_job_id||draft.status==='thinking'||draft.status==='committed'||ui.dirty))return;
+  const text=ui.text.trim(),answers=ui.data.status==='committed'?{}:structuredClone(ui.answers);
+  if(!retry&&(draft.active_job_id||draft.status==='thinking'||draft.status==='committed'&&draft.committed_followup?.available!==true||ui.dirty&&draft.status!=='committed'))return;
   if(!retry&&!text&&!ui.answerDirty){ui.replyError='Write a reply or answer the questions above.';syncBrainstormControls();return;}
   const body=retry?ui.pendingMessage?.body:brainstormRequest(ui,'message',{text,answers,revision:draft.revision},JSON.stringify([text,answers]));
   if(!body)return;
-  ui.pendingMessage={body,phase:'sending',error:''};ui.busy=true;ui.operation='message';ui.error='';ui.replyError='';renderBrainstorm();
+  ui.pendingMessage={body,phase:'sending',error:''};ui.busy=true;ui.operation='message';ui.error='';ui.replyError='';feedController?.followLatest();renderBrainstorm();
   try{
     const result=await api('/brainstorms/'+encodeURIComponent(id)+'/messages',{method:'POST',body});if(epoch!==state.epoch)return;
     forgetBrainstormRequest(ui,'message');ui.pendingMessage=null;ui.answerDirty=false;if(ui.text.trim()===body.text)ui.text='';acceptBrainstorm(ui,result.draft || result);
@@ -927,13 +955,8 @@ async function sendBrainstormReply(retry = false) {
   }}finally{ui.busy=false;ui.operation=null;if(epoch===state.epoch&&state.view==='brainstorm'&&state.brainstormId===id)renderBrainstorm();}
 }
 
-function brainstormTab(name, focus = false) {
-  state.brainstormTab = name;
-  $('brainstorm-content').dataset.tab = name;
-  for (const tab of ['chat','plan']) { const button = $('brainstorm-' + tab + '-tab'); button.setAttribute('aria-selected',String(name === tab)); button.tabIndex = name === tab ? 0 : -1; }
-  if (focus) $('brainstorm-' + name + '-tab').focus();
-}
 async function openBrainstorm(id = 'new') {
+  if(feedKey!=='brainstorm:'+id)destroyFeed();
   saveDraft(); state.selected = null; state.detail = null; state.card = null; state.cardId = null; state.brainstormId = id === 'new' ? null : id;
   state.boardLane='brainstorm'; $('board-lane').value='brainstorm';
   state.brainstormLoading = !!state.brainstormId && !brainstormUI().data;
@@ -950,13 +973,18 @@ async function refreshBrainstorm() {
 function renderBrainstorm() {
   if (state.view !== 'brainstorm') return;
   const ui = brainstormUI(), draft = ui.data;
+  if(draft)ensureFeed('brainstorm',draft.id).beforeUpdate();
+  syncConversationLayout();
   if (draft) syncProjectContext(draft.project);
   $('workspace-label').textContent = findProject(draft?.project || state.boardProject)?.name || 'Workspace';
   $('page-title').textContent = draft?.title || (state.brainstormId ? 'Brainstorm' : 'New idea');
   $('brainstorm-create').hidden = !!state.brainstormId;
   $('brainstorm-content').hidden = !draft;
   $('brainstorm-agent').textContent = draft ? harnessName(draft.brain_harness) + ' · lead agent' : 'Discussion only';
-  $('brainstorm-status').textContent = state.brainstormLoading ? 'Loading…' : ui.pendingMessage?.phase==='sending'?'Sending…':draft ? brainstormLabel(draft.status) : 'New idea';
+  const group=draft?.status==='committed'?brainstormGroupState(draft):null;
+  $('brainstorm-status').textContent = state.brainstormLoading ? 'Loading…' : ui.pendingMessage?.phase==='sending'?'Sending…':group?group.label:draft ? brainstormLabel(draft.status) : 'New idea';
+  $('brainstorm-status').classList.toggle('blocked',!!group?.attention||draft?.status==='blocked');
+  $('brainstorm-status').classList.toggle('completed',!!group?.total&&group.completed===group.total);
   if (!draft) {
     const allowed = findProject(state.boardProject)?.allowed_harnesses || ['codex','claude'];
     if (!allowed.includes(ui.brain)) ui.brain = allowed.find((h) => ['codex','claude'].includes(h)) || '';
@@ -964,28 +992,28 @@ function renderBrainstorm() {
     $('brainstorm-idea').value = ui.idea; $('brainstorm-brain').value = ui.brain;
   } else {
     if (changed('brainstorm-messages', [draft.id,draft.messages,draft.brain_harness,draft.questions])) {
-      const box = $('brainstorm-messages'), mobile=window.matchMedia('(max-width:700px)').matches, nearBottom=mobile?box.getBoundingClientRect().bottom<=innerHeight-80&&box.getBoundingClientRect().bottom>80:box.scrollHeight-box.scrollTop-box.clientHeight<80, previousScroll=box.scrollTop;
+      const box = $('brainstorm-messages');
       const priorCount=Number(box.dataset.count||0),sameDraft=box.dataset.draft===draft.id;
       const content = (draft.messages || []).map((item) => {
-        const failed=['failed','blocked','error'].includes(item.status) || item.role==='system' || item.source==='controller';
+        const failed=(['failed','blocked','error'].includes(item.status)&&item.source!=='controller_evidence') || item.role==='system' || item.source==='controller';
         const row=failed?brainstormFailureMessage(item,draft):message(item.role || 'assistant',messageText(item) || (Object.keys(item.answers || {}).length?'Answers':''),item.created_at);
-        if (item.role === 'assistant'&&!failed) { row.querySelector('.message-meta strong').textContent=harnessName(draft.brain_harness); row.querySelector('.message-avatar').textContent=draft.brain_harness==='claude'?'Cl':'Co'; }
+        if (item.role === 'assistant'&&!failed) { const provider=item.harness||draft.brain_harness;row.querySelector('.message-meta strong').textContent=item.source==='controller_evidence'?'Recorded evidence':harnessName(provider); row.querySelector('.message-avatar').textContent=item.source==='controller_evidence'?'K':provider==='claude'?'Cl':'Co'; }
         if (item.answers && Object.keys(item.answers).length) { const answers=el('dl','brainstorm-answer-receipt'); for(const [id,value]of Object.entries(item.answers)) { const question=(draft.questions || []).find(q=>q.id===id),entry=el('div'); const values=Array.isArray(value)?value:[value]; entry.append(el('dt','',question?.prompt || id),el('dd','',values.map(v=>question?.options?.find(option=>option.id===v)?.label || v).join(', '))); answers.append(entry); } row.append(answers); }
         return row;
       });
       replacePreserving(box,content.length?content:[el('p','empty','The lead agent will develop the idea here.')]);box.dataset.draft=draft.id;box.dataset.count=String(content.length);
-      if(!mobile)box.scrollTop=nearBottom?box.scrollHeight:previousScroll;
-      if(sameDraft&&content.length>priorCount){const newest=content.at(-1);newest?.classList.add('brainstorm-arrived');if(mobile&&nearBottom)requestAnimationFrame(()=>newest?.scrollIntoView({block:'nearest',behavior:window.matchMedia('(prefers-reduced-motion:reduce)').matches?'auto':'smooth'}));}
+      if(sameDraft&&content.length>priorCount)content.at(-1)?.classList.add('brainstorm-arrived');
     }
     $('brainstorm-message').value = ui.text;
-    renderBrainstormQuestions(ui); renderBrainstormEditor(ui); brainstormTab(state.brainstormTab);
-    const created = $('brainstorm-created'); created.replaceChildren();
-    if (draft.status === 'committed') {
-      created.append(el('p','','Tasks added to To do. ' + (draft.autopilot ? 'Auto will start eligible work.' : 'Start them when you are ready.') + ''));
-      for (const [index,card] of (draft.created_cards || []).entries()) { const link=el('a','button quiet',typeof card === 'object' ? card.title || 'Open task ' + (index+1) : ui.plan.tasks?.[index]?.title || 'Open task ' + (index+1)); link.href='#card/' + encodeURIComponent(typeof card==='object'?card.id:card); created.append(link); }
-    }
+    renderBrainstormQuestions(ui); renderBrainstormEditor(ui); renderBrainstormPreview(ui);
+    const content=$('brainstorm-feed-content'),panel=$('brainstorm-plan-panel');
+    if(draft.status==='committed'){if(content.firstElementChild!==panel)content.prepend(panel);}
+    else if($('brainstorm-messages').nextElementSibling!==panel)$('brainstorm-messages').after(panel);
+    renderBrainstormTasks(ui);
+
   }
   syncBrainstormControls();
+  if(draft)finishFeed('brainstorm',draft.id,[draft.revision,draft.messages,draft.questions,draft.plan,draft.active_job,draft.failure,draft.created_tasks,ui.pendingMessage?.phase,ui.syncError,ui.retryingRound]);
 }
 function syncBrainstormControls() {
   const ui=brainstormUI(), draft=ui.data, active=!!draft?.active_job_id || draft?.status === 'thinking' || !!ui.pendingMessage || !!ui.roundRetry, committed=draft?.status === 'committed', busy=ui.busy || !state.online;
@@ -993,23 +1021,39 @@ function syncBrainstormControls() {
   $('brainstorm-start').disabled=busy || !state.boardProject || !$('brainstorm-brain').value;
   $('brainstorm-start').textContent=ui.busy ? 'Starting…' : 'Start brainstorming';
   $('brainstorm-idea').disabled=ui.busy; $('brainstorm-brain').disabled=ui.busy;
-  $('brainstorm-send').disabled=busy || active || committed || !draft || ui.dirty || !!ui.pendingMessage;
-  $('brainstorm-send').textContent=ui.operation==='message'&&ui.busy ? 'Sending…' : 'Send reply';
-  $('brainstorm-message').disabled=ui.busy || committed || !draft;
-  $('brainstorm-dispatch').textContent=ui.dirty ? 'Save your plan edits before sending another reply.' : '';
+  const followupAllowed=committed&&draft.committed_followup?.available===true;
+  $('brainstorm-send').disabled=busy || active || committed&&!followupAllowed || !draft || ui.dirty&&!committed || !!ui.pendingMessage;
+  $('brainstorm-send').textContent=ui.operation==='message'&&ui.busy ? 'Sending…' : ui.answerDirty ? 'Send answers' : 'Send reply';
+  const questions=draft?.questions||[], unanswered=questions.filter(q=>q.required&&!(Array.isArray(ui.answers[q.id])?ui.answers[q.id].length:String(ui.answers[q.id]||'').trim()));
+  $('brainstorm-question-panel').hidden=committed||!questions.length;
+  const answeredCount=questions.filter(q=>Array.isArray(ui.answers[q.id])?ui.answers[q.id].length:String(ui.answers[q.id]||'').trim()).length;
+  $('brainstorm-question-count').textContent=questions.length?`${answeredCount} of ${questions.length} answered`:'';
+  $('brainstorm-questions-link').hidden=committed||!questions.length;$('brainstorm-questions-link').textContent=unanswered.length?`Questions · ${unanswered.length}`:'Questions';
+  const planCount=(committed?draft.plan?.tasks:ui.plan.tasks)?.length||0;
+  $('brainstorm-plan-link').hidden=!draft;$('brainstorm-plan-link').textContent=planCount?`${committed?'Tasks':'Plan'} · ${planCount}`:'Plan';
+  $('brainstorm-composer-label').textContent=ui.operation==='message'&&ui.busy?'Sending your reply':committed?'Ask about these tasks':unanswered.length?'Answer the questions above':ui.answerDirty?'Your answers are ready to send':active?'Write your next message':'Continue the conversation';
+  $('brainstorm-next-step').textContent=ui.busy?'':committed?(draft.committed_followup?.available||draft.committed_followup?.active?'Read-only replies use the tasks’ recorded progress.':draft.committed_followup?.reason||'Follow-ups are not available on this controller.'): active?'You can keep writing while the reply is prepared.':unanswered.length?`${unanswered.length} required ${unanswered.length===1?'answer':'answers'} remaining`:draft?.can_commit?'The plan is ready to add to To do.':'';
+  $('brainstorm-settings-label').textContent='After adding · '+(ui.autopilot?'Auto':'Manual')+(ui.ciAutofix?' · Auto-fix CI':'');
+  $('brainstorm-message').disabled=ui.busy || committed&&!followupAllowed&&!active || !draft;
+  $('brainstorm-message').placeholder=committed?'Ask about progress, results or what needs attention…':'Add context or refine the plan…';
+  $('brainstorm-dispatch').textContent=ui.dirty&&!committed ? 'Save your plan edits before sending another reply.' : '';
   renderBrainstormActivity(ui);
+  $('brainstorm-save-row').hidden=!ui.dirty||committed;
+  $('brainstorm-save').textContent=ui.planChanged?'Save plan':'Save settings';
   $('brainstorm-save').disabled=busy || active || committed || !ui.dirty;
   $('brainstorm-add-task').disabled=busy || active || committed || !draft || (ui.plan.tasks || []).length>=12;
-  $('brainstorm-plan-state').textContent=ui.dirty ? 'Unsaved edits' : draft?.plan?.tasks?.length ? `${draft.plan.tasks.length} tasks · saved` : 'Waiting for a plan';
-  const conflict=ui.dirty && ui.editRevision !== draft?.revision;
+  $('brainstorm-plan-state').textContent=committed?`${draft.plan?.tasks?.length||0} tasks · approved`:ui.dirty ? 'Unsaved edits' : draft?.plan?.tasks?.length ? `${draft.plan.tasks.length} tasks · saved` : 'Waiting for a plan';
+  const conflict=!committed && ui.dirty && ui.editRevision !== draft?.revision;
   $('brainstorm-conflict').hidden=!conflict; $('brainstorm-conflict').textContent='The saved draft changed while you were editing. Your edits are kept; load the latest plan before changing it again.';
   $('brainstorm-load-latest').hidden=!conflict; $('brainstorm-load-latest').disabled=busy;
   $('brainstorm-mode').value=ui.autopilot?'auto':'manual'; $('brainstorm-mode').disabled=busy || active || committed || !draft;
   $('brainstorm-ci-autofix').checked=ui.ciAutofix;$('brainstorm-ci-autofix').disabled=busy||active||committed||!draft;
   $('brainstorm-mode-note').textContent=ui.autopilot?'Eligible tasks start automatically after you click Add to To do.':'Tasks wait in To do until you start them.';
-  $('brainstorm-commit').hidden=committed;
+  const hasPlan=!!ui.plan.tasks?.length;$('brainstorm-plan-panel').querySelector('.brainstorm-commit').hidden=!hasPlan;
+  $('brainstorm-plan-edit').hidden=committed||!hasPlan&&active;$('brainstorm-plan-settings').hidden=committed||!hasPlan;$('brainstorm-commit-note').hidden=committed||!hasPlan;
+  $('brainstorm-commit').hidden=committed||!hasPlan;
   $('brainstorm-commit').disabled=busy || active || committed || !draft?.can_commit || conflict || ui.answerDirty || !(ui.plan.tasks || []).length;
-  $('brainstorm-commit').textContent=ui.busy ? 'Saving…' : `Add ${(ui.plan.tasks || []).length || ''} ${(ui.plan.tasks || []).length===1?'task':'tasks'} to To do`;
+  $('brainstorm-commit').textContent=ui.busy&&ui.operation!=='message' ? 'Saving…' : `Add ${(ui.plan.tasks || []).length || ''} ${(ui.plan.tasks || []).length===1?'task':'tasks'} to To do`;
   $('brainstorm-commit-note').textContent=committed ? '' : ui.answerDirty ? 'Send your answers before adding tasks.' : draft?.commit_blocked_reason || 'Review the plan and add its tasks when you are ready.';
   for (const input of $('brainstorm-plan-editor').querySelectorAll('input,textarea,button')) input.disabled=busy || active || committed;
   for (const input of $('brainstorm-questions').querySelectorAll('input,textarea')) input.disabled=busy || active || committed;
@@ -1018,6 +1062,42 @@ function markBrainstormPlan(ui, planChanged = true) {
   ui.planChanged ||= planChanged;
   if (!ui.dirty) ui.editRevision=ui.data?.revision;
   ui.dirty=true; ui.error=''; syncBrainstormControls();
+}
+function brainstormGroupState(draft) {
+  const tasks=draft?.created_tasks||[], completed=tasks.filter(task=>task.lane==='done'&&task.completion).length;
+  const attention=tasks.filter(task=>!task.deleted_at&&!task.restore_paused&&(task.recovery?.requires_owner||task.ci_recovery?.requires_owner||['failed','blocked'].includes(task.status)&&!task.dependency_blocked_reason&&!recoveryActive(task.recovery)&&!recoveryActive(task.ci_recovery))).length;
+  return {total:tasks.length,completed,attention,label:attention?`${attention} need attention`:tasks.length?`${completed} of ${tasks.length} completed`:'Tasks added'};
+}
+function renderBrainstormTasks(ui) {
+  const draft=ui.data,box=$('brainstorm-created');
+  if(!changed('brainstorm-created',[draft.id,draft.status,draft.created_cards,draft.created_tasks]))return;
+  if(draft.status!=='committed'){box.replaceChildren();return;}
+  const tasks=draft.created_tasks || (draft.created_cards||[]).map((card,index)=>typeof card==='object'?card:{id:card,title:draft.plan?.tasks?.[index]?.title||'Task '+(index+1)});
+  const completed=tasks.filter(task=>task.completion&&task.lane==='done').length;
+  const heading=el('p','field-note',draft.created_tasks?`${completed} of ${tasks.length} tasks completed`:'Tasks added to To do. Open a task for its current progress.');
+  const list=el('ol','approved-tasks');
+  for(const task of tasks){
+    const row=el('li','approved-task'),link=el('a','approved-task-link',task.title||'Open task');link.href='#card/'+encodeURIComponent(task.id);
+    const active=(task.stages||[]).findLast(stage=>['running','queued'].includes(stage.status));
+    let label=task.status?human(task.status):'View progress';
+    if(active)label=`${human(active.stage)} · ${human(active.status)}`;
+    label=recoveryLabel(task.ci_recovery)||recoveryLabel(task.recovery)||label;
+    if(task.completion)label=completionText(task);
+    if(task.restore_paused)label='Restored · paused';
+    if(task.deleted_at)label='In Trash';
+    row.append(link,el('span','approved-task-status',label));
+    if(task.dependency_blocked_reason)row.append(el('p','field-note',task.dependency_blocked_reason));
+    if(task.summary){const detail=el('details','conversation-disclosure');detail.dataset.key='task-summary-'+task.id;detail.append(el('summary','','Latest result'),formattedResponse(task.summary));row.append(detail);}
+    list.append(row);
+  }
+  replacePreserving(box,[heading,list]);
+}
+function renderBrainstormPreview(ui) {
+  if(!changed('brainstorm-preview',[ui.data.id,ui.data.status,ui.plan,ui.dirty]))return;
+  const box=$('brainstorm-plan-preview');
+  $('brainstorm-plan-panel').querySelector('.plan-heading h2').textContent=ui.data.status==='committed'?'Plan & progress':'Task plan';
+  if(ui.data.status==='committed'){box.replaceChildren(formattedResponse(ui.data.plan?.summary||'Approved task plan','plan-summary'));return;}
+  replacePreserving(box,[(ui.plan.tasks||[]).length?planContent(ui.plan):el('p','field-note','The plan will appear here as the idea takes shape.')]);
 }
 function renderBrainstormEditor(ui) {
   const draft=ui.data, box=$('brainstorm-plan-editor');
@@ -1089,15 +1169,16 @@ function planContent(plan) {
   for (const [index, task] of tasks.entries()) {
     const item = el('li', 'plan-task'), heading = el('div', 'plan-task-heading');
     heading.append(el('span', 'plan-task-number', String(index + 1)), el('h3', '', task.title || task.id || 'Task ' + (index + 1)));
-    item.append(heading);
-    if (task.prompt) item.append(formattedResponse(task.prompt, 'plan-task-body'));
+    const detail=el('details','plan-task-detail'); detail.dataset.key='plan-task-'+(task.id||index);
+    const caption=el('summary');caption.append(heading);detail.append(caption);item.append(detail);
+    if (task.prompt) detail.append(formattedResponse(task.prompt, 'plan-task-body'));
     if (Array.isArray(task.acceptance_criteria) && task.acceptance_criteria.length) {
       const checks = el('ul', 'plan-criteria'); for (const criterion of task.acceptance_criteria) checks.append(el('li', '', criterion));
-      item.append(el('h4', '', 'Acceptance checks'), checks);
+      detail.append(el('h4', '', 'Acceptance checks'), checks);
     }
     const dependencies = (task.depends_on || []).map((id) => tasks.find((candidate) => candidate.id === id)?.title || id);
     const metadata = [task.harness ? harnessName(task.harness) : '', dependencies.length ? 'After: ' + dependencies.join(' · ') : 'No dependencies'].filter(Boolean);
-    item.append(el('p', 'plan-task-meta', metadata.join(' · '))); list.append(item);
+    detail.append(el('p', 'plan-task-meta', metadata.join(' · '))); list.append(item);
   }
   content.append(list); return content;
 }
@@ -1106,26 +1187,28 @@ function renderRunPlan(run) {
   $('run-plan').hidden = isHistory(run) || !Array.isArray(plan?.tasks) || !plan.tasks.length;
   if ($('run-plan').hidden || !changed('run-plan', [run.id, plan])) return;
   const heading = el('div', 'plan-heading'); heading.append(el('h2', '', 'Plan'), el('span', 'count', plan.tasks.length + (plan.tasks.length === 1 ? ' task' : ' tasks')));
-  $('run-plan').replaceChildren(heading, planContent(plan));
+  replacePreserving($('run-plan'),[heading, planContent(plan)]);
 }
 function renderDetail() {
   const run = state.detail;
   if (!run || state.view !== 'runs') return;
+  ensureFeed('run',run.id).beforeUpdate();
   const p = findProject(run.project); syncProjectContext(run.project);
   const history = isHistory(run);
   $('history-context').hidden = !history; if (history) renderHistoryContext(run.origin);
-  $('conversation').hidden = false; $('execution-panel').hidden = false;
+  $('conversation').hidden = false; $('execution-panel').hidden = false;$('run-details-link').hidden=false;
   $('project-context').hidden = history; $('artifact-panel').hidden = history;
   $('sheet-pipeline').hidden = history;
   $('work-tab').firstChild.textContent = history ? 'Answers ' : 'Execution ';
   $('mobile-evidence').lastElementChild.textContent = history ? 'Answers' : 'Evidence';
   renderFollowupComposer(run); renderCompletion(run); renderRunPlan(run);
+  $('run-origin').hidden=history;if(changed('run-origin',[run.id,run.idea]))$('run-origin').replaceChildren(message('user',run.idea,run.created_at));
   const ci=run.ci_recovery || (state.card?.run_id===run.id?state.card.ci_recovery:null);
   if(changed('run-ci-recovery',[run.id,ci]))$('run-ci-recovery').replaceChildren(ciRecoveryStatus(ci,run.id));$('run-ci-recovery').hidden=!!state.card || !ciRecoveryLabel(ci);
-  $('page-title').textContent = short(run.idea || run.title || run.id, 125);
-  $('page-title').title = run.idea || run.title || run.id;
+  $('page-title').textContent = short(state.card?.title || run.idea || run.title || run.id, 125);
+  $('page-title').title = state.card?.title || run.idea || run.title || run.id;
   $('workspace-label').textContent = p?.name || run.project;
-  $('page-context').textContent = history ? 'Session questions' : 'Run';
+  $('page-context').textContent = history ? 'Session questions' : 'Task';
   $('run-status').replaceWith(Object.assign(history ? el('span', 'history-status', 'History · unverified') : run.recovery?.status !== 'recovered' && recoveryLabel(run.recovery) ? el('span', 'badge', recoveryLabel(run.recovery)) : run.status === 'completed' ? el('span', 'badge completed', completionText(run)) : badge(run.status), { id: 'run-status' }));
   $('run-brain').textContent = (run.brain_harness ? harnessName(run.brain_harness) : 'Project default') + ' · lead agent';
   const firstStarted = (run.jobs || []).map((job) => job.started_at).filter(Boolean).sort()[0];
@@ -1141,6 +1224,10 @@ function renderDetail() {
   if (changed('run-summary', [run.id, run.summary])) $('run-summary').replaceChildren(formattedResponse(run.summary || ''));
   $('conversation').removeAttribute('aria-busy');
   renderMessages(run); renderPipeline(run); renderJobs(run); renderTimeline(run); if (!history) { renderArtifacts(run); renderProjectFacts(p); } renderWorkers(); syncControls();
+  $('run-plan-link').hidden=$('run-plan').hidden; $('run-progress-link').hidden=history; $('run-progress').hidden=history;
+  $('run-progress').querySelector(':scope > summary').textContent='Execution · '+human(run.status);
+  $('task-options').hidden=!state.card;syncTaskBack(); syncConversationLayout();
+  finishFeed('run',run.id,[run.messages,run.plan,run.summary,run.status,run.completion,run.recovery,run.ci_recovery,(run.jobs||[]).map(j=>[j.id,j.status,j.dispatch,j.result?.summary])]);
 }
 function setTab(name, focus = false) {
   state.tab = name;
@@ -1164,10 +1251,12 @@ function sidebar(open, focus = true) {
 }
 function saveDraft() { if (state.selected) state.drafts.set(state.selected, $('message').value); }
 function setView(view) {
+  if(state.view!==view)destroyFeed();
+  $('task-options').hidden=!state.card;for(const id of ['card-recovery','card-ci-recovery','card-retry','card-transition-note'])$(id).hidden=true;
   $('run-plan').hidden = true;
   $('run-retry').hidden = true; $('run-recovery').hidden = true;
   $('completion-receipt').hidden = true;
-  state.view = view;
+  state.view = view; syncConversationLayout();
   $('history-context').hidden = true;
   $('history-sync').hidden = view === 'brainstorm' || !state.snapshot?.history;
   $('board-view').hidden = view !== 'board';
@@ -1190,12 +1279,13 @@ function setView(view) {
   sidebar(false, false); renderRuns();
 }
 async function selectRun(id) {
+  if(feedKey!=='run:'+id)destroyFeed();
   saveDraft(); state.selected = id; state.detail = null;
   state.fingerprints.delete('messages'); state.fingerprints.delete('jobs'); state.fingerprints.delete('events');
   setView('runs');
   $('intake').hidden = true; $('conversation').hidden = false; $('execution-panel').hidden = false;
   $('run-overview').hidden = true; $('project-context').hidden = true; $('artifact-panel').hidden = true;
-  $('chat-controls').hidden = true; $('run-summary').hidden = true; $('new-messages').hidden = true;
+  $('chat-controls').hidden = true; $('run-summary').hidden = true; $('run-origin').hidden=true; $('new-messages').hidden = true;
   $('page-title').textContent = 'Loading run…'; $('page-context').textContent = 'Run';
   $('run-status').textContent = 'Loading'; $('run-status').className = 'badge';
   $('messages').replaceChildren(el('p', 'loading', 'Loading the conversation and its evidence…'));
@@ -1210,6 +1300,12 @@ async function selectRun(id) {
     if (state.selected !== id || epoch !== state.epoch) return;
     state.detail = result.run || result;
     if (isBrainstorm(state.detail) && state.detail.brainstorm_id) { location.hash='#brainstorm/'+encodeURIComponent(state.detail.brainstorm_id); return; }
+    if(!state.cardId){
+      let card=state.cards.find(c=>c.run_id===id);
+      if(!card&&state.detail.card_id){try{const result=await api('/cards/'+encodeURIComponent(state.detail.card_id));card=result.card||result;}catch{/* The run remains readable if its card is unavailable. */}}
+      if(state.selected!==id||epoch!==state.epoch)return;
+      if(card?.run_id===id){state.card=card;state.cardId=card.id;renderCardContext();}
+    }
     renderDetail();
   } catch (error) {
     if (state.selected !== id || epoch !== state.epoch) return;
@@ -1483,14 +1579,20 @@ async function moveCard(id, lane) {
   } catch (error) { notice(error.message, 'error'); }
   finally { state.moving.delete(id); renderBoard(); if (state.card) renderCardContext(); }
 }
+function syncTaskBack() {
+  const parent=state.card?.origin?.source==='brainstorm'?state.card.origin.draft_id:null;
+  $('run-back').href=parent?'#brainstorm/'+encodeURIComponent(parent):'#board';
+  $('run-back').textContent=parent?'← Plan':'← Board';
+}
 function renderCardContext() {
   const card = state.card; if (!card) return;
+  $('card-retry').hidden=false;syncTaskBack();
   syncProjectContext(card.project);
-  const ci=card.deleted_at||card.restore_paused?null:card.ci_recovery || (state.detail?.id===card.run_id?state.detail.ci_recovery:null);if(changed('card-ci-recovery',[card.id,ci]))$('card-ci-recovery').replaceChildren(ciRecoveryStatus(ci,card.run_id));$('card-ci-recovery').hidden=!ciRecoveryLabel(ci);
-  const recovery = card.deleted_at||card.restore_paused?null:visibleRecovery(card, card.recovery || (state.detail?.id === card.run_id ? state.detail.recovery : null));
+  const ci=card.deleted_at||card.restore_paused?null:card.ci_recovery || (state.detail?.id===card.run_id?state.detail?.ci_recovery:null);if(changed('card-ci-recovery',[card.id,ci]))$('card-ci-recovery').replaceChildren(ciRecoveryStatus(ci,card.run_id));$('card-ci-recovery').hidden=!ciRecoveryLabel(ci);
+  const recovery = card.deleted_at||card.restore_paused?null:visibleRecovery(card, card.recovery || (state.detail?.id === card.run_id ? state.detail?.recovery : null));
   if (changed('card-recovery', [card.id, card.run_id, recovery, card.managed_externally])) $('card-recovery').replaceChildren(!card.managed_externally ? recoveryStatus(recovery, card.run_id) : document.createTextNode('')); $('card-recovery').hidden = !!card.managed_externally || !recoveryLabel(recovery);
   $('card-retry').replaceChildren(['failed','blocked'].includes(card.status) ? retryControl(card.run_id, card.retry, null, recovery) : document.createTextNode(''));
-  $('card-context').hidden = false; $('page-title').textContent = card.title; $('page-title').title = card.title;
+  $('task-options').hidden=false; $('card-context').hidden = false; $('page-title').textContent = card.title; $('page-title').title = card.title;
   $('workspace-label').textContent = findProject(card.project)?.name || card.project; $('page-context').textContent = lanes.find(([id]) => id === card.lane)?.[1] || human(card.lane);
   laneOptions($('card-lane-move'), card);
   $('card-mode').checked = !!card.autopilot;
@@ -1504,9 +1606,10 @@ function renderCardContext() {
   $('card-transition-note').hidden = !transitionReason;
   $('card-assignment').textContent = card.managed_externally ? [isHistory(card) ? 'Session history' : 'External session', harnessName(card.origin?.provider || card.origin?.tool || card.assignee?.harness), card.origin?.machine].filter(Boolean).join(' · ') : [harnessName(card.assignee?.harness), card.assignee?.worker_id || 'Automatic machine', card.source_context?.branch ? 'Source: ' + card.source_context.branch + ' (frozen)' : '', card.completion_action === 'verify' ? 'Verification only' : '', card.target_branch ? 'Target branch: ' + card.target_branch : 'No merge target selected', card.autopilot ? 'Automatic progression' : 'Manual stages', card.started_at ? 'Agent started ' + when(card.started_at, true) : card.dispatch_at ? 'Worker dispatched ' + when(card.dispatch_at, true) : ''].filter(Boolean).join(' · ');
   if(card.deleted_at||card.restore_paused)$('chat-controls').hidden=true;
-  if (state.detail?.id === card.run_id) renderCompletion(state.detail);
+  if (state.detail && state.detail.id === card.run_id) renderCompletion(state.detail);
 }
 async function selectCard(id) {
+  destroyFeed();$('run-origin').hidden=true;
   saveDraft(); state.cardId = id; state.card = null; state.selected = null; state.detail = null; setView('runs');
   $('artifact-panel').hidden = true;
   $('page-title').textContent = 'Loading card…'; $('intake').hidden = true; $('conversation').hidden = false; $('chat-controls').hidden = true;
@@ -1523,12 +1626,15 @@ async function refreshCard() {
     if (isBrainstorm(card)) { location.hash = '#brainstorm/' + encodeURIComponent(card.draft_id || card.id); return; }
     $('history-context').hidden = !isHistory(card);
     if (isHistory(card)) {
-      $('conversation').hidden = true; $('run-overview').hidden = true; $('execution-panel').hidden = true; $('chat-controls').hidden = true; $('run-summary').hidden = true; $('project-context').hidden = true;
-      renderHistoryContext(card.origin, card); renderCardContext(); return;
+      $('conversation').hidden = false;$('run-status').replaceWith(Object.assign(el('span','history-status','History · unverified'),{id:'run-status'}));$('run-details-link').hidden=true;$('sheet-pipeline').hidden=true; $('run-overview').hidden = true; $('execution-panel').hidden = true; $('chat-controls').hidden = true; $('run-summary').hidden = true; $('project-context').hidden = true;
+      ensureFeed('run','card:'+card.id).beforeUpdate();$('run-origin').hidden=true;renderHistoryContext(card.origin, card); renderCardContext();$('messages').replaceChildren();$('run-plan').hidden=true;$('run-progress').hidden=true;$('completion-receipt').hidden=true;$('run-plan-link').hidden=true;$('run-progress-link').hidden=true;finishFeed('run','card:'+card.id,[card.origin,card.followup]);return;
     }
     $('conversation').hidden = false;
     if (card.run_id && card.run_id !== state.selected) await selectRun(card.run_id);
     if (!card.run_id) {
+      $('run-details-link').hidden=false;$('sheet-pipeline').hidden=true;
+      ensureFeed('run','card:'+card.id).beforeUpdate();
+      $('run-origin').hidden=true;$('run-plan').hidden=true;$('run-progress').hidden=true;$('run-plan-link').hidden=true;$('run-progress-link').hidden=true;
       $('run-overview').hidden = true; $('execution-panel').hidden = true; $('chat-controls').hidden = true; $('run-summary').hidden = true;
       $('run-status').replaceWith(Object.assign(card.managed_externally ? el('span', 'badge', cardState(card)[1]) : badge(card.status || card.lane), { id: 'run-status' }));
       if (changed('card-description', [id, card.description, card.external_progress, card.external_status, card.followup, state.online])) {
@@ -1548,7 +1654,7 @@ async function refreshCard() {
       }
       $('project-context').hidden = false; renderProjectFacts(findProject(card.project));
     }
-    renderCardContext();
+    renderCardContext();if(!card.run_id)finishFeed('run','card:'+card.id,[card.description,card.status,card.recovery,card.external_progress]);
   } catch (error) { if (epoch === state.epoch) notice(error.message, 'error'); }
 }
 function renderCardWorkers() {
@@ -1614,7 +1720,7 @@ async function sendMessage(text, fromComposer = false, kind = fromComposer ? fol
   if (kind === 'task' && state.detail?.followup_actions?.task?.available !== true || kind === 'merge' && state.detail?.followup_actions?.merge?.available !== true) return;
   const originalDraft = $('message').value;
   const epoch = state.epoch;
-  state.sending = true; syncControls();
+  state.sending = true; state.sendingRun=id;feedController?.followLatest(); syncControls();
   try {
     const signature = JSON.stringify([id, kind, text.trim()]);
     if (!state.messageKeys.has(signature)) state.messageKeys.set(signature, uuid());
@@ -1630,7 +1736,7 @@ async function sendMessage(text, fromComposer = false, kind = fromComposer ? fol
     notice(action ? action.reason || (action.kind === 'merge' ? 'Merge request recorded. Follow its linked task for the actual outcome.' : 'Follow-up task recorded. Open the linked task to follow its progress.') : result.dispatch?.message || (result.job ? 'Question saved. Its answer and status will appear here.' : 'Message recorded.'), action?.status === 'blocked' || result.job?.status === 'blocked' ? '' : 'success');
     await refreshAfterMutation();
   } catch (error) { if (state.epoch === epoch) notice(error.message + ' Your draft and request identity are kept; retrying will not duplicate this request.', 'error'); }
-  finally { state.sending = false; syncControls(); }
+  finally { state.sending = false;state.sendingRun=null; syncControls(); }
 }
 
 function projectWorkerChoices(project) {
@@ -2116,6 +2222,7 @@ $('passkey-form').addEventListener('submit', async (event) => {
 });
 $('passkey-setup').addEventListener('close', () => state.passkeyAbort?.abort());
 function clearSession() {
+  destroyFeed();window.KordletConversation.reset();
   state.quickCI.clear();state.ciUpdating.clear();state.lifecycleKeys.clear();state.lifecycleBusy.clear();state.trash=[];state.trashError='';state.trashProject=null;state.deleting=null;if($('delete-task-dialog').open)$('delete-task-dialog').close();$('trash-items').replaceChildren();
   state.brainstorms.clear(); state.brainstormId=null; state.brainstormLoading=false; $('brainstorm-idea').value=''; $('brainstorm-message').value=''; $('brainstorm-messages').replaceChildren(); $('brainstorm-questions').replaceChildren(); $('brainstorm-plan-editor').replaceChildren(); $('brainstorm-created').replaceChildren(); $('run-plan').replaceChildren();
   state.nodePermissions.clear(); state.executionSettings = null; state.executionDraft = null; $('execution-defaults').replaceChildren();
@@ -2131,7 +2238,7 @@ function clearSession() {
   state.drafts.clear(); state.fingerprints.clear(); session.remove('swarmhub.token');
   $('idea').value = ''; $('message').value = ''; $('quick-task').value = '';
   delete $('quick-form').dataset.submission; delete $('quick-form').dataset.key; delete $('quick-form').dataset.signature; $('run-search').value = ''; $('enrollment-result').replaceChildren();
-  for (const id of ['messages', 'jobs', 'timeline', 'nodes', 'usage-accounts', 'usage-totals', 'pipeline', 'sheet-pipeline', 'passkeys', 'auth-sessions', 'kanban-board', 'history-context', 'history-sync', 'run-recovery', 'card-recovery', 'run-ci-recovery', 'card-ci-recovery', 'completion-receipt', 'followup-source', 'followup-availability']) $(id).replaceChildren();
+  for (const id of ['messages', 'run-origin', 'jobs', 'timeline', 'nodes', 'usage-accounts', 'usage-totals', 'pipeline', 'sheet-pipeline', 'passkeys', 'auth-sessions', 'kanban-board', 'history-context', 'history-sync', 'run-recovery', 'card-recovery', 'run-ci-recovery', 'card-ci-recovery', 'completion-receipt', 'followup-source', 'followup-availability']) $(id).replaceChildren();
   $('enrollment-result').hidden = true; $('enroll-panel').hidden = true; $('history-context').hidden = true; $('history-sync').hidden = true;
   if ($('inspector-sheet').open) $('inspector-sheet').close();
   if ($('passkey-setup').open) $('passkey-setup').close();
@@ -2177,7 +2284,13 @@ $('brainstorm-save').addEventListener('click',()=>void mutateBrainstorm('save'))
 $('brainstorm-commit').addEventListener('click',()=>void mutateBrainstorm('commit'));
 $('brainstorm-add-task').addEventListener('click',()=>{const ui=brainstormUI();if(!ui.data || ui.busy || ui.plan.tasks.length>=12)return;ui.plan.tasks.push({id:'task-'+uuid().slice(0,8),title:'',prompt:'',harness:ui.data.brain_harness,depends_on:[],acceptance_criteria:[]});markBrainstormPlan(ui);ui.editorVersion+=1;renderBrainstormEditor(ui);syncBrainstormControls();$('brainstorm-plan-editor').querySelectorAll('.brainstorm-task-title textarea')[ui.plan.tasks.length-1]?.focus();});
 $('brainstorm-load-latest').addEventListener('click',()=>{const ui=brainstormUI();ui.dirty=false;ui.planChanged=false;ui.ciChanged=false;forgetBrainstormRequest(ui,'save');forgetBrainstormRequest(ui,'commit');ui.error='';acceptBrainstorm(ui,ui.data);ui.editorVersion+=1;renderBrainstorm();});
-for(const tab of ['chat','plan']) { $('brainstorm-'+tab+'-tab').addEventListener('click',()=>brainstormTab(tab)); $('brainstorm-'+tab+'-tab').addEventListener('keydown',event=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(event.key)){event.preventDefault();brainstormTab(event.key==='Home'?'chat':event.key==='End'?'plan':tab==='chat'?'plan':'chat',true);}}); }
+for(const id of ['brainstorm-feed-content','conversation-feed-content'])$(id).addEventListener('click',event=>{if(event.target.closest('summary'))feedController?.pauseFollowing();});
+$('brainstorm-questions-link').addEventListener('click',()=>feedAnchor('brainstorm-question-panel'));
+$('brainstorm-plan-link').addEventListener('click',()=>feedAnchor('brainstorm-plan-panel'));
+$('brainstorm-latest').addEventListener('click',()=>feedController?.followLatest());
+$('run-plan-link').addEventListener('click',()=>feedAnchor('run-plan'));
+$('run-progress-link').addEventListener('click',()=>feedAnchor('run-progress'));
+$('run-details-link').addEventListener('click',openEvidence);
 $('close-brief').addEventListener('click', () => $('brief-sheet').close());
 $('brief-sheet').addEventListener('close', () => { $('intake').hidden = true; document.querySelector('.center-column').prepend($('intake')); state.editCard = null; $('project').disabled = !projectRows().length; });
 $('board-project').addEventListener('change', () => { state.boardProject = $('board-project').value; session.set('kordlet.project', state.boardProject); if(state.view==='trash'){showTrash();return;} state.cards = []; state.fingerprints.delete('board'); if (location.hash !== '#board') location.hash = '#board'; else showBoard(); loadBranches(state.boardProject); syncControls(); });
@@ -2248,6 +2361,7 @@ $('mobile-runs').addEventListener('click', () => $('board-nav').click());
 $('mobile-new').addEventListener('click', () => $('new-run').click());
 $('mobile-machines').addEventListener('click', () => $('machines-nav').click());
 function openEvidence() {
+  if($('inspector-sheet').open)return;
   $('inspector-sheet').append($('inspector'));
   $('inspector-sheet').showModal();
 }
@@ -2255,7 +2369,7 @@ for (const id of ['pipeline','sheet-pipeline']) $(id).addEventListener('click', 
   const stage = event.target.closest('[data-stage]')?.dataset.stage;
   if (!stage || !state.detail) return;
   const job = latestStageJobs(state.detail,stage === 'health' ? 'deploy' : stage)[0]; if (!job) return;
-  if (window.matchMedia('(max-width:700px)').matches && !$('inspector-sheet').open) openEvidence();
+  if (!$('inspector-sheet').open) openEvidence();
   setTab('work'); const item = [...$('jobs').querySelectorAll('details.job')].find((node) => node.dataset.key === 'job-' + job.id);
   if (item) { item.open=true; item.querySelector('summary').focus({preventScroll:true}); item.scrollIntoView({block:'nearest'}); }
 });
@@ -2276,9 +2390,9 @@ $('mobile-progress').addEventListener('click', openEvidence);
 $('close-inspector').addEventListener('click', () => $('inspector-sheet').close());
 $('inspector-sheet').addEventListener('close', () => {
   $('workspace-view').append($('inspector'));
-  if (window.matchMedia('(max-width: 700px)').matches) $('mobile-evidence').focus();
+  $('run-details-link').focus({preventScroll:true});
 });
-window.addEventListener('resize', () => { if (!window.matchMedia('(max-width: 700px)').matches) { $('main').inert = false; sidebar(false, false); if ($('inspector-sheet').open) $('inspector-sheet').close(); } });
+window.addEventListener('resize', () => { if (!window.matchMedia('(max-width: 700px)').matches) { $('main').inert = false; sidebar(false, false); } });
 window.addEventListener('hashchange', readLocation);
 $('refresh').addEventListener('click', () => refresh());
 $('work-tab').addEventListener('click', () => setTab('work'));
@@ -2326,8 +2440,7 @@ for (const [id, kind] of [['followup-mode-chat','auto'],['followup-mode-task','t
 $('message').addEventListener('input', saveDraft);
 $('message').addEventListener('keydown', (event) => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); sendMessage($('message').value, true); } });
 for (const button of document.querySelectorAll('[data-message]')) button.addEventListener('click', () => sendMessage(isHistory(state.detail) ? button.dataset.message === 'summary' ? 'Summarize this session.' : 'What did this session discuss?' : button.dataset.message));
-$('new-messages').addEventListener('click', () => { $('messages').scrollTop = $('messages').scrollHeight; $('new-messages').hidden = true; });
-$('messages').addEventListener('scroll', () => { if ($('messages').scrollHeight - $('messages').scrollTop - $('messages').clientHeight < 70) $('new-messages').hidden = true; });
+$('new-messages').addEventListener('click',()=>feedController?.followLatest());
 $('copy-run-id').addEventListener('click', async () => {
   if (!state.selected) return;
   try { await navigator.clipboard.writeText(state.selected); notice('Run ID copied.', 'success'); }

@@ -206,7 +206,8 @@ class BrainstormManager:
                     else "The planning round did not finish. Review the status details or retry this round.", "job_id": failed["id"]}
         result["session_continuity"] = "Durable main-brain conversation; individual provider sessions are recorded per round"
         result.setdefault("ci_autofix", self.c.project(draft["project"]).get("ci_autofix", True))
-        return result
+        from .brainstorm_followups import project
+        return project(self, draft, result)
 
     def get(self, draft_id):
         with self.c.lock: return self._public(self._raw(draft_id))
@@ -322,7 +323,18 @@ class BrainstormManager:
         with self.c.lock, self.c.store.transaction():
             key, digest, prior = self._request("message", draft_id, body)
             if prior: return prior
-            draft = self._raw(draft_id); self._editable(draft, body)
+            draft = self._raw(draft_id)
+            if draft.get("status") == "committed":
+                from .controller import Conflict
+                if type(body.get("revision")) is not int or body["revision"] != draft["revision"]:
+                    raise Conflict("Conversation changed; refresh before replying")
+                if body.get("answers"): raise ValueError("The approved plan and answers are immutable; ask a read-only question")
+                from .brainstorm_followups import queue
+                draft = queue(self, draft, text) or draft
+                self._put(draft)
+                response = self._public(draft); self._receipt(key, digest, response)
+                return response
+            self._editable(draft, body)
             answers = _answers(draft["questions"], body.get("answers", {}))
             if not text and not answers: raise ValueError("Enter a message or answer a question")
             if len(draft["messages"]) >= 48: raise ValueError("This conversation reached its round limit; start a new brainstorm")

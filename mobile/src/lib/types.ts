@@ -82,7 +82,9 @@ export interface Run {
   retry?: RetryInfo;
   recovery?: RecoveryInfo;
   kind?: "session_history" | "brainstorm";
+  brainstorm_id?: string;
   source_card_id?: string;
+  card_id?: string;
   origin?: SessionOrigin;
   id: string;
   project: string;
@@ -150,7 +152,8 @@ export interface Message {
   job_id?: string;
   in_reply_to?: string;
   status?: "answered" | "failed" | "blocked";
-  source?: "agent" | "controller_evidence" | "controller";
+  source?: "agent" | "agent_evidence" | "controller_evidence" | "controller";
+  harness?: Harness;
 }
 export interface RunEvent {
   id: number;
@@ -310,7 +313,8 @@ export interface BoardCard {
   external_reported_at?: string;
 }
 export interface SessionOrigin {
-  source: "agent_hub" | "session_history";
+  source: "agent_hub" | "session_history" | "brainstorm";
+  draft_id?: string;
   provider?: string;
   tool?: string;
   machine?: string;
@@ -344,6 +348,15 @@ export interface BrainstormDraft {
   retry?: { available: boolean; job_id?: string; reason?: string };
   failure?: { reason_code: string; summary: string; job_id: string };
   created_cards: string[]; autopilot: boolean; target_branch?: string | null; created_at?: string; updated_at?: string;
+  created_tasks?: CreatedTask[];
+  committed_followup?: { available: boolean; read_only?: true; mode?: "question"; reason?: string; active?: boolean };
+}
+export interface CreatedTask {
+  id: string; title: string; lane: Lane | null; status: string;
+  autopilot?: boolean; run_id?: string | null; target_branch?: string | null; completion_action?: "verify" | "merge" | "deploy";
+  deleted_at?: string | null; restore_paused?: boolean; dependency_blocked_reason?: string | null;
+  completion?: CompletionReceipt; publication?: PublicationReceipt; summary?: string; recovery?: RecoveryInfo; ci_recovery?: CIRecoveryInfo;
+  stages?: { stage: string; status: string; attempt: number }[];
 }
 export interface Branches {
   available: boolean;

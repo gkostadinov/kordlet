@@ -11,6 +11,20 @@ Claude; the project supplies the default lead agent. The Brainstorming lane
 contains these drafts, while the ordinary quick **Start task** and **Add to To
 do** actions keep their existing behavior.
 
+## One conversation workspace
+
+Opening work keeps its conversation, questions, plan and progress together.
+The composer stays available below one scrolling feed. Opening a conversation
+shows its latest content; sending or choosing **Back to latest** resumes
+following. Scrolling up, inspecting the plan or editing an inline answer pauses
+following so polling and incoming messages preserve what you are reading.
+Unread replies remain discoverable through **Back to latest**. The same policy
+applies to task and brainstorming conversations on desktop and mobile.
+
+The plan starts as a readable outline. Expand it to edit, while task settings
+and evidence remain in Details. The Board is the project overview; opening a
+task keeps its original planning conversation within reach.
+
 ## Discuss, edit, then approve
 
 The selected main brain can inspect relevant source read-only and propose a
@@ -39,6 +53,15 @@ attempt limit, capped at three attempts, with a 15-second backoff and a
 authority stops the round for attention. Expired leases reject late results;
 the retry history remains recorded. Recovery never commits a draft or starts
 implementation.
+
+After approval, this same conversation remains the hub for the created tasks.
+It shows their current states, dependency waits, recovery and recorded
+completion. Ask about the group here without opening each task separately.
+These follow-ups are read-only: the approved plan and answers stay immutable,
+and questions cannot create work, change a lane or request publication. Short
+status questions use recorded facts immediately; other questions use an
+explicitly enrolled context-only answer worker, with recorded evidence as the
+fallback when that worker is unavailable.
 
 The conversation shows reply activity immediately after Send, then follows the
 controller's queued, preparing, responding or retrying state. A running worker

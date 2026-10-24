@@ -92,5 +92,160 @@ dialog{width:min(420px,calc(100vw - 32px));padding:28px;border:1px solid var(--l
 .card-footer{flex-wrap:wrap}.card-footer>.card-state{flex-basis:100%}.card-footer>.card-move{margin-left:auto;max-width:calc(100% - 36px);width:auto}@media(max-width:700px){.card-footer>.card-state{flex:1;min-width:90px}.card-footer>.card-move{max-width:110px}}
 
 /* Conversation activity is visible beside the reply, independent of polling. */
-.brainstorm-composer{background:var(--surface);padding:14px 0 0}.brainstorm-composer>label{display:block;font-size:var(--text-sm);color:var(--muted);margin-bottom:7px}.brainstorm-activity{border-top:1px solid var(--line);padding:12px 0 14px;margin-bottom:4px;min-width:0}.brainstorm-activity-heading{display:flex;align-items:center;gap:9px;line-height:1.5;font-size:var(--text-base)}.brainstorm-activity-heading strong{font-weight:550}.brainstorm-activity-status>p{color:var(--muted);font-size:var(--text-sm);line-height:1.55;margin:5px 0 0;overflow-wrap:anywhere}.brainstorm-activity .button,.brainstorm-activity .text-button{min-height:44px;margin-top:8px}.brainstorm-pulse{width:10px;height:10px;flex:none;border:2px solid var(--blue);border-radius:50%;animation:brainstorm-pulse 1.4s ease-in-out infinite}.brainstorm-activity[data-state=failed],.brainstorm-activity[data-state=uncertain]{border-top-color:#e0c5b9}.brainstorm-activity[data-state=failed] .brainstorm-activity-heading,.brainstorm-activity[data-state=uncertain] .brainstorm-activity-heading{color:var(--red)}.brainstorm-error-details{margin-top:10px;font-size:var(--text-sm);min-width:0}.brainstorm-error-details>summary{cursor:pointer;color:var(--muted);min-height:40px;padding:9px 0}.brainstorm-error-details>pre{max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;border:1px solid var(--line);border-radius:5px;background:var(--soft);font-size:12px;line-height:1.6}.brainstorm-system-notice{border-left:2px solid #bc8b73;padding-left:12px!important}.brainstorm-system-notice .message-meta strong{color:var(--muted)}.brainstorm-arrived{animation:brainstorm-arrive .18s ease-out}.brainstorm-reply-footer{margin-top:10px}.brainstorm-reply-footer:has(#brainstorm-dispatch:empty){justify-content:flex-end}#brainstorm-dispatch:empty{display:none}@keyframes brainstorm-pulse{50%{opacity:.35;transform:scale(.8)}}@keyframes brainstorm-arrive{from{opacity:.4;transform:translateY(3px)}to{opacity:1;transform:none}}@media(max-width:700px){#brainstorm-reply{display:contents}.brainstorm-composer{position:sticky;bottom:calc(64px + env(safe-area-inset-bottom,0px));z-index:5;padding:12px 0 8px;border-top:1px solid var(--line);box-shadow:0 -10px 14px #ffffffef}.brainstorm-composer textarea{min-height:84px;max-height:180px}.brainstorm-activity{padding-top:0;border-top:0}.brainstorm-activity-status>p{font-size:13px}.brainstorm-reply-footer{justify-content:flex-end}.brainstorm-messages .message{scroll-margin-bottom:260px}.brainstorm-view{padding-bottom:24px}}
+.brainstorm-composer{background:var(--surface);padding:14px 0 0}.brainstorm-composer>label{display:block;font-size:var(--text-sm);color:var(--muted);margin-bottom:7px}.brainstorm-activity{border-top:1px solid var(--line);padding:12px 0 14px;margin-bottom:4px;min-width:0}.brainstorm-activity-heading{display:flex;align-items:center;gap:9px;line-height:1.5;font-size:var(--text-base)}.brainstorm-activity-heading strong{font-weight:550}.brainstorm-activity-status>p{color:var(--muted);font-size:var(--text-sm);line-height:1.55;margin:5px 0 0;overflow-wrap:anywhere}.brainstorm-activity .button,.brainstorm-activity .text-button{min-height:44px;margin-top:8px}.brainstorm-pulse{width:10px;height:10px;flex:none;border:2px solid var(--blue);border-radius:50%;animation:brainstorm-pulse 1.4s ease-in-out infinite}.brainstorm-activity[data-state=failed],.brainstorm-activity[data-state=uncertain]{border-top-color:#e0c5b9}.brainstorm-activity[data-state=failed] .brainstorm-activity-heading,.brainstorm-activity[data-state=uncertain] .brainstorm-activity-heading{color:var(--red)}.brainstorm-error-details{margin-top:10px;font-size:var(--text-sm);min-width:0}.brainstorm-error-details>summary{cursor:pointer;color:var(--muted);min-height:40px;padding:9px 0}.brainstorm-error-details>pre{max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;border:1px solid var(--line);border-radius:5px;background:var(--soft);font-size:12px;line-height:1.6}.brainstorm-system-notice{border-left:2px solid #bc8b73;padding-left:12px!important}.brainstorm-system-notice .message-meta strong{color:var(--muted)}.brainstorm-arrived{animation:brainstorm-arrive .18s ease-out}.brainstorm-reply-footer{margin-top:10px}.brainstorm-reply-footer:has(#brainstorm-dispatch:empty){justify-content:flex-end}#brainstorm-dispatch:empty{display:none}@keyframes brainstorm-pulse{50%{opacity:.35;transform:scale(.8)}}@keyframes brainstorm-arrive{from{opacity:.4;transform:translateY(3px)}to{opacity:1;transform:none}}@media(max-width:700px){.brainstorm-composer{position:sticky;bottom:calc(64px + env(safe-area-inset-bottom,0px));z-index:5;padding:12px 0 8px;border-top:1px solid var(--line);box-shadow:0 -10px 14px #ffffffef}.brainstorm-composer textarea{min-height:84px;max-height:180px}.brainstorm-activity{padding-top:0;border-top:0}.brainstorm-activity-status>p{font-size:13px}.brainstorm-reply-footer{justify-content:flex-end}.brainstorm-messages .message{scroll-margin-bottom:260px}.brainstorm-view{padding-bottom:24px}}
 @media(max-width:700px){.top-actions{flex:none}.breadcrumb{min-width:0;overflow:hidden}.breadcrumb .workspace-dot,.breadcrumb .separator{flex-shrink:0}.breadcrumb #workspace-label,.breadcrumb #page-context{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.breadcrumb #workspace-label{flex:1}.breadcrumb #page-context{max-width:65%;flex:0 1 auto}}
+
+/* Conversation workspace: one scrolling document, one persistent composer. */
+body.conversation-mode{height:var(--conversation-height,100dvh);padding-bottom:0;overflow:hidden}
+.conversation-mode .shell{height:var(--conversation-height,100dvh);min-height:0}
+.conversation-mode main{height:var(--conversation-height,100dvh);min-height:0;display:flex;flex-direction:column;overflow:hidden;padding-bottom:0}
+.conversation-mode .topbar{flex:none;min-height:0;margin-bottom:0;padding-top:14px;padding-bottom:14px}
+.conversation-mode .topbar h1{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.conversation-mode .main-footer,.conversation-mode .mobile-nav,.conversation-mode .breadcrumb,.conversation-mode #history-sync{display:none}
+.conversation-mode #notice,.conversation-mode #dispatch-note{flex:none;max-height:84px;overflow:auto;margin:0 0 8px;padding:8px 12px}
+.conversation-mode .workspace-grid,.conversation-mode .center-column{display:flex;flex-direction:column;align-items:stretch;flex:1;min-height:0;min-width:0;width:100%;gap:0}
+.conversation-mode .workspace-grid>.inspector{display:none}
+.conversation-mode .conversation{flex:1;min-height:0;border-radius:8px 8px 0 0;border-bottom:0}
+.conversation-context{flex:none;display:flex;align-items:center;gap:12px;min-width:0;padding:8px 20px;border-bottom:1px solid var(--line);background:#fafbfc}
+.conversation-context>.text-button{flex:none;min-height:40px;margin:0}
+.conversation-context>.badge{max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.conversation-context #brainstorm-agent{font-size:var(--text-sm);color:var(--muted)}
+.conversation-anchors{display:flex;align-items:center;gap:14px;margin-left:auto;flex:none}
+.conversation-anchors>.text-button{min-height:40px;font-size:var(--text-sm)}
+.conversation-workspace{display:flex;flex:1;flex-direction:column;min-height:0;overflow:hidden}
+.conversation-feed{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;overflow-anchor:none;scrollbar-width:thin;scrollbar-color:#c4d0d8 transparent;scroll-padding:16px;outline-offset:-3px}
+.conversation-feed-content{width:100%;max-width:860px;margin:0 auto;padding:24px 28px 20px;min-width:0}
+.conversation-feed .messages,.conversation-feed .brainstorm-messages{display:flex;flex-direction:column;gap:28px;min-height:0;max-height:none;overflow:visible;flex:none;margin:0;padding:0;border:0}
+.conversation-feed .brainstorm-messages .message{padding:0}
+.conversation-feed .message{font-size:15px;line-height:1.75}
+.conversation-feed .message-meta{margin-bottom:8px}
+.conversation-feed .message-body{font-size:15px}
+.conversation-feed .run-summary{margin:24px 0 0}
+.conversation-feed .feed-document,.conversation-feed .run-plan{margin:24px 0 0;padding:20px 0 0;border:0;border-top:1px solid var(--line);background:transparent;min-width:0}
+.conversation-feed .plan-heading{margin-bottom:12px}
+.conversation-feed .plan-heading h2{font-size:var(--text-lg)}
+.conversation-feed .plan-summary{font-size:var(--text-base);line-height:1.7;margin-bottom:12px}
+.conversation-feed .plan-task{padding:0;border-top:0}
+.plan-task-detail>summary{cursor:pointer;padding:10px 0;list-style:none;min-height:44px}
+.plan-task-detail>summary::-webkit-details-marker{display:none}
+.plan-task-detail .plan-task-heading:after{content:'›';margin-left:auto;color:var(--muted);font-size:20px;line-height:20px;flex:none}
+.plan-task-detail[open] .plan-task-heading:after{transform:rotate(90deg)}
+.plan-task-detail .plan-task-heading h3{margin:0;font-weight:500;flex:1}
+.plan-task-detail .plan-task-body{margin-top:6px}
+.plan-task-detail .plan-task-meta{margin-bottom:14px}
+.conversation-disclosure{min-width:0}
+.conversation-disclosure>summary{cursor:pointer;min-height:44px;padding:11px 0;font-size:var(--text-sm);line-height:1.65;color:var(--muted)}
+.conversation-disclosure[open]>summary{color:var(--ink)}
+.brainstorm-plan-panel .brainstorm-commit{margin-top:4px;padding-top:4px;border-top:1px solid var(--line)}
+.brainstorm-commit>.button{width:auto;max-width:100%;white-space:normal}
+.brainstorm-commit>p{line-height:1.6}
+.brainstorm-plan-panel .brainstorm-plan-actions{margin-bottom:12px}
+.brainstorm-questions{margin-top:20px}
+.brainstorm-question{background:var(--paper);margin-bottom:18px;padding:14px 16px}
+.brainstorm-question:last-child{margin-bottom:0}
+.brainstorm-question legend{font-size:var(--text-base)}
+.brainstorm-choice{padding:8px 0}
+.brainstorm-choice strong{font-weight:450}
+.conversation-feed .completion-receipt{margin-top:24px;border:1px solid #d9e6dc;border-radius:6px;padding:16px}
+.conversation-feed .run-overview{margin:12px 0 0}
+.conversation-feed .task-options{margin:0 0 20px;border-bottom:1px solid var(--line)}
+.conversation-feed .card-context{border:0;margin:0;padding:0 0 14px}
+.conversation-feed .card-context-top #back-board{display:none}
+.conversation-feed .card-context-actions{flex-wrap:wrap;justify-content:flex-start}
+.conversation-feed .card-context-bottom{flex-wrap:wrap}
+.conversation-feed .card-assignment{width:100%;font-size:var(--text-sm)}
+.conversation-feed .history-context{margin-top:20px}
+.conversation-latest{position:relative;height:0;flex:none;display:flex;justify-content:center;z-index:6}
+.conversation-latest .new-messages{position:absolute;bottom:12px;min-height:40px;padding:8px 14px;border-radius:20px;box-shadow:0 3px 12px #29333d16;max-width:calc(100% - 32px);font-size:var(--text-sm)}
+.conversation-mode .chat-controls,.conversation-mode .brainstorm-composer{position:relative;bottom:auto;display:block;flex:none;margin:0;padding:12px max(20px,calc((100% - 804px)/2)) 16px;border:0;border-top:1px solid var(--line);background:var(--paper);box-shadow:0 -4px 16px #29333d05;z-index:5}
+.conversation-mode .brainstorm-composer textarea,.conversation-mode .message-form textarea{min-height:62px;max-height:130px;resize:none;font-size:15px;line-height:1.6;padding-top:10px;padding-bottom:10px}
+.composer-context{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:var(--text-sm);color:var(--muted)}
+.composer-context #brainstorm-dispatch{font-size:var(--text-xs)}
+.brainstorm-reply-footer{margin-top:8px;align-items:center}
+.brainstorm-reply-footer .field-note{margin:0;max-width:70%;font-size:var(--text-xs);line-height:1.5}
+.conversation-feed .brainstorm-activity{margin:20px 0 0;padding:14px 0 0;border-top:1px solid var(--line)}
+.conversation-feed .brainstorm-activity-status>p{font-size:var(--text-sm)}
+.conversation-mode .run-actions{position:absolute;right:20px;top:12px;z-index:2}
+.conversation-mode .run-actions>summary{min-height:34px;padding:7px 0;font-size:var(--text-xs)}
+.conversation-mode .run-actions[open]{padding:0 14px;border:1px solid var(--line);border-radius:6px;background:#fff;box-shadow:0 5px 22px #29333d16;bottom:calc(100% - 48px);top:auto;min-width:200px}
+.conversation-mode .run-actions[open]>.quick-actions{display:flex;flex-direction:column;align-items:stretch;gap:0;margin:0}
+.conversation-mode .run-actions[open] .chip{text-align:left;min-height:44px;margin:0}
+.conversation-mode .followup-toolbar{min-height:34px;margin-bottom:8px;padding-right:80px}
+.conversation-mode .followup-modes{border:0;padding:0;gap:4px;background:transparent}
+.conversation-mode .followup-modes button{min-height:34px;padding:5px 10px}
+.conversation-mode .followup-source{display:none}
+.conversation-mode .composer-hint{font-size:var(--text-xs);line-height:1.45}
+.conversation-mode .followup-availability{max-height:45px;overflow:auto}
+.conversation-mode .brainstorm-view{display:flex;flex-direction:column;min-height:0;flex:1;padding:0;margin:0;max-width:none;border:1px solid var(--line);border-bottom:0;border-radius:8px 8px 0 0;overflow:hidden}
+.conversation-mode .brainstorm-boundary{display:none}
+.conversation-mode .brainstorm-error{flex:none;margin:0;border-width:0 0 1px;border-radius:0;padding:10px 20px;max-height:100px;overflow:auto}
+#inspector-sheet{width:min(720px,calc(100% - 40px));max-height:90dvh;padding:20px 24px;border:1px solid var(--line);border-radius:10px;background:#fff;overflow:auto}
+#inspector-sheet .inspector{display:flex;flex-direction:column;gap:24px;padding:0;margin:0;border:0}
+#inspector-sheet .sheet-heading{display:flex;align-items:center;justify-content:space-between;position:sticky;top:-20px;padding:12px 0;background:#fff;z-index:2}
+#inspector-sheet .sheet-heading h2{margin:0;font-size:var(--text-lg)}
+#inspector-sheet .jobs,#inspector-sheet .timeline{max-height:none;overflow:visible}
+@media(max-width:700px){
+  .conversation-mode main{padding:0 12px;max-width:none}
+  .conversation-mode .topbar{padding:8px 0;gap:6px}
+  .conversation-mode .topbar-project{margin-bottom:3px}
+  .conversation-mode .topbar-project select{font-size:13px;min-height:32px}
+  .conversation-mode .topbar-project #manage-project,.conversation-mode #add-project,.conversation-mode .top-actions #pause{display:none}
+  .conversation-mode .topbar h1{font-size:15px}
+  .conversation-mode .menu-toggle{width:32px;height:40px}
+  .conversation-mode .conversation,.conversation-mode .brainstorm-view{margin:0 -12px;border-left:0;border-right:0;border-radius:0}
+  .conversation-context{padding:4px 12px;gap:8px;flex-wrap:wrap}
+  .conversation-context>.badge{font-size:12px;max-width:calc(100% - 88px);margin-left:auto;white-space:normal}
+  .conversation-context #brainstorm-agent{font-size:12px}
+  .conversation-anchors{width:100%;justify-content:flex-end;gap:20px;border-top:1px solid var(--line);margin-top:-2px}
+  .conversation-anchors>.text-button{min-height:36px;font-size:13px}
+  .conversation-feed-content{padding:20px 16px 18px}
+  .conversation-feed .message,.conversation-feed .message-body{font-size:15px}
+  .conversation-feed .messages,.conversation-feed .brainstorm-messages{gap:26px}
+  .conversation-feed .feed-document,.conversation-feed .run-plan{padding-top:18px;margin-top:22px}
+  .conversation-feed .brainstorm-plan-panel{display:block}
+  .conversation-feed .brainstorm-choice{min-height:44px}
+  .conversation-feed .brainstorm-question{padding:12px}
+  .conversation-mode .chat-controls,.conversation-mode .brainstorm-composer{padding:10px 12px max(10px,env(safe-area-inset-bottom,0px));display:block;position:relative;bottom:auto;box-shadow:none}
+  .conversation-mode .brainstorm-composer textarea,.conversation-mode .message-form textarea{font-size:16px;min-height:60px;max-height:100px}
+  .conversation-mode .composer-hint{display:none}
+  .conversation-mode .run-actions{right:12px;top:10px}
+  .conversation-mode .run-actions[open]{top:auto}
+  .composer-context{font-size:12px;margin-bottom:6px;line-height:1.4}
+  .brainstorm-reply-footer .field-note{font-size:12px;max-width:calc(100% - 110px)}
+  .brainstorm-reply-footer .button{padding:8px 12px;min-height:40px}
+  #inspector-sheet{width:100%;max-width:100%;max-height:92dvh;margin:auto 0 0;border-radius:12px 12px 0 0;padding:16px 20px calc(20px + env(safe-area-inset-bottom,0px))}
+}
+@media(max-height:520px){
+  .conversation-mode .topbar{padding-top:4px;padding-bottom:4px}
+  .conversation-mode .topbar-project{display:none}
+  .conversation-mode .conversation-anchors{width:auto;border:0;margin:0 0 0 auto;gap:12px}
+  .conversation-mode .conversation-context #brainstorm-agent,.conversation-mode .composer-context,.conversation-mode #brainstorm-next-step{display:none}
+  .conversation-mode .conversation-context{flex-wrap:nowrap}
+  .conversation-mode .conversation-context>.badge{max-width:30%}
+  .conversation-mode .brainstorm-composer{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:end}
+  .conversation-mode .brainstorm-reply-footer{margin:0}
+}
+
+#brainstorm-feed-content{min-height:100%;display:flex;flex-direction:column}
+#brainstorm-feed-content>*{flex:none}
+#brainstorm-feed-content>.brainstorm-activity:not([hidden]){margin-top:auto;padding-top:18px}
+#conversation-feed-content>#messages:not(:empty){margin-top:26px;padding-top:24px;border-top:1px solid var(--line)}
+
+.approved-tasks{list-style:none;padding:0;margin:0;display:grid;gap:0}
+.approved-task{padding:14px 0;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;align-items:baseline;gap:5px 16px;min-width:0}
+.approved-task-link{font-size:var(--text-base);font-weight:500;line-height:1.6;text-decoration:none;overflow-wrap:anywhere;flex:1;min-width:55%}
+.approved-task-link:hover{text-decoration:underline}
+.approved-task-status{font-size:var(--text-sm);color:var(--muted);line-height:1.6;overflow-wrap:anywhere}
+.approved-task>.field-note,.approved-task>.conversation-disclosure{width:100%;margin:0}
+.approved-task>.conversation-disclosure>summary{min-height:32px;padding:4px 0;font-size:var(--text-xs)}
+#brainstorm-created{display:block}
+
+#inspector-sheet .run-actions,#inspector-sheet .run-actions[open]{position:static;padding:0;border:0;box-shadow:none;background:transparent}
+#inspector-sheet .run-actions .quick-actions{display:flex;flex-wrap:wrap;flex-direction:row;gap:8px 18px}
+#inspector-sheet .task-options #back-board{display:none}
+#inspector-sheet .card-context-actions,#inspector-sheet .card-context-bottom{flex-wrap:wrap;justify-content:flex-start}
+.conversation-mode .followup-toolbar{padding-right:0}
+
+.brainstorm-save-row{display:flex;align-items:center;gap:12px;padding:12px 0;border-top:1px solid var(--line)}
+.brainstorm-save-row>.button{flex:none;min-height:44px}
+.brainstorm-save-row>.field-note{margin:0;font-size:var(--text-xs)}

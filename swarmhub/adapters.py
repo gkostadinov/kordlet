@@ -228,6 +228,8 @@ def build_command(harness: str, settings: dict, cwd: Path, stage: str) -> list[s
                     "--safe-mode", "--restricted", "--no-chrome", "--disable-slash-commands", "--no-session-persistence"]
     elif read_only:
         command += ["--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob"]
+        if stage == "plan":
+            command += ["--json-schema", json.dumps(_plan_schema(), separators=(",", ":"))]
         if brainstorming:
             from .brainstorm import response_schema
             command += ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
@@ -243,6 +245,24 @@ def build_command(harness: str, settings: dict, cwd: Path, stage: str) -> list[s
     if reasoning:
         command += ["--effort", reasoning]
     return command + args
+
+
+def _plan_schema():
+    """Native provider format only; controller admits harnesses and task DAGs."""
+    key = {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"}
+    requirements = {"type": "object", "additionalProperties": False, "properties": {
+        "worker_id": key, "machines": {"type": "array", "items": key, "maxItems": 12},
+        "capabilities": {"type": "array", "items": key, "maxItems": 12}}}
+    task = {"type": "object", "additionalProperties": False,
+        "properties": {"id": key, "title": {"type": "string", "minLength": 1, "maxLength": 240},
+            "prompt": {"type": "string", "minLength": 1, "maxLength": 12000},
+            "harness": {"enum": ["codex", "claude"]},
+            "depends_on": {"type": "array", "items": key, "maxItems": 12}, "requirements": requirements},
+        "required": ["id", "title", "prompt", "harness", "depends_on"]}
+    return {"type": "object", "additionalProperties": False,
+        "properties": {"summary": {"type": "string", "maxLength": 2000},
+            "tasks": {"type": "array", "items": task, "minItems": 1, "maxItems": 12}},
+        "required": ["summary", "tasks"]}
 
 
 def _posix_processes():
@@ -537,7 +557,7 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
             if kind == "item.completed":
                 item = event.get("item", {})
                 if isinstance(item, dict) and item.get("type") == "agent_message":
-                    final = str(item.get("text", ""))[:80001 if stage == "brainstorm" else MAX_SUMMARY_CHARS]
+                    final = str(item.get("text", ""))[:80001 if stage in {"plan", "brainstorm"} else MAX_SUMMARY_CHARS]
             if kind == "turn.completed":
                 finished = True
                 usage = event.get("usage", {})
@@ -559,13 +579,13 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
             if kind == "result":
                 finished = True
                 failed = bool(event.get("is_error")) or event.get("subtype") not in (None, "success")
-                final = str(event.get("result", ""))[:80001 if stage == "brainstorm" else MAX_SUMMARY_CHARS]
+                final = str(event.get("result", ""))[:80001 if stage in {"plan", "brainstorm"} else MAX_SUMMARY_CHARS]
                 usage = event.get("usage", {})
                 if isinstance(event.get("total_cost_usd"), (int, float)):
                     usage = dict(usage, total_cost_usd=event["total_cost_usd"])
                 if isinstance(event.get("structured_output"), dict):
                     structured = event["structured_output"]
-                    final = json.dumps(structured, ensure_ascii=False)[:80001 if stage == "brainstorm" else MAX_SUMMARY_CHARS]
+                    final = json.dumps(structured, ensure_ascii=False)[:80001 if stage in {"plan", "brainstorm"} else MAX_SUMMARY_CHARS]
                 if failed:
                     errors = event.get("errors", [])
                     message = next((item for item in errors[:8] if isinstance(item, str) and item.strip()), None) if isinstance(errors, list) else None
@@ -600,25 +620,33 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
                 "data": {"harness": harness, "failure": detail}}
     terminal_cleanup = outcome["error"] == "completed_cleanup"
     ok = (outcome["returncode"] == 0 or terminal_cleanup) and finished and not failed and outcome["error"] in (None, "completed_cleanup") and bool(final.strip())
-    summary = redact(final, secrets)[:MAX_SUMMARY_CHARS] if final else "Agent returned no final result."
+    summary = ("Structured planning response" if stage in {"plan", "brainstorm"} and ok else redact(final, secrets)[:MAX_SUMMARY_CHARS]) if final else "Agent returned no final result."
     result = {"ok": ok, "summary": summary, "session_id": session_id, "session_persistent": persistent,
               "usage": usage if isinstance(usage, dict) else {},
               "data": {"harness": harness, "duration_s": outcome["duration_s"], "events_seen": event_count,
                        "permission_mode": effective_permission_mode(harness, settings.get("permission_mode"), stage)}}
-    if stage == "brainstorm" and ok:
+    if stage in {"plan", "brainstorm"} and ok:
         from .brainstorm import decode_response, ResponseFormatError
         try:
             def safe(item):
                 if isinstance(item, dict): return {key: safe(value) for key, value in item.items()}
                 if isinstance(item, list): return [safe(value) for value in item]
                 return redact(item, secrets) if isinstance(item, str) else item
-            value = safe(decode_response(structured if structured is not None else final))
-            result["data"]["brainstorm"] = value
-            result["summary"] = value.get("summary", "Structured planning response")[:8000] if isinstance(value.get("summary"), str) else "Structured planning response"
+            value = decode_response(safe(decode_response(structured if structured is not None else final)))
+            if stage == "brainstorm":
+                result["data"]["brainstorm"] = value
+                result["summary"] = value.get("summary", "Structured planning response")[:8000] if isinstance(value.get("summary"), str) else "Structured planning response"
+            elif (not set(value) - {"summary", "tasks"} and isinstance(value.get("tasks"), list)
+                    and 1 <= len(value["tasks"]) <= 12 and isinstance(value.get("summary"), str)
+                    and len(value["summary"]) <= 2000):
+                result["data"].update(summary=value["summary"], tasks=value["tasks"])
+                result["summary"] = value["summary"] or "Structured implementation plan"
+            else:
+                result["summary"] = "The planner did not return a valid structured task plan."
         except ResponseFormatError:
             # The controller classifies this only after independently checking
             # read-only source evidence. Do not publish raw malformed output.
-            result["summary"] = "The main brain did not return a valid structured planning response."
+            result["summary"] = "The main brain did not return a valid structured planning response." if stage == "brainstorm" else "The planner did not return a valid structured task plan."
     if terminal_cleanup:
         result["data"]["completion_cleanup"] = "terminal_result"
     if stage != "evidence_answer":

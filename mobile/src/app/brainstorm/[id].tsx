@@ -1,6 +1,5 @@
-import React, { useCallback, useEffect, useState, useSyncExternalStore } from "react";
-import { KeyboardAvoidingView, Platform, RefreshControl, ScrollView, Switch, Text, View } from "react-native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Switch, Text, View } from "react-native";
 import { router, useLocalSearchParams } from "expo-router";
 import * as Crypto from "expo-crypto";
 import { BrainstormAnswers, BrainstormPlanEditor } from "../../components/BrainstormForms";
@@ -8,14 +7,19 @@ import { BrainstormReplyActivity, BrainstormSystemNotice } from "../../component
 import { Markdown } from "../../components/Markdown";
 import { PlanView } from "../../components/PlanView";
 import { Sheet } from "../../components/Sheet";
+import { ConversationContext, ConversationFeed } from "../../components/ConversationFeed";
+import type { ConversationFeedHandle } from "../../components/ConversationFeed";
+import { ContextSection } from "../../components/ContextSection";
+import { TaskGroupProgress } from "../../components/TaskGroupProgress";
 import { Button, colors, Empty, Loading, Note, Pill, s, Screen, SectionTitle } from "../../components/ui";
 import { useSession } from "../../lib/session";
 import { useResource } from "../../lib/useResource";
-import { acceptDraftMutation, answeredQuestions, beginDraftMutation, draftEditable, draftEdits, draftEditsVersion, draftLabel, draftRequests, failDraftMutation, observeBrainstorm, rebaseDraftEdits, subscribeDraftEdits } from "../../lib/brainstorm";
-import { brainstormActivity, isBrainstormSystemMessage } from "../../lib/brainstormActivity";
+import { acceptDraftMutation, answeredQuestions, beginDraftMutation, draftEditable, draftEdits, draftEditsVersion, draftLabel, draftRequests, editDraftMessage, failDraftMutation, observeBrainstorm, rebaseDraftEdits, subscribeDraftEdits } from "../../lib/brainstorm";
+import { brainstormActivity, brainstormMessageLabel, isBrainstormSystemMessage } from "../../lib/brainstormActivity";
 import type { DraftMutation } from "../../lib/brainstorm";
 import { ApiError } from "../../lib/api";
 import { errorMessage } from "../../lib/security";
+import { taskGroupSummary } from "../../lib/taskGroup";
 import type { BrainstormDraft, PlanningPlan } from "../../lib/types";
 
 const disconnectedScope = {};
@@ -23,10 +27,10 @@ const disconnectedScope = {};
 export default function BrainstormScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const { api } = useSession();
-  const insets = useSafeAreaInsets();
   const loader = useCallback(() => api!.brainstorm(id), [api, id]);
   const resource = useResource(api && id ? loader : undefined, 3000);
-  const [error, setError] = useState<string | null>(null), [editing, setEditing] = useState(false);
+  const [error, setError] = useState<string | null>(null), [editing, setEditing] = useState(false), [settings, setSettings] = useState(false);
+  const feed = useRef<ConversationFeedHandle>(null), anchors = useRef({ questions: 0, plan: 0, tasks: 0 });
   const [, redraw] = useState(0);
   const scope = api ?? disconnectedScope;
   const subscribe = useCallback((listener: () => void) => subscribeDraftEdits(scope, id, listener), [scope, id]);
@@ -36,11 +40,13 @@ export default function BrainstormScreen() {
   const draft = resource.data && resource.data.revision >= (local.observedDraft?.revision ?? -1) ? resource.data : local.observedDraft;
   useEffect(() => { if (resource.data) observeBrainstorm(scope, id, resource.data); }, [scope, id, resource.data]);
   const activity = draft ? brainstormActivity(draft, local, !!resource.error) : null;
-  const actionsLocked = busy || !!local.request || draft?.status === "thinking" || !!activity;
+  const group = draft?.status === "committed" && draft.created_tasks ? taskGroupSummary(draft.created_tasks) : null;
+  const actionsLocked = busy || !!local.request || draft?.status === "thinking" || !!activity || draft?.status === "committed" && draft.committed_followup?.available !== true;
   async function mutate(action: DraftMutation["action"], value?: DraftMutation["value"], baseRevision?: number) {
-    if (!api || !draft || !local.request && (draft.status === "thinking" || (local.acknowledgedRoundRevision ?? -1) > draft.revision)) return;
+    if (!api || !draft || !local.request && (draft.status === "thinking" || (local.acknowledgedRoundRevision ?? -1) > draft.revision || draft.status === "committed" && (action !== "message" || draft.committed_followup?.available !== true))) return;
     const request = beginDraftMutation(api, id, { action, revision: baseRevision ?? draft.revision, value });
     if (!request) return;
+    if (["message", "retry"].includes(request.action)) feed.current?.latest();
     setError(null);
     const { revision } = request; action = request.action; value = request.value;
     try {
@@ -63,44 +69,85 @@ export default function BrainstormScreen() {
       void resource.refresh();
     }
   }
+  const send = (text: string, answers: Record<string, string | string[]>, revision: number) => {
+    if (draft?.status === "committed" && api && !local.request) editDraftMessage(api, id, revision, text, {});
+    void mutate("message", { text, answers: draft?.status === "committed" ? {} : answers }, revision);
+  };
+  const planContext = draft?.plan && <View onLayout={event => { anchors.current.plan = event.nativeEvent.layout.y; }}>
+          <ContextSection title="Plan" hint={`${draft.plan.tasks.length} tasks · ${draft.status === "committed" ? "Approved plan" : "Review before adding to To do"}`} onOpen={() => feed.current?.pause()}
+            preview={<View style={{ gap: 7 }}><Text style={s.bodyMuted} numberOfLines={3}>{draft.plan?.summary || (draft.status === "thinking" ? "The main brain is preparing the plan." : "No structured plan has been recorded yet.")}</Text>
+              {draft.plan?.tasks.slice(0, 3).map((task, index) => <Text key={task.id} numberOfLines={1} style={s.body}>{index + 1}. {task.title}</Text>)}
+              {(draft.plan?.tasks.length ?? 0) > 3 && <Text style={s.tiny}>+{draft.plan!.tasks.length - 3} more tasks</Text>}
+            </View>}>
+            <PlanView value={draft.plan} pending={draft.status === "thinking"} />
+            {draftEditable(draft) && <Button title="Edit plan" icon="settings" variant="secondary" disabled={actionsLocked} onPress={() => { setError(null); setEditing(true); }} />}
+            {draft.status !== "committed" && <>
+              <Button title={`Task settings · ${draft.autopilot ? "Auto" : "Manual"}`} variant="quiet" onPress={() => setSettings(true)} />
+              <Button title={draft.plan?.tasks.length ? `Add ${draft.plan.tasks.length} ${draft.plan.tasks.length === 1 ? "task" : "tasks"} to To do` : "Add to To do"} icon="check" busy={busy} disabled={!draft.can_commit || actionsLocked} onPress={() => void mutate("commit")} />
+              {draft.commit_blocked_reason && <Note>{draft.commit_blocked_reason}</Note>}
+              <Text style={s.tiny}>{draft.autopilot ? "Creates Auto To do cards. Eligible cards start after this action; dependent cards wait for verified prerequisites." : "Creates manual To do cards with their prerequisites. Nothing starts automatically."}</Text>
+            </>}
+            {draft.created_cards.length > 0 && !draft.created_tasks?.length && <><SectionTitle>Created To do cards</SectionTitle>{draft.created_cards.map((card, index) => <Button key={card} title={`Open task ${index + 1}`} variant="secondary" onPress={() => router.push({ pathname: "/card/[id]", params: { id: card } })} />)}</>}
+          </ContextSection>
+        </View>;
   return <Screen title="Brainstorming" subtitle={draft ? `${draft.brain_harness === "claude" ? "Claude" : "Codex"} · ${draft.project}` : "Loading draft"} back scroll={false}>
-    <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : Platform.OS === "android" ? "height" : undefined}>
-    <ScrollView keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" contentContainerStyle={[s.content, { paddingBottom: Math.max(insets.bottom, 20) + 24 }]} refreshControl={<RefreshControl refreshing={resource.loading && !!draft} onRefresh={() => void resource.refresh()} tintColor={colors.accent} />}>
-    {!draft ? resource.loading ? <Loading /> : <Empty title="Draft unavailable" text={resource.error ?? "This brainstorm could not be loaded."} /> : <>
-      <Pill status={draft.status === "blocked" ? "blocked" : draft.status === "thinking" ? "running" : "idle"} label={draftLabel(draft)} />
-      <Text style={[s.cardTitle, { fontSize: 25, lineHeight: 32 }]}>{draft.title}</Text>
-      <Note>One main brain clarifies and plans. No implementation runs before you add the plan to To do.</Note>
-      <Text style={s.tiny}>Target branch: {draft.target_branch ?? "Project default"} · Draft revision {draft.revision}</Text>
-      {(error || local.error) && !local.request && <Note tone="error">{error || local.error}</Note>}
-      {resource.error && <Note>Connection interrupted. The conversation and latest known round status are kept. Pull to refresh.</Note>}
-      {local.request && !busy && <><Note>The previous action has no confirmed receipt. Retrying sends its original body and revision, even if this draft has advanced. {local.error}</Note><Button title={local.request.action === "message" ? "Retry sending reply" : "Retry unconfirmed action"} variant="secondary" onPress={() => void mutate(local.request!.action)} /></>}
-      {local?.conflict && <Button title="Use latest revision with my kept edits" variant="secondary" disabled={busy} onPress={() => { if (api) rebaseDraftEdits(api, id, draft.revision); setError(null); redraw(value => value + 1); }} />}
-      <SectionTitle>Conversation</SectionTitle>
-      {draft.messages.slice(-30).map((message, index) => isBrainstormSystemMessage(message) ? <BrainstormSystemNotice key={message.id ?? index} message={message} /> : <View key={message.id ?? index} style={{ gap: 8 }}><Text style={s.label}>{message.role === "user" ? "You" : draft.brain_harness === "claude" ? "Claude" : "Codex"}</Text>{!!message.text && (message.role === "user" ? <Text selectable style={s.body}>{message.text}</Text> : <Markdown text={message.text} />)}{answeredQuestions(draft.questions, message.answers).map(answer => <View key={answer.question} style={{ gap: 4 }}><Text style={s.tiny}>{answer.question}</Text><Text selectable style={s.body}>{answer.answer}</Text></View>)}</View>)}
-      <BrainstormReplyActivity activity={activity} />
-      {draft.status === "blocked" && <View style={{ gap: 8 }}>
-        {draft.failure?.summary && <Note tone="error">{draft.failure.summary}</Note>}
-        {draft.retry?.available === true ? <Button title="Retry round" icon="refresh" variant="secondary" disabled={actionsLocked} onPress={() => void mutate("retry")} /> : <Note>{draft.retry?.reason ?? "This round needs your attention. You can send a clarification below."}</Note>}
-        <Text style={s.tiny}>Retry repeats the saved read-only round. It does not add a message or create tasks.</Text>
-      </View>}
-      {api && draft.status !== "committed" && <BrainstormAnswers key={draft.id} scope={api} draft={draft} transportBusy={busy} sending={busy && local.request?.action === "message"} busy={actionsLocked} send={(text, answers, revision) => void mutate("message", { text, answers }, revision)} />}
-      <PlanView value={draft.plan} pending={draft.status === "thinking"} />
-      {draftEditable(draft) && <Button title="Edit plan" icon="settings" variant="secondary" disabled={actionsLocked} onPress={() => { setError(null); setEditing(true); }} />}
-      {draft.status !== "committed" && <>
-        <View style={s.spread}><View style={{ flex: 1, gap: 4 }}><Text style={s.body}>Start cards automatically after adding</Text><Text style={s.tiny}>{draft.autopilot ? "Auto · prerequisites still apply" : "Manual · you start each card"}</Text></View><Switch accessibilityLabel="Start cards automatically after adding to To do" value={draft.autopilot} disabled={actionsLocked} onValueChange={value => void mutate("mode", value)} trackColor={{ true: colors.accent }} /></View>
-        <View style={s.spread}><View style={{ flex: 1 }}><Text style={s.body}>Automatically fix failed PR checks</Text><Text style={s.tiny}>Inherited by cards when added to To do.</Text></View><Switch accessibilityLabel="Automatically fix failed PR checks" value={draft.ci_autofix !== false} disabled={actionsLocked} onValueChange={value => void mutate("ci", value)} trackColor={{ true: colors.accent }} /></View>
-        <Button title={draft.plan?.tasks.length ? `Add ${draft.plan.tasks.length} ${draft.plan.tasks.length === 1 ? "task" : "tasks"} to To do` : "Add to To do"} icon="check" busy={busy} disabled={!draft.can_commit || actionsLocked} onPress={() => void mutate("commit")} />
-        {draft.commit_blocked_reason && <Note>{draft.commit_blocked_reason}</Note>}
-        <Text style={s.tiny}>{draft.autopilot ? "Creates Auto To do cards. Eligible cards start after this action; dependent cards wait for verified prerequisites." : "Creates manual To do cards with their prerequisites. Nothing starts automatically."}</Text>
+    <ConversationFeed ref={feed} scope={scope} conversationKey={`brainstorm:${id}`} refreshing={resource.loading && !!draft} refresh={() => void resource.refresh()}
+      header={draft && <ConversationContext title={draft.title}>
+        <View style={s.spread}>
+          <Pill status={group?.attention || draft.status === "blocked" ? "blocked" : draft.status === "thinking" ? "running" : "idle"} label={group?.attention ? `${group.attention} need attention` : draftLabel(draft)} />
+          <View style={[s.row, { flexWrap: "wrap", gap: 4 }]}>
+            {draft.status !== "committed" && !!draft.questions.length && <Button title="Questions" variant="quiet" onPress={() => feed.current?.to(anchors.current.questions)} style={{ minHeight: 44, paddingVertical: 4 }} />}
+            {draft.status === "committed" && !!draft.created_tasks?.length && <Button title={`Tasks · ${draft.created_tasks.length}`} variant="quiet" onPress={() => feed.current?.to(anchors.current.tasks)} style={{ minHeight: 44, paddingVertical: 4 }} />}
+            <Button title="Plan" variant="quiet" disabled={!draft.plan} onPress={() => feed.current?.to(anchors.current.plan)} style={{ minHeight: 44, paddingVertical: 4 }} />
+            <Button title="Details" variant="quiet" onPress={() => setSettings(true)} style={{ minHeight: 44, paddingVertical: 4 }} />
+          </View>
+        </View>
+        {group && <Text style={s.tiny}>{group.completed} of {group.total} completed{group.waiting ? ` · ${group.waiting} waiting for prerequisites` : ""}</Text>}
+      </ConversationContext>}
+      composer={draft && api ? <>
+        <BrainstormReplyActivity activity={activity} compact />
+        {draft.status === "committed" && !activity && <Text style={s.tiny}>{draft.committed_followup?.reason || "Ask about the approved tasks · read-only"}</Text>}
+        <BrainstormAnswers key={draft.id} questionOnly={draft.status === "committed"} section="composer" scope={api} draft={draft} transportBusy={busy} sending={busy && local.request?.action === "message"} busy={actionsLocked} send={send} />
+      </> : undefined}>
+      {!draft ? resource.loading ? <Loading /> : <Empty title="Draft unavailable" text={resource.error ?? "This brainstorm could not be loaded."} /> : <>
+        {draft.status === "committed" && <>
+          {planContext}
+          {!!draft.created_tasks?.length && <View onLayout={event => { anchors.current.tasks = event.nativeEvent.layout.y; }}><TaskGroupProgress tasks={draft.created_tasks} onOpen={() => feed.current?.pause()} /></View>}
+        </>}
+        {draft.messages.slice(-30).map((message, index) => isBrainstormSystemMessage(message) ? <BrainstormSystemNotice key={message.id ?? index} message={message} /> : <View key={message.id ?? index} style={{ gap: 8 }}>
+          <Text style={s.label}>{brainstormMessageLabel(message, draft.brain_harness)}</Text>
+          {!!message.text && (message.role === "user" ? <Text selectable style={[s.body, { backgroundColor: colors.soft, padding: 12, borderRadius: 10 }]}>{message.text}</Text> : <Markdown text={message.text} />)}
+          {answeredQuestions(draft.questions, message.answers).map(answer => <View key={answer.question} style={{ gap: 4 }}><Text style={s.tiny}>{answer.question}</Text><Text selectable style={s.body}>{answer.answer}</Text></View>)}
+        </View>)}
+        {(error || local.error) && !local.request && <Note tone="error">{error || local.error}</Note>}
+        {resource.error && <Note>Connection interrupted. The conversation and latest known round status are kept. Pull to refresh.</Note>}
+        {local.request && !busy && <><Note>The previous action has no confirmed receipt. Retrying sends its original body and revision, even if this draft has advanced. {local.error}</Note><Button title={local.request.action === "message" ? "Retry sending reply" : "Retry unconfirmed action"} variant="secondary" onPress={() => void mutate(local.request!.action)} /></>}
+        {local.conflict && <Button title="Use latest revision with my kept edits" variant="secondary" disabled={busy} onPress={() => { if (api) rebaseDraftEdits(api, id, draft.revision); setError(null); redraw(value => value + 1); }} />}
+        {draft.status === "blocked" && <View style={{ gap: 8 }}>
+          {draft.failure?.summary && <Note tone="error">{draft.failure.summary}</Note>}
+          {draft.retry?.available === true ? <Button title="Retry round" icon="refresh" variant="secondary" disabled={actionsLocked} onPress={() => void mutate("retry")} /> : <Note>{draft.retry?.reason ?? "This round needs your attention. You can send a clarification below."}</Note>}
+          <Text style={s.tiny}>Retry repeats the saved read-only round. It does not add a message or create tasks.</Text>
+        </View>}
+        <View onLayout={event => { anchors.current.questions = event.nativeEvent.layout.y; }}>
+          {draft.status !== "committed" && !!draft.questions.length && api && <><SectionTitle>Questions from the main brain</SectionTitle><BrainstormAnswers key={draft.id} section="questions" scope={api} draft={draft} busy={actionsLocked} onInteract={() => feed.current?.pause()} send={send} /></>}
+        </View>
+        {draft.status !== "committed" && planContext}
       </>}
-      {draft.created_cards.length > 0 && <><SectionTitle>Created To do cards</SectionTitle>{draft.created_cards.map((card, index) => <Button key={card} title={`Open task ${index + 1}`} variant="secondary" onPress={() => router.push({ pathname: "/card/[id]", params: { id: card } })} />)}</>}
-      <Button title="Main brain session details" variant="quiet" onPress={() => router.push({ pathname: "/run/[id]", params: { id: draft.brain_run_id, view: "details" } })} />
-      <Text style={s.tiny}>Provider sessions are recorded per round. This draft keeps the conversation together without pretending every round has the same provider session.</Text>
-    </>}
-    </ScrollView>
-    </KeyboardAvoidingView>
-    <Sheet visible={editing && !!draft} title="Edit draft plan" onClose={() => { if (!busy) setEditing(false); }}>
-      {draft && api && <BrainstormPlanEditor key={draft.id} scope={api} id={draft.id} revision={draft.revision} initial={draft.plan} busy={actionsLocked} error={error} save={(plan, revision) => void mutate("save", plan, revision)} />}
+    </ConversationFeed>
+    <Sheet visible={settings && !!draft} title="Brainstorm details" onClose={() => setSettings(false)}>
+      {draft && <>
+        <Text style={s.bodyMuted}>One main brain clarifies and plans. No implementation runs before you add the plan to To do.</Text>
+        <Text selectable style={s.tiny}>Target branch: {draft.target_branch ?? "Project default"} · Draft revision {draft.revision}</Text>
+        {draft.status !== "committed" && <>
+          <View style={s.spread}><View style={{ flex: 1, gap: 4 }}><Text style={s.body}>Start cards automatically after adding</Text><Text style={s.tiny}>{draft.autopilot ? "Auto · prerequisites still apply" : "Manual · you start each card"}</Text></View><Switch accessibilityLabel="Start cards automatically after adding to To do" value={draft.autopilot} disabled={actionsLocked} onValueChange={value => void mutate("mode", value)} trackColor={{ true: colors.accent }} /></View>
+          <View style={s.spread}><View style={{ flex: 1 }}><Text style={s.body}>Automatically fix failed PR checks</Text><Text style={s.tiny}>Inherited by cards when added to To do.</Text></View><Switch accessibilityLabel="Automatically fix failed PR checks" value={draft.ci_autofix !== false} disabled={actionsLocked} onValueChange={value => void mutate("ci", value)} trackColor={{ true: colors.accent }} /></View>
+        </>}
+        <Button title="Main brain session details" variant="secondary" onPress={() => router.push({ pathname: "/run/[id]", params: { id: draft.brain_run_id, view: "details" } })} />
+        <Text style={s.tiny}>Provider sessions are recorded per round. This draft keeps the conversation together without pretending every round has the same provider session.</Text>
+      </>}
+    </Sheet>
+    <Sheet visible={editing && !!draft && draft.status !== "committed"} title="Edit draft plan" onClose={() => { if (!busy) setEditing(false); }}>
+      {draft && api && draft.status !== "committed" && <BrainstormPlanEditor key={draft.id} scope={api} id={draft.id} revision={draft.revision} initial={draft.plan} busy={actionsLocked} error={error} save={(plan, revision) => void mutate("save", plan, revision)} />}
     </Sheet>
   </Screen>;
 }

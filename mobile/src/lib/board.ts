@@ -3,6 +3,15 @@ import { recoveryLabel } from "./recovery.ts";
 import { completionText } from "./followups.ts";
 import { ciRecoveryLabel } from "./ciRecovery.ts";
 
+/** Existing work opens its conversation; cards without execution keep task controls. */
+export function cardDestination(card: BoardCard) {
+  const run = !card.deleted_at && !card.restore_paused && (card.managed_externally
+    ? card.origin?.source === "session_history" && card.followup?.available ? card.followup.run_id : null
+    : card.run_id);
+  return run ? { pathname: "/run/[id]" as const, params: { id: run, card: card.id } }
+    : { pathname: "/card/[id]" as const, params: { id: card.id } };
+}
+
 /** Every page refreshes ordinary cards; retain only explicitly loaded session history. */
 export function mergeBoardPage(previous: Board | null, incoming: Board, append = false, preserveCursor = false): Board {
   const history = (card: BoardCard) => card.origin?.source === "session_history" || card.status === "imported_history";

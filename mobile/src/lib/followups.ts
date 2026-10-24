@@ -1,4 +1,4 @@
-import type { FollowupAction, FollowupAvailability, FollowupKind, Message, PublicationReceipt, Run } from "./types";
+import type { FollowupAction, FollowupAvailability, FollowupKind, Message, PublicationReceipt, Run, RunDetail } from "./types";
 
 export function completionText(receipt?: { action: string; target_branch?: string }, publication?: PublicationReceipt): string {
   if (publication?.status === "merged") return publication.target_branch ? `Merged into ${publication.target_branch}` : "Merged";
@@ -31,6 +31,7 @@ export interface FollowupDraft {
   error: string | null;
   submittedJob: string | null;
   receipt?: Message;
+  observedRun?: RunDetail;
 }
 interface Request { key: string; accepted: boolean }
 interface Entry { state: FollowupDraft; requests: Map<string, Request>; listeners: Set<() => void> }
@@ -62,6 +63,11 @@ export function subscribeFollowup(scope: object, run: string, listener: () => vo
   return () => { item.listeners.delete(listener); };
 }
 export function editFollowup(scope: object, run: string, text: string) { update(entry(scope, run), { text }); }
+export function observeRun(scope: object, run: string, value: RunDetail) {
+  const item = entry(scope, run), prior = item.state.observedRun;
+  if (value.id !== run || value === prior || prior && Date.parse(value.updated_at) < Date.parse(prior.updated_at)) return;
+  update(item, { observedRun: value });
+}
 export function beginFollowup(scope: object, run: string, text: string, kind: FollowupKind, uuid: () => string): { key: string; signature: string } | null {
   const item = entry(scope, run);
   if (item.state.sending || !text.trim()) return null;

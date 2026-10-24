@@ -36,7 +36,7 @@ import { useSession } from "../../lib/session";
 import { useResource } from "../../lib/useResource";
 import { usePagedBoard } from "../../lib/usePagedBoard";
 import { errorMessage } from "../../lib/security";
-import { activityLabel, completionLabel, laneDescriptions, laneNames } from "../../lib/board";
+import { activityLabel, cardDestination, completionLabel, laneDescriptions, laneNames } from "../../lib/board";
 import { relativeTime } from "../../lib/format";
 import { quickDraft, repositoryDefault } from "../../lib/evidence";
 import { draftLabel, draftRequests } from "../../lib/brainstorm";
@@ -183,7 +183,7 @@ export default function BoardScreen() {
       setLane("all");
       Keyboard.dismiss();
       void board.refresh();
-      router.push({ pathname: "/card/[id]", params: { id: card.id } });
+      router.push(cardDestination(card));
     } catch (failure) {
       setError(errorMessage(failure));
       void board.refresh();
@@ -461,7 +461,7 @@ export default function BoardScreen() {
             accessibilityRole="button"
             accessibilityLabel={`${card.title}. ${laneNames[card.lane]}`}
             onPress={() =>
-              router.push({ pathname: "/card/[id]", params: { id: card.id } })
+              router.push(cardDestination(card))
             }
             style={({ pressed }) => [s.card, { gap: 12 }, pressed && s.pressed]}
           >

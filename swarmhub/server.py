@@ -205,9 +205,9 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path in {"/fonts/InterVariable.woff2", "/fonts/OFL.txt"}:
                 content_type = "font/woff2" if path.endswith(".woff2") else "text/plain; charset=utf-8"
                 return self._reply(200, Path(__file__).with_name("static").joinpath(path.lstrip("/")).read_bytes(), content_type)
-            if method == "GET" and path in {"/", "/index.html", "/style.css", "/app.js", "/markdown.js", "/manifest.webmanifest", "/sw.js", "/icon.svg"}:
+            if method == "GET" and path in {"/", "/index.html", "/style.css", "/app.js", "/markdown.js", "/conversation.js", "/manifest.webmanifest", "/sw.js", "/icon.svg"}:
                 name = path.lstrip("/") or "index.html"
-                content_type = {"index.html": "text/html; charset=utf-8", "style.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "markdown.js": "text/javascript; charset=utf-8",
+                content_type = {"index.html": "text/html; charset=utf-8", "style.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "markdown.js": "text/javascript; charset=utf-8", "conversation.js": "text/javascript; charset=utf-8",
                                 "manifest.webmanifest": "application/manifest+json", "sw.js": "text/javascript; charset=utf-8", "icon.svg": "image/svg+xml"}[name]
                 return self._reply(200, Path(__file__).with_name("static").joinpath(name).read_bytes(), content_type)
             role, worker = self._identity()

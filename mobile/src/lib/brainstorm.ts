@@ -125,6 +125,7 @@ export function retainDraftMutation(scope: object, id: string, value: DraftMutat
 }
 export function editDraftMessage(scope: object, id: string, revision: number, text: string, answers: Record<string, string | string[]>, followLatest = false) {
   const local = draftEdits(scope, id); local.message = { revision: local.message?.revision ?? revision, text, answers, ...(followLatest || local.message?.followLatest ? { followLatest: true } : {}) };
+  notifyDraftEdits(scope, id);
 }
 /** A next message typed during a round is unsubmitted; an uncertain request stays pinned separately. */
 export function draftMessageRevision(local: DraftEdits, latest: number): number { return local.message?.followLatest ? latest : local.message?.revision ?? latest; }

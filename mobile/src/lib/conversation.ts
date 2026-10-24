@@ -1,4 +1,10 @@
-import type { Job, Message, RunDetail } from "./types";
+import type { Job, Message, Run, RunDetail } from "./types";
+
+export function runDestination(run: Pick<Run, "id" | "kind" | "brainstorm_id">, details = false) {
+  return run.kind === "brainstorm" && run.brainstorm_id && !details
+    ? { pathname: "/brainstorm/[id]" as const, params: { id: run.brainstorm_id } }
+    : { pathname: "/run/[id]" as const, params: { id: run.id, ...(details ? { view: "details" } : {}) } };
+}
 
 export function conversationMessages(run: RunDetail): Message[] {
   const messages = [...run.messages];

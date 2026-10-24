@@ -155,10 +155,12 @@ test("Retry round is revision-bound, has no fake human text, and reuses unknown 
 test("native reply UI keeps status in-thread, system details collapsed, and retry capability authoritative", () => {
   const read = path => fs.readFileSync(new URL(path, import.meta.url), "utf8");
   const screen = read("../src/app/brainstorm/[id].tsx"), status = read("../src/components/BrainstormActivity.tsx");
-  assert.ok(screen.indexOf("<BrainstormReplyActivity") > screen.indexOf("draft.messages.slice"));
-  assert.ok(screen.indexOf("<BrainstormReplyActivity") < screen.indexOf("<BrainstormAnswers"));
+  assert.equal((screen.match(/<BrainstormReplyActivity/g) ?? []).length, 1);
+  assert.match(screen, /<BrainstormReplyActivity activity=\{activity\} compact/);
+  assert.match(screen, /section="composer"/); assert.match(screen, /section="questions"/);
   assert.match(screen, /draft.retry\?\.available === true/); assert.match(screen, /mutate\("retry"\)/);
-  assert.match(screen, /KeyboardAvoidingView/); assert.match(screen, /Math.max\(insets.bottom/); assert.match(screen, /keyboardShouldPersistTaps="handled"/);
+  const feed = read("../src/components/ConversationFeed.tsx");
+  assert.match(feed, /KeyboardAvoidingView/); assert.match(feed, /edges=\{\["bottom"\]\}/); assert.match(feed, /keyboardShouldPersistTaps="handled"/);
   assert.match(status, /accessibilityLiveRegion="polite"/); assert.match(status, /useState\(false\)/);
   assert.doesNotMatch(status, /Markdown|Animated|setInterval|ActivityIndicator/);
 });

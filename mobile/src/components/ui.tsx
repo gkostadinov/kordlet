@@ -14,6 +14,7 @@ import Svg, { Circle, Path, Rect } from "react-native-svg";
 import { router } from "expo-router";
 import { humanStatus, relativeTime } from "../lib/format";
 import type { Run } from "../lib/types";
+import { runDestination } from "../lib/conversation";
 
 const decorativeSvg =
   Platform.OS === "web"
@@ -387,7 +388,7 @@ export function RunCard({
       accessibilityRole="button"
       accessibilityLabel={`${run.idea}. ${run.kind === "session_history" ? "Imported history, unverified" : humanStatus(run.status)}`}
       onPress={() =>
-        router.push({ pathname: "/run/[id]", params: { id: run.id } })
+        router.push(runDestination(run))
       }
       style={({ pressed }) => [s.runCard, pressed && s.pressed]}
     >
@@ -403,7 +404,7 @@ export function RunCard({
       <View style={s.spread}>
         <Pill status={run.kind === "session_history" ? "idle" : run.status} label={run.kind === "session_history" ? "Imported history · unverified" : undefined} />
         <Text style={s.tiny}>
-          {run.kind === "session_history" ? "Session questions" : `${run.brain_harness === "claude" ? "Claude" : "Codex"} brain`}
+          {run.kind === "session_history" ? "Session questions" : run.kind === "brainstorm" ? "Brainstorming conversation" : `${run.brain_harness === "claude" ? "Claude" : "Codex"} brain`}
         </Text>
       </View>
     </Pressable>

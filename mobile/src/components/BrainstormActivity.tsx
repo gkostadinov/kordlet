@@ -6,12 +6,12 @@ import { brainstormSystemNotice } from "../lib/brainstormActivity";
 import { Button, colors, Icon, s } from "./ui";
 
 /** Static status avoids pulsing/typing animation, including with reduced motion. */
-export function BrainstormReplyActivity({ activity }: { activity: Activity | null }) {
+export function BrainstormReplyActivity({ activity, compact = false }: { activity: Activity | null; compact?: boolean }) {
   if (!activity) return null;
-  return <View accessibilityLiveRegion="polite" role="status" style={[s.card, { gap: 8, backgroundColor: colors.accentSoft }]}>
-    <Text style={s.label}>MAIN BRAIN</Text>
+  return <View accessibilityLiveRegion="polite" role="status" style={compact ? { gap: 3 } : [s.card, { gap: 8, backgroundColor: colors.accentSoft }]}>
+    {!compact && <Text style={s.label}>MAIN BRAIN</Text>}
     <View style={s.row}><Icon name="spark" size={18} color={colors.accent} /><Text style={[s.body, { flex: 1, fontWeight: "600" }]}>{activity.title}</Text></View>
-    <Text style={s.bodyMuted}>{activity.detail}</Text>
+    {!compact && <Text style={s.bodyMuted}>{activity.detail}</Text>}
     {activity.connectionInterrupted && <Text style={s.tiny}>Connection interrupted · showing the latest known state.</Text>}
   </View>;
 }

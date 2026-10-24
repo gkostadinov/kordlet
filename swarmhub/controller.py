@@ -811,7 +811,7 @@ class Controller(Management):
                              **({"git": previous["data"]["git"]} if previous.get("data", {}).get("git") else {})}})
                 self.store.put("jobs", job)
                 run = self.store.get("runs", job["run_id"])
-                if run.get("kind") == "brainstorm":
+                if run.get("kind") == "brainstorm" and job["stage"] == "brainstorm":
                     from .brainstorm import get_brainstorms
                     get_brainstorms(self).failure(run, job)
                     self.store.event("job.lease_expired", {"job_id": job["id"], "worker_id": expired_worker}, run["id"])
@@ -1258,7 +1258,7 @@ class Controller(Management):
                 from .ci_recovery import hold
                 hold(self, run, reason, resume_job=job)
                 return
-        if run.get("kind") == "brainstorm":
+        if run.get("kind") == "brainstorm" and job["stage"] == "brainstorm":
             from .brainstorm import get_brainstorms
             get_brainstorms(self).complete(run, job)
             return
@@ -1522,6 +1522,20 @@ class Controller(Management):
         workflow["implementation_started"] = any(item["stage"] == "implement" and item.get("attempt", 0) for item in jobs)
         try:
             policy = self._recovery_policy(self.project(run["project"]))
+            if (job.get("stage") == "plan" and not run.get("base_commit")
+                    and job.get("result", {}).get("error") == "invalid_plan"
+                    and job.get("result", {}).get("data", {}).get("failure", {}).get("category") == "plan"):
+                git = job["result"]["data"].get("git", {})
+                if (isinstance(git, dict) and not git.get("bundle")
+                        and isinstance(git.get("base_commit"), str) and re.fullmatch(r"[a-f0-9]{40}", git["base_commit"])
+                        and git.get("head") == git["base_commit"]):
+                    # A malformed plan does not erase its independently
+                    # validated unchanged read-only source receipt. Pin that
+                    # base before constructing the bounded replan checkpoint.
+                    self._validate_git(job, job["result"])
+                    run["base_commit"] = git["base_commit"]
+                    workflow["base_commit"] = git["base_commit"]
+                    self.store.put("runs", run)
             points = self._recovery_points(run, job, jobs) if not job.get("evidence_only") else []
             workspace = job.get("dispatch_workspace") or ({} if job.get("evidence_only") else self._workspace(job, run))
             by_id = {item["id"]: item for item in jobs}
@@ -1723,7 +1737,14 @@ class Controller(Management):
             self.store.put("runs", run)
 
     def _failure(self, run: dict, job: dict):
-        if run.get("kind") == "brainstorm":
+        if job.get("brainstorm_followup_id"):
+            failure = job.get("result", {}).get("data", {}).get("failure", {})
+            if failure.get("category") in {"authentication", "quota", "model", "network", "sandbox", "runtime"} and job["attempt"] < job["max_attempts"]:
+                self._retry(run, job, "harness_unavailable", preserve_harness=True)
+            else:
+                self._answer_message(run, job, "Could not answer: " + job["result"]["summary"], "failed")
+            return
+        if run.get("kind") == "brainstorm" and job["stage"] == "brainstorm":
             from .brainstorm import get_brainstorms
             get_brainstorms(self).failure(run, job)
             return
@@ -2147,6 +2168,9 @@ class Controller(Management):
             if not isinstance(data, dict) or len(json.dumps(data, allow_nan=False)) > 12000:
                 raise ValueError("Progress event too large")
             self.store.event("worker." + kind, {**redact(data), "job_id": job["id"], "worker_id": worker_id}, job["run_id"])
+            if kind == "session.started" and job.get("brainstorm_followup_id") and not job.get("provider_started_at"):
+                job["provider_started_at"] = now()
+                self.store.put("jobs", job)
             if kind == "session.started" and job["stage"] != "answer":
                 if job["stage"] == "brainstorm" and not job.get("provider_started_at"):
                     job["provider_started_at"] = now()
@@ -2272,6 +2296,10 @@ class Controller(Management):
 
     def _answer_message(self, run: dict, job: dict, text: str, status: str, *, source="agent") -> dict:
         """One durable reply per question/job, including terminal errors."""
+        if job.get("brainstorm_followup_id"):
+            from .brainstorm import get_brainstorms
+            from .brainstorm_followups import finish
+            return finish(get_brainstorms(self), run, job, text, status, source=source)
         if not job.get("request_message_id"):
             prior = [m for m in self.store.all("messages", run["id"]) if m["role"] == "user"
                      and m.get("created_at", "") <= job["created_at"]]
@@ -2292,6 +2320,12 @@ class Controller(Management):
 
     def _recorded_answer(self, run: dict, job: dict, dispatch: dict) -> str:
         """Render known evidence without pretending a model answered the question."""
+        if job.get("brainstorm_followup_id"):
+            from .brainstorm import get_brainstorms
+            from .brainstorm_followups import status_text
+            manager = get_brainstorms(self)
+            return ("An agent answer is unavailable: " + dispatch["message"] +
+                    "\n\nController-recorded task results:\n" + status_text(manager, manager._raw(job["brainstorm_followup_id"])))[:12000]
         from .question_evidence import current_jobs, status_text
         lines = ["An agent answer is unavailable: " + dispatch["message"],
                  ("No additional agent was started." if job.get("attempt") else "No agent was started for this question.") +
