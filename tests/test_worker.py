@@ -340,7 +340,7 @@ class WorkerTests(unittest.TestCase):
             c = dict(memory.config, controller=endpoint)
             worker = Worker(c)
             run = controller.submit({"project": "demo", "idea": "Add independent alpha and beta files", "idempotency_key": "http-test"})
-            def harness(harness, settings, prompt, cwd, stage, *args):
+            def harness(harness, settings, prompt, cwd, stage, *args, **kwargs):  # _run_job adds steering=
                 if stage == "plan":
                     return {"ok": True, "summary": json.dumps({"summary": "Two parallel changes", "tasks": [
                         {"id": "a", "title": "Alpha", "prompt": "create alpha file", "harness": "codex", "depends_on": []},
