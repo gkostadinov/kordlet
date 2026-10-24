@@ -234,11 +234,17 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Name one of your permitted projects")
                 scoped(body["project"])
             return self._reply(200, live.ask(c, body))
+        markdown = query.get("format", [""])[0] == "md"
+        download = {"Content-Disposition": 'attachment; filename="kordlet-' + re.sub(r"[^A-Za-z0-9_.-]", "", route[1])[:80] + '.md"'} if len(route) > 1 else {}
         if method == "GET" and len(route) == 3 and route[0] == "jobs" and route[2] == "transcript":
             owned("jobs", route[1])
+            if markdown:
+                return self._reply(200, live.transcript_markdown(c, job_id=route[1]).encode(), "text/markdown; charset=utf-8", download)
             return self._reply(200, live.job_transcript(c, route[1], number("after"), number("limit") or 500))
         if method == "GET" and len(route) == 3 and route[0] == "runs" and route[2] == "transcript":
             owned("runs", route[1])
+            if markdown:
+                return self._reply(200, live.transcript_markdown(c, run_id=route[1]).encode(), "text/markdown; charset=utf-8", download)
             return self._reply(200, live.run_transcript(c, route[1], number("after"), number("limit") or 500))
         if method == "POST" and len(route) == 3 and route[0] == "jobs" and route[2] == "steer":
             owned("jobs", route[1], "runs:message")

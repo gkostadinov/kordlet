@@ -117,6 +117,7 @@ separate thread.
 | `GET /api/v1/live` | `{server_time, workers: [LiveWorker], active: [ActiveJob], recent: [ActiveJob]}` |
 | `GET /api/v1/jobs/<id>/transcript?after=SEQ&limit=500` | `{job: ActiveJob, entries: [Entry], next_after}` |
 | `GET /api/v1/runs/<id>/transcript?after=SEQ&limit=500` | `{entries: [Entry], next_after}` |
+| `GET /api/v1/jobs/<id>/transcript?format=md`, `GET /api/v1/runs/<id>/transcript?format=md` | Markdown export (download) of a job, or of a whole task with its conversation |
 | `GET /api/v1/stream?events_after=N&transcript_after=M` | Server-sent events, see below |
 | `POST /api/v1/jobs/<id>/steer` | `{text, mode, idempotency_key}` → `{steer, job}` |
 | `POST /api/v1/ask` | `{text, project?, idempotency_key?}` → see "Asking the hub" |

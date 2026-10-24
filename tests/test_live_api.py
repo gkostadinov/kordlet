@@ -120,6 +120,16 @@ class LiveControllerTests(unittest.TestCase):
         self.assertNotIn(result["run_id"], [run["id"] for run in self.c.snapshot()["runs"]])
         self.assertEqual(self.c.claim("alpha", lane="interactive")["job"]["id"], answer["id"])
 
+    def test_markdown_export(self):
+        job = self.running_job()
+        self.post(job, [{"id": "t1", "kind": "tool", "ts": time.time(), "tool": {"name": "Bash", "title": "npm test", "input": "{}"}, "status": "ok", "output": "3 passed"},
+                        {"id": "m1", "kind": "message", "ts": time.time(), "text": "All green."}])
+        text = live.transcript_markdown(self.c, run_id=job["run_id"])
+        self.assertIn("# Add CSV export", text)
+        self.assertIn("**Bash** npm test", text)
+        self.assertIn("3 passed", text)
+        self.assertIn("All green.", live.transcript_markdown(self.c, job_id=job["id"]))
+
     def test_live_payload(self):
         job = self.running_job()
         payload = live.live(self.c)

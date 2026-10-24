@@ -517,5 +517,58 @@ def live_activity(c, job, limit=8) -> list[str]:
     return lines[-limit:]
 
 
+def _fence(text) -> list[str]:
+    return ["", "~~~~", str(text).replace("~~~~", "~~~"), "~~~~"]
+
+
+def _entry_markdown(entry) -> list[str]:
+    kind, tool = entry.get("kind"), entry.get("tool") or {}
+    when = datetime.fromtimestamp(entry["ts"]).strftime("%H:%M:%S") if isinstance(entry.get("ts"), (int, float)) else ""
+    if kind == "tool":
+        lines = [f"- `{when}` **{tool.get('name', 'tool')}** {tool.get('title') or ''} — {entry.get('status', '')}".rstrip(" —")]
+        if tool.get("input"):
+            lines += ["  <details><summary>input</summary>", *_fence(tool["input"]), "  </details>"]
+        if entry.get("output"):
+            lines += ["  <details><summary>output</summary>", *_fence(entry["output"]), "  </details>"]
+        return lines
+    if kind == "command":
+        return [f"- `{when}` **command** `{tool.get('title') or entry.get('text') or ''}` — exit {entry.get('exit_code', '?')}", *_fence(entry.get("output", ""))]
+    if kind == "todo":
+        return [f"- `{when}` **plan**", *("  - [" + ("x" if item.get("done") else " ") + "] " + str(item.get("text")) for item in entry.get("items", []))]
+    label = {"message": "Agent", "reasoning": "Thinking", "user": "You", "system": "System", "result": "Result", "error": "Error"}.get(kind, kind)
+    return [f"**{label}** `{when}`" + (f" ({entry['status']})" if kind == "user" and entry.get("status") else ""), "", str(entry.get("text") or ""), ""]
+
+
+def transcript_markdown(c, *, job_id=None, run_id=None) -> str:
+    """A readable export of a job's or a whole task's transcript."""
+    with c.lock, c.store.transaction():
+        if job_id:
+            job = c.store.get("jobs", job_id)
+            if not job:
+                raise KeyError("Unknown job")
+            jobs, run = [job], c.store.get("runs", job["run_id"]) or {}
+        else:
+            run = c.store.get("runs", run_id)
+            if not run:
+                raise KeyError("Unknown run")
+            jobs = sorted(c.store.all("jobs", run_id), key=lambda j: j.get("started_at") or j.get("created_at") or "")
+        lines = ["# " + _headline(run, _card(c, run.get("card_id"))), "",
+                 f"Run `{run.get('id')}` · project `{run.get('project')}` · status {run.get('status')}", ""]
+        if not job_id:
+            lines += ["## Conversation", ""]
+            for msg in c.store.all("messages", run["id"]):
+                lines += [f"**{'You' if msg['role'] == 'user' else 'Kordlet'}** `{msg.get('created_at', '')[:19]}`", "", msg.get("text", ""), ""]
+        for job in jobs:
+            entries = c.store.transcript(job_id=job["id"], limit=1000)
+            if not entries and not job_id:
+                continue
+            where = " · ".join(x for x in (_harness(job.get("harness")) if job.get("harness") else "trusted commands", job.get("machine"), job.get("status")) if x)
+            lines += [f"## {job.get('title') or job['stage'].title()} ({job['stage']})", "", where, ""]
+            for entry in entries:
+                lines += _entry_markdown(entry)
+            lines.append("")
+        return "\n".join(lines)
+
+
 def fingerprint(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
