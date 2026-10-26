@@ -189,35 +189,156 @@ export function stageSteps(card, run = null) {
   return steps;
 }
 
-// ---------------------------------------------------------------- needs you
-/** Items that wait on the owner: failures, blocks, manual approvals, brainstorm questions. */
+// ---------------------------------------------------------------- attention
+// Every state that needs the owner carries its own fix. The controller sends
+// `attention = {level, title, explanation, detail?, actions:[...]}` on cards and drafts; when an
+// older controller omits it, an equivalent block is derived here from retry/recovery/transitions.
+// Action shape: {id, label, primary?, danger?, confirm?, method?, path?, body?, client?}
+
+const RECOVERY_EXPLANATION = {
+  authority_required: 'The agent stopped because it needed a permission or shared lock it could not get (for example a lock left behind on a machine). Nothing was lost: retrying runs the stage again from its last checkpoint.',
+  recovery_configuration_or_checkpoint_invalid: 'Automatic recovery could not find a valid checkpoint or configuration to resume from, so Kordlet stopped instead of guessing. Retry runs the stage again; if it fails the same way, check the project and machine setup.',
+  login_required: 'The agent CLI on the worker is signed out. Sign it in on that machine, then retry.',
+  harness_unavailable: 'No machine with the required agent is available right now. Bring a worker online (Machines), then retry.',
+  worker_lost: 'The machine running this stage stopped responding. Retry runs the stage again on an available machine.',
+  budget_exhausted: 'Automatic retries used up their budget without success, so Kordlet needs you to decide what happens next.',
+};
+const RECOVERY_DEFAULT = 'Kordlet stopped retrying this stage automatically and needs you to decide what happens next.';
+
+function cardActions(card, { retryLabel = true } = {}) {
+  const actions = [];
+  const id = encodeURIComponent(card.id);
+  if (card.retry?.available && card.retry.job_id && card.run_id) {
+    actions.push({ id: 'retry', label: retryLabel ? 'Retry ' + stageLabel(card.retry.stage || card.lane) : 'Retry', primary: true,
+      method: 'POST', path: '/runs/' + encodeURIComponent(card.run_id) + '/retry', body: { job_id: card.retry.job_id } });
+  }
+  if (card.recovery?.next_action === 'repair' && card.recovery.job_id && card.run_id) {
+    actions.push({ id: 'repair', label: 'Repair in Implement', primary: !actions.length, method: 'POST', path: '/runs/' + encodeURIComponent(card.run_id) + '/repair', body: { job_id: card.recovery.job_id } });
+  }
+  if (card.recovery?.next_action === 'settings') actions.push({ id: 'machines', label: 'Open Machines', client: 'open-machines', primary: !actions.length });
+  if (card.run_id) actions.push({ id: 'agents', label: 'See what happened', client: 'open-agents' });
+  if ((card.available_transitions || []).includes('plan') && card.run_id) {
+    actions.push({ id: 'restart', label: 'Restart from Plan', method: 'POST', path: '/cards/' + id + '/move', body: { lane: 'plan' },
+      confirm: 'Start a new run from Plan? The current run stops and stays in the task history.', primary: !actions.some((a) => a.primary) });
+  }
+  if (!card.read_only && card.lane !== 'done') actions.push({ id: 'edit', label: 'Edit task…', client: 'edit-task' });
+  actions.push({ id: 'delete', label: isExternal(card) || isHistory(card) ? 'Hide' : 'Delete task', client: 'delete-task', danger: true });
+  return actions;
+}
+
+/** Attention for a card (server-provided or derived), or null when nothing waits on the owner. */
+export function cardAttention(card) {
+  if (!card || card.deleted_at) return null;
+  if (card.attention && typeof card.attention === 'object') return normalizeAttention(card.attention);
+  if (isExternal(card) || isHistory(card)) return null;
+  // A controller that sends `attention: null` has judged failures and approvals itself; only
+  // informational next steps (restore, manual hand-off, blocked Done) are added client-side then.
+  const serverJudged = Object.prototype.hasOwnProperty.call(card, 'attention');
+  const id = encodeURIComponent(card.id);
+  const approval = (card.pending_approvals || [])[0];
+  if (approval && card.run_id && !serverJudged) {
+    const path = '/runs/' + encodeURIComponent(card.run_id) + '/approvals/' + encodeURIComponent(approval.id);
+    return { level: 'warning', title: 'Approve the ' + approval.environment + ' deploy',
+      explanation: 'The verified commit ' + String(approval.head || '').slice(0, 8) + ' is ready for ' + approval.environment + '. Nothing deploys there until you approve.',
+      actions: [{ id: 'approve', label: 'Approve', primary: true, method: 'POST', path, body: { decision: 'approve' } },
+        { id: 'decline', label: 'Decline', method: 'POST', path, body: { decision: 'reject' } }] };
+  }
+  if (card.status === 'completed') return null;
+  if (card.restore_paused) {
+    return { level: 'info', title: 'Restored and paused', explanation: 'This task came back from Trash with automatic work off. Restart it with a new Plan when you are ready.',
+      actions: [{ id: 'restart', label: 'Restart with a new Plan', primary: true, method: 'POST', path: '/cards/' + id + '/move', body: { lane: 'plan' } },
+        { id: 'edit', label: 'Edit task…', client: 'edit-task' }, { id: 'delete', label: 'Delete task', client: 'delete-task', danger: true }] };
+  }
+  const recovery = card.recovery?.status === 'needs_owner' ? card.recovery : card.ci_recovery?.status === 'needs_owner' ? card.ci_recovery : null;
+  if (recovery && !serverJudged) {
+    const stage = stageLabel(recovery.stage || card.lane);
+    return { level: card.status === 'failed' ? 'error' : 'warning', title: (card.ci_recovery === recovery ? 'CI repair' : stage) + ' stopped and needs you',
+      explanation: RECOVERY_EXPLANATION[recovery.reason_code] || RECOVERY_DEFAULT,
+      detail: [recovery.summary, recovery.reason_code ? 'Reason: ' + recovery.reason_code : '', recovery.last_failure_category ? 'Category: ' + recovery.last_failure_category : '',
+        Number.isInteger(recovery.attempt) && recovery.limit ? 'Automatic attempts: ' + recovery.attempt + ' of ' + recovery.limit : ''].filter(Boolean).join('\n'),
+      actions: cardActions(card) };
+  }
+  if (card.status === 'failed' && !serverJudged) {
+    return { level: 'error', title: laneLabel(card.lane) + ' failed', explanation: card.summary ? firstSentence(card.summary, 240) : 'The stage failed.',
+      detail: card.summary || '', actions: cardActions(card) };
+  }
+  if (card.status === 'blocked' && !serverJudged) {
+    return { level: 'warning', title: 'Stopped in ' + laneLabel(card.lane), explanation: card.dependency_blocked_reason || (card.summary ? firstSentence(card.summary, 240) : 'Work stopped and needs a decision.'),
+      detail: card.summary || '', actions: cardActions(card) };
+  }
+  if (card.status === 'verified' && card.transition_blocked?.done) {
+    return { level: 'warning', title: 'Verified, but Done is blocked', explanation: card.transition_blocked.done,
+      actions: [{ id: 'agents', label: 'See the evidence', client: 'open-evidence', primary: true }, { id: 'edit', label: 'Edit task…', client: 'edit-task' }] };
+  }
+  if (card.status === 'waiting_dependencies') {
+    return { level: 'info', title: 'Waiting for a prerequisite', explanation: card.dependency_blocked_reason || 'This task starts after the tasks it depends on are verified.',
+      actions: [{ id: 'dependency', label: 'Open prerequisite', client: 'open-dependency', primary: true }, { id: 'edit', label: 'Edit task…', client: 'edit-task' },
+        { id: 'delete', label: 'Delete task', client: 'delete-task', danger: true }] };
+  }
+  const next = primaryTransition(card);
+  if (next && STAGE_DONE[card.status] && !card.autopilot) {
+    return { level: 'info', title: 'Ready for ' + laneLabel(next), explanation: 'This task is in Manual mode, so it waits for you after each stage.',
+      actions: [{ id: 'next', label: transitionLabel(next, card), primary: true, method: 'POST', path: '/cards/' + id + '/move', body: { lane: next } },
+        { id: 'agents', label: 'Review the work', client: 'open-agents' }] };
+  }
+  return null;
+}
+
+/** Attention for a brainstorm draft (server-provided or derived). */
+export function draftAttention(draft) {
+  if (!draft || draft.deleted_at) return null;
+  if (draft.attention && typeof draft.attention === 'object') return normalizeAttention(draft.attention);
+  const id = encodeURIComponent(draft.id);
+  const tasks = draft.plan?.tasks?.length ?? draft.task_count ?? 0;
+  if (draft.status === 'blocked' || draft.status === 'failed' || draft.failure) {
+    const actions = [];
+    if (draft.retry?.available) actions.push({ id: 'retry', label: 'Retry the reply', primary: true, method: 'POST', path: '/brainstorms/' + id + '/retry', body: { revision: draft.revision } });
+    else if (draft.retry === undefined) actions.push({ id: 'open', label: 'Open to retry', primary: true, client: 'open' });   // thin board projection
+    actions.push({ id: 'reply', label: 'Send a new message', client: 'focus-composer', primary: !actions.length });
+    actions.push({ id: 'delete', label: 'Delete brainstorm', client: 'delete-brainstorm', danger: true });
+    return { level: 'error', title: 'The lead agent’s reply did not finish',
+      explanation: 'There is no new plan from that round. Retry runs the same round again, or send a new message to continue the discussion.' + (tasks ? ' The last saved plan (' + tasks + ' tasks) is unchanged.' : ''),
+      detail: [draft.failure?.summary, draft.failure?.reason_code ? 'Reason: ' + draft.failure.reason_code : '', draft.commit_blocked_reason].filter(Boolean).join('\n'), actions };
+  }
+  if (draft.status === 'needs_answers') {
+    const open = (draft.questions || []).filter((q) => q.required && (draft.answers || {})[q.id] === undefined).length;
+    return { level: 'warning', title: 'The lead agent has questions',
+      explanation: open ? 'Answer ' + open + ' required question' + (open === 1 ? '' : 's') + ' so it can finish the plan.' : (draft.commit_blocked_reason || 'Answer the clarification questions so it can finish the plan.'),
+      actions: [{ id: 'answer', label: 'Answer questions', primary: true, client: 'scroll-questions' }, { id: 'reply', label: 'Reply instead', client: 'focus-composer' }] };
+  }
+  if (draft.can_commit || draft.status === 'ready') {
+    return { level: 'info', title: 'Plan ready to add', explanation: (tasks ? tasks + ' task' + (tasks === 1 ? '' : 's') + '. ' : '') + 'Review the plan, then add it to To do. Nothing starts until you do.',
+      actions: [{ id: 'commit', label: tasks ? 'Add ' + tasks + ' task' + (tasks === 1 ? '' : 's') + ' to To do' : 'Add to To do', primary: true, method: 'POST', path: '/brainstorms/' + id + '/commit', body: { revision: draft.revision } },
+        { id: 'edit-plan', label: 'Edit plan', client: 'edit-plan' }] };
+  }
+  if (draft.status === 'needs_plan') {
+    return { level: 'warning', title: 'No plan yet', explanation: draft.commit_blocked_reason || 'Ask the lead agent for a plan, or write one yourself.',
+      actions: [{ id: 'reply', label: 'Ask for a plan', primary: true, client: 'focus-composer' }, { id: 'edit-plan', label: 'Edit plan', client: 'edit-plan' }] };
+  }
+  return null;
+}
+
+function normalizeAttention(value) {
+  const actions = Array.isArray(value.actions) ? value.actions.filter((action) => action && action.label && (action.path || action.client)) : [];
+  return { level: ['error', 'warning', 'info'].includes(value.level) ? value.level : 'warning', title: String(value.title || 'Needs your attention'),
+    explanation: String(value.explanation || ''), detail: value.detail ? String(value.detail) : '', job_id: value.job_id || null, actions };
+}
+
+export const attentionTone = (attention) => ({ error: 'failed', warning: 'attention', info: 'running' }[attention?.level] || 'attention');
+
+/** Items that wait on the owner, each with its attention block. */
 export function needsYou(cards, drafts = []) {
   const items = [];
   for (const card of cards) {
-    if (card.deleted_at || isExternal(card) || isHistory(card)) continue;
-    for (const approval of card.pending_approvals || []) {
-      items.push({ card, tone: 'attention', title: 'Approve ' + human(approval.environment) + ' deploy', reason: 'Deploy ' + String(approval.head || '').slice(0, 8) + ' to ' + approval.environment + '?', approval });
-    }
-    if (card.status === 'completed') continue;
-    const state = cardState(card);
-    const primary = primaryTransition(card);
-    if (card.restore_paused) { items.push({ card, tone: 'attention', title: 'Restored paused', reason: 'Restart it with a new Plan when ready.', transition: 'plan' }); continue; }
-    if (card.recovery?.status === 'needs_owner') {
-      items.push({ card, tone: 'attention', title: stageLabel(card.recovery.stage || card.lane) + ' needs you', reason: card.recovery.summary || card.summary, retry: card.retry?.available ? card.retry : null });
-      continue;
-    }
-    if (card.ci_recovery?.status === 'needs_owner') { items.push({ card, tone: 'attention', title: 'CI needs attention', reason: card.ci_recovery.summary }); continue; }
-    if (card.status === 'failed') { items.push({ card, tone: 'failed', title: laneLabel(card.lane) + ' failed', reason: card.summary, retry: card.retry?.available ? card.retry : null }); continue; }
-    if (card.status === 'blocked') { items.push({ card, tone: 'attention', title: 'Blocked in ' + laneLabel(card.lane), reason: card.summary || card.dependency_blocked_reason, retry: card.retry?.available ? card.retry : null }); continue; }
-    if (card.status === 'verified' && card.transition_blocked?.done) { items.push({ card, tone: 'attention', title: 'Ready, but Done is blocked', reason: card.transition_blocked.done }); continue; }
-    if (state.tone === 'attention' && primary) items.push({ card, tone: 'attention', title: state.label, reason: card.summary, transition: primary });
+    const attention = cardAttention(card);
+    if (attention && (attention.level !== 'info' || attention.actions.some((a) => a.primary && a.path))) items.push({ card, attention, tone: attentionTone(attention) });
   }
   for (const draft of drafts) {
-    if (draft.status === 'needs_answers') items.push({ draft, tone: 'attention', title: 'Brainstorm has questions', reason: draft.commit_blocked_reason || 'Answer the clarification questions to continue.' });
-    else if (draft.status === 'ready' || draft.can_commit) items.push({ draft, tone: 'attention', title: 'Plan ready to add', reason: (draft.task_count ? draft.task_count + ' tasks · ' : '') + 'Review the plan and add it to To do.' });
-    else if (draft.status === 'blocked' || draft.status === 'failed') items.push({ draft, tone: 'failed', title: 'Brainstorm needs attention', reason: draft.commit_blocked_reason || 'The planning round did not finish.' });
+    const attention = draftAttention(draft);
+    if (attention && (attention.level !== 'info' || attention.actions.some((a) => a.primary))) items.push({ draft, attention, tone: attentionTone(attention) });
   }
-  return items;
+  const rank = { error: 0, warning: 1, info: 2 };
+  return items.sort((a, b) => rank[a.attention.level] - rank[b.attention.level]);
 }
 
 // ---------------------------------------------------------------- activity lines

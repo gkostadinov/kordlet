@@ -61,6 +61,11 @@ export const projectName = (id) => state.projects.find((p) => p.id === id)?.name
 export const inProject = (item) => !state.project || item.project === state.project;
 export function visibleCards() { return [...state.cards.values()].filter(inProject); }
 export function visibleDrafts() { return state.brainstorms.filter(inProject); }
+/** Drafts for "needs you": the full record (with server attention) when loaded, else the thin board projection. */
+export function attentionDrafts() {
+  return visibleDrafts().map((draft) => state.drafts.get(draft.id)?.data || draft).filter((draft) => !draft.deleted_at);
+}
+const ATTENTION_DRAFT = new Set(['blocked', 'failed', 'needs_answers', 'ready', 'needs_plan']);
 export const workerMachine = (workerId) =>
   state.live.workers.find((w) => w.id === workerId)?.machine || state.nodes.list.find((n) => n.id === workerId)?.machine
   || state.snapshot.workers.find((w) => w.id === workerId)?.machine || workerId || '';
@@ -115,6 +120,13 @@ export function loadBoard() {
       state.cards = cards;
       state.brainstorms = data.brainstorms || [];
       state.boardLoaded = true; state.boardError = null;
+      // The board's draft projection is thin; fetch full drafts that need the owner so their attention
+      // (explanation + actions) comes from the controller.
+      for (const draft of state.brainstorms) {
+        if (!ATTENTION_DRAFT.has(draft.status) && !draft.can_commit) continue;
+        const known = state.drafts.get(draft.id)?.data;
+        if (!known || known.revision !== draft.revision || known.status !== draft.status) loadDraft(draft.id);
+      }
     } catch (error) {
       state.boardError = error;
     } finally { boardPromise = null; }
@@ -207,6 +219,7 @@ export async function loadDraft(id) {
   catch (error) { record.error = error; }
   state.drafts.set(id, record);
   emit('brainstorm:' + id, record);
+  emit('needs');
   return record;
 }
 export function putDraft(draft) {
@@ -215,6 +228,7 @@ export function putDraft(draft) {
   record.data = draft; record.error = null;
   state.drafts.set(draft.id, record);
   emit('brainstorm:' + draft.id, record);
+  emit('needs');
 }
 
 export async function loadNodes() {

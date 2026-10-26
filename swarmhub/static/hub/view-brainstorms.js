@@ -1,12 +1,16 @@
-// Brainstorms: list of drafts and one draft's conversation, clarification questions,
-// editable plan and the explicit "Add N tasks to To do" commit.
+// Brainstorms: list of drafts and one draft as a chat (opens at the latest message) with its plan
+// beside it. A sticky "next step" bar above the reply box always carries the action that moves
+// the draft forward (answer, retry, add to To do), so a problem is never shown without its fix.
 
-import { h, icon, pill, chip, markdown, emptyState, loadingState, errorState, renderIfChanged, ago, toast, spinner, elapsed, harnessLabel, autoGrow, fmtClock, toggleSwitch } from './ui.js';
+import { h, icon, pill, chip, markdown, emptyState, loadingState, errorState, renderIfChanged, ago, toast, spinner, elapsed,
+  harnessLabel, autoGrow, fmtClock, toggleSwitch, withMenu, openMenu, fill } from './ui.js';
 import { get } from './api.js';
 import { state, on, loadDraft, watchDraft, projectName, workerMachine, putDraft } from './store.js';
-import { draftState, cardState } from './model.js';
-import { brainstormMessage, brainstormUpdate, brainstormCommit, brainstormRetry } from './actions.js';
+import { draftState, cardState, draftAttention } from './model.js';
+import { brainstormMessage, brainstormUpdate } from './actions.js';
 import { openComposerDialog } from './composer.js';
+import { renderAttention } from './attention.js';
+import { draftMenuItems } from './menus.js';
 
 const answerDrafts = new Map();   // draftId → {questionId: value}   (memory only)
 const planDrafts = new Map();     // draftId → editable plan copy
@@ -29,32 +33,40 @@ function answerLabel(question, value) {
 export function mount(root, route, { setTitle }) {
   const cleanups = [];
   let currentId = route.parts[1] || null;
+  let pendingDo = route.params.get('do');
   const list = h('nav', { class: 'bs-list', 'aria-label': 'Brainstorms' });
   const detail = h('div', { class: 'bs-detail' });
-  root.append(h('div', { class: 'page bs-page' + (currentId ? ' has-detail' : '') }, list, detail));
-  let offDraft = null, unwatch = null, convoCleanups = [];
+  const page = h('div', { class: 'page bs-page' + (currentId ? ' has-detail' : '') }, list, detail);
+  root.append(page);
+  let offDraft = null, unwatch = null;
+  let parts = null;   // per-draft DOM, built once per selection
 
+  // ---------------------------------------------------------------- list
   function renderList() {
     const drafts = (listCache?.drafts || []).filter((draft) => !state.project || draft.project === state.project)
       .map((draft) => state.drafts.get(draft.id)?.data || draft)
+      .filter((draft) => !draft.deleted_at)
       .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
-    const sig = JSON.stringify([currentId, drafts.map((d) => [d.id, d.status, d.updated_at]), !!listCache, listCache?.error?.message]);
+    const sig = JSON.stringify([currentId, drafts.map((d) => [d.id, d.status, d.updated_at, d.title]), !!listCache, listCache?.error?.message]);
     renderIfChanged(list, sig, () => [
       h('div', { class: 'bs-list-head' }, h('h2', { text: 'Brainstorms' }), h('button', { class: 'btn primary sm', type: 'button', on: { click: () => openComposerDialog('brainstorm') } }, icon('plus'), h('span', { text: 'New' }))),
       !listCache ? loadingState('Loading brainstorms…') : listCache.error && !drafts.length ? errorState(listCache.error, () => loadList().then(renderList))
         : !drafts.length ? emptyState('No brainstorms yet', 'Shape an idea with the lead agent before any work starts.')
           : h('ul', { class: 'bs-items' }, drafts.map((draft) => {
             const status = draftState(draft);
-            return h('li', null, h('a', { class: 'bs-item' + (draft.id === currentId ? ' active' : ''), href: '#/brainstorms/' + encodeURIComponent(draft.id), data: { navItem: '' } },
-              h('span', { class: 'bs-item-title', text: draft.title }),
-              h('span', { class: 'bs-item-meta' }, pill(status.tone, status.label), h('span', { class: 'muted small', text: projectName(draft.project) }), ago(draft.updated_at, 'ago small'))));
+            const item = h('li', { class: 'bs-item' + (draft.id === currentId ? ' active' : '') });
+            fill(item, 
+              h('a', { class: 'bs-item-title stretched', href: '#/brainstorms/' + encodeURIComponent(draft.id), data: { navItem: '' }, text: draft.title }),
+              h('span', { class: 'bs-item-meta' }, pill(status.tone, status.label), h('span', { class: 'muted small', text: projectName(draft.project) }), ago(draft.updated_at, 'ago small')),
+              withMenu(item, () => draftMenuItems(draft)));
+            return item;
           }))]);
   }
 
   function select(id) {
     currentId = id;
-    root.firstElementChild.classList.toggle('has-detail', !!id);
-    offDraft?.(); unwatch?.(); for (const off of convoCleanups.splice(0)) off();
+    page.classList.toggle('has-detail', !!id);
+    offDraft?.(); unwatch?.(); parts?.destroy(); parts = null;
     if (!id) {
       setTitle('Brainstorms');
       detail.replaceChildren(emptyState('Pick a brainstorm', 'Or start a new one — the lead agent asks clarifying questions and proposes an editable plan.',
@@ -63,7 +75,7 @@ export function mount(root, route, { setTitle }) {
       return;
     }
     const record = state.drafts.get(id);
-    detail.replaceChildren(record?.data ? h('div') : loadingState('Loading brainstorm…'));
+    detail.replaceChildren(loadingState('Loading brainstorm…'));
     offDraft = on('brainstorm:' + id, () => renderDetail());
     loadDraft(id).then((rec) => { if (rec.data) unwatch = watchDraft(id, rec.data.brain_run_id); });
     if (record?.data) renderDetail();
@@ -71,59 +83,148 @@ export function mount(root, route, { setTitle }) {
   }
 
   // ---------------------------------------------------------------- detail
+  /** The detail skeleton is built once per draft so the reply box, scroll position and edits survive refreshes. */
+  function buildParts(draft) {
+    const head = h('header', { class: 'bs-head' });
+    const scroll = h('div', { class: 'bs-scroll', tabIndex: 0, role: 'log', 'aria-label': 'Brainstorm conversation', 'aria-live': 'polite' });
+    const messages = h('div', { class: 'bs-messages' });
+    const questions = h('div', { class: 'bs-questions' });
+    const created = h('div');
+    scroll.append(h('div', { class: 'bs-scroll-inner' }, messages, questions, created));
+    const jump = h('button', { class: 'jump-pill', type: 'button', hidden: true }, icon('arrowDown'), h('span', { text: 'Back to latest' }));
+    const next = h('div', { class: 'bs-next' });
+    const input = h('textarea', { class: 'chat-input', rows: 1, maxlength: 12000, value: messageDrafts.get(draft.id) || '', 'aria-label': 'Reply to the lead agent' });
+    const send = h('button', { class: 'btn primary', type: 'submit' }, icon('send'), h('span', { class: 'sr-only', text: 'Send' }));
+    const composer = h('form', { class: 'chat-form bs-composer' }, h('div', { class: 'chat-row' }, input, send));
+    const chat = h('section', { class: 'bs-chat', 'aria-label': 'Conversation' }, h('div', { class: 'feed-wrap' }, scroll, jump), next, composer);
+    const plan = h('aside', { class: 'bs-plan', 'aria-label': 'Plan' });
+    const tabs = h('div', { class: 'tabs bs-tabs', role: 'tablist' });
+    const body = h('div', { class: 'bs-body', data: { tab: 'chat' } }, chat, plan);
+    for (const [id, label] of [['chat', 'Conversation'], ['plan', 'Plan']]) {
+      const tab = h('button', { class: 'tab-btn' + (id === 'chat' ? ' active' : ''), type: 'button', role: 'tab', data: { tab: id }, text: label });
+      tab.addEventListener('click', () => showTab(id));
+      tabs.append(tab);
+    }
+    function showTab(id) {
+      body.dataset.tab = id;
+      for (const tab of tabs.children) tab.classList.toggle('active', tab.dataset.tab === id);
+      if (id === 'chat' && following) requestAnimationFrame(() => { scroll.scrollTop = scroll.scrollHeight; });
+    }
+    let following = true;
+    scroll.addEventListener('scroll', () => {
+      following = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80;
+      jump.hidden = following;
+    }, { passive: true });
+    jump.addEventListener('click', () => { following = true; scroll.scrollTop = scroll.scrollHeight; jump.hidden = true; });
+    autoGrow(input, 200);
+    input.addEventListener('input', () => messageDrafts.set(draft.id, input.value));
+    const submit = async () => {
+      const current = state.drafts.get(draft.id)?.data || draft;
+      const text = input.value.trim();
+      if (!text || send.disabled) return;
+      send.disabled = true;
+      try { await brainstormMessage(current, { text }); messageDrafts.delete(draft.id); input.value = ''; input.dispatchEvent(new Event('input')); following = true; }
+      catch (error) { conflict(error); }
+      finally { send.disabled = false; }
+    };
+    composer.addEventListener('submit', (event) => { event.preventDefault(); submit(); });
+    input.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); submit(); } });
+    detail.replaceChildren(head, tabs, body);
+    return {
+      draftId: draft.id, head, scroll, messages, questions, created, next, input, send, plan, showTab,
+      get following() { return following; }, set following(value) { following = value; },
+      destroy() {},
+    };
+  }
+
+  /** Local versions of the attention actions that this page can do in place. */
+  function clientActions() {
+    return {
+      'scroll-questions': () => {
+        parts.showTab('chat');
+        const folded = parts.questions.querySelector('details.answered-questions');
+        if (folded) folded.open = true;
+        const target = parts.questions.querySelector('.questions') || parts.questions;
+        target.scrollIntoView({ block: 'start', behavior: 'smooth' });
+        setTimeout(() => target.querySelector('input:not(:disabled), textarea:not(:disabled)')?.focus({ preventScroll: true }), 300);
+      },
+      'edit-plan': () => {
+        const draft = state.drafts.get(currentId)?.data;
+        if (!draft?.plan) { parts.showTab('chat'); parts.input.focus(); toast('There is no plan yet — ask the lead agent for one.', 'warn'); return; }
+        if (!planDrafts.has(draft.id)) planDrafts.set(draft.id, structuredClone(draft.plan));
+        parts.showTab('plan');
+        parts.plan.dataset.sig = '';
+        renderPlan(draft);
+        parts.plan.querySelector('textarea, input')?.focus();
+      },
+      'focus-composer': () => { parts.showTab('chat'); parts.input.focus(); },
+    };
+  }
+
   function renderDetail() {
     const record = state.drafts.get(currentId);
     if (!record) return;
-    if (record.error && !record.data) { detail.replaceChildren(errorState(record.error, () => loadDraft(currentId))); return; }
+    if (record.error && !record.data) { parts = null; detail.replaceChildren(errorState(record.error, () => loadDraft(currentId))); return; }
     const draft = record.data;
     if (!draft) return;
+    if (!parts || parts.draftId !== draft.id) parts = buildParts(draft);
     setTitle(draft.title, [{ label: 'Brainstorms', href: '#/brainstorms' }, { label: projectName(draft.project) }]);
-    const sig = JSON.stringify([draft.revision, draft.status, draft.active_job, draft.retry, draft.updated_at, (draft.created_cards || []).map((id) => state.cards.get(id)?.status)]);
-    if (detail.dataset.sig === sig) return;
-    detail.dataset.sig = sig;
-    for (const off of convoCleanups.splice(0)) off();
-    const status = draftState(draft);
     const committed = draft.status === 'committed';
     const thinking = draft.status === 'thinking' || ['queued', 'running'].includes(draft.active_job?.status);
+    const attention = draftAttention(draft);
+    const ctx = { draft, client: clientActions() };
 
-    // Header
-    const actions = h('div', { class: 'task-actions' });
-    if (draft.retry?.available) actions.append(h('button', { class: 'btn', type: 'button', on: { click: async (event) => {
-      event.currentTarget.disabled = true;
-      try { await brainstormRetry(draft); toast('Retrying the planning round.', 'success'); } catch (error) { conflict(error); }
-    } } }, icon('refresh'), h('span', { text: 'Retry reply' })));
-    const taskCount = draft.plan?.tasks?.length || 0;
-    if (!committed) {
-      const commit = h('button', { class: 'btn primary', type: 'button', disabled: !draft.can_commit, title: draft.can_commit ? null : draft.commit_blocked_reason || null },
-        icon('plus'), h('span', { text: taskCount ? 'Add ' + taskCount + ' task' + (taskCount === 1 ? '' : 's') + ' to To do' : 'Add to To do' }));
-      commit.addEventListener('click', async () => {
-        commit.disabled = true;
-        try {
-          const result = await brainstormCommit(draft);
-          toast('Added ' + (result.created_cards?.length || taskCount) + ' tasks to To do' + (draft.autopilot ? ' — Auto pickup is on.' : '. Move them to Plan when ready.'), 'success');
-        } catch (error) { conflict(error); commit.disabled = false; }
-      });
-      actions.append(commit);
-    }
-    const head = h('header', { class: 'bs-head' },
-      h('a', { class: 'link-btn bs-back', href: '#/brainstorms' }, icon('left'), h('span', { text: 'All brainstorms' })),
-      h('div', { class: 'task-head-row' },
-        h('div', { class: 'task-meta' }, pill(status.tone, status.label), chip(projectName(draft.project), 'project'), chip('Lead: ' + harnessLabel(draft.brain_harness), 'harness'),
-          draft.target_branch ? chip(draft.target_branch, 'mono') : null),
-        actions),
-      !draft.can_commit && !committed && draft.commit_blocked_reason ? h('p', { class: 'muted small', text: draft.commit_blocked_reason }) : null);
+    // Header: status + a labelled Actions menu (Rename, the attention actions, Delete).
+    const status = draftState(draft);
+    renderIfChanged(parts.head, JSON.stringify([draft.title, draft.status, draft.revision, draft.brain_harness, draft.target_branch]), () => {
+      const actions = h('button', { class: 'btn actions-btn', type: 'button', 'aria-haspopup': 'menu' }, h('span', { text: 'Actions' }), icon('down'));
+      actions.addEventListener('click', () => openMenu(actions, draftMenuItems(state.drafts.get(currentId)?.data || draft, { onOpenPage: true, client: clientActions() })));
+      return [h('a', { class: 'link-btn bs-back', href: '#/brainstorms' }, icon('left'), h('span', { text: 'All brainstorms' })),
+        h('div', { class: 'task-head-row' },
+          h('div', { class: 'task-meta' }, pill(status.tone, status.label), chip(projectName(draft.project), 'project'), chip('Lead: ' + harnessLabel(draft.brain_harness), 'harness'),
+            draft.target_branch ? chip(draft.target_branch, 'mono') : null),
+          h('div', { class: 'task-actions' }, actions))];
+    });
 
-    // Conversation
-    const messages = h('div', { class: 'bs-messages' });
+    // Conversation (messages + open questions), anchored to the latest content.
+    const top = parts.scroll.scrollTop;
+    const following = parts.following;
+    const msgSig = JSON.stringify([draft.messages?.length, draft.messages?.at(-1)?.id, thinking, draft.active_job, draft.failure?.job_id]);
+    renderIfChanged(parts.messages, msgSig, () => conversation(draft, thinking));
+    const qSig = JSON.stringify([draft.revision, draft.questions, committed, thinking]);
+    // Open questions sit at the end of the chat; once all are answered they fold away (still editable),
+    // and while the lead agent is replying they are hidden so its reply stays the latest thing.
+    renderIfChanged(parts.questions, qSig, () => {
+      if (committed || thinking || !draft.questions?.length) return null;
+      const open = draft.questions.some((q) => q.required && (draft.answers || {})[q.id] === undefined);
+      if (open) return questionsForm(draft, false);
+      return h('details', { class: 'answered-questions' }, h('summary', { text: 'Your answers to ' + draft.questions.length + ' clarification question' + (draft.questions.length === 1 ? '' : 's') + ' · change' }), questionsForm(draft, false));
+    });
+    renderIfChanged(parts.created, JSON.stringify([committed, (draft.created_cards || []).map((id) => state.cards.get(id)?.status)]), () => committed ? createdSection(draft) : null);
+    if (following) requestAnimationFrame(() => { parts.scroll.scrollTop = parts.scroll.scrollHeight; });
+    else parts.scroll.scrollTop = top;
+
+    // Next step: the attention block (with its actions) sits right above the reply box.
+    renderIfChanged(parts.next, JSON.stringify([attention, draft.revision]), () => attention ? renderAttention(attention, ctx, { variant: 'bar' }) : null);
+    parts.next.hidden = !attention;
+    parts.input.disabled = thinking;
+    parts.input.placeholder = committed ? 'Ask about the created tasks (read-only)…' : thinking ? 'The lead agent is replying…' : 'Reply to the lead agent, or ask for changes to the plan…';
+
+    renderPlan(draft);
+    if (pendingDo) { const todo = pendingDo; pendingDo = null; requestAnimationFrame(() => clientActions()[todo]?.()); history.replaceState(null, '', '#/brainstorms/' + encodeURIComponent(draft.id)); }
+  }
+
+  function conversation(draft, thinking) {
+    const nodes = [];
     const questionsById = new Map((draft.questions || []).map((q) => [q.id, q]));
     for (const message of draft.messages || []) {
       if (message.role === 'user') {
         const answers = Object.entries(message.answers || {});
-        messages.append(h('div', { class: 'msg user' }, h('div', { class: 'msg-meta' }, h('span', { class: 'msg-who', text: 'You' }), h('time', { class: 'msg-time', text: fmtClock(message.created_at) })),
+        nodes.push(h('div', { class: 'msg user' }, h('div', { class: 'msg-meta' }, h('span', { class: 'msg-who', text: 'You' }), h('time', { class: 'msg-time', text: fmtClock(message.created_at) })),
           message.text ? h('div', { class: 'msg-text', text: message.text }) : null,
           answers.length ? h('ul', { class: 'answer-list' }, answers.map(([qid, value]) => h('li', null, h('span', { class: 'muted', text: (questionsById.get(qid)?.prompt || qid) + ' ' }), h('strong', { text: answerLabel(questionsById.get(qid), value) })))) : null));
       } else {
-        messages.append(h('div', { class: 'msg assistant' + (message.role === 'system' ? ' notice' : '') },
+        nodes.push(h('div', { class: 'msg assistant' + (message.role === 'system' ? ' notice' : '') },
           h('div', { class: 'msg-meta' }, h('span', { class: 'msg-who', text: message.role === 'system' ? 'Kordlet' : harnessLabel(draft.brain_harness) }),
             message.worker_id ? h('span', { class: 'msg-source', text: workerMachine(message.worker_id) }) : null, h('time', { class: 'msg-time', text: fmtClock(message.created_at) })),
           markdown(message.text || '')));
@@ -131,22 +232,13 @@ export function mount(root, route, { setTitle }) {
     }
     if (thinking) {
       const job = draft.active_job || {};
-      messages.append(h('div', { class: 'msg assistant thinking' }, h('div', { class: 'thinking-line' }, spinner('Thinking'),
+      nodes.push(h('div', { class: 'msg assistant thinking' }, h('div', { class: 'thinking-line' }, spinner('Thinking'),
         h('span', { text: job.status === 'running' ? (job.provider_started_at ? 'Thinking' : 'Starting') + '… (' + harnessLabel(job.harness || draft.brain_harness) + (job.machine || job.worker_id ? ' on ' + (job.machine || workerMachine(job.worker_id)) : '') + ')' : 'Waiting for a worker…' }),
         job.started_at ? elapsed(job.started_at, null, 'elapsed mono small') : null,
         job.attempt > 1 ? h('span', { class: 'muted small', text: 'attempt ' + job.attempt + ' of ' + job.max_attempts }) : null)));
     }
-    if (draft.failure) messages.append(h('div', { class: 'banner failed' }, icon('alert'), h('div', { class: 'banner-text', text: draft.failure.summary })));
-
-    const sections = [head, h('section', { class: 'bs-section' }, messages)];
-    if (!committed && draft.questions?.length) sections.push(questionsForm(draft, thinking));
-    if (draft.plan) sections.push(planSection(draft, thinking || committed));
-    if (!committed) sections.push(settingsSection(draft, thinking));
-    if (committed) sections.push(createdSection(draft));
-    sections.push(composer(draft, thinking));
-    const scroll = detail.scrollTop;
-    detail.replaceChildren(...sections.filter(Boolean));
-    detail.scrollTop = scroll;
+    if (!nodes.length) nodes.push(emptyState('No messages yet'));
+    return nodes;
   }
 
   function conflict(error) {
@@ -176,10 +268,12 @@ export function mount(root, route, { setTitle }) {
           return h('label', { class: 'choice' }, input, h('span', { class: 'choice-text' }, h('strong', { text: option.label }), option.description ? h('span', { class: 'muted small', text: option.description }) : null));
         }));
       }
-      return h('div', { class: 'question' }, h('p', { class: 'question-prompt' }, question.prompt, question.required ? h('span', { class: 'req', title: 'Required', text: ' *' }) : null), control);
+      const answered = (draft.answers || {})[question.id] !== undefined;
+      return h('div', { class: 'question' + (answered ? ' answered' : '') }, h('p', { class: 'question-prompt' }, question.prompt, question.required ? h('span', { class: 'req', title: 'Required', text: ' *' }) : null,
+        answered ? h('span', { class: 'chip xs success', text: 'Answered' }) : null), control);
     });
     const send = h('button', { class: 'btn primary', type: 'submit', disabled: busy, text: 'Send answers' });
-    const form = h('form', { class: 'bs-section questions' }, h('h2', { text: 'Questions' }), fields, h('div', { class: 'form-actions' }, send));
+    const form = h('form', { class: 'questions', id: 'bs-questions' }, h('h2', { text: 'Questions from the lead agent' }), fields, h('div', { class: 'form-actions' }, send));
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       const answers = {};
@@ -190,10 +284,23 @@ export function mount(root, route, { setTitle }) {
       }
       if (!Object.keys(answers).length) { toast('Change at least one answer first.', 'warn'); return; }
       send.disabled = true;
-      try { await brainstormMessage(draft, { text: '', answers }); answerDrafts.delete(draft.id); toast('Answers sent. The lead agent is updating the plan.', 'success'); }
+      try { await brainstormMessage(state.drafts.get(draft.id)?.data || draft, { text: '', answers }); answerDrafts.delete(draft.id); parts.following = true; toast('Answers sent. The lead agent is updating the plan.', 'success'); }
       catch (error) { conflict(error); send.disabled = false; }
     });
     return form;
+  }
+
+  // ---------------------------------------------------------------- plan column
+  function renderPlan(draft) {
+    const editing = planDrafts.has(draft.id);
+    if (editing && parts.plan.dataset.sig === 'editing:' + draft.id) return;   // keep the editor (and focus) while typing
+    const committed = draft.status === 'committed';
+    const thinking = draft.status === 'thinking' || ['queued', 'running'].includes(draft.active_job?.status);
+    const sig = editing ? 'editing:' + draft.id : JSON.stringify([draft.plan, draft.revision, draft.autopilot, draft.ci_autofix, committed, thinking]);
+    renderIfChanged(parts.plan, sig, () => [
+      draft.plan ? planSection(draft, thinking || committed) : h('section', { class: 'bs-section' }, h('h2', { text: 'Plan' }),
+        h('p', { class: 'muted', text: thinking ? 'The lead agent is drafting a plan.' : 'No plan yet. Answer the questions or ask the lead agent for one.' })),
+      committed ? null : settingsSection(draft, thinking)]);
   }
 
   function planSection(draft, readOnly) {
@@ -203,7 +310,7 @@ export function mount(root, route, { setTitle }) {
     const head = h('div', { class: 'section-head' }, h('h2', { text: 'Plan' }), h('span', { class: 'count', text: String(plan.tasks.length) }), h('span', { class: 'spacer' }));
     section.append(head);
     if (!editing) {
-      if (!readOnly) head.append(h('button', { class: 'btn sm', type: 'button', on: { click: () => { planDrafts.set(draft.id, structuredClone(draft.plan)); detail.dataset.sig = ''; renderDetail(); } } }, icon('file'), h('span', { text: 'Edit plan' })));
+      if (!readOnly) head.append(h('button', { class: 'btn sm', type: 'button', on: { click: () => clientActions()['edit-plan']() } }, icon('file'), h('span', { text: 'Edit plan' })));
       if (plan.summary) section.append(markdown(plan.summary));
       const titles = new Map(plan.tasks.map((task) => [task.id, task.title]));
       section.append(h('ol', { class: 'plan-tasks' }, plan.tasks.map((task) => h('li', { class: 'plan-task' },
@@ -213,7 +320,6 @@ export function mount(root, route, { setTitle }) {
           task.acceptance_criteria?.length ? h('ul', { class: 'criteria' }, task.acceptance_criteria.map((item) => h('li', { text: item }))) : null)))));
       return section;
     }
-    // Editor: summary, tasks (title, instructions, criteria, dependencies); validated by the server.
     const summary = h('textarea', { class: 'input', rows: 3, value: plan.summary || '', 'aria-label': 'Plan summary', maxlength: 2000 });
     summary.addEventListener('input', () => { plan.summary = summary.value; });
     section.append(h('label', { class: 'field' }, h('span', { class: 'field-label', text: 'Summary' }), summary));
@@ -242,7 +348,7 @@ export function mount(root, route, { setTitle }) {
           h('label', { class: 'field' }, h('span', { class: 'field-label', text: 'Acceptance criteria (one per line)' }), criteria),
           plan.tasks.length > 1 ? h('div', { class: 'field' }, h('span', { class: 'field-label', text: 'Depends on' }), deps) : null);
       }));
-      autoGrowAll(tasksBox);
+      for (const area of tasksBox.querySelectorAll('textarea')) autoGrow(area, 400);
     };
     renderTasks();
     const add = h('button', { class: 'btn sm', type: 'button', disabled: plan.tasks.length >= 12, on: { click: () => {
@@ -254,19 +360,21 @@ export function mount(root, route, { setTitle }) {
       if (plan.tasks.some((task) => !task.title.trim() || !task.prompt.trim())) { toast('Every task needs a title and instructions.', 'warn'); return; }
       save.disabled = true;
       try {
-        await brainstormUpdate(draft, { plan: { summary: plan.summary || '', tasks: plan.tasks.map((task) => ({ id: task.id, title: task.title.trim(), prompt: task.prompt.trim(), depends_on: task.depends_on || [], acceptance_criteria: task.acceptance_criteria || [] })) } });
+        await brainstormUpdate(state.drafts.get(draft.id)?.data || draft, { plan: { summary: plan.summary || '', tasks: plan.tasks.map((task) => ({ id: task.id, title: task.title.trim(), prompt: task.prompt.trim(), depends_on: task.depends_on || [], acceptance_criteria: task.acceptance_criteria || [] })) } });
         planDrafts.delete(draft.id);
+        parts.plan.dataset.sig = '';
         toast('Plan saved.', 'success');
+        renderDetail();
       } catch (error) { conflict(error); save.disabled = false; }
     });
-    section.append(tasksBox, h('div', { class: 'form-actions' }, add, h('span', { class: 'spacer' }),
-      h('button', { class: 'btn ghost sm', type: 'button', text: 'Discard edits', on: { click: () => { planDrafts.delete(draft.id); detail.dataset.sig = ''; renderDetail(); } } }), save));
+    const discard = h('button', { class: 'btn ghost sm', type: 'button', text: 'Discard edits', on: { click: () => { planDrafts.delete(draft.id); parts.plan.dataset.sig = ''; renderDetail(); } } });
+    section.append(tasksBox, h('div', { class: 'form-actions sticky-actions' }, add, h('span', { class: 'spacer' }), discard, save));
     return section;
   }
 
   function settingsSection(draft, busy) {
     const save = (fields, label) => async () => {
-      try { await brainstormUpdate(draft, fields); toast(label, 'success'); return true; } catch (error) { conflict(error); return false; }
+      try { await brainstormUpdate(state.drafts.get(draft.id)?.data || draft, fields); toast(label, 'success'); return true; } catch (error) { conflict(error); return false; }
     };
     return h('section', { class: 'bs-section settings-row' },
       h('div', { class: 'setting' }, h('div', null, h('strong', { text: 'After adding' }), h('p', { class: 'muted small', text: draft.autopilot ? 'Auto: eligible cards start when a worker is free.' : 'Manual: cards wait in To do until you move them to Plan.' })),
@@ -281,35 +389,20 @@ export function mount(root, route, { setTitle }) {
       h('ul', { class: 'rows' }, cards.map((card) => { const status = cardState(card); return h('li', null, h('a', { class: 'row link-row', href: '#/task/' + encodeURIComponent(card.id) }, pill(status.tone, status.label), h('span', { class: 'row-main', text: card.title }))); })));
   }
 
-  function composer(draft, busy) {
-    const committed = draft.status === 'committed';
-    const input = h('textarea', { class: 'chat-input', rows: 1, maxlength: 12000, value: messageDrafts.get(draft.id) || '', 'aria-label': 'Message',
-      placeholder: committed ? 'Ask about the created tasks (read-only)…' : busy ? 'Wait for the current reply…' : 'Reply to the lead agent, or ask for changes to the plan…', disabled: busy });
-    const send = h('button', { class: 'btn primary', type: 'submit', disabled: busy }, icon('send'), h('span', { class: 'sr-only', text: 'Send' }));
-    const form = h('form', { class: 'chat-form bs-composer' }, h('div', { class: 'chat-row' }, input, send));
-    autoGrow(input, 200);
-    input.addEventListener('input', () => messageDrafts.set(draft.id, input.value));
-    const submit = async () => {
-      const text = input.value.trim();
-      if (!text) return;
-      send.disabled = true;
-      try { await brainstormMessage(draft, { text }); messageDrafts.delete(draft.id); input.value = ''; }
-      catch (error) { conflict(error); send.disabled = false; }
-    };
-    form.addEventListener('submit', (event) => { event.preventDefault(); submit(); });
-    input.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); submit(); } });
-    return form;
-  }
-
-  cleanups.push(on('board', () => { if (listCache) renderList(); }));
+  cleanups.push(on('board', () => { if (listCache) renderList(); }), on('drafts', () => loadList().then(renderList)),
+    on('projects', () => { list.dataset.sig = ''; renderList(); if (parts) { parts.head.dataset.sig = ''; renderDetail(); } }));
   loadList().then(renderList);
   renderList();
   select(currentId);
 
   return {
-    update(next) { const id = next.parts[1] || null; if (id !== currentId) select(id); else renderList(); return true; },
-    destroy() { for (const off of cleanups) off(); offDraft?.(); unwatch?.(); for (const off of convoCleanups) off(); },
+    update(next) {
+      const id = next.parts[1] || null;
+      if (next.params.get('do')) pendingDo = next.params.get('do');
+      if (id !== currentId) select(id);
+      else { renderList(); if (pendingDo) renderDetail(); }
+      return true;
+    },
+    destroy() { for (const off of cleanups) off(); offDraft?.(); unwatch?.(); },
   };
 }
-
-function autoGrowAll(root) { for (const area of root.querySelectorAll('textarea')) autoGrow(area, 400); }

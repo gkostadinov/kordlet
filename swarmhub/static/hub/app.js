@@ -1,10 +1,11 @@
 // Mission control entry point: auth gate, app shell (sidebar, top bar, mobile tab bar),
 // hash router, keyboard shortcuts and theme.
 
-import { h, icon, startTicker, toast, modKey, isTyping } from './ui.js';
+import { h, icon, startTicker, toast, modKey, isTyping, withMenu, statusDot, fill } from './ui.js';
 import { onAuthExpired, setMock } from './api.js';
-import { state, on, bootstrap, setProject, visibleCards, visibleDrafts, activeJobs, resetState } from './store.js';
-import { needsYou } from './model.js';
+import { state, on, bootstrap, setProject, visibleCards, visibleDrafts, attentionDrafts, activeJobs, resetState } from './store.js';
+import { needsYou, cardState, draftState } from './model.js';
+import { cardMenuItems, draftMenuItems } from './menus.js';
 import { setPaused } from './actions.js';
 import { ensureSignedIn, showSignIn, signOut } from './auth.js';
 import { openPalette } from './palette.js';
@@ -92,6 +93,7 @@ function buildShell() {
     h('label', { class: 'project-switch' }, h('span', { class: 'sr-only', text: 'Project' }), shell.project, icon('down', 'select-chevron')),
     h('button', { class: 'btn primary new-task-side', type: 'button', on: { click: () => openComposerDialog() } }, icon('plus'), h('span', { text: 'New task' }), h('kbd', { text: 'N' })),
     h('nav', { class: 'nav', 'aria-label': 'Views' }, Object.values(nav).map((item) => item.link)),
+    shell.recent = h('div', { class: 'side-section recent', 'aria-label': 'Recently opened' }),
     h('div', { class: 'side-spacer' }),
     h('div', { class: 'side-section' }, h('p', { class: 'side-label', text: 'Settings' }), Object.values(settingsNav).map((item) => item.link)),
     h('div', { class: 'side-foot' }, shell.pause, shell.theme, shell.signout, shell.conn));
@@ -121,9 +123,34 @@ function buildShell() {
 
   on('projects', renderProjects);
   on('board', renderBadges); on('needs', renderBadges); on('live', renderBadges);
+  on('board', renderRecent); on('needs', renderRecent);
   on('snapshot', renderPause);
   on('conn', renderConn);
   renderProjects(); renderBadges(); renderPause(); renderConn(); renderThemeButton();
+}
+
+// ---------------------------------------------------------------- recent items (sidebar)
+const RECENT_KEY = 'kordlet.hub.recent';
+function recentItems() { try { return JSON.parse(localStorage.getItem(RECENT_KEY) || '[]'); } catch { return []; } }
+function rememberRecent(type, id) {
+  const items = [{ type, id }, ...recentItems().filter((item) => !(item.type === type && item.id === id))].slice(0, 6);
+  try { localStorage.setItem(RECENT_KEY, JSON.stringify(items)); } catch { /* ignore */ }
+  renderRecent();
+}
+function renderRecent() {
+  if (!shell.recent) return;
+  const rows = [];
+  for (const item of recentItems()) {
+    const record = item.type === 'task' ? state.cards.get(item.id) : state.drafts.get(item.id)?.data || state.brainstorms.find((draft) => draft.id === item.id);
+    if (!record || record.deleted_at) continue;
+    const tone = item.type === 'task' ? cardState(record).tone : draftState(record).tone;
+    const href = item.type === 'task' ? '#/task/' + encodeURIComponent(item.id) : '#/brainstorms/' + encodeURIComponent(item.id);
+    const row = h('div', { class: 'recent-row' + (location.hash.startsWith(href) ? ' active' : '') });
+    fill(row, statusDot(tone), h('a', { class: 'recent-link stretched', href, title: record.title, text: record.title }),
+      withMenu(row, () => item.type === 'task' ? cardMenuItems(record) : draftMenuItems(record)));
+    rows.push(row);
+  }
+  shell.recent.replaceChildren(...(rows.length ? [h('p', { class: 'side-label', text: 'Recent' }), ...rows] : []));
 }
 
 function sidebarCollapsed() { try { return localStorage.getItem('kordlet.hub.sidebar') === 'collapsed'; } catch { return false; } }
@@ -152,7 +179,7 @@ function setBadge(item, count, tone = '') {
   item.badge.className = 'nav-badge' + (tone ? ' ' + tone : '');
 }
 function renderBadges() {
-  const needs = needsYou(visibleCards(), visibleDrafts()).length;
+  const needs = needsYou(visibleCards(), attentionDrafts()).length;
   const running = activeJobs().length;
   const ideas = visibleDrafts().filter((draft) => ['needs_answers', 'ready'].includes(draft.status)).length;
   setBadge(shell.nav.home, needs, 'attention'); setBadge(shell.tabs.home, needs, 'attention');
@@ -193,6 +220,8 @@ export function setTitle(title, crumbs = []) {
 
 function route() {
   const next = parseRoute();
+  if ((next.name === 'task' || next.name === 'brainstorms') && next.parts[1]) rememberRecent(next.name === 'task' ? 'task' : 'draft', next.parts[1]);
+  else renderRecent();
   for (const [id, item] of Object.entries({ ...shell.nav, ...shell.settingsNav })) item.link.classList.toggle('active', id === next.name || (id === 'projects' && next.name === 'settings' && next.parts[1] !== 'access') || (id === 'access' && next.parts[1] === 'access'));
   for (const [id, item] of Object.entries(shell.tabs)) item.link.classList.toggle('active', id === next.name);
   const module = VIEWS[next.name];

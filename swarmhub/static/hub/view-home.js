@@ -1,13 +1,14 @@
 // Home · mission control: composer, Needs you, Live now, In progress, Recently finished,
 // and a persistent "Ask the hub" thread.
 
-import { h, icon, pill, loadingState, errorState, renderIfChanged, ago, plural, markdown, spinner, uid } from './ui.js';
-import { state, on, visibleCards, visibleDrafts, activeJobs, loadRun, watchRun, projectName } from './store.js';
+import { h, icon, pill, loadingState, errorState, renderIfChanged, ago, plural, markdown, spinner, uid, withMenu, fill } from './ui.js';
+import { state, on, visibleCards, attentionDrafts, activeJobs, loadRun, watchRun, projectName } from './store.js';
 import { needsYou, cardState, isActiveCard, completionText, isExternal, isHistory } from './model.js';
 import { createComposer } from './composer.js';
 import { liveTile, needsRow, stepper, ticker, bindTickers } from './cards.js';
 import { askHub } from './actions.js';
 import { messageView, thinkingBubble } from './chat.js';
+import { cardMenuItems } from './menus.js';
 
 const ASK_KEY = 'kordlet.hub.ask-runs';
 const askLocal = [];   // instant answers that are not stored on a run (memory only)
@@ -120,10 +121,10 @@ export function mount(root, route, { setTitle }) {
   // ---------------------------------------------------------------- sections
   function renderNeeds() {
     if (!state.boardLoaded) { renderIfChanged(needs, 'loading', () => state.boardError ? errorState(state.boardError) : loadingState('Loading your work…')); return; }
-    const items = needsYou(visibleCards(), visibleDrafts());
+    const items = needsYou(visibleCards(), attentionDrafts());
     needsCount.textContent = String(items.length);
     needsCount.className = 'count' + (items.length ? ' attention' : '');
-    const sig = JSON.stringify(items.map((item) => [item.card?.id || item.draft?.id, item.title, item.reason, item.card?.updated_at, item.approval?.id]));
+    const sig = JSON.stringify(items.map((item) => [item.card?.id || item.draft?.id, item.attention, item.card?.updated_at, (item.card || item.draft).title]));
     renderIfChanged(needs, sig, () => items.length ? items.map(needsRow)
       : h('div', { class: 'calm' }, icon('check'), h('span', { text: 'Nothing needs you right now.' })));
   }
@@ -142,10 +143,12 @@ export function mount(root, route, { setTitle }) {
     renderIfChanged(progress, sig, () => cards.length ? cards.slice(0, 12).map((card) => {
       const status = cardState(card);
       const running = (card.active_jobs || []).find((job) => job.status === 'running');
-      return h('a', { class: 'progress-row', href: '#/task/' + encodeURIComponent(card.id), data: { navItem: '' } },
-        h('div', { class: 'progress-main' }, h('span', { class: 'progress-title', text: card.title }),
+      const row = h('div', { class: 'progress-row' });
+      fill(row, 
+        h('div', { class: 'progress-main' }, h('a', { class: 'progress-title stretched', href: '#/task/' + encodeURIComponent(card.id), data: { navItem: '' }, text: card.title }),
           h('span', { class: 'muted small', text: projectName(card.project) }), running ? ticker(running.id) : null),
-        pill(status.tone, status.label), stepper(card, null, { compact: true }));
+        pill(status.tone, status.label), stepper(card, null, { compact: true }), withMenu(row, () => cardMenuItems(card)));
+      return row;
     }) : h('div', { class: 'calm muted' }, h('span', { text: 'No tasks in flight. Start one above.' })));
   }
   function renderFinished() {
@@ -154,9 +157,11 @@ export function mount(root, route, { setTitle }) {
     const sig = JSON.stringify(cards.slice(0, 8).map((card) => [card.id, card.updated_at]));
     renderIfChanged(finished, sig, () => cards.length ? cards.slice(0, 8).map((card) => {
       const status = cardState(card);
-      return h('a', { class: 'finished-row', href: '#/task/' + encodeURIComponent(card.id), data: { navItem: '' } },
-        h('span', { class: 'dot ' + status.tone }), h('span', { class: 'finished-title', text: card.title }),
-        h('span', { class: 'muted small' }, completionText(card), ' · ', ago(card.completion?.completed_at || card.external_reported_at || card.updated_at)));
+      const row = h('div', { class: 'finished-row' });
+      fill(row, h('span', { class: 'dot ' + status.tone }), h('a', { class: 'finished-title stretched', href: '#/task/' + encodeURIComponent(card.id), data: { navItem: '' }, text: card.title }),
+        withMenu(row, () => cardMenuItems(card)),
+        h('span', { class: 'muted small finished-meta' }, completionText(card), ' · ', ago(card.completion?.completed_at || card.external_reported_at || card.updated_at)));
+      return row;
     }) : h('p', { class: 'muted small', text: 'Finished tasks appear here.' }));
   }
   const renderAll = () => { renderNeeds(); renderLive(); renderProgress(); renderFinished(); };

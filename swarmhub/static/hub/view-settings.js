@@ -1,9 +1,11 @@
 // Settings: projects (add / edit with GitHub preview), sign-in & devices, and Trash.
 // Routes: #/settings[/projects[/new|/<id>]] · #/settings/access · #/trash
 
-import { h, icon, chip, pill, emptyState, loadingState, errorState, toast, harnessLabel, fmtDateTime, human } from './ui.js';
+import { h, icon, chip, pill, emptyState, loadingState, errorState, toast, harnessLabel, fmtDateTime, human, withMenu, fill } from './ui.js';
 import { state, on, loadProjects, loadNodes, projectName, loadBoard } from './store.js';
-import { previewProject, saveProject, loadTrash, restoreCard } from './actions.js';
+import { previewProject, saveProject, loadTrash, restoreCard, loadDeletedDrafts, restoreDraft, loadArchivedProjects, restoreProject } from './actions.js';
+import { projectMenuItems } from './menus.js';
+import { confirmDeleteProject } from './dialogs.js';
 import { devicesPanel } from './auth.js';
 import { needsSetup } from './composer.js';
 
@@ -44,14 +46,16 @@ export function mount(root, route, { setTitle }) {
           h('span', { class: 'spacer' }), h('a', { class: 'btn primary sm', href: '#/settings/projects/new' }, icon('plus'), h('span', { text: 'Add project' }))),
         state.projects.length ? h('div', { class: 'project-list' }, state.projects.map((project) => {
           const ready = !needsSetup(project) && project.readiness?.status !== 'error';
-          return h('article', { class: 'panel project' },
+          const panel = h('article', { class: 'panel project' });
+          fill(panel, 
             h('div', { class: 'panel-head' },
               h('div', null, h('h2', { text: project.name || project.id }), h('span', { class: 'muted small mono', text: project.github_repo || project.id })),
               h('span', { class: 'spacer' }),
               pill(ready ? 'success' : 'attention', ready ? 'Ready' : human(project.readiness?.status || 'Needs setup')),
               project.managed ? h('a', { class: 'btn sm', href: '#/settings/projects/' + encodeURIComponent(project.id), text: 'Edit' })
                 : project.catalog || project.history_only ? h('a', { class: 'btn sm', href: '#/settings/projects/new', title: 'History is imported; connect its GitHub repository and checks before starting work', text: 'Connect repository' })
-                  : chip(project.kind === 'fixture' ? 'Operator-managed' : human(project.kind || 'config'), 'muted')),
+                  : chip(project.kind === 'fixture' ? 'Operator-managed' : human(project.kind || 'config'), 'muted'),
+              withMenu(panel, () => projectMenuItems(project), { label: 'Project actions', buttonClass: 'row-menu-btn always' })),
             project.readiness?.message ? h('p', { class: 'muted small', text: project.readiness.message }) : null,
             h('dl', { class: 'kv compact' },
               h('dt', { text: 'Lead' }), h('dd', { text: harnessLabel(project.planner_harness) + ' · ' + (project.allowed_harnesses || []).map(harnessLabel).join(', ') }),
@@ -59,6 +63,7 @@ export function mount(root, route, { setTitle }) {
               project.default_branch ? [h('dt', { text: 'Default branch' }), h('dd', { class: 'mono', text: project.default_branch })] : null,
               project.test_command ? [h('dt', { text: 'Checks' }), h('dd', null, h('pre', { class: 'tx-pre compact', text: project.test_command }))] : null,
               project.selected_workers?.length ? [h('dt', { text: 'Machines' }), h('dd', null, project.selected_workers.map((id) => chip(state.nodes.list.find((n) => n.id === id)?.machine || id, 'chip-machine')))] : null));
+          return panel;
         })) : emptyState('No projects yet', 'Add a GitHub repository to start giving the swarm work.'));
     };
     cleanups.push(on('projects', render), on('nodes', render));
@@ -123,7 +128,9 @@ export function mount(root, route, { setTitle }) {
       field('When a task is done', publication, publicationNote),
       h('div', { class: 'field' }, h('span', { class: 'field-label', text: 'Machines that may work on it' }), workers),
       error,
-      h('div', { class: 'form-actions' }, h('a', { class: 'btn ghost', href: '#/settings/projects', text: 'Cancel' }), h('span', { class: 'spacer' }), save));
+      h('div', { class: 'form-actions' },
+        existing ? h('button', { class: 'btn ghost danger', type: 'button', text: 'Delete project', on: { click: async () => { if (await confirmDeleteProject(existing)) location.hash = '#/settings/projects'; } } }) : null,
+        h('span', { class: 'spacer' }), h('a', { class: 'btn ghost', href: '#/settings/projects', text: 'Cancel' }), save));
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       const payload = { planner_harness: lead.value, test_command: checks.value.trim(), auto_install_dependencies: install.checked,
@@ -148,23 +155,38 @@ export function mount(root, route, { setTitle }) {
   }
 
   // ---------------------------------------------------------------- trash
+  // Trash: deleted tasks, deleted brainstorms and archived projects, each restorable.
   function trash(body) {
     const render = async () => {
       body.replaceChildren(loadingState('Loading Trash…'));
-      try {
-        const value = await loadTrash(state.project || null);
-        const cards = value.cards || [];
-        body.replaceChildren(
-          h('p', { class: 'muted', text: 'Deleted tasks keep their evidence. Restoring leaves Auto off; restart with a new Plan when ready.' }),
-          cards.length ? h('ul', { class: 'rows' }, cards.map((card) => {
-            const restore = h('button', { class: 'btn sm', type: 'button', text: 'Restore' });
-            restore.addEventListener('click', async () => { restore.disabled = true; if (await restoreCard(card)) render(); else restore.disabled = false; });
-            return h('li', { class: 'row' },
-              h('div', { class: 'row-main' }, h('a', { href: '#/task/' + encodeURIComponent(card.id), text: card.title }),
-                h('span', { class: 'muted small', text: [projectName(card.project), 'deleted ' + fmtDateTime(card.deleted_at), card.deletion?.status === 'cancellation_requested' ? 'waiting for agents to stop' : 'evidence kept'].join(' · ') })),
-              restore);
-          })) : emptyState('Trash is empty', state.project ? 'No deleted tasks in ' + projectName(state.project) + '.' : 'No deleted tasks.'));
-      } catch (error) { body.replaceChildren(errorState(error, render)); }
+      const [tasks, drafts, projects] = await Promise.allSettled([loadTrash(state.project || null), loadDeletedDrafts(), loadArchivedProjects()]);
+      const restoreButton = (run, label = 'Restore') => {
+        const button = h('button', { class: 'btn sm', type: 'button', text: label });
+        button.addEventListener('click', async () => { button.disabled = true; if (await run()) render(); else button.disabled = false; });
+        return button;
+      };
+      const section = (title, result, rows, empty) => h('section', { class: 'panel' },
+        h('div', { class: 'panel-head' }, h('h2', { text: title }), result.status === 'fulfilled' ? h('span', { class: 'count', text: String(rows.length) }) : null),
+        result.status === 'rejected' ? h('p', { class: 'muted small', text: result.reason?.notFound ? 'Needs the updated controller.' : result.reason?.message })
+          : rows.length ? h('ul', { class: 'rows' }, rows) : h('p', { class: 'muted small', text: empty }));
+      const cardRows = (tasks.value?.cards || []).map((card) => h('li', { class: 'row' },
+        h('div', { class: 'row-main' }, h('a', { href: '#/task/' + encodeURIComponent(card.id), text: card.title }),
+          h('span', { class: 'muted small', text: [projectName(card.project), 'deleted ' + fmtDateTime(card.deleted_at), card.deletion?.status === 'cancellation_requested' ? 'waiting for agents to stop' : 'evidence kept'].join(' · ') })),
+        restoreButton(() => restoreCard(card))));
+      const draftRows = (drafts.value?.drafts || []).filter((draft) => !state.project || draft.project === state.project).map((draft) => h('li', { class: 'row' },
+        h('div', { class: 'row-main' }, h('strong', { text: draft.title }),
+          h('span', { class: 'muted small', text: [projectName(draft.project), draft.deleted_at ? 'deleted ' + fmtDateTime(draft.deleted_at) : '', (draft.plan?.tasks?.length || 0) + ' planned tasks'].filter(Boolean).join(' · ') })),
+        restoreButton(() => restoreDraft(draft))));
+      const projectRows = (projects.value?.projects || []).map((project) => h('li', { class: 'row' },
+        h('div', { class: 'row-main' }, h('strong', { text: project.name || project.id }),
+          h('span', { class: 'muted small', text: [project.github_repo || project.id, project.archived_at ? 'deleted ' + fmtDateTime(project.archived_at) : ''].filter(Boolean).join(' · ') })),
+        restoreButton(() => restoreProject(project))));
+      body.replaceChildren(
+        h('p', { class: 'muted', text: 'Nothing here is lost. Restored tasks come back paused (Auto off); restart them with a new Plan when ready.' }),
+        h('div', { class: 'stack' },
+          section('Tasks', tasks, cardRows, state.project ? 'No deleted tasks in ' + projectName(state.project) + '.' : 'No deleted tasks.'),
+          section('Brainstorms', drafts, draftRows, 'No deleted brainstorms.'),
+          section('Projects', projects, projectRows, 'No deleted projects.')));
     };
     render();
   }

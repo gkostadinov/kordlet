@@ -3,15 +3,18 @@
 // transcript; Plan, Evidence and Details tabs.
 
 import { h, icon, pill, chip, markdown, elapsed, emptyState, loadingState, errorState, renderIfChanged, openMenu, toggleSwitch,
-  confirmDialog, copyText, firstLine, harnessLabel, fmtDateTime, fmtDuration, autoGrow, stageIcon, epochMs, toast, spinner, short } from './ui.js';
+  copyText, firstLine, harnessLabel, fmtDateTime, fmtDuration, autoGrow, stageIcon, epochMs, toast, spinner, short } from './ui.js';
 import { state, on, loadCard, loadRun, watchRun, jobInfo, projectName, workerMachine } from './store.js';
 import { apiBlob } from './api.js';
 import { cardState, transitionLabel, primaryTransition, laneLabel, stageLabel, jobTone, jobStatusLabel, isExternal, isHistory,
-  TERMINAL_RUN, deploymentChips, completionText } from './model.js';
+  TERMINAL_RUN, deploymentChips, completionText, cardAttention } from './model.js';
 import { stepper } from './cards.js';
 import { createAgentPanel } from './agent.js';
 import { messageView, pendingView } from './chat.js';
-import { moveCard, retryStage, cancelRun, deleteCard, updateCard, sendMessage, steerJob, decideApproval, repairStage } from './actions.js';
+import { moveCard, updateCard, sendMessage, steerJob } from './actions.js';
+import { renderAttention } from './attention.js';
+import { cardMenuItems } from './menus.js';
+import { editTaskDialog, confirmCancelRun } from './dialogs.js';
 
 const TABS = [['chat', 'Chat', 'Activity'], ['agents', 'Agents'], ['plan', 'Plan'], ['evidence', 'Evidence'], ['details', 'Details']];
 const STAGE_ORDER = ['plan', 'implement', 'test', 'review', 'merge', 'deploy', 'answer'];
@@ -103,6 +106,8 @@ export function mount(root, route, { setTitle }) {
     }
     if (replace) syncHash();
     renderTabContent();
+    // Conversations open at the latest message, also after the pane was hidden (phones).
+    if ((id === 'chat' || !mobile()) && following) requestAnimationFrame(() => { feed.scrollTop = feed.scrollHeight; });
   }
   const mobile = () => matchMedia('(max-width: 860px)').matches;
   function syncHash() {
@@ -162,22 +167,17 @@ export function mount(root, route, { setTitle }) {
     const status = card ? cardState(card) : { tone: jobTone(run.status), label: run.status };
     const source = card?.source_context?.branch || run?.source_context?.branch;
     const target = card?.target_branch || run?.target_branch;
-    const sig = JSON.stringify([card?.updated_at, card?.status, card?.lane, card?.autopilot, card?.available_transitions, card?.retry, card?.pending_approvals, card?.deployments,
+    const sig = JSON.stringify([card?.updated_at, card?.status, card?.lane, card?.autopilot, card?.available_transitions, card?.retry, card?.pending_approvals, card?.deployments, card?.attention,
       run?.status, run?.updated_at, run?.approvals, run?.deployments, (run?.jobs || []).map((job) => job.id + job.status), status]);
     if (head.dataset.sig === sig) return;
     head.dataset.sig = sig;
 
+    const attention = card ? cardAttention(card) : null;
     const actions = h('div', { class: 'task-actions' });
-    const allowed = card?.available_transitions || [];
-    const primary = card ? primaryTransition(card) : null;
+    const primary = card && !attention ? primaryTransition(card) : null;
     const active = run && !TERMINAL_RUN.has(run.status);
-    if (card?.retry?.available) {
-      const retry = h('button', { class: 'btn primary', type: 'button' }, icon('refresh'), h('span', { text: 'Retry ' + laneLabel(card.retry.stage || card.lane) }));
-      retry.addEventListener('click', async () => { retry.disabled = true; await retryStage(card); retry.disabled = false; });
-      actions.append(retry);
-    }
     if (primary) {
-      const button = h('button', { class: 'btn ' + (card.retry?.available ? '' : 'primary'), type: 'button', text: transitionLabel(primary, card) });
+      const button = h('button', { class: 'btn primary', type: 'button', text: transitionLabel(primary, card) });
       button.addEventListener('click', async () => { button.disabled = true; await moveCard(card, primary); button.disabled = false; });
       actions.append(button);
     }
@@ -185,24 +185,19 @@ export function mount(root, route, { setTitle }) {
       actions.append(toggleSwitch('Auto', !!card.autopilot, async (next) => !!(await updateCard(card, { autopilot: next })),
         { disabled: card.lane === 'done', title: 'Auto continues through stages when checks pass; Manual waits for you after each stage.' }));
     }
-    const more = h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'More actions', 'aria-haspopup': 'menu' }, icon('more'));
+    const more = h('button', { class: 'btn actions-btn', type: 'button', 'aria-haspopup': 'menu' }, h('span', { text: 'Actions' }), icon('down'));
     more.addEventListener('click', () => {
-      const items = [];
-      for (const lane of allowed) if (lane !== primary) items.push({ label: transitionLabel(lane, card), icon: stageIcon(lane), run: () => moveCard(card, lane) });
-      for (const [lane, reason] of Object.entries(card?.transition_blocked || {})) if (!allowed.includes(lane) && lane !== card.lane && !card.read_only) items.push({ label: transitionLabel(lane, card), icon: stageIcon(lane), disabled: true, title: reason, run: () => {} });
-      if (items.length) items.push('sep');
-      if (card?.recovery?.next_action === 'repair' && card.recovery.job_id) items.push({ label: 'Repair in Implement', icon: 'implement', run: () => repairStage(card.run_id, card.recovery.job_id) });
-      if (active && run) items.push({ label: 'Cancel task', icon: 'stop', tone: 'danger', run: async () => {
-        if (await confirmDialog({ title: 'Cancel this task?', body: 'Queued jobs are cancelled and running agents are asked to stop. Evidence is kept.', confirm: 'Cancel task', cancel: 'Keep running', tone: 'danger' })) cancelRun(run.id);
-      } });
-      items.push({ label: 'Copy link', icon: 'copy', run: () => copyText(location.href.split('?')[0]) });
-      if (card && !card.deleted_at) items.push({ label: isExternal(card) || isHistory(card) ? 'Hide from board' : 'Delete task', icon: 'trash', tone: 'danger', run: async () => {
-        if (await confirmDialog({ title: 'Move this task to Trash?', body: 'Queued work is cancelled and running agents are asked to stop. Evidence and history are kept; you can restore it from Trash.', confirm: 'Move to Trash', tone: 'danger' })) {
-          if (await deleteCard(card)) location.hash = '#/board';
-        } } });
+      const items = card ? cardMenuItems(card, { onOpenPage: true }) : [];
+      if (!card && active && run) items.push({ label: 'Cancel run', icon: 'stop', tone: 'danger', run: () => confirmCancelRun(run.id) });
+      items.push('sep', { label: 'Copy link', icon: 'copy', run: () => copyText(location.href.split('?')[0]) });
       openMenu(more, items);
     });
     actions.append(more);
+    head.oncontextmenu = (event) => {
+      if (!card || event.target.closest('button, a, input, textarea')) return;
+      event.preventDefault();
+      openMenu(more, cardMenuItems(card, { onOpenPage: true }), { x: event.clientX, y: event.clientY });
+    };
 
     const meta = h('div', { class: 'task-meta' }, pill(status.tone, status.label),
       chip(projectName(card?.project || run?.project), 'project'),
@@ -213,21 +208,7 @@ export function mount(root, route, { setTitle }) {
       ...deploymentChips(card || { deployments: run?.deployments, approvals: run?.approvals }).map((c) => h('span', { class: 'chip ' + c.tone, title: c.title, text: c.label })));
 
     const banners = [];
-    const approvals = (run?.approvals || card?.pending_approvals || []).filter((item) => item.status === 'pending');
-    for (const approval of approvals) {
-      const approve = h('button', { class: 'btn primary sm', type: 'button', text: 'Approve' });
-      const decline = h('button', { class: 'btn sm', type: 'button', text: 'Decline' });
-      const runId = run?.id || card?.run_id;
-      approve.addEventListener('click', async () => { approve.disabled = decline.disabled = true; await decideApproval(runId, approval, 'approve'); });
-      decline.addEventListener('click', async () => { approve.disabled = decline.disabled = true; await decideApproval(runId, approval, 'reject'); });
-      banners.push(h('div', { class: 'banner attention' }, icon('deploy'), h('div', { class: 'banner-text' }, h('strong', { text: 'Deploy to ' + approval.environment + '?' }),
-        h('span', { class: 'muted', text: ' Verified commit ' + String(approval.head || '').slice(0, 10) + ' is ready.' })), approve, decline));
-    }
-    if (card?.recovery?.status === 'needs_owner' && card.status !== 'completed') banners.push(h('div', { class: 'banner attention' }, icon('alert'), h('div', { class: 'banner-text' }, h('strong', { text: 'Needs your attention · ' }), h('span', { text: card.recovery.summary || card.summary }))));
-    else if (card?.status === 'failed' && card.summary) banners.push(h('div', { class: 'banner failed' }, icon('x'), h('div', { class: 'banner-text', text: card.summary })));
-    else if (card?.status === 'blocked' && card.summary) banners.push(h('div', { class: 'banner attention' }, icon('alert'), h('div', { class: 'banner-text', text: card.summary })));
-    if (card?.dependency_blocked_reason) banners.push(h('div', { class: 'banner queued' }, icon('clock'), h('div', { class: 'banner-text', text: card.dependency_blocked_reason })));
-    if (card?.transition_blocked?.done && card.status === 'verified') banners.push(h('div', { class: 'banner attention' }, icon('alert'), h('div', { class: 'banner-text' }, h('strong', { text: 'Done is blocked · ' }), h('span', { text: card.transition_blocked.done }))));
+    if (attention) banners.push(renderAttention(attention, attentionCtx(card), { variant: 'banner' }));
     if (card?.mutation_blocked && (isExternal(card) || isHistory(card))) banners.push(h('div', { class: 'banner queued' }, icon('external'), h('div', { class: 'banner-text', text: card.mutation_blocked })));
     if (card?.status === 'completed' && card.completion) banners.push(h('div', { class: 'banner success' }, icon('check'), h('div', { class: 'banner-text' }, h('strong', { text: completionText(card) }),
       card.merge?.pr_url ? h('a', { href: card.merge.pr_url, target: '_blank', rel: 'noopener noreferrer', text: ' · PR #' + card.merge.pr_number }) : null,
@@ -237,6 +218,33 @@ export function mount(root, route, { setTitle }) {
       h('div', { class: 'task-head-row' }, meta, actions),
       card ? stepper(card, run) : null,
       banners.length ? h('div', { class: 'banners' }, banners) : null].filter(Boolean));
+  }
+
+  function attentionCtx(card) {
+    return { card, client: {
+      'open-agents': () => openAgents(cardAttention(card)?.job_id),
+      'open-evidence': () => setTab('evidence'),
+      'focus-composer': () => { setTab('chat'); input.focus(); },
+    } };
+  }
+  /** Show the Agents pane with the failing (or given) job selected. */
+  function openAgents(jobId) {
+    if (mobile()) setTab('agents'); else if (!['chat', 'agents'].includes(view.tab)) setTab('chat');
+    if (jobId && view.run?.jobs?.some((job) => job.id === jobId)) selectJob(jobId, true);
+    agentsPane.classList.add('flash');
+    setTimeout(() => agentsPane.classList.remove('flash'), 1200);
+    agentSlot.querySelector('.tx-scroll')?.focus({ preventScroll: true });
+  }
+  /** One-shot page actions requested from elsewhere (#/task/<id>?do=edit-task). */
+  let pendingDo = route.params.get('do');
+  function runPendingDo() {
+    if (!pendingDo || !view.card) return;
+    const todo = pendingDo; pendingDo = null;
+    if (todo === 'edit-task') editTaskDialog(view.card);
+    else if (todo === 'open-agents') openAgents(route.params.get('job'));
+    else if (todo === 'open-evidence') setTab('evidence');
+    else if (todo === 'focus-composer') { setTab('chat'); input.focus(); }
+    syncHash();
   }
 
   // ---------------------------------------------------------------- conversation
@@ -553,6 +561,7 @@ export function mount(root, route, { setTitle }) {
     else if (view.tab === 'details') renderDetails();
   }
   function renderAll() {
+    queueMicrotask(runPendingDo);
     renderHead();
     renderConversation();
     renderAgentsList();
@@ -570,6 +579,7 @@ export function mount(root, route, { setTitle }) {
     update(next) {
       const cardId = next.name === 'task' ? next.parts[1] : null, runId = next.name === 'run' ? next.parts[1] : null;
       if (cardId !== view.cardId || (runId && runId !== view.runId)) return false;
+      if (next.params.get('do')) { pendingDo = next.params.get('do'); route = next; queueMicrotask(runPendingDo); }
       const tab = next.params.get('tab') || 'chat', job = next.params.get('job');
       if (job && job !== agent?.jobId) selectJob(job, true);
       if (tab !== view.tab) setTab(tab, false);

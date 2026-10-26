@@ -3,7 +3,7 @@
 // so retrying after an uncertain failure cannot duplicate work.
 
 import { post, get, api, idemKey, settleKey, ApiError } from './api.js';
-import { state, emit, putCard, loadBoard, loadRun, loadSnapshot, putDraft, loadNodes, applyTranscript } from './store.js';
+import { state, emit, putCard, loadBoard, loadRun, loadSnapshot, putDraft, loadNodes, loadProjects, applyTranscript } from './store.js';
 import { toast, uid, short } from './ui.js';
 import { laneLabel, transitionLabel } from './model.js';
 
@@ -117,6 +117,53 @@ export async function deleteCard(card) {
     return value;
   } catch (error) { toast(error.message, 'error'); return null; }
 }
+
+/** Brainstorm Trash: hide or bring back a draft (its tasks already on the board are unaffected). */
+export async function deleteDraft(draft) {
+  try {
+    const result = await keyed('bs-delete', draft.id, (idempotency_key) => post('/brainstorms/' + encodeURIComponent(draft.id) + '/delete', { idempotency_key }));
+    state.brainstorms = state.brainstorms.filter((item) => item.id !== draft.id);
+    state.drafts.delete(draft.id);
+    emit('board'); emit('needs'); emit('drafts');
+    toast('Brainstorm moved to Trash.', 'success', { action: { label: 'Undo', run: () => restoreDraft(result.draft || result || draft) } });
+    return result;
+  } catch (error) {
+    toast(error.notFound ? 'Deleting brainstorms needs the updated controller.' : error.message, 'error');
+    return null;
+  }
+}
+export async function restoreDraft(draft) {
+  try {
+    const result = await keyed('bs-restore', draft.id, (idempotency_key) => post('/brainstorms/' + encodeURIComponent(draft.id) + '/restore', { idempotency_key }));
+    putDraft(result.draft || result);
+    toast('Brainstorm restored.', 'success');
+    loadBoard(); emit('drafts');
+    return result;
+  } catch (error) { toast(error.message, 'error'); return null; }
+}
+export const loadDeletedDrafts = () => get('/brainstorms?deleted=1');
+
+/** Project archive: hide a project and its tasks; workers stop using it. 409 = it still has active jobs. */
+export async function deleteProject(project) {
+  try {
+    const result = await keyed('project-delete', project.id, (idempotency_key) => post('/projects/' + encodeURIComponent(project.id) + '/delete', { idempotency_key }));
+    toast((project.name || project.id) + ' moved to Trash.', 'success', { action: { label: 'Undo', run: () => restoreProject(project) } });
+    await loadProjects(); loadBoard();
+    return result;
+  } catch (error) {
+    toast(error.notFound ? 'Deleting projects needs the updated controller.' : error.status === 409 ? 'Can’t delete yet: ' + error.message : error.message, 'error', { timeout: 12000 });
+    return null;
+  }
+}
+export async function restoreProject(project) {
+  try {
+    const result = await keyed('project-restore', project.id, (idempotency_key) => post('/projects/' + encodeURIComponent(project.id) + '/restore', { idempotency_key }));
+    toast((project.name || project.id) + ' restored.', 'success');
+    await loadProjects(); loadBoard();
+    return result;
+  } catch (error) { toast(error.message, 'error'); return null; }
+}
+export const loadArchivedProjects = () => get('/projects?archived=1');
 
 export async function restoreCard(card) {
   try {
