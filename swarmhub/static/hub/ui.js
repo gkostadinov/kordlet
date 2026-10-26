@@ -273,35 +273,72 @@ export function confirmDialog({ title, body = '', confirm = 'Confirm', cancel = 
 }
 
 /**
- * Dropdown menu anchored to a button. items: [{label, icon?, run, tone?, disabled?, title?} | 'sep']
+ * Dropdown/context menu.
+ * items: [{label, icon?, run, tone?, disabled?, title?} | {header: 'Group label'} | 'sep']
+ * Anchored below `anchor`, or at {x, y} (pointer position for right-click menus).
  */
-export function openMenu(anchor, items) {
+export function openMenu(anchor, items, at = null) {
   document.querySelector('.menu-pop')?.remove();
   const pop = h('div', { class: 'menu-pop', role: 'menu' });
-  const close = () => { pop.remove(); document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', keys, true); anchor.setAttribute('aria-expanded', 'false'); };
-  const outside = (event) => { if (!pop.contains(event.target) && !anchor.contains(event.target)) close(); };
+  const close = () => { pop.remove(); document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', keys, true); window.removeEventListener('blur', close); anchor?.setAttribute('aria-expanded', 'false'); };
+  const outside = (event) => { if (!pop.contains(event.target) && !(anchor && !at && anchor.contains(event.target))) close(); };
   const keys = (event) => {
     const buttons = [...pop.querySelectorAll('button:not(:disabled)')];
     const index = buttons.indexOf(document.activeElement);
-    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); anchor.focus(); }
+    if (event.key === 'Escape' || event.key === 'Tab') { event.preventDefault(); event.stopPropagation(); close(); anchor?.focus(); }
     else if (event.key === 'ArrowDown') { event.preventDefault(); buttons[(index + 1) % buttons.length]?.focus(); }
     else if (event.key === 'ArrowUp') { event.preventDefault(); buttons[(index - 1 + buttons.length) % buttons.length]?.focus(); }
+    else if (event.key === 'Home') { event.preventDefault(); buttons[0]?.focus(); }
+    else if (event.key === 'End') { event.preventDefault(); buttons.at(-1)?.focus(); }
   };
+  let previous = null;
   for (const item of items) {
-    if (item === 'sep') { pop.append(h('div', { class: 'menu-sep', role: 'separator' })); continue; }
-    pop.append(h('button', { class: 'menu-item' + (item.tone ? ' ' + item.tone : ''), type: 'button', role: 'menuitem', disabled: item.disabled, title: item.title || null,
-      on: { click: () => { close(); item.run(); } } }, item.icon ? icon(item.icon) : h('span', { class: 'menu-icon-gap' }), h('span', { text: item.label })));
+    if (!item) continue;
+    if (item === 'sep') { if (previous && previous !== 'sep') pop.append(h('div', { class: 'menu-sep', role: 'separator' })); previous = 'sep'; continue; }
+    if (item.header) { pop.append(h('div', { class: 'menu-header', role: 'presentation', text: item.header })); previous = item; continue; }
+    pop.append(h('button', { class: 'menu-item' + (item.tone ? ' ' + item.tone : '') + (item.indent ? ' indent' : ''), type: 'button', role: 'menuitem', disabled: item.disabled, title: item.title || null,
+      on: { click: (event) => { event.stopPropagation(); close(); item.run(); } } }, item.icon ? icon(item.icon) : h('span', { class: 'menu-icon-gap' }), h('span', { text: item.label })));
+    previous = item;
   }
+  if (pop.lastElementChild?.classList.contains('menu-sep')) pop.lastElementChild.remove();
   document.body.append(pop);
-  const rect = anchor.getBoundingClientRect();
-  const width = Math.max(220, pop.offsetWidth);
-  pop.style.top = Math.min(window.innerHeight - pop.offsetHeight - 8, rect.bottom + 6) + 'px';
-  pop.style.left = Math.max(8, Math.min(window.innerWidth - width - 8, rect.right - width)) + 'px';
-  anchor.setAttribute('aria-expanded', 'true');
+  const width = Math.max(220, pop.offsetWidth), height = pop.offsetHeight;
+  let top, left;
+  if (at) { top = at.y; left = at.x; }
+  else { const rect = anchor.getBoundingClientRect(); top = rect.bottom + 6; left = rect.right - width; }
+  if (top + height > window.innerHeight - 8) top = at ? Math.max(8, at.y - height) : Math.max(8, anchor.getBoundingClientRect().top - height - 6);
+  pop.style.top = Math.max(8, top) + 'px';
+  pop.style.left = Math.max(8, Math.min(window.innerWidth - width - 8, left)) + 'px';
+  anchor?.setAttribute('aria-expanded', 'true');
   document.addEventListener('pointerdown', outside, true);
   document.addEventListener('keydown', keys, true);
+  window.addEventListener('blur', close);
   pop.querySelector('button:not(:disabled)')?.focus();
   return close;
+}
+
+/**
+ * Give an element a right-click menu, a keyboard menu (ContextMenu key / Shift+F10) and return a
+ * visible ⋯ button that opens the same items. `items` is a function so menus reflect fresh state.
+ */
+export function withMenu(element, items, { label = 'Actions', buttonClass = 'row-menu-btn' } = {}) {
+  const button = h('button', { class: 'icon-btn sm ' + buttonClass, type: 'button', 'aria-label': label, title: label, 'aria-haspopup': 'menu' }, icon('more'));
+  button.addEventListener('click', (event) => { event.preventDefault(); event.stopPropagation(); openMenu(button, items()); });
+  button.addEventListener('pointerdown', (event) => event.stopPropagation());
+  button.draggable = false;
+  element.addEventListener('contextmenu', (event) => {
+    if (event.target.closest('input, textarea, [contenteditable]')) return;
+    event.preventDefault();
+    openMenu(button, items(), { x: event.clientX, y: event.clientY });
+  });
+  element.addEventListener('keydown', (event) => {
+    if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
+      event.preventDefault();
+      const rect = element.getBoundingClientRect();
+      openMenu(button, items(), { x: rect.left + 16, y: rect.top + Math.min(rect.height, 32) });
+    }
+  });
+  return button;
 }
 
 /** Accessible on/off switch. */
@@ -316,6 +353,26 @@ export function toggleSwitch(label, checked, onChange, { disabled = false, title
     if (ok !== false) button.setAttribute('aria-checked', String(next));
   });
   return button;
+}
+
+/** Ask for one (optional) value. Resolves the text ('' when left empty) or null when cancelled. */
+export function promptDialog({ title, label, confirm = 'Continue', multiline = false, placeholder = '' }) {
+  return new Promise((resolve) => {
+    const dialog = h('dialog', { class: 'dialog' });
+    const field = multiline ? h('textarea', { class: 'input', rows: 4, maxlength: 4000, placeholder }) : h('input', { class: 'input', type: 'text', maxlength: 4000, placeholder });
+    let value = null;
+    const form = h('form', { class: 'dialog-body' }, h('h2', { class: 'dialog-title', text: title }),
+      h('label', { class: 'field' }, h('span', { class: 'field-label', text: label }), field),
+      h('div', { class: 'dialog-actions' }, h('button', { class: 'btn', type: 'button', text: 'Cancel', on: { click: () => dialog.close() } }),
+        h('button', { class: 'btn primary', type: 'submit', text: confirm })));
+    form.addEventListener('submit', (event) => { event.preventDefault(); value = field.value.trim(); dialog.close(); });
+    field.addEventListener('keydown', (event) => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); form.requestSubmit(); } });
+    dialog.append(form);
+    dialog.addEventListener('close', () => { dialog.remove(); resolve(value); });
+    document.body.append(dialog);
+    dialog.showModal();
+    field.focus();
+  });
 }
 
 // ---------------------------------------------------------------- markdown

@@ -1,7 +1,8 @@
 // Agent panel: one job's header, live transcript, steering bar and session resume details.
 // Used by the Task page (full) and the Live wall (compact).
 
-import { h, icon, pill, elapsed, setElapsed, harnessLabel, markdown, confirmDialog, stageIcon, autoGrow, renderIfChanged, plural } from './ui.js';
+import { h, icon, pill, elapsed, setElapsed, harnessLabel, markdown, confirmDialog, stageIcon, autoGrow, renderIfChanged, plural, withMenu } from './ui.js';
+import { cardMenuItems } from './menus.js';
 import { on, jobInfo, state } from './store.js';
 import { stageLabel, jobTone, jobStatusLabel, sessionInfo } from './model.js';
 import { createTranscript, resumeDisclosure } from './transcript.js';
@@ -40,6 +41,14 @@ export function createAgentPanel(jobId, { compact = false, showTask = false, onC
   const root = h('section', { class: 'agent' + (compact ? ' compact' : ''), 'aria-label': 'Agent transcript' }, header, compact ? null : resumeSlot, transcript.el, steerSlot);
   let steer = null;
 
+  // The panel's context menu is attached once; each header render reuses its ⋯ button.
+  let menuButton = null;
+  function taskMenu(job) {
+    if (!showTask || !job.card_id || !state.cards.get(job.card_id)) return null;
+    menuButton ||= withMenu(header, () => cardMenuItems(state.cards.get(job.card_id)), { buttonClass: 'row-menu-btn always' });
+    return menuButton;
+  }
+
   function renderHeader() {
     const job = jobInfo(jobId) || { id: jobId };
     if (!renderIfChanged(header, headerSignature(job), () => {
@@ -53,7 +62,9 @@ export function createAgentPanel(jobId, { compact = false, showTask = false, onC
       const meta = h('div', { class: 'agent-meta' }, pill(tone, jobStatusLabel(job.status)),
         job.started_at ? elapsed(job.started_at, job.finished_at || job.completed_at, 'elapsed mono') : null,
         !compact && job.counts ? h('span', { class: 'muted small', text: [job.counts.tools ? plural(job.counts.tools, 'tool') : '', job.counts.edits ? plural(job.counts.edits, 'edit') : '', job.counts.errors ? plural(job.counts.errors, 'error') : ''].filter(Boolean).join(' · ') }) : null,
-        onClose ? h('button', { class: 'icon-btn sm', type: 'button', 'aria-label': 'Close transcript', on: { click: onClose } }, icon('x')) : null);
+        onClose ? h('button', { class: 'icon-btn sm', type: 'button', 'aria-label': 'Close transcript', on: { click: onClose } }, icon('x')) : null,
+        // On the Live wall each panel offers the task's menu (Open, Edit, Move, Cancel, Delete).
+        taskMenu(job));
       return [title, meta];
     })) {
       // Same header; keep the ticking timer in sync with a new finish time if any.
