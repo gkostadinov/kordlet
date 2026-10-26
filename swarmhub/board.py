@@ -433,7 +433,7 @@ class BoardManager:
             if query:
                 drafts = [draft for draft in drafts if query in (draft["title"] + " " + draft["messages"][0]["text"]).casefold()]
             drafts = [{**{key: draft[key] for key in ("id", "draft_id", "project", "title", "type", "lane", "brain_harness", "status", "revision",
-                "autopilot", "target_branch", "can_commit", "commit_blocked_reason", "created_at", "updated_at", "active_job") if key in draft},
+                "autopilot", "target_branch", "can_commit", "commit_blocked_reason", "created_at", "updated_at", "active_job", "attention") if key in draft},
                 "task_count": len((draft.get("plan") or {}).get("tasks", []))} for draft in drafts if draft["status"] != "committed"]
             return {"cards": current + page, "brainstorms": drafts, "lanes": LANES, "total": len(cards),
                     "history_total": len(history), "next_cursor": next_cursor}
