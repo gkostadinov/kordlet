@@ -355,7 +355,13 @@ def initialize(c):
             if current is not None and not current.get("catalog"):
                 raise ValueError("Catalog project ID conflicts with operator configuration")
             c.config["projects"][project_id] = deepcopy(project)
-        for project_id, bindings in c.store.setting(_BINDINGS, {}).items():
+        from .private_history import kordlet_workspace
+        stored = c.store.setting(_BINDINGS, {})
+        cleaned = {project_id: [item for item in bindings if not kordlet_workspace(item.get("path", ""))] for project_id, bindings in stored.items()}
+        if cleaned != stored:
+            # Earlier workers recorded Kordlet's own job worktrees as owner history folders.
+            c.store.set_setting(_BINDINGS, cleaned)
+        for project_id, bindings in cleaned.items():
             if project_id in c.config.get("projects", {}):
                 c.config["projects"][project_id]["history_directories"] = deepcopy(bindings)
         _grant_history(c, None)

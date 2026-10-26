@@ -381,7 +381,7 @@ class Worker:
             if node is not None and node not in NODES:
                 raise ConfigError("Invalid private history archive node")
             self.private_history_node = node
-            self.history_paths = HistoryPaths(self.private_history, node, self.state)
+            self.history_paths = HistoryPaths(self.private_history, node, self.state, exclude=(self.worktrees,))
 
     def _merge_accounts(self, observations):
         from .usage import merge_account_observations
@@ -438,9 +438,15 @@ class Worker:
                     raise WorkerError("Controller response must be an object")
                 return value
         except urllib.error.HTTPError as exc:
-            # Do not forward upstream bodies, URLs or credentials into logs.
-            status = exc.code; exc.close()
-            raise ControllerError(f"Controller rejected worker request ({status})", status,
+            # Only the controller's own short error text is kept; never URLs, bodies or credentials.
+            status, reason = exc.code, ""
+            try:
+                error = json.loads(exc.read(4097) or b"{}").get("error")
+                reason = ": " + redact(str(error), self._secrets)[:300] if isinstance(error, str) and error else ""
+            except (ValueError, AttributeError, OSError):
+                pass
+            exc.close()
+            raise ControllerError(f"Controller rejected worker request ({status}{reason})", status,
                                   transient=status in {408, 429} or 500 <= status <= 599) from None
         except (urllib.error.URLError, TimeoutError, OSError):
             raise ControllerError("Controller transport is unavailable", transient=True) from None
@@ -1796,9 +1802,13 @@ class Worker:
                     if once:
                         return
                 except ControllerError as exc:
-                    LOG.warning("Worker API request did not complete (%s)", exc.status or "transport")
-                    if once or exc.status in (400, 403, 404, 409):
+                    LOG.warning("Worker API request did not complete (%s)", str(exc) if exc.status else "transport")
+                    # A rejected optional observation must not crash-loop the worker and kill its jobs;
+                    # revoked or unknown credentials still stop it.
+                    if once or exc.status in (403, 404):
                         raise
+                    if exc.status in (400, 409):
+                        self._idle(min(60, poll_s * 10))
                 if not once:
                     self._idle(poll_s)
         except KeyboardInterrupt:

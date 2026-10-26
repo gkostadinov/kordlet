@@ -284,10 +284,24 @@ class ArchiveReader:
                               metadata["updated_at"], metadata["project"], cache_behind)
 
 
+def kordlet_workspace(path, roots=()) -> bool:
+    """Job worktrees, managed sources and worker state are Kordlet's, never owner history folders."""
+    text = str(path).replace("\\", "/").casefold()
+    if any(marker in text for marker in ("/worker-state/", "/kordletworktrees/", "/.config/kordlet/", "/managed-sources/")):
+        return True
+    try:
+        resolved = Path(path).expanduser().resolve()
+        return any(resolved == root or resolved.is_relative_to(root) for root in roots)
+    except (OSError, ValueError):
+        return False
+
+
 class HistoryPaths:
     """Discover only local Git identity from bounded archive metadata pages."""
-    def __init__(self, reader, node, state):
+    def __init__(self, reader, node, state, exclude=()):
         self.reader, self.node = reader, node
+        # Kordlet's own job worktrees and state hold archived agent sessions too; they are not owner workspaces.
+        self.exclude = tuple(Path(item).expanduser().resolve() for item in (state, *exclude))
         self.cache = Path(state) / "history-paths.json"
         self.paths = {}
         self.cursor = None
@@ -321,7 +335,7 @@ class HistoryPaths:
                     break
                 try:
                     path = Path(source)
-                    if not path.is_dir():
+                    if not path.is_dir() or kordlet_workspace(path, self.exclude):
                         continue
                     result = subprocess.run(["git", "-C", str(path), "remote", "get-url", "--all", "origin"],
                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=3)
@@ -334,6 +348,7 @@ class HistoryPaths:
                 except (OSError, ValueError, subprocess.SubprocessError):
                     continue
             with self.guard:
+                self.paths = {key: value for key, value in self.paths.items() if not kordlet_workspace(key, self.exclude)}
                 self.paths.update(updates)
                 self.paths = dict(list(self.paths.items())[-512:])
                 payload = {"node": self.node, "paths": [{"path": path, "github_repo": repo} for path, repo in self.paths.items()]}

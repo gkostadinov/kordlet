@@ -171,7 +171,8 @@ class PrivateHistoryTests(unittest.TestCase):
     def test_path_discovery_reads_only_local_git_metadata_caches_no_session_text_and_rotates(self):
         source = self.root / "Acme"; source.mkdir()
         reader = SimpleNamespace(list_page=lambda **_: {"items": [{"project": str(source)}], "next_cursor": None})
-        discovery = HistoryPaths(reader, "macbook", self.root)
+        state = self.root / "state"; state.mkdir()
+        discovery = HistoryPaths(reader, "macbook", state)
         with patch("swarmhub.private_history.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "https://github.com/owner/Acme.git\n")) as process:
             discovery.scan()
         self.assertEqual(discovery.observations(), [{"path": str(source), "github_repo": "owner/acme"}])

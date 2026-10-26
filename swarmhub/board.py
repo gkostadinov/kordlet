@@ -404,12 +404,15 @@ class BoardManager:
         with self.c.lock, self.c.store.transaction():
             rows = self.c.store.db.execute("SELECT data FROM board_cards ORDER BY rowid DESC").fetchall()
             from .projects import archived_projects
+            from .private_history import kordlet_workspace
             archived = archived_projects(self.c)
             cards = []
             for row in rows:
                 from .task_management import apply_lifecycle
                 card = apply_lifecycle(self.c, json.loads(row[0]))
                 if card.get("deleted_at") or card["project"] in archived:
+                    continue
+                if card.get("origin", {}).get("source") == "session_history" and kordlet_workspace(card["origin"].get("project_path", "")):
                     continue
                 if project and card["project"] != project or allowed_projects is not None and card["project"] not in allowed_projects:
                     continue

@@ -54,6 +54,10 @@ def _metadata(item):
             or ":subagent:" in source or item.get("last_observed_turn_state") == "started"):
         return None
     path_key(item.get("project"))
+    from .private_history import kordlet_workspace
+    if kordlet_workspace(item["project"]):
+        # Kordlet's own job sessions already live on their task; never import them as history.
+        return None
     count = item.get("message_count", 0)
     if isinstance(count, bool) or not isinstance(count, int) or count < 1:
         return None
@@ -124,7 +128,14 @@ def record_paths(c, worker_id, observations):
                 if len(managed) == 1:
                     choices = managed
             if len(choices) == 1:
-                add_history_binding(c, choices[0], machine, item["path"])
+                from .private_history import kordlet_workspace
+                if kordlet_workspace(item["path"]):
+                    continue
+                try:
+                    add_history_binding(c, choices[0], machine, item["path"])
+                except ValueError:
+                    # A full binding list is not a reason to reject the worker's heartbeat.
+                    continue
 
 
 def _known_execution_sessions(c):
