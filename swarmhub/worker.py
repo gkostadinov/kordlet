@@ -559,6 +559,37 @@ class Worker:
         self._heartbeat_hub()
         return result
 
+    def _record_hub_lock(self, resource, held):
+        """Remember hub locks across restarts so an interrupted job cannot strand its project."""
+        path = self.state / "hub-locks.json"
+        try:
+            locks = json.loads(path.read_text()) if path.exists() else []
+        except (OSError, ValueError):
+            locks = []
+        locks = [item for item in locks if isinstance(item, str) and item != resource] + ([resource] if held else [])
+        _atomic_json(path, locks)
+
+    def _release_stale_hub_locks(self):
+        """At startup no job runs yet, so locks recorded by a previous process of this worker are stale."""
+        path = self.state / "hub-locks.json"
+        if not path.exists():
+            return
+        bridge = self._hub_bridge()
+        if not bridge:
+            return
+        try:
+            locks = json.loads(path.read_text())
+        except (OSError, ValueError):
+            locks = []
+        for resource in locks if isinstance(locks, list) else []:
+            try:
+                with self._hub_guard:
+                    bridge.release(resource)
+                LOG.warning("Released hub lock %s left by an interrupted job", resource)
+            except Exception:
+                LOG.warning("Recorded hub lock %s was not held; nothing to release", resource)
+            self._record_hub_lock(resource, False)
+
     def _lock_runtime(self, wait_s=0):
         """One daemon incarnation owns a worker state/registration receipt at a time."""
         if isinstance(wait_s, bool) or not isinstance(wait_s, (int, float)) or not math.isfinite(wait_s):
@@ -1324,6 +1355,7 @@ class Worker:
                         raise WorkerError("Hub resource enrollment requires a configured hub bridge")
                     resource = str(local["hub_resource"]).format(worker_id=self.id, project_id=job["project"], run_id=job["run_id"], job_id=job["id"])
                     with self._hub_guard:
+                        self._record_hub_lock(resource, True)
                         bridge.acquire(resource)
                 cwd, base = self._workspace(job, local)
                 git_marker = cwd / ".git"
@@ -1518,6 +1550,7 @@ class Worker:
                 try:
                     with self._hub_guard:
                         bridge.release(resource)
+                        self._record_hub_lock(resource, False)
                 except Exception:
                     LOG.error("Hub lock release requires inspection; worker will stop")
                     self.stop.set()
@@ -1736,6 +1769,7 @@ class Worker:
             if runtime_lock is None or self.stop.is_set():
                 return
             self.register()
+            self._release_stale_hub_locks()
             self.managed_projects.sync()
             if self.config.get("usage", {}).get("enabled", True):
                 telemetry = threading.Thread(target=self._telemetry, args=(telemetry_done,), daemon=True)
