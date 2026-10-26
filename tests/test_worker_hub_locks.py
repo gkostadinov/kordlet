@@ -28,7 +28,7 @@ class StaleHubLockTests(unittest.TestCase):
         key.write_text("a-private-worker-secret-123456789\n")
         key.chmod(0o600)
         self.worker = Worker({"id": "w", "machine": "w", "controller": "http://127.0.0.1:1", "token_file": str(key),
-                              "state_dir": str(root / "state"), "harnesses": {"codex": {"binary": sys.executable}}, "projects": {}})
+                              "state_dir": str(root / "state"), "harnesses": {"codex": {"binary": sys.executable}}, "evidence_answers": True, "projects": {}})
         self.bridge = FakeBridge()
         self.worker._hub_bridge = lambda: self.bridge
 
