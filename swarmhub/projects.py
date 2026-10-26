@@ -26,6 +26,7 @@ _KEY = "managed_projects"
 _CATALOG = "project_catalog"
 _BINDINGS = "project_history_bindings"
 _SOURCES = "project_catalog_sources"
+_ARCHIVED = "archived_projects"
 _HARNESS = {"codex", "claude"}
 _CREATE = {"github_repo", "name", "planner_harness", "test_command", "worker_ids", "idempotency_key", "auto_install_dependencies", "publication"}
 _EDIT = _CREATE - {"github_repo"}
@@ -345,7 +346,8 @@ def initialize(c):
             if current is not None and not current.get("managed"):
                 raise ValueError("Managed project ID conflicts with operator configuration")
             c.config["projects"][project_id] = deepcopy(project)
-            _grant(c, project_id, [], project.get("selected_workers", []))
+            if project_id not in archived_projects(c):
+                _grant(c, project_id, [], project.get("selected_workers", []))
         if definitions:
             c.store.set_setting(_KEY, definitions)
         for project_id, project in c.store.setting(_CATALOG, {}).items():
@@ -755,9 +757,56 @@ def _public(c, project_id, project):
         "test_command": project.get("test_command", ""), "readiness": {"status": status, "message": message, "workers": details}}
 
 
-def list_projects(c):
+def archived_projects(c) -> dict:
+    """Projects the owner deleted: hidden everywhere, withheld from workers, restorable from Trash."""
+    value = c.store.setting(_ARCHIVED, {})
+    return value if isinstance(value, dict) else {}
+
+
+def archive(c, project_id, body=None):
+    identifier(project_id, "project")
+    from .controller import Conflict, TERMINAL
     with _locked(c):
-        return {"projects": [_public(c, key, project) for key, project in c.config.get("projects", {}).items()]}
+        if project_id not in c.config.get("projects", {}):
+            raise KeyError("Unknown project")
+        archived = archived_projects(c)
+        if project_id not in archived:
+            if _busy(c, project_id):
+                raise Conflict("Agents are still working on this project; cancel or finish its tasks first")
+            active = [run for run in c.store.all("runs") if run.get("project") == project_id and run.get("status") not in TERMINAL
+                      and run.get("kind") not in {"session_history", "workspace", "brainstorm"}]
+            if active:
+                raise Conflict(f"{len(active)} task{'s are' if len(active) != 1 else ' is'} still in progress in this project; cancel or finish {'them' if len(active) != 1 else 'it'} first")
+            archived[project_id] = {"archived_at": now(), "name": c.config["projects"][project_id].get("name", project_id)}
+            c.store.set_setting(_ARCHIVED, archived)
+            definitions = c.store.setting(_KEY, {})
+            if project_id in definitions:
+                # Workers drop the project from their managed checkouts on the next sync.
+                _grant(c, project_id, definitions[project_id].get("selected_workers", []), [])
+            c.store.event("project.archived", {"project_id": project_id})
+        return {"project": {**_public(c, project_id, c.config["projects"][project_id]), "archived_at": archived[project_id]["archived_at"]}}
+
+
+def restore(c, project_id, body=None):
+    identifier(project_id, "project")
+    with _locked(c):
+        archived = archived_projects(c)
+        if archived.pop(project_id, None) is not None:
+            c.store.set_setting(_ARCHIVED, archived)
+            definitions = c.store.setting(_KEY, {})
+            if project_id in definitions:
+                _grant(c, project_id, [], definitions[project_id].get("selected_workers", []))
+            c.store.event("project.restored", {"project_id": project_id})
+        if project_id not in c.config.get("projects", {}):
+            raise KeyError("Unknown project")
+        return {"project": _public(c, project_id, c.config["projects"][project_id])}
+
+
+def list_projects(c, archived=False):
+    with _locked(c):
+        hidden = archived_projects(c)
+        return {"projects": [{**_public(c, key, project), **({"archived_at": hidden[key]["archived_at"]} if key in hidden else {})}
+                             for key, project in c.config.get("projects", {}).items() if (key in hidden) == archived]}
 
 
 def manifests(c, worker_id):
@@ -772,8 +821,9 @@ def manifests(c, worker_id):
                   "merge_enabled", "auto_deploy", "auto_merge", "allowed_harnesses", "planner_harness", "review_harness",
                   "test_commands", "github_metadata", "source_sync", "auto_install_dependencies", "evidence_globs",
                   "merge_commands", "merge_branches", "merge_worker", "default_target_branch"}
+        hidden = archived_projects(c)
         for project_id, project in c.store.setting(_KEY, {}).items():
-            if worker_id in project.get("selected_workers", []) and project_id in node.get("projects", []):
+            if worker_id in project.get("selected_workers", []) and project_id in node.get("projects", []) and project_id not in hidden:
                 output.append({"id": project_id, **{key: deepcopy(value) for key, value in project.items() if key in fields}})
         version = hashlib.sha256(json.dumps(output, sort_keys=True).encode()).hexdigest()
         return {"projects": output, "version": version}

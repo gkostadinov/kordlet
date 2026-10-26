@@ -206,19 +206,54 @@ class BrainstormManager:
                     else "The planning round did not finish. Review the status details or retry this round.", "job_id": failed["id"]}
         result["session_continuity"] = "Durable main-brain conversation; individual provider sessions are recorded per round"
         result.setdefault("ci_autofix", self.c.project(draft["project"]).get("ci_autofix", True))
+        if draft.get("deleted_at"):
+            result["deleted_at"] = draft["deleted_at"]
         from .brainstorm_followups import project
-        return project(self, draft, result)
+        result = project(self, draft, result)
+        from .attention import for_draft
+        result["attention"] = for_draft(self, draft, result)
+        return result
 
     def get(self, draft_id):
         with self.c.lock: return self._public(self._raw(draft_id))
 
-    def list(self, project=None, allowed_projects=None):
+    def list(self, project=None, allowed_projects=None, deleted=False):
         with self.c.lock:
             if project: self.c.project(project)
+            from .projects import archived_projects
+            archived = archived_projects(self.c)
             rows = self.c.store.db.execute("SELECT data FROM brainstorm_drafts ORDER BY rowid DESC").fetchall()
             drafts = [json.loads(row[0]) for row in rows]
             return {"drafts": [self._public(item) for item in drafts if (not project or item["project"] == project)
-                               and (allowed_projects is None or item["project"] in allowed_projects)]}
+                               and (allowed_projects is None or item["project"] in allowed_projects)
+                               and bool(item.get("deleted_at")) == deleted and item["project"] not in archived]}
+
+    def delete(self, draft_id, body, action_context=None):
+        """Owner-only: hide a brainstorm and stop its running round. Restorable from Trash."""
+        if not isinstance(action_context, dict) or action_context.get("owner") is not True:
+            raise PermissionError("Only the owner may delete a brainstorm")
+        with self.c.lock, self.c.store.transaction():
+            draft = self._raw(draft_id)
+            if not draft.get("deleted_at"):
+                job = self.c.store.get("jobs", draft.get("active_job_id") or "")
+                if job and job.get("status") in {"queued", "running"}:
+                    job["status"] = "cancelled"
+                    job.update(completed_at=now(), result={"ok": False, "summary": "Brainstorm deleted by the owner", "error": "cancelled"})
+                    self.c.store.put("jobs", job)
+                draft.update(deleted_at=now(), status=draft.get("status") if draft.get("status") != "thinking" else "blocked")
+                self._put(draft)
+                self.c.store.event("brainstorm.deleted", {"draft_id": draft_id}, draft.get("brain_run_id"))
+            return {"draft": self._public(draft)}
+
+    def restore(self, draft_id, body, action_context=None):
+        if not isinstance(action_context, dict) or action_context.get("owner") is not True:
+            raise PermissionError("Only the owner may restore a brainstorm")
+        with self.c.lock, self.c.store.transaction():
+            draft = self._raw(draft_id)
+            if draft.pop("deleted_at", None):
+                self._put(draft)
+                self.c.store.event("brainstorm.restored", {"draft_id": draft_id}, draft.get("brain_run_id"))
+            return {"draft": self._public(draft)}
 
     def _request(self, operation, draft_id, body):
         from .controller import Conflict
@@ -287,6 +322,8 @@ class BrainstormManager:
         if not isinstance(body, dict) or set(body) - {"project", "idea", "title", "brain_harness", "target_branch", "autopilot", "ci_autofix", "idempotency_key"}:
             raise ValueError("Unsupported brainstorm fields")
         project = identifier(body.get("project"), "project"); settings = self.c.project(project)
+        from .projects import archived_projects
+        if project in archived_projects(self.c): raise ValueError("This project is deleted; restore it from Trash first")
         idea = _text(body.get("idea"), "brainstorm idea", 12000)
         harness = body.get("brain_harness") or settings.get("planner_harness", "codex")
         if harness not in settings.get("allowed_harnesses", ["codex", "claude"]): raise ValueError("Main brain is not enrolled")

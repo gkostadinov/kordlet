@@ -375,6 +375,8 @@ class BoardManager:
                 card["transition_blocked"] = {"plan": dependency_reason}
             elif card.get("dependency_preflight_error"):
                 card.update(status="blocked", dependency_blocked_reason=card["dependency_preflight_error"], available_transitions=["plan"])
+        from .attention import for_card
+        card["attention"] = for_card(self.c, card, run)
         return card
 
     def card(self, card_id):
@@ -401,11 +403,13 @@ class BoardManager:
         query = (search or "").strip().casefold()
         with self.c.lock, self.c.store.transaction():
             rows = self.c.store.db.execute("SELECT data FROM board_cards ORDER BY rowid DESC").fetchall()
+            from .projects import archived_projects
+            archived = archived_projects(self.c)
             cards = []
             for row in rows:
                 from .task_management import apply_lifecycle
                 card = apply_lifecycle(self.c, json.loads(row[0]))
-                if card.get("deleted_at"):
+                if card.get("deleted_at") or card["project"] in archived:
                     continue
                 if project and card["project"] != project or allowed_projects is not None and card["project"] not in allowed_projects:
                     continue
@@ -452,6 +456,9 @@ class BoardManager:
         projects = self.c.config.get("projects", {})
         project = body.get("project") or self.c.config.get("default_project") or (next(iter(projects)) if len(projects) == 1 else None)
         self.c.project(project)
+        from .projects import archived_projects
+        if project in archived_projects(self.c):
+            raise ValueError("This project is deleted; restore it from Trash first")
         description = body.get("description", body.get("idea", body.get("title", "")))
         if not isinstance(description, str) or not 1 <= len(description.strip()) <= 20000:
             raise ValueError("Describe the task in 1–20000 characters")

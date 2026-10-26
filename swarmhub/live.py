@@ -460,7 +460,10 @@ def run_status_text(c, run) -> str:
 
 def workspace_status_text(c, project=None) -> str:
     from .controller import TERMINAL
-    runs = [r for r in c.store.all("runs") if r.get("kind") not in {"session_history", "brainstorm", "workspace"} and (not project or r.get("project") == project)]
+    from .projects import archived_projects
+    hidden = archived_projects(c)
+    runs = [r for r in c.store.all("runs") if r.get("kind") not in {"session_history", "brainstorm", "workspace"}
+            and (not project or r.get("project") == project) and r.get("project") not in hidden]
     jobs = c.store.all("jobs")
     running = [j for j in jobs if j["status"] == "running" and j["stage"] != "answer" and (not project or j.get("project") == project)]
     active_runs = [r for r in runs if r["status"] not in TERMINAL]

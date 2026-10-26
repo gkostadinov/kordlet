@@ -422,13 +422,13 @@ class Handler(BaseHTTPRequestHandler):
                             "merge": role == "admin", "deploy": role == "admin"}
                 if method == "GET" and len(route) == 1:
                     query = parse_qs(parsed.query)
-                    if set(query) - {"project"} or any(len(values) != 1 for values in query.values()):
+                    if set(query) - {"project", "deleted"} or any(len(values) != 1 for values in query.values()):
                         raise ValueError("Invalid brainstorm query")
                     project = query.get("project", [None])[0]
                     if role == "brain":
                         self._brain_scope(worker, "runs:read", project)
                     allowed = self.server.brain_tokens[worker].get("projects", []) if role == "brain" else None
-                    value = manager.list(project=project, allowed_projects=allowed)
+                    value = manager.list(project=project, allowed_projects=allowed, deleted=query.get("deleted", ["0"])[0] == "1")
                     value["drafts"] = [draft_view(draft) for draft in value.get("drafts", [])]
                     return self._reply(200, value)
                 if method == "POST" and len(route) == 1:
@@ -449,6 +449,12 @@ class Handler(BaseHTTPRequestHandler):
                     if role != "admin":
                         raise PermissionError("Only the owner may explicitly retry a failed planning round")
                     return self._reply(200, manager.retry(route[1], self._body(), action_context=context()))
+                if len(route) == 3 and route[2] in {"delete", "restore"} and method == "POST":
+                    if role != "admin":
+                        raise PermissionError("Only the owner may delete or restore a brainstorm")
+                    self._body()
+                    action = manager.delete if route[2] == "delete" else manager.restore
+                    return self._reply(200, action(route[1], {}, action_context=context()))
                 if len(route) in {2, 3}:
                     with c.lock:
                         project = manager._raw(route[1])["project"]
@@ -468,6 +474,11 @@ class Handler(BaseHTTPRequestHandler):
                             self._brain_scope(worker, "runs:message", project)
                         return self._reply(200, draft_view(manager.message(route[1], self._body())))
                 return self._reply(404, {"error": "Unknown brainstorm route"})
+            if method == "POST" and len(route) == 3 and route[0] == "projects" and route[2] in {"delete", "restore"}:
+                if role != "admin":
+                    raise PermissionError("Only the owner may delete or restore a project")
+                self._body()
+                return self._reply(200, (projects.archive if route[2] == "delete" else projects.restore)(c, route[1]))
             if route[:1] == ["projects"] and (len(route) == 1 or len(route) == 2):
                 if role != "admin":
                     if method != "GET":
@@ -478,7 +489,8 @@ class Handler(BaseHTTPRequestHandler):
                     value["projects"] = [p for p in value["projects"] if p["id"] in allowed]
                     return self._reply(200, value)
                 if method == "GET" and len(route) == 1:
-                    return self._reply(200, projects.list_projects(c))
+                    query = parse_qs(parsed.query)
+                    return self._reply(200, projects.list_projects(c, archived=query.get("archived", ["0"])[0] == "1"))
                 if method == "POST":
                     body = self._body()
                     if route == ["projects", "preview"]:

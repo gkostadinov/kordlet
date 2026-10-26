@@ -225,3 +225,39 @@ Primary branch API: [GitHub branch endpoints](https://docs.github.com/en/rest/br
 ## Explicit recovery
 
 The owner can use **Retry failed stage** after fixing a login, machine or test configuration issue. It reuses the run and successful source checkpoints. The browser offers only a failed current-cycle Plan, Implement, Test or Review stage when no jobs are active, fewer than three attempts have occurred and publication has not been attempted. The server remains authoritative and can reject a stale or unsafe retry. An uncertain response retains the same retry key; the UI confirms success only after a controller receipt. Merge and deployment failures require reconciliation and never receive this retry action.
+
+## What needs you: `attention`
+
+Cards (`GET /api/v1/board`, `GET /api/v1/cards/<id>`) and brainstorm drafts carry
+`attention` when the owner can or must act. It says what happened in plain
+language and lists the actions that resolve it, so a client never shows a
+problem without its fix:
+
+```json
+{"level": "error", "title": "Implementation stopped",
+ "explanation": "The worker on windows couldn't take its project lock on the shared agent hub…",
+ "detail": "raw controller summary",
+ "actions": [
+   {"id": "retry", "label": "Retry implementation", "primary": true, "method": "POST",
+    "path": "/api/v1/runs/<run>/retry", "body": {"job_id": "<job>"}},
+   {"id": "repair", "label": "Fix the review findings", "method": "POST", "path": "/api/v1/runs/<run>/repair",
+    "body": {"job_id": "<job>"}, "input": {"name": "instructions", "label": "Anything the agent should know? (optional)"}},
+   {"id": "restart", "label": "Start over with a new plan", "method": "POST", "path": "/api/v1/cards/<id>/move",
+    "body": {"lane": "plan"}, "confirm": "…"},
+   {"id": "edit", "label": "Edit task", "client": "edit-task"},
+   {"id": "delete", "label": "Delete task", "client": "delete-task", "danger": true}]}
+```
+
+Clients send `method`/`path`/`body` as given, adding an `idempotency_key`, and
+collect an optional `input` value into the body. `client` actions are local
+(`edit-task`, `edit-plan`, `open-agents`, `scroll-questions`, `focus-composer`,
+`delete-task`, `delete-brainstorm`). Pending production approvals, blocked or
+failed runs, unanswered brainstorm questions, failed planning rounds and ready
+plans all produce attention.
+
+## Deleting brainstorms and projects
+
+| Route | Result |
+| --- | --- |
+| `POST /api/v1/brainstorms/<id>/delete` / `restore` | Owner-only. Hides the draft and stops its running round; `GET /api/v1/brainstorms?deleted=1` lists deleted drafts |
+| `POST /api/v1/projects/<id>/delete` / `restore` | Owner-only archive: the project, its cards and drafts disappear, new work is refused and workers drop it on their next sync. Refused (409) while tasks are in progress. `GET /api/v1/projects?archived=1` lists archived projects |
