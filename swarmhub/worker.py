@@ -46,6 +46,80 @@ TRANSCRIPT_BUFFER_ENTRIES = 1000
 TRANSCRIPT_BUFFER_BYTES = 4 * 1024 * 1024
 
 
+AGENT_STAGES = frozenset({"plan", "implement", "review", "answer", "brainstorm"})
+OWNER_WORKTREE_PREFIX = "kordlet-"
+APP_PROJECT_CACHE_S = 600
+
+
+def repo_identity(url) -> str | None:
+    """``host/owner/repo`` for https, ssh and scp-style remotes; credentials and .git dropped."""
+    if not isinstance(url, str) or not url.strip() or len(url) > 2048:
+        return None
+    text = url.strip()
+    scp = re.fullmatch(r"(?:[A-Za-z0-9._-]+@)?([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+):(?!//)(\S+)", text)
+    if scp:
+        host, path = scp.group(1), scp.group(2)
+    else:
+        parsed = urlsplit(text)
+        if parsed.scheme not in {"https", "http", "ssh", "git"} or not parsed.hostname or "." not in parsed.hostname:
+            return None
+        host, path = parsed.hostname, parsed.path
+    parts = [part for part in path.strip("/").split("/") if part]
+    if parts and parts[-1].endswith(".git"):
+        parts[-1] = parts[-1][:-4]
+    if len(parts) < 2 or any(part in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._~-]+", part) for part in parts):
+        return None
+    return (host + "/" + "/".join(parts)).lower()
+
+
+def app_project_candidates(home: Path, codex_home: Path | None = None, appdata: Path | None = None) -> dict:
+    """Folders the Codex app and Claude Desktop already treat as projects, read-only.
+
+    Sources: Codex app-server projects (state_*.sqlite project_roots), the Codex
+    app's saved local projects (.codex-global-state.json) and Claude Desktop
+    Code sessions (originCwd). Returns folder -> number of mentions.
+    """
+    found: dict = {}
+    def add(value):
+        if isinstance(value, str) and 0 < len(value) <= 4096 and os.path.isabs(value) and "\0" not in value and len(found) < 512:
+            found[value] = found.get(value, 0) + 1
+    codex = codex_home or home / ".codex"
+    databases = sorted(codex.glob("state_*.sqlite"), key=lambda path: int(re.sub(r"\D", "", path.stem) or 0))
+    if databases:
+        try:
+            import sqlite3
+            connection = sqlite3.connect(databases[-1].as_uri() + "?mode=ro", uri=True, timeout=2)
+            try:
+                for (path,) in connection.execute("select path from project_roots limit 256"):
+                    add(path)
+            finally:
+                connection.close()
+        except Exception:
+            LOG.info("Codex app project roots unavailable")
+    state = codex / ".codex-global-state.json"
+    try:
+        if state.is_file() and state.stat().st_size <= 32 * 1024 * 1024:
+            value = json.loads(state.read_text(encoding="utf-8"))
+            for project in (value.get("local-projects") or {}).values() if isinstance(value.get("local-projects"), dict) else []:
+                for path in (project.get("rootPaths") or [])[:8] if isinstance(project, dict) else []:
+                    add(path)
+            for path in (value.get("electron-saved-workspace-roots") or [])[:256]:
+                add(path)
+    except (OSError, ValueError, AttributeError):
+        LOG.info("Codex app saved projects unavailable")
+    desktop = appdata or (home / "Library" / "Application Support" / "Claude" if sys.platform == "darwin" else
+                          Path(os.environ["APPDATA"]) / "Claude" if os.name == "nt" and os.environ.get("APPDATA") else home / ".config" / "Claude")
+    sessions = sorted((desktop / "claude-code-sessions").glob("*/*/*.json"))[-2000:] if (desktop / "claude-code-sessions").is_dir() else []
+    for path in sessions:
+        try:
+            if path.stat().st_size <= 4 * 1024 * 1024:
+                record = json.loads(path.read_text(encoding="utf-8"))
+                add(record.get("originCwd") if isinstance(record, dict) else None)
+        except (OSError, ValueError):
+            continue
+    return found
+
+
 def _encoded_size(entry) -> int:
     # Same encoding as _request: ASCII escapes are what reach the controller.
     return len(json.dumps(entry, allow_nan=False))
@@ -326,6 +400,15 @@ class Worker:
         self._handoff: queue.Queue = queue.Queue()
         self._inflight: set = set()
         self._inflight_guard = threading.Lock()
+        # Owner checkouts the Codex app / Claude Desktop already show as projects.
+        self._owner_roots: set = set()
+        self._app_projects_cache = None
+        self._owner_guard = threading.Lock()
+        self._last_owner_gc = 0.0
+        retention = config.get("app_worktree_retention_hours", 72)
+        if isinstance(retention, bool) or not isinstance(retention, (int, float)) or not 0 <= retention <= 24 * 365:
+            raise ConfigError("app_worktree_retention_hours must be between 0 and 8760")
+        self._owner_retention_s = float(retention) * 3600
         self.projects = config.get("projects", {})
         managed_options = config.get("managed_projects", {})
         managed_enabled = managed_options is True or isinstance(managed_options, dict) and managed_options.get("enabled") is True
@@ -596,9 +679,18 @@ class Worker:
         os.close(fd)
         return None
 
+    def _owner_git_config(self, root) -> list:
+        """Inside an owner's checkout: never run its hooks or auto-gc/maintenance."""
+        text = str(root)
+        if not any(text == owner or text.startswith(owner + os.sep) for owner in list(getattr(self, "_owner_roots", ()))):
+            return []
+        hooks = self.state / "no-git-hooks"
+        hooks.mkdir(exist_ok=True, mode=0o700)
+        return ["-c", "core.hooksPath=" + str(hooks), "-c", "gc.auto=0", "-c", "maintenance.auto=false"]
+
     def _git(self, root: Path, *args, timeout=45, check=True):
         command = ["git", "-c", "commit.gpgsign=false", "-c", "user.name=Swarm Hub",
-                   "-c", "user.email=swarmhub@localhost", "-C", str(root), *args]
+                   "-c", "user.email=swarmhub@localhost", *self._owner_git_config(root), "-C", str(root), *args]
         output = {"stdout": [], "stderr": []}
         try:
             outcome = run_process(command, root, timeout_s=timeout,
@@ -638,7 +730,140 @@ class Worker:
             raise WorkerError("Invalid job attempt")
         return identifier(job["id"], "job id") + "-attempt-" + str(attempt)
 
-    def _workspace(self, job, local):
+    def _project_identity(self, local):
+        repo = local.get("github_repo")
+        if isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+            return "github.com/" + repo.lower()
+        root = Path(str(local.get("root", ""))).expanduser()
+        if root.is_absolute() and root.is_dir():
+            return repo_identity(self._git(root, "config", "--get", "remote.origin.url", timeout=10, check=False).stdout.strip())
+        return None
+
+    def _main_checkout_identity(self, path: Path):
+        """Identity of a main (non-linked, non-bare) checkout whose top level is ``path``."""
+        try:
+            if not path.is_absolute() or path.is_symlink() or not (path / ".git").is_dir() or (path / ".git").is_symlink():
+                return None
+            real = path.resolve()
+            probe = self._git(real, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", timeout=10, check=False)
+            lines = probe.stdout.splitlines()
+            if probe.returncode or len(lines) != 2 or Path(lines[0]).resolve() != real or Path(lines[1]).resolve() != real / ".git":
+                return None
+            return repo_identity(self._git(real, "config", "--get", "remote.origin.url", timeout=10, check=False).stdout.strip())
+        except (OSError, WorkerError):
+            return None
+
+    def _owner_checkout(self, local):
+        """The owner's own checkout of this repository that the Codex app or Claude
+        Desktop already shows as a project, or None (then nothing changes)."""
+        override = local.get("app_project_root")
+        if override is False or self.config.get("app_projects", True) is False:
+            return None
+        identity = self._project_identity(local)
+        if override is not None:
+            path = Path(str(override)).expanduser()
+            if not isinstance(override, str) or not path.is_absolute():
+                LOG.warning("Ignoring app_project_root: it must be an absolute path")
+                return None
+            found = self._main_checkout_identity(path)
+            if found is None or identity is not None and found != identity:
+                LOG.warning("Ignoring app_project_root: not a main checkout of the enrolled repository")
+                return None
+            return self._adopt_owner_root(path.resolve())
+        # Discovery serves managed projects (worker-private source clones); an
+        # enrolled root may already be the owner's chosen checkout.
+        if identity is None or local.get("managed") is not True:
+            return None
+        with self._owner_guard:
+            cached = self._app_projects_cache
+            if cached is None or time.monotonic() - cached[0] > APP_PROJECT_CACHE_S:
+                ranked: dict = {}
+                home = self.config.get("app_projects_home")
+                candidates = (app_project_candidates(Path(home)) if isinstance(home, str) and os.path.isabs(home) else
+                              app_project_candidates(Path.home(), Path(os.environ["CODEX_HOME"]) if os.environ.get("CODEX_HOME") else None))
+                for folder, mentions in sorted(candidates.items(), key=lambda item: (-item[1], len(item[0])))[:128]:
+                    found = self._main_checkout_identity(Path(folder))
+                    if found is not None and found not in ranked:
+                        ranked[found] = folder
+                cached = self._app_projects_cache = (time.monotonic(), ranked)
+        folder = cached[1].get(identity)
+        if folder is None:
+            return None
+        root = Path(folder).resolve()
+        managed = Path(str(local.get("root", ""))).expanduser()
+        if root.is_relative_to(self.state) or managed.is_absolute() and managed.resolve() == root and local.get("managed") is True:
+            return None
+        return self._adopt_owner_root(root)
+
+    def _adopt_owner_root(self, root: Path) -> Path:
+        self._owner_roots.add(str(root))
+        return root
+
+    def _owner_registry(self) -> dict:
+        path = self.state / "app-worktrees.json"
+        try:
+            value = json.loads(path.read_text(encoding="utf-8")) if path.is_file() and not path.is_symlink() else {}
+        except (OSError, ValueError):
+            value = {}
+        return value if isinstance(value, dict) else {}
+
+    def _record_owner_worktree(self, path: Path, **fields):
+        with self._owner_guard:
+            registry = self._owner_registry()
+            entry = registry.get(str(path), {})
+            registry[str(path)] = {**entry, **fields}
+            _atomic_json(self.state / "app-worktrees.json", registry)
+
+    def _is_owner_worktree(self, path: Path) -> bool:
+        return str(Path(path).resolve()) in self._owner_registry()
+
+    def _gc_owner_worktrees(self, now=None):
+        """Remove finished Kordlet worktrees from owners' checkouts after the retention window.
+
+        Only paths this worker registered under <owner>/.claude/worktrees/kordlet-*
+        are touched; removal unlocks and `git worktree remove`s them, which also
+        deletes their admin directory. Nothing else in the owner's repo changes.
+        """
+        now = time.time() if now is None else now
+        for text, entry in list(self._owner_registry().items()):
+            path, owner = Path(text), Path(str(entry.get("owner", "")))
+            finished, created = entry.get("finished_at"), entry.get("created_at", 0)
+            due = (isinstance(finished, (int, float)) and now - finished >= self._owner_retention_s
+                   or not isinstance(finished, (int, float)) and now - float(created or 0) >= self._owner_retention_s + 86400)
+            if not due:
+                continue
+            if (not owner.is_absolute() or path.parent != owner / ".claude" / "worktrees" or not path.name.startswith(OWNER_WORKTREE_PREFIX)
+                    or not (owner / ".git").is_dir()):
+                LOG.warning("Unexpected owner worktree record left untouched")
+                continue
+            self._owner_roots.add(str(owner))
+            listed = self._git(owner, "worktree", "list", "--porcelain", timeout=20, check=False).stdout.splitlines()
+            if "worktree " + str(path) in listed:
+                self._git(owner, "worktree", "unlock", str(path), timeout=20, check=False)
+                if self._git(owner, "worktree", "remove", "--force", str(path), timeout=120, check=False).returncode:
+                    LOG.warning("Owner worktree removal deferred; it will be retried")
+                    continue
+            with self._owner_guard:
+                registry = self._owner_registry()
+                registry.pop(text, None)
+                _atomic_json(self.state / "app-worktrees.json", registry)
+
+    def _owner_worktree(self, job, owner: Path, root: Path, base: str) -> Path:
+        """A detached, locked linked worktree of the owner's checkout under
+        <owner>/.claude/worktrees, so Claude Desktop files the session under the
+        owner's project. No branch or ref is created; hooks never run."""
+        path = owner / ".claude" / "worktrees" / (OWNER_WORKTREE_PREFIX + self._attempt_name(job))
+        if path.exists() or path.is_symlink():
+            raise WorkerError("Job worktree already exists; inspect interrupted work before replaying")
+        if self._git(owner, "cat-file", "-e", base + "^{commit}", check=False).returncode:
+            # Objects only: no refs, no FETCH_HEAD in the owner's repository.
+            self._git(owner, "fetch", "--no-tags", "--no-write-fetch-head", str(root), base, timeout=300)
+        self._record_owner_worktree(path, owner=str(owner), job_id=job["id"], created_at=time.time(), finished_at=None)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._git(owner, "worktree", "add", "--detach", "--lock", "--reason", "Kordlet job " + job["id"], str(path), base, timeout=300)
+        return path
+
+    def _workspace(self, job, local, owner=None):
         root = Path(local["root"]).expanduser().resolve()
         if not root.is_dir():
             raise WorkerError("Enrolled project root is unavailable", reason="runtime_missing", category="runtime")
@@ -682,8 +907,16 @@ class Worker:
             parent.mkdir(parents=True, exist_ok=True)
         else:
             parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        branch = "codex/swarm-" + self.id + "-" + self._attempt_name(job)
-        self._git(root, "worktree", "add", "-b", branch, str(path), base)
+        placement = owner / ".claude" / "worktrees" / (OWNER_WORKTREE_PREFIX + self._attempt_name(job)) if owner else None
+        # Only where the owner's checkout ignores it, so its `git status` never changes.
+        if placement is not None and self._git(owner, "check-ignore", "-q", str(placement.relative_to(owner)), check=False).returncode:
+            LOG.info("Owner checkout does not ignore .claude/worktrees; using the worker's own worktree")
+            placement = None
+        if placement is not None:
+            path = self._owner_worktree(job, owner, root, base)
+        else:
+            branch = "codex/swarm-" + self.id + "-" + self._attempt_name(job)
+            self._git(root, "worktree", "add", "-b", branch, str(path), base)
         bundles = workspace.get("bundles", [])
         if not isinstance(bundles, list) or len(bundles) > 24:
             raise WorkerError("Invalid workspace bundles", reason="artifact_invalid", category="integrity")
@@ -893,7 +1126,8 @@ class Worker:
         from .dependencies import DependencyError, prepare
         if not allowed:
             raise DependencyError("dependency_not_authorized", "Automatic dependency setup is not enrolled on this worker")
-        if not cwd.resolve().is_relative_to(self.worktrees.resolve()) or cwd.resolve() == Path(local["root"]).expanduser().resolve():
+        if (not (cwd.resolve().is_relative_to(self.worktrees.resolve()) or self._is_owner_worktree(cwd))
+                or cwd.resolve() == Path(local["root"]).expanduser().resolve()):
             raise DependencyError("dependency_scope", "Dependency setup may only use this worker's isolated job directory")
         self._dependency_enabled = True
         runtime = getattr(self, "_runtime", None)
@@ -1325,7 +1559,10 @@ class Worker:
                     resource = str(local["hub_resource"]).format(worker_id=self.id, project_id=job["project"], run_id=job["run_id"], job_id=job["id"])
                     with self._hub_guard:
                         bridge.acquire(resource)
-                cwd, base = self._workspace(job, local)
+                # Agent sessions land in the owner's existing app project: Codex via the
+                # app-server projectId, Claude Desktop via a worktree of that checkout.
+                owner = self._owner_checkout(local) if job["stage"] in AGENT_STAGES else None
+                cwd, base = self._workspace(job, local, owner if job.get("harness") == "claude" else None)
                 git_marker = cwd / ".git"
                 if git_marker.is_symlink() or not git_marker.is_file() or git_marker.stat().st_size > 8192:
                     raise WorkerError("Job must use its worker-created Git worktree metadata", reason="reference_mismatch", category="integrity")
@@ -1353,6 +1590,8 @@ class Worker:
                     # Names the Claude session (/resume picker, Remote Control) and the
                     # Codex app-server thread; the adapter sanitizes and bounds it.
                     harness_settings["_session_name"] = str(job.get("title") or job["id"])[:240]
+                    if owner is not None:
+                        harness_settings["_app_project_root"] = str(owner)
                     prompt = job.get("prompt")
                     if not isinstance(prompt, str) or len(prompt) > 30000:
                         raise WorkerError("Invalid agent prompt")
@@ -1431,6 +1670,8 @@ class Worker:
                             or git_marker.stat().st_size > 8192 or git_marker.read_bytes() != expected_marker):
                         raise WorkerError("Agent changed Git worktree metadata; no source operation was accepted", reason="source_mismatch", category="integrity")
                     self._merge_accounts(result.get("account_observations", []))
+                    if owner is not None:
+                        result.setdefault("data", {})["app_project"] = {"root": str(owner), "owner_worktree": self._is_owner_worktree(cwd)}
                 if runtime:
                     result.setdefault("data", {})["runtime"] = runtime.public()
                 if cancelled():
@@ -1531,6 +1772,23 @@ class Worker:
                     self.stop.set()
                     LOG.error("Machine reservation release requires inspection; worker will stop")
             self._active_cancelled = None
+            self._finish_owner_worktrees(job["id"])
+
+    def _finish_owner_worktrees(self, job_id):
+        """Start the retention clock of this job's owner worktrees (removed by _gc_owner_worktrees)."""
+        try:
+            with self._owner_guard:
+                registry = self._owner_registry()
+                changed = False
+                for entry in registry.values():
+                    if isinstance(entry, dict) and entry.get("job_id") == job_id and entry.get("finished_at") is None:
+                        entry["finished_at"], changed = time.time(), True
+                if changed:
+                    _atomic_json(self.state / "app-worktrees.json", registry)
+            if changed and self._owner_retention_s == 0:
+                self._gc_owner_worktrees()
+        except (OSError, WorkerError):
+            LOG.warning("Owner worktree bookkeeping deferred")
 
     def _flush_receipts(self):
         for path in sorted(self.receipts.glob("*.json")):
@@ -1753,6 +2011,12 @@ class Worker:
                     self._request(self._api("heartbeat"), self._heartbeat_body())
                     if time.monotonic() - self._last_hub_heartbeat > 180:
                         self._heartbeat_hub("idle")
+                    if time.monotonic() - self._last_owner_gc > 600:
+                        self._last_owner_gc = time.monotonic()
+                        try:
+                            self._gc_owner_worktrees()
+                        except (OSError, WorkerError):
+                            LOG.warning("Owner worktree cleanup deferred")
                     try:
                         handed = self._handoff.get_nowait()
                     except queue.Empty:

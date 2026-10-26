@@ -44,8 +44,13 @@ for raw in sys.stdin:
     method, params, rid = msg.get("method"), msg.get("params") or {{}}, msg.get("id")
     if method == "initialize":
         send({{"id": rid, "result": {{"userAgent": "fake"}}}})
+    elif method == "project/list":
+        projects = Path(__file__).with_suffix(".projects")
+        if MODE == "project-error" or not projects.exists():
+            send({{"id": rid, "error": {{"code": -32600, "message": "experimental API not enabled"}}}}); continue
+        send({{"id": rid, "result": {{"data": json.loads(projects.read_text()), "nextCursor": None}}}})
     elif method == "thread/start":
-        if MODE == "thread-fail":
+        if MODE == "thread-fail" or MODE == "project-refused" and params.get("projectId"):
             send({{"id": rid, "error": {{"code": -32603, "message": "no thread for you"}}}}); continue
         send({{"id": rid, "result": {{"thread": {{"id": "{thread}", "source": "vscode"}}}}}})
         note("thread/started", {{"thread": {{"id": "{thread}"}}}})
