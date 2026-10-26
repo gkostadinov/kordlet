@@ -43,3 +43,33 @@ and conversation separately.
 See the official [Codex CLI command reference](https://developers.openai.com/codex/cli/reference/)
 and [Claude Desktop documentation](https://code.claude.com/docs/en/desktop#coming-from-the-cli)
 for the installed harness’s supported UI and CLI behavior.
+
+## Show job sessions under your existing project (opt-in)
+
+By default each job runs in the worker's own worktree, so the Codex app and
+Claude Desktop each list it as a separate project. Set `"app_projects": true`
+in a worker's config to file sessions under the project you already have open
+in those apps for the same repository:
+
+- The worker finds your checkout of the repository on that machine from the
+  Codex app's saved projects and Claude Desktop's sessions, matching the
+  `origin` URL. It accepts only a main checkout, never a linked worktree. Set
+  `app_project_root` per project to choose it explicitly, or `false` to opt one
+  project out.
+- **Claude:** the job runs in `<checkout>/.claude/worktrees/kordlet-<job>-attempt-N`
+  (`git worktree add --detach --lock`). Claude Desktop files sessions there
+  under your project. This is used only where `.claude/worktrees` is already
+  ignored, so `git status` in your checkout doesn't change. No branches are
+  created, and your hooks and maintenance are disabled for the worker's own git
+  commands. The worktrees are removed `app_worktree_retention_hours` (default
+  72) after the job, so you can still open the session in the app until then.
+- **Codex:** the app-server thread is started with your project's `projectId`.
+  The Codex app's sidebar shows that assignment only once the app's
+  unified-projects sync is on; until then Codex threads still appear on their own.
+
+Trade-offs while a Claude job runs inside your checkout:
+- Claude also reads your working copy's `CLAUDE.md`.
+- Tools that search upward (Node module resolution, config files) can find your
+  `node_modules` or configs.
+- Your git hooks run if the agent commits.
+- Your repository's `.git/worktrees` holds one locked entry per job until cleanup.

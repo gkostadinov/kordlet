@@ -78,7 +78,7 @@ class AppProjectTests(unittest.TestCase):
         key.chmod(0o600)
         self.state = self.root / "worker-state"
         self.worker = Worker({"id": "w", "machine": "mac", "controller": "http://127.0.0.1:1", "token_file": str(key),
-                              "state_dir": str(self.state), "app_projects_home": str(self.home),
+                              "state_dir": str(self.state), "app_projects": True, "app_projects_home": str(self.home),
                               "harnesses": {"claude": {"binary": sys.executable}, "codex": {"binary": sys.executable}},
                               "projects": {"widget": {"root": str(self.managed), "managed": True, "github_repo": "acme/widget"}}})
         self.local = self.worker.projects["widget"]

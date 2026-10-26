@@ -794,7 +794,8 @@ class Worker:
         """The owner's own checkout of this repository that the Codex app or Claude
         Desktop already shows as a project, or None (then nothing changes)."""
         override = local.get("app_project_root")
-        if override is False or self.config.get("app_projects", True) is False:
+        # Opt-in: Claude jobs then run in <owner checkout>/.claude/worktrees (see docs/sessions.md).
+        if override is False or override is None and self.config.get("app_projects", False) is not True:
             return None
         identity = self._project_identity(local)
         if override is not None:
