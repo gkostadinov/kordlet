@@ -1226,10 +1226,14 @@ class _CodexAppServer:
     Codex app; queue steers use turn/steer (native mid-turn guidance), interrupt
     steers use turn/interrupt followed by turn/start on the same thread.
     """
-    def __init__(self, steer, publish, new_turn, remaining, *, cwd, stage, prompt, sandbox, model, effort, schema, label, secrets):
+    def __init__(self, steer, publish, new_turn, remaining, *, cwd, stage, prompt, sandbox, model, effort, schema, label, secrets,
+                 app_root=None):
         self.steer, self.publish, self.new_turn, self.remaining = steer, publish, new_turn, remaining
         self.cwd, self.stage, self.prompt, self.sandbox, self.model = str(cwd), stage, prompt, sandbox, model
         self.effort, self.schema, self.label, self.secrets = effort, schema, label, secrets
+        # The owner's checkout an existing Codex app project uses (resolved by the worker).
+        self.app_root = os.path.realpath(app_root) if isinstance(app_root, str) and os.path.isabs(app_root) else None
+        self.project_id = None
         self.feed = StdinFeed()
         self.calls: dict = {}
         self.next_id = 0
@@ -1254,11 +1258,29 @@ class _CodexAppServer:
         return [{"type": "text", "text": text, "text_elements": []}]
 
     def initial(self, prompt) -> str:
-        self._send("initialize", {"clientInfo": {"name": "kordlet", "title": "Kordlet", "version": "0.1.0"}})
+        # project/list and thread/start.projectId are experimental app-server API.
+        self._send("initialize", {"clientInfo": {"name": "kordlet", "title": "Kordlet", "version": "0.1.0"},
+                                  **({"capabilities": {"experimentalApi": True}} if self.app_root else {})})
         self.feed.write(json.dumps({"method": "initialized"}))
-        self._send("thread/start", {"cwd": self.cwd, "sandbox": self.sandbox, "approvalPolicy": "never", "ephemeral": False,
-                                    **({"model": self.model} if self.model else {})})
+        if self.app_root:
+            self._send("project/list", {"limit": 100})
+        else:
+            self._start_thread()
         return ""
+
+    def _start_thread(self):
+        self._send("thread/start", {"cwd": self.cwd, "sandbox": self.sandbox, "approvalPolicy": "never", "ephemeral": False,
+                                    **({"model": self.model} if self.model else {}),
+                                    **({"projectId": self.project_id} if self.project_id else {})})
+
+    def _match_project(self, result):
+        for project in (result.get("data") if isinstance(result.get("data"), list) else [])[:100]:
+            roots = project.get("roots") if isinstance(project, dict) and isinstance(project.get("roots"), list) else []
+            if isinstance(project.get("id"), str) and _STEER_ID.fullmatch(project["id"]) and any(
+                    isinstance(root, dict) and isinstance(root.get("path"), str) and os.path.isabs(root["path"])
+                    and os.path.realpath(root["path"]) == self.app_root for root in roots[:16]):
+                return project["id"]
+        return None
 
     def _start_turn(self, text, batch=None):
         params = {"threadId": self.thread, "input": self._input(text)}
@@ -1292,10 +1314,19 @@ class _CodexAppServer:
         result = message.get("result") if isinstance(message.get("result"), dict) else {}
         if method == "initialize" and error:
             self._fail("initialize_failed")
+        elif method == "project/list":
+            # Without a matching project (or API) the thread starts unassigned, as before.
+            self.project_id = None if error else self._match_project(result)
+            if not self.feed.closed:
+                self._start_thread()
         elif method == "thread/start":
             thread = (result.get("thread") or {}).get("id") if not error and isinstance(result.get("thread"), dict) else None
             from .session_links import valid_session_id
             if not valid_session_id(thread):
+                if self.project_id:
+                    self.project_id = None  # project vanished or refused: start unassigned instead
+                    self._start_thread()
+                    return []
                 self._fail("thread_start_failed")
                 return []
             self.thread = thread
@@ -1621,7 +1652,7 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
             on_event("progress", {"harness": harness, "event_type": safe_kind, "events_seen": event_count})
             last_progress = now
     transport = harness_transport(harness, settings, stage)
-    turn_prompt, resume, persistent, fallback, remote_url = prompt, None, False, None, None
+    turn_prompt, resume, persistent, fallback, remote_url, app_project = prompt, None, False, None, None, None
     while True:
         new_turn()
         native = transport != "exec" and resume is None
@@ -1637,7 +1668,8 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
                     sandbox={"full_access": "danger-full-access", "read_only": "read-only"}.get(mode, "workspace-write"),
                     model=validate_model(settings.get("model")), effort=validate_reasoning_effort("codex", settings.get("reasoning_effort")),
                     schema=strict_schema(_plan_schema() if stage == "plan" else _review_schema()) if stage in {"plan", "review"} else None,
-                    label=session_label(settings.get("_session_name") or "", stage), secrets=secrets)
+                    label=session_label(settings.get("_session_name") or "", stage), secrets=secrets,
+                    app_root=settings.get("_app_project_root"))
             elif native and harness == "claude" and "--input-format" in command and "--session-id" in command:
                 driver = _ClaudeStream(steer, publish, new_turn, remaining, session_id=command[command.index("--session-id") + 1],
                     stage=stage, label=session_label(settings.get("_session_name") or "", stage),
@@ -1676,6 +1708,8 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
             continue
         if isinstance(used, _ClaudeStream):
             remote_url = used.remote_url or remote_url
+        if isinstance(used, _CodexAppServer) and used.project_id and used.thread:
+            app_project = used.project_id
         interrupted = used is None and steer.interrupt and outcome["error"] == "cancelled" and not owner_cancelled
         turn_ok = (outcome["returncode"] == 0 or outcome["error"] == "completed_cleanup") and finished and not failed and outcome["error"] in (None, "completed_cleanup")
         steer.poll(force=True)
@@ -1708,6 +1742,8 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
         result["data"]["transport_fallback"] = fallback
     if remote_url:
         result["data"]["remote_url"] = remote_url
+    if app_project:
+        result["data"]["codex_project_id"] = app_project
     if stage in {"plan", "brainstorm"} and ok:
         from .brainstorm import decode_response, ResponseFormatError
         try:
