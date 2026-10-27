@@ -14,6 +14,7 @@ import threading
 import time
 
 from .adapters import resolve_binary
+from .procs import NO_WINDOW
 
 MAX_OUTPUT = 256 * 1024
 TIMEOUT = 15
@@ -45,7 +46,7 @@ def _kill(process):
 
 
 def _spawn(command, interactive=False):
-    return subprocess.Popen(command, stdin=subprocess.PIPE if interactive else subprocess.DEVNULL,
+    return subprocess.Popen(command, creationflags=NO_WINDOW, stdin=subprocess.PIPE if interactive else subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             start_new_session=os.name == "posix")
 

@@ -7,6 +7,7 @@ import urllib.error
 import urllib.request
 
 from .config import read_secret
+from .procs import NO_WINDOW
 
 
 class GitHubUnavailable(ValueError):
@@ -48,7 +49,7 @@ class GitHubAPI:
                 with self.opener.open(request, timeout=12) as response:
                     raw = response.read(1024 * 1024 + 1)
             elif self.use_cli:
-                result = subprocess.run([self.gh_binary, "api", "--hostname", "github.com", path], stdin=subprocess.DEVNULL,
+                result = subprocess.run([self.gh_binary, "api", "--hostname", "github.com", path], creationflags=NO_WINDOW, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, check=False)
                 if result.returncode:
                     raise GitHubUnavailable("GitHub metadata is unavailable; check the configured read access")

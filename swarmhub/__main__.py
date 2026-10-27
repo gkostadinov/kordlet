@@ -15,6 +15,7 @@ import urllib.request
 import uuid
 
 from .config import ConfigError, load, read_secret
+from .procs import NO_WINDOW
 
 
 def request(config, path, body=None):
@@ -121,7 +122,7 @@ def main(argv=None):
                 for harness in ("codex", "claude"):
                     try:
                         binary = resolve_binary(harness, c.get("harnesses", {}).get(harness, {}))
-                        probe = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=15)
+                        probe = subprocess.run([binary, "--version"], creationflags=NO_WINDOW, capture_output=True, text=True, timeout=15)
                         result["harnesses"][harness] = {"available": probe.returncode == 0, "binary": binary,
                                                          "version": probe.stdout.strip()[:160] if probe.returncode == 0 else "unavailable"}
                     except (ValueError, OSError, subprocess.SubprocessError):

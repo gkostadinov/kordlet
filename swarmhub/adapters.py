@@ -26,6 +26,7 @@ import time
 from typing import Callable
 import uuid
 
+from .procs import NO_WINDOW
 from .worker_modes import effective_permission_mode, validate_permission_mode
 from .execution_settings import validate_model, validate_reasoning_effort
 
@@ -134,13 +135,13 @@ BRAINSTORM_CODEX_FEATURES = tuple(feature for feature in EVIDENCE_CODEX_FEATURES
 @lru_cache(maxsize=16)
 def _brainstorm_capabilities(harness, binary, modified):
     argv = [binary, "exec", "--help"] if harness == "codex" else [binary, "--help"]
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+    result = subprocess.run(argv, creationflags=NO_WINDOW, capture_output=True, text=True, timeout=10)
     required = (("--ignore-user-config", "--strict-config", "--disable") if harness == "codex" else
                 ("--tools", "--allowedTools", "--strict-mcp-config", "--mcp-config", "--safe-mode", "--restricted", "--no-chrome", "--disable-slash-commands", "--json-schema"))
     if result.returncode or any(flag not in result.stdout[:60000] for flag in required):
         raise ValueError("Installed harness cannot isolate read-only brainstorming integrations")
     if harness == "codex":
-        features = subprocess.run([binary, "features", "list"], capture_output=True, text=True, timeout=10)
+        features = subprocess.run([binary, "features", "list"], creationflags=NO_WINDOW, capture_output=True, text=True, timeout=10)
         names = {line.split()[0] for line in features.stdout[:60000].splitlines() if line.split()}
         if features.returncode or not set(BRAINSTORM_CODEX_FEATURES) <= names:
             raise ValueError("Installed Codex lacks required brainstorming isolation features")
@@ -151,7 +152,7 @@ def _brainstorm_capabilities(harness, binary, modified):
 def _evidence_capabilities(harness, binary, modified):
     """Probe help/features only; unsupported isolation fails before any model call."""
     argv = [binary, "exec", "--help"] if harness == "codex" else [binary, "--help"]
-    help_result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+    help_result = subprocess.run(argv, creationflags=NO_WINDOW, capture_output=True, text=True, timeout=10)
     help_text = help_result.stdout[:60000]
     required = (("--ignore-user-config", "--ignore-rules", "--ephemeral", "--strict-config", "--disable")
                 if harness == "codex" else ("--tools", "--strict-mcp-config", "--mcp-config", "--safe-mode",
@@ -159,7 +160,7 @@ def _evidence_capabilities(harness, binary, modified):
     if help_result.returncode or any(flag not in help_text for flag in required):
         raise ValueError("Installed harness does not support context-only evidence isolation")
     if harness == "codex":
-        features = subprocess.run([binary, "features", "list"], capture_output=True, text=True, timeout=10)
+        features = subprocess.run([binary, "features", "list"], creationflags=NO_WINDOW, capture_output=True, text=True, timeout=10)
         names = {line.split()[0] for line in features.stdout[:60000].splitlines() if line.split()}
         if features.returncode or not set(EVIDENCE_CODEX_FEATURES) <= names:
             raise ValueError("Installed Codex lacks required evidence isolation features")
@@ -192,7 +193,7 @@ def session_label(title, stage) -> str:
 def _help_text(binary, modified, *subcommand) -> str:
     """Cached ``--help`` probe; failures read as an unsupported feature, never an error."""
     try:
-        result = subprocess.run([binary, *subcommand, "--help"], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+        result = subprocess.run([binary, *subcommand, "--help"], creationflags=NO_WINDOW, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return ""
     return result.stdout[:60000] if result.returncode == 0 else ""
@@ -394,7 +395,7 @@ def _drop_nulls(value):
 def _posix_processes():
     """Read identities and ancestry only; never arguments or environments."""
     try:
-        result = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,stat=,lstart="],
+        result = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,stat=,lstart="], creationflags=NO_WINDOW,
                                 capture_output=True, text=True, timeout=2)
         if result.returncode or len(result.stdout) > 2 * 1024 * 1024:
             return None
@@ -460,7 +461,7 @@ def _stop_process(process: subprocess.Popen, descendants=None) -> bool:
         signal_descendants(signal.SIGTERM)
     try:
         if os.name == "nt" and process.poll() is None:
-            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], creationflags=NO_WINDOW,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
         elif os.name != "nt" and process.poll() is None:
             os.killpg(process.pid, signal.SIGTERM)
@@ -519,7 +520,7 @@ def run_process(argv: list[str], cwd: Path, *, stdin: str = "", timeout_s: float
     """
     if not argv or not all(isinstance(a, str) and "\0" not in a for a in argv):
         raise ValueError("Command must be a nonempty argv list")
-    options = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    options = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | NO_WINDOW}
     start = time.monotonic()
     process = subprocess.Popen(argv, cwd=str(cwd), stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,

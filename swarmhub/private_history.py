@@ -21,6 +21,7 @@ from urllib.parse import urlencode
 
 from .adapters import redact
 from .config import read_secret
+from .procs import NO_WINDOW
 from .source_sync import _remote_repo
 
 NODES = {"macbook", "macos-vm", "ubuntu-vm", "windows"}
@@ -337,7 +338,7 @@ class HistoryPaths:
                     path = Path(source)
                     if not path.is_dir() or kordlet_workspace(path, self.exclude):
                         continue
-                    result = subprocess.run(["git", "-C", str(path), "remote", "get-url", "--all", "origin"],
+                    result = subprocess.run(["git", "-C", str(path), "remote", "get-url", "--all", "origin"], creationflags=NO_WINDOW,
                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=3)
                     if len(result.stdout) > 16384:
                         continue

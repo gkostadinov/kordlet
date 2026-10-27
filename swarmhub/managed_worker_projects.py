@@ -11,6 +11,7 @@ import time
 import uuid
 
 from .config import commands, identifier
+from .procs import NO_WINDOW
 from .source_sync import _remote_repo, policy
 
 
@@ -133,10 +134,10 @@ class ManagedProjects:
                    else ["git", "-c", "credential.interactive=false", "-c", "http.followRedirects=false", "clone",
                          "--no-checkout", "--", "https://github.com/" + entry["github_repo"] + ".git", str(temporary)])
         try:
-            result = subprocess.run(command, env=env, capture_output=True, timeout=180)
+            result = subprocess.run(command, creationflags=NO_WINDOW, env=env, capture_output=True, timeout=180)
             if result.returncode:
                 raise ValueError("repository_access_required")
-            result = subprocess.run(["git", "-C", str(temporary), "remote", "get-url", "--all", "origin"],
+            result = subprocess.run(["git", "-C", str(temporary), "remote", "get-url", "--all", "origin"], creationflags=NO_WINDOW,
                                     env=env, capture_output=True, text=True, timeout=15)
             if result.returncode or _remote_repo(result.stdout.strip()) != entry["github_repo"].casefold():
                 raise ValueError("repository_remote_mismatch")

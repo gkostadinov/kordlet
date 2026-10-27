@@ -20,6 +20,7 @@ from urllib.parse import quote, urlsplit
 
 from .config import identifier
 from .github_api import branch_name
+from .procs import NO_WINDOW
 from .store import now
 
 _KEY = "managed_projects"
@@ -203,7 +204,7 @@ def _read(binary, path):
     if not binary:
         raise _Unavailable("GitHub CLI is unavailable on the controller; configure its existing repository read login")
     try:
-        result = subprocess.run([binary, "api", "--hostname", "github.com", path],
+        result = subprocess.run([binary, "api", "--hostname", "github.com", path], creationflags=NO_WINDOW,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12, check=False)
         if result.returncode:
             raise _Unavailable("GitHub repository read failed; check its name and the controller's existing gh login and access")

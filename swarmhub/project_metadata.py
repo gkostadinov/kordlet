@@ -7,6 +7,7 @@ import shutil
 import subprocess
 
 from .github_api import branch_name
+from .procs import NO_WINDOW
 
 
 def collect(projects: dict) -> dict:
@@ -24,7 +25,7 @@ def collect(projects: dict) -> dict:
         if not binary:
             continue
         def read(path):
-            result = subprocess.run([binary, "api", "--hostname", "github.com", path], capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
+            result = subprocess.run([binary, "api", "--hostname", "github.com", path], creationflags=NO_WINDOW, capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
             if result.returncode or len(result.stdout) > 2 * 1024 * 1024:
                 raise ValueError("GitHub metadata unavailable")
             return json.loads(result.stdout)

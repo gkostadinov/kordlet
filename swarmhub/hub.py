@@ -10,6 +10,8 @@ import sys
 import uuid
 from contextlib import contextmanager
 
+from .procs import NO_WINDOW
+
 
 class HubError(RuntimeError):
     """A hub operation failed; mutations can have an unknown outcome and are never retried."""
@@ -66,7 +68,7 @@ class HubBridge:
     def _run(self, *args):
         # No shell, arbitrary command templates, retries, or transcript access.
         try:
-            process = subprocess.run([sys.executable, self.launcher, *args], stdin=subprocess.DEVNULL,
+            process = subprocess.run([sys.executable, self.launcher, *args], creationflags=NO_WINDOW, stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                      encoding="utf-8", timeout=25, check=False)
         except (OSError, UnicodeError, subprocess.TimeoutExpired):
