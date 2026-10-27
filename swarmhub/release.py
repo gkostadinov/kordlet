@@ -17,11 +17,10 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tarfile
 import time
 
-from .procs import NO_WINDOW
+from .procs import NO_WINDOW, console_python
 
 ENTRIES = ("swarmhub", "scripts", "pyproject.toml")
 MAX_BUNDLE = 48 * 1024 * 1024
@@ -113,7 +112,7 @@ def install(data: bytes, expected_sha256: str, expected_version: str, root: Path
         _extract(data, staging)
         if compute_version(staging) != expected_version:
             raise ValueError("Release bundle does not contain the published version")
-        probe = subprocess.run([sys.executable, "-c", "import swarmhub.worker, swarmhub.server, swarmhub.adapters"],
+        probe = subprocess.run([console_python(), "-c", "import swarmhub.worker, swarmhub.server, swarmhub.adapters"],
                                cwd=str(staging), stdin=subprocess.DEVNULL, capture_output=True, timeout=120,
                                env={**os.environ, "PYTHONPATH": str(staging), "PYTHONDONTWRITEBYTECODE": "1"}, creationflags=NO_WINDOW)
         if probe.returncode:

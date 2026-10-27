@@ -23,6 +23,7 @@ import time
 
 from .adapters import run_process
 from .dependencies import DependencyError, _file, _package_roots
+from .procs import console_python
 
 MAX_CANDIDATES = 24
 MAX_RANGES = 128
@@ -327,7 +328,7 @@ def _paths(settings, kind, home, platform, excluded):
                     values.extend(sorted(islice(base.glob("node*/bin/node"), MAX_CANDIDATES)))
         else:
             patterns = [".local/share/uv/python/*/bin/python3*", ".pyenv/versions/*/bin/python3*", ".config/kordlet/runtime/python/*/bin/python3*"]
-            values.append(Path(sys.executable))
+            values.append(Path(console_python()))
             if platform == "win32":
                 patterns += ["AppData/Local/Programs/Python/Python*/python.exe", "AppData/Roaming/uv/python/*/python.exe",
                              ".config/kordlet/runtime/python/*/python.exe"]

@@ -35,6 +35,7 @@ from .adapters import (OUTPUT_CHARS, STEERABLE_STAGES, _environment_secrets, cli
                        one_line, redact, resolve_binary, run_harness, run_process, steer_entry)
 from .config import ConfigError, commands, identifier, read_secret
 from .github_api import GitHubAPI
+from .procs import console_python
 
 MAX_BUNDLE = 20 * 1024 * 1024
 LOG = logging.getLogger(__name__)
@@ -1107,7 +1108,7 @@ class Worker:
         if argv[0] == "@python":
             runtime = getattr(self, "_runtime", None)
             selected = runtime.tools.get("python", [None])[0] if runtime and runtime.ready else None
-            return [getattr(self, "_dependency_python", None) or selected or sys.executable, *argv[1:]]
+            return [getattr(self, "_dependency_python", None) or selected or console_python(), *argv[1:]]
         if argv[0].startswith("@"):
             raise WorkerError("Unknown trusted command marker")
         if getattr(self, "_dependency_python", None) and not Path(argv[0]).is_absolute() and Path(argv[0]).name in {"python", "python3", "pytest"}:

@@ -6,11 +6,10 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 import uuid
 from contextlib import contextmanager
 
-from .procs import NO_WINDOW
+from .procs import NO_WINDOW, console_python
 
 
 class HubError(RuntimeError):
@@ -68,7 +67,7 @@ class HubBridge:
     def _run(self, *args):
         # No shell, arbitrary command templates, retries, or transcript access.
         try:
-            process = subprocess.run([sys.executable, self.launcher, *args], creationflags=NO_WINDOW, stdin=subprocess.DEVNULL,
+            process = subprocess.run([console_python(), self.launcher, *args], creationflags=NO_WINDOW, stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                      encoding="utf-8", timeout=25, check=False)
         except (OSError, UnicodeError, subprocess.TimeoutExpired):

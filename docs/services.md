@@ -17,9 +17,13 @@ python3 scripts/install_service.py \
   --python /absolute/path/to/venv/bin/python
 ```
 
-On Windows the logon task runs `pythonw.exe` (the sibling of the given
-`python.exe`), and every process Kordlet starts uses `CREATE_NO_WINDOW`, so no
-console window ever appears on the desktop.
+On Windows the logon task runs `conhost.exe --headless python.exe`: the service
+gets a console that never shows a window, and every program it starts (codex,
+claude, git, the NAS hub script and the ssh it opens) shares that hidden
+console. Kordlet also starts its own children with `CREATE_NO_WINDOW` and starts
+Python children with `python.exe`, never `pythonw.exe`: a process without a
+console makes Windows open a new terminal window for each console program it
+starts.
 
 Install workers from a dedicated folder (for example
 `~/.local/share/kordlet/source`), not from a development checkout.

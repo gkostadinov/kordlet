@@ -7,11 +7,11 @@ import os
 from pathlib import Path
 import re
 import shutil
-import sys
 import time
 import uuid
 
 from .adapters import redact, run_process
+from .procs import console_python
 
 
 class DependencyError(RuntimeError):
@@ -203,7 +203,7 @@ def prepare(cwd, trusted_commands, state, *, cancelled=lambda: False, emit=lambd
             def line(channel, text):
                 tail.append(redact(text, secrets)[:700]); del tail[:-6]
             if manager == "python" and not artifact.is_file():
-                outcome = runner([python_executable or sys.executable, "-m", "venv", str(root / ".kordlet-dependencies/python")], root,
+                outcome = runner([console_python(python_executable), "-m", "venv", str(root / ".kordlet-dependencies/python")], root,
                     env=environment, timeout_s=120, cancelled=cancelled, on_line=line)
                 if outcome["returncode"] or outcome["error"]:
                     raise DependencyError("dependency_install_failed", "Python environment setup failed. " + "\n".join(tail))

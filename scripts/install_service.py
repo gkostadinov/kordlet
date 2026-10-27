@@ -166,9 +166,11 @@ def build_plan(kind, name, source, config, python, *, platform=None, home=None, 
             node(settings, key, value)
         restart = node(settings, "RestartOnFailure"); node(restart, "Interval", "PT1M"); node(restart, "Count", "999")
         action = node(node(task, "Actions", Context="Author"), "Exec")
-        # pythonw.exe has no console, so the logon task never opens a window; the runner logs to a file.
-        windowless = str(PureWindowsPath(python).with_name("pythonw.exe")) if PureWindowsPath(python).name.casefold() == "python.exe" else python
-        node(action, "Command", windowless); node(action, "Arguments", subprocess.list2cmdline(argv[1:])); node(action, "WorkingDirectory", source)
+        # A headless console never shows a window, and every program the worker starts shares it.
+        # pythonw.exe has no console to share, so its console children (ssh, git) each opened a window.
+        console = str(PureWindowsPath(python).with_name("python.exe")) if PureWindowsPath(python).name.casefold() == "pythonw.exe" else python
+        node(action, "Command", r"%SystemRoot%\System32\conhost.exe")
+        node(action, "Arguments", subprocess.list2cmdline(["--headless", console, *argv[1:]])); node(action, "WorkingDirectory", source)
         content = ET.tostring(task, encoding="utf-16", xml_declaration=True)
         before = [["schtasks.exe", "/End", "/TN", name]]
         install = [["schtasks.exe", "/Create", "/TN", name, "/XML", str(definition)], ["schtasks.exe", "/Run", "/TN", name]]
