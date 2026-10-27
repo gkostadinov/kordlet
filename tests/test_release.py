@@ -65,6 +65,15 @@ class ReleaseTests(unittest.TestCase):
             release.install(broken, hashlib.sha256(broken).hexdigest(), "0" * 64, self.root)
         self.assertTrue((self.root / "swarmhub" / "old_module.py").exists())
 
+    def test_only_recent_previous_installs_are_kept(self):
+        parent = self.root.parent
+        for index in range(5):
+            folder = parent / f"kordlet-previous-{index}"; folder.mkdir()
+            __import__("os").utime(folder, (index, index))
+        (parent / "kordlet-update-stale").mkdir()
+        release.prune(parent)
+        self.assertEqual(sorted(path.name for path in parent.glob("kordlet-*")), ["kordlet-previous-2", "kordlet-previous-3", "kordlet-previous-4"])
+
     def test_git_checkouts_never_self_update(self):
         (self.root / ".git").mkdir()
         self.assertEqual(release.self_update_blocker(self.root), "source is a git checkout")

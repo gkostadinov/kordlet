@@ -138,4 +138,12 @@ def install(data: bytes, expected_sha256: str, expected_version: str, root: Path
         raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+    prune(root.parent)
     return previous
+
+
+def prune(parent: Path, keep: int = 3):
+    """Keep the newest few previous installs for rollback; drop older copies and stale staging folders."""
+    older = sorted(parent.glob("kordlet-previous-*"), key=lambda path: path.stat().st_mtime, reverse=True)[keep:]
+    for path in older + list(parent.glob("kordlet-update-*")):
+        shutil.rmtree(path, ignore_errors=True)
