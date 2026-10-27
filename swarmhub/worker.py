@@ -2038,6 +2038,7 @@ class Worker:
             self._updating = False
             return False
         self._update_status = {"status": "updating", "version": published}
+        LOG.warning("Updating to release %s from %s", published[:12], release.version()[:12])
         try:
             meta = self._request("/api/v1/release")
             if meta.get("version") != published:
