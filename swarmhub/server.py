@@ -309,7 +309,8 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/v1/auth/"):
                 return self._auth_route(method, path)
             if method == "GET" and path == "/health":
-                return self._reply(200, {"ok": True, "version": "0.1.0"})
+                from .release import version as release_version
+                return self._reply(200, {"ok": True, "version": "0.1.0", "release": release_version()[:12]})
             if method == "GET" and path in {"/fonts/InterVariable.woff2", "/fonts/OFL.txt"}:
                 content_type = "font/woff2" if path.endswith(".woff2") else "text/plain; charset=utf-8"
                 return self._reply(200, Path(__file__).with_name("static").joinpath(path.lstrip("/")).read_bytes(), content_type)
