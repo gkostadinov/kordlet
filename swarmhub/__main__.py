@@ -103,8 +103,10 @@ def main(argv=None):
                 return 0
             if args.command == "worker":
                 from .worker import Worker
-                Worker(c).run(once=args.once)
-                return 0
+                worker = Worker(c)
+                worker.run(once=args.once)
+                # 75 asks the service manager to start the freshly installed release.
+                return 75 if worker.restart_requested else 0
             if args.command == "submit":
                 idea = sys.stdin.read(20001) if args.idea == "-" else args.idea
                 result = request(c, "/api/v1/runs", {"project": args.project, "idea": idea, "source": "cli",

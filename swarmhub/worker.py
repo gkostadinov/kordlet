@@ -398,6 +398,11 @@ class Worker:
         # The interactive lane serves only context-only answers (docs/live.md).
         self._interactive_lane = self.evidence_answers and config.get("interactive_lane", True) is not False
         self._handoff: queue.Queue = queue.Queue()
+        # Self-update (swarmhub/release.py): set while a new release is being installed.
+        self._updating = False
+        self._interactive_busy = False
+        self._update_status = None
+        self.restart_requested = False
         self._inflight: set = set()
         self._inflight_guard = threading.Lock()
         # Owner checkouts the Codex app / Claude Desktop already show as projects.
@@ -498,6 +503,8 @@ class Worker:
                 result["github"] = dict(ordered[:8])
                 self._github_cursor = (cursor + 8) % len(records)
         result["hub"] = dict(self._hub_status)
+        if self._update_status:
+            result["update"] = dict(self._update_status)
         result["project_enrollment"] = self.managed_projects.observations()
         if self.private_history:
             result["private_history"] = True
@@ -634,6 +641,7 @@ class Worker:
             "local_harness_profiles": self._local_harness_profiles(),
             "evidence_answers": self.evidence_answers,
             "interactive_lane": getattr(self, "_interactive_lane", False) is True,
+            "version": __import__("swarmhub.release", fromlist=["version"]).version(),
             "private_history": self.private_history is not None,
             "private_history_node": self.private_history_node,
             "evidence_harnesses": [h for h in available if self.evidence_answers and evidence_supported(h, self.harnesses[h])],
@@ -1988,6 +1996,8 @@ class Worker:
     def _interactive_loop(self, poll_s, done):
         """Claim context-only answers beside the main lane (docs/live.md)."""
         while not done.wait(poll_s) and not self.stop.is_set() and self._interactive_lane:
+            if self._updating:
+                continue
             try:
                 job = self._request(self._api("claim"), {"lane": "interactive"}).get("job")
             except ControllerError as exc:
@@ -2002,10 +2012,61 @@ class Worker:
                 self._interactive_lane = False
                 self._handoff.put(job)
                 return
+            self._interactive_busy = True
             try:
                 self._run_job(job)
             except Exception as exc:
                 LOG.warning("Interactive answer did not complete (%s)", type(exc).__name__)
+            finally:
+                self._interactive_busy = False
+
+    def _maybe_update(self, published):
+        """Follow the controller's release when idle; True once the new code is installed and a restart is due."""
+        from . import release
+        if not isinstance(published, str) or published == release.version() or self.config.get("auto_update", True) is False:
+            return False
+        blocker = release.self_update_blocker()
+        if blocker or published == getattr(self, "_failed_release", None):
+            if blocker and self._update_status is None:
+                self._update_status = {"status": "manual", "version": published, "reason": "Self-update disabled: " + blocker}
+            return False
+        self._updating = True
+        deadline = time.monotonic() + 600
+        while self._interactive_busy and time.monotonic() < deadline and not self.stop.is_set():
+            self.stop.wait(1)
+        if self._interactive_busy or self.stop.is_set():
+            self._updating = False
+            return False
+        self._update_status = {"status": "updating", "version": published}
+        try:
+            meta = self._request("/api/v1/release")
+            if meta.get("version") != published:
+                raise WorkerError("Controller release changed during update")
+            data = self._download("/api/v1/release/bundle", release.MAX_BUNDLE)
+            previous = release.install(data, meta["bundle_sha256"], published)
+            LOG.warning("Installed release %s (previous code kept in %s); restarting", published[:12], previous)
+            self.restart_requested = True
+            self.stop.set()
+            return True
+        except Exception as exc:
+            self._failed_release = published
+            self._update_status = {"status": "failed", "version": published, "reason": redact(str(exc), self._secrets)[:300]}
+            LOG.warning("Release %s could not be installed: %s", published[:12], self._update_status["reason"])
+            return False
+        finally:
+            if not self.restart_requested:
+                self._updating = False
+
+    def _download(self, path, limit):
+        request = urllib.request.Request(self.base + path, headers={"Authorization": "Bearer " + self.token})
+        try:
+            with self._opener.open(request, timeout=120) as response:
+                data = response.read(limit + 1)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise ControllerError("Release download did not complete", transient=True) from None
+        if len(data) > limit:
+            raise WorkerError("Release bundle exceeded its size limit")
+        return data
 
     def _idle(self, seconds):
         deadline = time.monotonic() + seconds
@@ -2049,7 +2110,9 @@ class Worker:
                     if self.history_paths:
                         self.history_paths.poll()
                     self._flush_receipts()
-                    self._request(self._api("heartbeat"), self._heartbeat_body())
+                    beat = self._request(self._api("heartbeat"), self._heartbeat_body())
+                    if not once and self._maybe_update(beat.get("release")):
+                        break
                     if time.monotonic() - self._last_hub_heartbeat > 180:
                         self._heartbeat_hub("idle")
                     if time.monotonic() - self._last_owner_gc > 600:

@@ -17,6 +17,38 @@ python3 scripts/install_service.py \
   --python /absolute/path/to/venv/bin/python
 ```
 
+On Windows the logon task runs `pythonw.exe` (the sibling of the given
+`python.exe`), and every process Kordlet starts uses `CREATE_NO_WINDOW`, so no
+console window ever appears on the desktop.
+
+Install workers from a dedicated folder (for example
+`~/.local/share/kordlet/source`), not from a development checkout.
+
+## Self-updating workers
+
+The controller publishes the code it runs. Every heartbeat response carries its
+release version, a digest of `swarmhub/`, `scripts/` and `pyproject.toml`.
+When a worker sees a different version it:
+
+1. stops taking new work and waits until its running job and question are done;
+2. downloads `GET /api/v1/release/bundle` and checks it against the published
+   SHA-256 and version;
+3. unpacks it next to its install, proves it imports, and swaps the code folders.
+   Configs, state, logs and virtualenvs are untouched, and the previous code is
+   kept as `kordlet-previous-<version>-<time>`;
+4. exits with code 75, so launchd, systemd or Task Scheduler starts it again on
+   the new code.
+
+Updating the controller therefore updates every machine. **Machines** shows each
+worker's version and whether it is up to date, updating, or why it can't update.
+
+- A failed install isn't retried for that version.
+- Git checkouts never update themselves.
+- Set `"auto_update": false` in a worker's config to opt out; do this for a
+  worker that shares its source folder with the controller.
+- Workers run code the controller serves, so protect the controller host as you
+  would any machine that can deploy to your workers.
+
 Append `--install` to write private service files and activate the service.
 Use the same options with `--remove` to stop and remove a service created by this
 utility. Removal retains logs, config, state, repositories and credentials. It

@@ -1022,3 +1022,7 @@ a.stretched:focus-visible::after { outline: 2px solid var(--focus); outline-offs
   .attn-more:not(.always) { display: inline-flex; }
   .attn.banner .attn-explanation:not(.expanded) { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; cursor: pointer; }
 }
+
+/* Machine version line (self-updating installs) */
+.text-attention { color: var(--attention); }
+.text-failed { color: var(--failed); }

@@ -159,7 +159,9 @@ def build_plan(kind, name, source, config, python, *, platform=None, home=None, 
             node(settings, key, value)
         restart = node(settings, "RestartOnFailure"); node(restart, "Interval", "PT1M"); node(restart, "Count", "999")
         action = node(node(task, "Actions", Context="Author"), "Exec")
-        node(action, "Command", python); node(action, "Arguments", subprocess.list2cmdline(argv[1:])); node(action, "WorkingDirectory", source)
+        # pythonw.exe has no console, so the logon task never opens a window; the runner logs to a file.
+        windowless = str(PureWindowsPath(python).with_name("pythonw.exe")) if PureWindowsPath(python).name.casefold() == "python.exe" else python
+        node(action, "Command", windowless); node(action, "Arguments", subprocess.list2cmdline(argv[1:])); node(action, "WorkingDirectory", source)
         content = ET.tostring(task, encoding="utf-16", xml_declaration=True)
         before = [["schtasks.exe", "/End", "/TN", name]]
         install = [["schtasks.exe", "/Create", "/TN", name, "/XML", str(definition)], ["schtasks.exe", "/Run", "/TN", name]]

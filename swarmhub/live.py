@@ -323,8 +323,10 @@ def live(c) -> dict:
                          "capacity": worker.get("capacity", 1), "harnesses": worker.get("harnesses", []),
                          "enabled": node.get("enabled", True) and not node.get("revoked", False),
                          "interactive_lane": bool(worker.get("interactive_lane")),
+                         "version": worker.get("version"), "update": worker.get("update"),
                          "jobs": [view for view in active if view["worker_id"] == worker["id"]]})
-        return {"server_time": now(), "workers": rows, "active": active, "recent": recent,
+        from .release import version as release_version
+        return {"server_time": now(), "release": release_version(), "workers": rows, "active": active, "recent": recent,
                 "queue": {s: sum(j["status"] == s for j in jobs) for s in ("queued", "running", "blocked")},
                 "paused": bool(c.store.setting("paused", False))}
 

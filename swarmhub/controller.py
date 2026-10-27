@@ -367,6 +367,7 @@ class Controller(Management):
                   "publication_scopes": publisher_scopes,
                   "capabilities": [str(c)[:120] for c in body.get("capabilities", [])[:12]],
                   "interactive_lane": body.get("interactive_lane") is True,
+                  "version": body["version"][:64] if isinstance(body.get("version"), str) and re.fullmatch(r"[0-9a-f]{8,64}", body["version"]) else None,
                   "last_seen": time.time(), "registered_at": now()}
         with self.lock, self.store.transaction():
             node = self.store.get("nodes", worker_id)
@@ -403,7 +404,11 @@ class Controller(Management):
                 self.save_accounts(worker_id, body["accounts"])
             if "github" in body:
                 self.save_github(worker_id, body["github"])
-            result = {"ok": True}
+            from .release import version as release_version
+            result = {"ok": True, "release": release_version()}
+            if isinstance(body.get("update"), dict):
+                worker["update"] = {key: str(value)[:300] for key, value in list(body["update"].items())[:6] if key in {"status", "version", "reason", "at"}}
+                self.store.put("workers", worker)
             if body.get("job_id"):
                 job = self._lease(worker_id, body, allow_cancelled=True)
                 result["cancelled"] = job["status"] == "cancelled"

@@ -144,7 +144,7 @@ export function mount(root, route, { setTitle }) {
     const online = ids.filter((id) => liveById.get(id)?.online ?? nodes.find((node) => node.id === id)?.online).length;
     summary.textContent = ids.length ? online + ' of ' + ids.length + ' machines online' + (state.snapshot.paused ? ' · dispatch paused' : '') : '';
     const accounts = state.usage.data?.accounts || [];
-    const sig = JSON.stringify([nodes, state.live.workers.map((w) => [w.id, w.online, w.enabled, w.jobs.map((j) => j.id)]), accounts.map((a) => [a.provider, a.worker_id, a.availability, a.reason, a.limits]), state.nodes.error?.message]);
+    const sig = JSON.stringify([nodes, state.live.release, state.live.workers.map((w) => [w.id, w.online, w.enabled, w.version, w.update, w.jobs.map((j) => j.id)]), accounts.map((a) => [a.provider, a.worker_id, a.availability, a.reason, a.limits]), state.nodes.error?.message]);
     if (!state.nodes.loaded && !state.live.workers.length) { renderIfChanged(grid, 'loading', () => loadingState('Loading machines…')); return; }
     renderIfChanged(grid, sig, () => {
       if (state.nodes.error && !ids.length) return errorState(state.nodes.error, () => loadNodes());
@@ -164,6 +164,7 @@ export function mount(root, route, { setTitle }) {
             h('span', { class: 'spacer' }),
             node.status === 'revoked' ? chip('Revoked', 'failed') : !enabled ? chip('Not taking work', 'attention') : chip(isOnline ? 'Online' : 'Offline', isOnline ? 'success' : 'muted')),
           h('p', { class: 'muted small', text: isOnline ? 'Heartbeat ' + (lastSeen ? ago(lastSeen).textContent : 'now') : lastSeen ? 'Last seen ' + fmtDateTime(lastSeen) : 'Waiting for the first heartbeat' }),
+          versionLine(live, state.live.release),
           jobs.length ? h('div', { class: 'machine-jobs' }, jobs.map((job) => h('a', { class: 'machine-job', href: job.card_id ? '#/task/' + encodeURIComponent(job.card_id) + '?job=' + encodeURIComponent(job.id) : '#/live' },
             h('div', { class: 'machine-job-head' }, h('strong', { text: job.task_title }), elapsed(job.started_at, null, 'elapsed mono small')),
             h('span', { class: 'muted small', text: stageLabel(job.stage) + ' · ' + (job.harness ? harnessLabel(job.harness) : 'Trusted checks') }), ticker(job.id))))
@@ -252,4 +253,20 @@ export function mount(root, route, { setTitle }) {
   renderGrid(); renderDefaults(); renderTotals();
 
   return { update() { return true; }, destroy() { for (const off of cleanups) off(); } };
+}
+
+
+// Self-updating install (swarmhub/release.py): machines follow the controller's code when idle.
+function versionLine(live, release) {
+  if (!live?.version) return null;
+  const short = (value) => String(value || '').slice(0, 7);
+  const update = live.update || {};
+  let text = 'Version ' + short(live.version);
+  let tone = 'muted';
+  if (release && live.version === release) text += ' · up to date';
+  else if (update.status === 'updating') { text += ' · updating to ' + short(update.version) + '…'; tone = 'attention'; }
+  else if (update.status === 'failed') { text += ' · update to ' + short(update.version) + ' failed: ' + (update.reason || 'unknown reason'); tone = 'failed'; }
+  else if (update.status === 'manual') { text += ' · ' + (update.reason || 'self-update disabled'); tone = 'attention'; }
+  else if (release) { text += ' · update to ' + short(release) + ' when idle'; tone = 'attention'; }
+  return h('p', { class: 'small ' + (tone === 'muted' ? 'muted' : 'text-' + tone), text });
 }

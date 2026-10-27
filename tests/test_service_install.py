@@ -44,7 +44,7 @@ class ServiceInstallTests(unittest.TestCase):
         plan = build_plan("worker", "kordlet-worker", r"C:\Source Files\Kordlet", r"C:\Private Settings\worker.json", r"C:\Program Files\Python\python.exe", platform="windows", home=r"C:\Users\Test User", username=r"DESKTOP\Test User")
         task = ET.fromstring(plan["content"])
         ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
-        self.assertEqual(task.find(".//t:Command", ns).text, r"C:\Program Files\Python\python.exe")
+        self.assertEqual(task.find(".//t:Command", ns).text, r"C:\Program Files\Python\pythonw.exe")  # windowless
         self.assertIn('"C:\\Users\\Test User\\', task.find(".//t:Arguments", ns).text)
         self.assertEqual(task.find(".//t:LogonType", ns).text, "InteractiveToken")
         self.assertEqual(task.find(".//t:RunLevel", ns).text, "LeastPrivilege")

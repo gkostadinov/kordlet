@@ -407,6 +407,15 @@ class Handler(BaseHTTPRequestHandler):
                 if len(route) == 3:
                     return self._reply(200, base64.b64decode(artifact["data"]), artifact.get("mime", "application/octet-stream"))
                 return self._reply(200, artifact)
+            if method == "GET" and route in (["release"], ["release", "bundle"]):
+                # Workers follow the code the controller runs (swarmhub/release.py).
+                if role not in {"admin", "worker"}:
+                    raise PermissionError("Release downloads require a worker or owner credential")
+                from . import release
+                if route == ["release"]:
+                    return self._reply(200, release.info())
+                data, digest = release.bundle()
+                return self._reply(200, data, "application/gzip", {"X-Kordlet-Bundle-SHA256": digest})
             if role not in {"admin", "brain"}:
                 raise PermissionError("Controller credential required")
             board = get_board(c)
