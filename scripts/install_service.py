@@ -89,7 +89,14 @@ def runner_source(kind, source, config, log, environment=None):
         "   msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)\n"
         "  else:\n   import fcntl\n   fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)\n"
         " except OSError:\n  print('Controller service already owns this data directory',file=sys.stderr); raise SystemExit(1)\n"
-        "from swarmhub.__main__ import main\nraise SystemExit(main([kind,'--config',config_path]))\n").encode()
+        "from swarmhub.__main__ import main\n"
+        # A worker exits 75 after installing a new release; reload its code here rather than
+        # relying on the service manager (Task Scheduler does not restart a clean 75 exit).
+        "while True:\n code=main([kind,'--config',config_path])\n"
+        " if kind!='worker' or code!=75: raise SystemExit(code)\n"
+        " for name in [n for n in sys.modules if n=='swarmhub' or n.startswith('swarmhub.')]: del sys.modules[name]\n"
+        " import importlib; importlib.invalidate_caches()\n"
+        " from swarmhub.__main__ import main\n").encode()
 
 
 def build_plan(kind, name, source, config, python, *, platform=None, home=None, uid=None, username=None):

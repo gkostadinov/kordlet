@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
-from scripts.install_service import apply, build_plan, main, systemd_arg, tunnel_command, windows_identity
+from scripts.install_service import apply, build_plan, main, runner_source, systemd_arg, tunnel_command, windows_identity
 
 
 class ServiceInstallTests(unittest.TestCase):
@@ -175,6 +175,24 @@ class ServiceInstallTests(unittest.TestCase):
             self.plan(name="kordlet\nExecStart=bad")
         with self.assertRaises(ValueError):
             self.plan(source="relative/path")
+
+
+
+class RunnerReloadTests(unittest.TestCase):
+    def test_worker_runner_reloads_new_code_after_exit_75(self):
+        import subprocess, sys, tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); source = root / "src" / "swarmhub"; source.mkdir(parents=True)
+            (source / "__init__.py").write_text("")
+            marker = root / "marker.txt"
+            v2 = "def main(argv):\n    open(%r, 'w').write('v2 ' + ' '.join(argv))\n    return 0\n" % str(marker)
+            (source / "__main__.py").write_text("import pathlib\ndef main(argv):\n    pathlib.Path(__file__).write_text(%r)\n    return 75\n" % v2)
+            runner = root / "run.py"
+            runner.write_bytes(runner_source("worker", str(root / "src"), str(root / "worker.json"), str(root / "service.log")))
+            result = subprocess.run([sys.executable, "-B", str(runner)], capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, (root / "service.log").read_text())
+            self.assertEqual(marker.read_text(), "v2 worker --config " + str(root / "worker.json"))
 
 
 if __name__ == "__main__":
