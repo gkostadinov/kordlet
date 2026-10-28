@@ -32,6 +32,10 @@ from .execution_settings import validate_model, validate_reasoning_effort
 
 MAX_STREAM_BYTES = 8 * 1024 * 1024
 MAX_LINE_BYTES = 1024 * 1024
+# An agent session's stdout is protocol traffic (every event, delta and command
+# output of the agent and its helper agents), not the agent's answer; this only
+# stops a runaway stream. One oversized message is skipped, not fatal.
+HARNESS_STREAM_BYTES = 256 * 1024 * 1024
 MAX_SUMMARY_CHARS = 24000
 TERMINAL_GRACE_SECONDS = 4.0
 PROGRESS_INTERVAL_S = 10.0
@@ -512,11 +516,13 @@ def run_process(argv: list[str], cwd: Path, *, stdin: str = "", timeout_s: float
                 cancelled: Callable[[], bool] | None = None,
                 completed: Callable[[], bool] | None = None,
                 env: dict | None = None, max_bytes: int = MAX_STREAM_BYTES,
-                stdin_feed: StdinFeed | None = None) -> dict:
+                stdin_feed: StdinFeed | None = None, skip_long_lines: bool = False) -> dict:
     """Stream a trusted argv without a shell; terminate its whole process group.
 
     With ``stdin_feed`` the child's stdin stays open after ``stdin`` and receives
-    each fed line until the feed is closed (or this call returns).
+    each fed line until the feed is closed (or this call returns). With
+    ``skip_long_lines`` a line over MAX_LINE_BYTES is dropped (its bytes still
+    count toward ``max_bytes``) instead of stopping the process.
     """
     if not argv or not all(isinstance(a, str) and "\0" not in a for a in argv):
         raise ValueError("Command must be a nonempty argv list")
@@ -532,6 +538,15 @@ def run_process(argv: list[str], cwd: Path, *, stdin: str = "", timeout_s: float
                 chunk = stream.readline(MAX_LINE_BYTES + 1)
                 if not chunk:
                     break
+                if skip_long_lines and len(chunk) > MAX_LINE_BYTES:
+                    dropped = len(chunk)
+                    while not chunk.endswith(b"\n"):
+                        chunk = stream.readline(MAX_LINE_BYTES + 1)
+                        if not chunk:
+                            break
+                        dropped += len(chunk)
+                    lines.put((name, dropped))  # an int reports a skipped line's size
+                    continue
                 lines.put((name, chunk))
         finally:
             stream.close()
@@ -554,6 +569,7 @@ def run_process(argv: list[str], cwd: Path, *, stdin: str = "", timeout_s: float
     threading.Thread(target=write_input, daemon=True).start()
     closed = 0
     total = 0
+    skipped = 0
     reason = None
     completed_at = None
     descendants = {}
@@ -580,6 +596,13 @@ def run_process(argv: list[str], cwd: Path, *, stdin: str = "", timeout_s: float
                 continue
             if chunk is None:
                 closed += 1
+                continue
+            if isinstance(chunk, int):
+                skipped += 1
+                total += chunk
+                if total > max_bytes:
+                    reason = "output_limit"
+                    break
                 continue
             total += len(chunk)
             if total > max_bytes or len(chunk) > MAX_LINE_BYTES:
@@ -610,8 +633,11 @@ def run_process(argv: list[str], cwd: Path, *, stdin: str = "", timeout_s: float
             stdin_feed.close()
         if process.poll() is None:
             _stop_process(process, descendants)
-    return {"returncode": process.returncode, "error": reason,
-            "duration_s": round(time.monotonic() - start, 3), "output_bytes": total}
+    outcome = {"returncode": process.returncode, "error": reason,
+               "duration_s": round(time.monotonic() - start, 3), "output_bytes": total}
+    if skipped:
+        outcome["skipped_lines"] = skipped
+    return outcome
 
 
 def _job_environment(settings: dict, stage: str) -> dict | None:
@@ -1680,7 +1706,7 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
             outcome = run_process(command, Path(cwd), stdin=driver.initial(turn_prompt) if driver else turn_prompt,
                                   timeout_s=max(0.1, remaining()), on_line=line_received, env=environment,
                                   completed=(lambda: driver.feed.closed) if driver else (lambda: finished), cancelled=stop_turn,
-                                  stdin_feed=driver.feed if driver else None)
+                                  stdin_feed=driver.feed if driver else None, max_bytes=HARNESS_STREAM_BYTES, skip_long_lines=True)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             detail = _diagnostic(str(error), source="process_start", secrets=secrets)
             driver = None
@@ -1781,8 +1807,18 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
         result["data"]["returned_model"] = returned_model
     if account_observations:
         result["account_observations"] = account_observations
+    if outcome.get("skipped_lines"):
+        result["data"]["skipped_stream_lines"] = outcome["skipped_lines"]
     if not ok:
         result["error"] = (outcome["error"] if not terminal_cleanup else None) or ("agent_failed" if failed else "incomplete_agent_stream" if not finished else f"exit_{outcome['returncode']}")
+        if outcome["error"] in {"output_limit", "timeout"}:
+            # The worker ended the session; the agent's last words are not why it stopped.
+            name = {"codex": "Codex", "claude": "Claude"}.get(harness, "the agent")
+            why = (f"its session streamed more than {HARNESS_STREAM_BYTES // (1024 * 1024)} MB of output" if outcome["error"] == "output_limit"
+                   else "the step ran out of time")
+            result["data"]["output_bytes"] = outcome.get("output_bytes", 0)
+            result["summary"] = (f"The worker stopped {name} after {round(time.monotonic() - started)} s because {why}."
+                                 + (" Its last message: " + summary if final else ""))[:MAX_SUMMARY_CHARS]
         detail = diagnostic or stderr_diagnostic
         if detail:
             result["data"]["failure"] = detail

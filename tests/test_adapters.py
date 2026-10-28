@@ -134,6 +134,18 @@ print(json.dumps({'type':'result','subtype':'success','session_id':'claude-sessi
         outcome = run_process([sys.executable, "-c", "print('x'*100000)"], self.root, max_bytes=1000)
         self.assertEqual(outcome["error"], "output_limit")
 
+    def test_agent_streams_skip_one_oversized_message_instead_of_stopping(self):
+        # A helper agent's search that matched a minified file once ended a whole Codex session.
+        script = "import sys; print('first'); print('x' * (3 * 1024 * 1024 + 5)); print('last')"
+        seen = []
+        outcome = run_process([sys.executable, "-c", script], self.root, on_line=lambda _name, text: seen.append(text), skip_long_lines=True,
+                              max_bytes=64 * 1024 * 1024)
+        self.assertIsNone(outcome["error"])
+        self.assertEqual((seen, outcome["skipped_lines"]), (["first", "last"], 1))
+        outcome = run_process([sys.executable, "-c", script], self.root, skip_long_lines=True, max_bytes=2 * 1024 * 1024)
+        self.assertEqual(outcome["error"], "output_limit")  # skipped bytes still count toward the bound
+        self.assertEqual(run_process([sys.executable, "-c", script], self.root)["error"], "output_limit")
+
     def test_redaction_handles_bearer_jwt_and_key_assignments(self):
         value = 'Authorization: Bearer secret123 API_KEY=hello_world https://name:password@example.com/'
         clean = redact(value)
