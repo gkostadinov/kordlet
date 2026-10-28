@@ -201,6 +201,7 @@ const RECOVERY_EXPLANATION = {
   login_required: 'The agent CLI on the worker is signed out. Sign it in on that machine, then retry.',
   harness_unavailable: 'No machine with the required agent is available right now. Bring a worker online (Machines), then retry.',
   worker_lost: 'The machine running this stage stopped responding. Retry runs the stage again on an available machine.',
+  recovery_target_unavailable: 'Kordlet tried to hand the step to another machine, but none that can run it was free, so it paused the task. Retry runs it again.',
   budget_exhausted: 'Automatic retries used up their budget without success, so Kordlet needs you to decide what happens next.',
 };
 const RECOVERY_DEFAULT = 'Kordlet stopped retrying this stage automatically and needs you to decide what happens next.';

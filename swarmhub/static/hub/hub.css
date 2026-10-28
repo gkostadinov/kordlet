@@ -529,6 +529,7 @@ textarea.input { resize: vertical; line-height: 1.5; }
 .tx-mark { display: grid; place-items: center; width: 16px; height: 16px; flex: none; }
 .tx-mark .icon { width: 13px; height: 13px; stroke-width: 2.2; }
 .tx-mark.ok { color: var(--success); } .tx-mark.error { color: var(--failed); } .tx-mark.running { color: var(--running); }
+.tx-mark.stopped { color: var(--text-3); }
 .tx-mark .spinner { width: 11px; height: 11px; }
 .tx-tool-name { flex: none; font-weight: 600; }
 .tx-tool-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
@@ -921,6 +922,10 @@ a.stretched:focus-visible::after { outline: 2px solid var(--focus); outline-offs
 .attn-body { min-width: 0; }
 .attn-title { display: block; font-size: 14px; line-height: 1.4; }
 .attn-explanation { margin: 2px 0 0; color: var(--text); opacity: .9; font-size: 13.5px; max-width: 80ch; }
+.attn-progress { margin: 4px 0 2px; display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; }
+.attn-count { padding: 1px 8px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); color: var(--text-2); }
+.attn-count.tone-failed { color: var(--failed); }
+.attn-count.tone-running { color: var(--accent); }
 .attn-causes { margin: 8px 0 0; padding-left: 18px; display: grid; gap: 6px; font-size: 13px; max-width: 80ch; }
 .attn-causes strong { display: block; font-weight: 600; }
 .attn-detail { margin-top: 6px; }

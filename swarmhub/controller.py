@@ -1269,6 +1269,8 @@ class Controller(Management):
             if job.get("steering"):
                 from .live import settle_steering
                 settle_steering(job)
+            from .live import settle_transcript
+            settle_transcript(self, job)
             self.store.put("jobs", job)
             self.store.event("job.publication_pending" if publication_pending else "job." + job["status"], {"job_id": job["id"], "stage": job["stage"],
                            "summary": result["summary"][:4000], "usage": result.get("usage", {}),
@@ -1540,28 +1542,40 @@ class Controller(Management):
                 if current and self._eligible(job, run, workers, all_jobs):
                     job.pop("recovery_queue_since", None); self.store.put("jobs", job)
                     continue
+                from .recovery import classify_failure
+                def candidates():
+                    found = self._recovery_candidates(run, job, classify_failure(job), all_jobs)
+                    bad = {(item.get("worker_id"), item.get("harness")) for item in job.get("attempt_history", [])
+                           if item.get("result", {}).get("data", {}).get("failure", {}).get("category") in {"authentication", "quota", "runtime", "model", "sandbox", "dependency"}}
+                    found = [item for item in found if (item["worker_id"], item["harness"]) not in bad
+                             and (item["harness"] is None or item["harness"] in policy["allowed_harnesses"])
+                             and (item["harness"] == job.get("harness") or item["harness"] in policy["failover_harnesses"])]
+                    return [item for item in found if item["harness"] == job.get("harness")] or found
+                chosen = None
                 if not current:
                     job.pop("recovery_target", None)
                     job.pop("routing", None); job.pop("routing_pending", None)
-                    from .recovery import classify_failure
-                    candidates = self._recovery_candidates(run, job, classify_failure(job), all_jobs)
-                    bad = {(item.get("worker_id"), item.get("harness")) for item in job.get("attempt_history", [])
-                           if item.get("result", {}).get("data", {}).get("failure", {}).get("category") in {"authentication", "quota", "runtime", "model", "sandbox", "dependency"}}
-                    candidates = [item for item in candidates if (item["worker_id"], item["harness"]) not in bad
-                                  and (item["harness"] is None or item["harness"] in policy["allowed_harnesses"])
-                                  and (item["harness"] == job.get("harness") or item["harness"] in policy["failover_harnesses"])]
-                    same = [item for item in candidates if item["harness"] == job.get("harness")]
-                    candidates = same or candidates
-                    if candidates:
-                        chosen = sorted(candidates, key=lambda item: (item["busy"], item["worker_id"], item["harness"] or ""))[0]
-                        job["harness"] = chosen["harness"]
-                        job["recovery_target"] = {key: chosen[key] for key in ("worker_id", "harness")}
-                        if not chosen["busy"]:
-                            job.pop("recovery_queue_since", None); self.store.put("jobs", job)
-                            self.store.event("recovery.target_refreshed", {"job_id": job["id"]}, run["id"])
-                            continue
+                    options = candidates()
+                    if options:
+                        chosen = sorted(options, key=lambda item: (item["busy"], item["worker_id"], item["harness"] or ""))[0]
+                elif job.get("recovery_target"):
+                    # The chosen machine is busy; another one that is free now takes the step instead of waiting for it.
+                    free = [item for item in candidates() if not item["busy"] and item["worker_id"] != job["recovery_target"].get("worker_id")]
+                    if free:
+                        chosen = sorted(free, key=lambda item: (item["worker_id"] in job.get("failed_workers", []), item["worker_id"], item["harness"] or ""))[0]
+                        job.pop("routing", None); job.pop("routing_pending", None)
+                if chosen:
+                    job["harness"] = chosen["harness"]
+                    job["recovery_target"] = {key: chosen[key] for key in ("worker_id", "harness")}
+                    if not chosen["busy"]:
+                        job.pop("recovery_queue_since", None); self.store.put("jobs", job)
+                        self.store.event("recovery.target_refreshed", {"job_id": job["id"], "worker_id": chosen["worker_id"]}, run["id"])
+                        continue
             except (ValueError, TypeError):
                 limit = 0
+            if any(item["run_id"] == run["id"] and item["id"] != job["id"] and item["status"] == "running" for item in self.store.all("jobs", run["id"])):
+                # This task's own running steps hold the machines and its parallel slots; they free up, so the wait restarts.
+                job["recovery_queue_since"] = time.time()
             job.setdefault("recovery_queue_since", time.time())
             public = run.get("recovery", {})
             if time.time() - job["recovery_queue_since"] >= limit:
@@ -1570,6 +1584,12 @@ class Controller(Management):
                               next_action="settings", summary="No authorized worker became available for recovery", updated_at=now())
                 if job["stage"] != "answer":
                     self._finish_run(run, "blocked", public["summary"])
+                    # Like any stop, unstarted steps wait as cancelled so a retry resumes them.
+                    for pending in self.store.all("jobs", run["id"]):
+                        if pending["id"] != job["id"] and pending["status"] == "queued" and pending["stage"] != "answer" and not pending.get("attempt"):
+                            pending["status"] = "cancelled"
+                            pending.pop("routing_pending", None)
+                            self.store.put("jobs", pending)
             else:
                 job["recovery_not_before"] = time.time() + 5
                 public.update(status="waiting", reason_code="recovery_target_unavailable", requires_owner=False,
@@ -1904,7 +1924,7 @@ class Controller(Management):
         if job["stage"] != "answer" and (job["stage"] in {"merge", "deploy"} or any(
                 item["stage"] in {"merge", "deploy"} and item.get("attempt", 0) for item in jobs)):
             return {**advice, "reason": "Publication outcomes require reconciliation before retrying"}
-        if any(item["status"] in {"running", "queued"} for item in jobs):
+        if self._retry_waits_for(run, job, jobs):
             return {**advice, "reason": "Wait for active jobs to finish"}
         if job["stage"] == "answer":
             if not job.get("evidence_only"):
@@ -1925,6 +1945,17 @@ class Controller(Management):
         if len(group) > 1:
             advice["job_ids"] = [item["id"] for item in group]
         return {**advice, "available": True}
+
+    @staticmethod
+    def _retry_waits_for(run, job, jobs):
+        """Jobs a retry must wait for. Unstarted steps of a stopped task never run
+        on their own, and other implementation steps may keep running beside a
+        retried one."""
+        def sibling(item):
+            return job["stage"] == item["stage"] == "implement" and item.get("cycle", 0) == run.get("cycle", 0)
+        return [item for item in jobs if item["id"] != job["id"] and (
+            item["status"] == "running" and not sibling(item)
+            or item["status"] == "queued" and not (sibling(item) and run["status"] in TERMINAL and not item.get("attempt")))]
 
     @staticmethod
     def _retry_group(run, job, jobs):
@@ -2152,7 +2183,7 @@ class Controller(Management):
                 raise Conflict("Only a failed or lost stage in a failed/blocked run can be retried")
             if job.get("cycle", 0) != run.get("cycle", 0):
                 raise Conflict("Retry the current cycle; earlier checkpoints remain historical")
-            if any(j["status"] in {"running", "queued"} for j in jobs):
+            if self._retry_waits_for(run, job, jobs):
                 raise Conflict("Wait for all active run jobs before retrying")
             # This explicit admin action may use a third attempt after the
             # automatic budget is exhausted. It does not raise that budget.
@@ -2177,9 +2208,9 @@ class Controller(Management):
             # A terminal implementation failure cancels unstarted parallel work.
             # Resume only those original, never-executed tasks in this cycle.
             for pending in jobs:
-                if (pending["id"] != job_id and pending["stage"] == "implement"
+                if (pending["id"] != job_id and pending["id"] not in resumed and pending["stage"] == "implement"
                         and pending.get("cycle", 0) == run.get("cycle", 0)
-                        and pending["status"] == "cancelled" and pending.get("attempt", 0) == 0):
+                        and pending["status"] in {"cancelled", "queued"} and pending.get("attempt", 0) == 0):
                     pending.update(status="queued", worker_id=None, lease_token=None, lease_until=None, routing={})
                     pending.pop("routing_pending", None)
                     self.store.put("jobs", pending)
@@ -2210,6 +2241,8 @@ class Controller(Management):
             return
         if reason == "operator_retry":
             self._clear_owner_recovery(run, job, retry=True)
+        from .live import settle_transcript
+        settle_transcript(self, job)  # the previous attempt's unfinished tool calls
         prior_result = job.get("result", {})
         previous = {"worker_id": job.get("worker_id"), "machine": job.get("machine"), "harness": job.get("harness"), "attempt": job["attempt"],
                     "reason": reason, "summary": prior_result.get("summary", "")[:4000],

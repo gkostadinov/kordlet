@@ -129,6 +129,10 @@ class Store:
         sql += " ORDER BY seq LIMIT ?"; args.append(max(1, min(int(limit), 1000)))
         return [json.loads(row[0]) for row in self.db.execute(sql, args)]
 
+    def transcript_running(self, job_id: str) -> list[dict]:
+        rows = self.db.execute("SELECT data FROM transcript WHERE job_id=? AND json_extract(data,'$.status')='running'", (job_id,)).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
     def transcript_tail(self, job_id: str, limit: int = 40) -> list[dict]:
         rows = self.db.execute("SELECT data FROM transcript WHERE job_id=? ORDER BY seq DESC LIMIT ?", (job_id, limit)).fetchall()
         return [json.loads(row[0]) for row in reversed(rows)]

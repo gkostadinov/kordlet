@@ -58,6 +58,7 @@ function renderInput(entry) {
 function statusMark(status, exitCode) {
   if (status === 'running') return h('span', { class: 'tx-mark running', title: 'Running' }, spinner('Running'));
   if (status === 'error') return h('span', { class: 'tx-mark error', title: Number.isInteger(exitCode) ? 'Exit ' + exitCode : 'Failed' }, icon('x'));
+  if (status === 'stopped') return h('span', { class: 'tx-mark stopped', title: 'Stopped when the step ended' }, icon('stop'));
   return h('span', { class: 'tx-mark ok', title: 'Done' }, icon('check'));
 }
 

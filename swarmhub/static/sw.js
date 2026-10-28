@@ -1,6 +1,6 @@
 'use strict';
 // Only this public shell is cached. API requests, credentials, messages and artifacts never enter Cache Storage.
-const CACHE = 'kordlet-public-shell-v16';
+const CACHE = 'kordlet-public-shell-v17';
 const HUB = ['hub.css', 'markdown.js', 'app.js', 'api.js', 'store.js', 'actions.js', 'model.js', 'ui.js', 'cards.js', 'chat.js', 'agent.js',
   'transcript.js', 'composer.js', 'palette.js', 'auth.js', 'attention.js', 'dialogs.js', 'menus.js', 'view-home.js', 'view-task.js', 'view-board.js', 'view-live.js',
   'view-brainstorms.js', 'view-machines.js', 'view-settings.js'].map((name) => '/hub/' + name);

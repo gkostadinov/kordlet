@@ -144,6 +144,14 @@ def settle_steering(job):
             item.update(status="rejected", reason="The agent finished before this message was delivered")
 
 
+def settle_transcript(c, job):
+    """Tool calls still marked running when their job ended were cut off; show them as stopped."""
+    stale = c.store.transcript_running(job["id"])
+    if stale:
+        keep = ("seq", "job_id", "run_id")
+        c.store.upsert_transcript(job["id"], job["run_id"], [{**{k: v for k, v in entry.items() if k not in keep}, "status": "stopped"} for entry in stale])
+
+
 def steer_block_reason(c, job) -> str | None:
     if job.get("status") != "running":
         return "The agent is not running"

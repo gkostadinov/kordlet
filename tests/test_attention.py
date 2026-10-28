@@ -70,7 +70,7 @@ class AttentionTests(unittest.TestCase):
         self.assertIn("resets 4:50am (Europe/Sofia)", attention["explanation"])
         self.assertIn("Nothing is wrong with the code", attention["explanation"])
         self.assertTrue(next(a for a in attention["actions"] if a["id"] == "retry")["primary"])
-        self.assertFalse(next(a for a in attention["actions"] if a["id"] == "restart")["primary"])
+        self.assertFalse(next(a for a in attention["actions"] if a["id"] == "restart").get("primary"))
 
     def test_full_disk_during_review_is_not_reported_as_review_findings(self):
         card, job = self.started_card()
@@ -108,6 +108,37 @@ class AttentionTests(unittest.TestCase):
         claimed = {(self.c.claim(worker)["job"] or {}).get("id") for worker in ("w", "x", "y")}
         self.assertLessEqual({second["id"], third["id"]}, claimed)
         self.assertEqual(self.c.store.get("jobs", first["id"])["status"], "succeeded")  # finished work is kept
+
+    def test_one_stopped_step_beside_running_ones_says_what_happens_next(self):
+        # The 2026-10-28 Acme card: one step cut off, siblings still running, recovery out of machines.
+        card = self.started_parallel_card(["clip", "wire", "engine", "docs"])
+        clip, wire = self.c.claim("w")["job"], self.c.claim("x")["job"]
+        self.c.complete("w", {"job_id": clip["id"], "lease_token": clip["lease_token"], "result": {
+            "ok": False, "error": "output_limit", "summary": "I'll inspect the current tests, then send the parent exact test cases.",
+            "data": {"duration_s": 72.8, "git": {"base_commit": "a" * 40, "head": "a" * 40}}}})
+        with self.c.store.transaction():
+            run = self.c.store.get("runs", clip["run_id"])
+            if run["status"] not in {"blocked", "failed"}:  # recovery gave up waiting for a free machine
+                run.update(status="blocked", recovery={"reason_code": "recovery_target_unavailable", "job_id": clip["id"],
+                                                       "summary": "No authorized worker became available for recovery"})
+                self.c.store.put("runs", run)
+            stored = self.c.store.get("jobs", clip["id"])
+            stored["status"] = "blocked"
+            self.c.store.put("jobs", stored)
+        attention = self.board.card(card["id"])["attention"]
+        self.assertEqual(attention["title"], "Claude was cut off on win")
+        self.assertTrue(attention["explanation"].startswith("“clip” stopped. The worker on win stopped Claude after 73 s"), attention["explanation"])
+        self.assertNotIn("send the parent", attention["explanation"])  # the agent's last words are not the cause
+        self.assertIn("1 other step is still running", attention["explanation"])
+        self.assertIn("2 steps haven't started yet and start when you retry", attention["explanation"])
+        self.assertEqual(attention["progress"], {"total": 4, "stopped": 1, "finished": 0, "running": 1, "waiting": 2})
+        retry = next(a for a in attention["actions"] if a["id"] == "retry")
+        self.assertEqual((retry["label"], retry.get("primary")), ("Retry this step", True))
+        self.assertFalse(next(a for a in attention["actions"] if a["id"] == "restart").get("primary"))
+        self.assertIn("clip: output_limit (win, claude, attempt 1)", attention["detail"])
+        self.c.retry(clip["run_id"], {**retry["body"], "idempotency_key": "retry-clip"})
+        self.finish_as(wire, True, "Implemented")  # the step that kept running still counts
+        self.assertEqual(self.c.store.get("jobs", wire["id"])["status"], "succeeded")
 
     def test_review_rejection_offers_a_repair_round_with_instructions(self):
         card, job = self.started_card()
