@@ -38,7 +38,7 @@ _AUTHORITY = {"scope_denied", "permission_denied", "dependency_not_authorized", 
 _TRANSPORT = {"transport", "transport_unavailable", "fetch_unavailable", "controller_unavailable", "timeout", "network"}
 _INFRA_REASONS = _INFRA | _TRANSPORT | {"evidence_transport", "lease_expired", "worker_unavailable", "process_start_failed",
     "incomplete_agent_stream", "completed_cleanup_failed", "agent_failed", "disk_full", "dependency_tool_missing", "dependency_timeout",
-    "dependency_install_failed", "dependency_install_incomplete", "reader_unavailable", "context_missing", "unclassified_executor_failure", "answer_generation_failed"}
+    "dependency_install_failed", "dependency_install_incomplete", "reader_unavailable", "context_missing", "unclassified_executor_failure", "answer_generation_failed", "review_verdict_unreadable"}
 _PROVIDER_CODES = {"model_not_found", "invalid_request_error", "authentication_error", "permission_error",
                    "rate_limit_error", "overloaded_error", "api_error", "server_error"}
 
@@ -91,7 +91,8 @@ def classify_failure(job):
         reason = "evidence_transport" if category == "infrastructure" else "evidence_unverified"
     elif category in _INFRA:
         category, reason = "infrastructure", reason if reason != "unknown" else _code(failure.get("category"))
-    elif reason in {"lease_expired", "worker_unavailable", "process_start_failed", "incomplete_agent_stream", "completed_cleanup_failed", "timeout", "agent_failed"}:
+    elif reason in {"lease_expired", "worker_unavailable", "process_start_failed", "incomplete_agent_stream", "completed_cleanup_failed", "timeout", "agent_failed",
+                    "review_verdict_unreadable"}:
         category = "infrastructure"
     elif category == "unknown" and reason not in {"unknown", "command_failed", "invalid_plan"}:
         category, reason = "infrastructure", "unclassified_executor_failure"

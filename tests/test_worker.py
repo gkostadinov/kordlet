@@ -25,7 +25,7 @@ class MemoryWorker(Worker):
         if path.endswith("/artifacts"):
             raw = base64.b64decode(body["data"])
             job_id = body["job_id"]
-            item = {"id": "artifact-" + job_id, "name": body["name"], "run_id": "run-test",
+            item = {"id": "artifact-" + job_id + "-" + body["name"], "job_id": job_id, "name": body["name"], "run_id": "run-test",
                     "project": "demo", "sha256": hashlib.sha256(raw).hexdigest(), "data": body["data"]}
             self.artifacts[item["id"]] = item
             return item
@@ -234,6 +234,21 @@ class WorkerTests(unittest.TestCase):
             recovered = worker.execute(self.job("job-evidence", attempt=2, bundles=[failed["data"]["git"]["bundle"]]))
         self.assertTrue(recovered["ok"])
         self.assertEqual(recovered["data"]["git"]["head"], failed["data"]["git"]["head"])
+
+    def test_extra_evidence_files_are_skipped_instead_of_discarding_the_step(self):
+        worker = self.worker(evidence_globs=["*.png"])
+        def implement(*args, **kwargs):
+            (args[3] / "a.txt").write_text("alpha")
+            evidence = Path(args[1]["_job_env"]["KORDLET_EVIDENCE_DIR"])
+            for index in range(15):
+                (evidence / f"shot-{index:02}.png").write_bytes(b"png" + bytes([index]))
+            return {"ok": True, "summary": "Implemented with screenshots", "data": {}}
+        with patch("swarmhub.worker.run_harness", side_effect=implement):
+            result = worker.execute(self.job("job-shots", attempt=1))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(result["artifacts"]), 12)
+        self.assertEqual(result["data"]["skipped_evidence_artifacts"], 3)
+        self.assertIn("bundle", result["data"]["git"])
 
     def test_reservation_rejection_stops_before_creating_worktree(self):
         worker = self.worker(reservation_command=[sys.executable, "-c", "raise SystemExit(3)"],

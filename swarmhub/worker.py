@@ -38,6 +38,7 @@ from .github_api import GitHubAPI
 from .procs import console_python
 
 MAX_BUNDLE = 20 * 1024 * 1024
+MAX_EVIDENCE_ARTIFACTS = 12
 LOG = logging.getLogger(__name__)
 HEARTBEAT_INTERVAL_S = 5.0
 TRANSCRIPT_FLUSH_S = 0.4
@@ -1483,14 +1484,16 @@ class Worker:
         return env
 
     def _gather_evidence(self, job, local):
-        artifacts = []
+        """Upload at most MAX_EVIDENCE_ARTIFACTS files; extra ones are counted, never uploaded."""
+        artifacts, skipped = [], 0
         root = self._evidence_dir(job).resolve()
         for pattern in local.get("evidence_globs", []):
             if not isinstance(pattern, str) or Path(pattern).is_absolute() or ".." in Path(pattern).parts:
                 raise WorkerError("Invalid enrolled evidence pattern")
             for path in sorted(root.glob(pattern)):
-                if len(artifacts) >= 12:
-                    raise WorkerError("Too many evidence artifacts", reason="artifact_invalid", category="integrity")
+                if len(artifacts) >= MAX_EVIDENCE_ARTIFACTS:
+                    skipped += 1
+                    continue
                 if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root):
                     raise WorkerError("Evidence artifact must remain within its private output directory", reason="artifact_invalid", category="integrity")
                 if not 1 <= path.stat().st_size <= MAX_BUNDLE:
@@ -1501,7 +1504,7 @@ class Worker:
                 if response.get("sha256") != hashlib.sha256(raw).hexdigest() or response.get("job_id") != job["id"]:
                     raise WorkerError("Controller did not confirm evidence artifact", reason="checksum_mismatch", category="integrity")
                 artifacts.append(response)
-        return artifacts
+        return artifacts, skipped
 
     def _execute_evidence_answer(self, job, cancelled, emit):
         """Use only the leased records in a fresh empty directory; never open Git."""
@@ -1738,7 +1741,8 @@ class Worker:
                             "KORDLET_BASE_COMMIT": base,
                             "KORDLET_JOB_ID": job["id"], "KORDLET_RUN_ID": job["run_id"]}
                         preamble += ("Write requested verification PNGs and concise JSON receipts to the private "
-                            "KORDLET_EVIDENCE_DIR environment path. Label fixtures versus actual app renders accurately. "
+                            "KORDLET_EVIDENCE_DIR environment path, at most " + str(MAX_EVIDENCE_ARTIFACTS) + " files; the worker keeps only the first "
+                            + str(MAX_EVIDENCE_ARTIFACTS) + " by name. Label fixtures versus actual app renders accurately. "
                             "Keep credentials, config and transcripts out of artifacts. The worker binds these files to "
                             "this job's resulting source checkpoint; screenshots alone do not prove tests passed.\n")
                     if self._dependency_python:
@@ -1853,7 +1857,9 @@ class Worker:
                 if runtime:
                     result["data"]["runtime"] = runtime.public()
                 if job["stage"] != "brainstorm" and local.get("evidence_globs"):
-                    result["artifacts"] = self._gather_evidence(job, local)
+                    result["artifacts"], skipped = self._gather_evidence(job, local)
+                    if skipped:
+                        result["data"]["skipped_evidence_artifacts"] = skipped
                 return result
         except Exception as exc:
             LOG.warning("Job %s failed: %s", job.get("id"), type(exc).__name__)

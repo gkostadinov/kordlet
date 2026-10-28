@@ -78,6 +78,10 @@ def cause(job) -> dict:
                 "text": "Installing the project's dependencies failed on " + machine + ": " + _first(summary, 200)}
     if category in {"configuration", "authority"} and (job or {}).get("stage") in {"review", "test"}:
         return {"kind": "other", "title": STAGE[job["stage"]] + " couldn't run", "text": _first(summary) or "This step did not finish."}
+    if (job or {}).get("stage") == "review" and (reason == "review_verdict_unreadable" or summary.startswith("Invalid worker evidence:")):
+        return {"kind": "agent", "title": "Couldn't read the review's verdict",
+                "text": f"{harness} on {machine} finished the review without an approve-or-change verdict Kordlet could read, "
+                        "so its findings were not used. Nothing is wrong with the code. Retrying reviews it again."}
     if (job or {}).get("stage") == "review":
         return {"kind": "findings", "title": "Review asked for changes", "text": "The independent review asked for changes: " + _first(summary)}
     if (job or {}).get("stage") == "test":

@@ -70,6 +70,14 @@ for raw in sys.stdin:
         note("turn/plan/updated", {{"threadId": "{thread}", "turnId": active, "plan": [{{"step": "Run tests", "status": "completed"}}, {{"step": "Report", "status": "inProgress"}}]}})
         if "WAIT" in text:
             waiting = text; continue
+        if MODE == "helpers":
+            # A helper agent's own thread reports and finishes before the main answer.
+            note("turn/started", {{"threadId": "helper-thread", "turn": {{"id": "helper-turn", "status": "inProgress"}}}})
+            note("item/completed", {{"threadId": "helper-thread", "turnId": "helper-turn", "item": {{"type": "agentMessage", "id": "helper-msg", "text": "Helper review: not approved"}}}})
+            note("thread/tokenUsage/updated", {{"threadId": "helper-thread", "turnId": "helper-turn", "tokenUsage": {{"total": {{"inputTokens": 9999, "cachedInputTokens": 0,
+                 "outputTokens": 9999, "reasoningOutputTokens": 0, "totalTokens": 19998}}, "last": {{}}}}}})
+            note("turn/completed", {{"threadId": "helper-thread", "turn": {{"id": "helper-turn", "status": "completed", "items": []}}}})
+            time.sleep(0.2)
         note("item/completed", {{"threadId": "{thread}", "turnId": active, "item": {{"type": "commandExecution", "id": "exec-%d" % turns,
              "command": "/bin/zsh -lc 'npm test'", "status": "completed", "aggregatedOutput": "3 passing\n", "exitCode": 0}}}})
         answer = text.split("\n\n", 1)[-1] if turns > 1 else ("{{\"summary\":\"One\",\"tasks\":[{{\"id\":\"a\",\"title\":\"A\",\"prompt\":\"do a\",\"harness\":\"codex\",\"depends_on\":[],\"requirements\":null}}]}}" if params.get("outputSchema") else "first answer")
@@ -227,6 +235,16 @@ class NativeSessionTests(unittest.TestCase):
         self.assertEqual([entry["items"] for entry in transcript if entry["kind"] == "todo"][0],
                          [{"text": "Run tests", "done": True}, {"text": "Report", "done": False}])
         self.assertEqual([data for kind, data in events if kind == "session.started"], [{"harness": "codex", "session_id": THREAD}])
+
+    @unittest.skipIf(os.name == "nt", "Executable script fixture requires POSIX shebang")
+    def test_codex_helper_threads_never_end_the_session_or_supply_its_answer(self):
+        codex = self.fake("codex", FAKE_CODEX, mode="helpers")
+        result, transcript, _ = self.run_fake("codex", codex, "implement", "Implement it")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["summary"], "first answer")
+        self.assertEqual(result["usage"]["input_tokens"], 100)
+        self.assertNotIn("helper-msg", {entry["id"] for entry in transcript})
+        self.assertEqual([entry["status"] for entry in transcript if entry["id"] == "exec-1"][-1], "ok")
 
     @unittest.skipIf(os.name == "nt", "Executable script fixture requires POSIX shebang")
     def test_codex_interrupt_uses_turn_interrupt_then_a_new_turn_on_the_same_thread(self):

@@ -319,8 +319,8 @@ def build_command(harness: str, settings: dict, cwd: Path, stage: str, resume: s
                     "--safe-mode", "--restricted", "--no-chrome", "--disable-slash-commands", "--no-session-persistence"]
     elif read_only:
         command += ["--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob"]
-        if stage == "plan":
-            command += ["--json-schema", json.dumps(_plan_schema(), separators=(",", ":"))]
+        if stage in {"plan", "review"}:
+            command += ["--json-schema", json.dumps(_plan_schema() if stage == "plan" else _review_schema(), separators=(",", ":"))]
         if brainstorming:
             from .brainstorm import response_schema
             command += ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
@@ -1410,6 +1410,10 @@ class _CodexAppServer:
         return identifier
 
     def _notification(self, method, params) -> list:
+        # Helper agents run in their own threads on the same connection. Their
+        # turns finishing must not end this session or supply its answer.
+        if self.thread and isinstance(params.get("threadId"), str) and params["threadId"] != self.thread:
+            return []
         if method == "turn/started" and isinstance(params.get("turn"), dict):
             self.active, self.started = params["turn"].get("id") or self.active, True
         elif method in ("item/started", "item/completed"):

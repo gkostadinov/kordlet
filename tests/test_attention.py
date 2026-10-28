@@ -88,6 +88,20 @@ class AttentionTests(unittest.TestCase):
         self.assertIn("open-machines", ids)
         self.assertEqual(ids[0], "retry")
 
+    def test_an_unreadable_review_verdict_is_not_reported_as_findings(self):
+        card, job = self.started_card()
+        self.complete(job, True, "Implemented")
+        test = self.c.claim("w")["job"]
+        self.complete(test, True, "passed", commands=[{"argv": ["true"], "returncode": 0}])
+        review = self.c.claim("w")["job"]
+        self.complete(review, False, "Invalid worker evidence: Expected a JSON object from the agent")
+        attention = self.board.card(card["id"])["attention"]
+        self.assertEqual(attention["title"], "Couldn't read the review's verdict")
+        self.assertNotIn("asked for changes", attention["explanation"])
+        ids = [a["id"] for a in attention["actions"]]
+        self.assertNotIn("repair", ids)
+        self.assertEqual(ids[0], "retry")
+
     def test_several_stopped_steps_are_listed_and_retried_together(self):
         card = self.started_parallel_card(["one", "two", "three"])
         first, second = self.c.claim("w")["job"], self.c.claim("x")["job"]

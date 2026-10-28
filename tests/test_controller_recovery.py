@@ -48,6 +48,23 @@ class ControllerRecoveryTests(unittest.TestCase):
             {"argv": self.project["test_commands"][0], "returncode": 0}]}})
         return run, self.c.claim("b")["job"]
 
+    def test_a_review_answer_without_a_readable_verdict_is_reviewed_again(self):
+        run, review = self.review()
+        self.finish("b", review, {"ok": True, "summary": "Desktop review: not approved.\n\nBlocking issue: dead production code."})
+        state = self.c.get_run(run["id"])
+        self.assertEqual(state["recovery"]["status"], "queued")
+        again = self.c.claim("a")["job"]  # another machine reviews it again
+        self.assertEqual((again["id"], again["attempt"]), (review["id"], 2))
+        self.assertEqual(again["attempt_history"][0]["result"]["error"], "review_verdict_unreadable")
+        self.finish("a", again, {"ok": True, "summary": 'Reviewed every change.\n\n```json\n{"approved": true, "summary": "Looks right"}\n```'})
+        self.assertEqual(self.c.get_run(run["id"])["status"], "completed")
+
+    def test_only_an_object_that_ends_the_answer_counts_as_a_verdict(self):
+        from swarmhub.controller import structured
+        self.assertEqual(structured({"summary": 'Prose first. {"approved": false, "summary": "Fix x"}'})["approved"], False)
+        for text in ('{"approved": true} and then more prose', 'Config was {"tasks": 1} here.', "No verdict at all"):
+            with self.assertRaises(ValueError): structured({"summary": text})
+
     def test_managed_default_static_optin_and_explicit_disable(self):
         self.project.pop("recovery"); run = self.submit()
         job = self.c.claim("a")["job"]; self.quota("a", job)

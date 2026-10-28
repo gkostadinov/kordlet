@@ -51,10 +51,30 @@ def structured(result: dict) -> dict:
     try:
         value = json.loads(raw)
     except (ValueError, TypeError):
-        raise ValueError("Expected a JSON object from the agent") from None
+        value = _trailing_object(raw)
+        if value is None:
+            raise ValueError("Expected a JSON object from the agent") from None
     if not isinstance(value, dict):
         raise ValueError("Expected a JSON object from the agent")
     return value
+
+
+def _trailing_object(raw):
+    """A plan or verdict object that ends the agent's answer after some prose, or None."""
+    text = re.sub(r"\n?```\s*$", "", raw.rstrip()).rstrip()
+    decoder, position, tries = json.JSONDecoder(), len(text), 0
+    while tries < 64:
+        position = text.rfind("{", 0, position)
+        if position < 0:
+            return None
+        tries += 1
+        try:
+            value, end = decoder.raw_decode(text, position)
+        except ValueError:
+            continue
+        if end == len(text) and isinstance(value, dict) and ("approved" in value or "tasks" in value):
+            return value
+    return None
 
 
 def validate_plan(plan: dict, allowed_harnesses: list[str]) -> list[dict]:
@@ -1253,11 +1273,18 @@ class Controller(Management):
                             "data": data}
                         if format_error: job["brainstorm_format_validated"] = True
                 if result["ok"] and job["stage"] == "review":
-                    review = structured(result)
-                    if not isinstance(review.get("approved"), bool):
-                        raise ValueError("Review requires approved:boolean")
-                    if not review["approved"]:
-                        result = {**result, "ok": False, "summary": str(review.get("summary", "Review requested changes"))[:12000]}
+                    try:
+                        review = structured(result)
+                        if not isinstance(review.get("approved"), bool):
+                            raise ValueError("Review requires approved:boolean")
+                    except ValueError:
+                        # Never an approval; the review runs again automatically.
+                        result = {**result, "ok": False, "error": "review_verdict_unreadable",
+                                  "summary": "The reviewer's answer had no verdict Kordlet could read. Its answer:\n" + result["summary"][:4000],
+                                  "data": {**result.get("data", {}), "failure": {"category": "response_format", "reason": "review_verdict_unreadable"}}}
+                    else:
+                        if not review["approved"]:
+                            result = {**result, "ok": False, "summary": str(review.get("summary", "Review requested changes"))[:12000]}
             except (ValueError, KeyError, TypeError) as exc:
                 publication_pending = False
                 ci_failed = False
