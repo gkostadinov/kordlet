@@ -64,16 +64,19 @@ export function cardState(card) {
     if (card.external_status === 'queued') return { tone: 'queued', label: 'Queued in Agent Hub' };
     return { tone: card.status === 'failed' ? 'failed' : 'attention', label: human(card.external_status || card.status) + ' · external' };
   }
+  // A linked task carrying this one forward outranks the stop that started it.
+  const ci = card.ci_recovery;
+  const updating = String(ci?.reason_code || '').startsWith('destination_update');
+  if (ci && card.status !== 'completed' && ['queued', 'running', 'waiting'].includes(ci.status)) {
+    return { tone: 'running', label: updating ? 'Bringing up to date' : 'Repairing CI' };
+  }
   const recovery = card.recovery;
   if (recovery && recovery.status !== 'recovered' && card.status !== 'completed') {
     if (recovery.status === 'needs_owner') return { tone: 'attention', label: 'Needs your attention' };
     if (['queued', 'running', 'waiting'].includes(recovery.status)) return { tone: 'running', label: 'Recovering automatically' };
   }
-  const ci = card.ci_recovery;
-  if (ci && ci.status !== 'recovered' && card.status !== 'completed') {
-    const updating = String(ci.reason_code || '').startsWith('destination_update');
-    if (ci.status === 'needs_owner') return { tone: 'attention', label: updating ? 'Update needs attention' : 'CI needs attention' };
-    if (['queued', 'running', 'waiting'].includes(ci.status)) return { tone: 'running', label: updating ? 'Bringing up to date' : 'Repairing CI' };
+  if (ci && ci.status === 'needs_owner' && card.status !== 'completed') {
+    return { tone: 'attention', label: updating ? 'Update needs attention' : 'CI needs attention' };
   }
   if (ACTIVE[card.status]) {
     if (card.current_stage_started_at || (card.active_jobs || []).some((job) => job.status === 'running')) return { tone: 'running', label: ACTIVE[card.status] };
