@@ -321,8 +321,11 @@ export function draftAttention(draft) {
 
 function normalizeAttention(value) {
   const actions = Array.isArray(value.actions) ? value.actions.filter((action) => action && action.label && (action.path || action.client)) : [];
+  const causes = Array.isArray(value.causes) ? value.causes.filter((item) => item && item.step && item.text) : [];
+  const progress = value.progress && typeof value.progress === 'object' ? value.progress : null;
   return { level: ['error', 'warning', 'info'].includes(value.level) ? value.level : 'warning', title: String(value.title || 'Needs your attention'),
-    explanation: String(value.explanation || ''), detail: value.detail ? String(value.detail) : '', job_id: value.job_id || null, actions };
+    explanation: String(value.explanation || ''), detail: value.detail ? String(value.detail) : '', job_id: value.job_id || null, actions,
+    ...(causes.length ? { causes } : {}), ...(progress ? { progress } : {}) };
 }
 
 export const attentionTone = (attention) => ({ error: 'failed', warning: 'attention', info: 'running' }[attention?.level] || 'attention');

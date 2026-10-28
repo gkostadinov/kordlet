@@ -398,7 +398,9 @@ export function mount(root, route, { setTitle }) {
       return;
     }
     const selected = agentJob && run.jobs?.some((job) => job.id === agentJob) ? agentJob : defaultJob(run);
-    const sig = JSON.stringify([selected, (run.jobs || []).map((job) => [job.id, job.status, job.started_at, job.completed_at, job.machine]), state.live.active.map((job) => job.id)]);
+    // The rows show the merged status (live, transcript, run), so a change in any of them redraws.
+    const sig = JSON.stringify([selected, (run.jobs || []).map((job) => [job.id, job.status, (jobInfo(job.id) || job).status, job.started_at, job.completed_at, job.machine]),
+      state.live.active.map((job) => job.id)]);
     renderIfChanged(jobList, sig, () => {
       if (!run.jobs?.length) return emptyState('No agents yet', 'Jobs appear here as soon as the controller queues them.');
       return jobsByStage(run).map(([stage, jobs]) => h('div', { class: 'job-group' },

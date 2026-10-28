@@ -96,8 +96,10 @@ export function jobInfo(jobId) {
   if (!live && !transcript && !runJob) return null;
   const merged = { ...(runJob || {}), ...(transcript || {}), ...(live || {}) };
   if (runJob && transcript && !live) {
-    // The run record is refreshed by events; prefer the newest terminal status.
-    if (['succeeded', 'failed', 'cancelled', 'blocked', 'lost'].includes(runJob.status)) merged.status = runJob.status;
+    // The run record is refreshed by events; prefer the newest terminal status, and a retry's
+    // "queued" over the stopped status the transcript was loaded with.
+    const terminal = ['succeeded', 'failed', 'cancelled', 'blocked', 'lost'];
+    if (terminal.includes(runJob.status) || runJob.status === 'queued' && terminal.includes(transcript.status)) merged.status = runJob.status;
   }
   merged.machine = merged.machine || workerMachine(merged.worker_id);
   merged.runJob = runJob;
