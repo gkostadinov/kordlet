@@ -15,6 +15,16 @@ configuration paths resolve beside the worker JSON. Each job still receives its
 own project/run/attempt directory and Git branch. Existing interrupted checkouts
 are retained, and retries receive a separate attempt directory.
 
+The worker removes its finished job checkouts `job_worktree_retention_hours`
+(default 72, `0` removes them when the job ends) after the job, with
+`git worktree remove`. The job's `codex/swarm-…` branch stays in the enrolled
+repository. A checkout with uncommitted changes (an interrupted, cancelled or
+failed job), or one not on this worker's job branch, is kept for inspection and
+never retried; delete it yourself with `git worktree remove --force` when done.
+Installed dependencies (`node_modules`, `.kordlet-dependencies`) never count as
+changes. Checkouts made by an older worker count from their creation and go a
+day after the window.
+
 For Windows, place both the enrolled project clone (`projects.<id>.root`) and
 `worktree_dir` under a normal Development folder that the existing Codex sandbox
 can access. Git worktrees use their primary clone's Git metadata, so relocating

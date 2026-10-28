@@ -50,6 +50,9 @@ TRANSCRIPT_BUFFER_BYTES = 4 * 1024 * 1024
 AGENT_STAGES = frozenset({"plan", "implement", "review", "answer", "brainstorm"})
 OWNER_WORKTREE_PREFIX = "kordlet-"
 APP_PROJECT_CACHE_S = 600
+# Installed dependencies: never committed, and never "uncommitted work" that keeps a checkout.
+DEPENDENCY_EXCLUDES = (":(exclude,glob)**/node_modules/**", ":(exclude).kordlet-dependencies", ":(exclude,glob)**/.yarn/**", ":(exclude,glob)**/.pnp.*")
+JOB_WORKTREES = "job-worktrees.json"
 
 
 def repo_identity(url) -> str | None:
@@ -343,6 +346,21 @@ def _atomic_json(path: Path, value: dict):
     os.replace(temp, path)
 
 
+def _retention_seconds(config: dict, key: str) -> float:
+    hours = config.get(key, 72)
+    if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 <= hours <= 24 * 365:
+        raise ConfigError(key + " must be between 0 and 8760")
+    return float(hours) * 3600
+
+
+def _retention_due(entry: dict, retention_s: float, now: float, created=None) -> bool:
+    """Finished entries wait the retention window; unfinished ones a day longer."""
+    finished, created = entry.get("finished_at"), entry.get("created_at", created)
+    if isinstance(finished, (int, float)):
+        return now - finished >= retention_s
+    return now - float(created or 0) >= retention_s + 86400
+
+
 def _archive_quote_echo(summary, context_text):
     """Exact fixed-width windows: bounded linear work, no fuzzy transcript diff."""
     width = 240
@@ -410,11 +428,9 @@ class Worker:
         self._owner_roots: set = set()
         self._app_projects_cache = None
         self._owner_guard = threading.Lock()
-        self._last_owner_gc = 0.0
-        retention = config.get("app_worktree_retention_hours", 72)
-        if isinstance(retention, bool) or not isinstance(retention, (int, float)) or not 0 <= retention <= 24 * 365:
-            raise ConfigError("app_worktree_retention_hours must be between 0 and 8760")
-        self._owner_retention_s = float(retention) * 3600
+        self._last_worktree_gc = 0.0
+        self._owner_retention_s = _retention_seconds(config, "app_worktree_retention_hours")
+        self._job_retention_s = _retention_seconds(config, "job_worktree_retention_hours")
         self.projects = config.get("projects", {})
         managed_options = config.get("managed_projects", {})
         managed_enabled = managed_options is True or isinstance(managed_options, dict) and managed_options.get("enabled") is True
@@ -846,23 +862,74 @@ class Worker:
         self._owner_roots.add(str(root))
         return root
 
-    def _owner_registry(self) -> dict:
-        path = self.state / "app-worktrees.json"
+    def _registry(self, name: str) -> dict:
+        path = self.state / name
         try:
             value = json.loads(path.read_text(encoding="utf-8")) if path.is_file() and not path.is_symlink() else {}
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             value = {}
         return value if isinstance(value, dict) else {}
 
-    def _record_owner_worktree(self, path: Path, **fields):
+    def _owner_registry(self) -> dict:
+        return self._registry("app-worktrees.json")
+
+    def _record_worktree(self, name: str, path: Path, **fields):
         with self._owner_guard:
-            registry = self._owner_registry()
+            registry = self._registry(name)
             entry = registry.get(str(path), {})
             registry[str(path)] = {**entry, **fields}
-            _atomic_json(self.state / "app-worktrees.json", registry)
+            _atomic_json(self.state / name, registry)
+
+    def _forget_worktree(self, name: str, text: str):
+        with self._owner_guard:
+            registry = self._registry(name)
+            if registry.pop(text, None) is not None:
+                _atomic_json(self.state / name, registry)
+
+    def _record_owner_worktree(self, path: Path, **fields):
+        self._record_worktree("app-worktrees.json", path, **fields)
 
     def _is_owner_worktree(self, path: Path) -> bool:
         return str(Path(path).resolve()) in self._owner_registry()
+
+    def _gc_job_worktrees(self, now=None):
+        """Remove this worker's own finished job worktrees after the retention window.
+
+        Only <worktrees>/<project>/<run>/<job>-attempt-N checkouts still on this
+        worker's codex/swarm-<id>-<attempt> branch are touched. The branch stays, so
+        the job's commits remain in the enrolled repository. A checkout with
+        uncommitted changes (an interrupted, cancelled or failed job) is kept for
+        inspection. Checkouts made before this registry count from their creation.
+        """
+        now = time.time() if now is None else now
+        registry = self._registry(JOB_WORKTREES)
+        for text in registry:
+            if not Path(text).exists():
+                self._forget_worktree(JOB_WORKTREES, text)
+        for path in sorted(self.worktrees.glob("*/*/*-attempt-*")):
+            text, marker = str(path), path / ".git"
+            entry = registry.get(text) if isinstance(registry.get(text), dict) else {}
+            if entry.get("retained") or path.is_symlink() or marker.is_symlink() or not marker.is_file():
+                continue
+            if not _retention_due(entry, self._job_retention_s, now, created=marker.stat().st_mtime):
+                continue
+            head = self._git(path, "symbolic-ref", "--quiet", "--short", "HEAD", timeout=20, check=False).stdout.strip()
+            status = self._git(path, "status", "--porcelain", "--", ".", *DEPENDENCY_EXCLUDES, timeout=120, check=False)
+            if head != "codex/swarm-" + self.id + "-" + path.name or status.returncode or status.stdout.strip():
+                LOG.info("Job worktree kept: it has uncommitted changes or is not this worker's job branch")
+                self._record_worktree(JOB_WORKTREES, path, retained=True)
+                continue
+            common = self._git(path, "rev-parse", "--path-format=absolute", "--git-common-dir", timeout=20, check=False).stdout.strip()
+            # --force only drops the installed dependencies excluded above.
+            if not common or self._git(Path(common), "worktree", "remove", "--force", text, timeout=300, check=False).returncode:
+                LOG.warning("Job worktree removal deferred; it will be retried")
+                continue
+            self._forget_worktree(JOB_WORKTREES, text)
+            for parent in (path.parent, path.parent.parent):
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
 
     def _gc_owner_worktrees(self, now=None):
         """Remove finished Kordlet worktrees from owners' checkouts after the retention window.
@@ -874,10 +941,7 @@ class Worker:
         now = time.time() if now is None else now
         for text, entry in list(self._owner_registry().items()):
             path, owner = Path(text), Path(str(entry.get("owner", "")))
-            finished, created = entry.get("finished_at"), entry.get("created_at", 0)
-            due = (isinstance(finished, (int, float)) and now - finished >= self._owner_retention_s
-                   or not isinstance(finished, (int, float)) and now - float(created or 0) >= self._owner_retention_s + 86400)
-            if not due:
+            if not _retention_due(entry, self._owner_retention_s, now, created=0):
                 continue
             if (not owner.is_absolute() or path.parent != owner / ".claude" / "worktrees" or not path.name.startswith(OWNER_WORKTREE_PREFIX)
                     or not (owner / ".git").is_dir()):
@@ -890,10 +954,7 @@ class Worker:
                 if self._git(owner, "worktree", "remove", "--force", str(path), timeout=120, check=False).returncode:
                     LOG.warning("Owner worktree removal deferred; it will be retried")
                     continue
-            with self._owner_guard:
-                registry = self._owner_registry()
-                registry.pop(text, None)
-                _atomic_json(self.state / "app-worktrees.json", registry)
+            self._forget_worktree("app-worktrees.json", text)
 
     def _owner_worktree(self, job, owner: Path, root: Path, base: str) -> Path:
         """A detached, locked linked worktree of the owner's checkout under
@@ -963,6 +1024,7 @@ class Worker:
             path = self._owner_worktree(job, owner, root, base)
         else:
             branch = "codex/swarm-" + self.id + "-" + self._attempt_name(job)
+            self._record_worktree(JOB_WORKTREES, path, job_id=job["id"], created_at=time.time(), finished_at=None)
             self._git(root, "worktree", "add", "-b", branch, str(path), base)
         bundles = workspace.get("bundles", [])
         if not isinstance(bundles, list) or len(bundles) > 24:
@@ -1725,7 +1787,7 @@ class Worker:
                 if cancelled():
                     return {"ok": False, "summary": "Job cancelled; any local changes are retained for inspection.", "error": "cancelled"}
                 if result.get("ok") and job["stage"] == "implement":
-                    exclusions = [":(exclude,glob)**/node_modules/**", ":(exclude).kordlet-dependencies", ":(exclude,glob)**/.yarn/**", ":(exclude,glob)**/.pnp.*"] if self._dependency_enabled else []
+                    exclusions = DEPENDENCY_EXCLUDES if self._dependency_enabled else ()
                     self._git(cwd, "add", "--all", "--", ".", *exclusions)
                     if self._git(cwd, "diff", "--cached", "--quiet", check=False).returncode:
                         self._git(cwd, "commit", "-m", "Swarm Hub: " + job["id"])
@@ -1821,23 +1883,25 @@ class Worker:
                     self.stop.set()
                     LOG.error("Machine reservation release requires inspection; worker will stop")
             self._active_cancelled = None
-            self._finish_owner_worktrees(job["id"])
+            self._finish_worktrees(job["id"])
 
-    def _finish_owner_worktrees(self, job_id):
-        """Start the retention clock of this job's owner worktrees (removed by _gc_owner_worktrees)."""
-        try:
-            with self._owner_guard:
-                registry = self._owner_registry()
-                changed = False
-                for entry in registry.values():
-                    if isinstance(entry, dict) and entry.get("job_id") == job_id and entry.get("finished_at") is None:
-                        entry["finished_at"], changed = time.time(), True
-                if changed:
-                    _atomic_json(self.state / "app-worktrees.json", registry)
-            if changed and self._owner_retention_s == 0:
-                self._gc_owner_worktrees()
-        except (OSError, WorkerError):
-            LOG.warning("Owner worktree bookkeeping deferred")
+    def _finish_worktrees(self, job_id):
+        """Start the retention clock of this job's worktrees (removed by _gc_owner_worktrees / _gc_job_worktrees)."""
+        for name, retention_s, collect in (("app-worktrees.json", self._owner_retention_s, self._gc_owner_worktrees),
+                                           (JOB_WORKTREES, self._job_retention_s, self._gc_job_worktrees)):
+            try:
+                with self._owner_guard:
+                    registry = self._registry(name)
+                    changed = False
+                    for entry in registry.values():
+                        if isinstance(entry, dict) and entry.get("job_id") == job_id and entry.get("finished_at") is None:
+                            entry["finished_at"], changed = time.time(), True
+                    if changed:
+                        _atomic_json(self.state / name, registry)
+                if changed and retention_s == 0:
+                    collect()
+            except (OSError, WorkerError):
+                LOG.warning("Worktree bookkeeping deferred")
 
     def _flush_receipts(self):
         for path in sorted(self.receipts.glob("*.json")):
@@ -2117,12 +2181,13 @@ class Worker:
                         break
                     if time.monotonic() - self._last_hub_heartbeat > 180:
                         self._heartbeat_hub("idle")
-                    if time.monotonic() - self._last_owner_gc > 600:
-                        self._last_owner_gc = time.monotonic()
-                        try:
-                            self._gc_owner_worktrees()
-                        except (OSError, WorkerError):
-                            LOG.warning("Owner worktree cleanup deferred")
+                    if time.monotonic() - self._last_worktree_gc > 600:
+                        self._last_worktree_gc = time.monotonic()
+                        for collect in (self._gc_owner_worktrees, self._gc_job_worktrees):
+                            try:
+                                collect()
+                            except (OSError, WorkerError):
+                                LOG.warning("Worktree cleanup deferred")
                     try:
                         handed = self._handoff.get_nowait()
                     except queue.Empty:

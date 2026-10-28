@@ -47,7 +47,9 @@ for the installed harness’s supported UI and CLI behavior.
 ## Show job sessions under your existing project (opt-in)
 
 By default each job runs in the worker's own worktree, so the Codex app and
-Claude Desktop each list it as a separate project. Set `"app_projects": true`
+Claude Desktop each list it as a separate project. Those worktrees are removed
+`job_worktree_retention_hours` (default 72) after the job; see
+[workspaces](workspaces.md). Set `"app_projects": true`
 in a worker's config to file sessions under the project you already have open
 in those apps for the same repository:
 
