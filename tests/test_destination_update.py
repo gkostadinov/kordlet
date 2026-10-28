@@ -75,6 +75,10 @@ class DestinationUpdateTests(unittest.TestCase):
         legacy = self.moved(self.merge)
         legacy.update(error="command_failed", summary="Merge command 1 failed.\nDestination changed; integrate and retest before publication")
         for key in ("destination", "failure"): legacy["data"].pop(key)
+        with self.c.store.transaction():  # an older failed step of the run, as on the live Acme card
+            earlier = next(job for job in self.c.store.all("jobs", self.root["id"]) if job["stage"] == "review")
+            earlier = {**earlier, "id": "job-earlier-review", "status": "failed", "cycle": -1, "result": {"ok": False, "summary": "Not approved"}}
+            self.c.store.put("jobs", earlier)
         self.ci.complete(self.merge, legacy)
         attention = self.board.card(self.root["card_id"])["attention"]
         self.assertEqual(attention["title"], "release moved before the merge")

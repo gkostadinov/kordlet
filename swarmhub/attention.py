@@ -218,12 +218,14 @@ def for_card(c, card, run) -> dict | None:
                      + (" and start when you retry" if advice.get("available") else ""))
     rest = "; ".join(after)
     from .ci_recovery import stopped_by_moved_destination
-    moved = stopped_by_moved_destination(run, failed)
+    merges = sorted((j for j in jobs if j["stage"] == "merge" and j.get("cycle", 0) == run.get("cycle", 0)), key=lambda j: j.get("created_at") or "")
+    moved_job = merges[-1] if merges and stopped_by_moved_destination(run, merges[-1]) else None
+    moved = moved_job is not None
     explanation = " ".join(x for x in (explanation, "" if moved else _recovery_text(run), (rest[:1].upper() + rest[1:] + ".") if rest else "") if x)
     actions = []
     if moved:
         actions.append({"id": "update-destination", "label": "Bring up to date and merge", "primary": True, "method": "POST",
-                        "path": f"/api/v1/runs/{run['id']}/update-destination", "body": {"job_id": failed["id"]}})
+                        "path": f"/api/v1/runs/{run['id']}/update-destination", "body": {"job_id": moved_job["id"]}})
     if advice.get("available"):
         count = len(advice.get("job_ids") or [advice["job_id"]])
         label = (f"Retry {count} stopped steps" if count > 1 else "Retry this step" if progress["total"] > 1
