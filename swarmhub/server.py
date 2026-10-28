@@ -700,6 +700,11 @@ class Handler(BaseHTTPRequestHandler):
                         if role != "admin":
                             raise PermissionError("Administrator credential required for explicit retry")
                         return self._reply(200, c.retry(route[1], body))
+                    if route[2] == "update-destination":
+                        if role != "admin":
+                            raise PermissionError("Administrator credential required to bring a task up to date")
+                        from .ci_recovery import start_destination_update
+                        return self._reply(200, start_destination_update(c, route[1], body))
                     if route[2] == "messages":
                         from .followups import request_kind
                         intent = request_kind(body)

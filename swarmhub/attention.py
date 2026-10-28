@@ -78,6 +78,11 @@ def cause(job) -> dict:
                 "text": "Installing the project's dependencies failed on " + machine + ": " + _first(summary, 200)}
     if category in {"configuration", "authority"} and (job or {}).get("stage") in {"review", "test"}:
         return {"kind": "other", "title": STAGE[job["stage"]] + " couldn't run", "text": _first(summary) or "This step did not finish."}
+    if (job or {}).get("stage") == "merge" and (reason == "destination_changed" or "Destination changed; integrate and retest" in summary):
+        target = (job or {}).get("target_branch") or "The destination branch"
+        return {"kind": "destination", "title": target + " moved before the merge",
+                "text": f"Tests and review passed, but {target} moved on after this change was tested, so nothing was merged. "
+                        f"Bringing it up to date applies the change to the newer {target}, then tests and reviews it again before merging."}
     if (job or {}).get("stage") == "review" and (reason == "review_verdict_unreadable" or summary.startswith("Invalid worker evidence:")):
         return {"kind": "agent", "title": "Couldn't read the review's verdict",
                 "text": f"{harness} on {machine} finished the review without an approve-or-change verdict Kordlet could read, "
@@ -172,6 +177,13 @@ def for_card(c, card, run) -> dict | None:
                 "actions": [{"id": "approve", "label": "Approve " + approval["environment"] + " deploy", "primary": True,
                              "method": "POST", "path": path, "body": {"decision": "approve"}},
                             {"id": "decline", "label": "Decline", "method": "POST", "path": path, "body": {"decision": "reject"}}]}
+    linked = (run or {}).get("ci_recovery") or {}
+    if run and run.get("status") == "blocked" and linked.get("status") in {"queued", "running"}:
+        # A linked task carries this one forward; nothing waits on the owner.
+        updating = linked.get("reason_code") == "destination_update"
+        return {"level": "info", "title": "Bringing the change up to date" if updating else "Repairing failed CI",
+                "explanation": _first(linked.get("summary") or run.get("summary")),
+                "actions": [{"id": "open-agents", "label": "See what the agent did", "client": "open-agents"}]}
     if not run or run.get("status") not in {"blocked", "failed"}:
         if card.get("status") == "waiting_dependencies":
             return {"level": "info", "title": "Waiting for earlier tasks", "explanation": "This task starts when the tasks it depends on are done.",
@@ -205,8 +217,13 @@ def for_card(c, card, run) -> dict | None:
         after.append(_plural(progress["waiting"], "step hasn't", "steps haven't") + " started yet"
                      + (" and start when you retry" if advice.get("available") else ""))
     rest = "; ".join(after)
-    explanation = " ".join(x for x in (explanation, _recovery_text(run), (rest[:1].upper() + rest[1:] + ".") if rest else "") if x)
+    from .ci_recovery import stopped_by_moved_destination
+    moved = stopped_by_moved_destination(run, failed)
+    explanation = " ".join(x for x in (explanation, "" if moved else _recovery_text(run), (rest[:1].upper() + rest[1:] + ".") if rest else "") if x)
     actions = []
+    if moved:
+        actions.append({"id": "update-destination", "label": "Bring up to date and merge", "primary": True, "method": "POST",
+                        "path": f"/api/v1/runs/{run['id']}/update-destination", "body": {"job_id": failed["id"]}})
     if advice.get("available"):
         count = len(advice.get("job_ids") or [advice["job_id"]])
         label = (f"Retry {count} stopped steps" if count > 1 else "Retry this step" if progress["total"] > 1
@@ -229,7 +246,7 @@ def for_card(c, card, run) -> dict | None:
                         "path": card_path + "/move", "body": {"lane": "plan"},
                         "confirm": "Kordlet plans this task again from scratch, discarding the steps that already finished. Earlier attempts stay in the history."})
     actions.append({"id": "edit", "label": "Edit task", "client": "edit-task"})
-    if not advice.get("available") and advice.get("reason"):
+    if not advice.get("available") and advice.get("reason") and not moved:
         reason = advice["reason"].rstrip(".")
         explanation += (" Retry becomes available when the running steps finish." if reason == "Wait for active jobs to finish"
                         else " Retry isn't available: " + reason + ".")

@@ -123,7 +123,8 @@ class PlanRecoveryTests(unittest.TestCase):
             job=self.c.claim('a')['job'];self.fail(job,head,git)
             saved=self.c.get_run(run['id'])
             self.assertIsNone(saved.get('base_commit'))
-            self.assertEqual(saved['status'],'blocked')
+            # It stops or is rechecked from a fresh checkout, never replanned from the changed source.
+            self.assertNotEqual(saved['recovery']['reason_code'], 'bounded_replan')
             self.assertFalse(any(j.get('recovery_action')=='replan' for j in self.c.store.all('jobs',run['id'])))
 
     def test_typed_large_data_plan_is_admitted_but_cycle_and_disallowed_harness_remain_blocked(self):

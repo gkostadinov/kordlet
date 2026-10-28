@@ -944,6 +944,42 @@ class Controller(Management):
     def tick(self):
         with self.lock, self.store.transaction():
             self._recover()
+            self._rehome_unserved_harness()
+
+    def _rehome_unserved_harness(self, wait_s=600):
+        """A queued step whose harness no online worker offers moves to a failover harness that is offered.
+
+        Busy workers that offer the harness are waited for; this only ends waits nobody can serve,
+        for example after a CLI moved or signed out on every machine that had it.
+        """
+        online = [w for w in self.store.all("workers") if time.time() - w.get("last_seen", 0) <= 45 and w.get("enabled", True) is not False]
+        for job in self.store.all("jobs"):
+            if (job.get("status") != "queued" or job.get("stage") not in {"plan", "implement", "review"} or job.get("recovery_target")
+                    or job.get("requirements", {}).get("worker_id") or job.get("evidence_only")):
+                continue
+            run = self.store.get("runs", job["run_id"])
+            serving = [w for w in online if run and run["project"] in w.get("projects", [])]
+            if not run or run["status"] in TERMINAL or not serving or any(job.get("harness") in w.get("harnesses", []) for w in serving):
+                if job.pop("harness_unserved_since", None) is not None:
+                    self.store.put("jobs", job)
+                continue
+            if "harness_unserved_since" not in job:
+                job["harness_unserved_since"] = time.time()
+                self.store.put("jobs", job)
+            if time.time() - job["harness_unserved_since"] < wait_s:
+                continue
+            project = self.project(run["project"])
+            allowed = project.get("allowed_harnesses", ["codex", "claude"])
+            offered = [h for h in project.get("failover_harnesses", allowed) if h in allowed and h != job.get("harness")
+                       and any(h in w.get("harnesses", []) for w in serving)]
+            if not offered:
+                continue
+            previous = job.get("harness")
+            job["harness"] = offered[0]
+            job.pop("harness_unserved_since", None)
+            self.store.put("jobs", job)
+            self.store.event("job.harness_fallback", {"job_id": job["id"], "stage": job["stage"], "from": previous, "to": offered[0],
+                             "reason": "no online worker offers " + str(previous)}, run["id"])
 
     def _check_evidence(self, job: dict, result: dict):
         if job["stage"] not in {"test", "deploy", "merge"} or not result["ok"]:
@@ -1227,6 +1263,7 @@ class Controller(Management):
             run = self.store.get("runs", job["run_id"])
             publication_pending = False
             ci_failed = False
+            destination_moved = False
             job.pop("brainstorm_format_validated", None)
             try:
                 self._check_evidence(job, result)
@@ -1238,6 +1275,10 @@ class Controller(Management):
                     from .ci_recovery import validate_controller
                     validate_controller(self, run, job, result)
                     ci_failed = True
+                if job["stage"] == "merge" and (result.get("error") == "destination_changed" or "destination" in result.get("data", {})):
+                    from .ci_recovery import validate_destination
+                    validate_destination(self, run, job, result)
+                    destination_moved = True
                 if result["ok"] and job.get("ci_source_repair_required"):
                     progress = result.get("data", {}).get("ci_source_progress", {})
                     if (not isinstance(progress, dict) or progress.get("changed") is not True
@@ -1288,6 +1329,7 @@ class Controller(Management):
             except (ValueError, KeyError, TypeError) as exc:
                 publication_pending = False
                 ci_failed = False
+                destination_moved = False
                 result = {"ok": False, "summary": "Invalid worker evidence: " + str(exc)[:300]}
                 if job.get("ci_source_repair_required"):
                     result["data"] = {"failure": {"category": "integrity", "reason": "ci_source_progress_invalid"}}
@@ -1320,6 +1362,17 @@ class Controller(Management):
                     self.store.db.execute("RELEASE ci_recovery_transition")
                     self._publication_stop(run, job, "The CI source checkpoint or recovery enrollment could not be verified; inspect the existing PR")
                 return {"ok": True}
+            if destination_moved:
+                from .ci_recovery import handle_destination_moved
+                self.store.db.execute("SAVEPOINT destination_update_transition")
+                try:
+                    handle_destination_moved(self, run, job)
+                    self.store.db.execute("RELEASE destination_update_transition")
+                    return {"ok": True}
+                except (ValueError, KeyError, TypeError, OSError, PermissionError):
+                    self.store.db.execute("ROLLBACK TO destination_update_transition")
+                    self.store.db.execute("RELEASE destination_update_transition")
+                    run = self.store.get("runs", run["id"]); job = self.store.get("jobs", job["id"])
             if result["ok"]:
                 if job.get("publication_pending"):
                     job["publication_pending"].update(pending=False, phase="completed")
@@ -2243,7 +2296,7 @@ class Controller(Management):
                     self.store.put("jobs", pending)
                     resumed.append(pending["id"])
             status = {"plan": "planning", "implement": "implementing", "test": "testing", "review": "reviewing"}[job["stage"]]
-            run.update(status=status if run.get("execution_mode") == "lane" else "running",
+            run.update(status=status if run.get("execution_mode") == "lane" else "running", recovery_clock_at=time.time(),
                        summary="Operator retried " + job["stage"] + " from the recorded source checkpoints", updated_at=now())
             if run.get("execution_mode") == "lane":
                 from .board import get_board

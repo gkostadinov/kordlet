@@ -1,0 +1,132 @@
+"""A destination that moved before anything was published is brought up to date automatically.
+
+On 2026-10-28 a Acme task passed tests and review, but releases/v1.7.0 had moved
+on while it ran. The merge adapter refused before pushing anything, Kordlet treated
+that as an unknown publication outcome, and the task waited on the owner for good.
+"""
+from copy import deepcopy
+import json
+import time
+import unittest
+from unittest.mock import patch
+
+import test_ci_recovery as ci_fixtures
+from swarmhub import ci_recovery
+from swarmhub.controller import Conflict
+from tests import test_publication_pending as pending_fixtures
+
+
+class DestinationUpdateTests(unittest.TestCase):
+    def setUp(self):
+        self.ci = ci_fixtures.CIRecoveryTests(); self.ci.setUp(); self.addCleanup(self.ci.doCleanups)
+        self.c, self.board = self.ci.c, self.ci.board
+        self.root, self.merge = self.ci.root, self.ci.merge
+
+    def moved(self, job, target="e" * 40, **destination):
+        run = self.c.store.get("runs", job["run_id"])
+        return {"ok": False, "error": "destination_changed", "summary": "release moved on after this change was tested, so nothing was published.",
+                "data": {"git": {"base_commit": run["base_commit"], "head": run["verified_commit"]},
+                         "commands": [{"argv": ["@adapter:github-merge"], "returncode": 1, "duration_s": 1.0, "error": None}],
+                         "destination": {"target_branch": "release", "target_head": target, "observed_at": time.time(),
+                                         "verified_via": "github_api", **destination},
+                         "failure": {"category": "publication", "reason": "destination_changed"}}}
+
+    def state(self):
+        return self.c.store.setting("ci_recovery:" + self.root["id"])
+
+    def test_moved_destination_is_integrated_retested_and_merged_without_the_owner(self):
+        self.ci.complete(self.merge, self.moved(self.merge))
+        child = self.c.store.get("runs", self.state()["active_run_id"])
+        self.assertEqual((child["base_commit"], child["recovery_kind"], child["source_context"]["branch"]), ("e" * 40, "destination_update", "release"))
+        impl = [job for job in self.c.store.all("jobs", child["id"]) if job["stage"] == "implement"][0]
+        self.assertFalse(impl.get("ci_source_repair_required"))
+        self.assertIn("Integrate only the previously verified task's change", impl["prompt"])
+        integration = self.c._workspace(impl, child)["integration"]
+        self.assertEqual(integration["head"], "d" * 40)
+        self.assertTrue(self.board.card(child["card_id"])["title"].startswith("Update for release: "))
+        root_card = self.board.card(self.root["card_id"])
+        self.assertEqual((root_card["attention"]["level"], root_card["attention"]["title"]), ("info", "Bringing the change up to date"))
+        self.assertFalse(any(action.get("primary") for action in root_card["attention"]["actions"]))
+        merge = self.ci.drive_to_merge(child)
+        self.ci.complete(merge, self.ci.merge_success(merge))
+        root = self.c.store.get("runs", self.root["id"])
+        self.assertEqual((root["status"], root["completion"]["reason"], root["completion"]["via_run_id"]), ("completed", "destination_update", child["id"]))
+        self.assertEqual(root["ci_recovery"]["reason_code"], "destination_updated")
+        self.assertIn("brought up to date with release", root["summary"])
+        self.assertEqual(self.board.card(root["card_id"])["lane"], "done")
+
+    def test_unverified_or_unmoved_receipts_never_start_work(self):
+        for change in ({"verified_via": "model"}, {"target_head": self.root["base_commit"]}, {"target_branch": "main"}, {"observed_at": 1}):
+            with self.subTest(change=change):
+                self.ci.setUp(); self.c, self.board, self.root, self.merge = self.ci.c, self.ci.board, self.ci.root, self.ci.merge
+                result = self.moved(self.merge); result["data"]["destination"].update(change)
+                self.ci.complete(self.merge, result)
+                self.assertIsNone(self.state())
+                self.assertEqual(self.c.store.get("runs", self.root["id"])["status"], "blocked")
+
+    def test_repeated_moves_stop_at_the_update_limit_and_say_why(self):
+        self.c.store.set_setting("ci_recovery:" + self.root["id"], {"attempts": 0, "updates": ci_recovery.UPDATE_LIMIT, "entries": []})
+        self.ci.complete(self.merge, self.moved(self.merge))
+        public = self.c.store.get("runs", self.root["id"])["ci_recovery"]
+        self.assertEqual((public["status"], public["reason_code"]), ("needs_owner", "destination_update_stopped"))
+        self.assertIn("moved again", public["summary"])
+
+    def test_a_merge_stopped_before_the_worker_reported_moves_can_be_brought_up_to_date(self):
+        legacy = self.moved(self.merge)
+        legacy.update(error="command_failed", summary="Merge command 1 failed.\nDestination changed; integrate and retest before publication")
+        for key in ("destination", "failure"): legacy["data"].pop(key)
+        self.ci.complete(self.merge, legacy)
+        attention = self.board.card(self.root["card_id"])["attention"]
+        self.assertEqual(attention["title"], "release moved before the merge")
+        action = attention["actions"][0]
+        self.assertEqual((action["id"], action.get("primary"), action["path"]),
+                         ("update-destination", True, "/api/v1/runs/" + self.root["id"] + "/update-destination"))
+        self.assertNotIn("won't retry automatically", attention["explanation"])
+        rows = {"/branches/release": {"name": "release", "commit": {"sha": "e" * 40}}}
+        def read(path):
+            return deepcopy(rows[path]) if path in rows else [] if path.startswith("/pulls?") else self.fail(path)
+        with patch("swarmhub.github_api.GitHubAPI._read", side_effect=lambda path: [{"number": 3}] if path.startswith("/pulls?") else read(path)):
+            with self.assertRaises(Conflict): ci_recovery.start_destination_update(self.c, self.root["id"], action["body"])
+        with patch("swarmhub.github_api.GitHubAPI._read", side_effect=read):
+            response = ci_recovery.start_destination_update(self.c, self.root["id"], action["body"])
+        child = self.c.store.get("runs", response["linked_run_id"])
+        self.assertEqual((child["base_commit"], child["recovery_kind"]), ("e" * 40, "destination_update"))
+        with self.assertRaises(Conflict): ci_recovery.start_destination_update(self.c, self.root["id"], action["body"])
+
+
+class DestinationWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = pending_fixtures.PendingWorkerTests(); self.fixture.setUp(); self.addCleanup(self.fixture.doCleanups)
+        self.worker, self.root, self.head = self.fixture.worker, self.fixture.root, self.fixture.head
+        self.local, self.job = self.fixture.local, self.fixture.job
+        self.job.update(id="job-merge", run_id="run-fixture")
+        self.job["workspace"]["base_commit"] = "b" * 40
+        (self.root / "merge-pending.json").unlink()
+        self.fixture.process.return_value = {"returncode": 1, "error": None, "duration_s": .1}
+        (self.root / "merge-destination-moved.json").write_text(json.dumps({"target_branch": "release", "target_head": "e" * 40,
+            "tested_base": "b" * 40, "head": self.head, "source_branch": "codex/kordlet/run-fixture"}))
+        self.rows = {"/branches/release": {"name": "release", "commit": {"sha": "f" * 40}}}
+        self.pulls = []
+        self.fixture.remote.return_value._read.side_effect = lambda path: deepcopy(self.pulls if path.startswith("/pulls?") else self.rows[path])
+
+    def execute(self):
+        return self.worker._command_stage(self.job, self.root, self.local, lambda: False, lambda *_: None)
+
+    def test_github_confirmed_move_without_a_pull_request_is_reported_with_the_newest_head(self):
+        result = self.execute()
+        self.assertEqual(result["error"], "destination_changed")
+        self.assertEqual(result["data"]["failure"], {"category": "publication", "reason": "destination_changed"})
+        self.assertEqual({key: result["data"]["destination"][key] for key in ("target_branch", "target_head", "verified_via")},
+                         {"target_branch": "release", "target_head": "f" * 40, "verified_via": "github_api"})
+
+    def test_an_existing_pull_request_or_unmoved_branch_is_never_reported_as_unpublished(self):
+        for rows, pulls in (({"/branches/release": {"name": "release", "commit": {"sha": "b" * 40}}}, []), (self.rows, [{"number": 9}])):
+            self.rows, self.pulls = rows, pulls
+            with self.subTest(pulls=pulls):
+                result = self.execute()
+                self.assertEqual(result["error"], "command_failed")
+                self.assertNotIn("destination", result["data"])
+
+
+if __name__ == "__main__":
+    unittest.main()

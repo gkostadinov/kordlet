@@ -110,14 +110,27 @@ def _environment_secrets() -> tuple[str, ...]:
                  if re.search(r"KEY|TOKEN|PASSWORD|SECRET", key, re.I) and len(value) >= 6)
 
 
+def _installed_binaries(harness):
+    """Per-user install locations, e.g. Claude Code's native installer replacing its npm package."""
+    home = Path.home()
+    if harness == "claude":
+        return (home / ".local" / "bin" / "claude", home / ".local" / "bin" / "claude.exe", home / ".claude" / "local" / "claude")
+    if harness == "codex" and sys.platform == "darwin":
+        return (Path("/Applications/Codex.app/Contents/Resources/codex"),)
+    return ()
+
+
 def resolve_binary(harness: str, settings: dict) -> str:
     binary = settings.get("binary")
     if not binary and harness == "codex" and sys.platform == "darwin":
         bundled = Path("/Applications/Codex.app/Contents/Resources/codex")
         if bundled.is_file() and os.access(bundled, os.X_OK):
             binary = str(bundled)
-    binary = binary or harness
-    resolved = shutil.which(str(binary))
+    resolved = shutil.which(str(binary or harness))
+    if not resolved and binary:
+        # The configured CLI moved (an update or a new installer); use the one now installed.
+        resolved = shutil.which(harness) or next((str(path) for path in _installed_binaries(harness)
+                                                 if path.is_file() and os.access(path, os.X_OK)), None)
     if not resolved:
         raise ValueError(f"{harness} executable unavailable; configure its binary path")
     return resolved

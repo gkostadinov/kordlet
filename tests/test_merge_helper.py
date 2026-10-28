@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -55,6 +56,17 @@ class MergeHelperTests(unittest.TestCase):
                 with patch.object(adapter, "api", side_effect=self.api), self.assertRaises(MergeBlocked):
                     adapter.publish()
         self.assertFalse(any("push" in args for args in self.calls))
+
+    def test_a_destination_that_moved_before_any_push_is_recorded_for_integration(self):
+        self.branch["commit"] = {"sha": "e" * 40}
+        with patch("scripts.merge_github_pr.run", side_effect=self.command):
+            adapter = self.adapter()
+            with patch.object(adapter, "api", side_effect=self.api), self.assertRaises(MergeBlocked):
+                adapter.publish()
+        self.assertFalse(any("push" in args for args in self.calls))
+        receipt = json.loads((Path(self.temp.name) / "merge-destination-moved.json").read_text())
+        self.assertEqual(receipt, {"target_branch": "main", "target_head": "e" * 40, "tested_base": self.base,
+                                   "head": self.head, "source_branch": "codex/kordlet/run-fixture"})
 
     def test_success_requires_actual_merge_and_same_source_tree(self):
         self.pr = {"number": 12, "merged": True, "head": {"sha": self.head}, "base": {"ref": "main"}, "merge_commit_sha": self.merge}

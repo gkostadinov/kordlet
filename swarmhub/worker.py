@@ -1343,6 +1343,8 @@ class Worker:
             if outcome["returncode"] or outcome["error"]:
                 result.update(ok=False, error=outcome["error"] or "command_failed",
                               summary=f"{stage.capitalize()} command {index + 1} failed.\n" + "\n".join(tail))
+                if stage == "merge":
+                    self._destination_moved(job, local, result)
                 return result
         if stage == "test":
             dirty = self._git(cwd, "diff", "--name-only", "HEAD").stdout.strip()
@@ -1460,6 +1462,41 @@ class Worker:
             result["ok"] = health["ok"]
             result["summary"] = "Deployment commands and configured health check passed." if health["ok"] else "Deployment commands completed, but configured health check failed."
         return result
+
+    def _destination_moved(self, job, local, result):
+        """Report a destination that moved before anything was published, once GitHub confirms it.
+
+        Then nothing needs reconciling: the controller integrates the newer
+        destination in a linked task and tests and reviews it again before merging.
+        """
+        receipt = self._evidence_dir(job) / "merge-destination-moved.json"
+        if receipt.is_symlink() or not receipt.is_file() or receipt.stat().st_size > 4096 or job.get("publication_pending"):
+            return
+        workspace = job.get("workspace") or {}
+        source, target = "codex/kordlet/" + str(job.get("run_id")), job.get("target_branch")
+        try:
+            recorded = json.loads(receipt.read_text())
+        except (OSError, ValueError):
+            return
+        if (not isinstance(recorded, dict) or recorded.get("target_branch") != target or recorded.get("source_branch") != source
+                or recorded.get("head") != workspace.get("expected_commit") or recorded.get("tested_base") != workspace.get("base_commit")
+                or not isinstance(target, str) or not isinstance(local.get("github_repo"), str)):
+            return
+        from urllib.parse import quote, urlencode
+        try:
+            api = GitHubAPI(local)
+            branch = api._read("/branches/" + quote(target, safe=""))
+            pulls = api._read("/pulls?" + urlencode({"state": "all", "head": local["github_repo"].split("/")[0] + ":" + source, "base": target}))
+        except ValueError:
+            return
+        current = branch.get("commit", {}).get("sha") if isinstance(branch, dict) and isinstance(branch.get("commit"), dict) else None
+        if (branch.get("name") != target or not isinstance(current, str) or not re.fullmatch(r"[a-f0-9]{40}", current)
+                or current == workspace.get("base_commit") or pulls != []):
+            return
+        result["error"] = "destination_changed"
+        result["summary"] = target + " moved on after this change was tested, so nothing was published."
+        result["data"].update(destination={"target_branch": target, "target_head": current, "observed_at": time.time(), "verified_via": "github_api"},
+                              failure={"category": "publication", "reason": "destination_changed"})
 
     def _evidence_dir(self, job):
         parent = self.state / "evidence"

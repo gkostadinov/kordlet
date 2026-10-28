@@ -71,8 +71,9 @@ export function cardState(card) {
   }
   const ci = card.ci_recovery;
   if (ci && ci.status !== 'recovered' && card.status !== 'completed') {
-    if (ci.status === 'needs_owner') return { tone: 'attention', label: 'CI needs attention' };
-    if (['queued', 'running', 'waiting'].includes(ci.status)) return { tone: 'running', label: 'Repairing CI' };
+    const updating = String(ci.reason_code || '').startsWith('destination_update');
+    if (ci.status === 'needs_owner') return { tone: 'attention', label: updating ? 'Update needs attention' : 'CI needs attention' };
+    if (['queued', 'running', 'waiting'].includes(ci.status)) return { tone: 'running', label: updating ? 'Bringing up to date' : 'Repairing CI' };
   }
   if (ACTIVE[card.status]) {
     if (card.current_stage_started_at || (card.active_jobs || []).some((job) => job.status === 'running')) return { tone: 'running', label: ACTIVE[card.status] };

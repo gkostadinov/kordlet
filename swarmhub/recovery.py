@@ -21,8 +21,8 @@ import re
 
 
 DEFAULT_POLICY = {
-    "max_infrastructure_retries": 8, "max_code_repairs": 3, "max_replans": 1,
-    "max_identical_failures": 3, "max_elapsed_s": 7200, "max_cost_usd": 25,
+    "max_infrastructure_retries": 8, "max_code_repairs": 3, "max_replans": 1, "max_integrity_retries": 2,
+    "max_identical_failures": 3, "max_elapsed_s": 72 * 3600, "max_cost_usd": 25,
     "max_wait_s": 300, "retry_after_s": 15,
     "allowed_harnesses": ["codex", "claude"], "failover_harnesses": ["codex", "claude"],
 }
@@ -32,6 +32,10 @@ _INFRA = {"authentication", "quota", "model", "network", "runtime", "sandbox", "
 _INTEGRITY = {"checksum_mismatch", "source_mismatch", "signature_mismatch", "reference_mismatch",
               "artifact_missing", "artifact_invalid", "dependency_lock_changed", "readonly_modified",
               "evidence_modified_source", "tests_modified_source", "invalid_worker_evidence", "identity_mismatch", "invalid_context"}
+# Integrity stops that a fresh attempt, preferably elsewhere, can clear. Source,
+# reference, signature and identity mismatches still stop: they may mean tampering.
+_RETRYABLE_INTEGRITY = {"artifact_invalid", "artifact_missing", "checksum_mismatch", "readonly_modified",
+                        "evidence_modified_source", "evidence_unverified", "integrity_failure"}
 _AUTHORITY = {"scope_denied", "permission_denied", "dependency_not_authorized", "dependency_scope",
               "dependency_hooks_policy", "dependency_requirements_policy", "dependency_manager_unpinned",
               "dependency_lock_missing", "dependency_manifest_invalid", "dependency_manifest_limit"}
@@ -127,7 +131,7 @@ def _policy(values):
     if not isinstance(values, dict) or not set(values) <= DEFAULT_POLICY.keys():
         raise ValueError("Unknown recovery policy field")
     policy = {**deepcopy(DEFAULT_POLICY), **deepcopy(values)}
-    for key in ("max_infrastructure_retries", "max_code_repairs", "max_replans", "max_identical_failures"):
+    for key in ("max_infrastructure_retries", "max_code_repairs", "max_replans", "max_integrity_retries", "max_identical_failures"):
         if not isinstance(policy[key], int) or isinstance(policy[key], bool) or not 0 <= policy[key] <= 100:
             raise ValueError("Invalid recovery retry bound")
     for key in ("max_elapsed_s", "max_cost_usd", "max_wait_s", "retry_after_s"):
@@ -234,6 +238,10 @@ def decide_recovery(run, job, *, now, history=(), candidates=(), checkpoints=(),
     created = job.get("created_at", now) if answer else run.get("created_at", now)
     if isinstance(created, str):
         created = datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp()
+    # An owner retry restarts the clock: the owner chose to continue this task.
+    clock = run.get("recovery_clock_at")
+    if not answer and isinstance(clock, (int, float)) and not isinstance(clock, bool):
+        created = max(_number(created, "creation time"), clock)
     elapsed = max(0, now - _number(created, "creation time"))
     observed_cost = job.get("observed_cost_usd") if answer else run.get("observed_cost_usd")
     owner = job if answer else run
@@ -278,7 +286,10 @@ def decide_recovery(run, job, *, now, history=(), candidates=(), checkpoints=(),
         return finish("none", "workflow_failure_superseded")
     if job["stage"] != "answer" and (run.get("history_only") or run.get("kind") == "session_history"):
         return finish("stop", "history_execution_not_authorized")
-    if classification["category"] in {"integrity", "authority"}:
+    if classification["category"] == "authority":
+        return decision
+    if classification["category"] == "integrity" and (classification["reason"] not in _RETRYABLE_INTEGRITY
+            or sum(entry.get("category") == "integrity" for entry in applied) >= limits["max_integrity_retries"]):
         return decision
     if job["stage"] != "answer" and run.get("publication_attempted"):
         return finish("stop", "publication_reconciliation_required")
@@ -318,7 +329,7 @@ def decide_recovery(run, job, *, now, history=(), candidates=(), checkpoints=(),
             return defer("source_outcome_reconciliation_required", "source_reconciliation_wait_budget_exhausted")
         action, budget, stage, checkpoint = "retry", "infrastructure", job["stage"], None
     pool = _candidates(run, job, candidates, limits, stage)
-    if category == "infrastructure":
+    if category in {"infrastructure", "integrity"}:
         current = (job.get("worker_id"), job.get("harness"))
         current_harness = job.get("harness")
         pool = [candidate for candidate in pool if candidate.get("harness") == current_harness
@@ -337,7 +348,7 @@ def decide_recovery(run, job, *, now, history=(), candidates=(), checkpoints=(),
     if not pool or pool[0].get("busy") is True:
         return defer("eligible_worker_busy" if pool else "eligible_worker_unavailable", "eligible_worker_wait_budget_exhausted")
     chosen = pool[0]
-    if (category == "infrastructure" and len(identical) >= limits["max_identical_failures"]
+    if (category in {"infrastructure", "integrity"} and len(identical) >= limits["max_identical_failures"]
             and (chosen["worker_id"], chosen.get("harness")) in tried):
         return finish("stop", "no_worker_or_failure_progress")
     target = {"worker_id": chosen["worker_id"], "harness": chosen.get("harness"), "stage": stage}

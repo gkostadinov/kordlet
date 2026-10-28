@@ -96,7 +96,7 @@ class WorkerRuntimeTests(unittest.TestCase):
         with self.assertRaises(ValueError): _job_environment({"_runtime_path": [str(self.root)]}, "evidence_answer")
         with self.assertRaises(ValueError): _job_environment({"_runtime_path": ["relative"]}, "implement")
 
-    def test_tampered_bundle_and_default_worker_error_never_become_automatic_infrastructure_retry(self):
+    def test_tampered_bundle_is_only_rechecked_and_default_worker_error_needs_authority(self):
         job = self.job("test"); job["workspace"]["bundles"] = [{"id": "artifact-fixture", "head": "b" * 40,
             "base_commit": self.base, "sha256": "a" * 64}]
         with patch.object(self.worker, "_request", return_value={"data": base64.b64encode(b"tampered").decode(), "sha256": "a" * 64}):
@@ -104,7 +104,9 @@ class WorkerRuntimeTests(unittest.TestCase):
         self.assertEqual(result["data"]["failure"], {"category": "integrity", "reason": "checksum_mismatch", "repair_code": False})
         job.update(result=result, status="failed")
         run = {"id": job["run_id"], "project": "demo", "status": "failed", "cycle": 0, "base_commit": self.base, "created_at": 0}
-        self.assertEqual(decide_recovery(run, job, now=1)["action"], "stop")
+        decision = decide_recovery(run, job, now=1)
+        self.assertEqual((decision["category"], decision["reason"]), ("integrity", "eligible_worker_unavailable"))
+        self.assertNotEqual(decision["action"], "repair")
         with patch.object(self.worker, "_workspace", side_effect=WorkerError("Fixture policy refusal")):
             refused = self.worker.execute(self.job(identity="job-refused"))
         self.assertEqual(classify_failure({"stage": "test", "result": refused})["category"], "authority")

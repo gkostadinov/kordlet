@@ -59,6 +59,30 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.finish("a", again, {"ok": True, "summary": 'Reviewed every change.\n\n```json\n{"approved": true, "summary": "Looks right"}\n```'})
         self.assertEqual(self.c.get_run(run["id"])["status"], "completed")
 
+    def test_a_step_whose_harness_no_online_worker_offers_moves_to_one_that_is_offered(self):
+        run = self.submit()
+        job = next(j for j in self.c.store.all("jobs", run["id"]) if j["stage"] == "implement")
+        job["harness"] = "claude"; self.c.store.put("jobs", job)
+        stale = self.c.store.get("workers", "b"); stale["last_seen"] = 0; self.c.store.put("workers", stale)  # the only Claude machine is gone
+        self.c.tick()
+        self.assertEqual(self.c.store.get("jobs", job["id"])["harness"], "claude")
+        later = time.time() + 601
+        with patch("swarmhub.controller.time.time", return_value=later):
+            self.c.heartbeat("a", {})  # the Codex machine stays online
+            self.c.tick()
+        moved = self.c.store.get("jobs", job["id"])
+        self.assertEqual(moved["harness"], "codex")
+        self.assertEqual(self.c.claim("a")["job"]["id"], job["id"])
+
+    def test_a_busy_worker_that_offers_the_harness_is_waited_for(self):
+        run = self.submit()
+        job = next(j for j in self.c.store.all("jobs", run["id"]) if j["stage"] == "implement")
+        job["harness"] = "claude"; self.c.store.put("jobs", job)
+        with patch("swarmhub.controller.time.time", return_value=time.time() + 601):
+            self.c.heartbeat("b", {})
+            self.c.tick()
+        self.assertEqual(self.c.store.get("jobs", job["id"])["harness"], "claude")
+
     def test_only_an_object_that_ends_the_answer_counts_as_a_verdict(self):
         from swarmhub.controller import structured
         self.assertEqual(structured({"summary": 'Prose first. {"approved": false, "summary": "Fix x"}'})["approved"], False)

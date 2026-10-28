@@ -242,7 +242,7 @@ else:
         self.assertEqual(self.git('status', '--porcelain'), '')
         self.assertFalse(any(method == 'POST' and path.rsplit('/', 1)[-1] in {'retry', 'repair'} for method, path in self.requests))
 
-    def test_evidence_integrity_failure_never_retries_or_repairs_after_restart(self):
+    def test_evidence_integrity_failure_is_rechecked_twice_then_never_retries_or_repairs_after_restart(self):
         self.marker.write_text(json.dumps({'quota_injected': True, 'success_first': True}))
         run = self.c.submit({'project': 'demo', 'idea': 'Verify fixture evidence integrity', 'base_commit': self.base,
             'idempotency_key': 'review-integrity', 'external_plan': {'summary': 'One fixture', 'tasks': [
@@ -255,6 +255,13 @@ else:
         self.assertEqual(job['stage'], 'review')
         self.tamper_artifact_read = True
         self.execute(worker, job)
+        # Each retry checks the evidence again; it stays tampered, so the task stops.
+        for _ in range(4):
+            worker, job = self.next_job()
+            if job is None: break
+            self.assertEqual(job['stage'], 'review')
+            self.tamper_artifact_read = True
+            self.execute(worker, job)
         state = self.c.get_run(run['id'])
         self.assertEqual((state['status'], state['cycle'], state['recovery']['status']), ('blocked', 0, 'needs_owner'))
         self.assertTrue(state['recovery']['requires_owner'])

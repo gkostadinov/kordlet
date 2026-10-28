@@ -156,3 +156,19 @@ print(json.dumps({'type':'result','subtype':'success','session_id':'claude-sessi
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MovedBinaryTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "Executable script fixture requires POSIX permissions")
+    def test_a_configured_cli_that_moved_is_found_where_its_installer_put_it(self):
+        from unittest.mock import patch
+        from swarmhub.adapters import resolve_binary
+        with tempfile.TemporaryDirectory() as home:
+            native = Path(home) / ".local" / "bin" / "claude"
+            native.parent.mkdir(parents=True)
+            native.write_text("#!/bin/sh\n"); native.chmod(0o700)
+            settings = {"binary": str(Path(home) / "old-npm" / "bin" / "claude")}
+            with patch("swarmhub.adapters.Path.home", return_value=Path(home)), patch.dict(os.environ, {"PATH": home}):
+                self.assertEqual(resolve_binary("claude", settings), str(native))
+                native.unlink()
+                with self.assertRaises(ValueError): resolve_binary("claude", settings)

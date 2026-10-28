@@ -137,9 +137,14 @@ class GitHubMerge:
             json.dump(value, stream); stream.flush(); os.fsync(stream.fileno())
         os.replace(temporary, target)
 
-    def checked_target(self):
+    def checked_target(self, unpublished=False):
         branch = self.api("/branches/" + quote(self.target, safe=""))
-        if branch.get("commit", {}).get("sha") != self.base:
+        current = branch.get("commit", {}).get("sha")
+        if current != self.base:
+            if unpublished and isinstance(current, str) and re.fullmatch(r"[a-f0-9]{40}", current):
+                # Nothing was pushed yet, so the controller may integrate the newer destination and retest.
+                self.receipt("merge-destination-moved.json", {"target_branch": self.target, "target_head": current,
+                              "tested_base": self.base, "head": self.head, "source_branch": self.source})
             raise MergeBlocked("Destination changed; integrate and retest before publication")
         if not self.require_protection:
             # The normal PR merge API enforces the repository's own rules. This
@@ -334,7 +339,7 @@ class GitHubMerge:
         if existing:
             pr = existing[0]
         else:
-            self.checked_target()
+            self.checked_target(unpublished=True)
             # A push failure may mean the exact branch already exists; inspect it, never overwrite it.
             try:
                 run(["git", "-c", "credential.interactive=false", "-c", "http.followRedirects=false",

@@ -160,8 +160,9 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.decide(candidates=[matching])["reason"], "stage_not_failed")
 
     def test_publication_integrity_and_authority_never_auto_repeat_or_weaken_checks(self):
-        self.infrastructure("integrity", "checksum_mismatch")
-        self.assertEqual(self.decide()["action"], "stop")
+        for reason in ("source_mismatch", "reference_mismatch", "signature_mismatch", "identity_mismatch"):
+            self.infrastructure("integrity", reason)
+            self.assertEqual(self.decide()["action"], "stop")
         self.infrastructure("dependency", "dependency_not_authorized")
         self.assertEqual(self.decide()["category"], "authority")
         self.infrastructure()
@@ -181,9 +182,21 @@ class RecoveryTests(unittest.TestCase):
         self.job["outcome_reconciled"] = True
         self.assertEqual(self.decide()["action"], "failover")
 
+    def test_transient_integrity_failures_are_rechecked_twice_then_stop(self):
+        self.infrastructure("integrity", "checksum_mismatch")
+        first = self.decide()
+        self.assertEqual((first["action"], first["category"], first["budget"]), ("failover", "integrity", "infrastructure"))
+        self.next_attempt(); second = self.decide(history=[self.applied(first)])
+        self.assertEqual(second["action"], "failover")
+        self.next_attempt()
+        self.assertEqual(self.decide(history=[self.applied(first), self.applied(second)])["action"], "stop")
+
     def test_elapsed_observed_cost_and_wait_bounds_are_finite_without_invented_cost(self):
         self.infrastructure()
-        self.assertEqual(self.decide(now=8200)["reason"], "elapsed_budget_exhausted")
+        self.assertEqual(self.decide(now=1000 + 72 * 3600)["reason"], "elapsed_budget_exhausted")
+        self.run["recovery_clock_at"] = 72 * 3600  # an owner retry restarts the clock
+        self.assertEqual(self.decide(now=1000 + 72 * 3600)["action"], "failover")
+        self.run.pop("recovery_clock_at")
         self.run["observed_cost_usd"] = 25
         self.assertEqual(self.decide()["reason"], "cost_budget_exhausted")
         self.run.pop("observed_cost_usd")
@@ -223,7 +236,7 @@ class RecoveryTests(unittest.TestCase):
         self.job["result"]["data"]["failure"]["provider_code"] = "PRIVATE-provider-value"
         classification = classify_failure(self.job)
         decision = self.decide()
-        self.assertEqual(decision["reason"], "integrity_failure")
+        self.assertEqual(classification["reason"], "integrity_failure")
         self.assertNotIn("PRIVATE", json.dumps(classification))
         self.assertNotIn("PRIVATE", json.dumps(decision))
 

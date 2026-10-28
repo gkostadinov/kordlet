@@ -2,6 +2,9 @@
 
 Diagnostics are untrusted evidence. Only enrolled source work, trusted checks,
 independent review and the normal publisher can produce a completed task.
+
+The same linked-task chain also brings a verified change up to date when its
+destination moved before anything was published ("destination_update").
 """
 from __future__ import annotations
 
@@ -16,6 +19,7 @@ from .store import now, uid
 
 LIMIT = 2
 WINDOW = 2 * 60 * 60
+UPDATE_LIMIT = 4  # destination updates per original task; parallel tasks move a shared release branch often
 MAX_DIAGNOSTICS = 12000
 
 
@@ -161,13 +165,14 @@ def run_block_reason(c, run):
     if not run.get("ci_recovery_root_run_id"): return None
     root = root_run(c, run)
     state = c.store.setting("ci_recovery:" + root["id"], {})
-    if run.get("status") != "completed" and time.time() - state.get("first_failure_at", time.time()) > WINDOW:
+    if run.get("status") != "completed" and state.get("attempts") and time.time() - state.get("first_failure_at", time.time()) > WINDOW:
         return "CI recovery reached its two-hour bound; saved checkpoints require owner review"
     from .board import get_board
     card = get_board(c)._raw(root["card_id"]) if root.get("card_id") else {}
     if card and card.get("run_id") != root["id"]:
         return "The original card now has a different workflow; the historical CI repair is paused"
-    if card.get("ci_autofix", root.get("ci_autofix", c.project(root["project"]).get("ci_autofix", True))) is not True:
+    if (run.get("recovery_kind") != "destination_update"
+            and card.get("ci_autofix", root.get("ci_autofix", c.project(root["project"]).get("ci_autofix", True))) is not True):
         return "CI auto-fix is disabled for the original task; the saved repair checkpoint is paused"
     if card and (card.get("target_branch") != run.get("target_branch") or card.get("completion_action") not in {"merge", "deploy"}):
         return "The original task publication policy or destination changed; reconcile the saved CI repair"
@@ -208,7 +213,8 @@ def handle_failure(c, run, job):
     from .task_management import run_block_reason as lifecycle_reason
     root = root_run(c, run); board = get_board(c)
     root_card = board._raw(root["card_id"]) if root.get("card_id") else {}
-    state = c.store.setting("ci_recovery:" + root["id"], {"attempts": 0, "first_failure_at": time.time(), "entries": []})
+    state = c.store.setting("ci_recovery:" + root["id"], {"attempts": 0, "entries": []})
+    state.setdefault("first_failure_at", time.time())
     failure = job["result"]["data"]["ci_failure"]
     signature = hashlib.sha256(json.dumps([job["id"], job["attempt"], failure["head"], failure["pr_number"],
         [(item["id"], item["conclusion"]) for item in failure["checks"]]], sort_keys=True).encode()).hexdigest()
@@ -277,6 +283,156 @@ def handle_failure(c, run, job):
     return True
 
 
+def validate_destination(c, run, job, result):
+    """Accept only a worker-verified move of the exact enrolled destination before any push."""
+    expected = c._publication_authority(run, job)
+    value = result.get("data", {}).get("destination")
+    if (result.get("ok") is not False or result.get("error") != "destination_changed" or job.get("publication_pending")
+            or not isinstance(value, dict) or set(value) != {"target_branch", "target_head", "observed_at", "verified_via"}
+            or value.get("verified_via") != "github_api" or value.get("target_branch") != expected["target_branch"]
+            or not _sha(value.get("target_head")) or value["target_head"] == expected["base_commit"]):
+        raise ValueError("Destination receipt does not match this publication")
+    stamp = value.get("observed_at")
+    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not -60 <= time.time() - stamp <= 600:
+        raise ValueError("Destination observation is stale")
+    git = result.get("data", {}).get("git", {})
+    if git.get("head") != expected["head"] or git.get("base_commit") != expected["base_commit"]:
+        raise ValueError("Destination receipt differs from the tested source checkpoint")
+    commands = result.get("data", {}).get("commands")
+    enrolled = c.project(run["project"])["merge_commands"]
+    if (not isinstance(commands, list) or not 1 <= len(commands) <= len(enrolled)
+            or any(not isinstance(item, dict) or item.get("argv") != argv for item, argv in zip(commands, enrolled))
+            or commands[-1].get("returncode") in (0, None)):
+        raise ValueError("Destination receipt requires the enrolled publisher's failed command")
+    return deepcopy(value)
+
+
+def handle_destination_moved(c, run, job, moved=None):
+    """Called inside the completion transaction: integrate the newer destination in a linked task.
+
+    The linked task applies the exact verified delta onto the current destination,
+    then runs trusted tests, independent review and normal publication again.
+    """
+    from .board import get_board
+    from .followups import create_child, verified_source
+    from .task_management import run_block_reason as lifecycle_reason
+    root = root_run(c, run); board = get_board(c)
+    root_card = board._raw(root["card_id"]) if root.get("card_id") else {}
+    state = c.store.setting("ci_recovery:" + root["id"], {"attempts": 0, "entries": []})
+    moved = moved or job["result"]["data"]["destination"]
+    target = moved["target_branch"]
+    signature = hashlib.sha256(json.dumps(["destination", job["id"], job["attempt"], moved["target_head"]]).encode()).hexdigest()
+    if any(entry.get("signature") == signature for entry in state["entries"]): return True
+    reason = lifecycle_reason(c, run) or run_block_reason(c, run)
+    if c.store.setting("paused", False): reason = reason or "Controller is paused; the change will be brought up to date after admissions resume"
+    if state.get("updates", 0) >= UPDATE_LIMIT:
+        reason = reason or (target + " moved again each of the " + str(UPDATE_LIMIT) + " times Kordlet brought this change up to date; "
+                            "check what keeps changing it")
+    if any(item["status"] in {"queued", "running"} and item["stage"] != "answer" for item in c.store.all("jobs", run["id"])):
+        reason = reason or "Other workflow work is active; reconcile its source before updating the destination"
+    if reason:
+        c.store.set_setting("ci_recovery:" + root["id"], state)
+        run.update(status="blocked", summary=reason, updated_at=now()); c.store.put("runs", run)
+        _public(c, root, state, "needs_owner", reason, child=run, reason="destination_update_stopped", requires_owner=True)
+        return True
+    source = verified_source(c, {**run, "status": "verified"}, verify_bytes=True)
+    harness = run.get("brain_harness", c.project(run["project"]).get("planner_harness", "codex"))
+    prompt = ("Integrate only the previously verified task's change into the current destination branch " + target + ". "
+        "The worker applies the exact prior base-to-verified-head delta onto the current target base before you start. "
+        "Read repository instructions; resolve integration conflicts while preserving newer destination work, and adapt the change "
+        "where newer destination code requires it. Do not merge old branch history, weaken tests, push, merge a PR or deploy. "
+        "Trusted tests, independent review and the enrolled publisher follow automatically. Keep the scope to the original request.\n"
+        "Original request:\n" + root["idea"][:9000])
+    plan = {"summary": "Bring the verified change up to date with " + target, "tasks": [
+        {"id": "integrate-results", "title": "Bring the verified change up to date with " + target, "prompt": prompt,
+         "harness": harness, "depends_on": []}]}
+    action = create_child(c, run, {"kind": "task", "text": root["idea"]},
+        {"merge": True, "deploy": run.get("terminal_permissions", {}).get("deploy") is True},
+        base_commit=moved["target_head"], source_context={"github_repo": c.project(run["project"])["github_repo"], "branch": target},
+        source_head=source["head"], source_bundle=source["bundle"], seed_mode="integration", external_plan=plan,
+        completion_action=run["completion_action"], target_branch=target)
+    child = c.store.get("runs", action["run_id"])
+    child.update(ci_autofix=root_card.get("ci_autofix", root.get("ci_autofix", True)), recovery_kind="destination_update",
+                 ci_recovery_root_run_id=root["id"], ci_recovery_root_card_id=root.get("card_id"), publication_requested=True,
+                 publication_title=(root.get("publication_title") or root_card.get("title") or root["idea"].splitlines()[0])[:180])
+    child["continuation"]["action_kind"] = "destination_update"
+    c.store.put("runs", child)
+    card = board._raw(child["card_id"]); card.update(title="Update for " + target + ": " + root_card.get("title", "original task")[:100],
+                                                     ci_autofix=child["ci_autofix"])
+    board._put(card)
+    state["updates"] = state.get("updates", 0) + 1
+    state["entries"].append({"signature": signature, "kind": "destination_update", "source_run_id": run["id"], "source_head": source["head"],
+        "target_head": moved["target_head"], "run_id": child["id"], "card_id": child["card_id"], "created_at": now()})
+    state["active_run_id"] = child["id"]
+    c.store.set_setting("ci_recovery:" + root["id"], state)
+    summary = ("Tests and review passed, but " + target + " moved on before the merge. A linked task is bringing the change up to date; "
+               "fresh tests and review run before it merges.")
+    run.update(status="blocked", summary=summary, updated_at=now()); c.store.put("runs", run)
+    c.store.put("messages", {"id": uid("msg"), "run_id": run["id"], "role": "assistant", "source": "controller_action", "created_at": now(),
+        "text": summary, "action": {**action, "kind": "merge", "status": "queued"}})
+    _public(c, root, state, "queued", "Bringing the change up to date with " + target + ": waiting for a worker", child=child, reason="destination_update")
+    c.store.event("destination_update.queued", {"source_run_id": run["id"], "run_id": child["id"], "target_head": moved["target_head"],
+                  "update": state["updates"], "limit": UPDATE_LIMIT}, root["id"])
+    return True
+
+
+def stopped_by_moved_destination(run, job):
+    """A merge that stopped, before anything was pushed, because its destination had moved."""
+    return (bool(run) and bool(job) and job.get("stage") == "merge" and job.get("status") in {"failed", "blocked"}
+            and job.get("cycle", 0) == run.get("cycle", 0) and not job.get("publication_pending")
+            and run.get("status") in {"failed", "blocked"} and not run.get("ci_recovery", {}).get("status") in {"queued", "running"}
+            and (job.get("result", {}).get("error") == "destination_changed"
+                 or "Destination changed; integrate and retest" in str(job.get("result", {}).get("summary", ""))))
+
+
+def start_destination_update(c, run_id, body):
+    """Owner action for such a merge recorded before the worker reported moves itself.
+
+    GitHub is read outside the controller lock: the destination must differ from the
+    tested base and no pull request may exist for this task's publication branch.
+    """
+    from urllib.parse import quote, urlencode
+    from .config import identifier
+    from .controller import Conflict
+    from .github_api import GitHubAPI
+    identifier(run_id, "run id")
+    if not isinstance(body, dict) or set(body) - {"job_id"}:
+        raise ValueError("Bringing a task up to date accepts only job_id")
+
+    def checkpoint():
+        run = c.store.get("runs", run_id)
+        if not run: raise KeyError("Unknown run")
+        jobs = c.store.all("jobs", run_id)
+        merges = [job for job in jobs if job["stage"] == "merge" and job.get("cycle", 0) == run.get("cycle", 0)]
+        job = merges[-1] if merges else None
+        if (not stopped_by_moved_destination(run, job) or body.get("job_id", job["id"]) != job["id"]
+                or any(item["status"] in {"queued", "running"} and item["stage"] != "answer" for item in jobs)):
+            raise Conflict("Only a merge that stopped because its destination moved can be brought up to date")
+        return run, job, c._publication_authority(run, job, require_available=False)
+
+    with c.lock:
+        run, job, expected = checkpoint()
+        project = dict(c.project(run["project"]))
+    github = GitHubAPI(project)
+    target, source = expected["target_branch"], "codex/kordlet/" + run_id
+    branch = github._read("/branches/" + quote(target, safe=""))
+    pulls = github._read("/pulls?" + urlencode({"state": "all", "head": expected["repo"].split("/")[0] + ":" + source, "base": target}))
+    head = branch.get("commit", {}).get("sha") if isinstance(branch, dict) and isinstance(branch.get("commit"), dict) else None
+    if branch.get("name") != target or not _sha(head) or head == expected["base_commit"]:
+        raise Conflict(target + " has not moved since this change was tested; inspect the merge receipt")
+    if pulls != []:
+        raise Conflict("A pull request already exists for this task; reconcile it instead")
+    moved = {"target_branch": target, "target_head": head, "observed_at": time.time(), "verified_via": "github_api"}
+    with c.lock, c.store.transaction():
+        current, current_job, _ = checkpoint()
+        if current_job["id"] != job["id"] or current_job.get("attempt") != job.get("attempt") or current.get("base_commit") != run.get("base_commit"):
+            raise Conflict("The task changed while GitHub was read; try again")
+        handle_destination_moved(c, current, current_job, moved)
+        state = c.store.setting("ci_recovery:" + root_run(c, current)["id"], {})
+        c.store.event("destination_update.requested", {"job_id": job["id"], "target_head": head, "actor": "operator"}, run_id)
+        return {"ok": True, "run_id": run_id, "status": c.store.get("runs", run_id)["status"], "linked_run_id": state.get("active_run_id")}
+
+
 def _verified_completion(c, root, child, state):
     from .followups import verified_source
     if (child["id"] not in {entry["run_id"] for entry in state.get("entries", [])}
@@ -309,7 +465,7 @@ def resolve_delegate(c, run):
     completion = run.get("completion", {})
     via = completion.get("via_run_id")
     if not via: return None
-    if completion.get("reason") != "ci_repair": raise ValueError("Unknown delegated source authority")
+    if completion.get("reason") not in {"ci_repair", "destination_update"}: raise ValueError("Unknown delegated source authority")
     root = root_run(c, run)
     state = c.store.setting("ci_recovery:" + root["id"], {})
     if state.get("completed_run_id") != via: raise ValueError("Delegated CI source lacks its durable completion receipt")
@@ -324,14 +480,17 @@ def resolve_delegate(c, run):
 def _finalize(c, root, child, state):
     from .board import get_board
     source, proof = _verified_completion(c, root, child, state)
-    if root.get("completion") and root["completion"].get("reason") != "ci_repair":
+    if root.get("completion") and root["completion"].get("reason") not in {"ci_repair", "destination_update"}:
         raise ValueError("An existing original completion cannot be overwritten by CI recovery")
+    kind = "destination_update" if child.get("recovery_kind") == "destination_update" else "ci_repair"
     completion = {"action": child["completion"]["action"], "head": source["head"], "target_branch": child["target_branch"],
-        "via_run_id": child["id"], "source_head": root.get("verified_commit"), "reason": "ci_repair",
+        "via_run_id": child["id"], "source_head": root.get("verified_commit"), "reason": kind,
         "test_job_id": source["test_job_id"], "review_job_id": source["review_job_id"],
         "merge_job_id": child["completion"]["merge_job_id"], "completed_at": now()}
     if child["completion"].get("deploy_job_id"): completion["deploy_job_id"] = child["completion"]["deploy_job_id"]
-    root.update(completion=completion, status="completed", summary="CI was repaired and the replacement passed trusted tests, independent review and normal publication", updated_at=now(),
+    summary = ("The change was brought up to date with " + child["target_branch"] + ", passed fresh tests and review, and merged"
+               if kind == "destination_update" else "CI was repaired and the replacement passed trusted tests, independent review and normal publication")
+    root.update(completion=completion, status="completed", summary=summary, updated_at=now(),
         publication={"status": "merged", "target_branch": child["target_branch"], "source_head": root.get("verified_commit"),
                      "integrated_head": source["head"], "run_id": child["id"], "pr_url": proof["pr_url"]})
     state["completed_run_id"] = child["id"]
@@ -341,7 +500,7 @@ def _finalize(c, root, child, state):
         board = get_board(c); card = board._raw(root["card_id"])
         if card.get("run_id") == root["id"]:
             card.update(lane="done", completion=completion, requested_lane=None); board._put(card)
-    _public(c, root, state, "recovered", "CI repair passed fresh tests, independent review and GitHub publication", child=child, reason="ci_recovered")
+    _public(c, root, state, "recovered", summary, child=child, reason="destination_updated" if kind == "destination_update" else "ci_recovered")
     c.store.event("ci_recovery.completed", {"via_run_id": child["id"], "head": source["head"], "target_branch": child["target_branch"],
                   "attempt": state["attempts"]}, root["id"])
 
@@ -378,7 +537,7 @@ def tick(c):
             _public(c, root, state, "needs_owner", "The CI repair task was cancelled; no replacement will be started automatically", child=child,
                     reason="ci_repair_cancelled", requires_owner=True)
             continue
-        if time.time() - state["first_failure_at"] > WINDOW:
+        if state.get("attempts") and time.time() - state.get("first_failure_at", time.time()) > WINDOW:
             _public(c, root, state, "needs_owner", "CI recovery reached its two-hour bound; saved checkpoints remain available", child=child,
                     reason="ci_time_limit", requires_owner=True)
             for job in c.store.all("jobs", child["id"]):
@@ -401,8 +560,13 @@ def tick(c):
         running = any(job["status"] == "running" for job in jobs)
         queued = any(job["status"] == "queued" for job in jobs)
         if not running and not queued and child.get("status") in {"failed", "blocked"}:
-            _public(c, root, state, "needs_owner", "CI source repair stopped: " + child.get("summary", "Inspect the recorded stage failure")[:300],
-                    child=child, reason="ci_repair_stopped", requires_owner=True)
+            updating = child.get("recovery_kind") == "destination_update"
+            _public(c, root, state, "needs_owner", ("Bringing the change up to date stopped: " if updating else "CI source repair stopped: ")
+                    + child.get("summary", "Inspect the recorded stage failure")[:300],
+                    child=child, reason="destination_update_stopped" if updating else "ci_repair_stopped", requires_owner=True)
+        elif child.get("recovery_kind") == "destination_update":
+            _public(c, root, state, "running" if running else "queued", ("Bringing the change up to date with " + child["target_branch"]
+                    + (": running" if running else ": waiting for a worker")), child=child, reason="destination_update")
         else:
             _public(c, root, state, "running" if running else "queued", "CI repair is running" if running else "CI repair is queued for an eligible worker",
                     child=child)
