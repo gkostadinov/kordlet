@@ -18,29 +18,68 @@ def _first(text, limit=320):
     return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
-def explain(job, run=None) -> str:
-    """Plain-language cause for a failed or blocked job."""
+_RESETS = re.compile(r"\bresets? (?:at |on )?([^.;·()\n]{1,40}?(?: ?\([^)\n]{1,40}\))?)(?=$|[.;·)\n]|\s+[A-Z])", re.I)
+_LIMIT_WORDS = ("usage limit", "session limit", "weekly limit", "hit your limit", "rate limit", "quota")
+
+
+def cause(job) -> dict:
+    """What stopped one job: ``kind``, a short ``title`` and plain ``text``.
+
+    Kind "findings" means the code needs changes; every other kind is about the
+    machine, account or step, so retrying (or fixing that machine) is the answer.
+    """
     result = (job or {}).get("result") or {}
     summary, failure = str(result.get("summary") or ""), (result.get("data") or {}).get("failure") or {}
     machine = (job or {}).get("machine") or (job or {}).get("worker_id") or "the worker"
     harness = {"codex": "Codex", "claude": "Claude"}.get((job or {}).get("harness"), "The agent")
     reason, category = failure.get("reason") or result.get("error") or "", failure.get("category") or ""
+    message = str(failure.get("message") or "") + " " + summary
+    low = message.lower()
+    if reason == "disk_full" or "no space left on device" in low:
+        return {"kind": "disk", "title": machine + " ran out of disk space",
+                "text": f"{machine} ran out of disk space while preparing this step, so it never ran. Nothing is wrong with the code. "
+                        "Free space on that machine, then retry; a retry can also go to another machine."}
+    if category == "quota" or category == "provider" and any(word in low for word in _LIMIT_WORDS):
+        reset = _RESETS.search(str(failure.get("message") or "")) or _RESETS.search(summary)
+        when = f" The limit resets {reset.group(1).strip()}." if reset else ""
+        return {"kind": "quota", "title": harness + " hit its usage limit",
+                "text": f"{harness} on {machine} hit its usage limit, so the step stopped. Nothing is wrong with the code.{when} "
+                        "Retrying now hands it to another agent or machine where one is available."}
     if summary.startswith("Hub ") or reason == "authority_required" and "hub" in summary.lower():
-        return (f"The worker on {machine} couldn't take its project lock on the shared agent hub. That happens when an earlier job "
-                "on that machine was interrupted. Workers now release stale locks when they restart, so retrying is safe.")
-    if category in {"authentication", "quota", "model"}:
-        return f"{harness} on {machine} isn't available ({category}). Sign in or check the account on that machine, or retry so another machine takes it."
+        return {"kind": "hub", "title": "Project lock unavailable",
+                "text": f"The worker on {machine} couldn't take its project lock on the shared agent hub. That happens when an earlier job "
+                        "on that machine was interrupted. Workers now release stale locks when they restart, so retrying is safe."}
+    if category in {"authentication", "model"}:
+        return {"kind": category, "title": harness + " isn't available on " + machine,
+                "text": f"{harness} on {machine} isn't available ({category}). Sign in or check the account on that machine, or retry so another machine takes it."}
     if category in {"network", "runtime", "sandbox"}:
-        return f"{harness} on {machine} stopped because of a {category} problem, not because of the code: {_first(summary, 200)}"
+        return {"kind": category, "title": f"{category.capitalize()} problem on {machine}",
+                "text": f"{harness} on {machine} stopped because of a {category} problem, not because of the code: {_first(summary, 200)}"}
     if reason == "lease_expired" or "lease expired" in summary.lower():
-        return f"The worker on {machine} stopped reporting while it ran this step (for example it restarted). Retrying runs it again in a fresh checkout."
-    if (job or {}).get("stage") == "review":
-        return "The independent review asked for changes: " + _first(summary)
-    if (job or {}).get("stage") == "test":
-        return "The trusted tests failed: " + _first(summary)
+        return {"kind": "lease", "title": machine + " stopped reporting",
+                "text": f"The worker on {machine} stopped reporting while it ran this step (for example it restarted). Retrying runs it again in a fresh checkout."}
+    if reason == "cancelled" or "interrupted: cancelled" in low:
+        return {"kind": "cancelled", "title": "Step cancelled", "text": "This step was cancelled before it finished. Retrying runs it again."}
+    if "no final result" in low:
+        return {"kind": "agent", "title": harness + " stopped without finishing",
+                "text": f"{harness} on {machine} ended without a final answer, for example because its session was cut off. Retrying runs the step again."}
     if category == "dependency":
-        return "Installing the project's dependencies failed on " + machine + ": " + _first(summary, 200)
-    return _first(summary) or "This step did not finish."
+        return {"kind": "dependency", "title": "Dependency install failed on " + machine,
+                "text": "Installing the project's dependencies failed on " + machine + ": " + _first(summary, 200)}
+    if category in {"configuration", "authority"} and (job or {}).get("stage") in {"review", "test"}:
+        return {"kind": "other", "title": STAGE[job["stage"]] + " couldn't run", "text": _first(summary) or "This step did not finish."}
+    if (job or {}).get("stage") == "review":
+        return {"kind": "findings", "title": "Review asked for changes", "text": "The independent review asked for changes: " + _first(summary)}
+    if (job or {}).get("stage") == "test":
+        return {"kind": "findings", "title": "Tests failed", "text": "The trusted tests failed: " + _first(summary)}
+    if reason == "invalid_plan":
+        return {"kind": "plan", "title": "The plan wasn't usable", "text": "The planner's task list wasn't valid: " + (_first(summary, 200) or "no details.")}
+    return {"kind": "other", "title": None, "text": _first(summary) or "This step did not finish."}
+
+
+def explain(job, run=None) -> str:
+    """Plain-language cause for a failed or blocked job."""
+    return cause(job)["text"]
 
 
 def _recovery_text(run):
@@ -52,7 +91,24 @@ def _recovery_text(run):
         return "Automatic recovery used up its retry budget, so it stopped."
     if code == "publication_reconciliation_required":
         return "A merge or deploy was attempted, so Kordlet won't retry automatically. Check GitHub or the environment first."
+    if code == "recovery_configuration_or_checkpoint_invalid":
+        detail = recovery.get("detail")
+        return ("Automatic recovery couldn't check this step's saved progress" + (f" ({detail.rstrip('.')})" if detail else "")
+                + ", so it stopped instead of retrying.")
+    if code == "no_worker_or_failure_progress":
+        return "Every machine that could take this step failed the same way, so automatic recovery stopped."
+    if code in {"eligible_worker_unavailable", "eligible_worker_wait_budget_exhausted"}:
+        return "No machine that can run this step was free, so automatic recovery stopped waiting."
     return ""
+
+
+def _stopped(run, jobs, failed):
+    """Every stopped step of the current cycle, the one retry advice names first."""
+    cycle = run.get("cycle", 0)
+    stopped = [job for job in jobs if job.get("status") in {"failed", "blocked", "lost"} and job.get("stage") != "answer"
+               and job.get("cycle", 0) == cycle]
+    stopped.sort(key=lambda job: (job["id"] != (failed or {}).get("id"), job.get("completed_at") or ""))
+    return stopped or ([failed] if failed else [])
 
 
 def for_card(c, card, run) -> dict | None:
@@ -79,27 +135,50 @@ def for_card(c, card, run) -> dict | None:
     failed = c.store.get("jobs", advice.get("job_id") or (run.get("recovery") or {}).get("job_id") or "") or next(
         (j for j in sorted(jobs, key=lambda j: j.get("completed_at") or "", reverse=True) if j.get("status") in {"failed", "blocked", "lost"}), None)
     stage = (failed or {}).get("stage") or card.get("lane")
-    explanation = " ".join(x for x in (explain(failed, run) if failed else _first(run.get("summary")), _recovery_text(run)) if x)
+    stopped = _stopped(run, jobs, failed)
+    causes = [{**cause(job), "job_id": job["id"], "stage": job.get("stage"), "step": job.get("title") or STAGE.get(job.get("stage"), "Step"),
+               "machine": job.get("machine") or job.get("worker_id")} for job in stopped]
+    kinds = {item["kind"] for item in causes}
+    shared = causes[0] if causes and len(kinds) == 1 and causes[0]["title"] else None
+    if len(causes) > 1:
+        same = [job for job in jobs if job.get("stage") == stage and job.get("cycle", 0) == run.get("cycle", 0)]
+        finished = sum(job.get("status") == "succeeded" for job in same)
+        waiting = sum(job.get("status") in {"cancelled", "queued"} and not job.get("attempt") for job in same)
+        explanation = (f"{len(causes)} of {len(same)} {STAGE.get(stage, 'task').lower()} steps stopped. "
+                       + (f"{finished} finished and {'is' if finished == 1 else 'are'} kept" if finished else "None finished yet")
+                       + (f"; {waiting} haven't started yet" if waiting else "") + ".")
+    else:
+        explanation = causes[0]["text"] if causes else _first(run.get("summary"))
+    explanation = " ".join(x for x in (explanation, _recovery_text(run)) if x)
     actions = []
     if advice.get("available"):
-        actions.append({"id": "retry", "label": "Retry " + STAGE.get(advice.get("stage"), "stage").lower(), "primary": True,
-                        "method": "POST", "path": f"/api/v1/runs/{run['id']}/retry", "body": {"job_id": advice["job_id"]}})
+        count = len(advice.get("job_ids") or [advice["job_id"]])
+        actions.append({"id": "retry", "label": f"Retry {count} stopped steps" if count > 1 else "Retry " + STAGE.get(advice.get("stage"), "stage").lower(),
+                        "primary": True, "method": "POST", "path": f"/api/v1/runs/{run['id']}/retry", "body": {"job_id": advice["job_id"]}})
+    if "disk" in kinds or kinds & {"authentication", "model", "runtime", "sandbox"}:
+        actions.append({"id": "open-machines", "label": "Check machines", "client": "open-machines"})
     if failed and failed.get("stage") in {"test", "review"} and failed.get("status") in {"failed", "blocked"} and failed.get("attempt", 0) >= 1 \
+            and cause(failed)["kind"] == "findings" \
             and failed.get("cycle", 0) == run.get("cycle", 0) and not any(j["status"] in {"running", "queued"} and j["stage"] != "answer" for j in jobs):
         actions.append({"id": "repair", "label": "Fix the " + ("review findings" if failed["stage"] == "review" else "failing tests"),
                         "primary": not actions, "method": "POST", "path": f"/api/v1/runs/{run['id']}/repair", "body": {"job_id": failed["id"]},
                         "input": {"name": "instructions", "label": "Anything the agent should know? (optional)", "multiline": True}})
     if "plan" in (card.get("available_transitions") or []):
-        actions.append({"id": "restart", "label": "Start over with a new plan", "primary": not actions, "method": "POST",
+        actions.append({"id": "restart", "label": "Start over with a new plan", "primary": not any(a.get("primary") for a in actions), "method": "POST",
                         "path": card_path + "/move", "body": {"lane": "plan"},
-                        "confirm": "Kordlet plans this task again from scratch. Earlier attempts stay in the history."})
+                        "confirm": "Kordlet plans this task again from scratch, discarding the steps that already finished. Earlier attempts stay in the history."})
     actions.append({"id": "open-agents", "label": "See what the agent did", "client": "open-agents"})
     actions.append({"id": "edit", "label": "Edit task", "client": "edit-task"})
-    if not advice.get("available") and advice.get("reason") and not any(a["id"] in {"repair", "restart"} for a in actions):
+    if not advice.get("available") and advice.get("reason"):
         explanation += " Retry isn't available: " + advice["reason"].rstrip(".") + "."
     actions.append({"id": "delete", "label": "Delete task", "client": "delete-task", "danger": True})
-    return {"level": "error", "title": STAGE.get(stage, "This task") + (" stopped" if run["status"] == "blocked" else " failed"),
-            "explanation": explanation, "detail": _first(run.get("summary"), 2000), "job_id": (failed or {}).get("id"), "actions": actions}
+    title = (shared["title"] if shared else f"{len(causes)} steps stopped" if len(causes) > 1
+             else STAGE.get(stage, "This task") + (" stopped" if run["status"] == "blocked" else " failed"))
+    attention = {"level": "error", "title": title, "explanation": explanation, "detail": _first(run.get("summary"), 2000),
+                 "job_id": (failed or {}).get("id"), "actions": actions}
+    if len(causes) > 1:
+        attention["causes"] = [{key: item[key] for key in ("job_id", "stage", "step", "machine", "title", "text")} for item in causes]
+    return attention
 
 
 def for_draft(manager, draft, public) -> dict | None:

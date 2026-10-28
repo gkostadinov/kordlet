@@ -226,6 +226,8 @@ Primary branch API: [GitHub branch endpoints](https://docs.github.com/en/rest/br
 
 The owner can use **Retry failed stage** after fixing a login, machine or test configuration issue. It reuses the run and successful source checkpoints. The browser offers only a failed current-cycle Plan, Implement, Test or Review stage when no jobs are active, fewer than three attempts have occurred and publication has not been attempted. The server remains authoritative and can reject a stale or unsafe retry. An uncertain response retains the same retry key; the UI confirms success only after a controller receipt. Merge and deployment failures require reconciliation and never receive this retry action.
 
+When several Implement steps of the current cycle stopped (for example two agents hit a usage limit at once), one **Retry N stopped steps** queues all of them together; steps that finished keep their results, and parallel steps that never started are queued again. Each stopped step must meet the same attempt and prerequisite rules. **Start over with a new plan** remains available, but it discards the finished steps.
+
 ## What needs you: `attention`
 
 Cards (`GET /api/v1/board`, `GET /api/v1/cards/<id>`) and brainstorm drafts carry
@@ -250,10 +252,20 @@ problem without its fix:
 
 Clients send `method`/`path`/`body` as given, adding an `idempotency_key`, and
 collect an optional `input` value into the body. `client` actions are local
-(`edit-task`, `edit-plan`, `open-agents`, `scroll-questions`, `focus-composer`,
-`delete-task`, `delete-brainstorm`). Pending production approvals, blocked or
-failed runs, unanswered brainstorm questions, failed planning rounds and ready
-plans all produce attention.
+(`edit-task`, `edit-plan`, `open-agents`, `open-machines`, `scroll-questions`,
+`focus-composer`, `delete-task`, `delete-brainstorm`). Pending production
+approvals, blocked or failed runs, unanswered brainstorm questions, failed
+planning rounds and ready plans all produce attention.
+
+The title names the actual cause when it is known, such as "Claude hit its
+usage limit" (with the reset time from the provider's message) or "ubuntu-vm ran
+out of disk space", and says when nothing is wrong with the code. Only review
+or test findings offer **Fix the review findings**; a review that could not run
+offers **Retry review** instead. Machine problems add **Check machines**. When
+more than one step stopped, `causes` lists each one (`step`, `machine`,
+`title`, `text`, `job_id`) and the task page shows them under the explanation.
+When automatic recovery cannot check a step's saved progress, the run's
+`recovery.detail` records why.
 
 ## Deleting brainstorms and projects
 

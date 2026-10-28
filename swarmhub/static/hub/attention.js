@@ -128,11 +128,15 @@ export function renderAttention(attention, ctx = {}, { variant = 'banner' } = {}
   // On phones the bar's explanation is clamped to two lines; tapping it shows the rest.
   const explanation = attention.explanation ? h('p', { class: 'attn-explanation', text: attention.explanation, title: attention.explanation }) : null;
   explanation?.addEventListener('click', () => explanation.classList.toggle('expanded'));
+  // When several steps stopped, the banner names each one with its own cause.
+  const causes = variant === 'banner' && attention.causes?.length ? h('ul', { class: 'attn-causes' }, attention.causes.map((item) =>
+    h('li', {}, h('strong', { text: item.step + (item.machine ? ' · ' + item.machine : '') }), h('span', { text: item.text })))) : null;
   return h('section', { class: 'attn ' + variant + ' level-' + level, role: level === 'error' ? 'alert' : 'status', 'aria-label': attention.title },
     h('span', { class: 'attn-icon' }, icon(LEVEL_ICON[level] || 'alert')),
     h('div', { class: 'attn-body' },
       h('strong', { class: 'attn-title', text: attention.title }),
       explanation,
+      causes,
       attention.detail && variant === 'banner' ? h('details', { class: 'attn-detail' }, h('summary', { text: 'Technical details' }), h('pre', { class: 'tx-pre', text: attention.detail })) : null),
     buttons);
 }

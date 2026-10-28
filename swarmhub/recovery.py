@@ -37,7 +37,7 @@ _AUTHORITY = {"scope_denied", "permission_denied", "dependency_not_authorized", 
               "dependency_lock_missing", "dependency_manifest_invalid", "dependency_manifest_limit"}
 _TRANSPORT = {"transport", "transport_unavailable", "fetch_unavailable", "controller_unavailable", "timeout", "network"}
 _INFRA_REASONS = _INFRA | _TRANSPORT | {"evidence_transport", "lease_expired", "worker_unavailable", "process_start_failed",
-    "incomplete_agent_stream", "completed_cleanup_failed", "agent_failed", "dependency_tool_missing", "dependency_timeout",
+    "incomplete_agent_stream", "completed_cleanup_failed", "agent_failed", "disk_full", "dependency_tool_missing", "dependency_timeout",
     "dependency_install_failed", "dependency_install_incomplete", "reader_unavailable", "context_missing", "unclassified_executor_failure", "answer_generation_failed"}
 _PROVIDER_CODES = {"model_not_found", "invalid_request_error", "authentication_error", "permission_error",
                    "rate_limit_error", "overloaded_error", "api_error", "server_error"}

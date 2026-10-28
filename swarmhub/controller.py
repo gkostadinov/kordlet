@@ -1450,6 +1450,8 @@ class Controller(Management):
                 raise ValueError("Source bundle revision differs")
             self._recovery_verify_bundle(run, source, bundle)
         elif git["head"] != git["base_commit"]:
+            if source is job and job.get("status") != "succeeded":
+                return []  # a failed step uploads no bundle; its last head is not a resumable checkpoint
             raise ValueError("Changed source checkpoint is missing")
         return [{"verified": True, "run_id": run["id"], "project": run["project"], "job_id": source["id"],
                  "cycle": source["cycle"], "stage": source["stage"], "succeeded": source["status"] == "succeeded",
@@ -1628,11 +1630,12 @@ class Controller(Management):
             candidates = self._recovery_candidates(run, facts, classification, self.store.all("jobs"))
             decision = decide_recovery(workflow, facts, now=time.time(), history=state["history"], candidates=candidates,
                                        checkpoints=points, policy=policy)
-        except (ValueError, TypeError, KeyError, OSError):
+        except (ValueError, TypeError, KeyError, OSError) as exc:
             policy = {}
             classification = {"category": "integrity", "failure_kind": "unknown"}
             decision = {"action": "stop", "reason": "recovery_configuration_or_checkpoint_invalid", "category": "integrity",
-                        "budget": None, "failure_id": hashlib.sha256((job["id"] + ":" + str(job.get("attempt", 0))).encode()).hexdigest()}
+                        "budget": None, "failure_id": hashlib.sha256((job["id"] + ":" + str(job.get("attempt", 0))).encode()).hexdigest(),
+                        "detail": str(exc)[:200] if isinstance(exc, ValueError) else type(exc).__name__}
         action = decision["action"]
         if action == "none":
             if state.get("waiting", {}).pop(job["id"], None) is not None:
@@ -1703,6 +1706,8 @@ class Controller(Management):
                 if decision["reason"] == "manual_lane_code_action_required" else
                 "Automatic recovery stopped: " + decision["reason"].replace("_", " ") + ". Existing checks and source evidence remain required.")
         public["last_failure_category"] = kind
+        if decision.get("detail"):
+            public["detail"] = decision["detail"]
         if action == "wait":
             public["not_before"] = time.time() + max(1, decision.get("retry_after_s", 15))
             state["waiting"][job["id"]] = {"failure_id": failure_id, "not_before": public["not_before"]}
@@ -1909,17 +1914,36 @@ class Controller(Management):
             limit = 3
             if run["status"] not in {"failed", "blocked"} or job.get("cycle", 0) != run.get("cycle", 0):
                 return {**advice, "reason": "Only the current failed stage can be retried"}
-            if any(item["id"] != job["id"] and item.get("cycle", 0) == run.get("cycle", 0)
-                   and item["stage"] == "implement" and item["status"] in {"failed", "lost", "blocked"}
-                   for item in jobs):
-                return {**advice, "reason": "Multiple failed implementation stages require a new recovery plan"}
+        group = [job] if job["stage"] == "answer" else self._retry_group(run, job, jobs)
+        if not group:
+            return {**advice, "reason": "Multiple failed implementation stages require a new recovery plan"}
+        by_id = {item["id"]: item for item in jobs}
+        for item in group:
+            blocker = self._retry_blocker(item, by_id, limit)
+            if blocker:
+                return {**advice, "reason": blocker}
+        if len(group) > 1:
+            advice["job_ids"] = [item["id"] for item in group]
+        return {**advice, "available": True}
+
+    @staticmethod
+    def _retry_group(run, job, jobs):
+        """The failed job plus the current cycle's other failed implementation
+        stages, retried together; empty when they cannot be (a non-implement job)."""
+        others = [item for item in jobs if item["id"] != job["id"] and item.get("cycle", 0) == run.get("cycle", 0)
+                  and item["stage"] == "implement" and item["status"] in {"failed", "lost", "blocked"}]
+        if others and job["stage"] != "implement":
+            return []
+        return [job, *others]
+
+    @staticmethod
+    def _retry_blocker(job, by_id, limit):
         unstarted_dispatch = job.get("attempt", 0) == 0 and job.get("dispatch_blocked") is True
         if not (unstarted_dispatch or 1 <= job.get("attempt", 0) < limit):
-            return {**advice, "reason": "Attempt limit reached; create a follow-up task"}
-        by_id = {item["id"]: item for item in jobs}
+            return "Attempt limit reached; create a follow-up task"
         if any(by_id.get(dep, {}).get("status") != "succeeded" for dep in job.get("depends_on", [])):
-            return {**advice, "reason": "Successful prerequisite checkpoints are required"}
-        return {**advice, "available": True}
+            return "Successful prerequisite checkpoints are required"
+        return None
 
     def _clear_owner_recovery(self, run, job, *, retry=False):
         """Supersede only this failure's automatic notice, retaining its ledger."""
@@ -2132,24 +2156,24 @@ class Controller(Management):
                 raise Conflict("Wait for all active run jobs before retrying")
             # This explicit admin action may use a third attempt after the
             # automatic budget is exhausted. It does not raise that budget.
-            unstarted_dispatch = job.get("attempt", 0) == 0 and job.get("dispatch_blocked") is True
-            if not (unstarted_dispatch or 1 <= job.get("attempt", 0) < 3):
-                raise Conflict("Stage attempt limit is exhausted")
-            by_id = {j["id"]: j for j in jobs}
-            if any(by_id.get(dep, {}).get("status") != "succeeded" for dep in job.get("depends_on", [])):
-                raise Conflict("Successful prerequisite checkpoints are required")
-            others_failed = [j for j in jobs if j["id"] != job_id and j.get("cycle", 0) == run.get("cycle", 0)
-                             and j["stage"] == "implement" and j["status"] in {"failed", "lost", "blocked"}]
-            if others_failed:
+            group = self._retry_group(run, job, jobs)
+            if not group:
                 raise Conflict("Multiple failed implementation stages require a new recovery plan")
-            previous = json.loads(json.dumps({key: job.get(key) for key in ("result", "status", "started_at", "completed_at")}))
-            self._retry(run, job, "operator_retry")
-            job["attempt_history"][-1].update(previous)
-            job.pop("started_at", None)
-            job.pop("completed_at", None)
-            job.pop("routing_pending", None)
-            self.store.put("jobs", job)
-            resumed = [job_id]
+            by_id = {j["id"]: j for j in jobs}
+            for item in group:
+                blocker = self._retry_blocker(item, by_id, 3)
+                if blocker:
+                    raise Conflict("Stage attempt limit is exhausted" if blocker.startswith("Attempt limit") else blocker)
+            # Several failed implementation stages retry together; finished ones stay.
+            for item in group:
+                previous = json.loads(json.dumps({key: item.get(key) for key in ("result", "status", "started_at", "completed_at")}))
+                self._retry(run, item, "operator_retry")
+                item["attempt_history"][-1].update(previous)
+                item.pop("started_at", None)
+                item.pop("completed_at", None)
+                item.pop("routing_pending", None)
+                self.store.put("jobs", item)
+            resumed = [item["id"] for item in group]
             # A terminal implementation failure cancels unstarted parallel work.
             # Resume only those original, never-executed tasks in this cycle.
             for pending in jobs:

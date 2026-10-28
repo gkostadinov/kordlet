@@ -766,6 +766,8 @@ class Worker:
             raise WorkerError("Git command unavailable or timed out", reason="runtime_missing", category="runtime") from None
         if check and result.returncode:
             detail = redact(result.stderr.strip() or result.stdout.strip(), self._secrets)[-1200:]
+            if "No space left on device" in detail:
+                raise WorkerError("This machine is out of disk space: " + detail, reason="disk_full", category="runtime")
             raise WorkerError("Git operation failed: " + detail)
         return result
 
@@ -1202,6 +1204,8 @@ class Worker:
 
     def _failure_result(self, error, *, runtime=True):
         # Context-only answers run beside the main job and must not report its runtime.
+        if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+            error = WorkerError("This machine is out of disk space", reason="disk_full", category="runtime")
         result = {"ok": False, "summary": redact(str(error), self._secrets)[:2000],
                   "error": error.reason if isinstance(error, WorkerError) else "authority_required",
                   "data": {"failure": {"category": error.category if isinstance(error, WorkerError) else "configuration",

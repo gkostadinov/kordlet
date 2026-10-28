@@ -48,6 +48,67 @@ class AttentionTests(unittest.TestCase):
         self.assertEqual((retry["method"], retry["body"]), ("POST", {"job_id": job["id"]}))
         self.assertIn({"id": "delete", "label": "Delete task", "client": "delete-task", "danger": True}, attention["actions"])
 
+    def started_parallel_card(self, names):
+        for worker, machine in (("x", "mac"), ("y", "linux")):
+            self.c.register_worker({"id": worker, "machine": machine, "projects": ["demo"], "harnesses": ["claude"]}, worker)
+        card = self.board.create_card({"project": "demo", "description": "Add exports", "autopilot": True, "start_immediately": True})
+        plan = self.c.claim("w")["job"]
+        self.complete(plan, True, json.dumps({"summary": "Exports", "tasks": [
+            {"id": name, "title": name, "prompt": "Implement " + name, "harness": "claude", "depends_on": []} for name in names]}))
+        return card
+
+    def finish_as(self, job, ok, summary, **data):
+        return self.c.complete(job["worker_id"], {"job_id": job["id"], "lease_token": job["lease_token"], "result": {
+            "ok": ok, "summary": summary, "data": {"git": {"base_commit": "a" * 40, "head": "a" * 40}, **data}}})
+
+    def test_usage_limit_names_the_agent_and_reset_time(self):
+        card, job = self.started_card()
+        self.complete(job, False, "Agent failed (provider): You've hit your session limit · resets 4:50am (Europe/Sofia)",
+                      failure={"category": "provider", "message": "You've hit your session limit · resets 4:50am (Europe/Sofia)"})
+        attention = self.board.card(card["id"])["attention"]
+        self.assertEqual(attention["title"], "Codex hit its usage limit")
+        self.assertIn("resets 4:50am (Europe/Sofia)", attention["explanation"])
+        self.assertIn("Nothing is wrong with the code", attention["explanation"])
+        self.assertTrue(next(a for a in attention["actions"] if a["id"] == "retry")["primary"])
+        self.assertFalse(next(a for a in attention["actions"] if a["id"] == "restart")["primary"])
+
+    def test_full_disk_during_review_is_not_reported_as_review_findings(self):
+        card, job = self.started_card()
+        self.complete(job, True, "Implemented")
+        test = self.c.claim("w")["job"]
+        self.complete(test, True, "passed", commands=[{"argv": ["true"], "returncode": 0}])
+        review = self.c.claim("w")["job"]
+        self.complete(review, False, "This machine is out of disk space: fatal: cannot create directory at 'x': No space left on device",
+                      failure={"category": "runtime", "reason": "disk_full"})
+        attention = self.board.card(card["id"])["attention"]
+        self.assertEqual(attention["title"], "win ran out of disk space")
+        self.assertNotIn("asked for changes", attention["explanation"])
+        ids = [a["id"] for a in attention["actions"]]
+        self.assertNotIn("repair", ids)
+        self.assertIn("open-machines", ids)
+        self.assertEqual(ids[0], "retry")
+
+    def test_several_stopped_steps_are_listed_and_retried_together(self):
+        card = self.started_parallel_card(["one", "two", "three"])
+        first, second = self.c.claim("w")["job"], self.c.claim("x")["job"]
+        self.finish_as(first, True, "Implemented")
+        third = next(job for job in (self.c.claim(worker)["job"] for worker in ("w", "y")) if job)
+        for job in (second, third):
+            self.finish_as(job, False, "Agent failed (provider): You've hit your session limit · resets 4:50am",
+                           failure={"category": "quota", "message": "You've hit your session limit · resets 4:50am"})
+        attention = self.board.card(card["id"])["attention"]
+        self.assertEqual(attention["title"], "Claude hit its usage limit")
+        self.assertTrue(attention["explanation"].startswith("2 of 3 implementation steps stopped. 1 finished and is kept."), attention["explanation"])
+        self.assertEqual(sorted(item["step"] for item in attention["causes"]), ["three", "two"])
+        self.assertIn(("two", "mac"), [(item["step"], item["machine"]) for item in attention["causes"]])
+        retry = next(a for a in attention["actions"] if a["id"] == "retry")
+        self.assertEqual(retry["label"], "Retry 2 stopped steps")
+        response = self.c.retry(first["run_id"], {**retry["body"], "idempotency_key": "retry-both"})
+        self.assertEqual(sorted(response["resumed_jobs"]), sorted([second["id"], third["id"]]))
+        claimed = {(self.c.claim(worker)["job"] or {}).get("id") for worker in ("w", "x", "y")}
+        self.assertLessEqual({second["id"], third["id"]}, claimed)
+        self.assertEqual(self.c.store.get("jobs", first["id"])["status"], "succeeded")  # finished work is kept
+
     def test_review_rejection_offers_a_repair_round_with_instructions(self):
         card, job = self.started_card()
         self.complete(job, True, "Implemented")

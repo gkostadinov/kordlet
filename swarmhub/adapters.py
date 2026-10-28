@@ -86,7 +86,7 @@ def _diagnostic(message, *, source, secrets=()):
     category = "provider"
     for name, terms in (
         ("authentication", ("unauthorized", "not logged in", "authentication", "authenticate", "oauth", "login required", "please log in", "invalid api key", "401", "keychain")),
-        ("quota", ("rate limit", "rate_limit", "usage limit", "quota", "429")),
+        ("quota", ("rate limit", "rate_limit", "usage limit", "session limit", "weekly limit", "hit your limit", "quota", "429")),
         ("model", ("model not found", "unsupported model", "model is not supported", "model does not exist", "invalid model", "model_not_found")),
         ("sandbox", ("sandbox", "operation not permitted", "permission denied", "permissiondenied")),
         ("network", ("connection", "connect error", "network", "dns", "proxy", "certificate", "tls", "stream disconnected", "streamdisconnected", "timed out", "fetch failed")),

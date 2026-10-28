@@ -142,6 +142,15 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.assertEqual(public["status"], "needs_owner")
         self.assertTrue(public["requires_owner"])
 
+    def test_failed_step_with_unbundled_changes_still_recovers(self):
+        # A failed agent uploads no bundle; its moved head is not a broken checkpoint.
+        run = self.submit(); job = self.c.claim("a")["job"]
+        self.finish("a", job, {"ok": False, "summary": "Agent failed (provider): You've hit your session limit", "data": {
+            "failure": {"category": "quota"}, "git": {"base_commit": "a" * 40, "head": "b" * 40}}}, git=False)
+        public = self.c.get_run(run["id"])["recovery"]
+        self.assertNotEqual(public["reason_code"], "recovery_configuration_or_checkpoint_invalid")
+        self.assertIn(public["status"], {"queued", "waiting"})
+
     def test_manual_review_finding_stops_for_owner_repair_in_implement(self):
         run, review = self.review()
         from swarmhub.board import get_board

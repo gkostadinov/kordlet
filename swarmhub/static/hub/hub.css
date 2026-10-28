@@ -921,6 +921,8 @@ a.stretched:focus-visible::after { outline: 2px solid var(--focus); outline-offs
 .attn-body { min-width: 0; }
 .attn-title { display: block; font-size: 14px; line-height: 1.4; }
 .attn-explanation { margin: 2px 0 0; color: var(--text); opacity: .9; font-size: 13.5px; max-width: 80ch; }
+.attn-causes { margin: 8px 0 0; padding-left: 18px; display: grid; gap: 6px; font-size: 13px; max-width: 80ch; }
+.attn-causes strong { display: block; font-weight: 600; }
 .attn-detail { margin-top: 6px; }
 .attn-detail summary { cursor: pointer; font-size: 12px; color: var(--text-2); }
 .attn-detail .tx-pre { margin-top: 6px; max-height: 220px; background: var(--surface); }
