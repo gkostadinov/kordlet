@@ -2004,6 +2004,15 @@ class Controller(Management):
             from .brainstorm import get_brainstorms
             get_brainstorms(self).failure(run, job)
             return
+        result = job.get("result", {})
+        if (job["stage"] == "merge" and result.get("error") == "cancelled" and result.get("summary") == "Job cancelled before execution."
+                and run.get("status") != "cancelled"):
+            # A stopping worker took the merge and ran nothing; on 2026-10-29 Structure's update then sat at "merging" for hours.
+            if sum(item.get("reason") == "worker_stopped_before_merge" for item in job.get("attempt_history", [])) < 3:
+                self._retry(run, job, "worker_stopped_before_merge", preserve_harness=True)
+            else:
+                self._finish_run(run, "blocked", "The merge was interrupted three times before it ran; nothing was published. Retry to merge.")
+            return
         if (run.get("ci_recovery_root_run_id") and job.get("result", {}).get("data", {}).get("failure", {}).get("category")
                 in {"authority", "integrity", "configuration"}):
             self._finish_run(run, "blocked", job["result"]["summary"])

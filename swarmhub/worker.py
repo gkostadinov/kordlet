@@ -697,7 +697,11 @@ class Worker:
         _atomic_json(path, locks)
 
     def _release_stale_hub_locks(self):
-        """At startup no job runs yet, so locks recorded by a previous process of this worker are stale."""
+        """A recorded lock that no job of this process holds was left by an interrupted job or a failed release.
+
+        Runs at startup and before each lock is taken: on 2026-10-29 the hub was down when the macbook
+        worker restarted, so its own stale lock refused every later Acme job for hours.
+        """
         path = self.state / "hub-locks.json"
         if not path.exists():
             return
@@ -709,13 +713,15 @@ class Worker:
         except (OSError, ValueError):
             locks = []
         for resource in locks if isinstance(locks, list) else []:
-            try:
-                with self._hub_guard:
+            with self._hub_guard:
+                if resource in getattr(bridge, "_owned", set()):
+                    continue
+                try:
                     bridge.release(resource)
-                LOG.warning("Released hub lock %s left by an interrupted job", resource)
-            except Exception:
-                LOG.warning("Recorded hub lock %s was not held; nothing to release", resource)
-            self._record_hub_lock(resource, False)
+                    LOG.warning("Released hub lock %s left by an interrupted job", resource)
+                except Exception:
+                    LOG.warning("Recorded hub lock %s was not held; nothing to release", resource)
+                self._record_hub_lock(resource, False)
 
     def _lock_runtime(self, wait_s=0):
         """One daemon incarnation owns a worker state/registration receipt at a time."""
@@ -1817,9 +1823,15 @@ class Worker:
                     if not bridge:
                         raise WorkerError("Hub resource enrollment requires a configured hub bridge")
                     resource = str(local["hub_resource"]).format(worker_id=self.id, project_id=job["project"], run_id=job["run_id"], job_id=job["id"])
+                    self._release_stale_hub_locks()
+                    from .hub import HubError
                     with self._hub_guard:
                         self._record_hub_lock(resource, True)
-                        bridge.acquire(resource)
+                        try:
+                            bridge.acquire(resource)
+                        except HubError as exc:
+                            # Another machine can take the job; the owner is needed only if none can.
+                            raise WorkerError(str(exc), reason="worker_unavailable", category="runtime") from None
                 # Agent sessions land in the owner's existing app project: Codex via the
                 # app-server projectId, Claude Desktop via a worktree of that checkout.
                 owner = self._owner_checkout(local) if job["stage"] in AGENT_STAGES else None

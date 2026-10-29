@@ -20,6 +20,9 @@ and is reconsidered when eligible workers or other facts change.
 | Declared dependencies absent in an isolated checkout | Install from supported lockfiles before implementation or tests. |
 | Trusted tests or independent review find a code problem | In Auto mode, repair the verified checkpoint, then rerun tests and review. |
 | Invalid planning response | Request a bounded new plan before implementation starts. |
+| Parallel steps changed the same lines | Queue a step that combines them, then rerun tests and review. |
+| A worker stopped, or its lease ran out, during a step | Retry the step elsewhere. A merge that never started is queued again (three times at most); one cut off mid-run waits for reconciliation. |
+| A worker cannot take its project lock on the shared hub | Hand the step to another worker. Before taking a lock, a worker releases its own recorded lock that no job of its own holds. |
 | A fresh follow-up fails temporarily | Retry only that question; historical project results stay unchanged. |
 | An exact published PR is waiting for normal GitHub checks or reviews | Release the worker and poll the same merge job and PR within a separate bounded publication wait. |
 

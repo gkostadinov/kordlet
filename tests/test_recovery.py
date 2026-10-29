@@ -105,6 +105,17 @@ class RecoveryTests(unittest.TestCase):
             "data": {"failure": {"category": "code", "reason": "dependency_merge_conflict"}}})
         self.assertIn(self.decide(checkpoints=[])["action"], {"retry", "failover"})
 
+    def test_a_step_the_worker_cancelled_itself_is_retried_but_an_owner_cancel_is_not(self):
+        # A stopping worker reports "cancelled"; the owner's cancel marks the step cancelled instead of failed.
+        self.job.update(stage="implement", result={"ok": False, "error": "cancelled",
+            "summary": "Job cancelled; any local changes are retained for inspection."})
+        self.assertEqual(classify_failure(self.job)["reason"], "worker_unavailable")
+        self.assertIn(self.decide(checkpoints=[])["action"], {"retry", "failover"})
+        self.job["status"] = "cancelled"
+        self.assertEqual(classify_failure(self.job)["category"], "cancelled")
+        self.job.update(status="failed", stage="merge")
+        self.assertEqual(classify_failure(self.job)["reason"], "publication_reconciliation_required")
+
     def test_deferred_wait_is_reconsidered_without_consuming_budget(self):
         self.infrastructure()
         wait = self.decide(candidates=[])

@@ -84,6 +84,10 @@ def classify_failure(job):
     stage = job.get("stage")
     if result.get("ok") is True:
         category, reason = "success", "stage_succeeded"
+    elif reason in {"cancelled", "dependency_cancelled"} and job.get("status") == "failed":
+        # The worker stopped or its lease ran out. An owner's cancel leaves the step cancelled, not failed.
+        category, reason = (("authority", "publication_reconciliation_required") if stage in {"merge", "deploy"}
+                            else ("infrastructure", "worker_unavailable"))
     elif reason in {"cancelled", "dependency_cancelled"}:
         category, reason = "cancelled", "operator_cancelled"
     elif stage in {"implement", "test"} and (reason == "dependency_merge_conflict"

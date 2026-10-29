@@ -56,6 +56,22 @@ class DestinationUpdateTests(unittest.TestCase):
         self.assertIn("brought up to date with release", root["summary"])
         self.assertEqual(self.board.card(root["card_id"])["lane"], "done")
 
+    def test_a_merge_a_stopping_worker_never_started_is_queued_again_not_left_merging(self):
+        # 2026-10-29: the Ubuntu worker took Structure's update merge while restarting; it sat at "merging" for hours.
+        merge = self.merge
+        interrupted = {"ok": False, "summary": "Job cancelled before execution.", "error": "cancelled"}
+        for _ in range(3):
+            self.ci.complete(merge, interrupted)
+            job = self.c.store.get("jobs", merge["id"])
+            self.assertEqual((job["status"], job["attempt_history"][-1]["reason"]), ("queued", "worker_stopped_before_merge"))
+            self.assertEqual(self.c.store.get("runs", self.root["id"])["status"], "merging")
+            with patch("swarmhub.github_api.GitHubAPI._read", side_effect=self.ci.f.remote_metadata):
+                merge = self.c.claim("worker")["job"]
+            self.assertEqual(merge["id"], job["id"])
+        self.ci.complete(merge, interrupted)
+        self.assertEqual(self.c.store.get("runs", self.root["id"])["status"], "blocked")
+        self.assertEqual(self.c.store.get("jobs", merge["id"])["status"], "failed")
+
     def test_an_earlier_linked_task_that_merges_after_a_ci_rerun_completes_the_original(self):
         # On 2026-10-28 the update's PR failed CI only because the runner's disk was full; its CI repair found nothing to change.
         self.ci.complete(self.merge, self.moved(self.merge))
