@@ -141,22 +141,19 @@ def merged_publication(c, parent, source, target):
     result = (job or {}).get("result", {})
     proof = result.get("data", {}).get("merge", {})
     git = result.get("data", {}).get("git", {})
-    number = proof.get("pr_number")
-    repo = c.project(parent["project"]).get("github_repo", "")
+    from .publication import merge_proof_verified
     if (not job or job.get("run_id") != owner["id"] or job.get("project") != parent["project"] or job.get("stage") != "merge"
             or job.get("status") != "succeeded" or result.get("ok") is not True or proof.get("merged") is not True
             or proof.get("head") != owner_source["head"] or owner_completion.get("head") != owner_source["head"]
             or git.get("head") != owner_source["head"] or git.get("base_commit") != owner_source["base_commit"]
-            or proof.get("target_branch") != target or proof.get("verified_via") != "github_api"
-            or isinstance(number, bool) or not isinstance(number, int) or number <= 0
-            or proof.get("pr_url") != "https://github.com/" + repo + "/pull/" + str(number)):
+            or proof.get("target_branch") != target or not merge_proof_verified(c.project(parent["project"]), proof)):
         raise ValueError("Recorded publication receipt could not be verified; inspect it before merging again")
     commands = result.get("data", {}).get("commands")
     if not isinstance(commands, list) or not commands or any(not isinstance(item, dict) or item.get("returncode") != 0
             or item.get("error") not in (None, "") for item in commands):
         raise ValueError("Recorded publication lacks successful trusted command evidence")
     return {"run_id": owner["id"], "head": owner_source["head"], "target_branch": target,
-            "pr_number": number, "pr_url": proof["pr_url"]}
+            "pr_number": proof.get("pr_number"), "pr_url": proof.get("pr_url"), "method": proof.get("method", "pull_request")}
 
 
 def actions(c, parent, context=None):

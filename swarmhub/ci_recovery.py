@@ -385,11 +385,19 @@ def stopped_by_moved_destination(run, job):
                  or "Destination changed; integrate and retest" in str(job.get("result", {}).get("summary", ""))))
 
 
+def _merge_stopped(run, job):
+    """An inactive stopped merge of the current cycle, whatever stopped it (a full disk, failed CI, a moved branch)."""
+    return (bool(run) and bool(job) and job.get("stage") == "merge" and job.get("status") in {"failed", "blocked"}
+            and job.get("cycle", 0) == run.get("cycle", 0) and run.get("status") in {"failed", "blocked"}
+            and not run.get("ci_recovery", {}).get("status") in {"queued", "running"})
+
+
 def start_destination_update(c, run_id, body):
-    """Owner action for such a merge recorded before the worker reported moves itself.
+    """Owner action for a stopped merge whose destination has moved since the change was tested.
 
     GitHub is read outside the controller lock: the destination must differ from the
-    tested base and no pull request may exist for this task's publication branch.
+    tested base, must not already contain the tested head, and no open or merged pull
+    request may exist for this task's publication branch (a closed, unmerged one may).
     """
     from urllib.parse import quote, urlencode
     from .config import identifier
@@ -405,7 +413,7 @@ def start_destination_update(c, run_id, body):
         jobs = c.store.all("jobs", run_id)
         merges = [job for job in jobs if job["stage"] == "merge" and job.get("cycle", 0) == run.get("cycle", 0)]
         job = merges[-1] if merges else None
-        if (not stopped_by_moved_destination(run, job) or body.get("job_id", job["id"]) != job["id"]
+        if (not _merge_stopped(run, job) or body.get("job_id", job["id"]) != job["id"]
                 or any(item["status"] in {"queued", "running"} and item["stage"] != "answer" for item in jobs)):
             raise Conflict("Only a merge that stopped because its destination moved can be brought up to date")
         return run, job, c._publication_authority(run, job, require_available=False)
@@ -420,8 +428,11 @@ def start_destination_update(c, run_id, body):
     head = branch.get("commit", {}).get("sha") if isinstance(branch, dict) and isinstance(branch.get("commit"), dict) else None
     if branch.get("name") != target or not _sha(head) or head == expected["base_commit"]:
         raise Conflict(target + " has not moved since this change was tested; inspect the merge receipt")
-    if pulls != []:
-        raise Conflict("A pull request already exists for this task; reconcile it instead")
+    if not isinstance(pulls, list) or any(not isinstance(row, dict) or row.get("state") != "closed" or row.get("merged_at") for row in pulls):
+        raise Conflict("An open or merged pull request exists for this task; reconcile it instead")
+    contained = github._read("/compare/" + expected["head"] + "..." + quote(target, safe=""))
+    if not isinstance(contained, dict) or contained.get("status") in {"identical", "ahead"}:
+        raise Conflict(target + " already contains this change; reconcile its publication instead")
     moved = {"target_branch": target, "target_head": head, "observed_at": time.time(), "verified_via": "github_api"}
     with c.lock, c.store.transaction():
         current, current_job, _ = checkpoint()
@@ -444,14 +455,12 @@ def _verified_completion(c, root, child, state):
     merge_id = child["completion"].get("merge_job_id")
     merge = c.store.get("jobs", merge_id or "")
     proof = (merge or {}).get("result", {}).get("data", {}).get("merge", {})
-    number = proof.get("pr_number")
-    repo = c.project(child["project"]).get("github_repo")
+    from .publication import merge_proof_verified
     if (not merge or merge.get("run_id") != child["id"] or merge.get("project") != child["project"] or merge.get("status") != "succeeded"
             or merge.get("result", {}).get("ok") is not True or proof.get("merged") is not True
             or proof.get("head") != source["head"] or proof.get("target_branch") != child["target_branch"]
-            or proof.get("verified_via") != "github_api" or not _sha(proof.get("merge_commit")) or not _sha(proof.get("tree"))
-            or isinstance(number, bool) or not isinstance(number, int) or number <= 0
-            or proof.get("pr_url") != "https://github.com/" + str(repo) + "/pull/" + str(number)):
+            or not _sha(proof.get("merge_commit")) or not _sha(proof.get("tree"))
+            or not merge_proof_verified(c.project(child["project"]), proof)):
         raise ValueError("CI replacement lacks its exact GitHub merge proof")
     commands = merge["result"].get("data", {}).get("commands")
     if not isinstance(commands, list) or not commands or any(not isinstance(item, dict) or item.get("returncode") != 0
@@ -492,7 +501,7 @@ def _finalize(c, root, child, state):
                if kind == "destination_update" else "CI was repaired and the replacement passed trusted tests, independent review and normal publication")
     root.update(completion=completion, status="completed", summary=summary, updated_at=now(),
         publication={"status": "merged", "target_branch": child["target_branch"], "source_head": root.get("verified_commit"),
-                     "integrated_head": source["head"], "run_id": child["id"], "pr_url": proof["pr_url"]})
+                     "integrated_head": source["head"], "run_id": child["id"], "pr_url": proof.get("pr_url")})
     state["completed_run_id"] = child["id"]
     c.store.set_setting("ci_recovery:" + root["id"], state)
     c.store.put("runs", root)

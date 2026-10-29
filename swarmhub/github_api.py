@@ -91,6 +91,16 @@ class GitHubAPI:
         except (ValueError, GitHubUnavailable):
             return None
 
+    def pushed_branch(self, target_branch, tested_commit):
+        """The destination now contains the exact tested head (a later push may already sit on top of it)."""
+        from urllib.parse import quote
+        if not isinstance(tested_commit, str) or not re.fullmatch(r"[a-f0-9]{40}", tested_commit):
+            raise ValueError("Invalid tested commit")
+        row = self._read("/compare/" + tested_commit + "..." + quote(branch_name(target_branch), safe=""))
+        if not isinstance(row, dict) or row.get("status") not in {"identical", "ahead"} or row.get("behind_by") != 0:
+            raise GitHubUnavailable("The destination does not contain the exact tested head")
+        return {"merged": True, "target_branch": target_branch, "head": tested_commit, "method": "direct_push", "merge_commit": tested_commit}
+
     def merged_pull_request(self, number, target_branch, tested_commit):
         if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
             raise ValueError("Invalid pull request number")

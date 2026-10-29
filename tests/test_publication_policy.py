@@ -6,6 +6,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 from unittest.mock import Mock, patch
 
 from swarmhub.controller import Controller
@@ -146,6 +147,20 @@ class PublicationPolicyTests(unittest.TestCase):
         self.assertEqual(project["merge_commands"], [])
         self.assertEqual(projects._public(self.c, project_id, project)["publication"], {"mode": "verify", "status": "ready"})
 
+
+    def test_direct_push_for_non_default_branches_is_an_owner_switch_allowed_mid_run(self):
+        project_id = self.ready_project()
+        with patch.object(projects, "_busy", return_value=True):
+            with self.assertRaises(Exception):
+                projects.update(self.c, project_id, {"name": "Renamed while busy"})
+            projects.update(self.c, project_id, {"direct_push": True})
+            with self.assertRaises(ValueError):
+                projects.update(self.c, project_id, {"direct_push": "yes"})
+        project = self.c.project(project_id)
+        self.assertIs(project["direct_push"], True)
+        self.assertTrue(projects._public(self.c, project_id, project)["publication"]["direct_push"])
+        manifest = next(item for item in projects.manifests(self.c, "one")["projects"] if item["id"] == project_id)
+        self.assertIs(manifest["direct_push"], True)
 
 class PublisherAdvertisementTests(unittest.TestCase):
     def worker(self, private, enabled=True):

@@ -40,6 +40,47 @@ class MergeHelperTests(unittest.TestCase):
         if suffix == "/git/commits/" + self.merge: return {"tree": {"sha": self.tree}}
         raise AssertionError(suffix)
 
+    def direct(self, target="releases/v1.7.0"):
+        self.env.update(KORDLET_TARGET_BRANCH=target, KORDLET_MERGE_METHOD="direct", KORDLET_DEFAULT_BRANCH="main")
+        pushed = []
+        def command(argv, **kwargs):
+            if argv[1:3] == ["check-ref-format", "--branch"]:
+                return (target + "\n").encode()
+            if "push" in argv:
+                pushed.append(argv); self.branch["commit"] = {"sha": self.head}
+            return self.command(argv, **kwargs)
+        def api(suffix, body=None, method=None):
+            if suffix == "/branches/" + target.replace("/", "%2F"): return self.branch
+            raise AssertionError("direct publication touches no pull request: " + suffix)
+        return command, api, pushed
+
+    def test_a_non_default_branch_takes_the_tested_head_directly_without_a_pull_request(self):
+        # Owner rule (2026-10-29): only main merges through a PR; release branches take the verified result directly.
+        command, api, pushed = self.direct()
+        with patch("scripts.merge_github_pr.run", side_effect=command):
+            adapter = self.adapter()
+            with patch.object(adapter, "api", side_effect=api):
+                receipt = adapter.publish()
+        self.assertEqual(receipt, {"merged": True, "target_branch": "releases/v1.7.0", "head": self.head, "method": "direct_push",
+                                   "merge_commit": self.head, "tree": self.tree})
+        self.assertEqual(pushed[0][-1], self.head + ":refs/heads/releases/v1.7.0")
+        self.assertFalse(any(arg.startswith("--force") for arg in pushed[0]))
+        self.assertIn(["git", "merge-base", "--is-ancestor", self.base, self.head], self.calls)
+
+    def test_direct_publication_never_applies_to_main_or_a_moved_destination(self):
+        command, api, pushed = self.direct("main")
+        with patch("scripts.merge_github_pr.run", side_effect=command), self.assertRaises(MergeBlocked):
+            self.adapter()
+        command, api, pushed = self.direct()
+        self.branch["commit"] = {"sha": "e" * 40}
+        with patch("scripts.merge_github_pr.run", side_effect=command):
+            adapter = self.adapter()
+            with patch.object(adapter, "api", side_effect=api), self.assertRaises(MergeBlocked):
+                adapter.publish()
+        self.assertEqual(pushed, [])
+        receipt = json.loads((Path(self.temp.name) / "merge-destination-moved.json").read_text())
+        self.assertEqual((receipt["target_head"], receipt["tested_base"]), ("e" * 40, self.base))
+
     def test_dry_run_checks_exact_head_base_and_protection_without_mutation(self):
         with patch("scripts.merge_github_pr.run", side_effect=self.command):
             adapter = self.adapter()

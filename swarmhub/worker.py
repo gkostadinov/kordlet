@@ -1353,6 +1353,10 @@ class Worker:
                         or anchor.get("target_branch") != target
                         or anchor.get("pr_url") != "https://github.com/" + local.get("github_repo", "") + "/pull/" + str(number)):
                     raise WorkerError("Pending publication identity differs from the verified job", reason="reference_mismatch", category="integrity")
+        # Both enrollments must allow pushing straight to a non-default branch; a known PR keeps its PR flow.
+        direct = (stage == "merge" and local.get("direct_push") is True and remote.get("direct_push") is True
+                  and local.get("default_branch") == remote.get("default_branch") and isinstance(local.get("default_branch"), str)
+                  and job.get("target_branch") != local["default_branch"] and not job.get("publication_pending"))
         result = {"ok": True, "summary": "", "data": {"commands": []}}
         if dependency_receipt is not None:
             result["data"]["dependencies"] = dependency_receipt
@@ -1375,6 +1379,8 @@ class Worker:
                     command_env["KORDLET_CI_AUTOFIX"] = "1" if job.get("ci_autofix") is True and local.get("ci_autofix", True) is True else "0"
                     if job.get("publication_pending"):
                         command_env["KORDLET_PUBLICATION_PR_NUMBER"] = str(job["publication_pending"]["pr_number"])
+                    if direct:
+                        command_env.update(KORDLET_MERGE_METHOD="direct", KORDLET_DEFAULT_BRANCH=local["default_branch"])
                 outcome = run_process(executable_argv, cwd, env=command_env, timeout_s=max(0.1, timeout - (time.monotonic() - started)),
                                       on_line=received, cancelled=cancelled)
             except FileNotFoundError:
@@ -1477,7 +1483,13 @@ class Worker:
             merged = json.loads(proof.read_text())
             if merged.get("merged") is not True or merged.get("target_branch") != job["target_branch"] or merged.get("head") != job.get("workspace", {}).get("expected_commit"):
                 raise WorkerError("Merge receipt does not match exact verified source and destination")
-            if local.get("merge_policy") in {"protected_pr", "pull_request"}:
+            if merged.get("method") == "direct_push":
+                if not direct:
+                    raise WorkerError("Direct publication is not enrolled for this destination", reason="artifact_invalid", category="integrity")
+                # Re-read the destination with the worker's own read credential: it must contain the tested head.
+                verified = GitHubAPI(local).pushed_branch(job["target_branch"], job["workspace"]["expected_commit"])
+                merged.update(verified, verified_via="github_api")
+            elif local.get("merge_policy") in {"protected_pr", "pull_request"}:
                 # A helper receipt alone cannot prove a remote merge. Re-read the
                 # PR with the worker's own read credential, outside controller locks.
                 verified = GitHubAPI(local).merged_pull_request(merged.get("pr_number"), job["target_branch"], job["workspace"]["expected_commit"])

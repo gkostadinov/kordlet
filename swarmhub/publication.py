@@ -8,6 +8,25 @@ from urllib.parse import quote
 from .github_api import GitHubAPI, branch_name
 
 
+def direct_push_allowed(project, target):
+    """Owner rule (2026-10-29): only the default branch merges through a PR; other enrolled branches take the verified head directly."""
+    default = project.get("default_branch")
+    return (project.get("direct_push") is True and isinstance(default, str) and bool(default)
+            and isinstance(target, str) and target != default and target in project.get("merge_branches", []))
+
+
+def merge_proof_verified(project, proof):
+    """GitHub confirmed this merge: a merged PR, or an enrolled direct fast-forward of a non-default branch."""
+    if not isinstance(proof, dict) or proof.get("verified_via") != "github_api":
+        return False
+    if proof.get("method") == "direct_push":
+        return (direct_push_allowed(project, proof.get("target_branch")) and "pr_number" not in proof
+                and isinstance(proof.get("head"), str) and proof.get("merge_commit") == proof["head"])
+    number = proof.get("pr_number")
+    return (not isinstance(number, bool) and isinstance(number, int) and number > 0
+            and proof.get("pr_url") == "https://github.com/" + str(project.get("github_repo", "")) + "/pull/" + str(number))
+
+
 def reconcile(c, run_id, body):
     """Owner-only read-first recovery of one known PR, never general replay."""
     from .controller import Conflict, identifier

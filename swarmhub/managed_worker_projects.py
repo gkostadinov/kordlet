@@ -100,6 +100,9 @@ class ManagedProjects:
                     local.update(merge_enabled=bool(allowed), merge_policy=private["policy"], merge_branches=allowed,
                                  merge_commands=[["@adapter:github-merge"]],
                                  command_adapters={"github-merge": list(command)})
+                    # Pushing straight to a non-default branch needs this machine's own enrollment too.
+                    if private.get("direct_push") is True and entry.get("direct_push") is True and isinstance(entry.get("default_branch"), str):
+                        local.update(direct_push=True, default_branch=entry["default_branch"])
         return local
 
     def _publish(self):

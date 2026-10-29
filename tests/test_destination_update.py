@@ -13,6 +13,7 @@ from unittest.mock import patch
 import test_ci_recovery as ci_fixtures
 from swarmhub import ci_recovery
 from swarmhub.controller import Conflict
+from swarmhub.worker import WorkerError
 from tests import test_publication_pending as pending_fixtures
 
 
@@ -83,6 +84,26 @@ class DestinationUpdateTests(unittest.TestCase):
         self.assertEqual(self.board.card(repair["card_id"])["lane"], "done")
         self.assertIsNone(self.c.claim("worker")["job"])
 
+    def pushed(self, job):
+        run = self.c.store.get("runs", job["run_id"])
+        return {"ok": True, "summary": "Pushed the verified head", "data": {"git": {"base_commit": run["base_commit"], "head": run["verified_commit"]},
+                "commands": [{"argv": ["@adapter:github-merge"], "returncode": 0, "duration_s": 1.0, "error": None}],
+                "merge": {"merged": True, "head": run["verified_commit"], "target_branch": "release", "method": "direct_push",
+                          "merge_commit": run["verified_commit"], "tree": "8" * 40, "verified_via": "github_api"}}}
+
+    def test_a_release_branch_completes_from_a_direct_push_only_when_enrolled_and_never_for_main(self):
+        # Owner rule (2026-10-29): only the default branch merges through a PR.
+        for settings, merged in (({}, False), ({"direct_push": True, "default_branch": "release"}, False),
+                                 ({"direct_push": True, "default_branch": "main"}, True)):
+            with self.subTest(settings=settings):
+                self.ci.setUp(); self.c, self.board, self.root, self.merge = self.ci.c, self.ci.board, self.ci.root, self.ci.merge
+                self.ci.f.project.update(settings)
+                self.ci.complete(self.merge, self.pushed(self.merge))
+                root = self.c.store.get("runs", self.root["id"])
+                self.assertEqual(root["status"] == "completed", merged, root.get("summary"))
+                if merged:
+                    self.assertEqual(self.c.store.get("jobs", self.merge["id"])["result"]["data"]["merge"]["method"], "direct_push")
+
     def test_unverified_or_unmoved_receipts_never_start_work(self):
         for change in ({"verified_via": "model"}, {"target_head": self.root["base_commit"]}, {"target_branch": "main"}, {"observed_at": 1}):
             with self.subTest(change=change):
@@ -114,12 +135,14 @@ class DestinationUpdateTests(unittest.TestCase):
         self.assertEqual((action["id"], action.get("primary"), action["path"]),
                          ("update-destination", True, "/api/v1/runs/" + self.root["id"] + "/update-destination"))
         self.assertNotIn("won't retry automatically", attention["explanation"])
-        rows = {"/branches/release": {"name": "release", "commit": {"sha": "e" * 40}}}
+        rows = {"/branches/release": {"name": "release", "commit": {"sha": "e" * 40}},
+                "/compare/" + "d" * 40 + "...release": {"status": "diverged", "ahead_by": 1, "behind_by": 1}}
         def read(path):
             return deepcopy(rows[path]) if path in rows else [] if path.startswith("/pulls?") else self.fail(path)
         with patch("swarmhub.github_api.GitHubAPI._read", side_effect=lambda path: [{"number": 3}] if path.startswith("/pulls?") else read(path)):
             with self.assertRaises(Conflict): ci_recovery.start_destination_update(self.c, self.root["id"], action["body"])
-        with patch("swarmhub.github_api.GitHubAPI._read", side_effect=read):
+        closed = [{"number": 3, "state": "closed", "merged_at": None}]  # e.g. a PR the owner closed: no longer publishing
+        with patch("swarmhub.github_api.GitHubAPI._read", side_effect=lambda path: closed if path.startswith("/pulls?") else read(path)):
             response = ci_recovery.start_destination_update(self.c, self.root["id"], action["body"])
         child = self.c.store.get("runs", response["linked_run_id"])
         self.assertEqual((child["base_commit"], child["recovery_kind"]), ("e" * 40, "destination_update"))
@@ -150,6 +173,27 @@ class DestinationWorkerTests(unittest.TestCase):
         self.assertEqual(result["data"]["failure"], {"category": "publication", "reason": "destination_changed"})
         self.assertEqual({key: result["data"]["destination"][key] for key in ("target_branch", "target_head", "verified_via")},
                          {"target_branch": "release", "target_head": "f" * 40, "verified_via": "github_api"})
+
+    def test_an_enrolled_release_branch_is_pushed_directly_and_verified_on_github(self):
+        (self.root / "merge-destination-moved.json").unlink()
+        receipt = {"merged": True, "target_branch": "release", "head": self.head, "method": "direct_push", "merge_commit": self.head, "tree": "8" * 40}
+        (self.root / "merge-result.json").write_text(json.dumps(receipt))
+        self.fixture.process.return_value = {"returncode": 0, "error": None, "duration_s": .1}
+        self.fixture.remote.return_value.pushed_branch.return_value = {"merged": True, "target_branch": "release", "head": self.head,
+                                                                        "method": "direct_push", "merge_commit": self.head}
+        for side in (self.local, self.job["project_config"]):
+            side.update(direct_push=True, default_branch="main")
+        self.worker._command_environment.side_effect = lambda *_args, **_kwargs: {}
+        result = self.execute()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((result["data"]["merge"]["method"], result["data"]["merge"]["verified_via"]), ("direct_push", "github_api"))
+        env = self.fixture.process.call_args.kwargs["env"]
+        self.assertEqual((env["KORDLET_MERGE_METHOD"], env["KORDLET_DEFAULT_BRANCH"]), ("direct", "main"))
+        self.fixture.remote.return_value.pushed_branch.assert_called_once_with("release", self.head)
+        self.job["project_config"]["direct_push"] = False  # the controller alone never authorizes it, nor the worker alone
+        with self.assertRaises(WorkerError):
+            self.execute()
+        self.assertNotIn("KORDLET_MERGE_METHOD", self.fixture.process.call_args.kwargs["env"])
 
     def test_an_existing_pull_request_or_unmoved_branch_is_never_reported_as_unpublished(self):
         for rows, pulls in (({"/branches/release": {"name": "release", "commit": {"sha": "b" * 40}}}, []), (self.rows, [{"number": 9}])):

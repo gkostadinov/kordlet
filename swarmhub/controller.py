@@ -704,6 +704,7 @@ class Controller(Management):
                         block_dispatch(job, run, error)
                         continue
                 self._fallback_unavailable_harness(job, run, workers)
+                self._take_free_harness(job, run, caller, workers, jobs)
                 candidates = self._eligible(job, run, workers, jobs)
                 if not any(w["id"] == worker_id for w in candidates):
                     continue
@@ -822,7 +823,7 @@ class Controller(Management):
             claimed = dict(job)
             claimed["workspace"] = workspace
             claimed["project_config"] = {k: v for k, v in self.config.get("projects", {}).get(run["project"], {}).items()
-                                          if k in {"test_commands", "deploy_commands", "health_url", "auto_deploy", "authorization", "base_ref", "repo_url", "health_commit_field", "merge_commands", "auto_merge", "merge_enabled", "github_repo", "merge_policy", "auto_install_dependencies"}}
+                                          if k in {"test_commands", "deploy_commands", "health_url", "auto_deploy", "authorization", "base_ref", "repo_url", "health_commit_field", "merge_commands", "auto_merge", "merge_enabled", "github_repo", "merge_policy", "auto_install_dependencies", "direct_push", "default_branch"}}
             if self.config.get("projects", {}).get(run["project"], {}).get("managed"):
                 claimed["project_config"].setdefault("auto_install_dependencies", True)
             if job.get("environment"):
@@ -946,6 +947,36 @@ class Controller(Management):
             self._recover()
             self._rehome_unserved_harness()
 
+    def _owner_chose_harness(self, run, job):
+        """The owner picked this card's agent; its steps never switch harness (Auto lets the plan's choice flex)."""
+        if run.get("execution_mode") != "lane" or not run.get("card_id") or job.get("stage") in {"review", "answer", "test"}:
+            return False
+        from .board import get_board
+        try:
+            return bool(get_board(self)._raw(run["card_id"]).get("assignment_explicit"))
+        except KeyError:
+            return False
+
+    def _take_free_harness(self, job, run, caller, workers, jobs):
+        """Under the claim transaction: an Auto step whose planned harness has no free machine goes to the
+        caller's other allowed harness instead of waiting (the owner wants whichever is available)."""
+        if (job.get("stage") != "implement" or job.get("evidence_only") or job.get("recovery_target")
+                or job.get("requirements", {}).get("worker_id") or not job.get("harness")
+                or job["harness"] in caller.get("harnesses", []) or self._owner_chose_harness(run, job)):
+            return
+        if self._eligible(job, run, workers, jobs):
+            return  # a machine with the planned harness is free; it takes the step
+        project = self.project(run["project"])
+        allowed = project.get("allowed_harnesses", ["codex", "claude"])
+        for harness in project.get("failover_harnesses", allowed):
+            if harness in allowed and harness != job["harness"] and harness in caller.get("harnesses", []):
+                if any(w["id"] == caller["id"] for w in self._eligible({**job, "harness": harness}, run, workers, jobs)):
+                    previous, job["harness"] = job["harness"], harness
+                    self.store.put("jobs", job)
+                    self.store.event("job.harness_fallback", {"job_id": job["id"], "stage": job["stage"], "from": previous, "to": harness,
+                                     "reason": "no free machine offers " + previous}, run["id"])
+                    return
+
     def _rehome_unserved_harness(self, wait_s=600):
         """A queued step whose harness no online worker offers moves to a failover harness that is offered.
 
@@ -1017,10 +1048,8 @@ class Controller(Management):
             if not expected_commit or merge.get("head") != expected_commit:
                 raise ValueError("Merge receipt does not match exact tested source")
             if p.get("merge_policy") in {"protected_pr", "pull_request"}:
-                number = merge.get("pr_number")
-                if (isinstance(number, bool) or not isinstance(number, int) or number <= 0
-                        or merge.get("verified_via") != "github_api"
-                        or merge.get("pr_url") != "https://github.com/" + str(p.get("github_repo", "")) + "/pull/" + str(number)):
+                from .publication import merge_proof_verified
+                if not merge_proof_verified(p, merge):
                     raise ValueError("PR merge requires a live GitHub-verified PR receipt")
             anchor = job.get("publication_pending")
             if anchor:
@@ -2348,7 +2377,7 @@ class Controller(Management):
         permitted = project.get("allowed_harnesses", ["codex", "claude"])
         failover = project.get("failover_harnesses", permitted)
         allowed = [h for h in failover if h in permitted and h in {"codex", "claude"}]
-        if not preserve_harness and prior_result.get("error") != "timeout" and job.get("harness") and job["harness"] in allowed:
+        if not preserve_harness and job.get("harness") and job["harness"] in allowed and not self._owner_chose_harness(run, job):
             # Ignore capacity, but retain every enrollment, stage and machine
             # constraint while choosing a retry harness.
             matching = self._eligible({**job, "harness": None, "failed_workers": []}, run,

@@ -70,22 +70,48 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.finish("a", impl, deepcopy(timeout), git=False)
         state = self.c.get_run(run["id"])
         self.assertEqual(state["recovery"]["status"], "queued", state["recovery"])
-        self.assertIsNone(self.c.claim("b")["job"])  # running out of time is not the harness's fault: Codex stays on Codex
-        again = self.c.claim("a")["job"]
-        self.assertEqual((again["id"], again["attempt"], again["harness"], again["limits"]["timeout_s"]), (impl["id"], 2, "codex", 3600))
+        again = self.c.claim("b")["job"]  # an Auto step may move to the other machine and harness
+        self.assertEqual((again["id"], again["attempt"], again["limits"]["timeout_s"]), (impl["id"], 2, 3600))
         self.assertEqual(self.c.store.get("jobs", impl["id"])["outcome_reconciled_by"], "worker_stopped_agent")
 
-    def test_an_owner_retry_after_a_timeout_keeps_the_harness(self):
-        run = self.submit()
-        impl = self.c.claim("a")["job"]
-        self.finish("a", impl, {"ok": False, "error": "timeout", "summary": "The step ran out of time.", "data": {}}, git=False)
-        with patch("swarmhub.controller.time.time", return_value=time.time() + 400):
-            self.c.heartbeat("a", {}); self.c.heartbeat("b", {})
-            self.c.tick()
-        self.assertEqual(self.c.get_run(run["id"])["status"], "blocked")
-        self.c.retry(run["id"], {"job_id": impl["id"], "idempotency_key": "owner-retry"})
-        job = self.c.store.get("jobs", impl["id"])
-        self.assertEqual((job["status"], job["harness"], job["limits"]["timeout_s"]), ("queued", "codex", 3600))
+    def lane_card(self, run, explicit):
+        from swarmhub.board import get_board
+        saved = self.c.store.get("runs", run["id"])
+        saved.update(execution_mode="lane", card_id="card-" + run["id"][-8:])
+        get_board(self.c)._put({"id": saved["card_id"], "project": "demo", "run_id": run["id"], "lane": "implement", "status": "implementing",
+            "title": "Task", "description": saved["idea"], "created_at": saved["created_at"], "revision": 0, "autopilot": True,
+            "assignee": {"harness": "codex"}, "assignment_explicit": explicit, "completion_action": "verify"})
+        self.c.store.put("runs", saved)
+
+    def test_an_owner_chosen_harness_survives_a_retry_and_auto_may_switch(self):
+        for explicit, expected in ((True, "codex"), (False, "claude")):
+            with self.subTest(explicit=explicit):
+                self.c.store.close(); self.setUp()
+                run = self.submit(); self.lane_card(run, explicit)
+                impl = self.c.claim("a")["job"]
+                self.finish("a", impl, {"ok": False, "error": "timeout", "summary": "The step ran out of time.", "data": {}}, git=False)
+                with patch("swarmhub.controller.time.time", return_value=time.time() + 400):
+                    self.c.heartbeat("a", {}); self.c.heartbeat("b", {})
+                    self.c.tick()
+                self.assertEqual(self.c.get_run(run["id"])["status"], "blocked")
+                self.c.retry(run["id"], {"job_id": impl["id"], "idempotency_key": "owner-retry"})
+                job = self.c.store.get("jobs", impl["id"])
+                self.assertEqual((job["status"], job["harness"], job["limits"]["timeout_s"]), ("queued", expected, 3600))
+
+    def test_an_auto_step_takes_a_free_machine_of_the_other_harness(self):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                self.c.store.close(); self.setUp()
+                self.submit(); self.assertEqual(self.c.claim("a")["job"]["stage"], "implement")  # the only Codex machine is now busy
+                waiting = self.c.submit({"project": "demo", "idea": "A second bounded feature", "base_commit": "a" * 40,
+                    "idempotency_key": "second", "external_plan": {"summary": "One task", "tasks": [
+                        {"id": "other", "title": "Other", "prompt": "Implement the other feature", "harness": "codex", "depends_on": []}]}})
+                if explicit:
+                    self.lane_card(waiting, True)
+                    self.assertIsNone(self.c.claim("b")["job"])  # the owner's Codex pick waits for Codex
+                    continue
+                taken = self.c.claim("b")["job"]
+                self.assertEqual((taken["run_id"], taken["harness"]), (waiting["id"], "claude"))
 
     def test_a_timeout_whose_agent_may_still_run_still_waits_for_reconciliation(self):
         run = self.submit()

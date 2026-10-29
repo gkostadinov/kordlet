@@ -105,6 +105,11 @@ class GitHubMerge:
             raise MergeBlocked("Invalid trusted pending pull request identity")
         self.expected_pr = int(expected_pr) if expected_pr else None
         self.ci_autofix = self.env.get("KORDLET_CI_AUTOFIX", "0") == "1"
+        # Owner rule: only the default branch merges through a PR; other enrolled branches take the tested head directly.
+        self.direct = self.env.get("KORDLET_MERGE_METHOD", "") == "direct"
+        self.default_branch = self.env.get("KORDLET_DEFAULT_BRANCH", "")
+        if self.direct and (not self.default_branch or self.default_branch == self.env.get("KORDLET_TARGET_BRANCH", "") or self.expected_pr is not None):
+            raise MergeBlocked("The default branch and known pull requests are merged only through a pull request")
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repo) or any(p in {".", ".."} for p in self.repo.split("/")):
             raise MergeBlocked("A trusted GitHub repository is required")
         if not all(re.fullmatch(r"[a-f0-9]{40}", value) for value in (self.head, self.base)):
@@ -137,7 +142,7 @@ class GitHubMerge:
             json.dump(value, stream); stream.flush(); os.fsync(stream.fileno())
         os.replace(temporary, target)
 
-    def checked_target(self, unpublished=False):
+    def checked_target(self, unpublished=False, protection=True):
         branch = self.api("/branches/" + quote(self.target, safe=""))
         current = branch.get("commit", {}).get("sha")
         if current != self.base:
@@ -146,9 +151,9 @@ class GitHubMerge:
                 self.receipt("merge-destination-moved.json", {"target_branch": self.target, "target_head": current,
                               "tested_base": self.base, "head": self.head, "source_branch": self.source})
             raise MergeBlocked("Destination changed; integrate and retest before publication")
-        if not self.require_protection:
-            # The normal PR merge API enforces the repository's own rules. This
-            # mode never adds an admin/bypass flag or changes branch settings.
+        if not self.require_protection or not protection:
+            # The normal PR merge API (or GitHub's push rules) enforces the repository's own rules.
+            # This mode never adds an admin/bypass flag or changes branch settings.
             return branch
         if not branch.get("protected"):
             raise MergeBlocked("Destination lacks the enrolled strict protection policy")
@@ -319,6 +324,29 @@ class GitHubMerge:
         self.receipt("merge-ci-failed.json", receipt)
         return receipt
 
+    def push_direct(self, tree):
+        """Fast-forward the destination to the exact tested head, with no pull request.
+
+        Nothing is forced: GitHub refuses a push that is not a fast-forward and still
+        applies the branch's own rules. A destination that moved is reported, never merged.
+        """
+        self.checked_target(unpublished=True, protection=False)
+        run(["git", "merge-base", "--is-ancestor", self.base, self.head])
+        self.receipt("merge-progress.json", {"head": self.head, "target_branch": self.target, "phase": "pushing_direct"})
+        try:
+            run(["git", "-c", "credential.interactive=false", "-c", "http.followRedirects=false",
+                 "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+                 "push", "--porcelain", "https://github.com/" + self.repo + ".git", self.head + ":refs/heads/" + self.target])
+        except MergeBlocked:
+            self.checked_target(unpublished=True, protection=False)  # moved meanwhile: reported as such
+            raise
+        if self.api("/branches/" + quote(self.target, safe="")).get("commit", {}).get("sha") != self.head:
+            raise MergeBlocked("GitHub has not confirmed the pushed destination; inspect publication")
+        receipt = {"merged": True, "target_branch": self.target, "head": self.head, "method": "direct_push",
+                   "merge_commit": self.head, "tree": tree}
+        self.receipt("merge-result.json", receipt)
+        return receipt
+
     def publish(self, *, dry_run=False, wait_seconds=600, defer_pending=False):
         if run(["git", "rev-parse", "HEAD"]).decode().strip() != self.head or run(["git", "status", "--porcelain", "--untracked-files=no"]).strip():
             raise MergeBlocked("Working source differs from the exact tested snapshot")
@@ -326,6 +354,8 @@ class GitHubMerge:
         if dry_run:
             self.checked_target()
             return {"dry_run": True, "repository": self.repo, "target_branch": self.target, "head": self.head, "source_branch": self.source}
+        if self.direct:
+            return self.push_direct(tree)
         # Fixed repository URL and create-only refspec; never force/update an existing ref.
         query = urlencode({"state": "all", "head": self.repo.split("/")[0] + ":" + self.source, "base": self.target})
         if self.expected_pr is not None:

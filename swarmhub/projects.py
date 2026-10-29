@@ -30,7 +30,7 @@ _SOURCES = "project_catalog_sources"
 _ARCHIVED = "archived_projects"
 _HARNESS = {"codex", "claude"}
 _CREATE = {"github_repo", "name", "planner_harness", "test_command", "worker_ids", "idempotency_key", "auto_install_dependencies", "publication"}
-_EDIT = _CREATE - {"github_repo"}
+_EDIT = (_CREATE - {"github_repo"}) | {"direct_push"}
 
 
 def _publication(c, project, value):
@@ -645,7 +645,8 @@ def update(c, project_id, body):
             saved = _receipt(c, key, digest)
             if saved:
                 return {"project": _public(c, project_id, c.config["projects"][project_id])}
-        if _busy(c, project_id):
+        # How a finished task is published changes nothing a running step uses.
+        if _busy(c, project_id) and set(body) - {"direct_push", "idempotency_key"}:
             from .controller import Conflict
             raise Conflict("Wait for this project's active jobs to finish before editing its setup")
         project = deepcopy(definitions[project_id])
@@ -666,6 +667,11 @@ def update(c, project_id, body):
             project["selected_workers"] = _selection(c, body["worker_ids"])
         if "publication" in body:
             _publication(c, project, body["publication"])
+        if "direct_push" in body:
+            # Merge into enrolled non-default branches without a PR; the default branch always uses one.
+            if not isinstance(body["direct_push"], bool):
+                raise ValueError("Direct push must be boolean")
+            project["direct_push"] = body["direct_push"]
         project["updated_at"] = now()
         definitions[project_id] = project
         c.store.set_setting(_KEY, definitions)
@@ -739,7 +745,7 @@ def _public(c, project_id, project):
         elif any(item["status"] == "error" for item in details):
             message = "A worker could not connect the repository; check its existing GitHub access or select another worker"
     mode = project.get("publication", {}).get("mode", "auto_merge" if project.get("auto_merge") else "manual_merge" if project.get("merge_enabled") else "verify")
-    publication = {"mode": mode, "status": "ready"}
+    publication = {"mode": mode, "status": "ready", **({"direct_push": True} if project.get("direct_push") is True else {})}
     if mode in {"manual_merge", "auto_merge"}:
         from .management import publication_scope
         publisher = project.get("merge_worker")
@@ -827,7 +833,7 @@ def manifests(c, worker_id):
         fields = {"name", "managed", "github_repo", "default_branch", "authorization", "completion_action", "merge_policy",
                   "merge_enabled", "auto_deploy", "auto_merge", "allowed_harnesses", "planner_harness", "review_harness",
                   "test_commands", "github_metadata", "source_sync", "auto_install_dependencies", "evidence_globs",
-                  "merge_commands", "merge_branches", "merge_worker", "default_target_branch"}
+                  "merge_commands", "merge_branches", "merge_worker", "default_target_branch", "direct_push"}
         hidden = archived_projects(c)
         for project_id, project in c.store.setting(_KEY, {}).items():
             if worker_id in project.get("selected_workers", []) and project_id in node.get("projects", []) and project_id not in hidden:

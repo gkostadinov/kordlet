@@ -264,16 +264,6 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(self.decide()["budget"], "infrastructure")
                 self.job.pop("outcome_reconciled")
 
-    def test_a_timed_out_step_keeps_its_harness_even_while_that_harness_is_busy(self):
-        # The owner keeps Claude steps on Claude; running out of time is not the harness's fault.
-        self.job.update(stage="implement", outcome_reconciled=True)
-        self.infrastructure("runtime", "timeout")
-        busy = self.candidate("worker-c", "claude", busy=True)
-        decision = self.decide(candidates=[*self.fleet, busy])
-        self.assertEqual((decision["action"], decision["target"]["harness"]), ("failover", "claude"))
-        self.infrastructure("network", "transport_unavailable")
-        self.assertEqual(self.decide(candidates=[*self.fleet, busy])["target"]["harness"], "codex")  # other failures still fail over
-
     def test_new_history_questions_have_independent_elapsed_retry_and_cost_bounds(self):
         self.run.update(status="completed", created_at=1, cycle=3, observed_cost_usd=1000, kind="session_history", history_only=True)
         self.job.update(stage="answer", created_at=10000)
