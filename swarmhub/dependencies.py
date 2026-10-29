@@ -113,7 +113,7 @@ def _javascript(root, package):
         lock = package / ("pnpm-lock.yaml" if name == "pnpm" else "yarn.lock")
         files.append(lock); _file(lock, root)
         if name == "pnpm":
-            argv = ["corepack", "pnpm", "install", "--frozen-lockfile", "--ignore-scripts", "--ignore-pnpmfile"]
+            argv = ["corepack", "pnpm", "install", "--frozen-lockfile", "--ignore-scripts", "--ignore-pnpmfile", "--prefer-offline"]
         elif int(version.split(".", 1)[0]) == 1:
             argv = ["corepack", "yarn", "install", "--frozen-lockfile", "--ignore-scripts"]
         else:
@@ -143,7 +143,8 @@ def _javascript(root, package):
         elif isinstance(value, str) and value.startswith("file:"):
             _directory(root, str(package.relative_to(root) / value[5:]))
     inspect(manifest); inspect(contents)
-    argv = ["npm", "ci", "--include=dev", "--ignore-scripts", "--no-audit", "--no-fund", "--global=false", "--prefix", str(package)]
+    # --prefer-offline: packages the lockfile pins by integrity come from the worker's shared cache without revalidation.
+    argv = ["npm", "ci", "--include=dev", "--ignore-scripts", "--no-audit", "--no-fund", "--prefer-offline", "--global=false", "--prefix", str(package)]
     return files, argv, package / "node_modules", "npm"
 
 

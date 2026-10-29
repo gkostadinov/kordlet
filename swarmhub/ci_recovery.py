@@ -18,7 +18,7 @@ from .adapters import redact
 from .store import now, uid
 
 LIMIT = 2
-WINDOW = 2 * 60 * 60
+WINDOW = 72 * 60 * 60  # the same wall-clock budget as stage recovery; the two-repair LIMIT bounds the work itself
 UPDATE_LIMIT = 4  # destination updates per original task; parallel tasks move a shared release branch often
 MAX_DIAGNOSTICS = 12000
 
@@ -166,7 +166,7 @@ def run_block_reason(c, run):
     root = root_run(c, run)
     state = c.store.setting("ci_recovery:" + root["id"], {})
     if run.get("status") != "completed" and state.get("attempts") and time.time() - state.get("first_failure_at", time.time()) > WINDOW:
-        return "CI recovery reached its two-hour bound; saved checkpoints require owner review"
+        return "CI recovery reached its 72-hour bound; saved checkpoints require owner review"
     from .board import get_board
     card = get_board(c)._raw(root["card_id"]) if root.get("card_id") else {}
     if card and card.get("run_id") != root["id"]:
@@ -234,7 +234,7 @@ def handle_failure(c, run, job):
     if enabled is not True: reason = reason or "CI auto-fix is disabled; inspect the failed checks or explicitly enable it"
     if c.store.setting("paused", False): reason = reason or "Controller is paused; reconcile the failed PR after admissions resume"
     if state["attempts"] >= LIMIT or time.time() - state["first_failure_at"] > WINDOW:
-        reason = "CI auto-fix reached its two-repair or two-hour limit; inspect the recorded failures"
+        reason = "CI auto-fix reached its two-repair or 72-hour limit; inspect the recorded failures"
     diagnostic = "\n".join(item["text"] for item in failure["diagnostics"])
     actionable = re.search(r"(?i)panicked|assert(?:ion)?|expected\b|FAILED\s+[^\s:]+|error\[[A-Za-z0-9]+\]|Traceback|cannot\s+\w+", diagnostic)
     if not actionable: reason = reason or "CI failed, but no actionable bounded diagnostic was available; inspect GitHub logs"
@@ -503,6 +503,25 @@ def _finalize(c, root, child, state):
     _public(c, root, state, "recovered", summary, child=child, reason="destination_updated" if kind == "destination_update" else "ci_recovered")
     c.store.event("ci_recovery.completed", {"via_run_id": child["id"], "head": source["head"], "target_branch": child["target_branch"],
                   "attempt": state["attempts"]}, root["id"])
+    # The other linked tasks of this lineage (e.g. a repair of a PR whose CI rerun then passed) have nothing left to do.
+    for entry in state.get("entries", []):
+        other = c.store.get("runs", entry.get("run_id") or "")
+        jobs = c.store.all("jobs", other["id"]) if other else []
+        if (not other or other["id"] == child["id"] or other.get("status") in {"completed", "cancelled"}
+                or any(job["status"] == "running" for job in jobs)):
+            continue
+        for job in jobs:
+            if job["status"] in {"queued", "blocked"}:
+                job["status"] = "cancelled"; c.store.put("jobs", job)
+        text = "Superseded: the linked task " + child["id"] + " merged this change into " + child["target_branch"]
+        other.update(status="cancelled", summary=text, updated_at=now(),
+                     ci_recovery={**(other.get("ci_recovery") or {}), "status": "superseded", "summary": text, "requires_owner": False, "updated_at": now()})
+        c.store.put("runs", other)
+        if other.get("card_id"):
+            board = get_board(c); card = board._raw(other["card_id"])
+            if card and card.get("run_id") == other["id"]:
+                card.update(lane="done", requested_lane=None); board._put(card)
+        c.store.event("ci_recovery.superseded", {"run_id": other["id"], "via_run_id": child["id"]}, root["id"])
 
 
 def tick(c):
@@ -511,7 +530,10 @@ def tick(c):
     for root in c.store.all("runs"):
         state = c.store.setting("ci_recovery:" + root["id"])
         if not state or not state.get("active_run_id") or state.get("completed_run_id"): continue
-        child = c.store.get("runs", state["active_run_id"])
+        # Whichever linked task merges first completes the original, not only the newest one.
+        finished = [run for run in (c.store.get("runs", entry.get("run_id") or "") for entry in reversed(state.get("entries", [])))
+                    if run and run.get("status") == "completed"]
+        child = finished[0] if finished else c.store.get("runs", state["active_run_id"])
         if not child: continue
         if child.get("status") == "completed":
             from .task_management import run_block_reason as lifecycle_reason
@@ -538,7 +560,7 @@ def tick(c):
                     reason="ci_repair_cancelled", requires_owner=True)
             continue
         if state.get("attempts") and time.time() - state.get("first_failure_at", time.time()) > WINDOW:
-            _public(c, root, state, "needs_owner", "CI recovery reached its two-hour bound; saved checkpoints remain available", child=child,
+            _public(c, root, state, "needs_owner", "CI recovery reached its 72-hour bound; saved checkpoints remain available", child=child,
                     reason="ci_time_limit", requires_owner=True)
             for job in c.store.all("jobs", child["id"]):
                 if job["status"] == "queued": job.update(status="blocked", ci_paused_queued=True); c.store.put("jobs", job)

@@ -1335,6 +1335,10 @@ class Controller(Management):
                     result["data"] = {"failure": {"category": "integrity", "reason": "ci_source_progress_invalid"}}
             job.update(status="succeeded" if result["ok"] else "failed", result=result,
                        result_hash=result_hash, completed_at=now())
+            if (not result["ok"] and job["stage"] == "implement" and result.get("error") == "timeout"
+                    and result.get("data", {}).get("agent_stopped") is True and not job.get("outcome_reconciled")):
+                # The live worker itself stopped the agent and its process tree; a retry runs in a fresh attempt worktree.
+                job.update(outcome_reconciled=True, outcome_reconciled_by="worker_stopped_agent")
             if job.get("steering"):
                 from .live import settle_steering
                 settle_steering(job)
@@ -2332,6 +2336,10 @@ class Controller(Management):
         # A new lease cannot inherit the previous attempt's completion identity.
         # Otherwise identical failures on that lease look like HTTP replays.
         job.pop("result_hash", None)
+        if prior_result.get("error") == "timeout" and job["stage"] in {"plan", "implement", "review"}:
+            # The fresh attempt starts over, so it gets twice the time that ran out (capped like the project setting).
+            limits = job.get("limits", {})
+            job["limits"] = {**limits, "timeout_s": min(14400, max(30, int(limits.get("timeout_s", 1800))) * 2)}
         if run.get("kind") == "session_history":
             from .session_history import refresh_question_reference
             refresh_question_reference(self, run, job)

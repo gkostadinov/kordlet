@@ -59,6 +59,28 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.finish("a", again, {"ok": True, "summary": 'Reviewed every change.\n\n```json\n{"approved": true, "summary": "Looks right"}\n```'})
         self.assertEqual(self.c.get_run(run["id"])["status"], "completed")
 
+    def test_a_step_the_worker_stopped_for_time_is_retried_with_twice_the_time(self):
+        # On 2026-10-28 a 30-minute Acme UI step ran out of time; the worker had stopped Claude itself,
+        # yet recovery waited for a worker restart that never came and handed the task to the owner.
+        run = self.submit()
+        impl = self.c.claim("a")["job"]
+        self.assertEqual(impl["limits"]["timeout_s"], 1800)
+        timeout = {"ok": False, "error": "timeout", "summary": "The worker stopped Codex after 1802 s because the step ran out of time.",
+                   "data": {"agent_stopped": True}}
+        self.finish("a", impl, deepcopy(timeout), git=False)
+        state = self.c.get_run(run["id"])
+        self.assertEqual(state["recovery"]["status"], "queued", state["recovery"])
+        again = self.c.claim("b")["job"]  # recovery fails over to the other machine
+        self.assertEqual((again["id"], again["attempt"], again["limits"]["timeout_s"]), (impl["id"], 2, 3600))
+        self.assertEqual(self.c.store.get("jobs", impl["id"])["outcome_reconciled_by"], "worker_stopped_agent")
+
+    def test_a_timeout_whose_agent_may_still_run_still_waits_for_reconciliation(self):
+        run = self.submit()
+        impl = self.c.claim("a")["job"]
+        self.finish("a", impl, {"ok": False, "error": "timeout", "summary": "The step ran out of time.", "data": {}}, git=False)
+        self.assertEqual(self.c.get_run(run["id"])["recovery"]["reason_code"], "source_outcome_reconciliation_required")
+        self.assertIsNone(self.c.claim("a")["job"])
+
     def test_a_step_whose_harness_no_online_worker_offers_moves_to_one_that_is_offered(self):
         run = self.submit()
         job = next(j for j in self.c.store.all("jobs", run["id"]) if j["stage"] == "implement")

@@ -126,7 +126,9 @@ print(json.dumps({'type':'result','subtype':'success','session_id':'claude-sessi
         started = time.monotonic()
         outcome = run_process([sys.executable, "-c", "import time; time.sleep(30)"], self.root, timeout_s=0.2)
         self.assertEqual(outcome["error"], "timeout")
+        self.assertIs(outcome["stopped"], True)  # confirmed gone, so a retry needs no reconciliation
         self.assertLess(time.monotonic() - started, 5)
+        self.assertNotIn("stopped", run_process([sys.executable, "-c", "pass"], self.root))
         outcome = run_process([sys.executable, "-c", "import time; time.sleep(30)"], self.root, cancelled=lambda: True)
         self.assertEqual(outcome["error"], "cancelled")
 

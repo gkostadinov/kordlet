@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import test_publication_wait as fixtures
+from swarmhub import ci_recovery
 from swarmhub.board import get_board
 from swarmhub.controller import Controller, Conflict
 from swarmhub.followups import verified_source
@@ -161,9 +162,11 @@ class CIRecoveryTests(unittest.TestCase):
         self.assertEqual((state["attempts"], len(state["entries"])), (2, 2))
         self.assertEqual(self.c.store.get("runs", self.root["id"])["ci_recovery"]["status"], "needs_owner")
 
-    def test_current_two_hour_limit_fences_a_queued_stage(self):
+    def test_current_time_limit_fences_a_queued_stage(self):
         child = self.start(); state = self.c.store.setting("ci_recovery:" + self.root["id"])
-        with patch("swarmhub.controller.time.time", return_value=state["first_failure_at"] + 7201):
+        with patch("swarmhub.controller.time.time", return_value=state["first_failure_at"] + 2 * 3600 + 1):
+            self.assertIsNone(ci_recovery.run_block_reason(self.c, child))  # a slow queue is not a reason to stop
+        with patch("swarmhub.controller.time.time", return_value=state["first_failure_at"] + ci_recovery.WINDOW + 1):
             self.assertIsNone(self.c.claim("worker")["job"])
         self.assertFalse(any(job["status"] == "running" for job in self.c.store.all("jobs", child["id"])))
 

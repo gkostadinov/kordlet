@@ -38,7 +38,7 @@ class DependencyTests(unittest.TestCase):
         command, cwd, options = self.calls[0]
         self.assertEqual(cwd, self.package)
         self.assertEqual(command[:2], ["npm", "ci"])
-        for flag in ("--ignore-scripts", "--include=dev", "--global=false", "--no-audit", "--no-fund"):
+        for flag in ("--ignore-scripts", "--include=dev", "--global=false", "--no-audit", "--no-fund", "--prefer-offline"):
             self.assertIn(flag, command)
         self.assertEqual(command[command.index("--prefix") + 1], str(self.package))
         self.assertEqual(command[command.index("--cache") + 1], str(self.state / "npm-cache"))

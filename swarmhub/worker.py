@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import shutil
 import ssl
 import signal
 import subprocess
@@ -54,6 +55,10 @@ APP_PROJECT_CACHE_S = 600
 # Installed dependencies: never committed, and never "uncommitted work" that keeps a checkout.
 DEPENDENCY_EXCLUDES = (":(exclude,glob)**/node_modules/**", ":(exclude).kordlet-dependencies", ":(exclude,glob)**/.yarn/**", ":(exclude,glob)**/.pnp.*")
 JOB_WORKTREES = "job-worktrees.json"
+# Agent work is kept for inspection; trusted command stages (test, merge, deploy) hold nothing new once reported.
+AGENT_STAGES = frozenset({"plan", "brainstorm", "implement", "review", "answer"})
+# Below this, a fresh checkout and its dependencies would fail with disk_full, so the worker claims nothing.
+CLAIM_FLOOR_BYTES = 5 * 1024 ** 3
 
 
 def repo_identity(url) -> str | None:
@@ -432,6 +437,13 @@ class Worker:
         self._last_worktree_gc = 0.0
         self._owner_retention_s = _retention_seconds(config, "app_worktree_retention_hours")
         self._job_retention_s = _retention_seconds(config, "job_worktree_retention_hours")
+        # Finished worktrees are removed early whenever free space drops below this (other tenants, e.g. a CI runner, need room too).
+        free_gb = config.get("min_free_disk_gb", 40)
+        if isinstance(free_gb, bool) or not isinstance(free_gb, (int, float)) or not 0 <= free_gb <= 100000:
+            raise ConfigError("min_free_disk_gb must be between 0 and 100000")
+        self._min_free_bytes = int(free_gb * 1024 ** 3)
+        self._last_pressure_gc = 0.0
+        self._claim_floor_logged = False
         self.projects = config.get("projects", {})
         managed_options = config.get("managed_projects", {})
         managed_enabled = managed_options is True or isinstance(managed_options, dict) and managed_options.get("enabled") is True
@@ -895,7 +907,7 @@ class Worker:
     def _is_owner_worktree(self, path: Path) -> bool:
         return str(Path(path).resolve()) in self._owner_registry()
 
-    def _gc_job_worktrees(self, now=None):
+    def _gc_job_worktrees(self, now=None, *, pressure=False):
         """Remove this worker's own finished job worktrees after the retention window.
 
         Only <worktrees>/<project>/<run>/<job>-attempt-N checkouts still on this
@@ -903,18 +915,31 @@ class Worker:
         the job's commits remain in the enrolled repository. A checkout with
         uncommitted changes (an interrupted, cancelled or failed job) is kept for
         inspection. Checkouts made before this registry count from their creation.
+        Trusted command stages have no retention window; under disk pressure every
+        finished checkout is due, oldest first, until free space is back above the floor.
         """
         now = time.time() if now is None else now
         registry = self._registry(JOB_WORKTREES)
         for text in registry:
             if not Path(text).exists():
                 self._forget_worktree(JOB_WORKTREES, text)
-        for path in sorted(self.worktrees.glob("*/*/*-attempt-*")):
+        def entry_of(path):
+            entry = registry.get(str(path))
+            return entry if isinstance(entry, dict) else {}
+        paths = sorted(self.worktrees.glob("*/*/*-attempt-*"))
+        if pressure:
+            # Unfinished checkouts may belong to a running job.
+            paths = sorted((path for path in paths if isinstance(entry_of(path).get("finished_at"), (int, float))),
+                           key=lambda path: entry_of(path)["finished_at"])
+        for path in paths:
+            if pressure and self._free_bytes() >= self._min_free_bytes:
+                break
             text, marker = str(path), path / ".git"
-            entry = registry.get(text) if isinstance(registry.get(text), dict) else {}
+            entry = entry_of(path)
             if entry.get("retained") or path.is_symlink() or marker.is_symlink() or not marker.is_file():
                 continue
-            if not _retention_due(entry, self._job_retention_s, now, created=marker.stat().st_mtime):
+            retention = 0 if pressure or entry.get("stage") not in (None, *AGENT_STAGES) else self._job_retention_s
+            if not _retention_due(entry, retention, now, created=marker.stat().st_mtime):
                 continue
             head = self._git(path, "symbolic-ref", "--quiet", "--short", "HEAD", timeout=20, check=False).stdout.strip()
             status = self._git(path, "status", "--porcelain", "--", ".", *DEPENDENCY_EXCLUDES, timeout=120, check=False)
@@ -923,16 +948,43 @@ class Worker:
                 self._record_worktree(JOB_WORKTREES, path, retained=True)
                 continue
             common = self._git(path, "rev-parse", "--path-format=absolute", "--git-common-dir", timeout=20, check=False).stdout.strip()
+            resolved = str(path.resolve())
             # --force only drops the installed dependencies excluded above.
             if not common or self._git(Path(common), "worktree", "remove", "--force", text, timeout=300, check=False).returncode:
                 LOG.warning("Job worktree removal deferred; it will be retried")
                 continue
             self._forget_worktree(JOB_WORKTREES, text)
+            # The dependency installer's per-checkout digest record (dependencies.prepare).
+            (self.state / "dependency-cache" / (hashlib.sha256(resolved.encode()).hexdigest() + ".json")).unlink(missing_ok=True)
             for parent in (path.parent, path.parent.parent):
                 try:
                     parent.rmdir()
                 except OSError:
                     break
+
+    def _free_bytes(self) -> int:
+        try:
+            return shutil.disk_usage(self.worktrees if self.worktrees.exists() else self.state).free
+        except OSError:
+            return self._min_free_bytes  # unknown: nothing is removed early and claiming continues
+
+    def _relieve_disk_pressure(self) -> bool:
+        """Before claiming: remove finished checkouts when space is low; False while another one would not fit."""
+        free = self._free_bytes()
+        if free < self._min_free_bytes and time.monotonic() - self._last_pressure_gc > 60:
+            self._last_pressure_gc = time.monotonic()
+            try:
+                self._gc_job_worktrees(pressure=True)
+            except (OSError, WorkerError):
+                LOG.warning("Worktree cleanup deferred")
+            free = self._free_bytes()
+        if free < CLAIM_FLOOR_BYTES:
+            if not self._claim_floor_logged:
+                LOG.warning("Only %.1f GB of disk is free; claiming no work until space is freed", free / 1024 ** 3)
+                self._claim_floor_logged = True
+            return False
+        self._claim_floor_logged = False
+        return True
 
     def _gc_owner_worktrees(self, now=None):
         """Remove finished Kordlet worktrees from owners' checkouts after the retention window.
@@ -1027,7 +1079,7 @@ class Worker:
             path = self._owner_worktree(job, owner, root, base)
         else:
             branch = "codex/swarm-" + self.id + "-" + self._attempt_name(job)
-            self._record_worktree(JOB_WORKTREES, path, job_id=job["id"], created_at=time.time(), finished_at=None)
+            self._record_worktree(JOB_WORKTREES, path, job_id=job["id"], stage=job.get("stage"), created_at=time.time(), finished_at=None)
             self._git(root, "worktree", "add", "-b", branch, str(path), base)
         bundles = workspace.get("bundles", [])
         if not isinstance(bundles, list) or len(bundles) > 24:
@@ -1939,13 +1991,15 @@ class Worker:
             try:
                 with self._owner_guard:
                     registry = self._registry(name)
-                    changed = False
+                    changed, immediate = False, retention_s == 0
                     for entry in registry.values():
                         if isinstance(entry, dict) and entry.get("job_id") == job_id and entry.get("finished_at") is None:
                             entry["finished_at"], changed = time.time(), True
+                            # A merge poll every two minutes would otherwise keep one full checkout per poll.
+                            immediate = immediate or name == JOB_WORKTREES and entry.get("stage") not in (None, *AGENT_STAGES)
                     if changed:
                         _atomic_json(self.state / name, registry)
-                if changed and retention_s == 0:
+                if changed and immediate:
                     collect()
             except (OSError, WorkerError):
                 LOG.warning("Worktree bookkeeping deferred")
@@ -2238,7 +2292,7 @@ class Worker:
                     try:
                         handed = self._handoff.get_nowait()
                     except queue.Empty:
-                        handed = self._request(self._api("claim"), {}).get("job")
+                        handed = self._request(self._api("claim"), {}).get("job") if self._relieve_disk_pressure() else None
                     if handed:
                         self._run_job(handed)
                     if once:

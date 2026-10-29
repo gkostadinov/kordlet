@@ -119,6 +119,45 @@ class JobWorktreeRetentionTests(unittest.TestCase):
         for value in (-1, 9000, True, "72"):
             with self.assertRaises(ConfigError):
                 Worker({**self.settings, "job_worktree_retention_hours": value})
+        for value in (-1, True, "40"):
+            with self.assertRaises(ConfigError):
+                Worker({**self.settings, "min_free_disk_gb": value})
+
+    def test_command_stage_checkouts_are_removed_when_the_job_ends(self):
+        # On 2026-10-28 merge polls every two minutes kept one 836 MB checkout each until the disk filled.
+        path = self.run_plan()
+        self.assertEqual(self.registry()[str(path)]["stage"], "plan")
+        self.assertTrue(path.exists())  # agent work keeps its retention window
+        entries = self.registry(); entries[str(path)].update(stage="merge", finished_at=None)
+        (self.worker.state / "job-worktrees.json").write_text(json.dumps(entries))
+        self.worker._finish_worktrees("job-plan")
+        self.assertFalse(path.exists())
+        self.assertEqual(self.registry(), {})
+
+    def test_disk_pressure_removes_the_oldest_finished_checkouts_first(self):
+        old, dirty, new = self.run_plan("job-old"), self.run_plan("job-dirty"), self.run_plan("job-new")
+        (dirty / "app.txt").write_text("unsaved agent change\n")
+        entries = self.registry()
+        for path, age in ((old, 30), (dirty, 20), (new, 10)):
+            entries[str(path)]["finished_at"] = time.time() - age * HOUR
+        (self.worker.state / "job-worktrees.json").write_text(json.dumps(entries))
+        record = self.worker.state / "dependency-cache" / (__import__("hashlib").sha256(str(old.resolve()).encode()).hexdigest() + ".json")
+        record.parent.mkdir(exist_ok=True); record.write_text("{}")
+        low, enough = self.worker._min_free_bytes - 1, self.worker._min_free_bytes
+        # Space returns once two checkouts are gone; the dirty one is skipped, never removed.
+        free = lambda: low if sum(path.exists() for path in (old, new)) == 2 else enough
+        with patch.object(self.worker, "_free_bytes", side_effect=free):
+            self.assertTrue(self.worker._relieve_disk_pressure())
+        self.assertFalse(old.exists())
+        self.assertFalse(record.exists())  # the dependency installer's record goes with its checkout
+        self.assertTrue(dirty.exists())
+        self.assertTrue(new.exists())  # free space was back above the floor
+
+    def test_no_work_is_claimed_while_another_checkout_would_not_fit(self):
+        with patch.object(self.worker, "_free_bytes", return_value=1024 ** 3):
+            self.assertFalse(self.worker._relieve_disk_pressure())
+        with patch.object(self.worker, "_free_bytes", return_value=100 * 1024 ** 3):
+            self.assertTrue(self.worker._relieve_disk_pressure())
 
 
 if __name__ == "__main__":

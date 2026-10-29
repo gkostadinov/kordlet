@@ -584,6 +584,7 @@ def run_process(argv: list[str], cwd: Path, *, stdin: str = "", timeout_s: float
     total = 0
     skipped = 0
     reason = None
+    stopped = False
     completed_at = None
     descendants = {}
     try:
@@ -633,6 +634,7 @@ def run_process(argv: list[str], cwd: Path, *, stdin: str = "", timeout_s: float
                     descendants.update(_descendants(process.pid, _posix_processes()))
                 prior_exit = process.poll()
             clean = _stop_process(process, descendants)
+            stopped = clean
             if reason == "completed_cleanup" and not clean:
                 reason = "completed_cleanup_failed"
             elif reason == "completed_cleanup" and prior_exit not in (None, 0):
@@ -650,6 +652,8 @@ def run_process(argv: list[str], cwd: Path, *, stdin: str = "", timeout_s: float
                "duration_s": round(time.monotonic() - start, 3), "output_bytes": total}
     if skipped:
         outcome["skipped_lines"] = skipped
+    if reason and stopped is True and process.poll() is not None:
+        outcome["stopped"] = True  # the child and every identity-checked descendant were confirmed gone
     return outcome
 
 
@@ -1834,6 +1838,8 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
             why = (f"its session streamed more than {HARNESS_STREAM_BYTES // (1024 * 1024)} MB of output" if outcome["error"] == "output_limit"
                    else "the step ran out of time")
             result["data"]["output_bytes"] = outcome.get("output_bytes", 0)
+            if outcome.get("stopped") is True:
+                result["data"]["agent_stopped"] = True  # nothing of this attempt is still running; a retry needs no reconciliation
             result["summary"] = (f"The worker stopped {name} after {round(time.monotonic() - started)} s because {why}."
                                  + (" Its last message: " + summary if final else ""))[:MAX_SUMMARY_CHARS]
         detail = diagnostic or stderr_diagnostic

@@ -55,6 +55,34 @@ class DestinationUpdateTests(unittest.TestCase):
         self.assertIn("brought up to date with release", root["summary"])
         self.assertEqual(self.board.card(root["card_id"])["lane"], "done")
 
+    def test_an_earlier_linked_task_that_merges_after_a_ci_rerun_completes_the_original(self):
+        # On 2026-10-28 the update's PR failed CI only because the runner's disk was full; its CI repair found nothing to change.
+        self.ci.complete(self.merge, self.moved(self.merge))
+        update = self.c.store.get("runs", self.state()["active_run_id"])
+        merge = self.ci.drive_to_merge(update)
+        failure = self.ci.failure(merge, "e" * 40, 21)
+        self.ci.complete(merge, failure)
+        repair = self.c.store.get("runs", self.state()["active_run_id"])
+        self.assertNotEqual(repair["id"], update["id"])
+        from swarmhub.publication import reconcile
+        row = {"number": 21, "html_url": "https://github.com/owner/repo/pull/21", "state": "open", "merged": False, "draft": False,
+               "head": {"sha": "f" * 40, "ref": "codex/kordlet/" + update["id"], "repo": {"full_name": "owner/repo"}},
+               "base": {"ref": "release", "repo": {"full_name": "owner/repo"}}}
+        with patch("swarmhub.github_api.GitHubAPI._read", side_effect=lambda path: row if path == "/pulls/21" else {"name": "release", "commit": {"sha": "e" * 40}}):
+            reconcile(self.c, update["id"], {"job_id": merge["id"], "pr_number": 21, "idempotency_key": "ci-rerun-passed"})
+        resumed = self.c.claim("worker")["job"]
+        self.assertEqual(resumed["id"], merge["id"])
+        self.ci.complete(resumed, self.ci.merge_success(resumed, 21))
+        self.c.tick()
+        root = self.c.store.get("runs", self.root["id"])
+        self.assertEqual((root["status"], root["completion"]["via_run_id"]), ("completed", update["id"]))
+        self.assertEqual(self.board.card(self.root["card_id"])["lane"], "done")
+        closed = self.c.store.get("runs", repair["id"])
+        self.assertEqual((closed["status"], closed["ci_recovery"]["status"]), ("cancelled", "superseded"))
+        self.assertFalse(any(job["status"] in {"queued", "running"} for job in self.c.store.all("jobs", repair["id"])))
+        self.assertEqual(self.board.card(repair["card_id"])["lane"], "done")
+        self.assertIsNone(self.c.claim("worker")["job"])
+
     def test_unverified_or_unmoved_receipts_never_start_work(self):
         for change in ({"verified_via": "model"}, {"target_head": self.root["base_commit"]}, {"target_branch": "main"}, {"observed_at": 1}):
             with self.subTest(change=change):

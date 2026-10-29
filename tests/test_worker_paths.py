@@ -67,7 +67,7 @@ class WorkerPathTests(unittest.TestCase):
             result = worker.execute(self.job())
         self.assertTrue(result["ok"], result)
         self.assertTrue(self.marker.is_file())
-        self.assertTrue((self.worktrees / "demo/run-test/job-test-attempt-1/value.txt").is_file())
+        self.assertFalse((self.worktrees / "demo/run-test/job-test-attempt-1").exists())  # a reported test stage keeps no checkout
         self.assertFalse((worker.state / "worktrees").exists())
         self.assertTrue(worker.receipts.is_relative_to(worker.state))
         self.assertTrue((worker.state / "evidence").is_dir())
