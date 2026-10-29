@@ -291,6 +291,9 @@ class ControllerRecoveryTests(unittest.TestCase):
         test = self.c.claim("a")["job"]
         self.finish("a", test, {"ok": False, "summary": "Runtime missing", "data": {"failure": {"category": "dependency", "reason": "dependency_tool_missing"}}}, git=False)
         self.assertEqual(self.c.get_run(run["id"])["recovery"]["reason_code"], "cost_budget_exhausted")
+        # The card names the limit, not a retry budget (2026-10-29 the Structure card said "used up its retry budget").
+        from swarmhub.attention import _recovery_text
+        self.assertIn("about $26.00 of its $25 cost limit", _recovery_text(self.c.store.get("runs", run["id"])))
 
     def test_missing_recovery_target_never_returns_to_known_bad_quota_pair_and_wait_is_finite(self):
         run = self.submit(); job = self.c.claim("a")["job"]; self.quota("a", job)

@@ -619,7 +619,8 @@ class BoardManager:
         if harness not in project.get("allowed_harnesses", ["codex", "claude"]):
             harness = card["assignee"]["harness"]
         job = self.c._job(run, "review", "Independently review the exact tested card snapshot, original task, repository rules and test evidence. "
-            "Do not modify files or merge. Return ONLY JSON {\"approved\":boolean,\"summary\":string}.\nTask:\n" + run["idea"], harness=harness, depends_on=[run["tested_job_id"]])
+            "Do not modify files or merge. Return ONLY JSON {\"approved\":boolean,\"summary\":string}. " + self.c._review_brief(run)
+            + "\nTask:\n" + run["idea"], harness=harness, depends_on=[run["tested_job_id"]])
         self._assign(job, card, review=True)
         self._state(run, "reviewing", "Independent review of the tested card snapshot", "review")
 

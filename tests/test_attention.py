@@ -160,6 +160,8 @@ class AttentionTests(unittest.TestCase):
         test = self.c.claim("w")["job"]
         self.complete(test, True, "passed", commands=[{"argv": ["true"], "returncode": 0}])
         review = self.c.claim("w")["job"]
+        self.assertIn("[P2]/[P3] findings (rare edge cases", review["prompt"])  # what blocks approval is stated
+        self.assertNotIn("Earlier reviews", review["prompt"])
         self.complete(review, True, json.dumps({"approved": False, "summary": "Reviewed exact tested head " + "a" * 40 + ". The export ignores filters."}))
         attention = self.board.card(card["id"])["attention"]
         self.assertIn("The export ignores filters.", attention["explanation"])
@@ -167,6 +169,12 @@ class AttentionTests(unittest.TestCase):
         repair = next(a for a in attention["actions"] if a["id"] == "repair")
         self.assertEqual(repair["path"], "/api/v1/runs/" + review["run_id"] + "/repair")
         self.assertEqual(repair["input"]["name"], "instructions")
+        # Running the same review again would only repeat its findings (2026-10-29 the card suggested exactly that).
+        self.assertEqual([a["id"] for a in attention["actions"] if a.get("primary")], ["repair"])
+        run = self.c.store.get("runs", review["run_id"]); run["cycle"] = 1; self.c.store.put("runs", run)
+        brief = self.c._review_brief(run)
+        self.assertIn("This is repair round 1", brief)
+        self.assertIn("- Round 1: Reviewed exact tested head " + "a" * 40 + ". The export ignores filters.", brief)
 
     def test_brainstorm_states_point_at_the_next_step(self):
         draft = self.m.create({"project": "demo", "idea": "Custom metrics", "idempotency_key": "d"})

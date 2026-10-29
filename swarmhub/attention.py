@@ -106,7 +106,12 @@ def _recovery_text(run):
     code = recovery.get("reason_code") or ""
     if code == "elapsed_budget_exhausted":
         return "Automatic recovery ran out of its time budget, so it stopped retrying."
-    if code in {"cost_budget_exhausted", "infrastructure_budget_exhausted"}:
+    if code == "cost_budget_exhausted":
+        spent, limit = recovery.get("observed_cost_usd"), recovery.get("cost_limit_usd")
+        amount = f"about ${spent:.2f} of its ${limit:g} cost limit" if isinstance(spent, (int, float)) and isinstance(limit, (int, float)) \
+            else "its cost limit"
+        return f"This task's agents have used {amount} (the providers' own cost estimates), so automatic recovery stopped."
+    if code == "infrastructure_budget_exhausted":
         return "Automatic recovery used up its retry budget, so it stopped."
     if code == "publication_reconciliation_required":
         return "A merge or deploy was attempted, so Kordlet won't retry automatically. Check GitHub or the environment first."
@@ -234,20 +239,22 @@ def for_card(c, card, run) -> dict | None:
     if moved:
         actions.append({"id": "update-destination", "label": "Bring up to date and merge", "primary": True, "method": "POST",
                         "path": f"/api/v1/runs/{run['id']}/update-destination", "body": {"job_id": moved_job["id"]}})
+    # Findings need a fix, not the same check again, so fixing them is the suggested step.
+    repairable = bool(failed and failed.get("stage") in {"test", "review"} and failed.get("status") in {"failed", "blocked"}
+                      and failed.get("attempt", 0) >= 1 and cause(failed)["kind"] == "findings" and failed.get("cycle", 0) == run.get("cycle", 0)
+                      and not any(j["status"] in {"running", "queued"} and j["stage"] != "answer" for j in jobs))
+    if repairable:
+        actions.append({"id": "repair", "label": "Fix the " + ("review findings" if failed["stage"] == "review" else "failing tests"),
+                        "primary": not actions, "method": "POST", "path": f"/api/v1/runs/{run['id']}/repair", "body": {"job_id": failed["id"]},
+                        "input": {"name": "instructions", "label": "Anything the agent should know? (optional)", "multiline": True}})
     if advice.get("available"):
         count = len(advice.get("job_ids") or [advice["job_id"]])
         label = (f"Retry {count} stopped steps" if count > 1 else "Retry this step" if progress["total"] > 1
                  else "Retry " + STAGE.get(advice.get("stage"), "stage").lower())
         actions.append({"id": "retry", "label": label,
-                        "primary": True, "method": "POST", "path": f"/api/v1/runs/{run['id']}/retry", "body": {"job_id": advice["job_id"]}})
+                        "primary": not repairable and not moved, "method": "POST", "path": f"/api/v1/runs/{run['id']}/retry", "body": {"job_id": advice["job_id"]}})
     if "disk" in kinds or kinds & {"authentication", "model", "runtime", "sandbox"}:
         actions.append({"id": "open-machines", "label": "Check machines", "client": "open-machines"})
-    if failed and failed.get("stage") in {"test", "review"} and failed.get("status") in {"failed", "blocked"} and failed.get("attempt", 0) >= 1 \
-            and cause(failed)["kind"] == "findings" \
-            and failed.get("cycle", 0) == run.get("cycle", 0) and not any(j["status"] in {"running", "queued"} and j["stage"] != "answer" for j in jobs):
-        actions.append({"id": "repair", "label": "Fix the " + ("review findings" if failed["stage"] == "review" else "failing tests"),
-                        "primary": not actions, "method": "POST", "path": f"/api/v1/runs/{run['id']}/repair", "body": {"job_id": failed["id"]},
-                        "input": {"name": "instructions", "label": "Anything the agent should know? (optional)", "multiline": True}})
     has_primary = any(a.get("primary") for a in actions)
     actions.append({"id": "open-agents", "label": "See what the agent did", "client": "open-agents", "primary": not has_primary})
     # Starting over discards finished steps, so it is never the suggested next step.
