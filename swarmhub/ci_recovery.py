@@ -193,6 +193,10 @@ def _public(c, root, state, status, summary, *, child=None, reason="ci_failed", 
     if child and child["id"] != root["id"]:
         current_child = c.store.get("runs", child["id"]) or child
         current_child["ci_recovery"] = value; c.store.put("runs", current_child)
+        # The stopped linked task this one carries forward (e.g. a CI repair whose destination moved) shows the same progress.
+        source = c.store.get("runs", current_child.get("continuation", {}).get("source_run_id") or "")
+        if source and source["id"] not in {root["id"], child["id"]} and source.get("status") in {"blocked", "failed"}:
+            source["ci_recovery"] = value; c.store.put("runs", source)
     return value
 
 

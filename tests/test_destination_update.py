@@ -104,6 +104,20 @@ class DestinationUpdateTests(unittest.TestCase):
                 if merged:
                     self.assertEqual(self.c.store.get("jobs", self.merge["id"])["result"]["data"]["merge"]["method"], "direct_push")
 
+    def test_a_repair_carried_forward_by_a_newer_update_shows_that_update_as_moving(self):
+        self.ci.complete(self.merge, self.moved(self.merge))
+        update = self.c.store.get("runs", self.state()["active_run_id"])
+        merge = self.ci.drive_to_merge(update)
+        self.ci.complete(merge, self.ci.failure(merge, "e" * 40, 21))
+        repair = self.c.store.get("runs", self.state()["active_run_id"])
+        merge = self.ci.drive_to_merge(repair, "1" * 40)
+        self.ci.complete(merge, self.moved(merge, "2" * 40))
+        newest = self.c.store.get("runs", self.state()["active_run_id"])
+        self.assertNotIn(newest["id"], {update["id"], repair["id"]})
+        self.c.tick()
+        attention = self.board.card(repair["card_id"])["attention"]
+        self.assertEqual((attention["level"], attention["title"]), ("info", "Bringing the change up to date"))
+
     def test_unverified_or_unmoved_receipts_never_start_work(self):
         for change in ({"verified_via": "model"}, {"target_head": self.root["base_commit"]}, {"target_branch": "main"}, {"observed_at": 1}):
             with self.subTest(change=change):
