@@ -152,6 +152,52 @@ class WorkerTests(unittest.TestCase):
         result = worker.execute(self.job("job-conflict", "test", [one["bundle"], two["bundle"]]))
         self.assertFalse(result["ok"])
         self.assertIn("merge conflict", result["summary"])
+        self.assertEqual(result["data"]["failure"]["reason"], "dependency_merge_conflict")
+
+    def test_an_implementation_step_resolves_conflicting_inputs_and_keeps_every_step(self):
+        # 2026-10-29: two parallel Acme steps both edited DESIGN_SYSTEM.md; the step that combines them resolves it.
+        worker = self.worker()
+        one = self.implement(worker, self.job("job-one"), "same.txt", "one")
+        two = self.implement(worker, self.job("job-two"), "same.txt", "two")
+        three = self.implement(worker, self.job("job-three"), "other.txt", "three")
+        prompts = []
+        def combine(*args, **kwargs):
+            prompts.append(args[2]); cwd = args[3]
+            self.assertIn("<<<<<<< ", (cwd / "same.txt").read_text())
+            (cwd / "same.txt").write_text("one and two")
+            self.git(cwd, "add", "same.txt"); self.git(cwd, "commit", "--no-edit")
+            self.git(cwd, "merge", "--no-edit", three["head"])
+            return {"ok": True, "summary": "Combined", "data": {}}
+        with patch("swarmhub.worker.run_harness", side_effect=combine):
+            result = worker.execute(self.job("job-combine", "implement", [one["bundle"], two["bundle"], three["bundle"]]))
+        self.assertTrue(result["ok"], result)
+        self.assertIn('Git conflicts in: ["same.txt"]', prompts[0])
+        self.assertIn(three["head"], prompts[0])
+        head = result["data"]["git"]["head"]
+        for change in (one, two, three):
+            self.git(self.repo, "merge-base", "--is-ancestor", change["head"], head)
+        self.assertEqual(self.git(self.repo, "show", head + ":same.txt"), "one and two")
+
+    def test_conflict_markers_left_by_the_agent_fail_the_step_for_another_attempt(self):
+        worker = self.worker()
+        one = self.implement(worker, self.job("job-one"), "same.txt", "one")
+        two = self.implement(worker, self.job("job-two"), "same.txt", "two")
+        def unresolved(*args, **kwargs):
+            (args[3] / "notes.txt").write_text("did something else")
+            return {"ok": True, "summary": "Done", "data": {}}
+        with patch("swarmhub.worker.run_harness", side_effect=unresolved):
+            result = worker.execute(self.job("job-combine", "implement", [one["bundle"], two["bundle"]]))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["data"]["failure"], {"category": "code", "reason": "dependency_merge_conflict", "repair_code": False})
+        self.assertIn("same.txt", result["summary"])
+        def resolved_without_commit(*args, **kwargs):
+            (args[3] / "same.txt").write_text("one and two")
+            return {"ok": True, "summary": "Done", "data": {}}
+        with patch("swarmhub.worker.run_harness", side_effect=resolved_without_commit):
+            result = worker.execute(self.job("job-combine-2", "implement", [one["bundle"], two["bundle"]]))
+        self.assertTrue(result["ok"], result)
+        parents = self.git(self.repo, "rev-list", "--parents", "-n", "1", result["data"]["git"]["head"]).split()
+        self.assertEqual(set(parents[1:]), {one["head"], two["head"]})
 
     def test_controller_cannot_supply_new_shell_commands(self):
         worker = self.worker()

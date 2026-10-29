@@ -86,6 +86,10 @@ def classify_failure(job):
         category, reason = "success", "stage_succeeded"
     elif reason in {"cancelled", "dependency_cancelled"}:
         category, reason = "cancelled", "operator_cancelled"
+    elif stage in {"implement", "test"} and (reason == "dependency_merge_conflict"
+            or str(result.get("summary", "")).startswith("Dependency merge conflict")):
+        # Parallel steps changed the same lines. Workers before 2026-10-29 reported this as authority_required.
+        category, reason = "code", "dependency_merge_conflict"
     elif stage in {"merge", "deploy"}:
         category, reason = "authority", "publication_reconciliation_required"
     elif reason in _INTEGRITY or category == "integrity" or str(result.get("summary", "")).startswith("Invalid worker evidence:"):
@@ -331,10 +335,15 @@ def decide_recovery(run, job, *, now, history=(), candidates=(), checkpoints=(),
         else:
             if counts["code"] >= limits["max_code_repairs"]:
                 return finish("stop", "code_repair_budget_exhausted")
-            checkpoint = _checkpoint(run, job, checkpoints, head)
-            if checkpoint is None:
-                return finish("stop", "verified_exact_checkpoint_required")
-            action, budget, stage = "repair", "code", "implement"
+            if classification["reason"] == "dependency_merge_conflict":
+                # No combined source exists yet: Test gets a new step that merges the steps and resolves the
+                # conflict; an implementation step that left it unresolved runs again.
+                action, budget, stage, checkpoint = "repair" if job["stage"] == "test" else "retry", "code", "implement", None
+            else:
+                checkpoint = _checkpoint(run, job, checkpoints, head)
+                if checkpoint is None:
+                    return finish("stop", "verified_exact_checkpoint_required")
+                action, budget, stage = "repair", "code", "implement"
     else:
         if counts["infrastructure"] >= limits["max_infrastructure_retries"]:
             return finish("stop", "infrastructure_budget_exhausted")

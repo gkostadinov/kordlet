@@ -91,6 +91,20 @@ class RecoveryTests(unittest.TestCase):
         self.run["cycle"] = self.job["cycle"] = self.point["cycle"] = 6
         self.assertEqual(self.decide()["reason"], "code_repair_budget_exhausted")
 
+    def test_parallel_steps_that_conflict_get_a_combining_step_not_an_owner_stop(self):
+        # 2026-10-29: two parallel Acme steps both edited DESIGN_SYSTEM.md and Test stopped for the owner.
+        self.job.update(stage="test", result={"ok": False, "error": "authority_required",
+            "summary": "Dependency merge conflict; requires repair: apps/desktop/DESIGN_SYSTEM.md",
+            "data": {"failure": {"category": "configuration", "reason": "authority_required", "repair_code": False}}})
+        self.assertEqual(classify_failure(self.job)["reason"], "dependency_merge_conflict")
+        decision = self.decide(checkpoints=[])
+        self.assertEqual((decision["action"], decision["budget"], decision["target"]["stage"]), ("repair", "code", "implement"))
+        self.assertNotIn("checkpoint", decision)
+        self.job.update(stage="implement", result={"ok": False, "error": "dependency_merge_conflict",
+            "summary": "Dependency merge conflict; requires repair: conflict markers remain in a.txt",
+            "data": {"failure": {"category": "code", "reason": "dependency_merge_conflict"}}})
+        self.assertIn(self.decide(checkpoints=[])["action"], {"retry", "failover"})
+
     def test_deferred_wait_is_reconsidered_without_consuming_budget(self):
         self.infrastructure()
         wait = self.decide(candidates=[])

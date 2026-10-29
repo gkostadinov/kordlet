@@ -376,6 +376,44 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.assertEqual(self.c.claim("a")["job"]["stage"], "test")
         self.assertEqual(self.c.get_run(run["id"])["cycle"], 0)
 
+    def test_parallel_steps_that_conflict_are_combined_by_a_new_step_and_tested_again(self):
+        # 2026-10-29: two parallel steps both edited DESIGN_SYSTEM.md and the card stopped for the owner at Test.
+        import base64
+        def git_for(worker, job, head):
+            metadata = self.c.upload_artifact(worker, {"job_id": job["id"], "lease_token": job["lease_token"],
+                "name": job["id"] + ".bundle", "data": base64.b64encode(("source " + head).encode()).decode()})
+            return {"base_commit": "a" * 40, "head": head * 40, "bundle": {
+                "id": metadata["id"], "sha256": metadata["sha256"], "base_commit": "a" * 40, "head": head * 40}}
+        run = self.c.submit({"project": "demo", "idea": "Add the attribute browser", "base_commit": "a" * 40,
+            "idempotency_key": "parallel-conflict", "external_plan": {"summary": "Three steps", "tasks": [
+                {"id": "model", "title": "Model", "prompt": "Build the model", "harness": "codex", "depends_on": []},
+                {"id": "layout", "title": "Layout", "prompt": "Use it in layout", "harness": "codex", "depends_on": ["model"]},
+                {"id": "project", "title": "Project", "prompt": "Use it in project", "harness": "codex", "depends_on": ["model"]}]}})
+        first = self.c.claim("a")["job"]
+        self.finish("a", first, {"ok": True, "summary": "Model built", "data": {"git": git_for("a", first, "b")}})
+        leaves = {}
+        for head in ("c", "d"):
+            job = self.c.claim("a")["job"]
+            self.finish("a", job, {"ok": True, "summary": job["title"] + " done", "data": {"git": git_for("a", job, head)}})
+            leaves[job["id"]] = job
+        test = self.c.claim("a")["job"]
+        self.assertEqual(test["stage"], "test")
+        self.finish("a", test, {"ok": False, "error": "authority_required",
+            "summary": "Dependency merge conflict; requires repair: apps/desktop/DESIGN_SYSTEM.md",
+            "data": {"failure": {"category": "configuration", "reason": "authority_required", "repair_code": False}}}, git=False)
+        state = self.c.get_run(run["id"])
+        self.assertEqual(state["recovery"]["status"], "queued")
+        self.assertFalse(state["recovery"]["requires_owner"])
+        self.assertIn("Parallel steps changed the same lines; combining them", state["recovery"]["summary"])
+        combine = self.c.claim("a")["job"]
+        self.assertEqual((combine["stage"], combine["title"], combine["cycle"]), ("implement", "Combine parallel changes", 1))
+        self.assertEqual([bundle["head"] for bundle in combine["workspace"]["bundles"]], ["c" * 40, "d" * 40])
+        self.assertIn("Layout done", combine["prompt"]); self.assertIn("Project done", combine["prompt"])
+        self.finish("a", combine, {"ok": True, "summary": "Combined", "data": {"git": git_for("a", combine, "e")}})
+        retest = self.c.claim("a")["job"]
+        self.assertEqual((retest["stage"], retest["cycle"]), ("test", 1))
+        self.assertEqual([bundle["head"] for bundle in retest["workspace"]["bundles"]], ["e" * 40])
+
     def test_waiting_answer_recovery_never_backfills_failure_and_final_reply_is_single(self):
         run = self.submit()
         saved = self.c.store.get("runs", run["id"]); saved["status"] = "completed"

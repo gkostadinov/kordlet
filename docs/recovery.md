@@ -44,6 +44,13 @@ exact source head. A review repair uses the successful test checkpoint. Source
 changes invalidate earlier verification: tests and independent review run again.
 The controller never substitutes a screenshot for a successful trusted check.
 
+Parallel steps that changed the same lines have no combined source yet. When
+Test cannot merge them, recovery queues a "Combine parallel changes" step that
+counts as a code repair: its worker merges the steps, leaves the conflicts for
+the agent to resolve, and records a merge commit that contains every step. A
+step whose own inputs conflict resolves them the same way. Conflict markers left
+behind, or a result missing a step, fail the step and it runs again.
+
 Only a failed artifact read with a normalized temporary transport error can
 retry automatically. Identity, checksum, signature and source mismatches remain
 integrity failures. Their evidence is not accepted or silently regenerated.

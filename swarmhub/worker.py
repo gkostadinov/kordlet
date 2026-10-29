@@ -1093,6 +1093,9 @@ class Worker:
         if not isinstance(bundles, list) or len(bundles) > 24:
             raise WorkerError("Invalid workspace bundles", reason="artifact_invalid", category="integrity")
         imported = set()
+        # Parallel steps can change the same lines. An implementation step resolves
+        # that merge itself; any later inputs are merged by its agent afterwards.
+        resolution = job["merge_resolution"] = None
         for metadata in bundles:
             if not isinstance(metadata, dict):
                 raise WorkerError("Invalid dependency bundle", reason="artifact_invalid", category="integrity")
@@ -1131,16 +1134,48 @@ class Worker:
             self._git(path, "fetch", "--no-tags", str(bundle_path), head)
             if self._git(path, "merge-base", "--is-ancestor", base, head, check=False).returncode:
                 raise WorkerError("Dependency head does not descend from run base", reason="source_mismatch", category="integrity")
+            if resolution is not None:
+                resolution["remaining"].append(head)
+                imported.add(head)
+                continue
             merged = self._git(path, "merge", "--no-edit", head, check=False)
             if merged.returncode:
                 conflicts = self._git(path, "diff", "--name-only", "--diff-filter=U", check=False).stdout.strip()
+                if job.get("stage") == "implement" and conflicts and not workspace.get("expected_commit"):
+                    resolution = job["merge_resolution"] = {"head": head, "conflicts": conflicts.splitlines()[:100], "remaining": []}
+                    imported.add(head)
+                    continue
                 self._git(path, "merge", "--abort", check=False)
-                raise WorkerError("Dependency merge conflict; requires repair: " + redact(conflicts, (self.token,))[:1000])
+                raise WorkerError("Dependency merge conflict; requires repair: " + redact(conflicts, (self.token,))[:1000],
+                                  reason="dependency_merge_conflict", category="code")
             imported.add(head)
         expected = workspace.get("expected_commit")
         if expected and self._git(path, "rev-parse", "HEAD").stdout.strip() != _revision(expected):
             raise WorkerError("Workspace does not match exact tested commit", reason="source_mismatch", category="integrity")
         return path, base
+
+    def _check_merge_resolution(self, job, cwd, committed=False):
+        """Before the snapshot: no conflict markers remain. After: every merged-in step is in the result."""
+        resolution = job.get("merge_resolution")
+        if not resolution:
+            return
+        if committed:
+            missing = [head for head in [resolution["head"], *resolution["remaining"]]
+                       if self._git(cwd, "merge-base", "--is-ancestor", head, "HEAD", check=False).returncode]
+            if missing:
+                raise WorkerError("Dependency merge conflict; requires repair: the result leaves out an earlier step's change",
+                                  reason="dependency_merge_conflict", category="code")
+            return
+        unmerged = self._git(cwd, "diff", "--name-only", "--diff-filter=U", check=False).stdout.splitlines()
+        marked = []
+        for name in dict.fromkeys([*resolution["conflicts"], *unmerged]):
+            path = cwd / name
+            if path.is_file() and not path.is_symlink() and path.stat().st_size <= 8 * 1024 * 1024:
+                if any(line.startswith((b"<<<<<<< ", b">>>>>>> ")) for line in path.read_bytes().splitlines()):
+                    marked.append(name)
+        if marked:
+            raise WorkerError("Dependency merge conflict; requires repair: conflict markers remain in " + redact(", ".join(marked), (self.token,))[:1000],
+                              reason="dependency_merge_conflict", category="code")
 
     def _upload_bundle(self, job, cwd, base):
         head = _revision(self._git(cwd, "rev-parse", "HEAD").stdout.strip())
@@ -1842,6 +1877,15 @@ class Worker:
                             "\nOnly this prior base-to-head delta belongs in the current branch. Preserve newer destination work. "
                             "If the patch needs resolution, inspect its private patch file and resolve the requested change; "
                             "do not merge the prior branch's history. Resolve all Git conflicts before finishing.\n")
+                    resolution = job.get("merge_resolution")
+                    if resolution:
+                        preamble += ("This task's earlier steps ran in parallel and changed the same lines. The worker merged them and left "
+                            "Git conflicts in: " + json.dumps(resolution["conflicts"]) + ". First resolve every conflict so each step's "
+                            "intended change is kept, and remove all conflict markers. " + ((
+                            "Then run git commit --no-edit, and for each of these commits run git merge --no-edit <commit> and resolve it "
+                            "the same way: " + json.dumps(resolution["remaining"]) + ". These local merges are part of this job. ")
+                            if resolution["remaining"] else "Leave the resolution uncommitted; the worker records the merge. ") +
+                            "Then do the task below.\n")
                     dependency_receipt = self._prepare_dependencies(job, cwd, local, cancelled, emit) if job["stage"] == "implement" else None
                     if job["stage"] == "implement" and local.get("evidence_globs"):
                         # Export only operational metadata, never deployment env.
@@ -1904,10 +1948,13 @@ class Worker:
                 if cancelled():
                     return {"ok": False, "summary": "Job cancelled; any local changes are retained for inspection.", "error": "cancelled"}
                 if result.get("ok") and job["stage"] == "implement":
+                    self._check_merge_resolution(job, cwd)
                     exclusions = DEPENDENCY_EXCLUDES if self._dependency_enabled else ()
                     self._git(cwd, "add", "--all", "--", ".", *exclusions)
-                    if self._git(cwd, "diff", "--cached", "--quiet", check=False).returncode:
+                    merging = not self._git(cwd, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode
+                    if merging or self._git(cwd, "diff", "--cached", "--quiet", check=False).returncode:
                         self._git(cwd, "commit", "-m", "Swarm Hub: " + job["id"])
+                    self._check_merge_resolution(job, cwd, committed=True)
                 elif job["stage"] in {"plan", "review", "answer", "brainstorm"}:
                     if (self._git(cwd, "status", "--porcelain").stdout.strip()
                             or job["stage"] == "brainstorm" and self._git(cwd, "rev-parse", "HEAD").stdout.strip() != brainstorm_head):
