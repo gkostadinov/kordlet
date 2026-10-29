@@ -285,9 +285,16 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.assertEqual(self.c.get_run(run["id"])["recovery"]["status"], "needs_owner")
         self.assertEqual(self.c.store.get("jobs", job["id"])["attempt"], 1)
 
-    def test_successful_source_cost_counts_towards_later_recovery_limit(self):
+    def test_a_subscription_estimate_never_reaches_the_cost_limit(self):
         run = self.submit(); impl = self.c.claim("a")["job"]
         self.finish("a", impl, {"ok": True, "summary": "Implemented", "usage": {"total_cost_usd": 26}})
+        test = self.c.claim("a")["job"]
+        self.finish("a", test, {"ok": False, "summary": "Runtime missing", "data": {"failure": {"category": "dependency", "reason": "dependency_tool_missing"}}}, git=False)
+        self.assertNotEqual(self.c.get_run(run["id"])["recovery"]["reason_code"], "cost_budget_exhausted")
+
+    def test_successful_source_cost_counts_towards_later_recovery_limit(self):
+        run = self.submit(); impl = self.c.claim("a")["job"]
+        self.finish("a", impl, {"ok": True, "summary": "Implemented", "usage": {"total_cost_usd": 26, "billed_cost_usd": 26}})
         test = self.c.claim("a")["job"]
         self.finish("a", test, {"ok": False, "summary": "Runtime missing", "data": {"failure": {"category": "dependency", "reason": "dependency_tool_missing"}}}, git=False)
         self.assertEqual(self.c.get_run(run["id"])["recovery"]["reason_code"], "cost_budget_exhausted")

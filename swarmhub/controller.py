@@ -1629,6 +1629,7 @@ class Controller(Management):
         return result
 
     def _recovery_cost(self, job, jobs, history):
+        from .recovery import billed_cost
         costs = {}
         expected = set()
         selected = [item for item in jobs if item["id"] == job["id"]] if job["stage"] == "answer" else [item for item in jobs if item["stage"] != "answer"]
@@ -1643,14 +1644,14 @@ class Controller(Management):
             for previous in item.get("attempt_history", []):
                 key = item["id"] + ":" + str(previous.get("attempt", 0))
                 expected.add(key)
-                value = previous.get("result", {}).get("usage", {}).get("total_cost_usd")
+                value = billed_cost(previous.get("result", {}).get("usage", {}))
                 if value is not None:
                     costs[key] = value
             if item.get("attempt", 0):
                 key = item["id"] + ":" + str(item["attempt"])
                 expected.add(key)
                 if item["status"] in {"succeeded", "failed", "blocked", "lost"}:
-                    value = item.get("result", {}).get("usage", {}).get("total_cost_usd")
+                    value = billed_cost(item.get("result", {}).get("usage", {}))
                     if value is not None:
                         costs[key] = value
         values = list(costs.values())

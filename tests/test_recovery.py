@@ -77,6 +77,13 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotEqual(replacement["failure_id"], original["failure_id"])
         self.assertEqual(replacement["evidence"]["counts"]["code"], 1)
 
+    def test_a_subscription_cost_estimate_is_not_spend(self):
+        # Claude prices subscription sessions at API rates; on 2026-10-29 such estimates alone stopped a task at "$26".
+        self.job["result"]["usage"] = {"total_cost_usd": 1000}
+        decision = self.decide()
+        self.assertEqual(decision["action"], "repair")
+        self.assertEqual(decision["evidence"]["observed_cost_usd"], 0)
+
     def test_review_findings_get_six_repair_rounds_by_default(self):
         # On 2026-10-29 three Acme tasks stopped after two repairs while each review found fewer, narrower problems.
         self.run["cycle"] = self.job["cycle"] = self.point["cycle"] = 5
@@ -302,10 +309,10 @@ class RecoveryTests(unittest.TestCase):
 
     def test_infrastructure_budget_and_observed_attempt_costs_survive_restart_without_duplicate_counting(self):
         self.infrastructure()
-        self.job["result"]["usage"] = {"total_cost_usd": 10}
+        self.job["result"]["usage"] = {"total_cost_usd": 10, "billed_cost_usd": 10}
         first = self.applied(self.decide())
         self.next_attempt()
-        self.job["result"]["usage"]["total_cost_usd"] = 20
+        self.job["result"]["usage"]["billed_cost_usd"] = 20
         history = json.loads(json.dumps([first, first]))
         stopped = self.decide(history=history)
         self.assertEqual(stopped["reason"], "cost_budget_exhausted")

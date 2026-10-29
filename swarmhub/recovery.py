@@ -129,6 +129,20 @@ def classify_failure(job):
     return {**signature, "fingerprint": _digest(signature)}
 
 
+def billed_cost(usage):
+    """Pay-per-use spend of one attempt, or None when the provider reported no cost.
+
+    Claude reports an API-price estimate even on a subscription login, which bills nothing
+    per token (2026-10-29: a $25 limit stopped a task on such estimates alone). Workers
+    report real spend as billed_cost_usd; an estimate without it counts as nothing spent.
+    """
+    if not isinstance(usage, dict):
+        return None
+    if "billed_cost_usd" in usage:
+        return usage["billed_cost_usd"]
+    return 0 if "total_cost_usd" in usage else None
+
+
 def _policy(values):
     values = values or {}
     if not isinstance(values, dict) or not set(values) <= DEFAULT_POLICY.keys():
@@ -250,7 +264,7 @@ def decide_recovery(run, job, *, now, history=(), candidates=(), checkpoints=(),
     owner = job if answer else run
     cost_complete = observed_cost is not None and owner.get("observed_cost_complete", True) is True
     usage = job.get("result", {}).get("usage", {})
-    attempt_cost = usage.get("total_cost_usd") if isinstance(usage, dict) else None
+    attempt_cost = billed_cost(usage)
     if attempt_cost is not None:
         attempt_cost = _number(attempt_cost, "attempt cost")
     if observed_cost is not None:

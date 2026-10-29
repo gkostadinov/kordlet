@@ -1564,6 +1564,7 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
     returned_model = None
     account_observations = []
     evidence_tool_used = False
+    api_key_source = None
     transcript = transcript_state(secrets, cwd)
     started = time.monotonic()
     driver = None
@@ -1612,7 +1613,7 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
             driver.after(message)
     def handle(event):
         nonlocal final, session_id, usage, finished, failed, event_count, last_progress, structured
-        nonlocal diagnostic, session_announced, account_observations, evidence_tool_used, returned_model
+        nonlocal diagnostic, session_announced, account_observations, evidence_tool_used, returned_model, api_key_source
         kind = str(event.get("type", "unknown"))
         if (harness == "claude" and kind == "system" and event.get("subtype") == "init"
                 or harness == "codex" and kind in {"thread.started", "turn.started", "turn.completed"}):
@@ -1663,6 +1664,8 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
             if kind == "rate_limit_event" and settings.get("usage_enabled", True) is not False:
                 from .usage import merge_account_observations, normalize_claude_rate_limit
                 account_observations = merge_account_observations(account_observations, [normalize_claude_rate_limit(event)])
+            if kind == "system" and event.get("subtype") == "init" and isinstance(event.get("apiKeySource"), str):
+                api_key_source = event["apiKeySource"]
             if valid_session_id(event.get("session_id")):
                 session_id = event["session_id"]
                 if kind == "system" and event.get("subtype") == "init":
@@ -1674,6 +1677,9 @@ def run_harness(harness: str, settings: dict, prompt: str, cwd: Path, stage: str
                 usage = event.get("usage", {})
                 if isinstance(event.get("total_cost_usd"), (int, float)):
                     usage = dict(usage, total_cost_usd=event["total_cost_usd"])
+                    # Claude prices every session at API rates; a subscription login ("none") bills nothing per token.
+                    if api_key_source != "none":
+                        usage["billed_cost_usd"] = event["total_cost_usd"]
                 if isinstance(event.get("structured_output"), dict):
                     structured = event["structured_output"]
                     final = json.dumps(structured, ensure_ascii=False)[:final_limit]

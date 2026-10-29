@@ -1693,7 +1693,7 @@ class Worker:
             # Raw provider fields/diagnostics may contain copied transcript text.
             raw = result
             usage = {key: value for key, value in raw.get("usage", {}).items()
-                     if key in {"input_tokens", "output_tokens", "cached_input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "cost_usd", "total_cost_usd"}
+                     if key in {"input_tokens", "output_tokens", "cached_input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "cost_usd", "total_cost_usd", "billed_cost_usd"}
                      and isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 10**15}
             session = raw.get("session_id")
             if not isinstance(session, str) or not re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", session):

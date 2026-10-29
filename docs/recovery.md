@@ -33,7 +33,9 @@ infrastructure retries at eight, code repairs at six (never more than ten), repl
 unchanged repeated failures at three. Existing project repair limits remain an
 upper bound. The policy also bounds elapsed time and waiting; available provider
 cost receipts can enforce an observed-cost limit. Missing cost data remains
-unknown, rather than being reported as zero or as an accurate spending cap.
+unknown, rather than being reported as zero or as an accurate spending cap. Only pay-per-use
+charges count: Claude prices every session at API rates, but a subscription sign-in is not
+billed per token, so those estimates are shown and never stop a task.
 
 ## Source and evidence
 

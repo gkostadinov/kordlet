@@ -110,7 +110,7 @@ def _recovery_text(run):
         spent, limit = recovery.get("observed_cost_usd"), recovery.get("cost_limit_usd")
         amount = f"about ${spent:.2f} of its ${limit:g} cost limit" if isinstance(spent, (int, float)) and isinstance(limit, (int, float)) \
             else "its cost limit"
-        return f"This task's agents have used {amount} (the providers' own cost estimates), so automatic recovery stopped."
+        return f"This task's agents have used {amount} (pay-per-use API charges), so automatic recovery stopped."
     if code == "infrastructure_budget_exhausted":
         return "Automatic recovery used up its retry budget, so it stopped."
     if code == "publication_reconciliation_required":

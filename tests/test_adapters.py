@@ -110,6 +110,15 @@ print(json.dumps({'type':'result','subtype':'success','session_id':'claude-sessi
         self.assertTrue(result["ok"], result)
         self.assertTrue(json.loads(result["summary"])["approved"])
         self.assertEqual(result["usage"]["total_cost_usd"], 0.02)
+        self.assertEqual(result["usage"]["billed_cost_usd"], 0.02)  # no sign-in report: counted as charged
+        settings = self.fake("""import json,sys
+sys.stdin.read()
+print(json.dumps({'type':'system','subtype':'init','session_id':'claude-session','apiKeySource':'none'}))
+print(json.dumps({'type':'result','subtype':'success','session_id':'claude-session','result':'{\"approved\":true,\"summary\":\"reviewed\"}','usage':{'input_tokens':42},'total_cost_usd':0.02}))
+""")
+        result = run_harness("claude", settings, "review", self.root, "review", 5)
+        self.assertEqual(result["usage"]["total_cost_usd"], 0.02)  # still shown
+        self.assertNotIn("billed_cost_usd", result["usage"])  # a subscription sign-in is not charged per token
         settings = self.fake("import json,sys\nsys.stdin.read()\nprint(json.dumps({'type':'assistant','message':{'content':[{'type':'text','text':'done'}]}}))\n")
         self.assertFalse(run_harness("claude", settings, "review", self.root, "review", 5)["ok"])
 
