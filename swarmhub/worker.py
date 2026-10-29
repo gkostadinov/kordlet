@@ -973,10 +973,11 @@ class Worker:
         free = self._free_bytes()
         if free < self._min_free_bytes and time.monotonic() - self._last_pressure_gc > 60:
             self._last_pressure_gc = time.monotonic()
-            try:
-                self._gc_job_worktrees(pressure=True)
-            except (OSError, WorkerError):
-                LOG.warning("Worktree cleanup deferred")
+            for collect in (self._gc_job_worktrees, self._gc_owner_worktrees):
+                try:
+                    collect(pressure=True)
+                except (OSError, WorkerError):
+                    LOG.warning("Worktree cleanup deferred")
             free = self._free_bytes()
         if free < CLAIM_FLOOR_BYTES:
             if not self._claim_floor_logged:
@@ -986,17 +987,24 @@ class Worker:
         self._claim_floor_logged = False
         return True
 
-    def _gc_owner_worktrees(self, now=None):
+    def _gc_owner_worktrees(self, now=None, *, pressure=False):
         """Remove finished Kordlet worktrees from owners' checkouts after the retention window.
 
         Only paths this worker registered under <owner>/.claude/worktrees/kordlet-*
         are touched; removal unlocks and `git worktree remove`s them, which also
         deletes their admin directory. Nothing else in the owner's repo changes.
+        Under disk pressure finished ones are due at once, oldest first.
         """
         now = time.time() if now is None else now
-        for text, entry in list(self._owner_registry().items()):
+        entries = list(self._owner_registry().items())
+        if pressure:
+            entries = sorted(((text, entry) for text, entry in entries if isinstance(entry.get("finished_at"), (int, float))),
+                             key=lambda item: item[1]["finished_at"])
+        for text, entry in entries:
+            if pressure and self._free_bytes() >= self._min_free_bytes:
+                break
             path, owner = Path(text), Path(str(entry.get("owner", "")))
-            if not _retention_due(entry, self._owner_retention_s, now, created=0):
+            if not _retention_due(entry, 0 if pressure else self._owner_retention_s, now, created=0):
                 continue
             if (not owner.is_absolute() or path.parent != owner / ".claude" / "worktrees" or not path.name.startswith(OWNER_WORKTREE_PREFIX)
                     or not (owner / ".git").is_dir()):
@@ -2011,8 +2019,14 @@ class Worker:
                             immediate = immediate or name == JOB_WORKTREES and entry.get("stage") not in (None, *AGENT_STAGES)
                     if changed:
                         _atomic_json(self.state / name, registry)
+                    finished = [Path(text) for text, entry in registry.items() if isinstance(entry, dict) and entry.get("job_id") == job_id]
                 if changed and immediate:
                     collect()
+                for path in finished if changed else []:
+                    # Build output (target/, node_modules, caches) is ignored and regenerable; the kept checkout
+                    # holds the job's source for inspection. One finished Rust + Tauri step kept 13 GB.
+                    if path.is_dir() and not path.is_symlink() and (path / ".git").is_file():
+                        self._git(path, "clean", "-fdXq", timeout=300, check=False)
             except (OSError, WorkerError):
                 LOG.warning("Worktree bookkeeping deferred")
 

@@ -153,6 +153,23 @@ class JobWorktreeRetentionTests(unittest.TestCase):
         self.assertTrue(dirty.exists())
         self.assertTrue(new.exists())  # free space was back above the floor
 
+    def test_a_finished_agent_checkout_keeps_its_source_but_drops_ignored_build_output(self):
+        (self.repo / ".gitignore").write_text("target/\n")
+        git(self.repo, "add", "."); git(self.repo, "commit", "-qm", "ignore build output")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        def harness(*args, **kwargs):
+            cwd = Path(args[3])
+            (cwd / "target/debug").mkdir(parents=True); (cwd / "target/debug/engine").write_bytes(b"x" * 1024)
+            (cwd / "notes.txt").write_text("agent source change\n")
+            return {"ok": True, "summary": "Plan", "data": {}}
+        job = {"id": "job-build", "run_id": "run-1", "project": "demo", "stage": "plan", "harness": "codex", "title": "Plan",
+               "prompt": "Plan it", "lease_token": "lease-token-1234567890-abcdef", "workspace": {"base_commit": self.base, "bundles": []}, "project_config": {}}
+        with patch("swarmhub.worker.run_harness", side_effect=harness):
+            self.worker.execute(job)
+        path = self.worker.worktrees / "demo" / "run-1" / "job-build-attempt-1"
+        self.assertFalse((path / "target").exists())
+        self.assertEqual((path / "notes.txt").read_text(), "agent source change\n")  # kept for inspection
+
     def test_no_work_is_claimed_while_another_checkout_would_not_fit(self):
         with patch.object(self.worker, "_free_bytes", return_value=1024 ** 3):
             self.assertFalse(self.worker._relieve_disk_pressure())
