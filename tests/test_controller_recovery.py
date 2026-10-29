@@ -235,6 +235,13 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.assertEqual((retry["stage"], retry["id"], retry["workspace"]), ("test", test["id"], original))
         self.assertEqual(self.c.get_run(run["id"])["cycle"], 0)
 
+    def test_a_project_without_its_own_limit_gets_six_repairs_and_none_goes_past_ten(self):
+        for limit, expected in ((None, 6), (2, 2), (50, 10)):
+            with self.subTest(limit=limit):
+                project = {key: value for key, value in self.project.items() if key != "max_repairs"}
+                if limit is not None: project.update(max_repairs=limit, recovery={"enabled": True, "max_code_repairs": limit})
+                self.assertEqual(self.c._recovery_policy(project)["max_code_repairs"], expected)
+
     def test_invalid_policy_stops_visibly_without_rolling_back_result(self):
         self.project["recovery"]["max_infrastructure_retries"] = "infinite"
         run = self.submit(); job = self.c.claim("a")["job"]

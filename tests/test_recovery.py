@@ -77,6 +77,13 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotEqual(replacement["failure_id"], original["failure_id"])
         self.assertEqual(replacement["evidence"]["counts"]["code"], 1)
 
+    def test_review_findings_get_six_repair_rounds_by_default(self):
+        # On 2026-10-29 three Acme tasks stopped after two repairs while each review found fewer, narrower problems.
+        self.run["cycle"] = self.job["cycle"] = self.point["cycle"] = 5
+        self.assertEqual(self.decide()["action"], "repair")
+        self.run["cycle"] = self.job["cycle"] = self.point["cycle"] = 6
+        self.assertEqual(self.decide()["reason"], "code_repair_budget_exhausted")
+
     def test_deferred_wait_is_reconsidered_without_consuming_budget(self):
         self.infrastructure()
         wait = self.decide(candidates=[])

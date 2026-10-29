@@ -118,6 +118,21 @@ class DestinationUpdateTests(unittest.TestCase):
         attention = self.board.card(repair["card_id"])["attention"]
         self.assertEqual((attention["level"], attention["title"]), ("info", "Bringing the change up to date"))
 
+    def test_a_stopped_update_task_is_one_entry_on_its_own_card_not_a_second_one_on_the_original(self):
+        # On 2026-10-29 both cards sat under Needs you; the original offered to start yet another update.
+        self.ci.complete(self.merge, self.moved(self.merge))
+        update = self.c.store.get("runs", self.state()["active_run_id"])
+        with self.c.store.transaction():
+            for job in self.c.store.all("jobs", update["id"]):
+                if job["status"] in {"queued", "running"}: job["status"] = "cancelled"; self.c.store.put("jobs", job)
+            update.update(status="blocked", summary="Automatic recovery stopped: code repair budget exhausted."); self.c.store.put("runs", update)
+        self.c.tick()
+        self.assertEqual(self.c.store.get("runs", self.root["id"])["ci_recovery"]["reason_code"], "destination_update_stopped")
+        attention = self.board.card(self.root["card_id"])["attention"]
+        self.assertEqual((attention["level"], attention["title"]), ("info", "The update task stopped"))
+        self.assertFalse(any(action.get("primary") for action in attention["actions"]))
+        self.assertIsNotNone(self.board.card(update["card_id"])["attention"])
+
     def test_unverified_or_unmoved_receipts_never_start_work(self):
         for change in ({"verified_via": "model"}, {"target_head": self.root["base_commit"]}, {"target_branch": "main"}, {"observed_at": 1}):
             with self.subTest(change=change):
@@ -149,6 +164,7 @@ class DestinationUpdateTests(unittest.TestCase):
         self.assertEqual((action["id"], action.get("primary"), action["path"]),
                          ("update-destination", True, "/api/v1/runs/" + self.root["id"] + "/update-destination"))
         self.assertNotIn("won't retry automatically", attention["explanation"])
+        action = {**action, "body": {**action["body"], "idempotency_key": "attention-update"}}  # the page keys every action
         rows = {"/branches/release": {"name": "release", "commit": {"sha": "e" * 40}},
                 "/compare/" + "d" * 40 + "...release": {"status": "diverged", "ahead_by": 1, "behind_by": 1}}
         def read(path):

@@ -408,7 +408,8 @@ def start_destination_update(c, run_id, body):
     from .controller import Conflict
     from .github_api import GitHubAPI
     identifier(run_id, "run id")
-    if not isinstance(body, dict) or set(body) - {"job_id"}:
+    # The page adds an idempotency_key to every action; the action is already idempotent per stopped merge.
+    if not isinstance(body, dict) or set(body) - {"job_id", "idempotency_key"}:
         raise ValueError("Bringing a task up to date accepts only job_id")
 
     def checkpoint():

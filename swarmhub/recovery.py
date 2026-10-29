@@ -21,11 +21,14 @@ import re
 
 
 DEFAULT_POLICY = {
-    "max_infrastructure_retries": 8, "max_code_repairs": 3, "max_replans": 1, "max_integrity_retries": 2,
+    "max_infrastructure_retries": 8, "max_code_repairs": 6, "max_replans": 1, "max_integrity_retries": 2,
     "max_identical_failures": 3, "max_elapsed_s": 72 * 3600, "max_cost_usd": 25,
     "max_wait_s": 300, "retry_after_s": 15,
     "allowed_harnesses": ["codex", "claude"], "failover_harnesses": ["codex", "claude"],
 }
+# Review often finds new, narrower problems each round (2026-10-29: 3, then 2, then 1 finding), so repairs
+# get several rounds; a repair that changes nothing still stops early. No project or owner goes past this.
+REPAIR_CYCLE_CEILING = 10
 _STAGES = {"plan", "implement", "test", "review", "answer", "merge", "deploy"}
 _APPLIED = {"retry", "failover", "repair", "replan"}
 _INFRA = {"authentication", "quota", "model", "network", "runtime", "sandbox", "dependency", "context", "lease"}

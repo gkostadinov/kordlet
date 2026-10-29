@@ -184,6 +184,14 @@ def for_card(c, card, run) -> dict | None:
         return {"level": "info", "title": "Bringing the change up to date" if updating else "Repairing failed CI",
                 "explanation": _first(linked.get("summary") or run.get("summary")),
                 "actions": [{"id": "open-agents", "label": "See what the agent did", "client": "open-agents"}]}
+    if (run and run.get("status") == "blocked" and linked.get("status") == "needs_owner" and linked.get("run_id") not in {None, run["id"]}
+            and linked.get("reason_code") in {"destination_update_stopped", "ci_repair_stopped", "ci_existing_repair"}):
+        # The linked task's own card shows its stop and the action that continues it: one problem, one entry under Needs you.
+        updating = linked.get("reason_code") == "destination_update_stopped"
+        return {"level": "info", "title": "The update task stopped" if updating else "The CI repair task stopped",
+                "explanation": "A linked task carries this change forward; its own card says why it stopped and how to continue it. "
+                               + _first(linked.get("summary")),
+                "actions": [{"id": "open-agents", "label": "See what the agent did", "client": "open-agents"}]}
     if not run or run.get("status") not in {"blocked", "failed"}:
         if card.get("status") == "waiting_dependencies":
             return {"level": "info", "title": "Waiting for earlier tasks", "explanation": "This task starts when the tasks it depends on are done.",

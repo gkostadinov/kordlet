@@ -16,7 +16,7 @@ The failed stage must belong to the run's current cycle, with successful impleme
 
 The new job retains the original human request, base commit, frozen source context, merge destination, card and automatic/manual mode. Explicit card assignment controls its harness and worker pin. Otherwise the enrolled repair harness or run brain is used. Repository `AGENTS.md` and `DESIGN_SYSTEM.md` remain applicable. Old jobs, failure receipts and artifacts remain unchanged; pending read-only questions are preserved.
 
-This action can continue after the automatic repair budget is exhausted. It permits at most three owner-requested repair cycles in one repair lineage and never advances the total cycle number past five. It does not reset the automatic budget. The normal trusted tests and independent review run after implementation, following the existing automatic/manual lane behavior.
+This action can continue after the automatic repair budget is exhausted. It permits at most three owner-requested repair cycles in one repair lineage and never advances the total cycle number past ten. It does not reset the automatic budget. The normal trusted tests and independent review run after implementation, following the existing automatic/manual lane behavior.
 
 Active workflow jobs, older-cycle failures, imported conversation history, and runs that attempted a merge or deployment cannot use this endpoint. Publication outcomes require separate reconciliation. The repair prompt forbids merge, push, deployment, bypassing independent review and weakening checks; it creates no publication job.
 

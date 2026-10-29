@@ -29,7 +29,7 @@ scope. A busy eligible worker causes a bounded wait. Recovery does not enable a
 disabled worker or choose a different repository.
 
 Infrastructure attempts and code repairs use separate counters. Defaults cap
-infrastructure retries at eight, code repairs at three, replanning at one, and
+infrastructure retries at eight, code repairs at six (never more than ten), replanning at one, and
 unchanged repeated failures at three. Existing project repair limits remain an
 upper bound. The policy also bounds elapsed time and waiting; available provider
 cost receipts can enforce an observed-cost limit. Missing cost data remains

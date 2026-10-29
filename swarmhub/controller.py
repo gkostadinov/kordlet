@@ -1503,7 +1503,7 @@ class Controller(Management):
         return bool(project.get("managed") or isinstance(settings, dict) and settings.get("enabled") is True)
 
     def _recovery_policy(self, project):
-        from .recovery import DEFAULT_POLICY
+        from .recovery import DEFAULT_POLICY, REPAIR_CYCLE_CEILING
         settings = project.get("recovery", {})
         if not isinstance(settings, dict) or set(settings) - {"enabled", *DEFAULT_POLICY}:
             raise ValueError("Invalid recovery enrollment")
@@ -1520,11 +1520,11 @@ class Controller(Management):
                 or not set(policy.get("failover_harnesses", failover)) <= {"codex", "claude"}):
             raise ValueError("Invalid recovery failover enrollment")
         policy["failover_harnesses"] = [h for h in policy.get("failover_harnesses", failover) if h in failover and h in permitted]
-        maximum = project.get("max_repairs", 2)
+        maximum = project.get("max_repairs", DEFAULT_POLICY["max_code_repairs"])
         requested = policy.get("max_code_repairs", DEFAULT_POLICY["max_code_repairs"])
         if any(not isinstance(value, int) or isinstance(value, bool) or value < 0 for value in (maximum, requested)):
             raise ValueError("Invalid repair enrollment")
-        policy["max_code_repairs"] = min(maximum, requested, 5)
+        policy["max_code_repairs"] = min(maximum, requested, REPAIR_CYCLE_CEILING)
         return policy
 
     def _recovery_verify_bundle(self, run, owner, bundle):
@@ -1994,7 +1994,8 @@ class Controller(Management):
         if job["stage"] == "answer":
             self._answer_message(run, job, "Could not answer: " + job["result"]["summary"], "failed")
             return
-        if job["stage"] in {"test", "review"} and run["cycle"] < min(3, max(0, int(p.get("max_repairs", 2)))):
+        from .recovery import DEFAULT_POLICY, REPAIR_CYCLE_CEILING
+        if job["stage"] in {"test", "review"} and run["cycle"] < min(REPAIR_CYCLE_CEILING, max(0, int(p.get("max_repairs", DEFAULT_POLICY["max_code_repairs"])))):
             run["cycle"] += 1
             run.update(summary="Repairing " + job["stage"] + " findings", updated_at=now())
             self.store.put("runs", run)
@@ -2136,7 +2137,8 @@ class Controller(Management):
             cycle = run.get("cycle", 0)
             if failed.get("cycle", 0) != cycle:
                 raise Conflict("Only the current failed cycle can be repaired")
-            if not isinstance(cycle, int) or isinstance(cycle, bool) or not 0 <= cycle < 5:
+            from .recovery import REPAIR_CYCLE_CEILING
+            if not isinstance(cycle, int) or isinstance(cycle, bool) or not 0 <= cycle < REPAIR_CYCLE_CEILING:
                 raise Conflict("Owner repair cycle limit reached; create a new task")
             jobs = self.store.all("jobs", run_id)
             if any(job["stage"] != "answer" and job["status"] in {"running", "queued"} for job in jobs):

@@ -165,8 +165,8 @@ class OperatorRepairTests(unittest.TestCase):
         saved["operator_repair_counts"] = {failed["id"]: 3}; saved["operator_repair_origin_job_id"] = failed["id"]
         self.c.store.put("runs", saved)
         with self.assertRaisesRegex(Conflict, "three"): self.request(run, failed)
-        saved.update(cycle=5, operator_repair_counts={}); self.c.store.put("runs", saved)
-        self.c.store.put("jobs", {**original, "cycle": 5})
+        saved.update(cycle=10, operator_repair_counts={}); self.c.store.put("runs", saved)
+        self.c.store.put("jobs", {**original, "cycle": 10})
         with self.assertRaisesRegex(Conflict, "cycle limit"): self.request(run, failed)
 
     def test_active_workflow_publication_and_missing_checkpoint_are_rejected(self):
