@@ -70,9 +70,22 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.finish("a", impl, deepcopy(timeout), git=False)
         state = self.c.get_run(run["id"])
         self.assertEqual(state["recovery"]["status"], "queued", state["recovery"])
-        again = self.c.claim("b")["job"]  # recovery fails over to the other machine
-        self.assertEqual((again["id"], again["attempt"], again["limits"]["timeout_s"]), (impl["id"], 2, 3600))
+        self.assertIsNone(self.c.claim("b")["job"])  # running out of time is not the harness's fault: Codex stays on Codex
+        again = self.c.claim("a")["job"]
+        self.assertEqual((again["id"], again["attempt"], again["harness"], again["limits"]["timeout_s"]), (impl["id"], 2, "codex", 3600))
         self.assertEqual(self.c.store.get("jobs", impl["id"])["outcome_reconciled_by"], "worker_stopped_agent")
+
+    def test_an_owner_retry_after_a_timeout_keeps_the_harness(self):
+        run = self.submit()
+        impl = self.c.claim("a")["job"]
+        self.finish("a", impl, {"ok": False, "error": "timeout", "summary": "The step ran out of time.", "data": {}}, git=False)
+        with patch("swarmhub.controller.time.time", return_value=time.time() + 400):
+            self.c.heartbeat("a", {}); self.c.heartbeat("b", {})
+            self.c.tick()
+        self.assertEqual(self.c.get_run(run["id"])["status"], "blocked")
+        self.c.retry(run["id"], {"job_id": impl["id"], "idempotency_key": "owner-retry"})
+        job = self.c.store.get("jobs", impl["id"])
+        self.assertEqual((job["status"], job["harness"], job["limits"]["timeout_s"]), ("queued", "codex", 3600))
 
     def test_a_timeout_whose_agent_may_still_run_still_waits_for_reconciliation(self):
         run = self.submit()

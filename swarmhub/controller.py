@@ -2348,7 +2348,7 @@ class Controller(Management):
         permitted = project.get("allowed_harnesses", ["codex", "claude"])
         failover = project.get("failover_harnesses", permitted)
         allowed = [h for h in failover if h in permitted and h in {"codex", "claude"}]
-        if not preserve_harness and job.get("harness") and job["harness"] in allowed:
+        if not preserve_harness and prior_result.get("error") != "timeout" and job.get("harness") and job["harness"] in allowed:
             # Ignore capacity, but retain every enrollment, stage and machine
             # constraint while choosing a retry harness.
             matching = self._eligible({**job, "harness": None, "failed_workers": []}, run,

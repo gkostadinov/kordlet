@@ -329,6 +329,7 @@ def decide_recovery(run, job, *, now, history=(), candidates=(), checkpoints=(),
             return defer("source_outcome_reconciliation_required", "source_reconciliation_wait_budget_exhausted")
         action, budget, stage, checkpoint = "retry", "infrastructure", job["stage"], None
     pool = _candidates(run, job, candidates, limits, stage)
+    keep_harness = False
     if category in {"infrastructure", "integrity"}:
         current = (job.get("worker_id"), job.get("harness"))
         current_harness = job.get("harness")
@@ -341,11 +342,14 @@ def decide_recovery(run, job, *, now, history=(), candidates=(), checkpoints=(),
         tried = {(entry.get(key, {}).get("worker_id"), entry.get(key, {}).get("harness"))
                  for entry in identical for key in ("origin", "target") if isinstance(entry.get(key), dict)}
         tried.add(current)
-        pool.sort(key=lambda item: (item.get("busy") is True,
+        # Running out of time says nothing about the harness, and the owner keeps Claude steps on Claude.
+        keep_harness = classification["reason"] == "timeout"
+        pool.sort(key=lambda item: (keep_harness and item.get("harness") != current_harness,
+            item.get("busy") is True,
             (item["worker_id"], item.get("harness")) in tried,
             item["worker_id"] == job.get("worker_id"), item.get("harness") == job.get("harness"),
             item["worker_id"], item.get("harness") or ""))
-    if not pool or pool[0].get("busy") is True:
+    if not pool or pool[0].get("busy") is True and not keep_harness:  # a timed-out step queues for its own harness
         return defer("eligible_worker_busy" if pool else "eligible_worker_unavailable", "eligible_worker_wait_budget_exhausted")
     chosen = pool[0]
     if (category in {"infrastructure", "integrity"} and len(identical) >= limits["max_identical_failures"]
