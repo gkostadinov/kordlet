@@ -15,7 +15,7 @@ class NeverRouter:
 class BrainstormTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
-        self.config = {"data_dir": self.temp.name, "projects": {"demo": {"authorization": "Only isolated brainstorm fixture",
+        self.config = {"data_dir": self.temp.name, "projects": {"demo": {"authorization": "Only isolated brainstorm fixture", "parallel_steps": True,
             "allowed_harnesses": ["codex", "claude"], "planner_harness": "codex", "completion_action": "verify",
             "test_commands": [["@python", "check.py"]], "max_repairs": 0}}}
         self.c = Controller(self.config, router=NeverRouter()); self.addCleanup(lambda: self.c.store.close())

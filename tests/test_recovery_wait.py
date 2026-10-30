@@ -16,7 +16,7 @@ class RecoveryWaitTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.c = Controller({"data_dir": self.temp.name, "projects": {"demo": {
-            "authorization": "Local recovery fixture only", "allowed_harnesses": ["codex"], "max_attempts": 2, "max_parallel": 3}}})
+            "authorization": "Local recovery fixture only", "parallel_steps": True, "allowed_harnesses": ["codex"], "max_attempts": 2, "max_parallel": 3}}})
         self.addCleanup(self.c.store.close)
         for name in ("b", "c"):
             self.c.register_worker({"id": name, "machine": name, "harnesses": ["codex"], "projects": ["demo"], "capacity": 1}, name)

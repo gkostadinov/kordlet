@@ -40,7 +40,7 @@ class RecoveryEndToEndTests(unittest.TestCase):
         self.command = ["@python", "check.py"]
         self.config = {"data_dir": str(self.root / "controller"), "token_file": str(self.key),
             "worker_tokens": {name: str(self.key) for name in ("worker-a", "worker-b")},
-            "projects": {"demo": {"authorization": "Only this isolated automatic recovery fixture",
+            "projects": {"demo": {"authorization": "Only this isolated automatic recovery fixture", "parallel_steps": True,
                 "allowed_harnesses": ["codex", "claude"], "planner_harness": "codex", "review_harness": "claude",
                 "completion_action": "verify", "max_repairs": 2, "max_attempts": 1,
                 "test_commands": [self.command], "recovery": {"enabled": True, "retry_after_s": 0}}}}

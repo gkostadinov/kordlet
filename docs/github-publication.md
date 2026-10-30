@@ -22,6 +22,9 @@ selected destination. Existing verified results can be published with the chat
 command **merge results** or the available merge shortcut. The controller creates
 a linked integration task on the current destination base, applies the prior
 verified base-to-head delta, and runs fresh checks and independent review.
+When the destination moved before a merge, the same linked task brings the change
+up to date. A delta that applies cleanly skips the agent, and an unchanged one keeps
+its review; see [recovery](recovery.md).
 
 Each publisher needs a private local enrollment under
 `managed_projects.publication` keyed by the exact GitHub repository. Its value

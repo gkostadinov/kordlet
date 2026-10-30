@@ -618,9 +618,24 @@ class BoardManager:
         harness = project.get("review_harness", "claude" if card["assignee"]["harness"] == "codex" else "codex")
         if harness not in project.get("allowed_harnesses", ["codex", "claude"]):
             harness = card["assignee"]["harness"]
-        job = self.c._job(run, "review", "Independently review the exact tested card snapshot, original task, repository rules and test evidence. "
+        prompt = ("Independently review the exact tested card snapshot, original task, repository rules and test evidence. "
             "Do not modify files or merge. Return ONLY JSON {\"approved\":boolean,\"summary\":string}. " + self.c._review_brief(run)
-            + "\nTask:\n" + run["idea"], harness=harness, depends_on=[run["tested_job_id"]])
+            + "\nTask:\n" + run["idea"])
+        from .ci_recovery import carried_review
+        approved = carried_review(self.c, run)
+        if approved:
+            # The destination moved without touching this change; another review would race the branch again.
+            job = self.c._job(run, "review", prompt, harness=harness, depends_on=[run["tested_job_id"]])
+            summary = ("The destination moved without touching this change: it is line-for-line the change that review "
+                       + approved["id"] + " approved, so that approval carries over. Trusted tests passed on the updated code.")
+            job.update(status="succeeded", completed_at=now(), carried_review_job_id=approved["id"],
+                       result={"ok": True, "summary": json.dumps({"approved": True, "summary": summary}),
+                               "data": {"git": {"base_commit": run["base_commit"], "head": run["tested_commit"]}}})
+            self.c.store.put("jobs", job)
+            self.c.store.event("review.carried", {"job_id": job["id"], "approved_job_id": approved["id"]}, run["id"])
+            advance_lane(self.c, run, job)
+            return
+        job = self.c._job(run, "review", prompt, harness=harness, depends_on=[run["tested_job_id"]])
         self._assign(job, card, review=True)
         self._state(run, "reviewing", "Independent review of the tested card snapshot", "review")
 
@@ -795,15 +810,14 @@ class BoardManager:
 def advance_lane(controller, run, job):
     if run.get("execution_mode") != "lane":
         return False
-    from .controller import structured, validate_plan
+    from .controller import single_step, structured
     board = get_board(controller)
     card = board._raw(run["card_id"])
     if card.get("deleted_at") or card.get("restore_paused"):
         return True
     stage = job["stage"]
     if stage == "plan":
-        plan = structured(job["result"])
-        validate_plan(plan, controller.project(run["project"]).get("allowed_harnesses", ["codex", "claude"]))
+        plan = single_step(structured(job["result"]), controller.project(run["project"]))
         run.update(plan=plan, base_commit=job["result"]["data"]["git"]["base_commit"])
         board._state(run, "planned", str(plan.get("summary", "Plan ready")), "plan")
         if run.get("autopilot"):

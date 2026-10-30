@@ -19,7 +19,7 @@ class ControllerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.config = {"data_dir": self.temp.name, "projects": {"demo": {
-            "authorization": "Implement and deploy the local test fixture", "allowed_harnesses": ["codex", "claude"],
+            "authorization": "Implement and deploy the local test fixture", "parallel_steps": True, "allowed_harnesses": ["codex", "claude"],
             "test_commands": [["python3", "-m", "unittest"]], "deploy_commands": [["python3", "deploy.py"]],
             "health_url": "http://127.0.0.1:9999/health", "auto_deploy": True, "max_repairs": 1,
             "max_attempts": 1, "max_parallel": 2}}}

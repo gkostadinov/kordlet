@@ -19,7 +19,8 @@ from .store import now, uid
 
 LIMIT = 2
 WINDOW = 72 * 60 * 60  # the same wall-clock budget as stage recovery; the two-repair LIMIT bounds the work itself
-UPDATE_LIMIT = 4  # destination updates per original task; parallel tasks move a shared release branch often
+UPDATE_LIMIT = 4  # destination updates that needed an agent (conflicts or failing tests), per original task
+QUICK_UPDATE_LIMIT = 12  # all destination updates; one that applies cleanly only reruns tests, so a busy branch is caught
 MAX_DIAGNOSTICS = 12000
 
 
@@ -311,11 +312,47 @@ def validate_destination(c, run, job, result):
     return deepcopy(value)
 
 
-def handle_destination_moved(c, run, job, moved=None):
+def caught_up_mechanically(c, run):
+    """A destination update whose verified change applied cleanly: no agent ran and nothing was repaired."""
+    if run.get("recovery_kind") != "destination_update" or run.get("cycle", 0) != 0:
+        return False
+    jobs = [job for job in c.store.all("jobs", run["id"]) if job["stage"] == "implement"]
+    return (len(jobs) == 1
+            and jobs[0]["status"] == "succeeded" and jobs[0].get("result", {}).get("data", {}).get("integration", {}).get("mechanical") is True)
+
+
+def carried_review(c, run):
+    """The approval of an earlier copy of this exact change, when the destination moved without touching it.
+
+    Only a mechanical update qualifies: the worker applied the verified delta with no
+    agent, found the same added and removed lines, and Test passed on exactly that head.
+    """
+    continuation = run.get("continuation", {})
+    if not caught_up_mechanically(c, run):
+        return None
+    implement = next(job for job in c.store.all("jobs", run["id"]) if job["stage"] == "implement")
+    integration = implement["result"]["data"]["integration"]
+    source = c.store.get("runs", continuation.get("source_run_id", ""))
+    review = c.store.get("jobs", (source or {}).get("review_job_id", ""))
+    from .controller import structured
+    if (integration.get("identical") is not True or integration.get("source_head") != continuation.get("source_head")
+            or integration.get("source_base_commit") != continuation.get("source_base_commit")
+            or implement["result"]["data"].get("git", {}).get("head") != run.get("tested_commit")
+            or not source or source.get("verified_commit") != continuation.get("source_head")
+            or not review or review.get("run_id") != source["id"] or review.get("status") != "succeeded"
+            or review.get("result", {}).get("data", {}).get("git", {}).get("head") != source["verified_commit"]
+            or structured(review["result"]).get("approved") is not True):
+        return None
+    return review
+
+
+def handle_destination_moved(c, run, job, moved=None, owner=False):
     """Called inside the completion transaction: integrate the newer destination in a linked task.
 
-    The linked task applies the exact verified delta onto the current destination,
-    then runs trusted tests, independent review and normal publication again.
+    The linked task applies the exact verified delta onto the current destination.
+    A clean apply goes straight to trusted tests and keeps its review; a conflict gets
+    an agent, then fresh tests and independent review. Normal publication follows.
+    The owner asking for an update renews the budget.
     """
     from .board import get_board
     from .followups import create_child, verified_source
@@ -329,9 +366,14 @@ def handle_destination_moved(c, run, job, moved=None):
     if any(entry.get("signature") == signature for entry in state["entries"]): return True
     reason = lifecycle_reason(c, run) or run_block_reason(c, run)
     if c.store.setting("paused", False): reason = reason or "Controller is paused; the change will be brought up to date after admissions resume"
-    if state.get("updates", 0) >= UPDATE_LIMIT:
-        reason = reason or (target + " moved again each of the " + str(UPDATE_LIMIT) + " times Kordlet brought this change up to date; "
-                            "check what keeps changing it")
+    if owner:
+        state["budget_from"] = len(state["entries"])
+    updates = [c.store.get("runs", entry["run_id"]) or {} for entry in state["entries"][state.get("budget_from", 0):]
+               if entry.get("kind") == "destination_update"]
+    slow = sum(not caught_up_mechanically(c, item) for item in updates)
+    if slow >= UPDATE_LIMIT or len(updates) >= QUICK_UPDATE_LIMIT:
+        reason = reason or (target + " moved on before each of the " + str(len(updates)) + " merges Kordlet tried after bringing this change "
+                            "up to date (" + str(slow) + " needed an agent); check what keeps changing it")
     if any(item["status"] in {"queued", "running"} and item["stage"] != "answer" for item in c.store.all("jobs", run["id"])):
         reason = reason or "Other workflow work is active; reconcile its source before updating the destination"
     if reason:
@@ -443,7 +485,7 @@ def start_destination_update(c, run_id, body):
         current, current_job, _ = checkpoint()
         if current_job["id"] != job["id"] or current_job.get("attempt") != job.get("attempt") or current.get("base_commit") != run.get("base_commit"):
             raise Conflict("The task changed while GitHub was read; try again")
-        handle_destination_moved(c, current, current_job, moved)
+        handle_destination_moved(c, current, current_job, moved, owner=True)
         state = c.store.setting("ci_recovery:" + root_run(c, current)["id"], {})
         c.store.event("destination_update.requested", {"job_id": job["id"], "target_head": head, "actor": "operator"}, run_id)
         return {"ok": True, "run_id": run_id, "status": c.store.get("runs", run_id)["status"], "linked_run_id": state.get("active_run_id")}

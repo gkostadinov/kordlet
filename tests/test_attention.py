@@ -18,7 +18,7 @@ class AttentionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.c = Controller({"data_dir": self.temp.name, "projects": {
-            "demo": {"authorization": "fixture", "allowed_harnesses": ["codex", "claude"], "planner_harness": "codex",
+            "demo": {"authorization": "fixture", "parallel_steps": True, "allowed_harnesses": ["codex", "claude"], "planner_harness": "codex",
                      "completion_action": "verify", "test_commands": [["true"]], "max_repairs": 0, "max_attempts": 1},
             "other": {"authorization": "fixture", "allowed_harnesses": ["codex"], "test_commands": [["true"]]}}}, router=FirstRouter())
         self.addCleanup(lambda: self.c.store.close())

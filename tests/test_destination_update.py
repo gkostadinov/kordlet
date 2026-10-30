@@ -159,11 +159,68 @@ class DestinationUpdateTests(unittest.TestCase):
                 self.assertEqual(self.c.store.get("runs", self.root["id"])["status"], "blocked")
 
     def test_repeated_moves_stop_at_the_update_limit_and_say_why(self):
-        self.c.store.set_setting("ci_recovery:" + self.root["id"], {"attempts": 0, "updates": ci_recovery.UPDATE_LIMIT, "entries": []})
+        agent_updates = [{"kind": "destination_update", "run_id": "run-earlier-" + str(index)} for index in range(ci_recovery.UPDATE_LIMIT)]
+        self.c.store.set_setting("ci_recovery:" + self.root["id"], {"attempts": 0, "updates": ci_recovery.UPDATE_LIMIT, "entries": agent_updates})
         self.ci.complete(self.merge, self.moved(self.merge))
         public = self.c.store.get("runs", self.root["id"])["ci_recovery"]
         self.assertEqual((public["status"], public["reason_code"]), ("needs_owner", "destination_update_stopped"))
-        self.assertIn("moved again", public["summary"])
+        self.assertIn("moved on before each of the 4 merges", public["summary"])
+        self.assertIn("4 needed an agent", public["summary"])
+
+    def catch_up(self, child, head="f" * 40, identical=True):
+        """The worker applied the verified change cleanly to the newer destination, with no agent; then Test passed."""
+        impl = self.c.claim("worker")["job"]
+        self.assertEqual((impl["stage"], impl["run_id"]), ("implement", child["id"]))
+        self.assertTrue(self.c._workspace(impl, child)["integration"]["mechanical"])
+        source = child["continuation"]
+        self.ci.complete(impl, {"ok": True, "summary": "The verified change applied cleanly", "data": {"git": self.ci.f.git(impl, head),
+            "integration": {"mechanical": True, "identical": identical, "source_head": source["source_head"],
+                            "source_base_commit": source["source_base_commit"]}}})
+        test = self.c.claim("worker")["job"]
+        self.ci.complete(test, {"ok": True, "summary": "All trusted commands passed", "data": {"git": self.ci.f.git(test, head),
+            "commands": [{"argv": self.ci.f.project["test_commands"][0], "returncode": 0}]}})
+        return self.c.store.get("runs", child["id"])
+
+    def next_merge(self):
+        with patch("swarmhub.github_api.GitHubAPI._read", side_effect=self.ci.f.remote_metadata):
+            self.board.tick()
+        merge = self.c.claim("worker")["job"]
+        self.assertEqual(merge["stage"], "merge")
+        return merge
+
+    def test_a_clean_update_only_reruns_tests_and_merges_with_the_earlier_approval(self):
+        # 2026-10-29: every catch-up ran an agent and a fresh review for about an hour; releases/v1.7.0 moved on each time.
+        self.ci.complete(self.merge, self.moved(self.merge))
+        child = self.catch_up(self.c.store.get("runs", self.state()["active_run_id"]))
+        reviews = [job for job in self.c.store.all("jobs", child["id"]) if job["stage"] == "review"]
+        self.assertEqual([(job["status"], job["carried_review_job_id"]) for job in reviews], [("succeeded", self.root["review_job_id"])])
+        merge = self.next_merge()
+        self.ci.complete(merge, self.ci.merge_success(merge))
+        self.assertEqual(self.c.store.get("runs", self.root["id"])["status"], "completed")
+
+    def test_an_update_whose_lines_changed_is_reviewed_again_for_its_integration(self):
+        self.ci.complete(self.merge, self.moved(self.merge))
+        self.catch_up(self.c.store.get("runs", self.state()["active_run_id"]), identical=False)
+        review = self.c.claim("worker")["job"]
+        self.assertEqual(review["stage"], "review")
+        self.assertIn("Judge the integration", review["prompt"])
+
+    def test_clean_updates_keep_catching_a_busy_branch_until_their_own_limit_and_the_owner_renews_it(self):
+        merge = self.merge
+        for index in range(ci_recovery.QUICK_UPDATE_LIMIT):
+            self.ci.complete(merge, self.moved(merge, format(index + 1, "x") * 40))
+            child = self.c.store.get("runs", self.state()["active_run_id"])
+            self.assertEqual(child["base_commit"], format(index + 1, "x") * 40)
+            self.catch_up(child)
+            merge = self.next_merge()
+        self.ci.complete(merge, self.moved(merge, "0" * 40))
+        public = self.c.store.get("runs", self.root["id"])["ci_recovery"]
+        self.assertEqual(public["reason_code"], "destination_update_stopped")
+        self.assertIn("(0 needed an agent)", public["summary"])
+        stopped = self.c.store.get("runs", merge["run_id"])
+        with self.c.store.transaction():  # the owner's "Bring up to date and merge"
+            ci_recovery.handle_destination_moved(self.c, stopped, self.c.store.get("jobs", merge["id"]), self.moved(merge, "0" * 40)["data"]["destination"], owner=True)
+        self.assertEqual(self.c.store.get("runs", self.root["id"])["ci_recovery"]["reason_code"], "destination_update")
 
     def test_a_merge_stopped_before_the_worker_reported_moves_can_be_brought_up_to_date(self):
         legacy = self.moved(self.merge)

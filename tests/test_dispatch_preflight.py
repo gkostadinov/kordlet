@@ -25,7 +25,7 @@ class DispatchPreflightTests(unittest.TestCase):
         for name in ("admin", "worker"):
             self.keys[name] = secrets.token_urlsafe(40)
             path = self.root / (name + ".key"); path.write_text(self.keys[name]); path.chmod(0o600)
-        self.project = {"authorization": "Offline source preflight fixture", "allowed_harnesses": ["codex"],
+        self.project = {"authorization": "Offline source preflight fixture", "parallel_steps": True, "allowed_harnesses": ["codex"],
             "github_repo": "owner/repo", "source_sync": {"remote": "origin", "branches": ["main", "preview"], "default_branch": "main"},
             "max_attempts": 2, "test_commands": [["@python", "-m", "unittest"]]}
         self.config = {"data_dir": str(self.root / "data"), "token_file": str(self.root / "admin.key"),

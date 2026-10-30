@@ -199,6 +199,91 @@ class WorkerTests(unittest.TestCase):
         parents = self.git(self.repo, "rev-list", "--parents", "-n", "1", result["data"]["git"]["head"]).split()
         self.assertEqual(set(parents[1:]), {one["head"], two["head"]})
 
+    def destination_update(self, change, filename="newer.txt", text="newer"):
+        # The release branch moved after the change was verified: a newer commit sits on the old base.
+        (self.repo / filename).write_text(text)
+        self.git(self.repo, "add", filename); self.git(self.repo, "commit", "-m", "Newer destination work")
+        newer = self.git(self.repo, "rev-parse", "HEAD")
+        self.artifacts[change["bundle"]["id"]]["suffix"] = ".bundle"
+        job = self.job("job-update")
+        job["workspace"] = {"base_commit": newer, "bundles": [], "integration": {
+            "base_commit": self.base, "head": change["head"], "bundle": change["bundle"], "mechanical": True}}
+        return job, newer
+
+    def test_a_change_that_still_applies_to_a_moved_destination_needs_no_agent(self):
+        # 2026-10-29: each catch-up ran a 40-minute agent while releases/v1.7.0 moved on again; four lost races stopped the card.
+        worker = self.worker()
+        change = self.implement(worker, self.job("job-change"), "feature.txt", "feature")
+        job, newer = self.destination_update(change)
+        with patch("swarmhub.worker.run_harness") as harness:
+            result = worker.execute(job)
+        harness.assert_not_called()
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["data"]["integration"]["identical"])
+        head = result["data"]["git"]["head"]
+        self.assertEqual(self.git(self.repo, "rev-parse", head + "^"), newer)
+        self.assertEqual((self.git(self.repo, "show", head + ":feature.txt"), self.git(self.repo, "show", head + ":newer.txt")), ("feature", "newer"))
+
+    def test_a_destination_that_already_has_part_of_the_change_is_not_called_identical(self):
+        worker = self.worker()
+        change = self.implement(worker, self.job("job-change"), "check.py", "print('changed')\n")
+        job, _ = self.destination_update(change, "check.py", "print('changed')\n")
+        with patch("swarmhub.worker.run_harness") as harness:
+            result = worker.execute(job)
+        harness.assert_not_called()
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["data"]["integration"]["identical"])
+
+    def test_a_change_that_conflicts_with_the_moved_destination_gets_an_agent(self):
+        worker = self.worker()
+        change = self.implement(worker, self.job("job-change"), "check.py", "print('change')\n")
+        job, _ = self.destination_update(change, "check.py", "print('newer')\n")
+        prompts = []
+        def resolve(*args, **kwargs):
+            prompts.append(args[2])
+            self.assertIn("<<<<<<< ", (args[3] / "check.py").read_text())
+            (args[3] / "check.py").write_text("print('newer')\nprint('change')\n")
+            return {"ok": True, "summary": "Resolved", "data": {}}
+        with patch("swarmhub.worker.run_harness", side_effect=resolve):
+            result = worker.execute(job)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(prompts), 1)
+        self.assertNotIn("integration", result["data"])
+
+    def test_a_step_that_runs_out_of_time_keeps_its_work_for_the_retry(self):
+        # 2026-10-29: a Claude step resolved every conflict, then hit the time limit in a cold Rust build; the retry started over.
+        worker = self.worker()
+        def slow(*args, **kwargs):
+            (args[3] / "feature.txt").write_text("half done")
+            return {"ok": False, "error": "timeout", "summary": "The worker stopped Claude after 1802 s because the step ran out of time.",
+                    "data": {"agent_stopped": True}}
+        with patch("swarmhub.worker.run_harness", side_effect=slow):
+            result = worker.execute(self.job("job-slow"))
+        self.assertFalse(result["ok"])
+        kept = result["data"]["git"]
+        self.assertEqual(self.git(self.repo, "show", kept["head"] + ":feature.txt"), "half done")
+        prompts = []
+        def finish(*args, **kwargs):
+            prompts.append(args[2])
+            self.assertEqual((args[3] / "feature.txt").read_text(), "half done")
+            (args[3] / "feature.txt").write_text("done")
+            return {"ok": True, "summary": "Finished", "data": {}}
+        with patch("swarmhub.worker.run_harness", side_effect=finish):
+            result = worker.execute(self.job("job-slow", bundles=[kept["bundle"]], attempt=2))
+        self.assertTrue(result["ok"], result)
+        self.assertIn("ran out of time", prompts[0])
+        self.assertEqual(self.git(self.repo, "show", result["data"]["git"]["head"] + ":feature.txt"), "done")
+
+    def test_unresolved_conflicts_are_not_kept_when_a_step_runs_out_of_time(self):
+        worker = self.worker()
+        one = self.implement(worker, self.job("job-one"), "same.txt", "one")
+        two = self.implement(worker, self.job("job-two"), "same.txt", "two")
+        timeout = {"ok": False, "error": "timeout", "summary": "The step ran out of time.", "data": {}}
+        with patch("swarmhub.worker.run_harness", return_value=timeout):
+            result = worker.execute(self.job("job-combine", "implement", [one["bundle"], two["bundle"]]))
+        self.assertFalse(result["ok"])
+        self.assertNotIn("bundle", result["data"]["git"])
+
     def test_controller_cannot_supply_new_shell_commands(self):
         worker = self.worker()
         job = self.job("job-untrusted", "test")
@@ -384,7 +469,7 @@ class WorkerTests(unittest.TestCase):
         admin = self.root / "admin.key"
         admin.write_text("private-controller-secret-123456789")
         admin.chmod(0o600)
-        project = {"name": "demo", "authorization": "Implement and deploy this isolated test fixture",
+        project = {"name": "demo", "authorization": "Implement and deploy this isolated test fixture", "parallel_steps": True,
                    "allowed_harnesses": ["codex", "claude"], "planner_harness": "codex", "review_harness": "claude",
                    "test_commands": [[sys.executable, "check.py"]],
                    "deploy_commands": [[sys.executable, "-c", "print('deployed')"]], "auto_deploy": True}

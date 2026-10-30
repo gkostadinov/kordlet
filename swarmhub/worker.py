@@ -1251,7 +1251,45 @@ class Worker:
         applied = self._git(cwd, "apply", "--3way", "--index", str(patch), check=False)
         conflicts = self._git(cwd, "diff", "--name-only", "--diff-filter=U").stdout.splitlines()
         return {"source_base_commit": base, "source_head": head, "applied": applied.returncode == 0,
-                "conflicts": conflicts[:100], "patch_path": str(patch)}
+                "conflicts": conflicts[:100], "patch_path": str(patch), "mechanical": integration.get("mechanical") is True}
+
+    def _keep_unfinished(self, job, cwd, base, result):
+        """Record what an implementation step finished before it ran out of time; its retry continues from there.
+
+        On 2026-10-29 a step resolved every conflict, ran out of time in a cold Rust build,
+        and its retry on another machine started over. Unresolved conflicts are never kept.
+        """
+        if (self._git(cwd, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode == 0
+                or self._git(cwd, "diff", "--name-only", "--diff-filter=U", check=False).stdout.strip()):
+            return
+        exclusions = DEPENDENCY_EXCLUDES if self._dependency_enabled else ()
+        self._git(cwd, "add", "--all", "--", ".", *exclusions)
+        markers = self._git(cwd, "grep", "--cached", "-l", "-E", "^(<<<<<<<|>>>>>>>) ", check=False)
+        if markers.returncode == 0 or not self._git(cwd, "diff", "--cached", "--quiet", check=False).returncode:
+            return
+        self._git(cwd, "commit", "-m", "Swarm Hub: " + job["id"] + " (unfinished)")
+        result.setdefault("data", {})["git"] = self._upload_bundle(job, cwd, base)
+
+    def _change_id(self, cwd, *revisions):
+        """The lines a change adds and removes in each file, wherever in the file they land.
+
+        Equal ids mean the destination moved without touching the change itself, so the
+        review of the earlier copy still describes it.
+        """
+        diff = self._git(cwd, "diff", "-U0", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv",
+                         *revisions, timeout=120).stdout
+        lines = ("@@" if line.startswith("@@") else line for line in diff.splitlines() if not line.startswith("index "))
+        return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+    def _integrate_mechanically(self, cwd, integration):
+        """A verified change that applied cleanly to the newer destination needs no agent: tests run next."""
+        identical = (self._change_id(cwd, "--cached", "HEAD")
+                     == self._change_id(cwd, integration["source_base_commit"], integration["source_head"]))
+        return {"ok": True, "summary": ("The verified change applied cleanly to the newer destination, so no agent was needed. "
+                    + ("The change is line-for-line the one already reviewed. " if identical else "")
+                    + "Trusted tests run next."),
+                "data": {"integration": {"mechanical": True, "identical": identical,
+                                         "source_base_commit": integration["source_base_commit"], "source_head": integration["source_head"]}}}
 
     def _expand_command(self, logical, local):
         """Resolve only an exact enrolled command; model text supplies no argv."""
@@ -1855,6 +1893,8 @@ class Worker:
                     return result
                 if job["stage"] in {"test", "deploy", "merge"}:
                     result = self._command_stage(job, cwd, local, cancelled, emit)
+                elif integration and integration.get("mechanical") and integration["applied"] and not integration["conflicts"]:
+                    result = self._integrate_mechanically(cwd, integration)
                 else:
                     harness = job.get("harness")
                     if harness not in self.harnesses:
@@ -1898,6 +1938,10 @@ class Worker:
                             "the same way: " + json.dumps(resolution["remaining"]) + ". These local merges are part of this job. ")
                             if resolution["remaining"] else "Leave the resolution uncommitted; the worker records the merge. ") +
                             "Then do the task below.\n")
+                    if (job["stage"] == "implement" and "Swarm Hub: " + job["id"] + " (unfinished)"
+                            in self._git(cwd, "log", "--format=%s", base + "..HEAD", check=False).stdout):
+                        preamble += ("An earlier attempt of this step ran out of time. What it finished is already committed in "
+                                     "this checkout; continue from there instead of starting over.\n")
                     dependency_receipt = self._prepare_dependencies(job, cwd, local, cancelled, emit) if job["stage"] == "implement" else None
                     if job["stage"] == "implement" and local.get("evidence_globs"):
                         # Export only operational metadata, never deployment env.
@@ -1959,6 +2003,8 @@ class Worker:
                     result.setdefault("data", {})["runtime"] = runtime.public()
                 if cancelled():
                     return {"ok": False, "summary": "Job cancelled; any local changes are retained for inspection.", "error": "cancelled"}
+                if job["stage"] == "implement" and result.get("error") == "timeout":
+                    self._keep_unfinished(job, cwd, base, result)
                 if result.get("ok") and job["stage"] == "implement":
                     self._check_merge_resolution(job, cwd)
                     exclusions = DEPENDENCY_EXCLUDES if self._dependency_enabled else ()

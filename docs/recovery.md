@@ -23,6 +23,8 @@ and is reconsidered when eligible workers or other facts change.
 | Parallel steps changed the same lines | Queue a step that combines them, then rerun tests and review. |
 | A worker stopped, or its lease ran out, during a step | Retry the step elsewhere. A merge that never started is queued again (three times at most); one cut off mid-run waits for reconciliation. |
 | A worker cannot take its project lock on the shared hub | Hand the step to another worker. Before taking a lock, a worker releases its own recorded lock that no job of its own holds. |
+| The destination branch moved before the merge | A linked task re-applies the verified change to the newer branch. If it applies cleanly, no agent runs: Test runs again, and when the change is line-for-line the reviewed one its approval carries over. A conflict gets an agent, then Test and a review of the integration. |
+| An implementation step runs out of time | Retry it with twice the time. Work the step finished is committed and handed to the retry, unless conflicts were left unresolved. |
 | A fresh follow-up fails temporarily | Retry only that question; historical project results stay unchanged. |
 | An exact published PR is waiting for normal GitHub checks or reviews | Release the worker and poll the same merge job and PR within a separate bounded publication wait. |
 
@@ -53,6 +55,21 @@ counts as a code repair: its worker merges the steps, leaves the conflicts for
 the agent to resolve, and records a merge commit that contains every step. A
 step whose own inputs conflict resolves them the same way. Conflict markers left
 behind, or a result missing a step, fail the step and it runs again.
+
+By default a card's plan is one implementation step: its agent runs its own
+subagents for independent parts. Separate steps each waited for a machine, set
+up a checkout and installed dependencies, and their edits to shared files then
+needed combining. A planner that still returns several parts gets them merged
+into one step, in dependency order. Parts that need different machines stay
+separate, and a project with `parallel_steps: true` keeps every planned step.
+Implementation steps get `implement_timeout_s` (default 3600, or the project's
+`timeout_s` when that is longer).
+
+A destination that moves before the merge starts a linked update task. Up to 12
+updates run per original task, of which at most 4 may need an agent (to resolve
+conflicts or repair failing tests); a clean update costs one Test run. Past
+either limit the update stops and names the busy branch. The owner's
+**Bring up to date and merge** starts a fresh budget.
 
 Only a failed artifact read with a normalized temporary transport error can
 retry automatically. Identity, checksum, signature and source mismatches remain

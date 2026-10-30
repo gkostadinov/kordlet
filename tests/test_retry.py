@@ -11,7 +11,7 @@ class RetryTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.config = {"data_dir": self.temp.name, "projects": {"demo": {
-            "authorization": "Local retry fixture only", "allowed_harnesses": ["codex"],
+            "authorization": "Local retry fixture only", "parallel_steps": True, "allowed_harnesses": ["codex"],
             "max_attempts": 2, "max_repairs": 0, "test_commands": [["@python", "-m", "unittest"]]}}}
         self.c = Controller(self.config)
         self.addCleanup(self.c.store.close)

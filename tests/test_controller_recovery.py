@@ -1,4 +1,5 @@
 """Recovery transitions preserve receipts, authority and durable waits."""
+import base64
 from copy import deepcopy
 import json
 import tempfile
@@ -6,7 +7,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from swarmhub.controller import Controller
+from swarmhub.controller import Controller, single_step
 
 
 class FirstRouter:
@@ -17,7 +18,7 @@ class FirstRouter:
 class ControllerRecoveryTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
-        self.project = {"authorization": "Only this isolated recovery fixture", "allowed_harnesses": ["codex", "claude"],
+        self.project = {"authorization": "Only this isolated recovery fixture", "parallel_steps": True, "allowed_harnesses": ["codex", "claude"],
             "planner_harness": "codex", "review_harness": "claude", "max_attempts": 1, "max_repairs": 2,
             "completion_action": "verify", "test_commands": [["@python", "-m", "unittest"]],
             "recovery": {"enabled": True, "retry_after_s": 0}}
@@ -64,15 +65,51 @@ class ControllerRecoveryTests(unittest.TestCase):
         # yet recovery waited for a worker restart that never came and handed the task to the owner.
         run = self.submit()
         impl = self.c.claim("a")["job"]
-        self.assertEqual(impl["limits"]["timeout_s"], 1800)
+        self.assertEqual(impl["limits"]["timeout_s"], 3600)  # one step does the whole card
         timeout = {"ok": False, "error": "timeout", "summary": "The worker stopped Codex after 1802 s because the step ran out of time.",
                    "data": {"agent_stopped": True}}
         self.finish("a", impl, deepcopy(timeout), git=False)
         state = self.c.get_run(run["id"])
         self.assertEqual(state["recovery"]["status"], "queued", state["recovery"])
         again = self.c.claim("b")["job"]  # an Auto step may move to the other machine and harness
-        self.assertEqual((again["id"], again["attempt"], again["limits"]["timeout_s"]), (impl["id"], 2, 3600))
+        self.assertEqual((again["id"], again["attempt"], again["limits"]["timeout_s"]), (impl["id"], 2, 7200))
         self.assertEqual(self.c.store.get("jobs", impl["id"])["outcome_reconciled_by"], "worker_stopped_agent")
+
+    def test_a_timed_out_step_hands_its_finished_work_to_the_retry(self):
+        # 2026-10-29: a step resolved every conflict, then ran out of time in a cold Rust build; its retry started over.
+        run = self.submit()
+        impl = self.c.claim("a")["job"]
+        artifact = self.c.upload_artifact("a", {"job_id": impl["id"], "lease_token": impl["lease_token"], "name": "unfinished.bundle",
+            "data": base64.b64encode(b"unfinished work").decode()})
+        kept = {"base_commit": "a" * 40, "head": "b" * 40, "bundle": {"id": artifact["id"], "sha256": artifact["sha256"],
+                "base_commit": "a" * 40, "head": "b" * 40}}
+        self.finish("a", impl, {"ok": False, "error": "timeout", "summary": "The worker stopped Codex after 3602 s because the step ran out of time.",
+                                "data": {"agent_stopped": True, "git": kept}})
+        again = self.c.claim("b")["job"]
+        self.assertEqual((again["id"], again["attempt"]), (impl["id"], 2))
+        self.assertIn(kept["bundle"], again["workspace"]["bundles"])
+
+    def test_a_plan_split_into_parts_becomes_one_step_whose_agent_runs_subagents(self):
+        plan = {"summary": "Custom metric library", "tasks": [
+            {"id": "store", "title": "Backend storage", "prompt": "Store metrics", "harness": "codex", "depends_on": []},
+            {"id": "editor", "title": "Use them in the editor", "prompt": "Wire the editor", "harness": "codex", "depends_on": ["store"]},
+            {"id": "docs", "title": "Docs", "prompt": "Document it", "harness": "codex", "depends_on": []}]}
+        project = {k: v for k, v in self.project.items() if k != "parallel_steps"}
+        combined = single_step(plan, project)
+        self.assertEqual(len(combined["tasks"]), 1)
+        task = combined["tasks"][0]
+        self.assertEqual((task["title"], task["depends_on"]), ("Custom metric library", []))
+        self.assertIn("subagents", task["prompt"])
+        self.assertLess(task["prompt"].index("Store metrics"), task["prompt"].index("Wire the editor"))
+        self.assertEqual(combined["planned_parts"], ["Backend storage", "Docs", "Use them in the editor"])
+        self.assertEqual(single_step(plan, self.project), plan)  # the project opted into parallel steps
+        apart = deepcopy(plan); apart["tasks"][2]["requirements"] = {"machines": ["windows"]}
+        self.assertEqual(single_step(apart, project), apart)  # parts that need a different machine stay apart
+        self.c.config["projects"]["demo"].pop("parallel_steps")
+        self.c.submit({"project": "demo", "idea": "Add a custom metric library", "idempotency_key": "one-step"})
+        planner = self.c.claim("a")["job"]
+        self.assertEqual(planner["stage"], "plan")
+        self.assertIn("Return ONE task", planner["prompt"])
 
     def lane_card(self, run, explicit):
         from swarmhub.board import get_board
@@ -96,7 +133,7 @@ class ControllerRecoveryTests(unittest.TestCase):
                 self.assertEqual(self.c.get_run(run["id"])["status"], "blocked")
                 self.c.retry(run["id"], {"job_id": impl["id"], "idempotency_key": "owner-retry"})
                 job = self.c.store.get("jobs", impl["id"])
-                self.assertEqual((job["status"], job["harness"], job["limits"]["timeout_s"]), ("queued", expected, 3600))
+                self.assertEqual((job["status"], job["harness"], job["limits"]["timeout_s"]), ("queued", expected, 7200))
 
     def test_an_auto_step_takes_a_free_machine_of_the_other_harness(self):
         for explicit in (False, True):
