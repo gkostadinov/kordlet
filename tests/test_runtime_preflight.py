@@ -15,7 +15,7 @@ class RuntimePreflightTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve(); self.project = self.root / "source"; self.project.mkdir()
-        self.environment = {"PATH": "/previous/bin", "CARGO_BUILD_JOBS": "3", "ACME_VITEST_MAX_WORKERS": "2",
+        self.environment = {"PATH": "/previous/bin", "CARGO_BUILD_JOBS": "3", "VITEST_MAX_WORKERS": "2",
                             "RAYON_NUM_THREADS": "4", "CMAKE_BUILD_PARALLEL_LEVEL": "3", "AUTH_FIXTURE": "private-auth-sentinel"}
         self.settings = {"search_known_roots": False, "node_paths": [], "python_paths": []}
         self.runtimes = {}; self.calls = []; self.verdicts = {}; self.failures = {}

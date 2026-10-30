@@ -78,7 +78,7 @@ integrity failures. Their evidence is not accepted or silently regenerated.
 Expired leases are fenced. Read-only stages can resume when their prerequisites
 are verified. An implementation with an uncertain outcome must first be
 reconciled; timeout or failed process cleanup does not prove that execution has
-stopped. Existing machine reservations and NAS resource locks remain authoritative.
+stopped. Existing machine reservations and agent hub resource locks remain authoritative.
 
 ## Manual mode and attention
 

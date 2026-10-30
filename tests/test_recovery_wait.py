@@ -1,6 +1,6 @@
 """A step waiting to be moved to another machine must not stop its own task.
 
-On 2026-10-28 a Acme step failed on Windows while two sibling steps held the
+On 2026-10-28 an Orbit step failed on Windows while two sibling steps held the
 other machines. Recovery waited only for the busy MacBook, stopped the task after
 five minutes, and left the unstarted steps queued, so retry stayed unavailable.
 """

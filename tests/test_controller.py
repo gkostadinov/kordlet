@@ -85,7 +85,13 @@ class ControllerTests(unittest.TestCase):
         self.plan(tasks=[{"id": k, "title": k, "prompt": "Implement " + k, "harness": "codex", "depends_on": []} for k in ["a", "b"]])
         claimed = {}
         def claim(w):
-            claimed[w] = self.c.claim(w)["job"]
+            # While the other claim is still routing, the router may name the other worker
+            # for the free job; a worker then gets nothing and asks again, as it does when polling.
+            for _ in range(50):
+                claimed[w] = self.c.claim(w)["job"]
+                if claimed[w]:
+                    return
+                time.sleep(0.01)
         threads = [threading.Thread(target=claim, args=(w,)) for w in ["alpha", "beta"]]
         for t in threads:
             t.start()

@@ -1,6 +1,6 @@
 """Read-only intake of existing Agent Hub work into externally managed cards.
 
-The NAS remains authoritative. Imported cards never create runs, leases, models,
+The agent hub remains authoritative. Imported cards never create runs, leases, models,
 merges or deployments. Only an owner-enrolled exact project mapping admits data.
 """
 from __future__ import annotations
@@ -240,7 +240,7 @@ class HubIntake:
             settings = _settings(self.c)
             if settings is None:
                 return {"enabled": False, "availability": "disabled"}
-            # These are the only NAS operations. They run outside controller and
+            # These are the only agent hub operations. They run outside controller and
             # SQLite locks, and are fixed read-only commands with no shell.
             tasks = self._read(settings, "tasks")
             agent_rows = self._read(settings, "agents")

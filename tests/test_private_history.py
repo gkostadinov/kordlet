@@ -36,9 +36,9 @@ class PrivateHistoryTests(unittest.TestCase):
         self.key.chmod(0o600)
         self.reader = ArchiveReader({"enabled": True, "token_file": str(self.key), "timeout_s": 100})
         self.ref = {"session_key": "a" * 64, "machine": "macbook", "provider": "codex", "source_session_id": "source-session-id",
-                    "project_path": "/approved/Acme", "updated_at": "2026-10-24T10:00:00+00:00"}
+                    "project_path": "/approved/Orbit", "updated_at": "2026-10-24T10:00:00+00:00"}
         self.meta = {"session_key": "a" * 64, "machine": "macbook", "provider": "codex", "source_session_id": "source-session-id",
-                     "project": "/approved/Acme", "updated_at": "2026-10-24T10:00:00Z", "message_count": 25, "title": "Approved session"}
+                     "project": "/approved/Orbit", "updated_at": "2026-10-24T10:00:00Z", "message_count": 25, "title": "Approved session"}
 
     def page(self, count=2, text="PRIVATE_CONTEXT_SENTINEL"):
         return {"session": copy.deepcopy(self.meta), "messages": [
@@ -54,7 +54,7 @@ class PrivateHistoryTests(unittest.TestCase):
         self.assertNotIn(self.key.read_text(), request.full_url)
         self.assertEqual(request.get_header("Authorization"), "Bearer " + self.key.read_text())
         self.assertEqual(opened.call_args.kwargs["timeout"], 20)
-        self.assertEqual(page["items"][0]["project"], "/approved/Acme")
+        self.assertEqual(page["items"][0]["project"], "/approved/Orbit")
         self.assertEqual(response.requests, [MAX_RESPONSE + 1])
         handlers = self.reader._opener.handlers
         self.assertFalse(any(type(handler).__name__ == "HTTPRedirectHandler" for handler in handlers))
@@ -89,13 +89,13 @@ class PrivateHistoryTests(unittest.TestCase):
 
     def test_same_project_cwd_change_requires_both_live_approved_paths(self):
         response = self.page()
-        response["session"]["project"] = "/approved/Acme"
-        ref = {**self.ref, "project_path": "/approved/Acme/apps/native_preview"}
-        bindings = [{"project": "repo-one", "machine": "macbook", "path": "/approved/Acme", "subtree": True}]
+        response["session"]["project"] = "/approved/Orbit"
+        ref = {**self.ref, "project_path": "/approved/Orbit/apps/native_preview"}
+        bindings = [{"project": "repo-one", "machine": "macbook", "path": "/approved/Orbit", "subtree": True}]
         with patch.object(self.reader, "_get", return_value=response):
             context = self.reader.read_context(ref, project="repo-one", bindings=bindings)
-            self.assertEqual(context.project_path, "/approved/Acme")
-            self.assertEqual(context.proof()["project_path"], "/approved/Acme")
+            self.assertEqual(context.project_path, "/approved/Orbit")
+            self.assertEqual(context.proof()["project_path"], "/approved/Orbit")
             with self.assertRaises(HistoryError): self.reader.read_context(ref)
             with self.assertRaises(HistoryError): self.reader.read_context(ref, project="other-project", bindings=bindings)
             only_original = [{"project": "repo-one", "machine": "macbook", "path": ref["project_path"]}]
@@ -107,7 +107,7 @@ class PrivateHistoryTests(unittest.TestCase):
             self.reader.read_context(ref, project="repo-one", bindings=bindings)
 
     def test_windows_cwd_parent_move_accepts_two_exact_approved_bindings(self):
-        parent = "C:\\Users\\Person\\Acme\\build\\qa"
+        parent = "C:\\Users\\Person\\Orbit\\build\\qa"
         original = parent + "\\apps\\desktop\\src-tauri\\src\\native_preview"
         ref = {**self.ref, "machine": "windows", "project_path": original}
         response = self.page(); response["session"].update(machine="windows", project=parent)
@@ -151,17 +151,25 @@ class PrivateHistoryTests(unittest.TestCase):
                 self.reader.read_context(self.ref)
 
     def test_grants_require_project_machine_exact_path_or_explicit_boundary_subtree(self):
-        binding = {"project": "repo-one", "machine": "macbook", "path": "/approved/Acme"}
+        binding = {"project": "repo-one", "machine": "macbook", "path": "/approved/Orbit"}
         self.assertTrue(grant_allows([binding], "repo-one", self.ref))
         self.assertFalse(grant_allows([binding], "repo-other", self.ref))
         self.assertFalse(grant_allows([{**binding, "machine": "macos-vm"}], "repo-one", self.ref))
-        child = {**self.ref, "project_path": "/approved/Acme/.claude/worktrees/one"}
+        child = {**self.ref, "project_path": "/approved/Orbit/.claude/worktrees/one"}
         self.assertFalse(grant_allows([binding], "repo-one", child))
         self.assertTrue(grant_allows([{**binding, "subtree": True}], "repo-one", child))
-        self.assertFalse(grant_allows([{**binding, "subtree": True}], "repo-one", {**self.ref, "project_path": "/approved/AcmeOther"}))
-        windows = {**self.ref, "machine": "windows", "project_path": "C:\\CODE\\Acme\\child"}
-        self.assertTrue(grant_allows([{**binding, "machine": "windows", "path": "c:/code/acme", "subtree": True}], "repo-one", windows))
-        self.assertFalse(grant_allows([{**binding, "machine": "windows", "path": "c:/code/acme-other", "subtree": True}], "repo-one", windows))
+        self.assertFalse(grant_allows([{**binding, "subtree": True}], "repo-one", {**self.ref, "project_path": "/approved/OrbitOther"}))
+        windows = {**self.ref, "machine": "windows", "project_path": "C:\\CODE\\Orbit\\child"}
+        self.assertTrue(grant_allows([{**binding, "machine": "windows", "path": "c:/code/orbit", "subtree": True}], "repo-one", windows))
+        self.assertFalse(grant_allows([{**binding, "machine": "windows", "path": "c:/code/orbit-other", "subtree": True}], "repo-one", windows))
+
+    def test_any_configured_machine_name_works_and_windows_paths_are_known_by_their_drive(self):
+        studio = {**self.ref, "machine": "studio-pc", "project_path": "D:\\Work\\Orbit\\app"}
+        self.assertTrue(grant_allows([{"project": "repo-one", "machine": "studio-pc", "path": "d:/work/orbit", "subtree": True}], "repo-one", studio))
+        self.assertFalse(grant_allows([{"project": "repo-one", "machine": "laptop", "path": "d:/work/orbit", "subtree": True}], "repo-one", studio))
+        for machine in ("Studio PC", "../macbook", "", None, "x" * 65):
+            with self.assertRaises(HistoryError):
+                self.reader.list_page(node=machine)
 
     def test_reference_digest_is_canonical_but_every_binding_field_changes_it(self):
         digest = context_ref_digest(self.ref)
@@ -169,13 +177,13 @@ class PrivateHistoryTests(unittest.TestCase):
         self.assertNotEqual(digest, context_ref_digest({**self.ref, "project_path": "/approved/Other"}))
 
     def test_path_discovery_reads_only_local_git_metadata_caches_no_session_text_and_rotates(self):
-        source = self.root / "Acme"; source.mkdir()
+        source = self.root / "Orbit"; source.mkdir()
         reader = SimpleNamespace(list_page=lambda **_: {"items": [{"project": str(source)}], "next_cursor": None})
         state = self.root / "state"; state.mkdir()
         discovery = HistoryPaths(reader, "macbook", state)
-        with patch("swarmhub.private_history.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "https://github.com/owner/Acme.git\n")) as process:
+        with patch("swarmhub.private_history.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "https://github.com/owner/Orbit.git\n")) as process:
             discovery.scan()
-        self.assertEqual(discovery.observations(), [{"path": str(source), "github_repo": "owner/acme"}])
+        self.assertEqual(discovery.observations(), [{"path": str(source), "github_repo": "owner/orbit"}])
         self.assertEqual(process.call_args.args[0], ["git", "-C", str(source), "remote", "get-url", "--all", "origin"])
         self.assertNotIn("fetch", process.call_args.args[0])
         cached = json.loads(discovery.cache.read_text())
@@ -188,10 +196,10 @@ class PrivateHistoryTests(unittest.TestCase):
         self.assertNotEqual(first, second)
 
     def test_path_discovery_does_not_publish_credential_urls(self):
-        source = self.root / "Acme"; source.mkdir()
+        source = self.root / "Orbit"; source.mkdir()
         reader = SimpleNamespace(list_page=lambda **_: {"items": [{"project": str(source)}], "next_cursor": None})
         discovery = HistoryPaths(reader, "macbook", self.root)
-        with patch("swarmhub.private_history.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "https://secret@github.com/owner/Acme.git\n")):
+        with patch("swarmhub.private_history.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "https://secret@github.com/owner/Orbit.git\n")):
             discovery.scan()
         self.assertEqual(discovery.observations(), [])
 

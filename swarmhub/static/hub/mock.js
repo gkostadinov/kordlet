@@ -16,7 +16,7 @@ const SESSION = { claude: '7f3c9a2e-41d8-4b9e-a3f1-2c6d8e0b5a17', codex: '019a3c
 const JOBS = {
   'job-demo-impl-1': { id: 'job-demo-impl-1', run_id: 'run-demo-csv', card_id: 'card-demo-csv', stage: 'implement', title: 'Export service and column mapping', harness: 'claude', worker_id: 'macbook-worker', machine: 'macbook', started_at: iso(T0 - 252), session_id: SESSION.claude },
   'job-demo-impl-2': { id: 'job-demo-impl-2', run_id: 'run-demo-csv', card_id: 'card-demo-csv', stage: 'implement', title: 'Toolbar export button', harness: 'codex', worker_id: 'ubuntu-worker', machine: 'ubuntu-vm', started_at: iso(T0 - 188), session_id: SESSION.codex },
-  'job-demo-test': { id: 'job-demo-test', run_id: 'run-demo-flaky', card_id: 'card-demo-flaky', stage: 'test', title: 'Test', harness: null, worker_id: 'windows-worker', machine: 'trinitypc-win', started_at: iso(T0 - 61), session_id: null },
+  'job-demo-test': { id: 'job-demo-test', run_id: 'run-demo-flaky', card_id: 'card-demo-flaky', stage: 'test', title: 'Test', harness: null, worker_id: 'windows-worker', machine: 'windows-pc', started_at: iso(T0 - 61), session_id: null },
 };
 const entries = new Map(Object.keys(JOBS).map((id) => [id, new Map()]));
 const steers = new Map(Object.keys(JOBS).map((id) => [id, []]));
@@ -50,7 +50,7 @@ const FILE = `<script lang="ts">
 </table>`;
 
 const claudeScript = [
-  [0, (j) => emit(j, { id: 'init-0', kind: 'system', text: 'Claude Code · claude-opus-4 · session ' + SESSION.claude.slice(0, 8) + ' · /work/acme (worktree)' })],
+  [0, (j) => emit(j, { id: 'init-0', kind: 'system', text: 'Claude Code · claude-opus-4 · session ' + SESSION.claude.slice(0, 8) + ' · /work/orbit (worktree)' })],
   [600, (j) => emit(j, { id: 'r1', kind: 'reasoning', text: 'The task wants CSV export that respects the current filters. I should find where the jobs table keeps its filter state, then add a pure export function so it is easy to test, and only then wire the UI.' })],
   [900, (j) => emit(j, { id: 'm1', kind: 'message', text: 'I’ll start by finding how the jobs table is rendered and where its **filter state** lives, then add a small, testable `exportCsv()` helper.' })],
   [700, (j) => emit(j, { id: 'todo', kind: 'todo', items: [{ text: 'Find the jobs table and its filter state', done: false }, { text: 'Add exportCsv() with column mapping', done: false }, { text: 'Cover quoting and filtering with tests', done: false }, { text: 'Run the jobs test suite', done: false }] })],
@@ -157,7 +157,7 @@ function activeJob(id) {
 }
 
 function card(id) {
-  const base = { project, autopilot: true, assignee: { harness: 'claude' }, target_branch: 'main', source_context: { branch: 'main', github_repo: 'demo/acme' }, completion_action: 'merge',
+  const base = { project, autopilot: true, assignee: { harness: 'claude' }, target_branch: 'main', source_context: { branch: 'main', github_repo: 'demo/orbit' }, completion_action: 'merge',
     created_at: iso(T0 - 1800), updated_at: iso(now() - 5), retry: { available: false }, available_transitions: [], revision: 0, ci_autofix: true, _demo: true };
   if (id === 'card-demo-csv') return { ...base, id, title: 'Add CSV export to the jobs table', description: 'Let users export the jobs table as CSV.\n\n- Respect the current filters\n- Use the visible column labels as the header\n- Add a toolbar button', lane: 'implement', status: 'implementing', run_id: 'run-demo-csv',
     active_jobs: ['job-demo-impl-1', 'job-demo-impl-2'].map((job) => ({ id: job, stage: 'implement', status: 'running', worker_id: JOBS[job].worker_id, harness: JOBS[job].harness, started_at: JOBS[job].started_at })),
@@ -191,7 +191,7 @@ function runRecord(id) {
       { id: 3, run_id: id, kind: 'job.started', data: { job_id: 'job-demo-impl-1', stage: 'implement', machine: 'macbook' }, created_at: JOBS['job-demo-impl-1'].started_at },
       { id: 4, run_id: id, kind: 'job.started', data: { job_id: 'job-demo-impl-2', stage: 'implement', machine: 'ubuntu-vm' }, created_at: JOBS['job-demo-impl-2'].started_at }] };
   if (id === 'run-demo-flaky') return { id, card_id: 'card-demo-flaky', project, idea: 'Fix flaky upload retry after network loss', status: 'testing', cycle: 0, created_at: iso(T0 - 2400), updated_at: iso(now()), approvals: [], deployments: [], artifacts: [],
-    jobs: [job('job-demo-test', { stage: 'test', title: 'Test', status: 'running', worker_id: 'windows-worker', machine: 'trinitypc-win', started_at: JOBS['job-demo-test'].started_at })],
+    jobs: [job('job-demo-test', { stage: 'test', title: 'Test', status: 'running', worker_id: 'windows-worker', machine: 'windows-pc', started_at: JOBS['job-demo-test'].started_at })],
     messages: [{ id: 'msg-demo-2', run_id: id, role: 'user', text: 'Uploads sometimes never resume after the network drops. Fix the retry.', created_at: iso(T0 - 2400) }, ...extraMessages[id]], events: [] };
   if (id === 'run-demo-onboard') return { id, card_id: 'card-demo-onboard', project, idea: 'Ship the onboarding checklist', status: 'completed', cycle: 0, created_at: iso(T0 - 5000), updated_at: iso(now()), approvals, deployments, deployment: deployments.at(-1), artifacts: [], jobs: [],
     messages: [{ id: 'msg-demo-3', run_id: id, role: 'assistant', source: 'controller_deploy', status: approvals[0].status === 'pending' ? 'awaiting_approval' : 'answered', approval_id: approvals[0].id, in_reply_to: 'x',
@@ -202,7 +202,7 @@ function runRecord(id) {
 function liveWorkers(real) {
   const active = Object.keys(JOBS).map(activeJob);
   const byWorker = (id) => active.filter((job) => job.worker_id === id);
-  const base = (real?.workers?.length ? real.workers : [{ id: 'macbook-worker', machine: 'macbook', harnesses: ['codex', 'claude'] }, { id: 'ubuntu-worker', machine: 'ubuntu-vm', harnesses: ['codex'] }, { id: 'windows-worker', machine: 'trinitypc-win', harnesses: ['codex', 'claude'] }, { id: 'macos-worker', machine: 'macos-vm', harnesses: ['codex'] }]);
+  const base = (real?.workers?.length ? real.workers : [{ id: 'macbook-worker', machine: 'macbook', harnesses: ['codex', 'claude'] }, { id: 'ubuntu-worker', machine: 'ubuntu-vm', harnesses: ['codex'] }, { id: 'windows-worker', machine: 'windows-pc', harnesses: ['codex', 'claude'] }, { id: 'macos-worker', machine: 'macos-vm', harnesses: ['codex'] }]);
   return base.map((worker) => ({ ...worker, online: worker.id !== 'macos-worker', last_seen_s: worker.id !== 'macos-worker' ? 3 : 4200, enabled: true, capacity: 1, interactive_lane: true, jobs: byWorker(worker.id) }));
 }
 let lastReal = null;

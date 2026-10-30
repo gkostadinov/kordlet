@@ -38,21 +38,21 @@ class StaleHubLockTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_recorded_locks_are_released_at_startup_and_forgotten(self):
-        self.worker._record_hub_lock("kordlet:managed:w:acme", True)
+        self.worker._record_hub_lock("kordlet:managed:w:orbit", True)
         self.worker._record_hub_lock("kordlet:managed:w:other", True)
         self.worker._record_hub_lock("kordlet:managed:w:other", False)
-        self.assertEqual(json.loads((self.worker.state / "hub-locks.json").read_text()), ["kordlet:managed:w:acme"])
+        self.assertEqual(json.loads((self.worker.state / "hub-locks.json").read_text()), ["kordlet:managed:w:orbit"])
         self.worker._release_stale_hub_locks()
-        self.assertEqual(self.bridge.released, ["kordlet:managed:w:acme"])
+        self.assertEqual(self.bridge.released, ["kordlet:managed:w:orbit"])
         self.assertEqual(json.loads((self.worker.state / "hub-locks.json").read_text()), [])
 
     def test_a_stale_lock_is_released_before_the_next_job_takes_it_but_a_held_one_is_kept(self):
-        # 2026-10-29: the hub was down when the macbook worker restarted, so its own lock refused every Acme job.
-        self.worker._record_hub_lock("kordlet:managed:w:acme", True)
+        # 2026-10-29: the hub was down when the macbook worker restarted, so its own lock refused every Orbit job.
+        self.worker._record_hub_lock("kordlet:managed:w:orbit", True)
         self.worker._record_hub_lock("kordlet:managed:w:held", True)
         self.bridge.acquire("kordlet:managed:w:held")
         self.worker._release_stale_hub_locks()
-        self.assertEqual(self.bridge.released, ["kordlet:managed:w:acme"])
+        self.assertEqual(self.bridge.released, ["kordlet:managed:w:orbit"])
         self.assertEqual(json.loads((self.worker.state / "hub-locks.json").read_text()), ["kordlet:managed:w:held"])
 
     def test_a_refused_project_lock_lets_another_machine_take_the_job(self):

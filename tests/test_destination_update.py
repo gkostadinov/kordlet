@@ -1,6 +1,6 @@
 """A destination that moved before anything was published is brought up to date automatically.
 
-On 2026-10-28 a Acme task passed tests and review, but releases/v1.7.0 had moved
+On 2026-10-28 an Orbit task passed tests and review, but releases/v1.7.0 had moved
 on while it ran. The merge adapter refused before pushing anything, Kordlet treated
 that as an unknown publication outcome, and the task waited on the owner for good.
 """
@@ -226,7 +226,7 @@ class DestinationUpdateTests(unittest.TestCase):
         legacy = self.moved(self.merge)
         legacy.update(error="command_failed", summary="Merge command 1 failed.\nDestination changed; integrate and retest before publication")
         for key in ("destination", "failure"): legacy["data"].pop(key)
-        with self.c.store.transaction():  # an older failed step of the run, as on the live Acme card
+        with self.c.store.transaction():  # an older failed step of the run, as on the live Orbit card
             earlier = next(job for job in self.c.store.all("jobs", self.root["id"]) if job["stage"] == "review")
             earlier = {**earlier, "id": "job-earlier-review", "status": "failed", "cycle": -1, "result": {"ok": False, "summary": "Not approved"}}
             self.c.store.put("jobs", earlier)

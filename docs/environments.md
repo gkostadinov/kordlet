@@ -11,14 +11,14 @@ request.
   "environments": {
     "staging": {
       "auto": true,
-      "deploy_commands": [["/opt/deploy/acme-web", "staging"]],
+      "deploy_commands": [["/opt/deploy/web-app", "staging"]],
       "health_url": "https://staging.example.com/health",
       "health_commit_field": "revision",
       "deploy_worker": "ubuntu-worker"
     },
     "production": {
       "approval": true,
-      "deploy_commands": [["/opt/deploy/acme-web", "production"]],
+      "deploy_commands": [["/opt/deploy/web-app", "production"]],
       "health_url": "https://example.com/health",
       "health_commit_field": "revision",
       "deploy_worker": "ubuntu-worker"

@@ -2,12 +2,12 @@
 
 The stdio MCP bridge lets a Codex or Claude session submit work, inspect results,
 ask follow-up questions, manage enrolled nodes, and read account quota evidence.
-It uses the session's existing model access and a scoped Swarm Hub credential.
+It uses the session's existing model access and a scoped Kordlet credential.
 The bridge itself makes no model inference calls and requires no OpenAI API key.
 
 ## Connect a brain
 
-Create a private client JSON outside the source tree and NAS:
+Create a private client JSON outside the source tree and shared storage:
 
 ```json
 {
@@ -16,7 +16,7 @@ Create a private client JSON outside the source tree and NAS:
 }
 ```
 
-The key file contains a Swarm Hub brain token, with mode `0600` on POSIX.
+The key file contains a Kordlet brain token, with mode `0600` on POSIX.
 Do not put the value in the client config, MCP arguments, prompts or URLs.
 Enroll its file in the controller's private config using only the projects and
 scopes this brain needs:
@@ -50,7 +50,7 @@ Register this command as a stdio MCP server in the chosen harness:
 python3 -m swarmhub.brain_mcp --config /private/path/brain-client.json
 ```
 
-Use the absolute Python executable from an environment where Swarm Hub is
+Use the absolute Python executable from an environment where Kordlet is
 installed. The process speaks newline-delimited JSON-RPC on stdin/stdout and
 negotiates MCP `2024-11-05` or `2025-03-26`; startup and errors never print a token.
 The bridge supports `initialize`, `notifications/initialized`, `ping`,

@@ -1,4 +1,4 @@
-"""Bridge to the authoritative existing NAS hub through its bounded launcher."""
+"""Bridge to an existing agent hub, which stays authoritative, through its bounded launcher."""
 from __future__ import annotations
 
 import json

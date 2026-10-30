@@ -61,7 +61,7 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.assertEqual(self.c.get_run(run["id"])["status"], "completed")
 
     def test_a_step_the_worker_stopped_for_time_is_retried_with_twice_the_time(self):
-        # On 2026-10-28 a 30-minute Acme UI step ran out of time; the worker had stopped Claude itself,
+        # On 2026-10-28 a 30-minute Orbit UI step ran out of time; the worker had stopped Claude itself,
         # yet recovery waited for a worker restart that never came and handed the task to the owner.
         run = self.submit()
         impl = self.c.claim("a")["job"]

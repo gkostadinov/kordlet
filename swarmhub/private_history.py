@@ -24,7 +24,8 @@ from .config import read_secret
 from .procs import NO_WINDOW
 from .source_sync import _remote_repo
 
-NODES = {"macbook", "macos-vm", "ubuntu-vm", "windows"}
+# A machine as the archive names it; each worker and the controller config say which one is theirs.
+NODE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 PROVIDERS = {"codex", "claude"}
 MAX_RESPONSE = 512 * 1024
 MAX_CONTEXT = 24000
@@ -51,10 +52,18 @@ def _time(value):
         raise HistoryError("Private history timestamp is invalid") from None
 
 
+def is_node(value):
+    return isinstance(value, str) and NODE.fullmatch(value) is not None
+
+
+def _windows(path):
+    return re.match(r"[A-Za-z]:[\\/]", path) is not None
+
+
 def project_path(machine, value):
-    if machine not in NODES or not isinstance(value, str) or not 1 <= len(value) <= 4096 or any(ord(c) < 32 for c in value):
+    if not is_node(machine) or not isinstance(value, str) or not 1 <= len(value) <= 4096 or any(ord(c) < 32 for c in value):
         raise HistoryError("Private history project path is invalid")
-    if machine == "windows":
+    if _windows(value):
         if not ntpath.isabs(value) or not ntpath.splitdrive(value)[0]:
             raise HistoryError("Private history project path is not absolute")
         return ntpath.normcase(ntpath.normpath(value))
@@ -68,7 +77,7 @@ def validate_ref(ref):
         raise HistoryError("Private history reference has invalid fields")
     if not isinstance(ref["session_key"], str) or not re.fullmatch(r"[a-f0-9]{64}", ref["session_key"]):
         raise HistoryError("Private history session reference is invalid")
-    if not isinstance(ref["machine"], str) or not isinstance(ref["provider"], str) or ref["machine"] not in NODES or ref["provider"] not in PROVIDERS:
+    if not isinstance(ref["machine"], str) or not isinstance(ref["provider"], str) or not is_node(ref["machine"]) or ref["provider"] not in PROVIDERS:
         raise HistoryError("Private history source is unsupported")
     session_id = ref["source_session_id"]
     if not isinstance(session_id, str) or not 1 <= len(session_id) <= 512 or any(ord(c) < 32 for c in session_id):
@@ -97,7 +106,7 @@ def grant_allows(bindings, project, ref):
             root = project_path(ref["machine"], binding.get("path"))
         except HistoryError:
             continue
-        separator = "\\" if ref["machine"] == "windows" else "/"
+        separator = "\\" if _windows(root) else "/"
         if candidate == root or binding.get("subtree", False) and candidate.startswith(root.rstrip(separator) + separator):
             return True
     return False
@@ -204,7 +213,7 @@ class ArchiveReader:
             raise HistoryError("Private history page limit must be 1–100")
         values = {"limit": limit}
         if node is not None:
-            if node not in NODES:
+            if not is_node(node):
                 raise HistoryError("Unknown private history machine")
             values["node"] = node
         if provider is not None:
@@ -323,7 +332,7 @@ class HistoryPaths:
                 self.paths = {}
 
     def scan(self):
-        if self.node not in NODES:
+        if not is_node(self.node):
             return
         try:
             page = self.reader.list_page(cursor=self.cursor, node=self.node, limit=100)
@@ -365,7 +374,7 @@ class HistoryPaths:
             return
 
     def poll(self):
-        if self.node not in NODES or time.monotonic() - self.last_scan < 120 or self.thread and self.thread.is_alive():
+        if not is_node(self.node) or time.monotonic() - self.last_scan < 120 or self.thread and self.thread.is_alive():
             return
         self.last_scan = time.monotonic()
         self.thread = threading.Thread(target=self.scan, name="private-history-paths", daemon=True)

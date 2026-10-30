@@ -400,9 +400,10 @@ class Controller(Management):
         if (not isinstance(evidence_answers, bool) or not isinstance(evidence_harnesses, list)
                 or not set(evidence_harnesses) <= set(harnesses) or not evidence_answers and evidence_harnesses):
             raise ValueError("Invalid context-only evidence capability")
+        from .private_history import is_node
         private_history = body.get("private_history", False)
         history_node = body.get("private_history_node")
-        if (not isinstance(private_history, bool) or history_node is not None and history_node not in {"macbook", "macos-vm", "ubuntu-vm", "windows"}
+        if (not isinstance(private_history, bool) or history_node is not None and not is_node(history_node)
                 or not private_history and history_node is not None):
             raise ValueError("Invalid private history capability")
         expected_node = self.config.get("session_history", {}).get("worker_nodes", {}).get(worker_id)

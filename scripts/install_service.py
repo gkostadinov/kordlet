@@ -122,7 +122,9 @@ def build_plan(kind, name, source, config, python, *, platform=None, home=None, 
     runner, log = state / "run.py", state / "service.log"
     argv = [python, "-u", str(runner)]
     environment = {"PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1"}
-    for key in ("PATH", "CARGO_BUILD_JOBS", "ACME_VITEST_MAX_WORKERS", "RAYON_NUM_THREADS", "CMAKE_BUILD_PARALLEL_LEVEL"):
+    # Build concurrency limits a project reads, e.g. VITEST_MAX_WORKERS; never secrets.
+    limits = sorted(key for key in os.environ if key.endswith("_MAX_WORKERS"))
+    for key in ("PATH", "CARGO_BUILD_JOBS", "RAYON_NUM_THREADS", "CMAKE_BUILD_PARALLEL_LEVEL", *limits):
         if os.environ.get(key):
             environment[key] = checked(os.environ[key])
     if platform == "linux":

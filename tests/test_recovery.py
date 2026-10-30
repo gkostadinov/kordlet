@@ -85,14 +85,14 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(decision["evidence"]["observed_cost_usd"], 0)
 
     def test_review_findings_get_six_repair_rounds_by_default(self):
-        # On 2026-10-29 three Acme tasks stopped after two repairs while each review found fewer, narrower problems.
+        # On 2026-10-29 three Orbit tasks stopped after two repairs while each review found fewer, narrower problems.
         self.run["cycle"] = self.job["cycle"] = self.point["cycle"] = 5
         self.assertEqual(self.decide()["action"], "repair")
         self.run["cycle"] = self.job["cycle"] = self.point["cycle"] = 6
         self.assertEqual(self.decide()["reason"], "code_repair_budget_exhausted")
 
     def test_parallel_steps_that_conflict_get_a_combining_step_not_an_owner_stop(self):
-        # 2026-10-29: two parallel Acme steps both edited DESIGN_SYSTEM.md and Test stopped for the owner.
+        # 2026-10-29: two parallel Orbit steps both edited DESIGN_SYSTEM.md and Test stopped for the owner.
         self.job.update(stage="test", result={"ok": False, "error": "authority_required",
             "summary": "Dependency merge conflict; requires repair: apps/desktop/DESIGN_SYSTEM.md",
             "data": {"failure": {"category": "configuration", "reason": "authority_required", "repair_code": False}}})

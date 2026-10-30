@@ -19,7 +19,7 @@ python3 scripts/install_service.py \
 
 On Windows the logon task runs `conhost.exe --headless python.exe`: the service
 gets a console that never shows a window, and every program it starts (codex,
-claude, git, the NAS hub script and the ssh it opens) shares that hidden
+claude, git, the agent hub script and the ssh it opens) shares that hidden
 console. Kordlet also starts its own children with `CREATE_NO_WINDOW` and starts
 Python children with `python.exe`, never `pythonw.exe`: a process without a
 console makes Windows open a new terminal window for each console program it
@@ -93,8 +93,8 @@ profile's normal ACLs. The runner redirects stdout/stderr into `service.log`;
 initial manager errors remain available through the platform manager. Configure
 normal log rotation if needed. No full shell environment or secret environment
 variables are copied into definitions. The installer preserves only PATH and
-known concurrency settings when present, including CARGO_BUILD_JOBS and
-ACME_VITEST_MAX_WORKERS. Install from the machine's normal configured shell.
+known concurrency settings when present: CARGO_BUILD_JOBS, RAYON_NUM_THREADS,
+CMAKE_BUILD_PARALLEL_LEVEL and any `*_MAX_WORKERS`. Install from the machine's normal configured shell.
 
 Installed controllers hold an OS file lock in their data directory for their
 entire lifetime. Another installed controller using that directory exits before

@@ -1,5 +1,9 @@
 # Existing agent sessions on the board
 
+The Agent Hub is an optional, separate coordination CLI; it is not part of this
+repository. Without `hub` (worker) and `hub_intake` (controller) settings,
+workers take no hub locks and no hub cards appear.
+
 Kordlet can observe tasks already coordinated through the Agent Hub. The original
 Codex, Claude, or other agent session remains responsible for that work. Intake
 creates a read-only board card; it does not start another agent, create a run,

@@ -28,7 +28,7 @@ class WorkerPrivateHistoryTests(unittest.TestCase):
             "private_history": {"enabled": True, "token_file": str(reader_key), "node": "macbook"}}
         self.worker = Worker(self.config)
         self.ref = {"session_key": "a" * 64, "machine": "macbook", "provider": "codex", "source_session_id": "old-source-session",
-                    "project_path": "/approved/Acme", "updated_at": "2026-10-24T10:00:00+00:00"}
+                    "project_path": "/approved/Orbit", "updated_at": "2026-10-24T10:00:00+00:00"}
         prompt = "Controller facts only. Answer the owner's question."
         self.job = {"id": "job-history", "run_id": "run-history", "project": "repo-history", "history_project": "repo-history",
             "stage": "answer", "worker_id": self.worker.id, "lease_token": "long-private-lease-token-1234567890", "lease_until": time.time() + 90,
@@ -36,7 +36,7 @@ class WorkerPrivateHistoryTests(unittest.TestCase):
             "evidence_context_sha256": hashlib.sha256(prompt.encode()).hexdigest(), "workspace": {}, "project_config": {}, "context": [],
             "private_context_ref": self.ref, "private_context_ref_sha256": context_ref_digest(self.ref)}
         self.context = PrivateContext(SENTINEL, hashlib.sha256(SENTINEL.encode()).hexdigest(), 2, False, self.ref["updated_at"])
-        self.grants = {"bindings": [{"project": "repo-history", "machine": "macbook", "path": "/approved/Acme"}]}
+        self.grants = {"bindings": [{"project": "repo-history", "machine": "macbook", "path": "/approved/Orbit"}]}
 
     def test_bound_context_is_only_in_model_stdin_and_provenance_has_no_body(self):
         original = copy.deepcopy(self.job)
@@ -128,7 +128,7 @@ class WorkerPrivateHistoryTests(unittest.TestCase):
 
     def test_worker_passes_live_scope_and_warns_about_cached_observation(self):
         context = PrivateContext(SENTINEL, hashlib.sha256(SENTINEL.encode()).hexdigest(), 2, False,
-                                 "2026-10-23T10:00:00Z", "/approved/Acme/other-workdir", True)
+                                 "2026-10-23T10:00:00Z", "/approved/Orbit/other-workdir", True)
         def read(ref, *, project, bindings):
             self.assertEqual(project, "repo-history")
             self.assertEqual(bindings, self.grants["bindings"])
@@ -144,7 +144,7 @@ class WorkerPrivateHistoryTests(unittest.TestCase):
             result = self.worker.execute(self.job)
         self.assertTrue(result["ok"])
         self.assertTrue(result["data"]["answer"]["private_context"]["cache_behind"])
-        self.assertEqual(result["data"]["answer"]["private_context"]["project_path"], "/approved/Acme/other-workdir")
+        self.assertEqual(result["data"]["answer"]["private_context"]["project_path"], "/approved/Orbit/other-workdir")
         self.assertNotIn(SENTINEL, json.dumps(result))
 
     def test_unapproved_current_cwd_is_context_error_before_provider(self):

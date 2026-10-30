@@ -13,7 +13,7 @@ class HistoryWorktreeTests(unittest.TestCase):
                      "C:\\Users\\user\\Development\\KordletWorktrees\\acceptance\\run-1\\job-2-attempt-1",
                      "/home/user/.config/kordlet/worker-state/managed-sources/repo"):
             self.assertTrue(kordlet_workspace(path), path)
-        for path in ("/Users/user/Development/acme", "C:\\Users\\user\\Development\\acme", "/Users/user/.codex/worktrees/abc/acme"):
+        for path in ("/Users/user/Development/orbit", "C:\\Users\\user\\Development\\orbit", "/Users/user/.codex/worktrees/abc/orbit"):
             self.assertFalse(kordlet_workspace(path), path)
 
     def test_full_or_worktree_bindings_never_reject_a_heartbeat_and_old_ones_are_cleaned(self):

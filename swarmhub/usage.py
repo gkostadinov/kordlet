@@ -105,7 +105,7 @@ def _codex_rate_limits(settings):
 
     try:
         send({"id": 0, "method": "initialize", "params": {"clientInfo": {
-            "name": "swarmhub_quota", "title": "Swarm Hub quota observation", "version": "0.1.0"}}})
+            "name": "swarmhub_quota", "title": "Kordlet quota observation", "version": "0.1.0"}}})
         receive(0)
         send({"method": "initialized", "params": {}})
         send({"id": 1, "method": "account/rateLimits/read"})

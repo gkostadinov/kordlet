@@ -11,12 +11,12 @@ import threading
 import time
 
 from .adapters import redact
+from .private_history import is_node
 from .config import identifier
 from .store import now, uid
 
 STATUS_KEY = "session_history:status"
 HISTORY_REASON = "Imported conversation history is read-only. Ask a follow-up or create a separate task for new work."
-NODES = {"macbook", "macos-vm", "ubuntu-vm", "windows"}
 
 
 def source_identity(meta):
@@ -46,7 +46,7 @@ def _date(value):
 
 
 def _metadata(item):
-    if not isinstance(item, dict) or item.get("provider") not in {"codex", "claude"} or item.get("machine") not in NODES:
+    if not isinstance(item, dict) or item.get("provider") not in {"codex", "claude"} or not is_node(item.get("machine")):
         return None
     key, source = item.get("session_key"), item.get("source_session_id")
     if (not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{64}", key)
@@ -106,7 +106,7 @@ def record_paths(c, worker_id, observations):
         worker = c.store.get("workers", worker_id) or {}
         machine = worker.get("private_history_node")
         expected = c.config.get("session_history", {}).get("worker_nodes", {}).get(worker_id)
-        if not worker.get("private_history") or machine not in NODES or machine != expected:
+        if not worker.get("private_history") or not is_node(machine) or machine != expected:
             return
         node = c.store.get("nodes", worker_id) or {}
         if node.get("revoked"):

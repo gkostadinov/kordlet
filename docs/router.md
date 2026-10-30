@@ -1,6 +1,6 @@
 # Interchangeable decision routers
 
-Swarm Hub accepts a TypeSafe System One HTTP endpoint. Jev and Laya use the same
+Kordlet accepts a TypeSafe System One HTTP endpoint. Jev and Laya use the same
 `POST /v1/systemone` request shape: `{model, state, questions}`. The controller
 filters worker eligibility before routing; the model can only select a supplied
 worker/harness option. Planning and implementation still run through Codex or
@@ -41,7 +41,7 @@ The Laya entry can instead reference its own private key file when the inference
 server requires authentication. Endpoint settings prevent the Jev key from being
 reused for another backend. Secret files must be regular files owned by the
 current user with no group/world access on POSIX. No credentials belong in URLs,
-source, traces or the NAS. Non-loopback HTTP requires the explicit trusted config
+source, traces or shared storage. Non-loopback HTTP requires the explicit trusted config
 setting `allow_http: true`; use HTTPS across machines. Redirects are refused.
 
 `request_options` supports only `max_len`, `head_max_len`, `lang` and `task`.
@@ -54,7 +54,7 @@ The inspected upstream [HTTP API](https://github.com/NandhaKishorM/laya/blob/mai
 and [server implementation](https://github.com/NandhaKishorM/laya/blob/main/laya/serve.py)
 already implement `/v1/systemone`. A custom proxy is unnecessary. The optional
 inference service can run in a separate environment with `laya[serve]`; installing
-Swarm Hub never installs PyTorch, Transformers, or model checkpoints. No Laya
+Kordlet never installs PyTorch, Transformers, or model checkpoints. No Laya
 weights were downloaded as part of this integration.
 
 For a future local experiment, install and pin a reviewed Laya release in its
@@ -72,7 +72,7 @@ input truncation. `LAYA_JEV_STRICT=1` removes these diagnostic fields; it is not
 needed by this client.
 
 Laya's `confidence` is normalized entropy; Jev's Choice `confidence` is a different
-statistic. Swarm Hub computes a shared concentration metric directly from each
+statistic. Kordlet computes a shared concentration metric directly from each
 validated distribution:
 
 `(max_probability - 1 / option_count) / (1 - 1 / option_count)`.

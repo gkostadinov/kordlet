@@ -5,6 +5,8 @@ import re
 import subprocess
 import sys
 
+PLACEHOLDERS = {"user", "username", "token", "password", "secret"}
+
 
 def inspect(root: Path):
     found = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True).stdout
@@ -35,8 +37,11 @@ def inspect(root: Path):
         for pattern, reason in checks:
             if re.search(pattern, text):
                 failures.append((name, reason))
-        for match in re.finditer(r"(?i)https?://[^\s/@]+:[^\s/@]+@([A-Za-z0-9.-]+)", text):
-            host = match.group(1).lower()
+        for match in re.finditer(r"(?i)https?://([^\s/@]+):([^\s/@]+)@([A-Za-z0-9.-]+)", text):
+            user, secret, host = match.group(1).lower(), match.group(2).lower(), match.group(3).lower()
+            # Test fixtures spell the credential as a placeholder, e.g. https://user:token@github.com.
+            if user in PLACEHOLDERS and secret in PLACEHOLDERS:
+                continue
             if host not in {"example.com", "example.org", "example.net", "localhost"} and not host.endswith((".test", ".invalid", ".example", ".example.com", ".example.org", ".example.net")):
                 failures.append((name, "authenticated URL"))
     return paths, failures

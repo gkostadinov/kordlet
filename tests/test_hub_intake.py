@@ -191,9 +191,9 @@ class HubIntakeTests(unittest.TestCase):
         self.assertEqual(self.cards()[0]["project"], "approved")
 
     def test_automatic_mapping_supports_unique_plain_name_windows_posix_and_canonical_repo(self):
-        self.config["projects"]["approved"]["github_repo"] = "owner/Acme"
+        self.config["projects"]["approved"]["github_repo"] = "owner/Orbit"
         self.config["hub_intake"].update(project_map={}, auto_map_projects=True)
-        for index, source in enumerate(("Acme", "C:\\Users\\Person\\Development\\Acme", "/home/user/code/Acme/", "owner/Acme")):
+        for index, source in enumerate(("Orbit", "C:\\Users\\Person\\Development\\Orbit", "/home/user/code/Orbit/", "owner/Orbit")):
             with self.subTest(source=source):
                 task = copy.deepcopy(self.task)
                 task.update(id="task-auto-" + str(index), project=source)
@@ -207,29 +207,29 @@ class HubIntakeTests(unittest.TestCase):
         self.assertEqual(self.c.store.all("jobs"), [])
 
     def test_automatic_mapping_is_opt_in_ambiguous_names_skip_and_exact_map_wins(self):
-        self.config["projects"]["approved"]["github_repo"] = "first/Acme"
-        self.config["projects"]["second"] = {"managed": True, "github_repo": "second/Acme", "authorization": "Observe only"}
+        self.config["projects"]["approved"]["github_repo"] = "first/Orbit"
+        self.config["projects"]["second"] = {"managed": True, "github_repo": "second/Orbit", "authorization": "Observe only"}
         self.config["hub_intake"].update(project_map={}, auto_map_projects=True)
-        self.task["project"] = "/code/Acme"
+        self.task["project"] = "/code/Orbit"
         self.write()
         result = self.intake.refresh()
         self.assertEqual(result["ambiguous"], 1)
         self.assertEqual(self.cards(), [])
-        self.task["project"] = "first/Acme"
+        self.task["project"] = "first/Orbit"
         self.write()
         self.assertEqual(self.intake.refresh()["imported"], 1)
         # Explicit owner mapping wins over the otherwise ambiguous basename.
-        self.task.update(id="task-explicit-map", project="/code/Acme")
-        self.config["hub_intake"]["project_map"] = {"/code/Acme": "second"}
+        self.task.update(id="task-explicit-map", project="/code/Orbit")
+        self.config["hub_intake"]["project_map"] = {"/code/Orbit": "second"}
         self.write()
         self.assertEqual(self.intake.refresh()["imported"], 1)
         mapped = next(card for card in self.cards() if card["origin"]["task_id"] == "task-explicit-map")
         self.assertEqual(mapped["project"], "second")
 
     def test_automatic_mapping_never_matches_other_owner_repo_or_credential_url(self):
-        self.config["projects"]["approved"]["github_repo"] = "owner/Acme"
+        self.config["projects"]["approved"]["github_repo"] = "owner/Orbit"
         self.config["hub_intake"].update(project_map={}, auto_map_projects=True)
-        for source in ("other/Acme", "https://github.com/owner/Acme", "https://user:password@example.invalid/Acme", "Unknown"):
+        for source in ("other/Orbit", "https://github.com/owner/Orbit", "https://user:password@example.invalid/Orbit", "Unknown"):
             self.task["project"] = source
             self.write()
             result = self.intake.refresh()
@@ -264,7 +264,7 @@ class HubIntakeTests(unittest.TestCase):
     def test_disabled_or_invalid_intake_does_not_start_a_read(self):
         for settings in ({"enabled": False}, {"enabled": True}, {**self.config["hub_intake"], "command": [sys.executable, str(self.cli), "transcripts"]}):
             self.config["hub_intake"] = settings
-            with patch.object(self.intake, "_read", side_effect=AssertionError("must not touch NAS")):
+            with patch.object(self.intake, "_read", side_effect=AssertionError("must not touch the hub")):
                 result = self.intake.poll()
             self.assertIn(result["availability"], {"disabled", "unavailable"})
         self.assertEqual(self.cards(), [])

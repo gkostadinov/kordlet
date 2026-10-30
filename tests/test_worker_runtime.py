@@ -46,12 +46,12 @@ class WorkerRuntimeTests(unittest.TestCase):
         provider.write_text("import os,sys,json\n"
             "prompt=sys.stdin.read()\n"
             "assert os.environ['PATH'].split(os.pathsep)[0]==" + repr(str(binary_dir)) + "\n"
-            "assert os.environ['ACME_VITEST_MAX_WORKERS']=='3'\n"
+            "assert os.environ['VITEST_MAX_WORKERS']=='3'\n"
             "assert os.environ['HARNESS_AUTH_FIXTURE']=='private-fixture-auth-123456789'\n"
             "assert 'private-fixture-auth-123456789' not in prompt\n"
             "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'Selected runtime reached provider'}}))\n"
             "print(json.dumps({'type':'turn.completed','usage':{}}))\n")
-        with patch.dict(os.environ, {"ACME_VITEST_MAX_WORKERS": "3", "HARNESS_AUTH_FIXTURE": "private-fixture-auth-123456789"}):
+        with patch.dict(os.environ, {"VITEST_MAX_WORKERS": "3", "HARNESS_AUTH_FIXTURE": "private-fixture-auth-123456789"}):
             environment = dict(os.environ); environment["PATH"] = str(binary_dir) + os.pathsep + environment.get("PATH", "")
             runtime = PreflightResult(True, environment=environment, tools={"node": [str(node)], "python": [sys.executable]}, versions={"node": "24.0.0"})
             with patch("swarmhub.runtime_preflight.preflight", return_value=runtime), \

@@ -13,7 +13,7 @@ also cancels affected dependent work and blocks continuation with a reason.
 
 Imported Agent Hub and session-history cards use **Hide**. This changes their
 visibility in Kordlet only. It does not delete the original provider session,
-NAS task, private conversation archive, repository, worktree, pull request or
+agent hub task, private conversation archive, repository, worktree, pull request or
 remote artifact. Normal Delete does not purge these resources either. There
 is no irreversible purge action in this workflow.
 

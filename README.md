@@ -5,8 +5,8 @@ Claude agents on your machines take it from plan to merged, deployed code.
 You can watch every agent live and steer any of them from one place.
 
 The controller is portable and stores everything in local SQLite. Workers keep
-their own model logins and toolchains. Jev (or a compatible Laya endpoint)
-routes jobs between eligible machines and harnesses.
+their own model logins and toolchains. An optional routing model (Jev or a
+compatible Laya endpoint) can choose between eligible machines and harnesses.
 
 ## The daily loop
 
@@ -82,6 +82,23 @@ example configs are in `examples/`.
     python3 -m swarmhub submit --config /private/kordlet/controller.json --project demo --idea 'Add CSV export'
     python3 -m swarmhub status --config /private/kordlet/controller.json
     python3 -m unittest discover -s tests -v
+
+## Optional integrations
+
+Kordlet runs on its own. These integrations connect it to services that are not
+part of this repository; leave them out of the config and their features stay off.
+
+- **Agent hub** (worker `hub`, controller `hub_intake`): an external
+  coordination CLI that holds per-project locks and lists the tasks other agent
+  sessions are working on. Workers then take the project's lock before each
+  job, and those tasks appear as read-only cards. [Agent hub intake](docs/agent-hub-intake.md)
+- **Conversation archive** (worker `private_history`): a local, read-only
+  HTTP reader on `127.0.0.1:8785` that indexes earlier Codex and Claude sessions
+  by machine. It adds imported history cards and **Ask about this session**.
+  [Session history](docs/session-history.md)
+- **Routing model** (controller `router`): a Jev or Laya endpoint chooses
+  between eligible workers. Without one, jobs go to eligible workers in a fixed
+  order. [Router](docs/router.md)
 
 ## Guarantees
 

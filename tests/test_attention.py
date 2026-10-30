@@ -124,7 +124,7 @@ class AttentionTests(unittest.TestCase):
         self.assertEqual(self.c.store.get("jobs", first["id"])["status"], "succeeded")  # finished work is kept
 
     def test_one_stopped_step_beside_running_ones_says_what_happens_next(self):
-        # The 2026-10-28 Acme card: one step cut off, siblings still running, recovery out of machines.
+        # The 2026-10-28 Orbit card: one step cut off, siblings still running, recovery out of machines.
         card = self.started_parallel_card(["clip", "wire", "engine", "docs"])
         clip, wire = self.c.claim("w")["job"], self.c.claim("x")["job"]
         self.c.complete("w", {"job_id": clip["id"], "lease_token": clip["lease_token"], "result": {

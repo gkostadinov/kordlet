@@ -143,7 +143,7 @@ class AppProjectTests(unittest.TestCase):
         self.assertIn("worktree " + str(cwd) + "\nHEAD ", listing)
         self.assertIn("detached", listing.split("worktree " + str(cwd))[1].split("\n\n")[0])
         self.assertIn("locked Kordlet job job-implement-claude", listing)
-        self.assertEqual(git(cwd, "log", "-1", "--format=%s"), "Swarm Hub: job-implement-claude")
+        self.assertEqual(git(cwd, "log", "-1", "--format=%s"), "Kordlet: job-implement-claude")
         self.assertEqual(git(cwd, "rev-parse", "HEAD~1"), self.base)  # the managed base was fetched as objects only
         self.assertFalse((self.owner / ".git" / "FETCH_HEAD").exists())
         self.assertEqual(sorted(path.name for path in self.root.glob("hook-ran-*")), [])

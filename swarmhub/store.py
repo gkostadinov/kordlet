@@ -1,4 +1,4 @@
-"""Local durable state. SQLite is intentionally never placed on the NAS."""
+"""Local durable state. SQLite is intentionally never placed on network storage."""
 from __future__ import annotations
 
 from contextlib import contextmanager

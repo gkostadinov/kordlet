@@ -92,13 +92,13 @@ class ProjectCatalogTests(unittest.TestCase):
         self.assertTrue(self.c.store.get("nodes", "revoked")["revoked"])
         self.assertIsNone(self.c.store.get("nodes", "unknown"))
 
-    def test_managed_acme_reused_by_repo_and_name_ipad_remains_distinct(self):
-        metadata = {"available": True, "github_repo": "owner/acme", "name": "Acme", "default_branch": "main",
+    def test_managed_orbit_reused_by_repo_and_name_ipad_remains_distinct(self):
+        metadata = {"available": True, "github_repo": "owner/orbit", "name": "Orbit", "default_branch": "main",
                     "branches": [{"name": "main", "protected": True}]}
         with patch("swarmhub.projects.preview", return_value=metadata):
-            managed = projects.create(self.c, {"github_repo": "owner/acme", "name": "Acme", "test_command": "npm test", "worker_ids": ["other"], "idempotency_key": "managed"})["project"]["id"]
-        response = self.import_entries(self.entry(name="Acme", github_repo="owner/acme"),
-            self.entry(source_id="codex-ipad", name="Acme iPad", path="/Users/example/Development/Acme-iPad", github_repo="owner/acme"))
+            managed = projects.create(self.c, {"github_repo": "owner/orbit", "name": "Orbit", "test_command": "npm test", "worker_ids": ["other"], "idempotency_key": "managed"})["project"]["id"]
+        response = self.import_entries(self.entry(name="Orbit", github_repo="owner/orbit"),
+            self.entry(source_id="codex-ipad", name="Orbit iPad", path="/Users/example/Development/Orbit-iPad", github_repo="owner/orbit"))
         self.assertEqual(response["reused"], 1)
         self.assertEqual(response["imported"], 1)
         self.assertEqual(response["projects"][0]["id"], managed)
@@ -108,7 +108,7 @@ class ProjectCatalogTests(unittest.TestCase):
         self.assertNotIn(managed, self.c.config["worker_projects"]["answer"], "A history binding must not expand code execution workers")
         self.assertIn(managed, self.c.config["history_worker_projects"]["answer"])
         projects.update(self.c, managed, {"test_command": "cargo test"})
-        projects.add_history_binding(self.c, managed, "ubuntu", "/home/example/Acme")
+        projects.add_history_binding(self.c, managed, "ubuntu", "/home/example/Orbit")
         restarted = Controller(deepcopy(self.config), store=self.c.store)
         self.assertEqual(restarted.project(managed)["test_commands"], [["cargo", "test"]])
         self.assertEqual(len(restarted.project(managed)["history_directories"]), 2)

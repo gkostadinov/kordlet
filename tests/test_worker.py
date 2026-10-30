@@ -155,7 +155,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(result["data"]["failure"]["reason"], "dependency_merge_conflict")
 
     def test_an_implementation_step_resolves_conflicting_inputs_and_keeps_every_step(self):
-        # 2026-10-29: two parallel Acme steps both edited DESIGN_SYSTEM.md; the step that combines them resolves it.
+        # 2026-10-29: two parallel Orbit steps both edited DESIGN_SYSTEM.md; the step that combines them resolves it.
         worker = self.worker()
         one = self.implement(worker, self.job("job-one"), "same.txt", "one")
         two = self.implement(worker, self.job("job-two"), "same.txt", "two")

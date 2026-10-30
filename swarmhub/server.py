@@ -782,7 +782,7 @@ def serve(config: dict):
     threading.Thread(target=clock, daemon=True).start()
     for extra in servers[1:]:
         threading.Thread(target=extra.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True).start()
-    print(f"Swarm Hub controller listening on {server.server_address[0]}:{server.server_address[1]}", flush=True)
+    print(f"Kordlet controller listening on {server.server_address[0]}:{server.server_address[1]}", flush=True)
     try:
         server.serve_forever(poll_interval=0.5)
     finally:
