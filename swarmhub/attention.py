@@ -168,6 +168,46 @@ def _stopped(run, jobs, failed):
     return stopped or ([failed] if failed else [])
 
 
+def _held_prerequisite(c, card):
+    """The earlier task, direct or further up the chain, that is in Trash or restored paused, so nothing ever starts this one."""
+    from .board import get_board
+    board, seen, queue = get_board(c), {card["id"]}, list(card.get("depends_on_cards") or [])
+    while queue:
+        card_id = queue.pop(0)
+        if card_id in seen:
+            continue
+        seen.add(card_id)
+        try:
+            prior = board._raw(card_id)
+        except (KeyError, ValueError):
+            continue
+        if prior.get("deleted_at") or prior.get("restore_paused"):
+            return prior
+        if prior.get("lane") != "done":
+            queue.extend(prior.get("depends_on_cards") or [])
+    return None
+
+
+def _waiting(c, card):
+    held = _held_prerequisite(c, card)
+    delete = {"id": "delete", "label": "Delete task", "client": "delete-task", "danger": True}
+    if not held:
+        return {"level": "info", "title": "Waiting for earlier tasks", "explanation": "This task starts when the tasks it depends on are done.",
+                "actions": [{"id": "edit", "label": "Edit task", "client": "edit-task"}]}
+    title, path = _first(held.get("title"), 120), "/api/v1/cards/" + held["id"]
+    direct = held["id"] in (card.get("depends_on_cards") or [])
+    builds = "This task builds on " if direct else "This task waits on a task that builds on "
+    if held.get("deleted_at"):
+        return {"level": "warning", "title": "An earlier task is in Trash",
+                "explanation": builds + f"“{title}”, which is in Trash, so it can't start. Restore that task and restart it, or delete this one too.",
+                "actions": [{"id": "restore-prerequisite", "label": "Restore the earlier task", "primary": True, "method": "POST",
+                             "path": path + "/restore", "body": {}, "success": "Restored paused; restart it to continue"}, delete]}
+    return {"level": "warning", "title": "An earlier task is paused",
+            "explanation": builds + f"“{title}”, which came back from Trash paused, so it can't start. Restart that task to continue.",
+            "actions": [{"id": "restart-prerequisite", "label": "Restart the earlier task", "primary": True, "method": "POST",
+                         "path": path + "/move", "body": {"lane": "plan"}}, delete]}
+
+
 def for_card(c, card, run) -> dict | None:
     """Attention for a board card; None when nothing needs the owner."""
     if card.get("deleted_at") or card.get("read_only"):
@@ -199,8 +239,7 @@ def for_card(c, card, run) -> dict | None:
                 "actions": [{"id": "open-agents", "label": "See what the agent did", "client": "open-agents"}]}
     if not run or run.get("status") not in {"blocked", "failed"}:
         if card.get("status") == "waiting_dependencies":
-            return {"level": "info", "title": "Waiting for earlier tasks", "explanation": "This task starts when the tasks it depends on are done.",
-                    "actions": [{"id": "edit", "label": "Edit task", "client": "edit-task"}]}
+            return _waiting(c, card)
         return None
     jobs = c.store.all("jobs", run["id"])
     advice = c.retry_advice(run)

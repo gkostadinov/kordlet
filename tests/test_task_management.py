@@ -86,6 +86,27 @@ class TaskManagementTests(unittest.TestCase):
         self.tasks.restore(prior["id"], {"idempotency_key": "restore-prereq"})
         self.assertIn("restored paused", self.board.card(dependent["id"])["dependency_blocked_reason"])
 
+    def test_a_chain_under_a_trashed_task_says_so_and_offers_the_fix(self):
+        prior, middle, last = self.card(), self.card(), self.card()
+        with self.c.store.transaction():
+            for card, deps in ((prior, []), (middle, [prior["id"]]), (last, [middle["id"]])):
+                raw = self.board._raw(card["id"]); raw.update(depends_on_cards=deps, origin={"draft_id": "draft-one"}); self.board._put(raw)
+        self.assertEqual(self.board.card(last["id"])["attention"]["title"], "Waiting for earlier tasks")
+        self.tasks.delete(prior["id"], {"idempotency_key": "delete-prereq"})
+        for card, direct in ((middle, True), (last, False)):
+            attention = self.board.card(card["id"])["attention"]
+            self.assertEqual((attention["level"], attention["title"]), ("warning", "An earlier task is in Trash"))
+            self.assertIn(prior["title"], attention["explanation"])
+            self.assertEqual(attention["explanation"].startswith("This task builds on "), direct)
+            self.assertEqual(attention["actions"][0]["path"], "/api/v1/cards/" + prior["id"] + "/restore")
+            self.assertEqual(attention["actions"][1]["client"], "delete-task")
+        self.tasks.restore(prior["id"], {"idempotency_key": "restore-prereq"})
+        attention = self.board.card(last["id"])["attention"]
+        self.assertEqual(attention["title"], "An earlier task is paused")
+        self.assertEqual((attention["actions"][0]["path"], attention["actions"][0]["body"]), ("/api/v1/cards/" + prior["id"] + "/move", {"lane": "plan"}))
+        self.board.move_card(prior["id"], {"lane": "plan"})
+        self.assertEqual(self.board.card(last["id"])["attention"]["title"], "Waiting for earlier tasks")
+
     def test_restart_durable_tombstone_and_action_identity_conflicts(self):
         card = self.card(); other = self.card()
         self.tasks.delete(card["id"], {"idempotency_key": "same"})
