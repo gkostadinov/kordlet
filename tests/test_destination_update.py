@@ -251,6 +251,21 @@ class DestinationUpdateTests(unittest.TestCase):
         self.assertEqual((child["base_commit"], child["recovery_kind"]), ("e" * 40, "destination_update"))
         with self.assertRaises(Conflict): ci_recovery.start_destination_update(self.c, self.root["id"], action["body"])
 
+    def test_the_owner_can_update_a_change_whose_tested_head_github_never_saw(self):
+        # 2026-10-30: a direct push publishes the tested head only when it merges, so the compare read 404'd and the button failed.
+        agent_updates = [{"kind": "destination_update", "run_id": "run-earlier-" + str(index)} for index in range(ci_recovery.UPDATE_LIMIT)]
+        self.c.store.set_setting("ci_recovery:" + self.root["id"], {"attempts": 0, "entries": agent_updates})
+        self.ci.complete(self.merge, self.moved(self.merge))
+        self.assertEqual(self.c.store.get("runs", self.root["id"])["ci_recovery"]["reason_code"], "destination_update_stopped")
+        from swarmhub.github_api import GitHubNotFound
+        def read(path):
+            if path.startswith("/compare/"): raise GitHubNotFound("never pushed")
+            return [] if path.startswith("/pulls?") else {"name": "release", "commit": {"sha": "3" * 40}}
+        with patch("swarmhub.github_api.GitHubAPI._read", side_effect=read):
+            response = ci_recovery.start_destination_update(self.c, self.root["id"], {"job_id": self.merge["id"], "idempotency_key": "owner"})
+        child = self.c.store.get("runs", response["linked_run_id"])
+        self.assertEqual((child["base_commit"], child["recovery_kind"]), ("3" * 40, "destination_update"))
+
 
 class DestinationWorkerTests(unittest.TestCase):
     def setUp(self):

@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 import urllib.error
 
-from swarmhub.github_api import GitHubAPI, GitHubUnavailable, branch_name
+from swarmhub.github_api import GitHubAPI, GitHubNotFound, GitHubUnavailable, branch_name
 from swarmhub.project_metadata import collect
 
 
@@ -80,6 +80,16 @@ class GitHubAPITests(unittest.TestCase):
         self.assertEqual(run.call_args_list[0].args[0], ["gh", "api", "--hostname", "github.com", "repos/owner/repo/branches?per_page=100&page=1"])
         self.assertNotIn("shell", run.call_args.kwargs)
         self.assertNotIn("env", run.call_args.kwargs)
+
+    def test_a_commit_github_never_saw_reads_as_not_found_not_as_lost_access(self):
+        client = GitHubAPI({"github_repo": "owner/repo"})
+        import subprocess
+        missing = subprocess.CompletedProcess([], 1, b'{"message":"Not Found","status":"404"}')
+        with patch("swarmhub.github_api.subprocess.run", return_value=missing):
+            with self.assertRaises(GitHubNotFound): client._read("/compare/" + "a" * 40 + "...release")
+        with patch("swarmhub.github_api.subprocess.run", return_value=subprocess.CompletedProcess([], 1, b'{"message":"Bad credentials","status":"401"}')):
+            with self.assertRaises(GitHubUnavailable) as caught: client._read("/branches/release")
+        self.assertNotIsInstance(caught.exception, GitHubNotFound)
 
     def test_missing_access_never_fabricates_main(self):
         self.assertFalse(GitHubAPI({}).branches()["available"])

@@ -14,6 +14,10 @@ class GitHubUnavailable(ValueError):
     pass
 
 
+class GitHubNotFound(GitHubUnavailable):
+    """GitHub answered 404, e.g. for a commit that was never pushed."""
+
+
 def branch_name(value):
     if not isinstance(value, str) or not 1 <= len(value) <= 240 or value.startswith(("-", "/", ".")) or value.endswith(("/", ".", ".lock")):
         raise ValueError("Invalid target branch")
@@ -52,7 +56,11 @@ class GitHubAPI:
                 result = subprocess.run([self.gh_binary, "api", "--hostname", "github.com", path], creationflags=NO_WINDOW, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, check=False)
                 if result.returncode:
-                    raise GitHubUnavailable("GitHub metadata is unavailable; check the configured read access")
+                    try:
+                        missing = json.loads(result.stdout[:4096]).get("status") == "404"
+                    except (ValueError, AttributeError):
+                        missing = False
+                    raise (GitHubNotFound if missing else GitHubUnavailable)("GitHub metadata is unavailable; check the configured read access")
                 raw = result.stdout
             else:
                 request = urllib.request.Request("https://api.github.com/" + path, headers={"Accept": "application/vnd.github+json", "User-Agent": "Kordlet/0.1"})
@@ -61,9 +69,11 @@ class GitHubAPI:
             if len(raw) > 1024 * 1024:
                 raise GitHubUnavailable("GitHub metadata exceeded the response limit")
             return json.loads(raw)
+        except GitHubUnavailable:
+            raise
         except urllib.error.HTTPError as error:
             error.close()
-            raise GitHubUnavailable("GitHub metadata is unavailable; check repository access") from None
+            raise (GitHubNotFound if error.code == 404 else GitHubUnavailable)("GitHub metadata is unavailable; check repository access") from None
         except (OSError, ValueError, subprocess.SubprocessError, urllib.error.URLError):
             raise GitHubUnavailable("GitHub metadata is unavailable; check configured read access") from None
 

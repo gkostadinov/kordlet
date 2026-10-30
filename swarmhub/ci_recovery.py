@@ -448,7 +448,7 @@ def start_destination_update(c, run_id, body):
     from urllib.parse import quote, urlencode
     from .config import identifier
     from .controller import Conflict
-    from .github_api import GitHubAPI
+    from .github_api import GitHubAPI, GitHubNotFound
     identifier(run_id, "run id")
     # The page adds an idempotency_key to every action; the action is already idempotent per stopped merge.
     if not isinstance(body, dict) or set(body) - {"job_id", "idempotency_key"}:
@@ -477,7 +477,11 @@ def start_destination_update(c, run_id, body):
         raise Conflict(target + " has not moved since this change was tested; inspect the merge receipt")
     if not isinstance(pulls, list) or any(not isinstance(row, dict) or row.get("state") != "closed" or row.get("merged_at") for row in pulls):
         raise Conflict("An open or merged pull request exists for this task; reconcile it instead")
-    contained = github._read("/compare/" + expected["head"] + "..." + quote(target, safe=""))
+    try:
+        contained = github._read("/compare/" + expected["head"] + "..." + quote(target, safe=""))
+    except GitHubNotFound:
+        # A direct push publishes the tested head only when it merges, so GitHub has never seen it.
+        contained = {"status": "unknown_head"}
     if not isinstance(contained, dict) or contained.get("status") in {"identical", "ahead"}:
         raise Conflict(target + " already contains this change; reconcile its publication instead")
     moved = {"target_branch": target, "target_head": head, "observed_at": time.time(), "verified_via": "github_api"}
