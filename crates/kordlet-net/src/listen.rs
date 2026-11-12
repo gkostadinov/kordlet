@@ -9,7 +9,9 @@
 //! * [`unix`]: a socket file with mode 0600 (or narrower) in a directory that only its owner can enter. A stale
 //!   socket left by a crashed process is replaced; a live one is never taken over.
 //! * [`pipe`]: a Windows named pipe that refuses remote clients and refuses to be a second instance of a name that
-//!   someone else created first.
+//!   someone else created first. Its explicit access list needs a security descriptor that only `kordlet-proc` can
+//!   build (this crate contains no `unsafe`), so until that helper exists [`pipe`] fails closed instead of creating a
+//!   pipe with the creator's default access list.
 
 use std::future::Future;
 use std::io;
@@ -239,7 +241,8 @@ impl Drop for SocketFile {
 }
 
 /// Binds a Unix socket with the given mode (0600 or narrower) in a directory that only its owner can use. A missing
-/// directory is created with mode 0700; an existing one must already be private and owned by this user.
+/// directory is created with mode 0700; an existing one must already be private, owned by this user and not a
+/// symbolic link. (Ancestors are not checked here; the symlink-ancestor check belongs to `kordlet-proc`'s `fs`.)
 #[cfg(unix)]
 pub fn unix(path: &Path, mode: u32) -> io::Result<Listener> {
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
@@ -254,7 +257,13 @@ pub fn unix(path: &Path, mode: u32) -> io::Result<Listener> {
         _ => return Err(invalid("a Unix socket needs a private directory")),
     };
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-    let dir_meta = std::fs::metadata(&dir)?;
+    let dir_meta = std::fs::symlink_metadata(&dir)?;
+    if dir_meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the directory of a Unix socket must not be a symbolic link",
+        ));
+    }
     if !dir_meta.is_dir() || dir_meta.mode() & 0o077 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -362,14 +371,9 @@ impl axum::serve::Listener for PipeListener {
     }
 }
 
-/// Creates a named pipe (`\\.\pipe\<name>`) that refuses remote clients and fails if the name exists already, so
-/// another process cannot squat it. Must be called inside a tokio runtime.
-///
-/// `dacl` is the SDDL of the pipe's access list and must be a DACL (`D:...`). Applying it needs a security descriptor
-/// built by `kordlet-proc` (this crate contains no `unsafe`); until that helper exists the pipe gets the default
-/// access list of its creator's token, and callers rely on the peer check of `ipc`.
+/// Checks a pipe name and its access list.
 #[cfg(windows)]
-pub fn pipe(name: &str, dacl: &str) -> io::Result<Listener> {
+fn check_pipe_args(name: &str, dacl: &str) -> io::Result<()> {
     let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg.to_string());
     if !name.starts_with(r"\\.\pipe\") || name.len() <= r"\\.\pipe\".len() || name.len() > 256 {
         return Err(invalid(r"a pipe name must be \\.\pipe\<name>"));
@@ -377,6 +381,30 @@ pub fn pipe(name: &str, dacl: &str) -> io::Result<Listener> {
     if !dacl.starts_with("D:") {
         return Err(invalid("a pipe access list must be an SDDL DACL"));
     }
+    Ok(())
+}
+
+/// Creates a named pipe (`\\.\pipe\<name>`) with the access list `dacl` (SDDL, `D:...`) that refuses remote clients
+/// and fails if the name exists already, so another process cannot squat it. Must be called inside a tokio runtime.
+///
+/// Applying `dacl` needs a security descriptor built from SDDL by `kordlet-proc` (this crate contains no `unsafe`).
+/// Until that helper exists this function fails closed with [`io::ErrorKind::Unsupported`] after checking its
+/// arguments: the default access list of a named pipe lets Everyone and the anonymous account read, which is weaker
+/// than any access list a caller would ask for.
+#[cfg(windows)]
+pub fn pipe(name: &str, dacl: &str) -> io::Result<Listener> {
+    check_pipe_args(name, dacl)?;
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "a named pipe with an explicit access list needs the security-descriptor helper of kordlet-proc",
+    ))
+}
+
+/// Creates a named pipe with the default access list of the creator's token. Only for this crate's tests, which
+/// exercise the accept loop and the squat protection until [`pipe`] can apply an explicit access list.
+#[cfg(all(windows, test))]
+fn pipe_with_default_dacl(name: &str) -> io::Result<Listener> {
+    check_pipe_args(name, "D:")?;
     if tokio::runtime::Handle::try_current().is_err() {
         return Err(io::Error::other("a named pipe must be created inside a tokio runtime"));
     }
@@ -409,6 +437,7 @@ mod tests {
     use axum::http::{HeaderMap, StatusCode, header};
     use axum::routing::get;
     use bytes::Bytes;
+    use futures_util::StreamExt as _;
     use tokio::sync::oneshot;
 
     fn app() -> Router {
@@ -437,6 +466,29 @@ mod tests {
                 }),
             )
             .route("/teapot", get(|| async { StatusCode::IM_A_TEAPOT }))
+            .route("/big404", get(|| async { (StatusCode::NOT_FOUND, "x".repeat(4096)) }))
+            .route(
+                "/ticks",
+                get(|| async {
+                    // A keep-alive comment first, so the headers leave at once, then five ticks 400 ms apart.
+                    let hello =
+                        futures_util::stream::once(async { Ok::<_, io::Error>(Bytes::from_static(b": hi\n\n")) });
+                    let ticks = futures_util::stream::unfold(0u32, |n| async move {
+                        if n == 5 {
+                            return None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        Some((
+                            Ok::<_, io::Error>(Bytes::from(format!("id: {n}\ndata: tick {n}\n\n"))),
+                            n + 1,
+                        ))
+                    });
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        axum::body::Body::from_stream(hello.chain(ticks)),
+                    )
+                }),
+            )
             .route(
                 "/events",
                 get(|headers: HeaderMap| async move {
@@ -547,6 +599,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_large_error_body_is_classified_by_its_status() {
+        let (base, _stop) = local_server().await;
+        let client = Client::new(NetPolicy::new());
+        let g = test_grant();
+        let resp = client
+            .send(&g, Request::get(&format!("{base}/big404")).expect("url").max_body(1024))
+            .await
+            .expect("send");
+        assert_eq!(resp.status.as_u16(), 404);
+        assert!(resp.truncated);
+        assert_eq!(resp.body.len(), 1024);
+        assert!(matches!(resp.error_for_status(), Err(NetError::Status { status: 404 })));
+        let head = Request::new(http::Method::HEAD, &format!("{base}/big"))
+            .expect("url")
+            .max_body(1024);
+        let resp = client.send(&g, head).await.expect("head");
+        assert!(resp.is_success());
+        assert!(resp.body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_event_stream_outlives_the_request_timeout() {
+        let (base, _stop) = local_server().await;
+        let policy = NetPolicy::new()
+            .with_timeout(Duration::from_secs(1))
+            .with_sse_idle_timeout(Duration::from_secs(10));
+        let client = Client::new(policy);
+        let mut events = client
+            .sse(&test_grant(), Request::get(&format!("{base}/ticks")).expect("url"))
+            .await
+            .expect("sse");
+        let mut seen = Vec::new();
+        while let Some(event) = events.next().await {
+            seen.push(event.expect("no timeout while the server keeps sending").data);
+        }
+        assert_eq!(seen.len(), 5, "2 s of events through a 1 s request timeout: {seen:?}");
+        assert_eq!(events.last_event_id(), "4");
+        let idle = Client::new(NetPolicy::new().with_sse_idle_timeout(Duration::from_millis(100)));
+        let mut events = idle
+            .sse(&test_grant(), Request::get(&format!("{base}/ticks")).expect("url"))
+            .await
+            .expect("sse");
+        assert!(matches!(events.next().await, Some(Err(NetError::Timeout))));
+    }
+
+    #[tokio::test]
     async fn an_event_stream_is_read_and_resumed_with_last_event_id() {
         let (base, _stop) = local_server().await;
         let client = Client::new(NetPolicy::new());
@@ -593,6 +691,13 @@ mod tests {
                 .await
                 .is_err()
         );
+        let other = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("cert");
+        let other_ca = Client::new(NetPolicy::new().with_ca_pem(other.cert.pem().into_bytes()));
+        let refused = other_ca.send(&test_grant(), Request::get(&url).expect("url")).await;
+        assert!(
+            refused.is_err(),
+            "a server signed by another authority is refused: {refused:?}"
+        );
     }
 
     #[test]
@@ -611,12 +716,24 @@ mod tests {
         assert_eq!(l.kind(), ListenerKind::Tcp);
     }
 
+    /// Serialises every test that spawns a child process with every test that creates a socket whose liveness a
+    /// test later checks. On macOS std marks a new socket close-on-exec only after `socket()` returns, so a child
+    /// forked in that window keeps the socket open and a dropped "stale" listener still answers.
+    static SPAWN_OR_SOCKET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn spawn_or_socket_lock() -> std::sync::MutexGuard<'static, ()> {
+        SPAWN_OR_SOCKET
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[tokio::test]
     async fn a_trap_sees_no_connection_from_a_refused_request() {
         let dir = tempfile::tempdir().expect("dir");
-        let Ok(trap) = kordlet_testkit::trap::Trap::start(dir.path()) else {
-            eprintln!("python3 is not available; skipping");
-            return;
+        let trap = {
+            let _spawning = spawn_or_socket_lock();
+            kordlet_testkit::trap::Trap::start(dir.path())
+                .expect("the trap listener needs python3, which the conformance suite also needs")
         };
         let client = Client::new(NetPolicy::new());
         assert_eq!(trap.hits(), 0, "building a client connects nowhere");
@@ -648,7 +765,56 @@ mod tests {
             io::ErrorKind::Unsupported
         );
         #[cfg(windows)]
-        assert!(pipe("not-a-pipe", "D:P").is_err());
+        {
+            assert_eq!(
+                pipe("not-a-pipe", "D:P(A;;GA;;;OW)").expect_err("bad name").kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                pipe(r"\\.\pipe\kordlet-test", "O:BA").expect_err("not a DACL").kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_explicit_pipe_access_list_fails_closed() {
+        let error = pipe(r"\\.\pipe\kordlet-test-dacl", "D:P(A;;GA;;;OW)").expect_err("fails closed");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn axum_serves_on_a_named_pipe_that_cannot_be_squatted() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        let name = format!(r"\\.\pipe\kordlet-test-{}", std::process::id());
+        let l = pipe_with_default_dacl(&name).expect("pipe");
+        assert_eq!(l.kind(), ListenerKind::Pipe);
+        assert!(
+            pipe_with_default_dacl(&name).is_err(),
+            "a second first instance is refused"
+        );
+        let stop = serve(l).await;
+        for _ in 0..2 {
+            let mut conn = loop {
+                match ClientOptions::new().open(&name) {
+                    Ok(c) => break c,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            };
+            conn.write_all(b"GET /json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write");
+            let mut answer = Vec::new();
+            conn.read_to_end(&mut answer).await.expect("read");
+            let answer = String::from_utf8_lossy(&answer);
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            assert!(answer.ends_with(r#"{"ok":true}"#), "{answer}");
+        }
+        let _ = stop.send(());
     }
 
     #[cfg(unix)]
@@ -664,6 +830,7 @@ mod tests {
 
         #[test]
         fn a_unix_listener_is_0600_in_a_0700_directory() {
+            let _sockets = spawn_or_socket_lock();
             let root = tempfile::tempdir().expect("dir");
             let path = root.path().join("run").join("k.sock");
             let l = unix(&path, 0o600).expect("bind");
@@ -695,7 +862,21 @@ mod tests {
         }
 
         #[test]
+        fn a_symlinked_socket_directory_is_refused() {
+            let root = tempfile::tempdir().expect("dir");
+            let real = root.path().join("real");
+            std::fs::create_dir(&real).expect("dir");
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+            let link = root.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).expect("symlink");
+            let error = unix(&link.join("k.sock"), 0o600).expect_err("refused");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(!real.join("k.sock").exists());
+        }
+
+        #[test]
         fn a_stale_socket_is_replaced_and_a_live_one_is_kept() {
+            let _sockets = spawn_or_socket_lock();
             let root = tempfile::tempdir().expect("dir");
             let dir = root.path().join("run");
             std::fs::create_dir(&dir).expect("dir");

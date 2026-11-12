@@ -19,6 +19,19 @@
 //! The client follows its [`NetPolicy`]: it checks every URL before connecting, never follows a redirect (a 3xx answer
 //! is an error), uses no proxy unless the policy names one (environment variables are ignored), reads bodies up to a
 //! bound and checks content types exactly. Error messages name what went wrong, never the URL, a header or a body.
+//!
+//! Trust: the client trusts the bundled webpki roots (Mozilla's list), not the operating system's store, so a
+//! machine that relies on a private authority installed in its OS store must name that authority with
+//! [`NetPolicy::with_ca_pem`]. Once any authority is named the bundled roots are dropped and only the named ones are
+//! trusted, as v1's `ca_file` replaced its default roots (`swarmhub/__main__.py:34-35`).
+//!
+//! Timeouts: [`Client::send`] bounds the whole request, body included. [`Client::sse`] bounds only the connection and
+//! the response headers with that deadline, and then the gap between two chunks with
+//! [`NetPolicy::sse_idle_timeout`], so a stream with keep-alive comments can last for hours.
+//!
+//! Retries: the client never retries. v1's router call retries 429, 503 and 529 a bounded number of times, honouring
+//! `Retry-After` up to 5 s (`swarmhub/routing.py:100-117`); that loop belongs to the router choice service of the
+//! controller (P1-20), which can read the hint with [`Response::retry_after`].
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -281,6 +294,16 @@ impl Response {
         }
     }
 
+    /// The `Retry-After` hint as a number of seconds. The HTTP-date form is not read (it needs a clock), so it gives
+    /// `None`, as does a missing or malformed header.
+    pub fn retry_after(&self) -> Option<Duration> {
+        let text = self.headers.get(http::header::RETRY_AFTER)?.to_str().ok()?.trim();
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok().map(Duration::from_secs)
+    }
+
     /// Decodes the body as JSON.
     pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, NetError> {
         serde_json::from_slice(&self.body).map_err(|_| NetError::Decode)
@@ -321,13 +344,19 @@ impl Client {
     }
 
     /// Sends one request and reads its body up to the limit. Redirects are errors; other statuses are returned.
+    ///
+    /// The body limit is enforced on a successful answer to a request other than `HEAD`. Any other answer is
+    /// classified by its status, as v1 does (`swarmhub/github_api.py:67-70`): its body is cut at the limit (with
+    /// `truncated` set) instead of turning the status into [`NetError::BodyTooLarge`].
     pub async fn send(&self, g: &LiveGrant, req: Request) -> Result<Response, NetError> {
         let limit = req.max_body.unwrap_or(self.policy.max_body());
         let allow_truncated = req.allow_truncated;
         let expect = req.expect_content_type.clone();
-        let resp = self.start(g, req).await?;
+        let head = req.method == Method::HEAD;
+        let resp = self.start(g, req, Deadline::Whole).await?;
         let status = resp.status();
         let headers = resp.headers().clone();
+        let allow_truncated = allow_truncated || head || !status.is_success();
         if status.is_success()
             && let Some(expected) = &expect
             && !body::content_type_is(&headers, expected)
@@ -368,7 +397,7 @@ impl Client {
         let mut req = req;
         req.headers
             .insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
-        let resp = self.start(g, req).await?;
+        let resp = self.start(g, req, Deadline::Headers).await?;
         if resp.status() != StatusCode::OK {
             return Err(NetError::Status {
                 status: resp.status().as_u16(),
@@ -380,22 +409,30 @@ impl Client {
             });
         }
         let stream = resp.bytes_stream().map(|r| r.map_err(|e| NetError::from_reqwest(&e)));
-        Ok(SseStream::from_bytes(stream, SseParser::resuming(&resume_from)))
+        Ok(SseStream::from_bytes(stream, SseParser::resuming(&resume_from))
+            .with_idle_timeout(self.policy.sse_idle_timeout()))
     }
 
-    /// Checks the policy, sends, and refuses redirects. Everything before `execute` is free of I/O, so a refused
+    /// Checks the policy, sends, and refuses redirects. Everything before `send` is free of I/O, so a refused
     /// request never opens a connection.
-    async fn start(&self, _g: &LiveGrant, req: Request) -> Result<reqwest::Response, NetError> {
+    async fn start(&self, _g: &LiveGrant, req: Request, deadline: Deadline) -> Result<reqwest::Response, NetError> {
         self.policy.check_url(&req.url)?;
         let inner = self.inner.as_ref().ok_or(NetError::Setup)?;
-        let mut builder = inner
-            .request(req.method, req.url)
-            .headers(req.headers)
-            .timeout(req.timeout.unwrap_or(self.policy.timeout()));
+        let limit = req.timeout.unwrap_or(self.policy.timeout());
+        let mut builder = inner.request(req.method, req.url).headers(req.headers);
+        if deadline == Deadline::Whole {
+            builder = builder.timeout(limit);
+        }
         if !req.body.is_empty() {
             builder = builder.body(req.body);
         }
-        let resp = builder.send().await.map_err(|e| NetError::from_reqwest(&e))?;
+        let resp = match deadline {
+            Deadline::Whole => builder.send().await,
+            Deadline::Headers => tokio::time::timeout(limit, builder.send())
+                .await
+                .map_err(|_| NetError::Timeout)?,
+        }
+        .map_err(|e| NetError::from_reqwest(&e))?;
         let status = resp.status();
         if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
             return Err(NetError::Redirect {
@@ -404,6 +441,15 @@ impl Client {
         }
         Ok(resp)
     }
+}
+
+/// What a request's deadline covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Deadline {
+    /// The whole request, body included.
+    Whole,
+    /// The connection and the response headers; a long-lived body is bounded by its own idle timeout.
+    Headers,
 }
 
 fn build(policy: &NetPolicy) -> Result<reqwest::Client, NetError> {
@@ -417,6 +463,10 @@ fn build(policy: &NetPolicy) -> Result<reqwest::Client, NetError> {
         None => builder.no_proxy(),
         Some(url) => builder.proxy(reqwest::Proxy::all(url.as_str()).map_err(|_| NetError::Setup)?),
     };
+    if !policy.ca_pem().is_empty() {
+        // A named authority replaces the bundled roots, as v1's `ca_file` did.
+        builder = builder.tls_built_in_root_certs(false);
+    }
     for pem in policy.ca_pem() {
         use rustls::pki_types::CertificateDer;
         use rustls::pki_types::pem::PemObject;
@@ -470,6 +520,28 @@ mod tests {
         let g = crate::grant::test_grant();
         let result = rt.block_on(client.send(&g, Request::get("https://127.0.0.1:9/").expect("url")));
         assert!(matches!(result, Err(NetError::Setup)));
+    }
+
+    #[test]
+    fn retry_after_reads_seconds_only() {
+        let mut resp = Response {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+            truncated: false,
+        };
+        assert_eq!(resp.retry_after(), None);
+        for (value, expected) in [
+            ("3", Some(Duration::from_secs(3))),
+            (" 12 ", Some(Duration::from_secs(12))),
+            ("-1", None),
+            ("1.5", None),
+            ("Wed, 21 Oct 2015 07:28:00 GMT", None),
+        ] {
+            resp.headers
+                .insert(http::header::RETRY_AFTER, HeaderValue::from_str(value).expect("value"));
+            assert_eq!(resp.retry_after(), expected, "{value}");
+        }
     }
 
     #[test]

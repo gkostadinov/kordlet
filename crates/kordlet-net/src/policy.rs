@@ -37,6 +37,7 @@ pub struct NetPolicy {
     ca_pem: Vec<Vec<u8>>,
     connect_timeout: Duration,
     timeout: Duration,
+    sse_idle_timeout: Duration,
     max_body: usize,
     listen_beyond_loopback: bool,
     user_agent: String,
@@ -50,6 +51,7 @@ impl Default for NetPolicy {
             ca_pem: Vec::new(),
             connect_timeout: Duration::from_secs(10),
             timeout: Duration::from_secs(30),
+            sse_idle_timeout: Duration::from_secs(120),
             max_body: DEFAULT_MAX_BODY,
             listen_beyond_loopback: false,
             user_agent: concat!("kordlet/", env!("CARGO_PKG_VERSION")).to_string(),
@@ -62,9 +64,10 @@ impl std::fmt::Debug for NetPolicy {
         f.debug_struct("NetPolicy")
             .field("http_allowed", &self.http_allowed)
             .field("proxy", &self.proxy.as_ref().map(|_| "configured"))
-            .field("extra_roots", &self.ca_pem.len())
+            .field("ca_roots", &self.ca_pem.len())
             .field("connect_timeout", &self.connect_timeout)
             .field("timeout", &self.timeout)
+            .field("sse_idle_timeout", &self.sse_idle_timeout)
             .field("max_body", &self.max_body)
             .field("listen_beyond_loopback", &self.listen_beyond_loopback)
             .finish()
@@ -98,7 +101,8 @@ impl NetPolicy {
         Ok(self)
     }
 
-    /// Trusts one more certificate authority, as PEM (v1's `ca_file`).
+    /// Trusts this certificate authority, as PEM (v1's `ca_file`). Once any authority is named, the client trusts the
+    /// named ones only and drops its bundled webpki roots, as v1's `ca_file` replaced the default roots.
     pub fn with_ca_pem(mut self, pem: Vec<u8>) -> Self {
         self.ca_pem.push(pem);
         self
@@ -110,9 +114,17 @@ impl NetPolicy {
         self
     }
 
-    /// The time allowed for a whole request when the request names none.
+    /// The time allowed for a whole request when the request names none. For an event stream it bounds the
+    /// connection and the response headers only.
     pub fn with_timeout(mut self, d: Duration) -> Self {
         self.timeout = d;
+        self
+    }
+
+    /// The longest gap between two chunks of an event stream (keep-alive comments count) before the stream ends with
+    /// [`NetError::Timeout`]. Two minutes by default.
+    pub fn with_sse_idle_timeout(mut self, d: Duration) -> Self {
+        self.sse_idle_timeout = d;
         self
     }
 
@@ -149,6 +161,10 @@ impl NetPolicy {
 
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    pub fn sse_idle_timeout(&self) -> Duration {
+        self.sse_idle_timeout
     }
 
     pub fn max_body(&self) -> usize {

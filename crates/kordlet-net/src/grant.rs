@@ -7,15 +7,15 @@
 //!
 //! A grant cannot be made any other way. Its field is private, it has no `Default`, and it cannot be deserialised:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0451
 //! let grant = kordlet_net::LiveGrant { reason: "forged" };
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! let grant: kordlet_net::LiveGrant = Default::default();
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! let grant: kordlet_net::LiveGrant = serde_json::from_str("{}").unwrap();
 //! ```
 //!

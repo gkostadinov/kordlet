@@ -3,10 +3,14 @@
 //! The parser follows the WHATWG event-stream rules: lines end in CR, LF or CRLF (also when the pair is split across
 //! chunks), a leading byte-order mark is dropped, `:` starts a comment, a blank line dispatches the event, `id`
 //! values containing NUL are ignored, `retry` takes only ASCII digits, and an event without data is not dispatched.
+//! An `id` takes effect when its block ends (the specification's last-event-ID buffer), so a block cut off by a
+//! dropped connection never moves the resume point past an event that was not delivered. A `retry` takes effect as
+//! soon as it is read, whether or not its block carries data.
 //! A line longer than its bound, or an event larger than its bound, is an error rather than an allocation.
 
 use std::collections::VecDeque;
 use std::pin::Pin;
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
@@ -51,8 +55,14 @@ pub struct SseParser {
     event: String,
     data: String,
     has_data: bool,
+    /// The id read in the current block, applied at its end.
+    id_buffer: String,
+    /// The id applied by the last completed block.
     last_id: String,
+    /// The `retry` read in the current block, attached to its event.
     retry: Option<u64>,
+    /// The last reconnection time the server asked for, kept across blocks.
+    reconnection_ms: Option<u64>,
 }
 
 impl Default for SseParser {
@@ -73,22 +83,32 @@ impl SseParser {
             event: String::new(),
             data: String::new(),
             has_data: false,
+            id_buffer: String::new(),
             last_id: String::new(),
             retry: None,
+            reconnection_ms: None,
         }
     }
 
     /// A parser that resumes after `last_event_id`, so events without an `id` field carry it on.
     pub fn resuming(last_event_id: &str) -> Self {
         SseParser {
+            id_buffer: last_event_id.to_string(),
             last_id: last_event_id.to_string(),
             ..Self::default()
         }
     }
 
-    /// The id to send as `Last-Event-ID` when reconnecting.
+    /// The id to send as `Last-Event-ID` when reconnecting: the id of the last completed block, never of a block
+    /// still being read.
     pub fn last_event_id(&self) -> &str {
         &self.last_id
+    }
+
+    /// The last reconnection time the server asked for with `retry`, in milliseconds, whether or not an event was
+    /// dispatched with it.
+    pub fn reconnection_ms(&self) -> Option<u64> {
+        self.reconnection_ms
     }
 
     /// Parses a chunk and returns the events it completed. After an error the parser must not be used again.
@@ -158,9 +178,12 @@ impl SseParser {
                 self.data.push_str(value);
                 self.has_data = true;
             }
-            "id" if !value.contains('\0') => self.last_id = value.to_string(),
+            "id" if !value.contains('\0') => self.id_buffer = value.to_string(),
             "retry" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
-                self.retry = value.parse().ok();
+                if let Ok(ms) = value.parse() {
+                    self.retry = Some(ms);
+                    self.reconnection_ms = Some(ms);
+                }
             }
             _ => {}
         }
@@ -168,6 +191,7 @@ impl SseParser {
     }
 
     fn dispatch(&mut self) -> Option<SseEvent> {
+        self.last_id.clone_from(&self.id_buffer);
         let event = std::mem::take(&mut self.event);
         let retry = self.retry.take();
         if !self.has_data {
@@ -192,6 +216,7 @@ pub struct SseStream {
     parser: SseParser,
     ready: VecDeque<SseEvent>,
     done: bool,
+    idle: Option<Duration>,
 }
 
 impl SseStream {
@@ -202,7 +227,15 @@ impl SseStream {
             parser,
             ready: VecDeque::new(),
             done: false,
+            idle: None,
         }
+    }
+
+    /// Ends the stream with [`NetError::Timeout`] when no chunk arrives for `idle` (a keep-alive comment counts as a
+    /// chunk). Needs a tokio runtime with its timer enabled.
+    pub fn with_idle_timeout(mut self, idle: Duration) -> Self {
+        self.idle = Some(idle);
+        self
     }
 
     /// The next event; `None` when the server closed the stream. A parse error ends the stream.
@@ -214,7 +247,17 @@ impl SseStream {
             if self.done {
                 return None;
             }
-            match self.body.next().await {
+            let chunk = match self.idle {
+                None => self.body.next().await,
+                Some(idle) => match tokio::time::timeout(idle, self.body.next()).await {
+                    Ok(chunk) => chunk,
+                    Err(_) => {
+                        self.done = true;
+                        return Some(Err(NetError::Timeout));
+                    }
+                },
+            };
+            match chunk {
                 None => {
                     // An unterminated last event is discarded, as the specification says.
                     self.done = true;
@@ -237,6 +280,11 @@ impl SseStream {
     /// The id to resume from.
     pub fn last_event_id(&self) -> &str {
         self.parser.last_event_id()
+    }
+
+    /// The last reconnection time the server asked for, in milliseconds.
+    pub fn reconnection_ms(&self) -> Option<u64> {
+        self.parser.reconnection_ms()
     }
 
     /// The request to reconnect with: `req` with `Last-Event-ID` set to the last id seen, if any.
@@ -286,6 +334,59 @@ mod tests {
         assert_eq!(events[0].event, "message");
         assert_eq!(events[0].id, "1");
         assert_eq!(events[1].retry, None);
+    }
+
+    #[test]
+    fn an_id_takes_effect_only_when_its_block_ends() {
+        let mut p = SseParser::default();
+        let events = p.feed(b"id: 1\ndata: a\n\nid: 2\ndata: b\n").expect("feed");
+        assert_eq!(events.len(), 1);
+        assert_eq!(p.last_event_id(), "1", "the cut block's id is not the resume point");
+        let mut p = SseParser::default();
+        assert!(p.feed(b"id: 5\n\n").expect("feed").is_empty());
+        assert_eq!(p.last_event_id(), "5", "a block without data still sets the id");
+    }
+
+    #[test]
+    fn a_stream_cut_mid_event_resumes_from_the_last_delivered_event() {
+        let chunks = vec![
+            Ok(Bytes::from_static(b"id: 1\ndata: a\n\nid: 2\nda")),
+            Err(NetError::Transport),
+        ];
+        let mut s = SseStream::from_bytes(futures_util::stream::iter(chunks), SseParser::default());
+        let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+        rt.block_on(async {
+            assert_eq!(s.next().await.expect("event").expect("ok").data, "a");
+            assert!(matches!(s.next().await, Some(Err(NetError::Transport))));
+        });
+        let req = s.resume(Request::get("https://events.example.com/feed").expect("url"));
+        assert_eq!(req.headers["last-event-id"], "1");
+    }
+
+    #[test]
+    fn a_retry_without_data_is_kept() {
+        let mut p = SseParser::default();
+        assert!(p.feed(b"retry: 3000\n\n").expect("feed").is_empty());
+        assert_eq!(p.reconnection_ms(), Some(3000));
+        let events = p.feed(b"data: x\n\n").expect("feed");
+        assert_eq!(events[0].retry, None, "the event did not carry a retry of its own");
+        assert_eq!(p.reconnection_ms(), Some(3000));
+    }
+
+    #[test]
+    fn an_idle_stream_times_out() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let body = futures_util::stream::iter(vec![Ok(Bytes::from_static(b"data: a\n\n"))])
+                .chain(futures_util::stream::pending());
+            let mut s = SseStream::from_bytes(body, SseParser::default()).with_idle_timeout(Duration::from_millis(50));
+            assert_eq!(s.next().await.expect("event").expect("ok").data, "a");
+            assert!(matches!(s.next().await, Some(Err(NetError::Timeout))));
+            assert!(s.next().await.is_none());
+        });
     }
 
     #[test]
