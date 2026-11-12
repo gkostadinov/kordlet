@@ -51,6 +51,9 @@ pub struct Rig {
     pub journal: Journal,
     pub clock: Arc<ManualClock>,
     pub auth: Auth,
+    /// The controller behind [`Rig::state`], started on first use on a journal of its own, so its events never
+    /// mix with the ones the authentication tests count.
+    controller: std::sync::OnceLock<(tempfile::TempDir, kordlet_controller::Handle)>,
 }
 
 pub fn open_journal(dir: &std::path::Path, clock: Arc<ManualClock>) -> Journal {
@@ -101,6 +104,7 @@ pub fn rig_with(settings: AuthSettings) -> Rig {
         journal,
         clock,
         auth,
+        controller: std::sync::OnceLock::new(),
     }
 }
 
@@ -109,9 +113,16 @@ pub fn rig() -> Rig {
 }
 
 impl Rig {
+    /// The application state. Call it inside a tokio runtime: the first call starts the controller.
     pub fn state(&self) -> AppState {
+        let (_, controller) = self.controller.get_or_init(|| {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let journal = open_journal(dir.path(), self.clock.clone());
+            let handle = kordlet_testkit::sut::start_controller(journal, self.clock.clone());
+            (dir, handle)
+        });
         AppState {
-            controller: kordlet_controller::Handle,
+            controller: controller.clone(),
             journal: self.journal.clone(),
             auth: self.auth.clone(),
             cfg: Arc::new(ApiConfig::default()),

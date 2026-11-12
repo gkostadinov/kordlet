@@ -156,10 +156,8 @@ pub fn test_route(timer: &Timer) -> Option<Submission> {
 }
 
 /// The kit value the controller is started with. The test commands never render a prompt.
-// P1-11 fills `Kit`; when it has fields, this becomes `Kit::load_embedded()`.
-#[allow(clippy::default_constructed_unit_structs)]
 pub fn kit() -> kordlet_kit::Kit {
-    kordlet_kit::Kit
+    kordlet_kit::Kit::load_embedded()
 }
 
 /// Starts a controller with the planted decider.

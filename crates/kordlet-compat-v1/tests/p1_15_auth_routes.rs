@@ -37,6 +37,7 @@ impl Clock for Fixed {
 
 struct Server {
     _dir: tempfile::TempDir,
+    _controller_dir: tempfile::TempDir,
     base: String,
     client: Client,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -60,9 +61,15 @@ impl Server {
             admin: Some(Secret::from_string(ADMIN.into())),
             ..Tokens::default()
         };
-        let auth = Auth::new(journal.clone(), clock, settings, tokens, Vec::new());
+        let auth = Auth::new(journal.clone(), clock.clone(), settings, tokens, Vec::new());
+        // The auth routes never reach the controller; it runs on a journal of its own so the events of the
+        // authentication tests stay the only ones in theirs.
+        let controller_dir = tempfile::tempdir().unwrap();
+        let mut controller_opts = OpenOpts::new(clock.clone());
+        controller_opts.reserve_bytes = 4096;
+        let controller_journal = Journal::open(controller_dir.path(), controller_opts).unwrap();
         let state = AppState {
-            controller: kordlet_controller::Handle,
+            controller: kordlet_testkit::sut::start_controller(controller_journal, clock),
             journal,
             auth,
             cfg: Arc::new(ApiConfig::default()),
@@ -78,6 +85,7 @@ impl Server {
         }));
         Server {
             _dir: dir,
+            _controller_dir: controller_dir,
             base: format!("http://{addr}"),
             client: Client::new(NetPolicy::new().allow_http("127.0.0.1", Some(addr.port()))),
             stop: Some(stop),

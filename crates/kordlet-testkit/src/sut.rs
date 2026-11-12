@@ -239,6 +239,23 @@ pub fn test_grant() -> kordlet_net::LiveGrant {
     kordlet_net::LiveGrant::issue("test")
 }
 
+/// Starts a controller on `journal` for tests of another crate that need a [`kordlet_controller::Handle`] (for
+/// example the API's route tests): parity mode, the built-in kit, the production decider and no services. Call it
+/// inside a tokio runtime; the controller's tasks run on it.
+pub fn start_controller(
+    journal: kordlet_journal::Journal,
+    clock: std::sync::Arc<dyn kordlet_types::Clock>,
+) -> kordlet_controller::Handle {
+    kordlet_controller::start(
+        kordlet_controller::Config::default(),
+        journal,
+        kordlet_kit::Kit::load_embedded(),
+        clock,
+        test_grant(),
+        kordlet_controller::Extensions::default(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
