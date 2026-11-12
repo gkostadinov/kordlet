@@ -1,0 +1,8 @@
+# Rust tests added by work package P2-09, per crate. See docs/v2/README.md.
+# The lowest count over macOS, Linux and Windows: the tests that start the fake forge (kordlet-targets forge::github, 7;
+# kordlet-worker execute::merge, 1) run on Unix only.
+package = "P2-09"
+
+[added]
+kordlet-targets = 11
+kordlet-worker = 4

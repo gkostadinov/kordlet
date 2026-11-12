@@ -1,1 +1,1542 @@
-//! Github. Not built yet.
+//! The GitHub adapter: the `Forge` trait, its implementation over the `gh` command, and the read-only reader a worker
+//! uses to confirm a publication independently.
+//!
+//! Every GitHub call is `gh api --hostname github.com ...` with a fixed argument vector (no shell, 60 s, 2 MiB), and
+//! every git call has a fixed shape. Nothing here forces a push, adds an administrator or bypass flag, or changes branch
+//! settings: GitHub's own rules stay authoritative. A response that is missing, ambiguous or different from what was
+//! tested stops the publication with a message instead of guessing. After a mutation the real state is read back; a
+//! lost or ambiguous answer never implies success. Only enrolled non-default branches take a direct fast-forward push;
+//! the default branch and every known pull request go through a pull request.
+//!
+//! Ported from `scripts/merge_github_pr.py:50-442` (the API client, identity checks, check waiting, CI failure
+//! diagnosis, `push_direct` and `publish`) and `swarmhub/github_api.py:53-122` (the reader). The reader's token-file
+//! and direct-HTTP paths are not ported: only `kordlet-net` opens sockets (R7), so reads go through `gh`.
+//!
+//! This file is a frozen safety surface (`frozen.d/`).
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use kordlet_proc::run::{BoundedCommand, CollectSink, LongLines, Runner, StdinSpec, StreamCaps, SystemRunner};
+use kordlet_proc::{CancelToken, EnvSpec};
+use serde_json::{Value, json};
+
+use super::ci_diag::{
+    CheckRecord, CiFailure, DIAGNOSTIC_MAX, Diagnostic, LOG_MAX, SNIPPET_MAX, actions_ref, env_secrets, error_windows,
+    log_windows, safe_excerpt, take_chars,
+};
+use super::merge::{
+    CI_FAILED_RECEIPT, Evidence, MOVED_RECEIPT, MergeReceipt, MergeSpec, PROGRESS_RECEIPT, PendingPublication,
+    Publication, PublishOptions, RESULT_RECEIPT, repo_ok,
+};
+use crate::worktree::checkout::is_revision;
+
+/// A publication that cannot go on. The text says why and is safe to show; the repository's own protection stays
+/// authoritative.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct MergeBlocked(pub String);
+
+/// Why a check poll ended without an answer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stop {
+    Blocked(MergeBlocked),
+    /// A repairable failed check: the failed check rows (at most eight).
+    ChecksFailed(Vec<Value>),
+}
+
+impl From<MergeBlocked> for Stop {
+    fn from(blocked: MergeBlocked) -> Stop {
+        Stop::Blocked(blocked)
+    }
+}
+
+fn blocked(text: &str) -> MergeBlocked {
+    MergeBlocked(text.to_string())
+}
+
+const UNCERTAIN: &str = "Command outcome is uncertain; inspect private receipt before retrying";
+const REJECTED: &str = "GitHub or Git rejected the operation; normal repository protection remains authoritative";
+const BOUND: usize = 2 * 1024 * 1024;
+const DEADLINE: Duration = Duration::from_secs(60);
+
+/// The clock and the pause of a publication's wait loop; tests advance a manual one.
+pub trait Pacer {
+    /// Microseconds on a clock that keeps counting while the machine sleeps.
+    fn now_us(&self) -> u64;
+    /// Wall-clock seconds since the epoch, for receipts.
+    fn wall_s(&self) -> f64;
+    /// Waits.
+    fn pause(&self, duration: Duration);
+}
+
+/// The real clock.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealPacer;
+
+impl Pacer for RealPacer {
+    fn now_us(&self) -> u64 {
+        kordlet_proc::continuous_us()
+    }
+    fn wall_s(&self) -> f64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64())
+    }
+    fn pause(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------ transport
+
+/// What a bounded command printed.
+#[derive(Debug)]
+pub struct Raw {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub truncated: bool,
+    pub timed_out: bool,
+}
+
+/// Runs `gh` and `git` as bounded children with fixed argument vectors.
+#[derive(Clone)]
+pub struct Gh {
+    runner: Arc<dyn Runner>,
+    cwd: PathBuf,
+    env: EnvSpec,
+    cancel: CancelToken,
+    git_config: Vec<String>,
+    program: String,
+}
+
+impl std::fmt::Debug for Gh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gh").field("cwd", &self.cwd).finish_non_exhaustive()
+    }
+}
+
+impl Gh {
+    /// Commands run by the system runner in `cwd`, with the worker's environment minus secrets except the GitHub token
+    /// variables the `gh` command reads.
+    pub fn new(cwd: &Path) -> Gh {
+        Gh::with_runner(cwd, Arc::new(SystemRunner))
+    }
+
+    pub fn with_runner(cwd: &Path, runner: Arc<dyn Runner>) -> Gh {
+        Gh {
+            runner,
+            cwd: cwd.to_path_buf(),
+            env: EnvSpec::stripped(vec!["GH_TOKEN".into(), "GITHUB_TOKEN".into()]),
+            cancel: CancelToken::new(),
+            git_config: Vec::new(),
+            program: "gh".into(),
+        }
+    }
+
+    pub fn with_env(mut self, env: EnvSpec) -> Gh {
+        self.env = env;
+        self
+    }
+
+    /// The `gh` program to run (default `gh`, found on the path); a test names a fake one.
+    pub fn with_program(mut self, program: &Path) -> Gh {
+        self.program = program.to_string_lossy().into_owned();
+        self
+    }
+
+    pub fn with_cancel(mut self, cancel: CancelToken) -> Gh {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Extra `git -c key=value` options for a push. Empty in production; a test points the fixed repository address at
+    /// a bare repository with one.
+    pub fn with_git_config(mut self, config: Vec<String>) -> Gh {
+        self.git_config = config;
+        self
+    }
+
+    fn caps(limit: usize, long_lines: LongLines) -> StreamCaps {
+        StreamCaps {
+            line: limit + 1,
+            general: limit + 1,
+            session: limit + 1,
+            long_lines,
+        }
+    }
+
+    /// Runs a command and returns what it printed; the standard error is dropped.
+    pub fn exec_raw(
+        &self,
+        argv: Vec<OsString>,
+        stdin: Option<Vec<u8>>,
+        caps: StreamCaps,
+        deadline: Duration,
+        cwd: &Path,
+    ) -> Result<Raw, MergeBlocked> {
+        let mut command = BoundedCommand::new(argv, cwd, deadline);
+        command.env = self.env.clone();
+        command.caps = caps;
+        if let Some(bytes) = stdin {
+            command.stdin = StdinSpec::Bytes(bytes);
+        }
+        let mut sink = CollectSink::default();
+        match self.runner.run(&command, &mut sink, &self.cancel) {
+            Ok(result) => Ok(Raw {
+                code: result.exit_code,
+                stdout: sink.stdout,
+                truncated: result.stdout_truncated || result.stderr_truncated,
+                timed_out: result.timed_out,
+            }),
+            Err(_) => Err(blocked(UNCERTAIN)),
+        }
+    }
+
+    fn exec(&self, argv: Vec<OsString>, stdin: Option<Vec<u8>>, cwd: &Path) -> Result<Vec<u8>, MergeBlocked> {
+        let raw = self.exec_raw(argv, stdin, Gh::caps(BOUND, LongLines::Kill), DEADLINE, cwd)?;
+        if raw.timed_out {
+            return Err(blocked(UNCERTAIN));
+        }
+        if raw.truncated {
+            return Err(blocked("Operation response exceeded its bound"));
+        }
+        if raw.code != Some(0) {
+            return Err(blocked(REJECTED));
+        }
+        Ok(raw.stdout)
+    }
+
+    fn argv<S: AsRef<str>>(parts: &[S]) -> Vec<OsString> {
+        parts.iter().map(|p| OsString::from(p.as_ref())).collect()
+    }
+
+    /// `gh api` of `repos/<repo><suffix>`; a body makes it a POST unless a method is given.
+    pub fn api(
+        &self,
+        repo: &str,
+        suffix: &str,
+        body: Option<&Value>,
+        method: Option<&str>,
+    ) -> Result<Value, MergeBlocked> {
+        let method = method.unwrap_or(if body.is_some() { "POST" } else { "GET" });
+        let path = format!("repos/{repo}{suffix}");
+        let mut argv = Gh::argv(&[
+            &self.program,
+            "api",
+            "--hostname",
+            "github.com",
+            "--method",
+            method,
+            &path,
+        ]);
+        let stdin = body.map(|b| serde_json::to_vec(b).unwrap_or_default());
+        if stdin.is_some() {
+            argv.extend(Gh::argv(&["--input", "-"]));
+        }
+        let out = self.exec(argv, stdin, &self.cwd)?;
+        serde_json::from_slice(&out).map_err(|_| blocked("GitHub returned an invalid response"))
+    }
+
+    /// A Git command in `cwd`; its standard output.
+    pub fn git(&self, cwd: &Path, args: &[&str]) -> Result<String, MergeBlocked> {
+        let mut parts = vec!["git"];
+        parts.extend(args);
+        let out = self.exec(Gh::argv(&parts), None, cwd)?;
+        Ok(String::from_utf8_lossy(&out).trim().to_string())
+    }
+
+    /// The raw log of one Actions job: bounded in size and time, with no headers, download address or error text.
+    pub fn job_log(&self, repo: &str, job_id: u64, maximum: usize) -> Result<Vec<u8>, MergeBlocked> {
+        let path = format!("repos/{repo}/actions/jobs/{job_id}/logs");
+        let argv = Gh::argv(&[
+            &self.program,
+            "api",
+            "--hostname",
+            "github.com",
+            "--method",
+            "GET",
+            &path,
+        ]);
+        let caps = StreamCaps {
+            line: 1 << 20,
+            general: maximum.max(1),
+            session: maximum.max(1),
+            long_lines: LongLines::Skip,
+        };
+        let raw = self
+            .exec_raw(argv, None, caps, Duration::from_secs(60), &self.cwd)
+            .map_err(|_| blocked("CI job logs are unavailable"))?;
+        if raw.timed_out {
+            return Err(blocked("CI job log read timed out"));
+        }
+        if raw.truncated {
+            return Err(blocked("CI job logs exceed the bounded read"));
+        }
+        if raw.code != Some(0) {
+            return Err(blocked("CI job logs are unavailable"));
+        }
+        Ok(raw.stdout)
+    }
+
+    fn push(&self, repo: &str, refspec: &str, lease: Option<&str>) -> Result<(), MergeBlocked> {
+        let mut parts: Vec<String> = [
+            "git",
+            "-c",
+            "credential.interactive=false",
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.helper=!gh auth git-credential",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        for config in &self.git_config {
+            parts.push("-c".into());
+            parts.push(config.clone());
+        }
+        parts.push("push".into());
+        parts.push("--porcelain".into());
+        if let Some(lease) = lease {
+            parts.push(format!("--force-with-lease={lease}"));
+        }
+        parts.push(format!("https://github.com/{repo}.git"));
+        parts.push(refspec.to_string());
+        self.exec(Gh::argv(&parts), None, &self.cwd).map(|_| ())
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------ value helpers
+
+static NULL: Value = Value::Null;
+
+fn at<'a>(value: &'a Value, path: &[&str]) -> &'a Value {
+    path.iter().fold(value, |v, key| v.get(*key).unwrap_or(&NULL))
+}
+
+fn text_at<'a>(value: &'a Value, path: &[&str]) -> Option<&'a str> {
+    at(value, path).as_str()
+}
+
+fn is_true(value: &Value) -> bool {
+    value == &Value::Bool(true)
+}
+
+fn is_false(value: &Value) -> bool {
+    value == &Value::Bool(false)
+}
+
+/// Python truth.
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+/// `str(value or "")`.
+fn text_or_empty(value: &Value) -> String {
+    match value {
+        v if !truthy(v) => String::new(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn is_sha(value: Option<&str>) -> bool {
+    value.is_some_and(is_revision)
+}
+
+fn eq_ci(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// Python's `urllib.parse.quote`: unreserved characters and `safe` stay, every other byte becomes `%XX`.
+pub fn quote(text: &str, safe: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        let c = byte as char;
+        if c.is_ascii_alphanumeric() || "_.-~".contains(c) || safe.contains(c) {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn quote_plus(text: &str) -> String {
+    quote(text, " ").replace(' ', "+")
+}
+
+fn in_flight(status: Option<&str>) -> bool {
+    matches!(
+        status,
+        Some("queued" | "in_progress" | "waiting" | "requested" | "pending")
+    )
+}
+
+// ------------------------------------------------------------------------------------------------------ the trait
+
+/// What a publication needs from a code host.
+pub trait Forge {
+    /// The destination branch is still the tested base. With `unpublished` a moved destination is recorded for
+    /// integration; with `protection` the enrolled strict protection policy is required too. Returns the branch row.
+    fn checked_target(&self, unpublished: bool, protection: bool) -> Result<Value, MergeBlocked>;
+    /// A pull request row belongs to this repository, this tested head, this source branch and this destination.
+    fn checked_pr(&self, number: u64, row: &Value) -> Result<(), MergeBlocked>;
+    /// Whether checks or reviews still wait. A terminal failure is never "waiting": it stops, and a repairable one asks
+    /// for a diagnosis.
+    fn checks_waiting(&self, row: &Value) -> Result<bool, Stop>;
+    /// The read-only diagnosis of a known open pull request whose checks failed; it never merges or reruns anything.
+    fn ci_failed(&self, number: u64, checks: &[Value]) -> Result<CiFailure, MergeBlocked>;
+    /// Fast-forwards the destination to the tested head, with no pull request, never forced.
+    fn push_direct(&self, tree: &str) -> Result<MergeReceipt, MergeBlocked>;
+    /// Publishes the tested head: directly for an enrolled non-default branch, otherwise through its exact pull request.
+    fn publish(&self, options: PublishOptions) -> Result<Publication, MergeBlocked>;
+}
+
+/// The forge over the `gh` command.
+pub struct GitHubForge {
+    spec: MergeSpec,
+    gh: Gh,
+    workdir: PathBuf,
+    evidence: Evidence,
+    pacer: Arc<dyn Pacer>,
+    secrets: Vec<String>,
+}
+
+impl GitHubForge {
+    /// A forge for one validated request, run in the verified source checkout `workdir`.
+    pub fn new(spec: MergeSpec, gh: Gh, workdir: &Path) -> Result<GitHubForge, MergeBlocked> {
+        let checked = gh
+            .git(workdir, &["check-ref-format", "--branch", &spec.target])
+            .map_err(|_| blocked("Invalid enrolled destination branch"))?;
+        if checked != spec.target {
+            return Err(blocked("Invalid enrolled destination branch"));
+        }
+        Ok(GitHubForge {
+            evidence: Evidence::new(&spec.evidence),
+            spec,
+            gh,
+            workdir: workdir.to_path_buf(),
+            pacer: Arc::new(RealPacer),
+            secrets: env_secrets(),
+        })
+    }
+
+    pub fn with_pacer(mut self, pacer: Arc<dyn Pacer>) -> GitHubForge {
+        self.pacer = pacer;
+        self
+    }
+
+    /// Secret values removed from every diagnostic (default: the secret-named environment variables).
+    pub fn with_secrets(mut self, secrets: Vec<String>) -> GitHubForge {
+        self.secrets = secrets;
+        self
+    }
+
+    pub fn spec(&self) -> &MergeSpec {
+        &self.spec
+    }
+
+    fn api(&self, suffix: &str) -> Result<Value, MergeBlocked> {
+        self.gh.api(&self.spec.repo, suffix, None, None)
+    }
+
+    fn branch_path(&self) -> String {
+        format!("/branches/{}", quote(&self.spec.target, ""))
+    }
+
+    fn git(&self, args: &[&str]) -> Result<String, MergeBlocked> {
+        self.gh.git(&self.workdir, args)
+    }
+
+    fn progress(&self, value: Value) -> Result<(), MergeBlocked> {
+        self.evidence.write(PROGRESS_RECEIPT, &value)
+    }
+
+    /// Both repositories of a pull request row are this one.
+    fn same_repository(&self, row: &Value) -> bool {
+        ["head", "base"]
+            .iter()
+            .all(|side| text_at(row, &[side, "repo", "full_name"]).is_some_and(|n| eq_ci(n, &self.spec.repo)))
+    }
+
+    fn check_page(&self, kind: &str, page: u32) -> Result<Value, MergeBlocked> {
+        let head = &self.spec.head;
+        let suffix = if kind == "checks" {
+            format!("/commits/{head}/check-runs?filter=latest&per_page=100&page={page}")
+        } else {
+            format!("/commits/{head}/status?per_page=100&page={page}")
+        };
+        self.api(&suffix)
+    }
+}
+
+const WAITING_BOUND: &str = "Check metadata is unavailable or exceeds the bounded poll";
+
+impl Forge for GitHubForge {
+    fn checked_target(&self, unpublished: bool, protection: bool) -> Result<Value, MergeBlocked> {
+        let branch = self.api(&self.branch_path())?;
+        let current = text_at(&branch, &["commit", "sha"]);
+        if current != Some(self.spec.base.as_str()) {
+            if unpublished && let Some(current) = current.filter(|c| is_revision(c)) {
+                // Nothing was pushed yet, so the controller may integrate the newer destination and retest.
+                self.evidence.write(
+                    MOVED_RECEIPT,
+                    &json!({"target_branch": self.spec.target, "target_head": current, "tested_base": self.spec.base,
+                            "head": self.spec.head, "source_branch": self.spec.source}),
+                )?;
+            }
+            return Err(blocked("Destination changed; integrate and retest before publication"));
+        }
+        if !self.spec.require_protection || !protection {
+            // The normal PR merge API (or GitHub's push rules) enforces the repository's own rules. This mode never adds
+            // an administrator or bypass flag or changes branch settings.
+            return Ok(branch);
+        }
+        if !truthy(at(&branch, &["protected"])) {
+            return Err(blocked("Destination lacks the enrolled strict protection policy"));
+        }
+        let rules = self.api(&format!("{}/protection", self.branch_path()))?;
+        let checks = at(&rules, &["required_status_checks"]);
+        let named = truthy(at(checks, &["contexts"])) || truthy(at(checks, &["checks"]));
+        if !is_true(at(checks, &["strict"]))
+            || !named
+            || !is_true(at(&rules, &["enforce_admins", "enabled"]))
+            || is_true(at(&rules, &["allow_force_pushes", "enabled"]))
+        {
+            return Err(blocked(
+                "Require strict status checks, administrator enforcement and disabled force pushes",
+            ));
+        }
+        Ok(branch)
+    }
+
+    fn checked_pr(&self, number: u64, row: &Value) -> Result<(), MergeBlocked> {
+        let (head, base) = (at(row, &["head"]), at(row, &["base"]));
+        let known = self.spec.expected_pr;
+        let number_ok = match row.get("number") {
+            None => true,
+            Some(n) => n.as_u64() == Some(number),
+        };
+        if !head.is_object()
+            || !base.is_object()
+            || text_at(head, &["sha"]) != Some(self.spec.head.as_str())
+            || text_at(base, &["ref"]) != Some(self.spec.target.as_str())
+            || !number_ok
+        {
+            return Err(blocked("Pull request source or destination changed"));
+        }
+        if let Some(expected) = known
+            && row.get("number").and_then(Value::as_u64) != Some(expected)
+        {
+            return Err(blocked("Recorded pull request identity is missing or changed"));
+        }
+        let source_ok = match head.get("ref") {
+            None => known.is_none(),
+            Some(r) => r.as_str() == Some(self.spec.source.as_str()),
+        };
+        if !source_ok {
+            return Err(blocked("Pull request repository or source branch changed"));
+        }
+        for side in [head, base] {
+            let repo_ok = match side.get("repo") {
+                None if known.is_none() => true,
+                other => other
+                    .and_then(|r| r.get("full_name"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| eq_ci(n, &self.spec.repo)),
+            };
+            if !repo_ok {
+                return Err(blocked("Pull request repository or source branch changed"));
+            }
+        }
+        Ok(())
+    }
+
+    fn checks_waiting(&self, row: &Value) -> Result<bool, Stop> {
+        let mut waiting = false;
+        let mut failed: Vec<Value> = Vec::new();
+        let mut terminal: Option<&str> = None;
+        let mut repairable = true;
+        for (kind, field) in [("checks", "check_runs"), ("statuses", "statuses")] {
+            let mut seen: i64 = 0;
+            let mut expected_total: Option<i64> = None;
+            for page in 1..=5u32 {
+                let response = self.check_page(kind, page)?;
+                let total = response.get("total_count").and_then(Value::as_i64);
+                let items = response.get(field).and_then(Value::as_array);
+                let (Some(total), Some(items)) = (total, items) else {
+                    return Err(blocked(WAITING_BOUND).into());
+                };
+                if !(0..=500).contains(&total)
+                    || items.len() > 100
+                    || seen + items.len() as i64 > total
+                    || expected_total.is_some_and(|e| e != total)
+                {
+                    return Err(blocked(WAITING_BOUND).into());
+                }
+                expected_total = Some(total);
+                if kind == "statuses" {
+                    let state = text_at(&response, &["state"]);
+                    let same_source = response
+                        .get("sha")
+                        .is_none_or(|s| s.as_str() == Some(self.spec.head.as_str()));
+                    if !matches!(state, Some("pending" | "success" | "failure" | "error")) || !same_source {
+                        return Err(
+                            blocked("Repository status metadata is unknown or belongs to different source").into(),
+                        );
+                    }
+                    if matches!(state, Some("failure" | "error")) {
+                        terminal = Some("A repository status check failed; publication needs attention");
+                        repairable = false;
+                    }
+                }
+                for item in items {
+                    if !item.is_object() {
+                        return Err(blocked("Invalid repository check metadata").into());
+                    }
+                    if kind == "checks" {
+                        self.observe_check(item, &mut waiting, &mut failed, &mut terminal, &mut repairable)?;
+                    } else {
+                        match text_at(item, &["state"]) {
+                            Some("error" | "failure") => {
+                                terminal = Some("A repository status check failed; publication needs attention");
+                                repairable = false;
+                            }
+                            Some("pending") => waiting = true,
+                            Some("success") => {}
+                            _ => {
+                                return Err(blocked("Repository status outcome is unknown; inspect publication").into());
+                            }
+                        }
+                    }
+                }
+                seen += items.len() as i64;
+                if seen >= total {
+                    break;
+                }
+                if items.is_empty() || page == 5 {
+                    return Err(blocked("Repository check pagination was incomplete; inspect publication").into());
+                }
+            }
+        }
+        let listed = |key: &str| match row.get(key) {
+            None => Some(false),
+            Some(Value::Array(items)) => Some(!items.is_empty()),
+            Some(_) => None,
+        };
+        let (Some(reviewers), Some(teams)) = (listed("requested_reviewers"), listed("requested_teams")) else {
+            return Err(blocked("Repository review state is unknown").into());
+        };
+        if waiting {
+            return Ok(true);
+        }
+        if let Some(terminal) = terminal {
+            if self.spec.ci_autofix && repairable && !failed.is_empty() {
+                failed.truncate(8);
+                return Err(Stop::ChecksFailed(failed));
+            }
+            return Err(blocked(terminal).into());
+        }
+        let unknown = at(row, &["mergeable"]).is_null()
+            && (matches!(row.get("mergeable_state"), None | Some(Value::Null))
+                || text_at(row, &["mergeable_state"]) == Some("unknown"));
+        Ok(reviewers || teams || unknown)
+    }
+
+    fn ci_failed(&self, number: u64, checks: &[Value]) -> Result<CiFailure, MergeBlocked> {
+        let row = self.api(&format!("/pulls/{number}"))?;
+        self.checked_pr(number, &row)?;
+        if !is_false(at(&row, &["merged"]))
+            || text_at(&row, &["state"]) != Some("open")
+            || is_true(at(&row, &["draft"]))
+            || text_at(&row, &["head", "ref"]) != Some(self.spec.source.as_str())
+            || !self.same_repository(&row)
+        {
+            return Err(blocked("CI recovery requires the exact known open unmerged PR"));
+        }
+        let branch = self.api(&self.branch_path())?;
+        let target_head = text_at(&branch, &["commit", "sha"]);
+        if text_at(&branch, &["name"]) != Some(self.spec.target.as_str()) || !is_sha(target_head) {
+            return Err(blocked("CI recovery destination identity is unavailable"));
+        }
+        let target_head = target_head.unwrap_or_default().to_string();
+        let mut records = Vec::new();
+        let mut diagnostics = Vec::new();
+        let mut remaining = DIAGNOSTIC_MAX;
+        let mut logs_remaining = LOG_MAX;
+        for item in checks {
+            let Some(check_id) = item.get("id").and_then(Value::as_u64) else {
+                return Err(blocked("CI check changed while collecting diagnosis"));
+            };
+            let check = self.api(&format!("/check-runs/{check_id}"))?;
+            if check.get("id").and_then(Value::as_u64) != Some(check_id)
+                || text_at(&check, &["head_sha"]) != Some(self.spec.head.as_str())
+                || text_at(&check, &["status"]) != Some("completed")
+                || text_at(&check, &["conclusion"]) != Some("failure")
+            {
+                return Err(blocked("CI check changed while collecting diagnosis"));
+            }
+            let name = text_at(&check, &["name"]).unwrap_or("Failed check");
+            let mut record = CheckRecord {
+                id: check_id,
+                name: take_chars(&safe_excerpt(name, &self.secrets), 160),
+                conclusion: "failure".into(),
+                run_id: None,
+                job_id: None,
+            };
+            let mut excerpts: Vec<String> = Vec::new();
+            let output = at(&check, &["output"]);
+            if output.is_object() {
+                for field in ["summary", "text"] {
+                    excerpts.push(take_chars(&text_or_empty(at(output, &[field])), 4000));
+                }
+            }
+            if let Ok(Value::Array(annotations)) =
+                self.api(&format!("/check-runs/{check_id}/annotations?per_page=20&page=1"))
+                && annotations.len() <= 20
+            {
+                excerpts.extend(
+                    annotations
+                        .iter()
+                        .filter(|a| a.is_object())
+                        .map(|a| take_chars(&text_or_empty(at(a, &["message"])), 1000)),
+                );
+            }
+            let mut snippet = error_windows(&excerpts.join("\n"), &self.secrets, SNIPPET_MAX.min(remaining));
+            let job_ref = actions_ref(&self.spec.repo, text_at(&check, &["details_url"]).unwrap_or_default());
+            if let Some(job_ref) = job_ref
+                && logs_remaining > 0
+                && remaining > 0
+            {
+                let job = self.api(&format!("/actions/jobs/{}", job_ref.job_id))?;
+                let check_url = format!("https://api.github.com/repos/{}/check-runs/{check_id}", self.spec.repo);
+                if job.get("id").and_then(Value::as_u64) != Some(job_ref.job_id)
+                    || job.get("run_id").and_then(Value::as_u64) != Some(job_ref.run_id)
+                    || text_at(&job, &["head_sha"]) != Some(self.spec.head.as_str())
+                    || text_at(&job, &["status"]) != Some("completed")
+                    || text_at(&job, &["conclusion"]) != Some("failure")
+                    || !text_at(&job, &["check_run_url"]).is_some_and(|u| eq_ci(u, &check_url))
+                {
+                    return Err(blocked(
+                        "CI log job does not match the failed check and verified source",
+                    ));
+                }
+                record.run_id = Some(job_ref.run_id);
+                record.job_id = Some(job_ref.job_id);
+                if let Ok(raw) = self.gh.job_log(&self.spec.repo, job_ref.job_id, logs_remaining) {
+                    let windows = log_windows(&raw, &self.secrets, remaining);
+                    if !windows.is_empty() {
+                        snippet = windows;
+                    }
+                }
+                // A failed bounded stream may already have consumed the whole allowance: never start a second raw
+                // log download.
+                logs_remaining = 0;
+            }
+            if !snippet.is_empty() && remaining > 0 {
+                let text = take_chars(&safe_excerpt(&snippet, &self.secrets), remaining);
+                remaining -= text.chars().count();
+                diagnostics.push(Diagnostic { check_id, text });
+            }
+            records.push(record);
+        }
+        let current = self.api(&format!("/pulls/{number}"))?;
+        self.checked_pr(number, &current)?;
+        if !is_false(at(&current, &["merged"])) || text_at(&current, &["state"]) != Some("open") {
+            return Err(blocked("PR outcome changed during CI diagnosis; reconcile publication"));
+        }
+        let failure = CiFailure {
+            failed: true,
+            pr_number: number,
+            pr_url: self.spec.pr_url(number),
+            head: self.spec.head.clone(),
+            target_branch: self.spec.target.clone(),
+            target_head,
+            source_branch: self.spec.source.clone(),
+            checks: records,
+            diagnostics,
+            observed_at: self.pacer.wall_s(),
+        };
+        self.evidence.write(
+            CI_FAILED_RECEIPT,
+            &serde_json::to_value(&failure).unwrap_or(Value::Null),
+        )?;
+        Ok(failure)
+    }
+
+    fn push_direct(&self, tree: &str) -> Result<MergeReceipt, MergeBlocked> {
+        self.checked_target(true, false)?;
+        self.git(&["merge-base", "--is-ancestor", &self.spec.base, &self.spec.head])?;
+        self.progress(json!({"head": self.spec.head, "target_branch": self.spec.target, "phase": "pushing_direct"}))?;
+        let refspec = format!("{}:refs/heads/{}", self.spec.head, self.spec.target);
+        if let Err(error) = self.gh.push(&self.spec.repo, &refspec, None) {
+            // Moved meanwhile: reported as such.
+            self.checked_target(true, false)?;
+            return Err(error);
+        }
+        let branch = self.api(&self.branch_path())?;
+        if text_at(&branch, &["commit", "sha"]) != Some(self.spec.head.as_str()) {
+            return Err(blocked(
+                "GitHub has not confirmed the pushed destination; inspect publication",
+            ));
+        }
+        let receipt = MergeReceipt {
+            merged: true,
+            target_branch: self.spec.target.clone(),
+            head: self.spec.head.clone(),
+            method: Some("direct_push".into()),
+            pr_number: None,
+            pr_url: None,
+            merge_commit: self.spec.head.clone(),
+            tree: tree.to_string(),
+            // The destination holds the tested head itself.
+            merged_tree: tree.to_string(),
+        };
+        self.evidence.write(RESULT_RECEIPT, &receipt.to_v1())?;
+        Ok(receipt)
+    }
+
+    fn publish(&self, options: PublishOptions) -> Result<Publication, MergeBlocked> {
+        let spec = &self.spec;
+        if self.git(&["rev-parse", "HEAD"])? != spec.head
+            || !self.git(&["status", "--porcelain", "--untracked-files=no"])?.is_empty()
+        {
+            return Err(blocked("Working source differs from the exact tested snapshot"));
+        }
+        let tree = self.git(&["rev-parse", &format!("{}^{{tree}}", spec.head)])?;
+        if options.dry_run {
+            self.checked_target(false, true)?;
+            return Ok(Publication::DryRun(
+                json!({"dry_run": true, "repository": spec.repo, "target_branch": spec.target,
+                       "head": spec.head, "source_branch": spec.source}),
+            ));
+        }
+        if spec.direct {
+            return self.push_direct(&tree).map(Publication::Merged);
+        }
+        let existing = match spec.expected_pr {
+            Some(expected) => {
+                let recorded = self.api(&format!("/pulls/{expected}"))?;
+                self.checked_pr(expected, &recorded)?;
+                Value::Array(vec![recorded])
+            }
+            None => {
+                let owner = spec.repo.split('/').next().unwrap_or_default();
+                let query = format!(
+                    "state=all&head={}&base={}",
+                    quote_plus(&format!("{owner}:{}", spec.source)),
+                    quote_plus(&spec.target)
+                );
+                self.api(&format!("/pulls?{query}"))?
+            }
+        };
+        let list = match existing.as_array() {
+            Some(list) if list.len() <= 1 => list,
+            _ => return Err(blocked("Ambiguous prior PR; inspect before retrying")),
+        };
+        let pr = match list.first() {
+            Some(pr) => pr.clone(),
+            None => self.open_pull_request()?,
+        };
+        let number = match pr.get("number").and_then(Value::as_u64) {
+            Some(n) if n > 0 => n,
+            _ => return Err(blocked("Missing pull request identity")),
+        };
+        self.progress(json!({"head": spec.head, "pr_number": number, "phase": "pr_created"}))?;
+        let deadline = self.pacer.now_us() + options.wait.as_micros() as u64;
+        let merged = loop {
+            let row = self.api(&format!("/pulls/{number}"))?;
+            self.checked_pr(number, &row)?;
+            if is_true(at(&row, &["merged"])) {
+                break row;
+            }
+            if text_at(&row, &["state"]) == Some("closed") {
+                return Err(blocked("Pull request was closed without merging; inspect publication"));
+            }
+            if options.defer_pending
+                && (!is_false(at(&row, &["merged"]))
+                    || text_at(&row, &["state"]) != Some("open")
+                    || is_true(at(&row, &["draft"])))
+            {
+                return Err(blocked("Pull request is not an exact open publication request"));
+            }
+            let mut waiting = if options.defer_pending {
+                match self.checks_waiting(&row) {
+                    Ok(w) => w,
+                    Err(Stop::ChecksFailed(checks)) => {
+                        return self.ci_failed(number, &checks).map(Publication::CiFailed);
+                    }
+                    Err(Stop::Blocked(error)) => return Err(error),
+                }
+            } else {
+                false
+            };
+            self.checked_target(false, true)?;
+            // A newly created PR can briefly look clean before workflows register. Persist its identity first; only a
+            // later anchored poll may publish it.
+            if options.defer_pending && spec.expected_pr.is_none() {
+                waiting = true;
+            }
+            // GitHub evaluates required checks and reviews; neither an administrator nor a bypass switch exists here.
+            if is_true(at(&row, &["mergeable"])) && text_at(&row, &["mergeable_state"]) == Some("clean") && !waiting {
+                self.gh.api(
+                    &spec.repo,
+                    &format!("/pulls/{number}/merge"),
+                    Some(&json!({"sha": spec.head, "merge_method": "merge"})),
+                    Some("PUT"),
+                )?;
+                // Read the actual state after the mutation: a lost or ambiguous answer never implies success.
+                break self.api(&format!("/pulls/{number}"))?;
+            }
+            let now = self.pacer.now_us();
+            if now >= deadline {
+                let state = row.get("mergeable_state");
+                let state_ok = matches!(state, None | Some(Value::Null))
+                    || matches!(
+                        state.and_then(Value::as_str),
+                        Some("unknown" | "blocked" | "unstable" | "behind" | "clean")
+                    );
+                if options.defer_pending
+                    && is_false(at(&row, &["merged"]))
+                    && text_at(&row, &["state"]) == Some("open")
+                    && !is_true(at(&row, &["draft"]))
+                    && state_ok
+                    && waiting
+                {
+                    let pending = PendingPublication {
+                        pending: true,
+                        pr_number: number,
+                        pr_url: spec.pr_url(number),
+                        head: spec.head.clone(),
+                        target_branch: spec.target.clone(),
+                        phase: "waiting_checks".into(),
+                    };
+                    self.evidence.write(
+                        super::merge::PENDING_RECEIPT,
+                        &serde_json::to_value(&pending).unwrap_or(Value::Null),
+                    )?;
+                    return Ok(Publication::Pending(pending));
+                }
+                return Err(blocked(
+                    "PR remains pending normal checks/reviews; it has not been marked Done",
+                ));
+            }
+            self.pacer
+                .pause(Duration::from_micros((deadline - now).min(10_000_000)));
+        };
+        let commit_sha = text_at(&merged, &["merge_commit_sha"]).filter(|c| is_revision(c));
+        let (true, Some(commit_sha)) = (is_true(at(&merged, &["merged"])), commit_sha) else {
+            return Err(blocked("GitHub has not confirmed the completed merge"));
+        };
+        if text_at(&merged, &["head", "sha"]) != Some(spec.head.as_str())
+            || text_at(&merged, &["base", "ref"]) != Some(spec.target.as_str())
+        {
+            return Err(blocked(
+                "The final merged source or destination differs; inspect publication",
+            ));
+        }
+        let commit = self.api(&format!("/git/commits/{commit_sha}"))?;
+        let merged_tree = text_at(&commit, &["tree", "sha"]).unwrap_or_default().to_string();
+        if merged_tree != tree {
+            return Err(blocked(
+                "Merged tree differs from tested source; publication needs operator inspection",
+            ));
+        }
+        let receipt = MergeReceipt {
+            merged: true,
+            target_branch: spec.target.clone(),
+            head: spec.head.clone(),
+            method: None,
+            pr_number: Some(number),
+            pr_url: Some(spec.pr_url(number)),
+            merge_commit: commit_sha.to_string(),
+            tree,
+            merged_tree,
+        };
+        self.evidence.write(RESULT_RECEIPT, &receipt.to_v1())?;
+        self.evidence.clear_pending();
+        Ok(Publication::Merged(receipt))
+    }
+}
+
+impl GitHubForge {
+    /// One check run of the current head: waiting, terminal failure (and whether source repair could fix it), or an
+    /// outcome nobody knows how to read.
+    fn observe_check(
+        &self,
+        item: &Value,
+        waiting: &mut bool,
+        failed: &mut Vec<Value>,
+        terminal: &mut Option<&'static str>,
+        repairable: &mut bool,
+    ) -> Result<(), MergeBlocked> {
+        if text_at(item, &["head_sha"]) != Some(self.spec.head.as_str()) {
+            return Err(blocked("Repository check belongs to different source"));
+        }
+        let (status, conclusion) = (text_at(item, &["status"]), text_at(item, &["conclusion"]));
+        if matches!(
+            conclusion,
+            Some("failure" | "cancelled" | "action_required" | "timed_out" | "stale")
+        ) {
+            *terminal = Some("A repository check failed or was cancelled; publication needs attention");
+            if conclusion != Some("failure") {
+                *repairable = false;
+            }
+            let numbered = item.get("id").and_then(Value::as_u64).is_some_and(|n| n > 0);
+            if conclusion == Some("failure") && status == Some("completed") && numbered {
+                failed.push(item.clone());
+                let url = text_at(item, &["details_url"]).unwrap_or_default();
+                if let Some(job) = actions_ref(&self.spec.repo, url) {
+                    let workflow = self.api(&format!("/actions/runs/{}", job.run_id))?;
+                    if workflow.get("id").and_then(Value::as_u64) != Some(job.run_id)
+                        || text_at(&workflow, &["head_sha"]) != Some(self.spec.head.as_str())
+                    {
+                        return Err(blocked("CI workflow identity differs from the verified source"));
+                    }
+                    let run_status = text_at(&workflow, &["status"]);
+                    if in_flight(run_status) {
+                        *waiting = true;
+                    } else if run_status == Some("completed") && text_at(&workflow, &["conclusion"]) == Some("success")
+                    {
+                        // A superseding successful rerun can race the latest check list. Reobserve; do not repair it.
+                        *waiting = true;
+                    } else if run_status != Some("completed") {
+                        return Err(blocked("CI workflow outcome is unknown"));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if in_flight(status) {
+            *waiting = true;
+        } else if status != Some("completed") || !matches!(conclusion, Some("success" | "neutral" | "skipped")) {
+            return Err(blocked("Repository check outcome is unknown; inspect publication"));
+        }
+        Ok(())
+    }
+
+    /// Pushes the tested head to the publication branch (create-only; an occupied branch is inspected, never
+    /// overwritten) and opens the pull request.
+    fn open_pull_request(&self) -> Result<Value, MergeBlocked> {
+        let spec = &self.spec;
+        self.checked_target(true, true)?;
+        let refspec = format!("{}:refs/heads/{}", spec.head, spec.source);
+        let lease = format!("refs/heads/{}:", spec.source);
+        if self.gh.push(&spec.repo, &refspec, Some(&lease)).is_err() {
+            let remote = self.api(&format!("/git/ref/heads/{}", quote(&spec.source, "/")))?;
+            if text_at(&remote, &["object", "sha"]) != Some(spec.head.as_str()) {
+                return Err(blocked("Publication branch is occupied by different source"));
+            }
+        }
+        self.progress(json!({"head": spec.head, "source_branch": spec.source, "phase": "pushed"}))?;
+        let body = format!(
+            "{title}.\n\nThe implementation was integrated into {target} and passed the enrolled verification commands and independent review.\n\nVerified head: {head}.\nKordlet run: {run}",
+            title = spec.title,
+            target = spec.target,
+            head = spec.head,
+            run = spec.run_id
+        );
+        self.gh.api(
+            &spec.repo,
+            "/pulls",
+            Some(&json!({"title": spec.title, "body": body, "head": spec.source, "base": spec.target})),
+            None,
+        )
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------ the reader
+
+/// Why a read failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReadError {
+    /// GitHub answered 404, for example for a commit that was never pushed.
+    #[error("GitHub has no such object")]
+    NotFound,
+    #[error("{0}")]
+    Unavailable(String),
+}
+
+fn unavailable(text: &str) -> ReadError {
+    ReadError::Unavailable(text.to_string())
+}
+
+/// A branch name as git accepts it for a destination.
+pub fn branch_name(value: &str) -> Option<&str> {
+    let bad_edge = value.is_empty()
+        || value.chars().count() > 240
+        || value.starts_with(['-', '/', '.'])
+        || value.ends_with(['/', '.'])
+        || value.ends_with(".lock");
+    let bad_char = value
+        .chars()
+        .any(|c| (c as u32) <= 32 || c as u32 == 127 || "~^:?*[\\".contains(c));
+    let bad_shape = value.contains("..") || value.contains("@{") || value.contains("//") || value == "@";
+    let bad_part = value.split('/').any(|p| p.starts_with('.') || p.ends_with(".lock"));
+    (!(bad_edge || bad_char || bad_shape || bad_part)).then_some(value)
+}
+
+/// Bounded read-only GitHub metadata, read with the worker's own credential. A worker uses it to confirm a publication
+/// the helper reported, outside every controller lock.
+#[derive(Debug, Clone)]
+pub struct GitHubReader {
+    gh: Gh,
+    repo: String,
+}
+
+impl GitHubReader {
+    pub fn new(gh: Gh, repo: &str) -> GitHubReader {
+        GitHubReader {
+            gh,
+            repo: repo.to_string(),
+        }
+    }
+
+    /// `gh api repos/<repo><suffix>`, at most 1 MiB, 15 s.
+    pub fn read(&self, suffix: &str) -> Result<Value, ReadError> {
+        if !repo_ok(&self.repo) {
+            return Err(unavailable("GitHub repository is not configured"));
+        }
+        let path = format!("repos/{}{suffix}", self.repo);
+        let argv = Gh::argv(&[&self.gh.program, "api", "--hostname", "github.com", &path]);
+        let caps = Gh::caps(1024 * 1024, LongLines::Kill);
+        let cwd = self.gh.cwd.clone();
+        let raw = self
+            .gh
+            .exec_raw(argv, None, caps, Duration::from_secs(15), &cwd)
+            .map_err(|_| unavailable("GitHub metadata is unavailable; check configured read access"))?;
+        if raw.timed_out {
+            return Err(unavailable(
+                "GitHub metadata is unavailable; check configured read access",
+            ));
+        }
+        if raw.code != Some(0) {
+            let head = &raw.stdout[..raw.stdout.len().min(4096)];
+            let missing = serde_json::from_slice::<Value>(head).ok().is_some_and(|v| {
+                matches!(v.get("status"), Some(Value::String(s)) if s == "404") || v.get("status") == Some(&json!(404))
+            });
+            return Err(if missing {
+                ReadError::NotFound
+            } else {
+                unavailable("GitHub metadata is unavailable; check the configured read access")
+            });
+        }
+        if raw.truncated {
+            return Err(unavailable("GitHub metadata exceeded the response limit"));
+        }
+        serde_json::from_slice(&raw.stdout)
+            .map_err(|_| unavailable("GitHub metadata is unavailable; check configured read access"))
+    }
+
+    /// The repository's default branch.
+    pub fn default_branch(&self) -> Option<String> {
+        let metadata = self.read("").ok()?;
+        branch_name(metadata.get("default_branch")?.as_str()?).map(str::to_string)
+    }
+
+    /// The destination contains the exact tested head (a later push may already sit on top of it).
+    pub fn pushed_branch(&self, target: &str, tested: &str) -> Result<Value, ReadError> {
+        let target = branch_name(target).ok_or_else(|| unavailable("Invalid target branch"))?;
+        if !is_revision(tested) {
+            return Err(unavailable("Invalid tested commit"));
+        }
+        let row = self.read(&format!("/compare/{tested}...{}", quote(target, "")))?;
+        let status = text_at(&row, &["status"]);
+        if !matches!(status, Some("identical" | "ahead")) || row.get("behind_by").and_then(Value::as_i64) != Some(0) {
+            return Err(unavailable("The destination does not contain the exact tested head"));
+        }
+        Ok(
+            json!({"merged": true, "target_branch": target, "head": tested, "method": "direct_push", "merge_commit": tested}),
+        )
+    }
+
+    /// The pull request is merged from the exact tested head into the requested branch.
+    pub fn merged_pull_request(&self, number: u64, target: &str, tested: &str) -> Result<Value, ReadError> {
+        if number == 0 {
+            return Err(unavailable("Invalid pull request number"));
+        }
+        let row = self.read(&format!("/pulls/{number}"))?;
+        if !is_true(at(&row, &["merged"]))
+            || text_at(&row, &["base", "ref"]) != Some(target)
+            || text_at(&row, &["head", "sha"]) != Some(tested)
+        {
+            return Err(unavailable(
+                "Pull request is not merged from the exact tested head into the requested branch",
+            ));
+        }
+        Ok(
+            json!({"merged": true, "target_branch": target, "head": tested, "pr_number": number,
+                  "pr_url": format!("https://github.com/{}/pull/{number}", self.repo)}),
+        )
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+
+    use kordlet_testkit::fake_endpoint::ForgeServer;
+    use kordlet_testkit::fixture_repo::{FixtureRepo, RepoSpec};
+
+    use super::*;
+    use crate::forge::merge::{CI_FAILED_RECEIPT, PENDING_RECEIPT};
+
+    const REPO: &str = "acme/demo";
+
+    /// A manual clock: pausing advances it.
+    #[derive(Default)]
+    struct Manual(Cell<u64>);
+
+    impl Pacer for Manual {
+        fn now_us(&self) -> u64 {
+            self.0.get()
+        }
+        fn wall_s(&self) -> f64 {
+            1.0
+        }
+        fn pause(&self, duration: Duration) {
+            self.0.set(self.0.get() + duration.as_micros() as u64);
+        }
+    }
+
+    fn vcs(at: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(at)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("the version control tool runs");
+        assert!(out.status.success(), "{args:?} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    struct Rig {
+        dir: tempfile::TempDir,
+        repo: FixtureRepo,
+        forge: ForgeServer,
+        base: String,
+        head: String,
+    }
+
+    impl Rig {
+        fn checkout(&self) -> PathBuf {
+            self.repo.path().to_path_buf()
+        }
+        fn evidence(&self) -> PathBuf {
+            self.dir.path().join("evidence")
+        }
+        fn receipt(&self, name: &str) -> Option<Value> {
+            Evidence::new(&self.evidence()).read(name, 1 << 20)
+        }
+        fn bare_branch(&self, name: &str) -> String {
+            vcs(self.repo.origin(), &["rev-parse", &format!("refs/heads/{name}")])
+        }
+        fn bare_has(&self, branch: &str) -> bool {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(self.repo.origin())
+                .args(["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+        fn forge_with(&self, extra: &[(&str, &str)], pacer: Arc<Manual>) -> GitHubForge {
+            let mut env: BTreeMap<String, String> = [
+                ("KORDLET_GITHUB_REPO", REPO),
+                ("KORDLET_EXPECTED_COMMIT", self.head.as_str()),
+                ("KORDLET_BASE_COMMIT", self.base.as_str()),
+                ("KORDLET_TARGET_BRANCH", "main"),
+                ("KORDLET_RUN_ID", "run-1"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+            env.insert(
+                "KORDLET_EVIDENCE_DIR".into(),
+                self.evidence().to_string_lossy().into_owned(),
+            );
+            env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            let spec = MergeSpec::from_env(&env, true).expect("a valid request");
+            let redirect = format!(
+                "url.{}.insteadOf=https://github.com/{REPO}.git",
+                self.repo.origin().to_string_lossy()
+            );
+            let gh = Gh::new(&self.checkout())
+                .with_program(self.forge.gh())
+                .with_git_config(vec![redirect]);
+            GitHubForge::new(spec, gh, &self.checkout())
+                .expect("the destination is a valid branch")
+                .with_pacer(pacer)
+                .with_secrets(Vec::new())
+        }
+        fn reader(&self) -> GitHubReader {
+            GitHubReader::new(Gh::new(&self.checkout()).with_program(self.forge.gh()), REPO)
+        }
+        fn mutations(&self) -> Vec<String> {
+            self.forge
+                .mutations()
+                .iter()
+                .map(|r| format!("{} {}", r.method, r.path))
+                .collect()
+        }
+    }
+
+    fn rig(tweak: impl FnOnce(&mut Value, &str, &str)) -> Rig {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let spec = RepoSpec {
+            name: "demo".into(),
+            branch: "main".into(),
+            files: [("a.txt".to_string(), "one".to_string())].into(),
+            commits: Vec::new(),
+        };
+        let repo = FixtureRepo::create(dir.path(), &spec).expect("fixture repository");
+        let base = repo.head().to_string();
+        vcs(repo.path(), &["push", "-q", "origin", "main:release"]);
+        std::fs::write(repo.path().join("b.txt"), "two").expect("write");
+        vcs(repo.path(), &["add", "-A"]);
+        vcs(repo.path(), &["commit", "-q", "-m", "change"]);
+        let head = vcs(repo.path(), &["rev-parse", "HEAD"]);
+        std::fs::create_dir_all(dir.path().join("evidence")).expect("evidence");
+        let mut model = json!({"default_branch": "main", "bare": repo.origin(), "pulls": [],
+            "branches": {"main": {"sha": base, "protected": true, "protection": {
+                "required_status_checks": {"strict": true, "contexts": ["ci"]},
+                "enforce_admins": {"enabled": true}, "allow_force_pushes": {"enabled": false}}}}});
+        tweak(&mut model, &head, &base);
+        let forge = ForgeServer::start(&dir.path().join("forge"), &json!({"repos": {REPO: model}}))
+            .expect("the fake forge starts (it needs Python 3)");
+        Rig {
+            dir,
+            repo,
+            forge,
+            base,
+            head,
+        }
+    }
+
+    #[test]
+    fn a_pull_request_merges_only_with_the_tested_tree_and_no_forced_push() {
+        let rig = rig(|_, _, _| {});
+        let forge = rig.forge_with(&[], Arc::default());
+        let Publication::Merged(receipt) = forge.publish(PublishOptions::default()).expect("publishes") else {
+            panic!("expected a merge");
+        };
+        assert!(receipt.tree_equal() && receipt.pr_number == Some(1));
+        assert_eq!(rig.bare_branch("codex/kordlet/run-1"), rig.head);
+        assert_eq!(
+            rig.mutations(),
+            vec!["POST /repos/acme/demo/pulls", "PUT /repos/acme/demo/pulls/1/merge"]
+        );
+        assert_eq!(
+            rig.receipt(RESULT_RECEIPT).expect("receipt")["merge_commit"],
+            receipt.merge_commit
+        );
+        let confirmed = rig
+            .reader()
+            .merged_pull_request(1, "main", &rig.head)
+            .expect("reads back");
+        assert_eq!(confirmed["pr_url"], "https://github.com/acme/demo/pull/1");
+        assert!(
+            rig.reader().merged_pull_request(1, "main", &rig.base).is_err(),
+            "another head is not the merged one"
+        );
+    }
+
+    #[test]
+    fn a_different_merged_tree_never_yields_a_receipt() {
+        let rig = rig(|_, _, _| {});
+        let different = json!({"sha": "x", "tree": {"sha": "9".repeat(40)}});
+        let rule =
+            json!({"match": "GET /repos/acme/demo/git/commits/*", "responses": [{"status": 200, "body": different}]});
+        rig.forge.patch(&json!({"script": [rule]})).expect("patch");
+        let error = rig
+            .forge_with(&[], Arc::default())
+            .publish(PublishOptions::default())
+            .expect_err("tree differs");
+        assert!(error.0.starts_with("Merged tree differs"), "{error}");
+        assert!(rig.receipt(RESULT_RECEIPT).is_none());
+    }
+
+    #[test]
+    fn a_weak_policy_and_a_dry_run_change_nothing_and_a_moved_destination_is_recorded() {
+        let weak = rig(|model, _, _| {
+            model["branches"]["main"]["protection"]["enforce_admins"] = json!({"enabled": false});
+        });
+        let error = weak
+            .forge_with(&[], Arc::default())
+            .publish(PublishOptions::default())
+            .expect_err("weak protection");
+        assert!(error.0.starts_with("Require strict status checks"), "{error}");
+        assert!(weak.mutations().is_empty() && !weak.bare_has("codex/kordlet/run-1"));
+
+        let mut moved = rig(|_, _, _| {});
+        let dry = moved
+            .forge_with(&[], Arc::default())
+            .publish(PublishOptions {
+                dry_run: true,
+                ..PublishOptions::default()
+            })
+            .expect("dry run");
+        assert!(matches!(dry, Publication::DryRun(_)) && moved.mutations().is_empty());
+        let files = [("c.txt".to_string(), "3".to_string())].into();
+        let newer = moved
+            .repo
+            .advance_destination(None, &files, "newer")
+            .expect("destination moves");
+        let error = moved
+            .forge_with(&[], Arc::default())
+            .publish(PublishOptions::default())
+            .expect_err("moved");
+        assert!(error.0.starts_with("Destination changed"), "{error}");
+        assert_eq!(moved.receipt(MOVED_RECEIPT).expect("recorded")["target_head"], newer);
+        assert!(moved.mutations().is_empty() && !moved.bare_has("codex/kordlet/run-1"));
+    }
+
+    #[test]
+    fn a_non_default_branch_takes_the_tested_head_directly_and_never_the_default_branch() {
+        let rig = rig(|_, _, _| {});
+        let direct = [
+            ("KORDLET_MERGE_METHOD", "direct"),
+            ("KORDLET_DEFAULT_BRANCH", "main"),
+            ("KORDLET_TARGET_BRANCH", "release"),
+        ];
+        let forge = rig.forge_with(&direct, Arc::default());
+        let Publication::Merged(receipt) = forge.publish(PublishOptions::default()).expect("pushes") else {
+            panic!("expected a push");
+        };
+        assert_eq!(receipt.method.as_deref(), Some("direct_push"));
+        assert_eq!(rig.bare_branch("release"), rig.head);
+        assert!(rig.mutations().is_empty(), "no pull request and no forge write");
+        assert!(rig.reader().pushed_branch("release", &rig.head).is_ok());
+        assert_eq!(
+            rig.reader().pushed_branch("release", &"7".repeat(40)),
+            Err(ReadError::NotFound)
+        );
+        let env: BTreeMap<String, String> = [("KORDLET_MERGE_METHOD", "direct"), ("KORDLET_DEFAULT_BRANCH", "main")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        assert!(
+            MergeSpec::from_env(&env, true).is_err(),
+            "no destination, no direct push"
+        );
+    }
+
+    #[test]
+    fn a_pull_request_waiting_for_checks_is_recorded_then_published_once_they_pass() {
+        let rig = rig(|model, head, _| {
+            model["checks"] = json!({head: [{"id": 5, "name": "ci", "head_sha": head, "status": "in_progress"}]});
+            model["statuses"] = json!({head: {"state": "success", "statuses": []}});
+        });
+        let defer = PublishOptions {
+            wait: Duration::ZERO,
+            defer_pending: true,
+            ..PublishOptions::default()
+        };
+        let Publication::Pending(pending) = rig.forge_with(&[], Arc::default()).publish(defer).expect("pending") else {
+            panic!("expected a pending publication");
+        };
+        assert_eq!((pending.pr_number, pending.phase.as_str()), (1, "waiting_checks"));
+        assert!(rig.receipt(PENDING_RECEIPT).is_some() && rig.receipt(RESULT_RECEIPT).is_none());
+        assert_eq!(
+            rig.mutations(),
+            vec!["POST /repos/acme/demo/pulls"],
+            "never merged while checks run"
+        );
+        let done = json!({"id": 5, "name": "ci", "head_sha": rig.head, "status": "completed", "conclusion": "success"});
+        let patch = json!({"repos": {REPO: {"checks": {rig.head.as_str(): [done]}}}});
+        rig.forge.patch(&patch).expect("patch");
+        let anchored = rig.forge_with(&[("KORDLET_PUBLICATION_PR_NUMBER", "1")], Arc::default());
+        let Publication::Merged(receipt) = anchored.publish(defer).expect("merges") else {
+            panic!("expected a merge");
+        };
+        assert_eq!(receipt.pr_number, Some(1));
+        assert!(rig.receipt(PENDING_RECEIPT).is_none(), "the pending receipt is cleared");
+    }
+
+    #[test]
+    fn a_failed_check_is_diagnosed_read_only_with_a_bounded_redacted_excerpt() {
+        let token = concat!("ghp", "_abcdefghijklmnopqrstuvwxyz0123456789");
+        let rig = rig(|model, head, base| {
+            let check = json!({"id": 71, "name": "Engine tests", "head_sha": head, "status": "completed",
+                "conclusion": "failure", "details_url": "https://github.com/acme/demo/actions/runs/90/job/800"});
+            model["checks"] = json!({head: [check.clone()]});
+            model["check_runs"] = json!({"71": check});
+            model["annotations"] = json!({"71": []});
+            model["statuses"] = json!({head: {"state": "success", "statuses": []}});
+            model["workflow_runs"] =
+                json!({"90": {"id": 90, "head_sha": head, "status": "completed", "conclusion": "failure"}});
+            model["jobs"] = json!({"800": {"id": 800, "run_id": 90, "head_sha": head, "status": "completed",
+                "conclusion": "failure", "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/71"}});
+            model["logs"] =
+                json!({"800": format!("ok\nFAILED frame_fixture token={token} https://example.com/x\nok\n")});
+            model["pulls"] = json!([{"number": 3, "state": "open", "merged": false, "draft": false, "mergeable": false,
+                "mergeable_state": "blocked", "html_url": "https://github.com/acme/demo/pull/3",
+                "head": {"sha": head, "ref": "codex/kordlet/run-1", "repo": {"full_name": REPO}},
+                "base": {"sha": base, "ref": "main", "repo": {"full_name": REPO}}}]);
+        });
+        let forge = rig.forge_with(
+            &[("KORDLET_PUBLICATION_PR_NUMBER", "3"), ("KORDLET_CI_AUTOFIX", "1")],
+            Arc::default(),
+        );
+        let defer = PublishOptions {
+            defer_pending: true,
+            ..PublishOptions::default()
+        };
+        let Publication::CiFailed(failure) = forge.publish(defer).expect("diagnosed") else {
+            panic!("expected a diagnosis");
+        };
+        let text = &failure.diagnostics[0].text;
+        assert!(text.contains("FAILED frame_fixture"), "{text}");
+        assert!(!text.contains(token) && !text.contains("example.com"), "{text}");
+        assert_eq!(
+            (failure.checks[0].run_id, failure.checks[0].job_id),
+            (Some(90), Some(800))
+        );
+        assert!(rig.mutations().is_empty(), "diagnosis never writes to the forge");
+        assert!(rig.receipt(CI_FAILED_RECEIPT).is_some());
+        // Without the opt-in the same failure is a block, not a repair request.
+        let plain = rig.forge_with(&[("KORDLET_PUBLICATION_PR_NUMBER", "3")], Arc::default());
+        let error = plain.publish(defer).expect_err("blocked");
+        assert!(error.0.contains("check failed"), "{error}");
+    }
+
+    #[test]
+    fn a_pull_request_of_another_head_branch_or_repository_is_refused() {
+        let rig = rig(|_, _, _| {});
+        let forge = rig.forge_with(&[("KORDLET_PUBLICATION_PR_NUMBER", "4")], Arc::default());
+        let row = |head: &str, branch: &str, repo: &str| {
+            json!({"number": 4, "head": {"sha": head, "ref": branch, "repo": {"full_name": repo}},
+                   "base": {"ref": "main", "repo": {"full_name": REPO}}})
+        };
+        assert!(
+            forge
+                .checked_pr(4, &row(&rig.head, "codex/kordlet/run-1", "ACME/demo"))
+                .is_ok()
+        );
+        for bad in [
+            row(&rig.base, "codex/kordlet/run-1", REPO),
+            row(&rig.head, "feature", REPO),
+            row(&rig.head, "codex/kordlet/run-1", "acme/other"),
+        ] {
+            assert!(forge.checked_pr(4, &bad).is_err());
+        }
+        assert!(
+            forge
+                .checked_pr(5, &row(&rig.head, "codex/kordlet/run-1", REPO))
+                .is_err()
+        );
+    }
+}
