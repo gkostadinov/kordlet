@@ -1,0 +1,8 @@
+# Rust tests added by work package P2-04, per crate. See docs/v2/README.md.
+# The lowest count over macOS, Linux and Windows: kordlet-proc has 21 on macOS (the live Seatbelt tests), 23 on Linux
+# (the live Landlock tests) and 18 on Windows.
+package = "P2-04"
+
+[added]
+kordlet-proc = 18
+kordlet-cli = 2
