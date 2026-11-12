@@ -1621,7 +1621,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::board::completion::fixtures::{BASE, T0, World, obj, patch};
+    use crate::board::completion::fixtures::{BASE, T0, World, obj};
 
     fn id_of(card: &Doc) -> String {
         text(card, "id").unwrap_or_default().to_string()
@@ -2924,6 +2924,5 @@ mod tests {
             public(&w.view, &w.config, w.now, raw, &PublicInputs::default()),
             refused("Project is not enrolled")
         );
-        let _ = patch;
     }
 }

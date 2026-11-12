@@ -833,6 +833,34 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_delete_resumes_with_its_original_running_identities() {
+        // v1 persists the active job ids before it cancels. A controller that stopped in between leaves
+        // `cancellation_done: false`; the same request replayed finishes the cancellation without taking the
+        // already cancelled jobs for acknowledged exits, and keeps the first deletion time.
+        let mut w = World::new();
+        let card = manual(&mut w, "plan");
+        let id = id_of(&card);
+        let run = text(&card, "run_id").unwrap().to_string();
+        let job = w.claim().unwrap();
+        let job_id = text(&job, "id").unwrap().to_string();
+        w.view.put_setting(
+            &lifecycle_key(&id),
+            json!({"deleted_at": "2026-01-01T00:00:00Z", "restore_paused": false,
+                "active_job_ids": [job_id], "cancellation_done": false}),
+        );
+        w.patch(crate::entities::step::KIND, &job_id, json!({"status": "cancelled"}));
+        w.patch(crate::entities::run::KIND, &run, json!({"status": "cancelled"}));
+        let deleted = delete(&mut w, &id, "crash").unwrap();
+        assert_eq!(
+            deleted["deletion"],
+            json!({"status": "cancellation_requested", "active_job_ids": [job_id]})
+        );
+        assert_eq!(deleted["deleted_at"], "2026-01-01T00:00:00Z");
+        assert_eq!(lifecycle(&w.view, &id)["cancellation_done"], true);
+        assert_eq!(w.run_doc(&run)["task_deleted"], true);
+    }
+
+    #[test]
     fn deleting_twice_after_the_cancellation_finished_only_records_the_new_key() {
         let mut w = World::new();
         let id = id_of(&manual(&mut w, "plan"));
