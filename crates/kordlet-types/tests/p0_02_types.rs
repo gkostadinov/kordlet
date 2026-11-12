@@ -171,6 +171,35 @@ fn redaction_tombstone_keeps_the_hash() {
     }
 }
 
+/// A payload with computed floats (route propensities, v1 usage costs) still verifies after its canonical text is
+/// read back, so a reload never raises a false tamper alarm.
+#[test]
+fn a_sealed_float_payload_verifies_after_a_reload() {
+    let floats = [
+        1_175_459.750_403_457_3,
+        992_432_532_850.576_5,
+        0.1 + 0.2,
+        1.0 / 3.0,
+        f64::MIN_POSITIVE,
+        f64::MAX,
+        -2.225_073_858_507_201e-308,
+        5e-324,
+    ];
+    let mut e = sample_envelope();
+    e.payload = json!({"propensities": floats, "usage": {"cost_usd": 0.000_123_456_789_012_345_67}});
+    e.seal();
+    let text = canonical_json(&e.payload);
+    let mut reloaded = e.clone();
+    reloaded.payload = serde_json::from_slice(&text).unwrap();
+    assert_eq!(canonical_json(&reloaded.payload), text);
+    assert!(reloaded.payload_ok() && reloaded.hash_ok());
+    let back: Vec<f64> = serde_json::from_value(reloaded.payload["propensities"].clone()).unwrap();
+    assert_eq!(
+        back.iter().map(|f| f.to_bits()).collect::<Vec<_>>(),
+        floats.map(f64::to_bits)
+    );
+}
+
 #[test]
 fn chained_envelopes_link_by_prev_hash() {
     let first = sample_envelope();
@@ -643,7 +672,9 @@ fn only_v1_events_are_v1_visible() {
 
 #[test]
 fn unknown_kind_or_higher_version_is_opaque_and_keeps_its_bytes() {
-    let stored = canonical_json(&json!({"z": [1, {"y": "x"}], "a": 1.5, "s": "é\n"}));
+    let stored = canonical_json(
+        &json!({"z": [1, {"y": "x"}], "a": 1.5, "b": 1_175_459.750_403_457_3, "c": 0.1 + 0.2, "s": "é\n"}),
+    );
     for (kind, ver) in [
         ("gizmo.spun", 1),
         ("run.created", 2),
@@ -876,9 +907,10 @@ fn arb_json() -> impl Strategy<Value = Value> {
         any::<bool>().prop_map(Value::from),
         any::<i64>().prop_map(Value::from),
         any::<u64>().prop_map(Value::from),
-        // Short binary fractions: serde_json without its `float_roundtrip` feature does not read every 17-digit
-        // float back exactly, so arbitrary floats are not a property of the canonical form.
-        (any::<i32>(), 0i32..8).prop_map(|(m, e)| Value::from(f64::from(m) / f64::from(1u32 << e))),
+        // Every finite float, full range: the journal re-reads hashed payloads that hold computed floats.
+        any::<f64>()
+            .prop_filter("finite", |f| f.is_finite())
+            .prop_map(Value::from),
         any::<String>().prop_map(Value::from),
     ];
     leaf.prop_recursive(4, 64, 8, |inner| {

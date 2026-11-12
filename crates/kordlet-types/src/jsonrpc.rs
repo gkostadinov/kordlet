@@ -3,12 +3,38 @@
 //! Used for the Codex app-server, MCP over stdio and other line protocols. Each message is one line of JSON
 //! terminated by `\n`; a `\r` before the `\n` is tolerated on input. The [`Decoder`] buffers partial lines and
 //! refuses a line longer than its limit instead of growing without bound.
+//!
+//! # Dialects
+//!
+//! Two dialects share the same message shapes and differ only in the `"jsonrpc":"2.0"` member:
+//!
+//! * [`Dialect::Strict`] (MCP and other JSON-RPC 2.0 peers) writes the member on every message;
+//! * [`Dialect::Lite`] (the Codex app-server) never writes it. The app-server neither sends nor expects it:
+//!   requests are `{"id","method","params"}`, notifications `{"method","params"}`, responses `{"id","result"}` or
+//!   `{"id","error"}`.
+//!
+//! Decoding accepts both: a missing `jsonrpc` member is read as the lite dialect, and a present one must be
+//! `"2.0"`. [`Message::encode`] writes the strict dialect; [`Message::encode_in`] chooses.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// The protocol version string every message carries.
 pub const VERSION: &str = "2.0";
+
+/// Which wire dialect a message is written in (see the module documentation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Dialect {
+    /// JSON-RPC 2.0: every message carries `"jsonrpc":"2.0"`.
+    #[default]
+    Strict,
+    /// The Codex app-server dialect: no `jsonrpc` member.
+    Lite,
+}
+
+fn version() -> String {
+    VERSION.to_string()
+}
 
 /// Standard error codes.
 pub mod codes {
@@ -30,6 +56,8 @@ pub enum Id {
 /// A call that expects a response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
+    /// Always `2.0`; filled in when a lite message omits it.
+    #[serde(default = "version")]
     pub jsonrpc: String,
     pub id: Id,
     pub method: String,
@@ -40,6 +68,8 @@ pub struct Request {
 /// A call that expects no response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Notification {
+    /// Always `2.0`; filled in when a lite message omits it.
+    #[serde(default = "version")]
     pub jsonrpc: String,
     pub method: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,8 +158,23 @@ pub enum CodecError {
 }
 
 impl Message {
-    /// The message as a JSON value.
+    /// The message as a JSON value in the strict dialect.
     pub fn to_value(&self) -> Value {
+        self.to_value_in(Dialect::Strict)
+    }
+
+    /// The message as a JSON value in the given dialect.
+    pub fn to_value_in(&self, dialect: Dialect) -> Value {
+        let mut value = self.strict_value();
+        if dialect == Dialect::Lite
+            && let Value::Object(map) = &mut value
+        {
+            map.remove("jsonrpc");
+        }
+        value
+    }
+
+    fn strict_value(&self) -> Value {
         match self {
             Message::Request(r) => serde_json::to_value(r).unwrap_or(Value::Null),
             Message::Notification(n) => serde_json::to_value(n).unwrap_or(Value::Null),
@@ -150,14 +195,25 @@ impl Message {
         }
     }
 
-    /// Reads a message from a JSON value.
+    /// Reads a message from a JSON value of either dialect: `jsonrpc` may be missing, but if present it is `"2.0"`.
     pub fn from_value(value: Value) -> Result<Message, CodecError> {
+        Message::from_value_with_dialect(value).map(|(m, _)| m)
+    }
+
+    /// Reads a message and reports the dialect it was written in.
+    pub fn from_value_with_dialect(value: Value) -> Result<(Message, Dialect), CodecError> {
         let Value::Object(map) = value else {
             return Err(CodecError::Invalid("not an object"));
         };
-        if map.get("jsonrpc").and_then(Value::as_str) != Some(VERSION) {
-            return Err(CodecError::Invalid("`jsonrpc` is not \"2.0\""));
-        }
+        let dialect = match map.get("jsonrpc") {
+            None => Dialect::Lite,
+            Some(v) if v.as_str() == Some(VERSION) => Dialect::Strict,
+            Some(_) => return Err(CodecError::Invalid("`jsonrpc` is not \"2.0\"")),
+        };
+        Message::from_map(map).map(|m| (m, dialect))
+    }
+
+    fn from_map(map: Map<String, Value>) -> Result<Message, CodecError> {
         let has_method = map.contains_key("method");
         let has_id = map.contains_key("id");
         if has_method {
@@ -187,9 +243,14 @@ impl Message {
         Ok(Message::Response(Response { id, outcome }))
     }
 
-    /// One line: compact JSON followed by `\n`.
+    /// One line in the strict dialect: compact JSON followed by `\n`.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = serde_json::to_vec(&self.to_value()).unwrap_or_default();
+        self.encode_in(Dialect::Strict)
+    }
+
+    /// One line in the given dialect: compact JSON followed by `\n`.
+    pub fn encode_in(&self, dialect: Dialect) -> Vec<u8> {
+        let mut out = serde_json::to_vec(&self.to_value_in(dialect)).unwrap_or_default();
         out.push(b'\n');
         out
     }
@@ -207,6 +268,8 @@ impl Message {
 #[derive(Debug)]
 pub struct Decoder {
     buf: Vec<u8>,
+    /// How far `buf` is known to hold no `\n`, so a long line arriving in small chunks is scanned once.
+    scanned: usize,
     max_line: usize,
     discarding: bool,
 }
@@ -219,6 +282,7 @@ impl Decoder {
     pub fn new(max_line: usize) -> Self {
         Decoder {
             buf: Vec::new(),
+            scanned: 0,
             max_line,
             discarding: false,
         }
@@ -233,8 +297,11 @@ impl Decoder {
     /// limit is reported once as `LineTooLong` and its bytes are dropped up to its end.
     pub fn next_message(&mut self) -> Option<Result<Message, CodecError>> {
         loop {
-            match self.buf.iter().position(|b| *b == b'\n') {
-                Some(end) => {
+            let found = self.buf[self.scanned..].iter().position(|b| *b == b'\n');
+            match found {
+                Some(offset) => {
+                    let end = self.scanned + offset;
+                    self.scanned = 0;
                     let line: Vec<u8> = self.buf.drain(..=end).collect();
                     if self.discarding {
                         self.discarding = false;
@@ -249,8 +316,10 @@ impl Decoder {
                     return Some(Message::decode_line(&line));
                 }
                 None => {
+                    self.scanned = self.buf.len();
                     if self.buf.len() > self.max_line {
                         self.buf.clear();
+                        self.scanned = 0;
                         if !self.discarding {
                             self.discarding = true;
                             return Some(Err(CodecError::LineTooLong(self.max_line)));
@@ -338,6 +407,84 @@ mod tests {
         ] {
             assert!(Message::decode_line(line).is_err(), "{}", String::from_utf8_lossy(line));
         }
+    }
+
+    /// The exact frame shapes v1 writes to and reads from the Codex app-server, which carry no `jsonrpc` member.
+    #[test]
+    fn reads_and_writes_the_app_server_dialect() {
+        let frames: [(&[u8], Message); 6] = [
+            (
+                b"{\"id\": 1, \"method\": \"initialize\", \"params\": {\"clientInfo\": {\"name\": \"kordlet\"}}}\n",
+                Message::Request(Request::new(
+                    Id::Num(1),
+                    "initialize",
+                    Some(json!({"clientInfo": {"name": "kordlet"}})),
+                )),
+            ),
+            (
+                b"{\"method\": \"initialized\"}\n",
+                Message::Notification(Notification::new("initialized", None)),
+            ),
+            (
+                b"{\"id\": 1, \"result\": {\"userAgent\": \"fake\"}}\n",
+                Message::Response(Response::ok(Id::Num(1), json!({"userAgent": "fake"}))),
+            ),
+            (
+                b"{\"id\": 3, \"error\": {\"code\": -32603, \"message\": \"no thread for you\"}}\n",
+                Message::Response(Response::err(
+                    Some(Id::Num(3)),
+                    codes::INTERNAL_ERROR,
+                    "no thread for you",
+                )),
+            ),
+            (
+                b"{\"method\": \"item/agentMessage/delta\", \"params\": {\"delta\": \"hi\"}}\n",
+                Message::Notification(Notification::new(
+                    "item/agentMessage/delta",
+                    Some(json!({"delta": "hi"})),
+                )),
+            ),
+            (
+                b"{\"id\": \"srv-1\", \"method\": \"item/commandExecution/requestApproval\", \"params\": {}}\n",
+                Message::Request(Request::new(
+                    Id::Str("srv-1".into()),
+                    "item/commandExecution/requestApproval",
+                    Some(json!({})),
+                )),
+            ),
+        ];
+        for (line, expected) in frames {
+            let value: Value = serde_json::from_slice(line).unwrap();
+            let (got, dialect) = Message::from_value_with_dialect(value.clone()).unwrap();
+            assert_eq!(dialect, Dialect::Lite);
+            assert_eq!(got, expected);
+            assert_eq!(Message::decode_line(line).unwrap(), expected);
+            let lite = got.to_value_in(Dialect::Lite);
+            assert!(lite.get("jsonrpc").is_none());
+            assert_eq!(lite, value, "a lite message re-encodes to the frame it was read from");
+            let encoded = got.encode_in(Dialect::Lite);
+            assert!(!encoded.windows(7).any(|w| w == b"jsonrpc"));
+            assert_eq!(Message::decode_line(&encoded).unwrap(), expected);
+            assert_eq!(got.to_value()["jsonrpc"], "2.0");
+        }
+        assert!(Message::decode_line(b"{\"jsonrpc\":2,\"method\":\"m\"}").is_err());
+        assert!(Message::decode_line(b"{\"jsonrpc\":null,\"method\":\"m\"}").is_err());
+    }
+
+    #[test]
+    fn a_long_line_in_small_chunks_is_scanned_once() {
+        let note = Message::Notification(Notification::new("m", Some(json!({"t": "x".repeat(10_000)}))));
+        let line = note.encode();
+        let mut d = Decoder::default();
+        for chunk in line.chunks(3) {
+            d.push(chunk);
+            if d.pending() < line.len() {
+                assert_eq!(d.next_message(), None);
+                assert_eq!(d.scanned, d.pending());
+            }
+        }
+        assert_eq!(d.next_message(), Some(Ok(note)));
+        assert_eq!((d.pending(), d.scanned), (0, 0));
     }
 
     #[test]

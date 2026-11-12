@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::event::{DecodeError, EventFamily};
-use crate::flags::Flag;
+use crate::flags::{Flag, UnknownFlag};
 
 /// The version of every `system` payload.
 pub const SYSTEM_VER: u32 = 1;
@@ -34,28 +34,59 @@ pub struct AuthorityReleased {
     pub note: Option<String>,
 }
 
-/// What an import of a v1 database copied: the source's identity and the counts per table.
+/// One v1 table an import copied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportTable {
+    /// The v1 table name.
+    pub name: String,
+    /// Rows copied.
+    pub rows: i64,
+    /// The hash root over the table's copied rows, lower-case hex.
+    pub hash_root: String,
+}
+
+/// What an import of a v1 database copied: the snapshot's identity and, per table, its row count and hash root.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportManifest {
-    /// SHA-256 of the source database file, lower-case hex.
-    pub source_sha256: String,
+    /// SHA-256 of the source database snapshot, lower-case hex.
+    pub snapshot_sha256: String,
+    /// Every table copied, in the order the import read them.
+    pub tables: Vec<ImportTable>,
     /// The highest v1 `events.id` imported; v1 cursors continue after it.
     pub v1_max_event_id: i64,
-    /// Rows imported per v1 table.
-    pub counts: Map<String, Value>,
     /// Redaction-pattern and canary hits found while copying, per pattern name.
     #[serde(default)]
     pub redaction_hits: Map<String, Value>,
 }
 
 /// A feature flag was turned on or off.
+///
+/// `flag` is the flag's name as text, not a [`Flag`], so an older release reads a newer release's flag change
+/// instead of refusing the journal; [`FlagChanged::known_flag`] gives the flag when this release knows it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlagChanged {
-    pub flag: Flag,
+    pub flag: String,
     pub on: bool,
     pub by: String,
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+impl FlagChanged {
+    /// A change of a flag this release knows.
+    pub fn new(flag: Flag, on: bool, by: &str, reason: Option<String>) -> Self {
+        FlagChanged {
+            flag: flag.as_str().to_string(),
+            on,
+            by: by.to_string(),
+            reason,
+        }
+    }
+
+    /// The flag, or the unknown name when a newer release wrote it.
+    pub fn known_flag(&self) -> Result<Flag, UnknownFlag> {
+        self.flag.parse()
+    }
 }
 
 /// A rule that must always hold did not (for example the liveness invariant). Files a defect on Kordlet itself.
@@ -204,17 +235,23 @@ mod tests {
                 note: None,
             }),
             SystemEvent::ImportManifest(ImportManifest {
-                source_sha256: "ab".repeat(32),
+                snapshot_sha256: "ab".repeat(32),
+                tables: vec![
+                    ImportTable {
+                        name: "runs".into(),
+                        rows: 3,
+                        hash_root: "01".repeat(32),
+                    },
+                    ImportTable {
+                        name: "jobs".into(),
+                        rows: 9,
+                        hash_root: "02".repeat(32),
+                    },
+                ],
                 v1_max_event_id: 41_000,
-                counts: json!({"runs": 3, "jobs": 9}).as_object().cloned().unwrap(),
-                redaction_hits: Map::new(),
+                redaction_hits: json!({"provider_key": 1}).as_object().cloned().unwrap(),
             }),
-            SystemEvent::FlagChanged(FlagChanged {
-                flag: Flag::TimeLedger,
-                on: true,
-                by: "owner".into(),
-                reason: None,
-            }),
+            SystemEvent::FlagChanged(FlagChanged::new(Flag::TimeLedger, true, "owner", None)),
             SystemEvent::InvariantViolation(InvariantViolation {
                 invariant: "liveness".into(),
                 subject: Some("run:run-1".into()),
@@ -257,13 +294,41 @@ mod tests {
         );
         assert!(ok.is_ok());
         assert!(SystemEvent::decode("system.started", 1, &json!({"version": "1"})).is_err());
-        assert!(
-            SystemEvent::decode(
-                "system.flag_changed",
-                1,
-                &json!({"flag": "nope", "on": true, "by": "x"})
-            )
-            .is_err()
+        assert!(SystemEvent::decode("system.flag_changed", 1, &json!({"flag": 3, "on": true, "by": "x"})).is_err());
+    }
+
+    #[test]
+    fn import_manifest_payload_shape() {
+        let e = &samples()[2];
+        assert_eq!(
+            e.payload(),
+            json!({
+                "snapshot_sha256": "ab".repeat(32),
+                "tables": [
+                    {"name": "runs", "rows": 3, "hash_root": "01".repeat(32)},
+                    {"name": "jobs", "rows": 9, "hash_root": "02".repeat(32)},
+                ],
+                "v1_max_event_id": 41_000,
+                "redaction_hits": {"provider_key": 1},
+            })
         );
+    }
+
+    /// A newer release's flag is read, not refused, and re-encodes to the same payload.
+    #[test]
+    fn a_flag_change_of_an_unknown_flag_round_trips() {
+        let payload = json!({"flag": "flag_from_a_later_release", "on": true, "by": "owner", "reason": null});
+        let e = SystemEvent::decode("system.flag_changed", 1, &payload).unwrap();
+        let SystemEvent::FlagChanged(change) = &e else {
+            panic!("decoded as {e:?}");
+        };
+        assert_eq!(
+            change.known_flag(),
+            Err(UnknownFlag("flag_from_a_later_release".into()))
+        );
+        assert_eq!(e.payload(), payload);
+        let known = FlagChanged::new(Flag::Slots, false, "owner", None);
+        assert_eq!(known.known_flag(), Ok(Flag::Slots));
+        assert_eq!(known.flag, "slots");
     }
 }

@@ -1,4 +1,4 @@
-//! Failure classes and the closed table of failure codes (`ARCHITECTURE.md` 4.8).
+//! Failure classes and the closed table of failure codes.
 //!
 //! A failure report carries a code, structured parameters, the phase, whether an external effect may have happened,
 //! and a fingerprint. Codes form a closed table: `FailureCode::new` refuses a pair that is not in [`CODES`], so a
@@ -201,6 +201,22 @@ pub const CODES: &[(FailureClass, &str)] = &[
     (Internal, "unclassified"),
 ];
 
+/// Parameters that name a moment or a duration rather than what failed, by exact name.
+pub const VOLATILE_PARAMS: &[&str] = &[
+    "retry_after",
+    "retry_after_s",
+    "retry_after_ms",
+    "elapsed_ms",
+    "elapsed_s",
+    "attempt",
+];
+
+/// Whether a parameter is left out of the fingerprint: a name in [`VOLATILE_PARAMS`] or one ending in `_at`
+/// (`reset_at`, `expires_at`), so a later occurrence of the same failure has the same fingerprint.
+pub fn is_volatile_param(name: &str) -> bool {
+    VOLATILE_PARAMS.contains(&name) || name.ends_with("_at")
+}
+
 /// A class and code pair that is not in [`CODES`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("unknown failure code {0:?}")]
@@ -280,13 +296,23 @@ impl FailureCode {
         is_known(self.class, &self.code)
     }
 
-    /// The fingerprint this failure should carry: lower-case hex SHA-256 over the canonical JSON of class, code,
-    /// parameters, phase and `effect_possible`.
+    /// The fingerprint this failure should carry. It identifies "the same failure again", so time-like parameters
+    /// that differ between two otherwise identical failures (see [`is_volatile_param`]) are left out:
+    ///
+    /// ```text
+    /// sha256_hex(canonical_json({"class", "code", "effect_possible", "params": <params minus volatile ones>, "phase"}))
+    /// ```
     pub fn compute_fingerprint(&self) -> String {
+        let params: Map<String, Value> = self
+            .params
+            .iter()
+            .filter(|(k, _)| !is_volatile_param(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         let signature = serde_json::json!({
             "class": self.class.as_str(),
             "code": self.code,
-            "params": Value::Object(self.params.clone()),
+            "params": Value::Object(params),
             "phase": self.phase,
             "effect_possible": self.effect_possible,
         });
@@ -502,9 +528,21 @@ mod tests {
     fn fingerprint_follows_fields() {
         let a = FailureCode::new(Quota, "window_exhausted").unwrap();
         assert_eq!(a.fingerprint.len(), 64);
-        let b = a.clone().with_param("reset_at", "2026-11-12T10:00:00.000000Z");
+        let b = a.clone().with_param("window", "five_hour");
         assert_ne!(a.fingerprint, b.fingerprint);
         assert_eq!(b.fingerprint, b.compute_fingerprint());
+        // Two occurrences that differ only in when they reset are the same failure.
+        let early = b
+            .clone()
+            .with_param("reset_at", "2026-11-12T10:00:00.000000Z")
+            .with_param("retry_after_s", 60);
+        let late = b
+            .clone()
+            .with_param("reset_at", "2026-11-12T15:00:00.000000Z")
+            .with_param("retry_after_s", 9);
+        assert_eq!(early.fingerprint, b.fingerprint);
+        assert_eq!(early.fingerprint, late.fingerprint);
+        assert_ne!(early, late);
         let c = b.clone().with_phase("implement").with_effect_possible(true);
         assert_ne!(b.fingerprint, c.fingerprint);
         assert_eq!(c.full_code(), "quota.window_exhausted");

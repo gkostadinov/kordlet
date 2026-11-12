@@ -1,4 +1,4 @@
-//! The fields every session records from the first v2 release (`ARCHITECTURE.md` 3.5).
+//! The fields every session records from the first v2 release.
 //!
 //! Learning quality is bounded by what the journal holds, so a value that is not known is written as `"unknown"`,
 //! never defaulted. Every field of [`SessionStart`] is required when it is read back: a payload that leaves one out

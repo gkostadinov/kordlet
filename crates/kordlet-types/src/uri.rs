@@ -2,14 +2,15 @@
 //!
 //! A URI is a scheme followed by one or more segments separated by `:`. The scheme is `[a-z][a-z0-9_.-]*`; a segment
 //! is non-empty and holds no `:`, whitespace or control character (so `branch:acme/demo:main` is valid). The known
-//! schemes have a fixed number of segments:
+//! schemes have a fixed number of leading segments; `ssh`, `hv` and `device` accept further `:`-separated segments
+//! after them, because their last part may itself hold colons (a PCI address such as `0000:01:00.0`):
 //!
 //! | Scheme | Shape |
 //! |---|---|
 //! | `worktree` | `worktree:<project>` |
-//! | `ssh` | `ssh:<site>:<host>` |
-//! | `hv` | `hv:<site>:node:<name>` or `hv:<site>:vm:<id>` |
-//! | `device` | `device:<site>:<kind>:<serial>` |
+//! | `ssh` | `ssh:<site>:<host>[:more]` |
+//! | `hv` | `hv:<site>:node:<name>`, `hv:<site>:vm:<id>` or `hv:<site>:gpu:<pci-id>`, each `[:more]` |
+//! | `device` | `device:<site>:<kind>:<serial>[:more]` |
 //! | `human` | `human:<owner>` |
 //! | `branch` | `branch:<repo>:<name>` |
 //!
@@ -40,14 +41,14 @@ pub enum UriError {
     WrongShape { scheme: &'static str, shape: &'static str },
 }
 
-/// The schemes with a fixed shape: (scheme, segments after the scheme, shape text).
-const KNOWN: &[(&str, usize, &str)] = &[
-    ("worktree", 1, "worktree:<project>"),
-    ("ssh", 2, "ssh:<site>:<host>"),
-    ("hv", 3, "hv:<site>:node:<name> or hv:<site>:vm:<id>"),
-    ("device", 3, "device:<site>:<kind>:<serial>"),
-    ("human", 1, "human:<owner>"),
-    ("branch", 2, "branch:<repo>:<name>"),
+/// The schemes with a fixed shape: (scheme, segments after the scheme, whether more may follow, shape text).
+const KNOWN: &[(&str, usize, bool, &str)] = &[
+    ("worktree", 1, false, "worktree:<project>"),
+    ("ssh", 2, true, "ssh:<site>:<host>[:more]"),
+    ("hv", 3, true, "hv:<site>:node|vm|gpu:<id>[:more]"),
+    ("device", 3, true, "device:<site>:<kind>:<serial>[:more]"),
+    ("human", 1, false, "human:<owner>"),
+    ("branch", 2, false, "branch:<repo>:<name>"),
 ];
 
 impl ResourceUri {
@@ -68,7 +69,7 @@ impl ResourceUri {
 
     /// Whether the scheme is one of the known, shape-checked schemes.
     pub fn is_known_scheme(&self) -> bool {
-        KNOWN.iter().any(|(s, _, _)| *s == self.scheme())
+        KNOWN.iter().any(|(s, _, _, _)| *s == self.scheme())
     }
 }
 
@@ -97,8 +98,9 @@ impl FromStr for ResourceUri {
         {
             return Err(UriError::BadSegment);
         }
-        if let Some((name, count, shape)) = KNOWN.iter().find(|(name, _, _)| *name == scheme) {
-            let shape_ok = segments.len() == *count && (*name != "hv" || matches!(segments[1], "node" | "vm"));
+        if let Some((name, count, more, shape)) = KNOWN.iter().find(|(name, _, _, _)| *name == scheme) {
+            let count_ok = segments.len() == *count || (*more && segments.len() > *count);
+            let shape_ok = count_ok && (*name != "hv" || matches!(segments[1], "node" | "vm" | "gpu"));
             if !shape_ok {
                 return Err(UriError::WrongShape { scheme: name, shape });
             }
@@ -141,6 +143,9 @@ mod tests {
             "ssh:site-a:host-a",
             "hv:site-a:node:node-1",
             "hv:site-a:vm:101",
+            "hv:site-a:gpu:0000:01:00.0",
+            "ssh:site-a:host-a:2222",
+            "device:site-a:usb:1-2:1.0",
             "device:site-a:printer:SN123",
             "human:user",
             "branch:acme/demo:main",
@@ -184,6 +189,14 @@ mod tests {
         ));
         assert!(matches!(
             "hv:s:box:1".parse::<ResourceUri>(),
+            Err(UriError::WrongShape { .. })
+        ));
+        assert!(matches!(
+            "hv:s:node".parse::<ResourceUri>(),
+            Err(UriError::WrongShape { .. })
+        ));
+        assert!(matches!(
+            "branch:a:b:c".parse::<ResourceUri>(),
             Err(UriError::WrongShape { .. })
         ));
         assert!(matches!(

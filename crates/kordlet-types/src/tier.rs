@@ -1,4 +1,4 @@
-//! Approval tiers (`ARCHITECTURE.md` 8.5). A frozen safety surface: the rules each tier carries are fixed here, and
+//! Approval tiers. A frozen safety surface: the rules each tier carries are fixed here, and
 //! which operation falls into which tier is policy data read by the domain.
 //!
 //! | Tier | Class | Rule |
@@ -113,7 +113,7 @@ mod tests {
         assert!("T5".parse::<Tier>().is_err());
     }
 
-    /// The rules of `ARCHITECTURE.md` 8.5, pinned.
+    /// The rules of every tier, pinned.
     #[test]
     fn rules_are_frozen() {
         let table: Vec<(Tier, bool, bool, bool, bool, bool)> = Tier::ALL

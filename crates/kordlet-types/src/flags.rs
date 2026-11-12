@@ -1,4 +1,4 @@
-//! Feature flags for every behaviour that differs from v1 (`ARCHITECTURE.md` 4.2). A frozen safety surface.
+//! Feature flags for every behaviour that differs from v1. A frozen safety surface.
 //!
 //! Until a flag says otherwise the Rust controller behaves exactly as v1 ("parity mode"). Every deliberate
 //! difference is a flag here, off by default, and each flag has a handback class that says how its state is carried
@@ -9,7 +9,9 @@
 //!   blocked run with the wait's reason).
 //! * `Park`: v2-only work is parked and stays in the Rust journal.
 //!
-//! The package whose behaviour each flag guards is listed in the build plan, section 3.1.
+//! Names are forward compatible: a later release may add a flag, so a stored list of flag names that holds a name
+//! this release does not know is not an error. [`Flags`] deserialisation ignores such names, and
+//! [`Flags::from_names`] returns them so the caller can report them.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -94,7 +96,7 @@ impl Flag {
         Flag::PlanDedupe,
     ];
 
-    /// The handback class of this flag (`ARCHITECTURE.md` 4.2).
+    /// The handback class of this flag.
     pub const fn handback(self) -> HandbackClass {
         use HandbackClass::{Degrade, Exact, Park};
         match self {
@@ -241,9 +243,28 @@ impl serde::Serialize for Flags {
     }
 }
 
+impl Flags {
+    /// The flags named in `names`, and the names that are not flags of this release (a newer release's flags),
+    /// in the order given. Unknown names are left out of the set, never an error.
+    pub fn from_names<'a, I: IntoIterator<Item = &'a str>>(names: I) -> (Flags, Vec<String>) {
+        let mut flags = Flags::none();
+        let mut unknown = Vec::new();
+        for name in names {
+            match name.parse::<Flag>() {
+                Ok(f) => flags.set(f, true),
+                Err(UnknownFlag(n)) => unknown.push(n),
+            }
+        }
+        (flags, unknown)
+    }
+}
+
+/// Reads a list of flag names. A name this release does not know is ignored (see [`Flags::from_names`] to report
+/// it), so settings written by a newer release still load.
 impl<'de> serde::Deserialize<'de> for Flags {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(Vec::<Flag>::deserialize(deserializer)?.into_iter().collect())
+        let names = Vec::<String>::deserialize(deserializer)?;
+        Ok(Flags::from_names(names.iter().map(String::as_str)).0)
     }
 }
 
@@ -251,7 +272,7 @@ impl<'de> serde::Deserialize<'de> for Flags {
 mod tests {
     use super::*;
 
-    /// The handback table of `ARCHITECTURE.md` 4.2, pinned flag by flag.
+    /// The handback table, pinned flag by flag.
     #[test]
     fn handback_classes_are_frozen() {
         let expected = [
@@ -327,7 +348,13 @@ mod tests {
         );
         let back: Flags = serde_json::from_str(r#"["waits_stops","time_ledger"]"#).unwrap();
         assert_eq!(back, flags);
-        assert!(serde_json::from_str::<Flags>(r#"["no_such_flag"]"#).is_err());
+        let newer: Flags = serde_json::from_str(r#"["no_such_flag","slots"]"#).unwrap();
+        assert_eq!(newer.iter().collect::<Vec<_>>(), [Flag::Slots]);
+        assert_eq!(
+            Flags::from_names(["slots", "no_such_flag"]),
+            ([Flag::Slots].into_iter().collect(), vec!["no_such_flag".to_string()])
+        );
+        assert!(serde_json::from_str::<Flags>(r#"[1]"#).is_err());
         flags.set(Flag::TimeLedger, false);
         assert_eq!(flags.iter().collect::<Vec<_>>(), [Flag::WaitsStops]);
     }

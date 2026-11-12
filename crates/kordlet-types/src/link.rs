@@ -1,5 +1,4 @@
-//! Frame types of the v2 worker link (`ARCHITECTURE.md` 2.2, 4.9; behaviour in the worker link package, flag
-//! `LinkV2`).
+//! Frame types of the v2 worker link (the behaviour lives in the worker link package, behind the flag `LinkV2`).
 //!
 //! Down the link (controller to worker, over SSE or long-poll): [`Offer`], [`Steer`], [`Cancel`], [`PermitFrame`],
 //! [`KeyLease`], [`Probe`] and `UseV1`. Up the link (worker to controller, over POST): [`Accept`], [`Beat`], [`Frame`]

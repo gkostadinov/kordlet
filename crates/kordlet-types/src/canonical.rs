@@ -10,8 +10,12 @@
 //! * integers as plain decimal; other numbers as `serde_json` prints them (the shortest form that reads back as the
 //!   same `f64`).
 //!
-//! Hashed fields hold integers only (timestamps in microseconds, sequence numbers), so their bytes never depend on
-//! float formatting. For any value, `canonical_json(parse(canonical_json(v))) == canonical_json(v)`.
+//! Hashed header fields hold integers only (timestamps in microseconds, sequence numbers), so their bytes never
+//! depend on float formatting. Payloads may hold floats (route propensities, usage costs), and the journal re-hashes
+//! a payload after reading it back, so for any value with finite numbers
+//! `canonical_json(parse(canonical_json(v))) == canonical_json(v)`. That holds only when the parser reads every
+//! shortest-form float back to the same `f64`: the workspace builds `serde_json` with its `float_roundtrip`
+//! feature, and the round-trip tests fail loudly without it.
 
 use serde_json::Value;
 
@@ -145,7 +149,7 @@ mod tests {
 
     #[test]
     fn idempotent_through_parse() {
-        let v = json!({"f": 1.5, "g": 1e21, "h": 0.1, "s": "x\u{0}y", "n": [1.0, -0.0]});
+        let v = json!({"f": 1.5, "g": 1e21, "h": 0.1, "s": "x\u{0}y", "n": [1.0, -0.0], "x": 1_175_459.750_403_457_3});
         let once = canonical_json(&v);
         let again = canonical_json(&serde_json::from_slice(&once).unwrap());
         assert_eq!(once, again);
