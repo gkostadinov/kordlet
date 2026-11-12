@@ -1,16 +1,676 @@
-//! Publication state: v1's `run.publication_wait` and a merge step's `publication_pending` and
-//! `publication_polling`. P1-07 types the fields.
+//! Publication state: v1's `run.publication_wait`, a merge step's `publication_pending` anchor and its poll counters,
+//! the constants of `controller.py:23-25`, the receipt keys, and the collaborators the publication deciders call.
+//!
+//! The deciders of this module work on v1's documents as JSON, because v1's checks are written against Python dicts
+//! (`job.get("cycle", 0) != run.get("cycle", 0)`) and parity needs the same reading of absent keys, `null` and values
+//! of an unexpected type. The helpers here reproduce the Python semantics those checks rely on: equality across
+//! integers, floats and booleans, `in` on lists, strings and dicts, and `str()` of a scalar.
+//!
+//! Poll counters are not document fields in v2 (`ARCHITECTURE.md` 3.6): `publication_polling` lives in the
+//! non-journaled `volatile` table under the step, and [`polling`] reads it there first and from an imported v1
+//! document second.
 
-/// `run.publication_wait` (`waiting`, `running`, `needs_owner`, `completed`).
+use kordlet_types::{EntityKind, NewEvent, TsUs, rfc3339, sha256};
+use serde_json::{Map, Value, json};
+
+use crate::config::Config;
+use crate::engine::{Ctx, Rejection};
+use crate::entities::run::{BlockCause, Run, RunStatus};
+use crate::entities::step::{self, Step};
+use crate::entities::worker::Worker;
+use crate::sched::workspace::WorkspaceDecision;
+use crate::view::View;
+
+/// v1 `PUBLICATION_POLL_SECONDS` (`controller.py:23`): a waiting publication is polled again after 120 s.
+pub const POLL_SECONDS: f64 = 120.0;
+/// v1 `PUBLICATION_MAX_POLLS` (`controller.py:24`).
+pub const MAX_POLLS: i64 = 90;
+/// v1 `PUBLICATION_MAX_WAIT` (`controller.py:25`): three hours from the first pending answer.
+pub const MAX_WAIT_SECONDS: f64 = 3.0 * 60.0 * 60.0;
+/// v1's attempt ceiling of a waiting publication (`controller.py:1221, 1223`).
+pub const ATTEMPT_CEILING: i64 = 100;
+/// v1's owner verification window (`controller.py:1241`).
+pub const VERIFICATION_WINDOW_SECONDS: f64 = 300.0;
+/// How old a remote observation may be when the owner reconciliation commits (`publication.py:108`) or a merge
+/// follow-up starts (`publication.py:209`).
+pub const OBSERVATION_FRESH_SECONDS: f64 = 60.0;
+/// v1's limit of a pull request number (`publication.py:39`, `controller.py:1170`).
+pub const MAX_PR_NUMBER: i64 = (1 << 31) - 1;
+
+/// The setting prefix of an owner reconciliation receipt (`publication.py:43`).
+pub const RECONCILE_RECEIPT_PREFIX: &str = "publication-reconcile:";
+/// The setting prefix of a completion receipt (`controller.py:1318-1321`).
+pub const COMPLETION_RECEIPT_PREFIX: &str = "publication-completion:";
+/// The volatile key of a merge step's poll counters.
+pub const POLLING_KEY: &str = "publication_polling";
+/// The capability a publication worker advertises (`management.py:44`).
+pub const MERGE_CAPABILITY: &str = "github-pr-merge-v1";
+/// The source branch of a run's pull request (`publication.py:82`).
+pub const SOURCE_BRANCH_PREFIX: &str = "codex/kordlet/";
+
+/// `run.publication_wait`: `waiting`, `running`, `needs_owner` or `completed`, as v1 writes it at
+/// `controller.py:1201-1202` and `1248-1250` (and the claim and completion paths update `status` and `summary`).
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PublicationWait {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    /// v1 writes `null` when the stopped step had no anchor, so the value is kept as JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Epoch seconds, as v1's `time.time()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
     #[serde(flatten)]
     pub ext: serde_json::Map<String, serde_json::Value>,
 }
 
-/// A merge step's `publication_pending` (`pending, pr_number, pr_url, head, target_branch, phase`).
+/// A merge step's `publication_pending` anchor: exactly `pending, pr_number, pr_url, head, target_branch, phase`
+/// (`controller.py:1177`). Completion later sets `pending: false, phase: "completed"` (1457).
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PublicationPending {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
     #[serde(flatten)]
     pub ext: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A merge step's poll counters (`controller.py:1217-1238`), in epoch seconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PublicationPolling {
+    pub first_pending_at: f64,
+    pub deadline: f64,
+    /// A count; an imported float count keeps its float form when written back.
+    pub polls: f64,
+}
+
+/// The poll counters of a step: the volatile row, else the imported v1 document's `publication_polling`, else
+/// `None` (v1's `{}`).
+pub fn polling(view: &dyn View, step: &Step) -> Option<Value> {
+    view.volatile(step::KIND, step.id(), POLLING_KEY)
+        .filter(|v| !v.is_null())
+        .or_else(|| step.publication_polling.get().cloned())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Time.
+
+/// v1's `time.time()` at `now`: epoch seconds as a float.
+pub fn seconds(now: TsUs) -> f64 {
+    now.0 as f64 / 1_000_000.0
+}
+
+/// v1's `store.now()` at `now`: `datetime.now(timezone.utc).isoformat()`, which shows microseconds only when they
+/// are not zero and writes the offset as `+00:00`.
+pub fn v1_now(now: TsUs) -> String {
+    let text = rfc3339(now);
+    let text = text.strip_suffix('Z').unwrap_or(&text);
+    let text = text.strip_suffix(".000000").unwrap_or(text);
+    format!("{text}+00:00")
+}
+
+/// A float JSON number, as Python writes `time.time()` values.
+pub fn float(value: f64) -> Value {
+    serde_json::Number::from_f64(value)
+        .map(Value::Number)
+        .unwrap_or(Value::Null)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Receipt keys.
+
+/// The text of a JSON string exactly as Python's `json.dumps` writes it (ASCII only, `\uXXXX` escapes).
+pub fn py_json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 || (c as u32) > 0x7e => {
+                let mut units = [0u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    hex::encode(sha256(bytes))
+}
+
+/// The completion receipt key of `controller.py:1318-1321`: `publication-completion:` and the SHA-256 of
+/// `json.dumps([job_id, worker_id, sha256(lease_token), result_hash])`. v2 holds only the token's hash, which is
+/// exactly what the key is made of.
+pub fn completion_receipt_key(job_id: &str, worker_id: &str, lease_token_sha256: &str, result_hash: &str) -> String {
+    let list = format!(
+        "[{}, {}, {}, {}]",
+        py_json_string(job_id),
+        py_json_string(worker_id),
+        py_json_string(lease_token_sha256),
+        py_json_string(result_hash)
+    );
+    format!("{COMPLETION_RECEIPT_PREFIX}{}", hex_sha256(list.as_bytes()))
+}
+
+/// The owner reconciliation receipt key and digest of `publication.py:43-44`.
+pub fn reconcile_receipt(run_id: &str, job_id: &str, pr_number: i64, idempotency_key: &str) -> (String, String) {
+    let key = format!("{RECONCILE_RECEIPT_PREFIX}{}", hex_sha256(idempotency_key.as_bytes()));
+    let list = format!("[{}, {}, {pr_number}]", py_json_string(run_id), py_json_string(job_id));
+    (key, hex_sha256(list.as_bytes()))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Python semantics.
+
+/// The exception class a Python expression would raise; what the differential tests compare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PyError {
+    /// `AttributeError`: `.get` on something that is not a dict.
+    Attribute,
+    /// `TypeError`: `in` on something that is not a container, `+` of a string and something else.
+    Type,
+}
+
+impl PyError {
+    /// The class name.
+    pub fn class(self) -> &'static str {
+        match self {
+            PyError::Attribute => "AttributeError",
+            PyError::Type => "TypeError",
+        }
+    }
+}
+
+/// `value.get(key)` of a dict; `None` for a missing key or a value that is not a dict.
+pub fn get<'v>(value: &'v Value, key: &str) -> Option<&'v Value> {
+    value.as_object().and_then(|m| m.get(key))
+}
+
+/// `value.get(key, {})`: a missing key (or a value that is not a dict) reads as `{}`; any other value is returned as
+/// is, so a following `.get` sees what Python would.
+pub fn get_or_empty<'v>(value: &'v Value, key: &str) -> &'v Value {
+    static EMPTY: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    get(value, key).unwrap_or_else(|| EMPTY.get_or_init(|| Value::Object(Map::new())))
+}
+
+/// A string value.
+pub fn text<'v>(value: &'v Value, key: &str) -> Option<&'v str> {
+    get(value, key).and_then(Value::as_str)
+}
+
+/// Python's `==` on JSON values: integers, floats and booleans compare by value (`True == 1`, `0 == 0.0`), lists
+/// and dicts element by element.
+pub fn py_eq(a: &Value, b: &Value) -> bool {
+    fn numeric(v: &Value) -> Option<f64> {
+        match v {
+            Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+            Value::Number(n) => n.as_f64(),
+            _ => None,
+        }
+    }
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| py_eq(p, q)),
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| py_eq(v, w)))
+        }
+        (Value::Number(x), Value::Number(y)) => match (x.as_i64(), y.as_i64(), x.as_u64(), y.as_u64()) {
+            (Some(p), Some(q), _, _) => p == q,
+            (_, _, Some(p), Some(q)) => p == q,
+            _ => numeric(a) == numeric(b),
+        },
+        _ => match (numeric(a), numeric(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        },
+    }
+}
+
+/// `py_eq` of an optional value, where a missing value is `None` (JSON `null`).
+pub fn py_eq_opt(a: Option<&Value>, b: Option<&Value>) -> bool {
+    py_eq(a.unwrap_or(&Value::Null), b.unwrap_or(&Value::Null))
+}
+
+/// Python's `needle in haystack` for JSON: list membership by `==`, substring of a string (only for a string
+/// needle), key of a dict (only for a string needle). Anything else is a `TypeError`.
+pub fn py_in(needle: &Value, haystack: &Value) -> Result<bool, PyError> {
+    match haystack {
+        Value::Array(items) => Ok(items.iter().any(|item| py_eq(item, needle))),
+        Value::String(s) => match needle {
+            Value::String(n) => Ok(s.contains(n.as_str())),
+            _ => Err(PyError::Type),
+        },
+        Value::Object(map) => match needle {
+            Value::String(n) => Ok(map.contains_key(n)),
+            // Unhashable needles raise; hashable non-string ones are never a JSON key.
+            Value::Array(_) | Value::Object(_) => Err(PyError::Type),
+            _ => Ok(false),
+        },
+        _ => Err(PyError::Type),
+    }
+}
+
+/// `needle in container.get(key, [])`: a missing key is the empty list.
+pub fn py_in_key(needle: &Value, container: &Value, key: &str) -> Result<bool, PyError> {
+    match get(container, key) {
+        None => Ok(false),
+        Some(haystack) => py_in(needle, haystack),
+    }
+}
+
+/// Python's `str()` of a JSON scalar (and a best-effort `repr` of a container).
+pub fn py_str(value: &Value) -> String {
+    match value {
+        Value::Null => "None".to_string(),
+        Value::Bool(true) => "True".to_string(),
+        Value::Bool(false) => "False".to_string(),
+        Value::String(s) => s.clone(),
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                n.to_string()
+            } else {
+                let f = n.as_f64().unwrap_or(0.0);
+                if f.fract() == 0.0 && f.abs() < 1e16 {
+                    format!("{f:.1}")
+                } else {
+                    format!("{f}")
+                }
+            }
+        }
+        Value::Array(items) => format!("[{}]", items.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
+        Value::Object(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(k, v)| format!("{}: {}", py_repr(&Value::String(k.clone())), py_repr(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn py_repr(value: &Value) -> String {
+    match value {
+        Value::String(s) => {
+            if s.contains('\'') && !s.contains('"') {
+                format!("\"{s}\"")
+            } else {
+                format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+            }
+        }
+        other => py_str(other),
+    }
+}
+
+/// Python's `str.casefold` for the repository names v1 compares: lower case, and `ß` as `ss`.
+pub fn casefold(text: &str) -> String {
+    text.to_lowercase().replace('ß', "ss")
+}
+
+/// A Python integer that is not a boolean (`not isinstance(x, bool) and isinstance(x, int)`).
+pub fn py_int(value: Option<&Value>) -> Option<i64> {
+    match value {
+        Some(Value::Number(n)) if n.is_i64() => n.as_i64(),
+        _ => None,
+    }
+}
+
+/// Whether a value is a JSON integer, of any size (`isinstance(x, int)` without booleans).
+pub fn is_py_int(value: Option<&Value>) -> bool {
+    matches!(value, Some(Value::Number(n)) if n.is_i64() || n.is_u64())
+}
+
+/// `isinstance(v, str) and re.fullmatch(r"[a-f0-9]{40}", v)`.
+pub fn is_sha40(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_str).is_some_and(sha40_text)
+}
+
+/// `re.fullmatch(r"[a-f0-9]{40}", text)`.
+pub fn sha40_text(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Python's truthiness of an optional value (a missing value is falsy).
+pub fn truthy_opt(value: Option<&Value>) -> bool {
+    value.is_some_and(crate::entities::run::truthy)
+}
+
+/// A refusal with v1's `ValueError` text (400).
+pub fn bad(message: &str) -> Rejection {
+    Rejection::BadRequest(message.to_string())
+}
+
+/// A refusal with v1's `Conflict` text (409).
+pub fn conflict(message: &str) -> Rejection {
+    Rejection::Conflict(message.to_string())
+}
+
+/// v1 `config.identifier` (`swarmhub/config.py:27-30`): `[A-Za-z0-9][A-Za-z0-9_.-]{0,95}`, else `Invalid <name>`.
+pub fn identifier<'v>(value: Option<&'v Value>, name: &str) -> Result<&'v str, Rejection> {
+    let ok = |s: &str| {
+        let bytes = s.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= 96
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    };
+    match value.and_then(Value::as_str) {
+        Some(s) if ok(s) => Ok(s),
+        _ => Err(Rejection::BadRequest(format!("Invalid {name}"))),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Collaborators.
+
+/// What the publication deciders call that other packages own, so each decider can be tested on its own and the
+/// integration (P1-12) can check the composition. [`DomainSeams`] is the production implementation.
+pub trait Seams {
+    /// v1 `_eligible(job, run, [worker], [])` (`controller.py:483-549`): whether this one worker may take the step,
+    /// on a view whose run, worker liveness and running steps the caller has already arranged.
+    fn eligible(&self, view: &dyn View, step: &Step, worker: &Worker, config: &Config, now: TsUs) -> bool;
+    /// v1 `_workspace(job, run)` (`controller.py:591-683`).
+    fn workspace(&self, view: &dyn View, step: &Step, worker: &Worker) -> WorkspaceDecision;
+    /// v1 `structured(result)` (`controller.py:50-66`).
+    fn structured(&self, result: &Map<String, Value>) -> Result<Map<String, Value>, Rejection>;
+    /// v1 `_check_evidence(job, result)` (`controller.py:1061-1107`).
+    fn check_evidence(&self, view: &dyn View, config: &Config, step: &Step, result: &Value) -> Result<(), Rejection>;
+    /// v1 `_recovery_verify_bundle(run, owner, bundle)` (`controller.py:1598-1609`).
+    fn verify_bundle(&self, view: &dyn View, run: &Run, owner: &Step, bundle: Option<&Value>) -> Result<(), Rejection>;
+    /// v1 `_finish_run(run, status, summary)` (`controller.py:888-893`).
+    fn finish_run(
+        &self,
+        ctx: &mut Ctx<'_>,
+        run: &Run,
+        status: RunStatus,
+        summary: &str,
+        cause: Option<BlockCause>,
+    ) -> Vec<NewEvent>;
+    /// v1 `followups.verified_source(c, parent, verify_bytes=...)` (`swarmhub/followups.py:27-89`).
+    fn verified_source(
+        &self,
+        view: &dyn View,
+        config: &Config,
+        parent: &Run,
+        verify_bytes: bool,
+    ) -> Result<Value, Rejection>;
+    /// v1 `followups.merged_publication(c, parent, source, target)` (`swarmhub/followups.py:92-156`); an error is
+    /// any of v1's `ValueError, TypeError, KeyError, OSError`.
+    fn merged_publication(
+        &self,
+        view: &dyn View,
+        config: &Config,
+        parent: &Run,
+        source: &Value,
+        target: &str,
+    ) -> Result<Option<Value>, Rejection>;
+    /// v1 `followups.create_child(...)` (`swarmhub/followups.py:220-290`): the new child run and its events.
+    fn create_child(&self, ctx: &mut Ctx<'_>, spec: &ChildSpec) -> Result<(Value, Vec<NewEvent>), Rejection>;
+}
+
+/// The keyword arguments of v1's `create_child` as `start_merge_followup` passes them (`publication.py:231-234`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChildSpec {
+    pub parent_id: String,
+    pub request: Value,
+    pub context: Value,
+    pub base_commit: Value,
+    pub source_context: Value,
+    pub source_head: String,
+    pub source_bundle: Value,
+    pub seed_mode: String,
+    pub external_plan: Value,
+    pub completion_action: String,
+    pub target_branch: String,
+    pub source_base_commit: Value,
+}
+
+/// The collaborators as the domain wires them: the scheduler (P1-05), plan extraction and finishing (P1-03), and
+/// local ports where no seam exists yet. A collaborator that is not wired refuses: publication fails closed.
+pub struct DomainSeams;
+
+/// The entity kind v2 keeps artifact metadata under (P1-02's `upload_artifact`), as v1's `artifacts` rows.
+pub const ARTIFACT_KIND: EntityKind = EntityKind::new("artifact");
+
+impl Seams for DomainSeams {
+    fn eligible(&self, view: &dyn View, step: &Step, worker: &Worker, config: &Config, now: TsUs) -> bool {
+        matches!(
+            crate::sched::eligible::eligible(view, step, worker, config, now),
+            crate::sched::eligible::Eligibility::Eligible { .. }
+        )
+    }
+
+    fn workspace(&self, view: &dyn View, step: &Step, worker: &Worker) -> WorkspaceDecision {
+        crate::sched::workspace::workspace(view, step, worker)
+    }
+
+    fn structured(&self, result: &Map<String, Value>) -> Result<Map<String, Value>, Rejection> {
+        crate::plan::structured(result)
+    }
+
+    fn check_evidence(&self, view: &dyn View, config: &Config, step: &Step, result: &Value) -> Result<(), Rejection> {
+        check_test_evidence(view, config, step, result)
+    }
+
+    fn verify_bundle(&self, view: &dyn View, run: &Run, owner: &Step, bundle: Option<&Value>) -> Result<(), Rejection> {
+        verify_bundle_metadata(view, run, owner, bundle)
+    }
+
+    fn finish_run(
+        &self,
+        ctx: &mut Ctx<'_>,
+        run: &Run,
+        status: RunStatus,
+        summary: &str,
+        cause: Option<BlockCause>,
+    ) -> Vec<NewEvent> {
+        crate::pipeline::finish_run(ctx, run, status, summary, cause)
+    }
+
+    fn verified_source(&self, _: &dyn View, _: &Config, _: &Run, _: bool) -> Result<Value, Rejection> {
+        Err(bad("The verified source cannot be resolved by this build"))
+    }
+
+    fn merged_publication(
+        &self,
+        _: &dyn View,
+        _: &Config,
+        _: &Run,
+        _: &Value,
+        _: &str,
+    ) -> Result<Option<Value>, Rejection> {
+        Err(bad("Recorded publication could not be verified by this build"))
+    }
+
+    fn create_child(&self, _: &mut Ctx<'_>, _: &ChildSpec) -> Result<(Value, Vec<NewEvent>), Rejection> {
+        Err(bad("Follow-up tasks cannot be created by this build"))
+    }
+}
+
+/// The `test` branch of v1 `_check_evidence` (`controller.py:1061-1079`), the only stage publication authority
+/// checks: the step's project test commands must be configured and the evidence must match them, one successful
+/// command per configured argv, in order.
+pub fn check_test_evidence(view: &dyn View, config: &Config, step: &Step, result: &Value) -> Result<(), Rejection> {
+    let job = step.to_v1();
+    let stage = text(&job, "stage").unwrap_or_default();
+    if !matches!(stage, "test" | "deploy" | "merge") || get(result, "ok") != Some(&Value::Bool(true)) {
+        return Ok(());
+    }
+    if stage != "test" || truthy_opt(get(&job, "environment")) {
+        // Deploy and merge evidence and environment settings are P1-03's; publication only asks about tests.
+        return Err(bad("Successful commands require matching exit-code evidence"));
+    }
+    let project_id = text(&job, "project").unwrap_or_default();
+    let project = crate::config::effective_project(view, config, project_id)?.to_v1();
+    let expected = get(&project, "test_commands")
+        .cloned()
+        .unwrap_or(Value::Array(Vec::new()));
+    if !crate::entities::run::truthy(&expected) {
+        return Err(bad("Trusted project commands are not configured"));
+    }
+    let evidence = get(get_or_empty(result, "data"), "commands")
+        .cloned()
+        .unwrap_or(Value::Array(Vec::new()));
+    let matches = match (&evidence, &expected) {
+        (Value::Array(items), Value::Array(argvs)) => {
+            items.len() == argvs.len()
+                && items.iter().zip(argvs).all(|(item, argv)| {
+                    item.is_object()
+                        && py_eq_opt(get(item, "argv"), Some(argv))
+                        && py_eq_opt(get(item, "returncode"), Some(&json!(0)))
+                })
+        }
+        _ => false,
+    };
+    if !matches {
+        return Err(bad("Successful commands require matching exit-code evidence"));
+    }
+    Ok(())
+}
+
+/// The metadata part of v1 `_recovery_verify_bundle` (`controller.py:1598-1609`). The byte checks (the file exists,
+/// its size, its hash) are the artifact store's: v2 stores artifacts by content hash and refuses a mismatch at
+/// upload. Missing metadata refuses.
+pub fn verify_bundle_metadata(
+    view: &dyn View,
+    run: &Run,
+    owner: &Step,
+    bundle: Option<&Value>,
+) -> Result<(), Rejection> {
+    let Some(bundle) = bundle.filter(|b| b.is_object()) else {
+        return Err(bad("Source checkpoint is missing"));
+    };
+    let differs = || bad("Source checkpoint integrity differs");
+    let id = text(bundle, "id").unwrap_or_default();
+    let metadata = view.entity(ARTIFACT_KIND, id).ok_or_else(differs)?;
+    let ok = text(&metadata, "id") == Some(id)
+        && text(&metadata, "run_id") == Some(run.id())
+        && text(&metadata, "project") == Some(run.project())
+        && text(&metadata, "job_id") == Some(owner.id())
+        && text(&metadata, "kind") == Some("git_bundle")
+        && text(&metadata, "suffix") == Some(".bundle")
+        && py_eq_opt(get(&metadata, "sha256"), get(bundle, "sha256"))
+        && get(&metadata, "size")
+            .and_then(Value::as_f64)
+            .is_none_or(|size| (1.0..=20.0 * 1024.0 * 1024.0).contains(&size));
+    if !ok {
+        return Err(differs());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_equality_crosses_numbers_and_booleans() {
+        assert!(py_eq(&json!(1), &json!(true)));
+        assert!(py_eq(&json!(0), &json!(0.0)));
+        assert!(!py_eq(&json!("1"), &json!(1)));
+        assert!(py_eq(&json!([1, {"a": 2.0}]), &json!([true, {"a": 2}])));
+        assert!(!py_eq(&json!({"a": 1}), &json!({"a": 1, "b": 2})));
+        assert!(py_eq(&json!(u64::MAX), &json!(u64::MAX)));
+        assert!(py_eq_opt(None, Some(&Value::Null)));
+    }
+
+    #[test]
+    fn python_membership_follows_the_container_type() {
+        assert_eq!(py_in(&json!("main"), &json!(["main", 1])), Ok(true));
+        assert_eq!(py_in(&json!("ai"), &json!("main")), Ok(true));
+        assert_eq!(py_in(&json!("main"), &json!({"main": 1})), Ok(true));
+        assert_eq!(py_in(&json!(1), &json!({"1": 1})), Ok(false));
+        assert_eq!(py_in(&json!("main"), &json!(null)), Err(PyError::Type));
+        assert_eq!(py_in(&json!("main"), &json!(3)), Err(PyError::Type));
+        assert_eq!(py_in(&json!(1), &json!("1")), Err(PyError::Type));
+        assert_eq!(py_in(&json!([1]), &json!({})), Err(PyError::Type));
+        assert_eq!(py_in_key(&json!("x"), &json!({}), "merge_branches"), Ok(false));
+    }
+
+    #[test]
+    fn python_str_of_scalars() {
+        assert_eq!(py_str(&json!(null)), "None");
+        assert_eq!(py_str(&json!(true)), "True");
+        assert_eq!(py_str(&json!(7)), "7");
+        assert_eq!(py_str(&json!(2.0)), "2.0");
+        assert_eq!(py_str(&json!(2.5)), "2.5");
+        assert_eq!(py_str(&json!("a/b")), "a/b");
+        assert_eq!(py_str(&json!(["a", 1])), "['a', 1]");
+        assert_eq!(casefold("Acme/Straße"), "acme/strasse");
+    }
+
+    #[test]
+    fn v1_time_text_matches_isoformat() {
+        assert_eq!(v1_now(TsUs(1_700_000_000_000_000)), "2023-11-14T22:13:20+00:00");
+        assert_eq!(v1_now(TsUs(1_700_000_000_000_001)), "2023-11-14T22:13:20.000001+00:00");
+        assert_eq!(seconds(TsUs(1_500_000)), 1.5);
+        assert_eq!(float(1.5), json!(1.5));
+    }
+
+    #[test]
+    fn receipt_keys_match_python_json_dumps() {
+        // json.dumps(["run-1", "job-1", 7]) == '["run-1", "job-1", 7]'
+        let (key, digest) = reconcile_receipt("run-1", "job-1", 7, "k");
+        assert_eq!(key, format!("{RECONCILE_RECEIPT_PREFIX}{}", hex_sha256(b"k")));
+        assert_eq!(digest, hex_sha256(br#"["run-1", "job-1", 7]"#));
+        let key = completion_receipt_key("job-1", "worker-1", "ab", "cd");
+        assert_eq!(
+            key,
+            format!(
+                "{COMPLETION_RECEIPT_PREFIX}{}",
+                hex_sha256(br#"["job-1", "worker-1", "ab", "cd"]"#)
+            )
+        );
+        assert_eq!(
+            py_json_string("a\"b\\\n\u{1}é😀"),
+            "\"a\\\"b\\\\\\n\\u0001\\u00e9\\ud83d\\ude00\""
+        );
+    }
+
+    #[test]
+    fn identifiers_follow_v1() {
+        assert_eq!(identifier(Some(&json!("run-1")), "run id"), Ok("run-1"));
+        for bad_id in [json!(""), json!("-x"), json!("a b"), json!(1), json!("a".repeat(97))] {
+            assert_eq!(
+                identifier(Some(&bad_id), "run id"),
+                Err(Rejection::BadRequest("Invalid run id".into()))
+            );
+        }
+        assert!(identifier(None, "job id").is_err());
+        assert!(sha40_text(&"a".repeat(40)) && !sha40_text(&"A".repeat(40)) && !sha40_text("abc"));
+        assert_eq!(py_int(Some(&json!(true))), None);
+        assert!(!is_py_int(Some(&json!(1.0))));
+    }
 }
