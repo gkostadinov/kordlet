@@ -1,0 +1,13 @@
+{
+  "name": "resumed-guidance",
+  "transcript": "stream-resumed-guidance.jsonl",
+  "expect": {
+    "result_text": "Guidance applied",
+    "entries": [
+      {
+        "id": "msg_r:0",
+        "kind": "message"
+      }
+    ]
+  }
+}

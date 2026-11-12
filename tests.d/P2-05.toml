@@ -1,0 +1,6 @@
+# Rust tests added by work package P2-05, per crate. See docs/v2/README.md.
+# The lowest count over macOS, Linux and Windows: the live shell-script steering test runs on Unix only (23 there).
+package = "P2-05"
+
+[added]
+kordlet-exec = 22

@@ -1,0 +1,7 @@
+{
+  "name": "result-with-cost",
+  "transcript": "stream-result-with-cost.jsonl",
+  "expect": {
+    "result_text": "done"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "rate-limit-events-and-usage",
+  "transcript": "stream-rate-limit-events-and-usage.jsonl",
+  "canaries": [
+    "NEVER_PUBLISH_AUTH0001"
+  ],
+  "expect": {
+    "result_text": "done"
+  }
+}
