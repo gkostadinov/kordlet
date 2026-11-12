@@ -1,0 +1,115 @@
+name = "a-non-boolean-dependency-policy-is-refused-and-the-saved-value-stays"
+area = "deps"
+description = """
+An owner connects a repository with automatic dependency setup switched off and then tries to change it to a string,
+a number, null and an object. Each edit is refused as invalid and the saved value stays off in the project's public
+view and in the manifest served to its worker."""
+guarantees = [5, 14]
+covers = ["tests/test_dependency_policy_integration.py::test_nonboolean_owner_policy_is_rejected_without_overwriting_saved_value"]
+
+# The fake-claude binary stands in for `gh` here: every `github_cli` setting below points at it. The `cli = "claude"` and
+# `stage` labels of the scripted turns are labels only; each turn is a `gh` answer chosen by the arguments it was called
+# with. A system under test whose fake CLI checks stage names, or logs provider sessions, must not count these as
+# provider turns. Closing the runner gap (fixture executables) gives `gh` a program of its own.
+[fixture.controller]
+project_management = { github_cli = "${workdir}/bin/claude" }
+
+[fixture.projects.demo]
+authorization = "Local fixture only"
+allowed_harnesses = ["claude"]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+
+# The scripted worker takes the managed project; the idle process worker only makes the runner install the fake CLI.
+[[fixture.workers]]
+id = "worker-a"
+projects = []
+
+[[fixture.workers]]
+id = "idle"
+kind = "process"
+harnesses = ["claude"]
+projects = ["demo"]
+
+# `gh` answers, chosen by argv (see the note at the top of the fixture).
+[[provider_script]]
+cli = "claude"
+stage = "metadata"
+when_argv = ["repos/owner/dependency-fixture/branches"]
+times = 0
+lines = ['[{"name": "main", "protected": true}]']
+
+[[provider_script]]
+cli = "claude"
+stage = "metadata"
+when_argv = ["repos/owner/dependency-fixture/contents"]
+times = 0
+lines = ['[]']
+
+[[provider_script]]
+cli = "claude"
+stage = "metadata"
+when_argv = ["repos/owner/dependency-fixture"]
+times = 0
+lines = ['{"full_name": "owner/dependency-fixture", "name": "dependency-fixture", "default_branch": "main"}']
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/dependency-fixture", test_command = "npm --prefix apps/desktop run check", worker_ids = ["worker-a"], idempotency_key = "create-dependency-fixture", auto_install_dependencies = false }
+save = { project = "/project/id" }
+expect = [{ pointer = "/project/auto_install_dependencies", equals = false }]
+
+[[step]]
+path = "/api/v1/projects/${project}"
+body = { auto_install_dependencies = "true" }
+status = 400
+expect = [{ pointer = "/error", contains = "must be boolean" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects/[id=${project}]/0/auto_install_dependencies", equals = false }]
+
+[[step]]
+path = "/api/v1/projects/${project}"
+body = { auto_install_dependencies = 1 }
+status = 400
+expect = [{ pointer = "/error", contains = "must be boolean" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects/[id=${project}]/0/auto_install_dependencies", equals = false }]
+
+[[step]]
+path = "/api/v1/projects/${project}"
+method = "POST"
+headers = { "Content-Type" = "application/json" }
+raw_body = '{"auto_install_dependencies": null}'
+status = 400
+expect = [{ pointer = "/error", contains = "must be boolean" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects/[id=${project}]/0/auto_install_dependencies", equals = false }]
+
+[[step]]
+path = "/api/v1/projects/${project}"
+body = { auto_install_dependencies = {} }
+status = 400
+expect = [{ pointer = "/error", contains = "must be boolean" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects/[id=${project}]/0/auto_install_dependencies", equals = false }]
+
+[[step]]
+method = "GET"
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/projects"
+expect = [{ pointer = "/projects/[id=${project}]/0/auto_install_dependencies", equals = false }]

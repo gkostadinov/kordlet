@@ -1,0 +1,97 @@
+name = "the-dependency-policy-of-a-managed-project-defaults-on-and-survives-restarts"
+area = "deps"
+description = """
+An owner connects a GitHub repository through the project API, with a fake `gh` program that answers the metadata reads
+(the controller's `project_management.github_cli` points at the fake CLI binary, which replays recorded answers). The
+project allows automatic dependency setup by default, and says so in its public view, in the manifest served to its
+worker and in the job a worker claims, also after the controller restarts."""
+guarantees = [5, 14]
+covers = ["tests/test_dependency_policy_integration.py::test_default_enabled_policy_survives_create_restart_manifest_and_actual_claim"]
+
+# The fake-claude binary stands in for `gh` here: every `github_cli` setting below points at it. The `cli = "claude"` and
+# `stage` labels of the scripted turns are labels only; each turn is a `gh` answer chosen by the arguments it was called
+# with. A system under test whose fake CLI checks stage names, or logs provider sessions, must not count these as
+# provider turns. Closing the runner gap (fixture executables) gives `gh` a program of its own.
+[fixture.controller]
+project_management = { github_cli = "${workdir}/bin/claude" }
+
+[fixture.projects.demo]
+authorization = "Local fixture only"
+allowed_harnesses = ["claude"]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+
+# The scripted worker takes the managed project; the idle process worker only makes the runner install the fake CLI.
+[[fixture.workers]]
+id = "worker-a"
+projects = []
+
+[[fixture.workers]]
+id = "idle"
+kind = "process"
+harnesses = ["claude"]
+projects = ["demo"]
+
+# `gh` answers, chosen by argv (see the note at the top of the fixture).
+[[provider_script]]
+cli = "claude"
+stage = "metadata"
+when_argv = ["repos/owner/dependency-fixture/branches"]
+times = 0
+lines = ['[{"name": "main", "protected": true}]']
+
+[[provider_script]]
+cli = "claude"
+stage = "metadata"
+when_argv = ["repos/owner/dependency-fixture/contents"]
+times = 0
+lines = ['[]']
+
+[[provider_script]]
+cli = "claude"
+stage = "metadata"
+when_argv = ["repos/owner/dependency-fixture"]
+times = 0
+lines = ['{"full_name": "owner/dependency-fixture", "name": "dependency-fixture", "default_branch": "main"}']
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/dependency-fixture", test_command = "npm --prefix apps/desktop run check", worker_ids = ["worker-a"], idempotency_key = "create-dependency-fixture" }
+save = { project = "/project/id" }
+expect = [{ pointer = "/project/auto_install_dependencies", equals = true }]
+
+[[step]]
+restart_controller = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects/[id=${project}]/0/auto_install_dependencies", equals = true }]
+
+[[step]]
+method = "GET"
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/projects"
+expect = [{ pointer = "/projects/[id=${project}]/0/auto_install_dependencies", equals = true }]
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/register"
+body = { id = "worker-a", machine = "worker-a", harnesses = ["claude"], projects = ["${project}"], capacity = 1, capabilities = ["git-bundle-v1", "trusted-commands-v1"] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "${project}", idea = "Implement fixture", idempotency_key = "run-default" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "plan" },
+  { pointer = "/job/project_config/auto_install_dependencies", equals = true },
+]

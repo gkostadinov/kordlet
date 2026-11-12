@@ -1,0 +1,149 @@
+name = "a-refused-hub-lock-fails-the-job-as-worker-unavailable-without-leaking-hub-output"
+area = "hub_bridge"
+description = """
+Two projects need a hub lock. For the first the hub refuses the lock and writes a secret to its error output; for the
+second it answers as if another session owned the lock. In both cases the job fails before any checkout or agent with
+the typed reason worker_unavailable in the category runtime, so the controller can give the job to another machine and
+does not call the failure a defect of the change. The hub's own output, which may name private paths or contain
+credentials, appears in no response and in no stored state."""
+guarantees = [11, 6]
+covers = [
+  "tests/test_worker_hub_locks.py::test_a_refused_project_lock_lets_another_machine_take_the_job",
+  "tests/test_hub.py::test_errors_and_timeouts_do_not_retry_or_expose_streams",
+  "tests/test_hub.py::test_lock_response_must_confirm_ownership_and_release",
+]
+forbidden_strings = ["PRIVATE-HUB-STDERR-0123456789"]
+
+[fixture.projects.refused]
+name = "refused"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["@python", "check.py"]]
+
+[fixture.projects.impostor]
+name = "impostor"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "refused"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+
+[[fixture.repos]]
+name = "impostor"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+
+[[fixture.repos]]
+name = "hub"
+[fixture.repos.files]
+"launcher.py" = '''
+import json
+import os
+import sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+verb = args[0] if args else ""
+
+
+def opt(name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+registry = os.path.join(here, "agents.json")
+agents = json.load(open(registry)) if os.path.exists(registry) else []
+if verb == "protocol":
+    print(json.dumps({"protocol": "fixture"}))
+elif verb == "agents":
+    print(json.dumps(agents))
+elif verb == "register":
+    row = {"id": opt("--agent"), "project": opt("--project"), "thread": opt("--thread"), "tool": "swarmhub"}
+    json.dump(agents + [row], open(registry, "w"))
+    print(json.dumps(row))
+elif verb == "heartbeat":
+    print(json.dumps({"agent": opt("--agent")}))
+elif verb == "resource-acquire":
+    resource = opt("--resource") or ""
+    if "impostor" in resource:
+        print(json.dumps({"resource": resource, "agent": "another-session"}))
+    else:
+        sys.stderr.write("PRIVATE-HUB-STDERR-0123456789 the lock is held elsewhere\n")
+        print(json.dumps({"error": "PRIVATE-HUB-STDERR-0123456789"}))
+        sys.exit(3)
+else:
+    print(json.dumps({"released": opt("--resource")}))
+'''
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["refused", "impostor"]
+extra = { hub = { launcher = "${repo.hub}/launcher.py" }, projects = { refused = { root = "${repo.refused}", hub_resource = "fixture:{worker_id}:{project_id}", test_commands = [["@python", "check.py"]] }, impostor = { root = "${repo.impostor}", hub_resource = "fixture:{worker_id}:{project_id}", test_commands = [["@python", "check.py"]] } } }
+
+# No provider turn is scripted: a job whose lock was not confirmed must not start an agent.
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/[id=worker-1]/0/capabilities", contains = "hub-ready" }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "refused", idea = "Add a note", idempotency_key = "refused", base_commit = "${head.refused}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Note", prompt = "add a note", harness = "claude", depends_on = [] }] } }
+save = { refused = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${refused}", timeout = "120s", until = [{ pointer = "/jobs/[stage=implement]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "impostor", idea = "Add a note", idempotency_key = "impostor", base_commit = "${head.impostor}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Note", prompt = "add a note", harness = "claude", depends_on = [] }] } }
+save = { impostor = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${impostor}", timeout = "120s", until = [{ pointer = "/jobs/[stage=implement]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${refused}"
+pointer = "/jobs/[stage=implement]/0/result/error"
+equals = "worker_unavailable"
+
+[[expect]]
+get = "/api/v1/runs/${refused}"
+pointer = "/jobs/[stage=implement]/0/result/data/failure/category"
+equals = "runtime"
+
+[[expect]]
+get = "/api/v1/runs/${refused}"
+pointer = "/jobs/[stage=implement]/0/result/data/failure/repair_code"
+equals = false
+
+[[expect]]
+get = "/api/v1/runs/${refused}"
+pointer = "/jobs/[stage=test]"
+len = 0
+
+[[expect]]
+get = "/api/v1/runs/${impostor}"
+pointer = "/jobs/[stage=implement]/0/result/error"
+equals = "worker_unavailable"
+
+[[expect]]
+get = "/api/v1/runs/${impostor}"
+pointer = "/jobs/[stage=test]"
+len = 0

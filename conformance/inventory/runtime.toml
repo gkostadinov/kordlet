@@ -1,0 +1,135 @@
+# Runtime preflight: the selection of installed Node and Python runtimes for a job.
+# Every v1 test function of the files this area draws from is listed, with the scenarios that cover its behaviour
+# or the reason it has none here. A reason that names a runner gap is a capability the P0-05 runner lacks; the closed
+# list of gaps, with the exact runner extension each one needs, is `GAPS` in
+# crates/kordlet-testkit/tests/p0_12_worker_areas.rs. A reason that starts with `handoff P0-nn:` names a test of a
+# P0-12 file whose behaviour belongs to a flow that package builds, and says what to assert there. A test that a
+# scenario covers only in part is listed as dropped, and its reason names the scenario and what stays open.
+# A reason that starts with `needs-real-windows:` names behaviour that the real-Windows gate of P3-09 checks on the
+# machine; the test of that file lists every such test.
+
+area = "runtime"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_node20_path_regression_selects_compatible_existing_runtime_per_job"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; several installed Node versions, one of them incompatible, have to exist; the Python half of the selection is asserted by `a-compatible-runtime-is-selected-and-the-receipt-names-no-local-path`"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_direct_locked_tool_engines_enforced_but_irrelevant_optional_lock_entry_ignored"
+dropped = "unit test of the requirement reader over a package manifest and lockfile; it returns a value rather than a job result, so the Rust port owns it as a table test in P2-07 (runtime preflight), and the deviation list asks the orchestrator for a `--pure runtime` differential policy"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_explicit_project_pins_are_not_silently_dropped"
+dropped = "unit test of the requirement reader over version pins in several files; a returned value, owned by the Rust port as a table test in P2-07, see the `--pure runtime` policy in the deviation list"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_semver_proven_contradiction_is_configuration_not_node_or_code_failure"
+scenarios = ["an-unsatisfiable-runtime-stops-the-step-before-any-agent-with-a-normalized-receipt"]
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_owner_binary_pin_cannot_silently_fall_back_to_another_runtime"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; an owner pin names an installed Node that does not satisfy the project"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_windows_npm_cmd_resolves_to_selected_node_and_fixed_js_without_shell"
+dropped = "needs-real-windows: resolves the Windows npm shim; P3-09 checks it on the real machine"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_missing_npm_and_corepack_are_explicit_setup_findings"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; a Node without npm, and a Node without corepack, have to be installed"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_pinned_corepack_package_manager_is_read_without_running_or_downloading_it"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; an installed corepack and a pinned manager script have to exist"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_wrong_architecture_or_operating_system_is_never_ready"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; a runtime of another architecture has to be installed"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_probe_deadline_output_bound_and_error_never_leak_raw_diagnostics"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; a runtime whose probe hangs, floods or fails with a private message has to be installed"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_total_probe_budget_prevents_an_unbounded_candidate_loop"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; several hanging runtimes and a clock the probe budget reads have to exist"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_project_path_shim_is_never_probed_even_if_found_on_path_or_configured"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; an executable shim inside the project has to exist and the worker's PATH has to name it"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_range_strings_are_json_data_never_executable_js_or_arguments"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; an installed Node and its semver module have to answer the probe"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_python_missing_constraint_mismatch_bootstrap_and_selected_absolute_runtime"
+scenarios = ["an-unsatisfiable-runtime-stops-the-step-before-any-agent-with-a-normalized-receipt"]
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_exec_format_failure_is_an_architecture_finding"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; an installed runtime file that cannot be executed has to exist"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_python_constraints_and_source_pins_are_bounded_and_fail_closed"
+dropped = "unit test of the Python constraint evaluator (`python_satisfies`) over a table of specifiers; a pure function that no `--pure` policy of the build plan covers, so it is a table test of the Rust port in P2-07 (and the deviation list asks for a `--pure runtime` policy). The contradictory and the unsatisfiable cases are asserted end to end by `an-unsatisfiable-runtime-stops-the-step-before-any-agent-with-a-normalized-receipt`"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_pyproject_requires_python_does_not_execute_project_code"
+scenarios = ["a-compatible-runtime-is-selected-and-the-receipt-names-no-local-path"]
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_missing_runtime_has_bounded_explicit_adapter_request_and_public_metadata_only"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; an install adapter is configured and an installed runtime is missing; the public receipt of a missing runtime is asserted by `an-unsatisfiable-runtime-stops-the-step-before-any-agent-with-a-normalized-receipt`"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_malformed_scope_config_and_cancelled_probe_are_truthful"
+dropped = "needs a malformed runtime setting and a probe that is cancelled halfway; the runner cannot cancel one step of a worker (runner gap (hostile controller): a cancel at an exact instant)"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_probes_strip_node_preloads_without_mutating_job_environment"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; an installed Node and the worker's environment with preload variables have to be probed"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_absolute_enrolled_node_is_a_pin_and_conflicts_fail_closed"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; several installed Node versions have to exist"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_malformed_installed_npm_metadata_fails_closed"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; an installed Node with a malformed npm package has to exist"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_absolute_manager_command_cannot_silently_replace_a_different_cli"
+dropped = "needs-real-windows: the Windows manager shims; P3-09 checks it on the real machine"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_missing_other_trusted_command_is_not_advertised_ready_or_probed"
+scenarios = ["an-unsatisfiable-runtime-stops-the-step-before-any-agent-with-a-normalized-receipt"]
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_trusted_project_script_is_stat_checked_without_executing_it"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; the project script has to be executable, and a fixture file is written without that mode"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_actual_installed_semver_respects_or_ranges_pins_and_contradictions"
+dropped = "skips unless an installed npm brings its own semver module; its range cases are a table for the Rust port in P2-07 (which also runs a proptest over semver ranges), not a scenario"
+
+[[test]]
+test = "tests/test_runtime_preflight.py::test_actual_node_probe_does_not_execute_project_node_options_preload"
+dropped = "skips unless a Node is installed; the preload is a variable of the probe's own environment, which the fake CLIs cannot observe (runner gap (provider environment))"
+
+[[test]]
+test = "tests/test_runtime_live.py::test_real_node20_path_selects_existing_node24_for_trusted_worker_check"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; skips unless Node 20 and Node 24 are both installed in the owner's home; no scenario may depend on the machine's Node versions"
+
+[[test]]
+test = "tests/test_worker_runtime.py::test_local_adapter_is_expanded_before_runtime_requirement_read"
+scenarios = ["a-compatible-runtime-is-selected-and-the-receipt-names-no-local-path"]
+
+[[test]]
+test = "tests/test_worker_runtime.py::test_missing_runtime_stops_before_dependency_install_or_provider_with_normalized_receipt"
+scenarios = ["an-unsatisfiable-runtime-stops-the-step-before-any-agent-with-a-normalized-receipt"]
+
+[[test]]
+test = "tests/test_worker_runtime.py::test_read_only_and_publication_stages_never_preflight_or_receive_runtime_environment"
+scenarios = ["read-only-stages-never-probe-the-runtime"]

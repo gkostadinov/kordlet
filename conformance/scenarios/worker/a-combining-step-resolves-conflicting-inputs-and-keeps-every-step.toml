@@ -1,0 +1,111 @@
+name = "a-combining-step-resolves-conflicting-inputs-and-keeps-every-step"
+area = "worker"
+description = """
+Two parallel steps changed the same file differently, and a third step depends on both. The worker merges the two
+changes before the agent starts, leaves the conflicts for the agent and says which file conflicts. The agent only
+rewrites the file; the worker records the merge itself, so the resulting head has both earlier steps as parents and
+the tested snapshot holds the resolved file."""
+guarantees = [3]
+covers = [
+  "tests/test_worker.py::test_an_implementation_step_resolves_conflicting_inputs_and_keeps_every_step",
+  "tests/test_worker.py::test_conflict_markers_left_by_the_agent_fail_the_step_for_another_attempt",
+]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+parallel_steps = true
+max_attempts = 1
+max_repairs = 0
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = '''
+import subprocess
+
+def git(*args):
+    return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout.strip()
+
+assert open("same.txt").read() == "one and two"
+parents = git("rev-list", "--parents", "-n", "1", "HEAD").split()[1:]
+assert len(parents) == 2, "the combining step's head is a merge of both earlier steps: " + str(parents)
+assert {git("show", p + ":same.txt") for p in parents} == {"one", "two"}
+'''
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["-p", "--tools", "Read,Grep,Glob"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Combined\"}", "structured_output": {"approved": true, "summary": "Combined"}, "usage": {}}',
+]
+
+# The combining step is listed before the two inputs because its prompt starts with the same words as theirs.
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["combine both versions\n\nPrior task evidence"]
+expect_stdin = ["Git conflicts in: [\"same.txt\"]", "Leave the resolution uncommitted"]
+write_files = { "same.txt" = "one and two" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Combined the versions", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["write the first version\n\nPrior task evidence"]
+write_files = { "same.txt" = "one" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Wrote one", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["write the second version\n\nPrior task evidence"]
+write_files = { "same.txt" = "two" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Wrote two", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Write same.txt twice and combine", idempotency_key = "combine", base_commit = "${head.demo}", external_plan = { summary = "Two changes and a combination", tasks = [{ id = "a", title = "First", prompt = "write the first version", harness = "claude", depends_on = [] }, { id = "b", title = "Second", prompt = "write the second version", harness = "claude", depends_on = [] }, { id = "c", title = "Combine", prompt = "combine both versions", harness = "claude", depends_on = ["a", "b"] }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "180s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/*/status"
+equals = ["succeeded", "succeeded", "succeeded"]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/result/data/commands/0/returncode"
+equals = 0

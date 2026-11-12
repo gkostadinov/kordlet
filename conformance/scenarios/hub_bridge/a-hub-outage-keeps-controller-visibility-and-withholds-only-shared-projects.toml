@@ -1,0 +1,70 @@
+name = "a-hub-outage-keeps-controller-visibility-and-withholds-only-shared-projects"
+area = "hub_bridge"
+description = """
+A worker is configured with an agent hub whose launcher fails with a permission error, and enrolls two projects, one
+of which needs a hub resource lock. The worker still registers with the controller, so it stays visible, and says that
+the hub is unavailable. It advertises only the project that does not depend on the hub, so no job for the shared
+project is routed to it."""
+guarantees = [11]
+covers = ["tests/test_hub.py::test_hub_outage_preserves_controller_visibility_and_only_independent_projects"]
+
+[fixture.projects.shared]
+name = "shared"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+test_commands = [["@python", "check.py"]]
+
+[fixture.projects.independent]
+name = "independent"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "shared"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+
+[[fixture.repos]]
+name = "independent"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+
+# A hub whose every command fails the way a missing share permission would.
+[[fixture.repos]]
+name = "hub"
+[fixture.repos.files]
+"launcher.py" = '''
+import sys
+
+sys.stderr.write("PermissionError: operation not permitted\n")
+sys.exit(3)
+'''
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["shared", "independent"]
+extra = { hub = { launcher = "${repo.hub}/launcher.py" }, projects = { shared = { root = "${repo.shared}", hub_resource = "fixture:shared", test_commands = [["@python", "check.py"]] }, independent = { root = "${repo.independent}", test_commands = [["@python", "check.py"]] } } }
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/[id=worker-1]", len = 1 }] }
+
+[[expect]]
+get = "/api/v1/snapshot"
+pointer = "/workers/[id=worker-1]/0/projects"
+equals = ["independent"]
+
+[[expect]]
+get = "/api/v1/snapshot"
+pointer = "/workers/[id=worker-1]/0/capabilities"
+contains = "hub-unavailable"
+
+[[expect]]
+get = "/api/v1/snapshot"
+pointer = "/workers/[id=worker-1]/0/capabilities"
+not_contains = "hub-ready"

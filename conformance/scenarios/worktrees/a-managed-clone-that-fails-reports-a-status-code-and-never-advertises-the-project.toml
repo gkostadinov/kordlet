@@ -1,0 +1,83 @@
+name = "a-managed-clone-that-fails-reports-a-status-code-and-never-advertises-the-project"
+area = "worktrees"
+description = """
+An owner connects a GitHub repository for a worker that opted in to managed projects. The controller reads the
+repository metadata through a fake `gh` program, and so does the worker when it clones the source, which the fake
+refuses with a message that carries a planted credential. The worker reports the failure to the controller as a status
+code (repository access required) and nothing else: neither the program's output nor the planted marker reaches any
+API response or any file of the controller's state. The project is never advertised by that worker, so the owner
+sees it as still connecting, with no ready worker."""
+guarantees = [17, 14]
+covers = ["swarmhub/managed_worker_projects.py::_sync"]
+forbidden_strings = ["CANARY-GH-TOKEN-3f9a1c", "CANARY-GH-OUTPUT-7d20be"]
+
+# The fake-claude binary stands in for `gh` here: every `github_cli` setting below points at it. The `cli = "claude"` and
+# `stage` labels of the scripted turns are labels only; each turn is a `gh` answer chosen by the arguments it was called
+# with. A system under test whose fake CLI checks stage names, or logs provider sessions, must not count these as
+# provider turns. Closing the runner gap (fixture executables) gives `gh` a program of its own.
+[fixture.controller]
+project_management = { github_cli = "${workdir}/bin/claude" }
+
+[[fixture.workers]]
+id = "worker-a"
+kind = "process"
+harnesses = ["claude"]
+projects = []
+extra = { managed_projects = { enabled = true, github_cli = "${workdir}/bin/claude" } }
+
+# `gh` answers, chosen by argv (see the note at the top of the fixture).
+[[provider_script]]
+cli = "claude"
+stage = "metadata"
+when_argv = ["repos/owner/demo/branches"]
+times = 0
+lines = ['[{"name": "main", "protected": true}]']
+
+[[provider_script]]
+cli = "claude"
+stage = "metadata"
+when_argv = ["repos/owner/demo/contents"]
+times = 0
+lines = ['[]']
+
+[[provider_script]]
+cli = "claude"
+stage = "metadata"
+when_argv = ["repos/owner/demo"]
+times = 0
+lines = ['{"full_name": "owner/demo", "name": "demo", "default_branch": "main"}']
+
+[[provider_script]]
+cli = "claude"
+stage = "clone"
+when_argv = ["repo", "clone", "https://github.com/owner/demo", "--no-checkout"]
+times = 0
+exit_code = 1
+stderr = ["fatal: could not read from remote: bad credential CANARY-GH-TOKEN-3f9a1c"]
+lines = ["CANARY-GH-OUTPUT-7d20be"]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/demo", test_command = "python3 -m unittest", worker_ids = ["worker-a"], idempotency_key = "connect-demo" }
+save = { project = "/project/id" }
+
+[[step]]
+wait = { get = "/api/v1/projects", timeout = "120s", until = [
+  { pointer = "/projects/[id=${project}]/0/readiness/workers/0/status", equals = "error" },
+  { pointer = "/projects/[id=${project}]/0/readiness/workers/0/reason", equals = "repository_access_required" },
+] }
+
+[[expect]]
+get = "/api/v1/projects"
+pointer = "/projects/[id=${project}]/0/readiness/status"
+equals = "connecting"
+
+[[expect]]
+get = "/api/v1/projects"
+pointer = "/projects/[id=${project}]/0/readiness/workers/0/ready"
+equals = false
+
+[[expect]]
+get = "/api/v1/nodes"
+pointer = "/nodes/[id=worker-a]/0/projects"
+not_contains = "${project}"

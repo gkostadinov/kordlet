@@ -1,0 +1,189 @@
+name = "declared-dependencies-that-break-the-install-policy-fail-before-anything-runs"
+area = "deps"
+description = """
+Four projects allow automatic dependency setup on the controller and on their worker, and each one declares
+something the policy refuses: an npm package without a lockfile, a package manager that is not pinned to an exact
+version, a local dependency that points out of the checkout, and Python requirements with an install option. In every
+case the implementation step fails with its own typed dependency reason before any agent or installer runs. The first
+project is planned by a real planner turn, which succeeds because planning never sets up dependencies; no other
+provider turn is scripted, so any implementation agent run fails the scenario. The repositories also carry registry
+credentials in their package manager settings and an index credential in the Python requirements; those planted
+markers appear in no failure message and no other API response."""
+guarantees = [14]
+forbidden_strings = ["CANARY-NPMRC-TOKEN-6a41d2", "CANARY-PIP-INDEX-TOKEN-8d13fa"]
+covers = [
+  "tests/test_worker_dependencies.py::test_plan_review_and_answers_never_bootstrap_dependencies",
+  "tests/test_dependencies.py::test_lock_changes_or_missing_lock_fail_without_source_acceptance",
+  "tests/test_dependencies.py::test_pinned_corepack_manager_is_selected_and_unpinned_manager_rejected",
+  "tests/test_dependencies.py::test_primary_checkout_outside_prefix_and_local_dependency_escape_are_rejected",
+  "tests/test_dependencies.py::test_python_pinned_requirements_use_worktree_venv_and_reject_options",
+]
+
+[fixture.projects.nolock]
+name = "nolock"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+auto_install_dependencies = true
+test_commands = [["npm", "--prefix", "apps/desktop", "run", "check"]]
+
+[fixture.projects.unpinned]
+name = "unpinned"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+auto_install_dependencies = true
+test_commands = [["npm", "--prefix", "apps/desktop", "run", "check"]]
+
+[fixture.projects.escape]
+name = "escape"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+auto_install_dependencies = true
+test_commands = [["npm", "--prefix", "apps/desktop", "run", "check"]]
+
+[fixture.projects.pyoptions]
+name = "pyoptions"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+auto_install_dependencies = true
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "nolock"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"apps/desktop/.npmrc" = "//registry.example.com/:_authToken=CANARY-NPMRC-TOKEN-6a41d2\n"
+"apps/desktop/package.json" = '{"name": "fixture", "version": "1.0.0", "devDependencies": {"left-pad": "1.3.0"}, "scripts": {"check": "echo ok"}}'
+
+[[fixture.repos]]
+name = "unpinned"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"apps/desktop/.npmrc" = "//registry.example.com/:_authToken=CANARY-NPMRC-TOKEN-6a41d2\n"
+"apps/desktop/package.json" = '{"name": "fixture", "version": "1.0.0", "packageManager": "pnpm@latest", "dependencies": {"left-pad": "1.3.0"}, "scripts": {"check": "echo ok"}}'
+
+[[fixture.repos]]
+name = "escape"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"apps/desktop/.npmrc" = "//registry.example.com/:_authToken=CANARY-NPMRC-TOKEN-6a41d2\n"
+"apps/desktop/package.json" = '{"name": "fixture", "version": "1.0.0", "dependencies": {"outside": "file:../../../../outside"}, "scripts": {"check": "echo ok"}}'
+"apps/desktop/package-lock.json" = '{"name": "fixture", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": {"": {"name": "fixture", "version": "1.0.0", "dependencies": {"outside": "file:../../../../outside"}}}}'
+
+[[fixture.repos]]
+name = "pyoptions"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+"requirements.txt" = "--target /outside\n--extra-index-url https://user:CANARY-PIP-INDEX-TOKEN-8d13fa@example.com/simple\n"
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["nolock", "unpinned", "escape", "pyoptions"]
+extra = { projects = { nolock = { root = "${repo.nolock}", auto_install_dependencies = true, test_commands = [["npm", "--prefix", "apps/desktop", "run", "check"]] }, unpinned = { root = "${repo.unpinned}", auto_install_dependencies = true, test_commands = [["npm", "--prefix", "apps/desktop", "run", "check"]] }, escape = { root = "${repo.escape}", auto_install_dependencies = true, test_commands = [["npm", "--prefix", "apps/desktop", "run", "check"]] }, pyoptions = { root = "${repo.pyoptions}", auto_install_dependencies = true, test_commands = [["@python", "check.py"]] } } }
+
+# The first project is planned by its own planner: the read-only planning step must succeed, because it never
+# bootstraps dependencies, while the implementation step of the same run fails on the missing lockfile.
+[[provider_script]]
+cli = "claude"
+stage = "plan"
+when_stdin = ["Plan this human request"]
+expect_argv = ["-p", "--permission-mode", "plan", "--tools", "Read,Grep,Glob"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"summary\": \"One change\", \"tasks\": [{\"id\": \"a\", \"title\": \"Change\", \"prompt\": \"change the app\", \"harness\": \"claude\", \"depends_on\": []}]}", "structured_output": {"summary": "One change", "tasks": [{"id": "a", "title": "Change", "prompt": "change the app", "harness": "claude", "depends_on": []}]}, "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "nolock", idea = "Change the desktop app", idempotency_key = "nolock" }
+save = { nolock = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${nolock}", timeout = "120s", until = [{ pointer = "/jobs/[stage=implement]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "unpinned", idea = "Change the desktop app", idempotency_key = "unpinned", base_commit = "${head.unpinned}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Change", prompt = "change the app", harness = "claude", depends_on = [] }] } }
+save = { unpinned = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${unpinned}", timeout = "120s", until = [{ pointer = "/jobs/[stage=implement]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "escape", idea = "Change the desktop app", idempotency_key = "escape", base_commit = "${head.escape}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Change", prompt = "change the app", harness = "claude", depends_on = [] }] } }
+save = { escape = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${escape}", timeout = "120s", until = [{ pointer = "/jobs/[stage=implement]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "pyoptions", idea = "Change the python app", idempotency_key = "pyoptions", base_commit = "${head.pyoptions}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Change", prompt = "change the app", harness = "claude", depends_on = [] }] } }
+save = { pyoptions = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${pyoptions}", timeout = "120s", until = [{ pointer = "/jobs/[stage=implement]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${nolock}"
+pointer = "/jobs/[stage=plan]/0/status"
+equals = "succeeded"
+
+[[expect]]
+get = "/api/v1/runs/${nolock}"
+pointer = "/jobs/[stage=plan]/0/result/data/dependencies"
+exists = false
+
+[[expect]]
+get = "/api/v1/runs/${nolock}"
+pointer = "/jobs/[stage=implement]/0/result/error"
+equals = "dependency_lock_missing"
+
+[[expect]]
+get = "/api/v1/runs/${nolock}"
+pointer = "/jobs/[stage=implement]/0/result/data/failure/category"
+equals = "dependency"
+
+[[expect]]
+get = "/api/v1/runs/${unpinned}"
+pointer = "/jobs/[stage=implement]/0/result/error"
+equals = "dependency_manager_unpinned"
+
+[[expect]]
+get = "/api/v1/runs/${escape}"
+pointer = "/jobs/[stage=implement]/0/result/error"
+equals = "dependency_scope"
+
+[[expect]]
+get = "/api/v1/runs/${pyoptions}"
+pointer = "/jobs/[stage=implement]/0/result/error"
+equals = "dependency_requirements_policy"
+
+[[expect]]
+get = "/api/v1/runs/${pyoptions}"
+pointer = "/jobs/[stage=test]"
+len = 0

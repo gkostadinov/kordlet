@@ -1,0 +1,145 @@
+name = "an-unsatisfiable-runtime-stops-the-step-before-any-agent-with-a-normalized-receipt"
+area = "runtime"
+description = """
+Three projects enable the worker's runtime preflight and each declares something no installed runtime satisfies: a
+Python requirement above every installed version, requirements that contradict each other, and a trusted command whose
+program does not exist. Each implementation step stops before any agent starts, with one normalized reason
+(runtime_incompatible, config_conflict, runtime_missing), no request for a code repair and a public receipt that says
+whether the runtime was ready. The worker is also configured with search paths for runtimes that do not exist; those
+paths are planted markers and appear in no receipt, failure message or other API response. No provider turn is
+scripted, so any agent run fails the scenario."""
+guarantees = [14, 12]
+forbidden_strings = ["CANARY-RUNTIME-PATH-9e07b3"]
+covers = [
+  "tests/test_worker_runtime.py::test_missing_runtime_stops_before_dependency_install_or_provider_with_normalized_receipt",
+  "tests/test_runtime_preflight.py::test_semver_proven_contradiction_is_configuration_not_node_or_code_failure",
+  "tests/test_runtime_preflight.py::test_missing_other_trusted_command_is_not_advertised_ready_or_probed",
+  "tests/test_runtime_preflight.py::test_python_missing_constraint_mismatch_bootstrap_and_selected_absolute_runtime",
+]
+
+[fixture.projects.toonew]
+name = "toonew"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["@python", "check.py"]]
+
+[fixture.projects.contradiction]
+name = "contradiction"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["@python", "check.py"]]
+
+[fixture.projects.noprogram]
+name = "noprogram"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["nonexistent-kordlet-tool-fixture", "test"]]
+
+[[fixture.repos]]
+name = "toonew"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+"pyproject.toml" = '''
+[project]
+name = "fixture"
+requires-python = ">=99.0"
+'''
+
+[[fixture.repos]]
+name = "contradiction"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+"pyproject.toml" = '''
+[project]
+name = "fixture"
+requires-python = ">=3.12,<3.11"
+'''
+
+[[fixture.repos]]
+name = "noprogram"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["toonew", "contradiction", "noprogram"]
+extra = { runtime_preflight = { enabled = true, node_paths = ["${workdir}/private/CANARY-RUNTIME-PATH-9e07b3/node"], python_paths = ["${workdir}/private/CANARY-RUNTIME-PATH-9e07b3/python"] } }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "toonew", idea = "Change the app", idempotency_key = "toonew", base_commit = "${head.toonew}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Change", prompt = "change the app", harness = "claude", depends_on = [] }] } }
+save = { toonew = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${toonew}", timeout = "120s", until = [{ pointer = "/jobs/[stage=implement]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "contradiction", idea = "Change the app", idempotency_key = "contradiction", base_commit = "${head.contradiction}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Change", prompt = "change the app", harness = "claude", depends_on = [] }] } }
+save = { contradiction = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${contradiction}", timeout = "120s", until = [{ pointer = "/jobs/[stage=implement]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "noprogram", idea = "Change the app", idempotency_key = "noprogram", base_commit = "${head.noprogram}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Change", prompt = "change the app", harness = "claude", depends_on = [] }] } }
+save = { noprogram = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${noprogram}", timeout = "120s", until = [{ pointer = "/jobs/[stage=implement]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${toonew}"
+pointer = "/jobs/[stage=implement]/0/result/data/failure/reason"
+equals = "runtime_incompatible"
+
+[[expect]]
+get = "/api/v1/runs/${toonew}"
+pointer = "/jobs/[stage=implement]/0/result/data/failure/repair_code"
+equals = false
+
+[[expect]]
+get = "/api/v1/runs/${toonew}"
+pointer = "/jobs/[stage=implement]/0/result/data/runtime/ready"
+equals = false
+
+[[expect]]
+get = "/api/v1/runs/${contradiction}"
+pointer = "/jobs/[stage=implement]/0/result/data/failure/reason"
+equals = "config_conflict"
+
+[[expect]]
+get = "/api/v1/runs/${contradiction}"
+pointer = "/jobs/[stage=implement]/0/result/data/failure/category"
+equals = "configuration"
+
+[[expect]]
+get = "/api/v1/runs/${noprogram}"
+pointer = "/jobs/[stage=implement]/0/result/data/failure/reason"
+equals = "runtime_missing"
+
+[[expect]]
+get = "/api/v1/runs/${noprogram}"
+pointer = "/jobs/[stage=implement]/0/result/data/failure/repair_code"
+equals = false

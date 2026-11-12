@@ -1,0 +1,139 @@
+name = "controller-publication-needs-the-workers-own-matching-repository-branch-and-policy"
+area = "worktrees"
+description = """
+An owner connects a GitHub repository with two enrolled branches and selects two workers. Only the first worker opted in
+to managed projects and enrolled a private publication for exactly this repository (branch `main`, policy
+`pull_request`, with a local publisher command); the second advertises a publication scope for another repository.
+Merge publication is accepted only for the first worker, its enrolled branch and its policy: choosing the other worker,
+the strict protection policy, a branch the worker did not enroll, or a branch that is not a source branch of the project
+is refused. What the controller then hands that worker is the fixed pull-request adapter and the enrolled branch, never
+the publisher command, whose path appears in no API response or controller state."""
+guarantees = [17, 14]
+covers = ["swarmhub/managed_worker_projects.py::_local", "swarmhub/projects.py::_publication"]
+forbidden_strings = ["/trusted/private-publisher"]
+
+# The fake-claude binary stands in for `gh` here: every `github_cli` setting below points at it. The `cli = "claude"` and
+# `stage` labels of the scripted turns are labels only; each turn is a `gh` answer chosen by the arguments it was called
+# with. A system under test whose fake CLI checks stage names, or logs provider sessions, must not count these as
+# provider turns. Closing the runner gap (fixture executables) gives `gh` a program of its own.
+[fixture.controller]
+project_management = { github_cli = "${workdir}/bin/claude" }
+
+[[fixture.workers]]
+id = "worker-a"
+kind = "process"
+harnesses = ["claude"]
+projects = []
+extra = { managed_projects = { enabled = true, github_cli = "${workdir}/bin/claude", publication = { "Owner/Demo" = { branches = ["main"], policy = "pull_request", command = ["/trusted/private-publisher"] } } } }
+
+[[fixture.workers]]
+id = "worker-b"
+harnesses = ["claude"]
+projects = []
+extra = { capabilities = ["git-bundle-v1", "github-pr-merge-v1"], publication_scopes = [{ repo = "owner/other", branches = ["main"], policy = "pull_request" }] }
+
+# `gh` answers, chosen by argv (see the note at the top of the fixture).
+[[provider_script]]
+cli = "claude"
+stage = "metadata"
+when_argv = ["repos/owner/demo/branches"]
+times = 0
+lines = ['[{"name": "main", "protected": true}, {"name": "dev", "protected": false}]']
+
+[[provider_script]]
+cli = "claude"
+stage = "metadata"
+when_argv = ["repos/owner/demo/contents"]
+times = 0
+lines = ['[]']
+
+[[provider_script]]
+cli = "claude"
+stage = "metadata"
+when_argv = ["repos/owner/demo"]
+times = 0
+lines = ['{"full_name": "owner/demo", "name": "demo", "default_branch": "main"}']
+
+# The clone is refused: this scenario is about authorization, not about the source.
+[[provider_script]]
+cli = "claude"
+stage = "clone"
+when_argv = ["repo", "clone"]
+times = 0
+exit_code = 1
+lines = []
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/demo", test_command = "python3 -m unittest", worker_ids = ["worker-a", "worker-b"], idempotency_key = "connect-demo" }
+save = { project = "/project/id" }
+
+[[step]]
+wait = { get = "/api/v1/nodes", timeout = "120s", until = [
+  { pointer = "/nodes/[id=worker-a]/0/online", equals = true },
+  { pointer = "/nodes/[id=worker-a]/0/publication_scopes", len = 1 },
+] }
+
+[[step]]
+method = "GET"
+path = "/api/v1/nodes"
+expect = [
+  { pointer = "/nodes/[id=worker-a]/0/publication_scopes/0/repo", equals = "owner/demo" },
+  { pointer = "/nodes/[id=worker-a]/0/publication_scopes/0/branches", equals = ["main"] },
+  { pointer = "/nodes/[id=worker-a]/0/publication_scopes/0/policy", equals = "pull_request" },
+  { pointer = "/nodes/[id=worker-b]/0/publication_scopes/0/repo", equals = "owner/other" },
+]
+
+# The second worker has no scope for this repository.
+[[step]]
+path = "/api/v1/projects/${project}"
+body = { publication = { mode = "manual_merge", worker_id = "worker-b" } }
+status = 400
+expect = [{ pointer = "/error", contains = "privately authorized" }]
+
+# The first worker enrolled the pull-request policy only.
+[[step]]
+path = "/api/v1/projects/${project}"
+body = { publication = { mode = "manual_merge", worker_id = "worker-a", protection = "strict" } }
+status = 400
+expect = [{ pointer = "/error", contains = "privately authorized" }]
+
+# `dev` is a source branch of the project but not one this worker enrolled for publication.
+[[step]]
+path = "/api/v1/projects/${project}"
+body = { publication = { mode = "manual_merge", worker_id = "worker-a", branches = ["dev"] } }
+status = 400
+expect = [{ pointer = "/error", contains = "privately authorized" }]
+
+# A branch the project does not have as a source branch.
+[[step]]
+path = "/api/v1/projects/${project}"
+body = { publication = { mode = "manual_merge", worker_id = "worker-a", branches = ["release"] } }
+status = 400
+expect = [{ pointer = "/error", contains = "enrolled source branches" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects/[id=${project}]/0/publication/mode", equals = "verify" }]
+
+[[step]]
+path = "/api/v1/projects/${project}"
+body = { publication = { mode = "manual_merge", worker_id = "worker-a", branches = ["main"], protection = "repository" } }
+expect = [
+  { pointer = "/project/publication/mode", equals = "manual_merge" },
+  { pointer = "/project/completion_action", equals = "merge" },
+]
+
+[[step]]
+method = "GET"
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/projects"
+expect = [
+  { pointer = "/projects/[id=${project}]/0/completion_action", equals = "merge" },
+  { pointer = "/projects/[id=${project}]/0/merge_policy", equals = "pull_request" },
+  { pointer = "/projects/[id=${project}]/0/merge_branches", equals = ["main"] },
+  { pointer = "/projects/[id=${project}]/0/merge_worker", equals = "worker-a" },
+  { pointer = "/projects/[id=${project}]/0/merge_commands", equals = [["@adapter:github-merge"]] },
+  { pointer = "/projects/[id=${project}]/0/auto_deploy", equals = false },
+]

@@ -1,0 +1,89 @@
+name = "a-second-worker-on-the-same-private-state-never-registers"
+area = "services"
+description = """
+Two worker processes are started with different ids but one private state directory, as a service manager that starts
+a replacement before the old process is gone would do. The state directory is owned by one process at a time: one of
+the two registers and runs a whole job, which takes longer than the other one's startup grace, while the other
+gives up without ever registering. After the job only one worker is known to the controller.
+
+Slow, in real time, and sensitive to a loaded host: the startup grace of the waiting worker (five seconds) and the
+provider delay (eight seconds) are both wall-clock, because the grace is a monotonic deadline that the shared test
+clock cannot move. A system under test whose startup grace follows the test clock can advance it instead
+(runner gap (worker timers))."""
+guarantees = [17, 1]
+covers = ["tests/test_worker_startup_lock.py::test_held_past_deadline_fails_bounded_and_immediate_default_is_preserved"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+
+[[fixture.workers]]
+id = "worker-a"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { state_dir = "${workdir}/shared-state" }
+
+[[fixture.workers]]
+id = "worker-b"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { state_dir = "${workdir}/shared-state" }
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["-p", "--tools", "Read,Grep,Glob"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Fine\"}", "structured_output": {"approved": true, "summary": "Fine"}, "usage": {}}',
+]
+
+# The implementation turn outlasts the five second startup grace of the worker that did not get the state directory.
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["add a note\n\nPrior task evidence"]
+delay_ms = 8000
+write_files = { "note.txt" = "note" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Added the note", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers", len = 1 }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add a note", idempotency_key = "lock", base_commit = "${head.demo}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Note", prompt = "add a note", harness = "claude", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "180s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "/api/v1/snapshot"
+pointer = "/workers"
+len = 1

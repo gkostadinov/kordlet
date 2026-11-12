@@ -1,0 +1,79 @@
+name = "a-missing-dependency-tool-waits-for-a-healthy-worker-without-replaying-the-model"
+area = "deps"
+description = """
+The only worker, which has the only harness the step can use, reports that the Node.js tool is missing when it
+implements a step. The controller does not queue the implementation again for the same worker and does not ask the owner: the run waits for another eligible worker, the
+repair cycle stays at zero, the step keeps its first attempt with no attempt history, and nothing is claimable."""
+guarantees = [5, 14]
+covers = ["tests/test_dependency_policy_integration.py::test_missing_dependency_tool_waits_for_healthy_alternative_without_model_replay"]
+
+[fixture.projects.demo]
+authorization = "Local fixture only"
+allowed_harnesses = ["codex", "claude"]
+auto_install_dependencies = true
+test_commands = [["npm", "--prefix", "apps/desktop", "run", "check"]]
+max_attempts = 2
+recovery = { enabled = true }
+
+[[fixture.workers]]
+id = "worker-a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement approved fixture", idempotency_key = "tool", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Implement approved fixture", tasks = [{ id = "implement", title = "Fixture", prompt = "Implement approved fixture", harness = "codex", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Node.js is missing from this worker", error = "dependency_tool_missing", data = { failure = { category = "dependency", reason = "dependency_tool_missing" } } } }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/cycle"
+equals = 0
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/recovery/status"
+equals = "waiting"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/recovery/stage"
+equals = "implement"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/recovery/requires_owner"
+equals = false
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]"
+len = 1
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/attempt"
+equals = 1
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/attempt_history"
+exists = false

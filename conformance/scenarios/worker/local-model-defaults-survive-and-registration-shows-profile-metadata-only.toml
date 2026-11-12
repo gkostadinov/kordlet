@@ -1,0 +1,81 @@
+name = "local-model-defaults-survive-and-registration-shows-profile-metadata-only"
+area = "worker"
+description = """
+A worker's own harness enrollment names a model, an effort and an extra argument. Without owner defaults the job uses
+exactly those local values, and the local extra argument is kept. What the worker registers about the harness is the
+three profile fields only: no binary path, no arguments and no environment reach the controller."""
+guarantees = [7, 6]
+covers = [
+  "tests/test_worker_profiles.py::test_null_model_and_effort_preserve_local_defaults",
+  "tests/test_worker_profiles.py::test_profile_cannot_change_binary_args_or_environment_and_registration_is_metadata_only",
+  "tests/test_worker_modes.py::test_permission_flags_in_enrollment_args_fail_before_process_without_stacking",
+]
+forbidden_strings = ["PRIVATE-LOCAL-ENV-VALUE-0123"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { harnesses = { claude = { binary = "${workdir}/bin/claude", transport = "exec", model = "local-model", reasoning_effort = "low", args = ["--max-turns", "4"], env = { LOCAL_SETTING = "PRIVATE-LOCAL-ENV-VALUE-0123" } } } }
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["add a note\n\nPrior task evidence"]
+expect_argv = ["-p", "--model", "local-model", "--effort", "low", "--max-turns", "4"]
+write_files = { "note.txt" = "note" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Added the note", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["-p", "--permission-mode", "plan", "--model", "local-model"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Fine\"}", "structured_output": {"approved": true, "summary": "Fine"}, "usage": {}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add a note", idempotency_key = "local", base_commit = "${head.demo}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Note", prompt = "add a note", harness = "claude", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "/api/v1/snapshot"
+pointer = "/workers/[id=worker-1]/0/local_harness_profiles/claude"
+equals = { permission_mode = "bypass_permissions", model = "local-model", reasoning_effort = "low" }
+
+[[expect]]
+get = "/api/v1/nodes"
+pointer = "/nodes/[id=worker-1]/0/effective_profiles/claude"
+equals = { permission_mode = "bypass_permissions" }

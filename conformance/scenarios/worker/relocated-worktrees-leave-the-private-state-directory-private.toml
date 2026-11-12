@@ -1,0 +1,84 @@
+name = "relocated-worktrees-leave-the-private-state-directory-private"
+area = "worker"
+description = """
+A worker is enrolled with a separate worktree directory whose name contains a space. Its jobs check out and run in
+that directory, and the trusted test command runs from a checkout below it. The private state directory stays
+private, holds receipts and evidence, and gets no worktrees of its own."""
+guarantees = [7]
+covers = ["tests/test_worker_paths.py::test_relocated_workspace_inherits_source_permissions_and_keeps_state_private"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+test_commands = [["@python", "check.py", "${workdir}/state-w1", "${workdir}/Development/Kordlet Worktrees"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = '''
+import os
+import pathlib
+import stat
+import sys
+
+state = pathlib.Path(sys.argv[1]).resolve()
+worktrees = pathlib.Path(sys.argv[2]).resolve()
+here = pathlib.Path.cwd().resolve()
+assert worktrees in here.parents, "the test runs in a checkout below the relocated directory: " + str(here)
+assert not (state / "worktrees").exists(), "no worktree below the private state"
+assert (state / "receipts").is_dir() and (state / "evidence").is_dir()
+assert stat.S_IMODE(state.stat().st_mode) & 0o077 == 0, "the state directory stays private"
+assert any(worktrees.glob("demo/*/*-attempt-1")), "the implementation checkout is in the relocated directory"
+'''
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { state_dir = "${workdir}/state-w1", worktree_dir = "${workdir}/Development/Kordlet Worktrees" }
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["-p", "--tools", "Read,Grep,Glob"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Fine\"}", "structured_output": {"approved": true, "summary": "Fine"}, "usage": {}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["add a note\n\nPrior task evidence"]
+write_files = { "note.txt" = "note" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Added the note", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add a note", idempotency_key = "relocated", base_commit = "${head.demo}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Note", prompt = "add a note", harness = "claude", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/result/data/commands/0/returncode"
+equals = 0

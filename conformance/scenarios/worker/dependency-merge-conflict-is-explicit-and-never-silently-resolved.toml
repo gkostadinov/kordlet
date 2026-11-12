@@ -1,0 +1,86 @@
+name = "dependency-merge-conflict-is-explicit-and-never-silently-resolved"
+area = "worker"
+description = """
+Two parallel implementation steps change the same file differently. The test step that has to combine their changes
+does not pick a side: it fails with the typed reason dependency_merge_conflict and a summary that says merge
+conflict, and no test command runs on a half-merged tree."""
+guarantees = [3]
+covers = ["tests/test_worker.py::test_dependency_conflict_is_explicit_and_not_silently_resolved"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+parallel_steps = true
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('would pass')\n"
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["write the first version\n\nPrior task evidence"]
+write_files = { "same.txt" = "one" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Wrote one", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["write the second version\n\nPrior task evidence"]
+write_files = { "same.txt" = "two" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Wrote two", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Write same.txt twice", idempotency_key = "conflict", base_commit = "${head.demo}", external_plan = { summary = "Two parallel changes to one file", tasks = [{ id = "a", title = "First", prompt = "write the first version", harness = "claude", depends_on = [] }, { id = "b", title = "Second", prompt = "write the second version", harness = "claude", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/jobs/[stage=test]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/result/ok"
+equals = false
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/result/summary"
+contains = "merge conflict"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/result/data/failure/reason"
+equals = "dependency_merge_conflict"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/result/data/commands"
+exists = false
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+not_equals = "completed"

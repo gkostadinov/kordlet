@@ -1,0 +1,93 @@
+name = "source-sync-fails-closed-before-any-worktree-exists"
+area = "worktrees"
+description = """
+Source synchronization fetches only from a remote that is the enrolled GitHub repository. Two projects ask for it. In
+one the worker's origin is a local path and not that repository, in the other the worker never enrolled a
+synchronization policy although the controller asks for one. Both planning steps fail with a message that names the
+reason and run no agent, so no source from an unverified remote is ever planned on. The worker's private GitHub token
+file for the first project is a planted path that no failure message and no API response may carry."""
+guarantees = [3, 7]
+forbidden_strings = ["CANARY-SYNC-TOKEN-FILE-5b1e90"]
+covers = [
+  "tests/test_source_sync.py::test_unrelated_commit_and_unenrolled_remote_fail_closed_before_worktree",
+  "tests/test_source_sync.py::test_controller_cannot_add_sync_to_an_unenrolled_local_project",
+]
+
+[fixture.projects.synced]
+name = "synced"
+authorization = "Plan this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+github_repo = "owner/repository"
+source_sync = { remote = "origin", branches = ["main"], default_branch = "main" }
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["@python", "check.py"]]
+
+[fixture.projects.unsynced]
+name = "unsynced"
+authorization = "Plan this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+github_repo = "owner/other"
+source_sync = { remote = "origin", branches = ["main"], default_branch = "main" }
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "synced"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+
+[[fixture.repos]]
+name = "unsynced"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+
+# The first project enrolls a policy for the right repository but its origin is a local directory; the second
+# project has no source sync policy on the worker at all. No provider turn is scripted: no agent may run.
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["synced", "unsynced"]
+extra = { projects = { synced = { root = "${repo.synced}", github_repo = "owner/repository", github_token_file = "${workdir}/private/CANARY-SYNC-TOKEN-FILE-5b1e90", source_sync = { remote = "origin", branches = ["main"], default_branch = "main" }, test_commands = [["@python", "check.py"]] }, unsynced = { root = "${repo.unsynced}", test_commands = [["@python", "check.py"]] } } }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "synced", idea = "Plan from the synchronized branch", idempotency_key = "synced" }
+save = { synced = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${synced}", timeout = "120s", until = [{ pointer = "/jobs/[stage=plan]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "unsynced", idea = "Plan from the synchronized branch", idempotency_key = "unsynced" }
+save = { unsynced = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${unsynced}", timeout = "120s", until = [{ pointer = "/jobs/[stage=plan]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${synced}"
+pointer = "/jobs/[stage=plan]/0/result/summary"
+contains = "does not match the trusted GitHub repository"
+
+[[expect]]
+get = "/api/v1/runs/${unsynced}"
+pointer = "/jobs/[stage=plan]/0/result/summary"
+contains = "no enrolled source sync policy"
+
+[[expect]]
+get = "/api/v1/runs/${synced}"
+pointer = "/jobs/[stage=implement]"
+len = 0

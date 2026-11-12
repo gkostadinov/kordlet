@@ -1,0 +1,120 @@
+name = "trusted-command-adapters-come-only-from-the-local-registry-and-match-exactly"
+area = "worker"
+description = """
+A test command can be a logical adapter name that only the worker's own registry resolves. The worker ignores any
+registry the controller sends, runs its local adapter and reports the logical name in the result, never the
+local program or its arguments. When the controller names another adapter than the one enrolled locally, the worker refuses with a
+message that the commands must match exactly and runs nothing."""
+guarantees = [7]
+covers = [
+  "tests/test_worker_paths.py::test_adapter_execution_preserves_logical_receipt_and_ignores_remote_registry",
+  "tests/test_worker_paths.py::test_adapter_requires_exact_local_and_controller_logical_command",
+]
+
+[fixture.projects.trusted]
+name = "trusted"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+test_commands = [["@adapter:verify-source"]]
+command_adapters = { verify-source = ["untrusted-remote-program"] }
+
+[fixture.projects.mismatch]
+name = "mismatch"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["@adapter:another-adapter"]]
+
+[[fixture.repos]]
+name = "trusted"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"verify.py" = "assert open('note.txt').read() == 'note'\nprint('Trusted fixture passed')\n"
+
+[[fixture.repos]]
+name = "mismatch"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"verify.py" = "print('Trusted fixture passed')\n"
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["trusted", "mismatch"]
+extra = { projects = { trusted = { root = "${repo.trusted}", test_commands = [["@adapter:verify-source"]], command_adapters = { verify-source = ["@python", "verify.py", "local-adapter-argument"] } }, mismatch = { root = "${repo.mismatch}", test_commands = [["@adapter:verify-source"]], command_adapters = { verify-source = ["@python", "verify.py"] } } } }
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["-p", "--tools", "Read,Grep,Glob"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Fine\"}", "structured_output": {"approved": true, "summary": "Fine"}, "usage": {}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["add the trusted note\n\nPrior task evidence"]
+write_files = { "note.txt" = "note" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Added the note", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["add the mismatching note\n\nPrior task evidence"]
+write_files = { "note.txt" = "note" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Added the note", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "trusted", idea = "Add the trusted note", idempotency_key = "trusted", base_commit = "${head.trusted}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Note", prompt = "add the trusted note", harness = "claude", depends_on = [] }] } }
+save = { trusted = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${trusted}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "mismatch", idea = "Add the mismatching note", idempotency_key = "mismatch", base_commit = "${head.mismatch}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Note", prompt = "add the mismatching note", harness = "claude", depends_on = [] }] } }
+save = { mismatch = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${mismatch}", timeout = "120s", until = [{ pointer = "/jobs/[stage=test]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${trusted}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "/api/v1/runs/${trusted}"
+pointer = "/jobs/[stage=test]/0/result/data/commands/0/argv"
+equals = ["@adapter:verify-source"]
+
+[[expect]]
+get = "/api/v1/runs/${mismatch}"
+pointer = "/jobs/[stage=test]/0/result/summary"
+contains = "exactly match"
+
+[[expect]]
+get = "/api/v1/runs/${mismatch}"
+pointer = "/jobs/[stage=test]/0/result/data/commands"
+exists = false

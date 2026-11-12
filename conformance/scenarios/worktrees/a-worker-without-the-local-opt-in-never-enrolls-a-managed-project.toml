@@ -1,0 +1,92 @@
+name = "a-worker-without-the-local-opt-in-never-enrolls-a-managed-project"
+area = "worktrees"
+description = """
+An owner connects a GitHub repository and selects a worker that did not opt in to managed projects on its own machine
+(its configuration has private publication settings but no opt-in). The controller lists the project for that worker,
+and the worker still never clones it (a clone would be an unscripted run of the fake `gh` program, which fails the
+scenario), never advertises it, never reports an enrollment status for it and never advertises a publication scope,
+however long it keeps polling. The scenario moves the clock past the freshness window, so the worker has to
+heartbeat again before it is seen online."""
+guarantees = [17, 14]
+covers = ["swarmhub/managed_worker_projects.py::sync"]
+
+# The fake-claude binary stands in for `gh` here: every `github_cli` setting below points at it. The `cli = "claude"` and
+# `stage` labels of the scripted turns are labels only; each turn is a `gh` answer chosen by the arguments it was called
+# with. A system under test whose fake CLI checks stage names, or logs provider sessions, must not count these as
+# provider turns. Closing the runner gap (fixture executables) gives `gh` a program of its own.
+[fixture.controller]
+project_management = { github_cli = "${workdir}/bin/claude" }
+worker_projects = { worker-a = ["demo"] }
+
+[fixture.projects.demo]
+authorization = "Local fixture only"
+allowed_harnesses = ["claude"]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+
+[[fixture.workers]]
+id = "worker-a"
+kind = "process"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { managed_projects = { github_cli = "${workdir}/bin/claude", publication = { "owner/demo" = { branches = ["main"], policy = "pull_request", command = ["/trusted/private-publisher"] } } } }
+
+# `gh` answers, chosen by argv (see the note at the top of the fixture).
+[[provider_script]]
+cli = "claude"
+stage = "metadata"
+when_argv = ["repos/owner/demo/branches"]
+times = 0
+lines = ['[{"name": "main", "protected": true}]']
+
+[[provider_script]]
+cli = "claude"
+stage = "metadata"
+when_argv = ["repos/owner/demo/contents"]
+times = 0
+lines = ['[]']
+
+[[provider_script]]
+cli = "claude"
+stage = "metadata"
+when_argv = ["repos/owner/demo"]
+times = 0
+lines = ['{"full_name": "owner/demo", "name": "demo", "default_branch": "main"}']
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/demo", test_command = "python3 -m unittest", worker_ids = ["worker-a"], idempotency_key = "connect-demo" }
+save = { project = "/project/id" }
+
+[[step]]
+wait = { get = "/api/v1/nodes", timeout = "60s", until = [{ pointer = "/nodes/[id=worker-a]/0/online", equals = true }] }
+
+# Past the freshness window: the worker is offline until its next heartbeat, and it heartbeats after each of its polls.
+[[step]]
+advance_clock = "50s"
+
+[[step]]
+wait = { get = "/api/v1/nodes", timeout = "60s", until = [{ pointer = "/nodes/[id=worker-a]/0/online", equals = true }] }
+
+[[expect]]
+get = "/api/v1/nodes"
+pointer = "/nodes/[id=worker-a]/0/projects"
+equals = ["demo"]
+
+[[expect]]
+get = "/api/v1/nodes"
+pointer = "/nodes/[id=worker-a]/0/publication_scopes"
+len = 0
+
+[[expect]]
+get = "/api/v1/projects"
+pointer = "/projects/[id=${project}]/0/readiness/workers/0/status"
+equals = "connecting"
+
+[[expect]]
+get = "/api/v1/projects"
+pointer = "/projects/[id=${project}]/0/readiness/workers/0/ready"
+equals = false

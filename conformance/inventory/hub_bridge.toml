@@ -1,0 +1,75 @@
+# Hub bridge: the worker's bridge to the agent hub, its registration and resource locks.
+# Every v1 test function of the files this area draws from is listed, with the scenarios that cover its behaviour
+# or the reason it has none here. A reason that names a runner gap is a capability the P0-05 runner lacks; the closed
+# list of gaps, with the exact runner extension each one needs, is `GAPS` in
+# crates/kordlet-testkit/tests/p0_12_worker_areas.rs. A reason that starts with `handoff P0-nn:` names a test of a
+# P0-12 file whose behaviour belongs to a flow that package builds, and says what to assert there. A test that a
+# scenario covers only in part is listed as dropped, and its reason names the scenario and what stays open.
+# A reason that starts with `needs-real-windows:` names behaviour that the real-Windows gate of P3-09 checks on the
+# machine; the test of that file lists every such test.
+
+area = "hub_bridge"
+
+[[test]]
+test = "tests/test_hub.py::test_fixed_argv_never_uses_shell"
+scenarios = ["shared-resource-projects-hold-a-hub-lock-for-each-job-and-release-it-after"]
+
+[[test]]
+test = "tests/test_hub.py::test_errors_and_timeouts_do_not_retry_or_expose_streams"
+scenarios = ["a-refused-hub-lock-fails-the-job-as-worker-unavailable-without-leaking-hub-output"]
+
+[[test]]
+test = "tests/test_hub.py::test_registration_is_unique_and_cannot_be_repeated"
+scenarios = ["shared-resource-projects-hold-a-hub-lock-for-each-job-and-release-it-after"]
+
+[[test]]
+test = "tests/test_hub.py::test_lock_response_must_confirm_ownership_and_release"
+scenarios = ["a-refused-hub-lock-fails-the-job-as-worker-unavailable-without-leaking-hub-output"]
+
+[[test]]
+test = "tests/test_hub.py::test_snapshot_is_compact_and_never_calls_transcripts"
+dropped = "the bridge's snapshot has no caller in the v1 worker or controller; unit test of a bridge function the Rust hub bridge (P2-08) ports as one"
+
+[[test]]
+test = "tests/test_hub.py::test_snapshot_caps_results"
+dropped = "the bridge's snapshot has no caller in the v1 worker or controller; unit test of a bridge function the Rust hub bridge (P2-08) ports as one"
+
+[[test]]
+test = "tests/test_hub.py::test_summary_publication_is_bounded_and_sanitized"
+dropped = "the bridge's publish function has no caller in the v1 worker or controller; unit test of a bridge function the Rust hub bridge (P2-08) ports as one"
+
+[[test]]
+test = "tests/test_hub.py::test_restart_reuses_confirmed_registration_without_new_mutation"
+dropped = "runner gap (restart worker): the worker has to be stopped and started again with its private registration receipt kept; registration happens once per process in `shared-resource-projects-hold-a-hub-lock-for-each-job-and-release-it-after`"
+
+[[test]]
+test = "tests/test_hub.py::test_lost_response_is_reconciled_from_shared_registration"
+dropped = "runner gap (restart worker): a registration response is lost and the worker restarts to reconcile it from the receipt"
+
+[[test]]
+test = "tests/test_hub.py::test_unknown_outcome_is_never_blindly_retried"
+dropped = "runner gap (restart worker): two worker starts over one receipt with a hub whose register call fails with an unknown outcome"
+
+[[test]]
+test = "tests/test_hub.py::test_failed_read_before_intent_can_recover_without_ambiguous_write"
+dropped = "runner gap (restart worker): a worker start whose first hub read fails and a later start that must recover"
+
+[[test]]
+test = "tests/test_hub.py::test_hub_outage_preserves_controller_visibility_and_only_independent_projects"
+scenarios = ["a-hub-outage-keeps-controller-visibility-and-withholds-only-shared-projects"]
+
+[[test]]
+test = "tests/test_worker_hub_locks.py::test_recorded_locks_are_released_at_startup_and_forgotten"
+dropped = "runner gap (worker state): the scenario needs files in the worker's private state before it starts, and that directory must be created private by the worker itself; the worker's record of held locks has to exist from a former process"
+
+[[test]]
+test = "tests/test_worker_hub_locks.py::test_a_stale_lock_is_released_before_the_next_job_takes_it_but_a_held_one_is_kept"
+dropped = "runner gap (worker state): the scenario needs files in the worker's private state before it starts, and that directory must be created private by the worker itself; the worker's record of held locks has to exist from a former process"
+
+[[test]]
+test = "tests/test_worker_hub_locks.py::test_a_refused_project_lock_lets_another_machine_take_the_job"
+scenarios = ["a-refused-hub-lock-fails-the-job-as-worker-unavailable-without-leaking-hub-output"]
+
+[[test]]
+test = "tests/test_worker_hub_locks.py::test_nothing_recorded_means_nothing_released"
+dropped = "no black-box surface: it asserts that nothing happens when there is nothing to release; the hub ledger of `shared-resource-projects-hold-a-hub-lock-for-each-job-and-release-it-after` shows no stray release"

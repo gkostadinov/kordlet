@@ -1,0 +1,81 @@
+name = "a-finished-agent-checkout-keeps-its-source-but-drops-ignored-build-output"
+area = "worktrees"
+description = """
+An implementation step writes a source file and a large ignored build artifact. When the job ends the worker keeps
+the checkout, with the source change, for inspection but deletes everything the repository ignores, so a finished
+Rust or Node step does not keep gigabytes of regenerable build output."""
+guarantees = [12]
+covers = ["tests/test_job_worktree_retention.py::test_a_finished_agent_checkout_keeps_its_source_but_drops_ignored_build_output"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+test_commands = [["@python", "check.py", "${workdir}/state-w1"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+".gitignore" = "target/\n"
+"README.md" = "fixture\n"
+"check.py" = '''
+import pathlib
+import sys
+
+state = pathlib.Path(sys.argv[1]).resolve()
+here = pathlib.Path.cwd().resolve()
+kept = [p for p in (state / "worktrees").glob("demo/*/*-attempt-1") if p.resolve() != here]
+assert len(kept) == 1, kept
+assert (kept[0] / "notes.txt").read_text() == "agent source change\n", "the source change is kept"
+assert not (kept[0] / "target").exists(), "ignored build output is dropped"
+'''
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { state_dir = "${workdir}/state-w1" }
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["-p", "--tools", "Read,Grep,Glob"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Fine\"}", "structured_output": {"approved": true, "summary": "Fine"}, "usage": {}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["build the engine\n\nPrior task evidence"]
+write_files = { "target/debug/engine" = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "notes.txt" = "agent source change\n" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Built the engine", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Build the engine", idempotency_key = "build", base_commit = "${head.demo}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Engine", prompt = "build the engine", harness = "claude", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/result/data/commands/0/returncode"
+equals = 0

@@ -1,0 +1,105 @@
+name = "codex-stages-keep-their-sandbox-policy"
+area = "worker"
+description = """
+With the default owner settings the Codex planner and reviewer run in the read-only sandbox with no bypass flag. The
+implementation step runs with the single full-access flag and no sandbox flag next to it, so the two policies never
+conflict on one command line. The recorded permission modes say what was requested and what was in effect."""
+guarantees = [9, 7]
+covers = [
+  "tests/test_worker_modes.py::test_default_codex_full_access_has_one_policy_without_conflicting_sandbox_flags",
+  "tests/test_worker_modes.py::test_plan_review_and_source_answers_preserve_read_only_stage_policy",
+  "tests/test_worker_modes.py::test_runtime_policy_change_during_job_cannot_rewrite_its_permission_receipt",
+]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["codex"]
+planner_harness = "codex"
+review_harness = "codex"
+max_attempts = 1
+max_repairs = 0
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[provider_script]]
+cli = "codex"
+stage = "plan"
+when_stdin = ["Plan this human request"]
+expect_argv = ["exec", "--json", "--sandbox", "read-only", "-"]
+forbid_argv = ["dangerously"]
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "{\"summary\": \"One change\", \"tasks\": [{\"id\": \"a\", \"title\": \"Note\", \"prompt\": \"add a note\", \"harness\": \"codex\", \"depends_on\": []}]}"}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["exec", "--json", "--sandbox", "read-only", "-"]
+forbid_argv = ["dangerously"]
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "{\"approved\": true, \"summary\": \"Fine\"}"}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "implement"
+when_stdin = ["add a note\n\nPrior task evidence"]
+expect_argv = ["exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "-"]
+forbid_argv = ["--sandbox"]
+write_files = { "note.txt" = "note" }
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "Added the note"}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add a note", idempotency_key = "codex-modes" }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=plan]/0/result/data/permission_mode"
+equals = "read_only"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=plan]/0/result/data/requested_permission_mode"
+equals = "full_access"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/result/data/permission_mode"
+equals = "full_access"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=review]/0/result/data/permission_mode"
+equals = "read_only"

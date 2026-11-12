@@ -1,0 +1,76 @@
+name = "unsafe-worker-enrollment-is-refused-at-startup"
+area = "worker"
+description = """
+Four workers are configured unsafely: one would send its credential in plaintext to a remote host, one keeps its
+private state in a directory that other users can read, one enrolls a command adapter that calls itself, and one
+enrolls an adapter whose definition is a shell string. None of them starts or registers with the controller. A
+fifth, correctly configured worker starts at the same time and is the only registered worker."""
+guarantees = [7, 17]
+covers = [
+  "tests/test_worker.py::test_remote_plaintext_and_public_state_are_rejected",
+  "tests/test_worker_paths.py::test_adapter_rejects_dynamic_arguments_missing_names_and_recursion",
+]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+
+[[fixture.workers]]
+id = "worker-plain"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { controller = "http://remote.example:8787" }
+
+# The fixture repositories directory exists and is readable by other users, so it cannot hold private state.
+[[fixture.workers]]
+id = "worker-open"
+kind = "process"
+machine = "host-b"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { state_dir = "${workdir}/repos" }
+
+[[fixture.workers]]
+id = "worker-loop"
+kind = "process"
+machine = "host-c"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { projects = { demo = { root = "${repo.demo}", test_commands = [["@adapter:check"]], command_adapters = { check = ["@adapter:check"] } } } }
+
+[[fixture.workers]]
+id = "worker-shell"
+kind = "process"
+machine = "host-d"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { projects = { demo = { root = "${repo.demo}", test_commands = [["@adapter:check"]], command_adapters = { check = "python3 check.py && echo done" } } } }
+
+[[fixture.workers]]
+id = "worker-ok"
+kind = "process"
+machine = "host-e"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/[id=worker-ok]", len = 1 }] }
+
+# Give the refused workers time to have registered if they were going to.
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/[id=worker-ok]/0/online", equals = true }] }
+
+[[expect]]
+get = "/api/v1/snapshot"
+pointer = "/workers/*/id"
+equals = ["worker-ok"]

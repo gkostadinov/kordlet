@@ -1,0 +1,106 @@
+name = "an-ordinary-evidence-failure-is-code-but-source-mutation-is-always-integrity"
+area = "worker"
+description = """
+Two projects enroll a trusted evidence command that exits with an error. When the command leaves the source alone
+the failure is an ordinary code finding and the step keeps its checkpoint. When the command rewrites a tracked file
+the step fails as an integrity failure with the error evidence_modified_source, whatever the exit code was."""
+guarantees = [3]
+covers = ["tests/test_worker_runtime.py::test_ordinary_evidence_failure_is_code_but_source_mutation_always_integrity"]
+
+[fixture.projects.plain]
+name = "plain"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["@python", "check.py"]]
+
+[fixture.projects.mutating]
+name = "mutating"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "plain"
+[fixture.repos.files]
+"README" = "original\n"
+"check.py" = "print('ok')\n"
+
+[[fixture.repos]]
+name = "mutating"
+[fixture.repos.files]
+"README" = "original\n"
+"check.py" = "print('ok')\n"
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["plain", "mutating"]
+extra = { projects = { plain = { root = "${repo.plain}", test_commands = [["@python", "check.py"]], evidence_commands = [["@python", "-c", "raise SystemExit(2)"]] }, mutating = { root = "${repo.mutating}", test_commands = [["@python", "check.py"]], evidence_commands = [["@python", "-c", "import pathlib; pathlib.Path('README').write_text('changed'); raise SystemExit(2)"]] } } }
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["implement the plain fixture\n\nPrior task evidence"]
+write_files = { "a.txt" = "alpha" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Fixture implementation", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["implement the mutating fixture\n\nPrior task evidence"]
+write_files = { "a.txt" = "alpha" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Fixture implementation", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "plain", idea = "Plain evidence failure", idempotency_key = "plain", base_commit = "${head.plain}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Alpha", prompt = "implement the plain fixture", harness = "claude", depends_on = [] }] } }
+save = { plain = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${plain}", timeout = "120s", until = [{ pointer = "/jobs/[stage=implement]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "mutating", idea = "Mutating evidence failure", idempotency_key = "mutating", base_commit = "${head.mutating}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Alpha", prompt = "implement the mutating fixture", harness = "claude", depends_on = [] }] } }
+save = { mutating = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${mutating}", timeout = "120s", until = [{ pointer = "/jobs/[stage=implement]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${plain}"
+pointer = "/jobs/[stage=implement]/0/result/data/failure"
+equals = { category = "code", reason = "code_findings" }
+
+[[expect]]
+get = "/api/v1/runs/${plain}"
+pointer = "/jobs/[stage=implement]/0/result/data/git/bundle"
+exists = true
+
+[[expect]]
+get = "/api/v1/runs/${mutating}"
+pointer = "/jobs/[stage=implement]/0/result/data/failure/category"
+equals = "integrity"
+
+[[expect]]
+get = "/api/v1/runs/${mutating}"
+pointer = "/jobs/[stage=implement]/0/result/error"
+equals = "evidence_modified_source"
