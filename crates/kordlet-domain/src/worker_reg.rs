@@ -1,11 +1,642 @@
-//! Worker registration. Not built yet: P1-02 fills the body.
+//! Worker registration (`controller.py:385-444`), and the publication-scope validation it shares with the
+//! scheduler (`swarmhub/management.py:18-51`).
+
+use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
 
 use crate::engine::{Ctx, Decision, Rejection};
+use crate::entities::run::{V1Entity, truthy};
+use crate::entities::step::Step;
+use crate::entities::worker::Worker;
+use crate::lease::{self, Seams, Wired, Work, clip, dict, identifier, obj, py_str, seen_op, v1_now, v1_time};
+use crate::reply::Reply;
+
+/// The harnesses v1 knows.
+pub const HARNESSES: [&str; 2] = ["codex", "claude"];
 
 /// v1 `register_worker` (`controller.py:385-444`), including the reconciliation of fenced jobs at 438-443.
+/// `worker_id` is the id the worker credential authenticated.
 pub fn register(ctx: &mut Ctx<'_>, worker_id: &str, body: &Map<String, Value>) -> Result<Decision, Rejection> {
-    let _ = (ctx, worker_id, body);
-    todo!("P1-02: worker_reg::register")
+    register_with(ctx, worker_id, body, &Wired)
+}
+
+fn bad(text: &str) -> Rejection {
+    Rejection::BadRequest(text.to_string())
+}
+
+fn forbidden(text: &str) -> Rejection {
+    Rejection::Forbidden(text.to_string())
+}
+
+/// A list body field with v1's default of `[]`; `None` when it is present and not a list.
+fn list_or_empty<'b>(body: &'b Map<String, Value>, key: &str) -> Option<&'b [Value]> {
+    match body.get(key) {
+        None => Some(&[]),
+        Some(Value::Array(items)) => Some(items),
+        Some(_) => None,
+    }
+}
+
+/// `set(items) <= allowed` over strings; a non-string item is outside.
+fn subset(items: &[Value], allowed: &[&str]) -> bool {
+    items.iter().all(|v| v.as_str().is_some_and(|s| allowed.contains(&s)))
+}
+
+/// v1 `private_history.is_node`: `[a-z0-9][a-z0-9._-]{0,63}`.
+pub fn is_node(value: &Value) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && text.chars().count() <= 64
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c))
+}
+
+/// v1 `register_worker` with its seams passed in.
+pub(crate) fn register_with(
+    ctx: &mut Ctx<'_>,
+    authenticated: &str,
+    body: &Map<String, Value>,
+    seams: &dyn Seams,
+) -> Result<Decision, Rejection> {
+    let worker_id = identifier(body.get("id"), "worker id")?.to_string();
+    if worker_id != authenticated {
+        return Err(forbidden("Worker credential does not match worker id"));
+    }
+    let harnesses = list_or_empty(body, "harnesses")
+        .filter(|h| subset(h, &HARNESSES))
+        .ok_or_else(|| bad("Invalid worker harnesses"))?;
+    let enrolled = crate::config::effective_projects(ctx.view, ctx.config);
+    let projects = list_or_empty(body, "projects")
+        .filter(|p| p.iter().all(|v| v.as_str().is_some_and(|s| enrolled.contains_key(s))))
+        .ok_or_else(|| bad("Worker advertised an unenrolled project"))?;
+    let project_ids: BTreeSet<&str> = projects.iter().filter_map(Value::as_str).collect();
+    if let Some(allowlist) = ctx
+        .config
+        .get("worker_projects")
+        .and_then(|w| w.get(&worker_id))
+        .filter(|a| !a.is_null())
+    {
+        let allowed: BTreeSet<&str> = allowlist
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !project_ids.is_subset(&allowed) {
+            return Err(forbidden("Worker is not authorized for that project"));
+        }
+    }
+    let evidence_answers = body.get("evidence_answers").unwrap_or(&Value::Bool(false));
+    let evidence_harnesses = list_or_empty(body, "evidence_harnesses");
+    let harness_names: Vec<&str> = harnesses.iter().filter_map(Value::as_str).collect();
+    let evidence_ok = match (evidence_answers.as_bool(), evidence_harnesses) {
+        (Some(answers), Some(eh)) => subset(eh, &harness_names) && (answers || eh.is_empty()),
+        _ => false,
+    };
+    if !evidence_ok {
+        return Err(bad("Invalid context-only evidence capability"));
+    }
+    let private_history = body.get("private_history").unwrap_or(&Value::Bool(false));
+    let history_node = body.get("private_history_node").cloned().unwrap_or(Value::Null);
+    let history_ok = match private_history.as_bool() {
+        Some(private) => (history_node.is_null() || is_node(&history_node)) && (private || history_node.is_null()),
+        None => false,
+    };
+    if !history_ok {
+        return Err(bad("Invalid private history capability"));
+    }
+    let private = private_history.as_bool() == Some(true);
+    let expected_node = ctx
+        .config
+        .get("session_history")
+        .and_then(|s| s.get("worker_nodes"))
+        .and_then(|n| n.get(&worker_id))
+        .filter(|n| !n.is_null());
+    if private && expected_node.is_some_and(|expected| *expected != history_node) {
+        return Err(forbidden("Private history machine differs from owner enrollment"));
+    }
+    let profiles = match body.get("local_harness_profiles") {
+        None => Map::new(),
+        Some(Value::Object(map)) if map.keys().all(|k| HARNESSES.contains(&k.as_str())) => map.clone(),
+        Some(_) => return Err(bad("Invalid local harness profiles")),
+    };
+    let mut local_profiles = Map::new();
+    for (harness, settings) in &profiles {
+        local_profiles.insert(harness.clone(), seams.validate_profile(harness, settings)?);
+    }
+    let scopes = publication_scopes(body.get("publication_scopes").unwrap_or(&Value::Array(Vec::new())))?;
+    let one = Value::from(1);
+    let capacity = body.get("capacity").unwrap_or(&one);
+    let capacity = capacity
+        .as_i64()
+        .filter(|c| !capacity.is_boolean() && (1..=8).contains(c))
+        .ok_or_else(|| bad("Invalid worker capacity"))?;
+    let machine = identifier(body.get("machine"), "machine")?.to_string();
+    let capabilities: Vec<Value> = match body.get("capabilities") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .take(12)
+            .map(|c| Value::String(clip(&py_str(c), 120)))
+            .collect(),
+        Some(Value::String(text)) => text.chars().take(12).map(|c| Value::String(c.to_string())).collect(),
+        Some(_) => return Err(bad("Invalid worker capabilities")),
+    };
+    let version = body
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|v| (8..=64).contains(&v.len()) && v.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)))
+        .map_or(Value::Null, |v| Value::String(clip(v, 64)));
+    let now = ctx.now;
+    let worker = obj([
+        ("id", Value::from(worker_id.as_str())),
+        ("machine", Value::from(machine.as_str())),
+        ("harnesses", Value::Array(harnesses.to_vec())),
+        ("projects", Value::Array(projects.to_vec())),
+        ("capacity", Value::from(capacity)),
+        ("evidence_answers", evidence_answers.clone()),
+        (
+            "evidence_harnesses",
+            Value::Array(evidence_harnesses.unwrap_or_default().to_vec()),
+        ),
+        ("private_history", private_history.clone()),
+        ("private_history_node", history_node),
+        ("local_harness_profiles", Value::Object(local_profiles)),
+        ("publication_scopes", Value::Array(scopes)),
+        ("capabilities", Value::Array(capabilities)),
+        (
+            "interactive_lane",
+            Value::Bool(body.get("interactive_lane") == Some(&Value::Bool(true))),
+        ),
+        ("version", version),
+        ("registered_at", Value::from(v1_now(now))),
+    ]);
+    if let Some(node) = ctx.view.node(&worker_id) {
+        let node = dict(&node);
+        let allowed: Option<BTreeSet<&str>> = node
+            .get("projects")
+            .map(|p| p.as_array().into_iter().flatten().filter_map(Value::as_str).collect());
+        let revoked = node.get("revoked").is_some_and(truthy);
+        if !node.is_empty() && (revoked || allowed.is_some_and(|a| !project_ids.is_subset(&a))) {
+            return Err(forbidden("Node enrollment does not allow these projects"));
+        }
+    }
+    let mut work = Work::new(ctx);
+    work.put::<Worker>(&worker_id, &worker);
+    work.event(
+        "worker.registered",
+        obj([
+            ("worker_id", Value::from(worker_id.as_str())),
+            ("machine", Value::from(machine.as_str())),
+        ]),
+        None,
+    );
+    // A fresh registration proves the worker's previous process is gone, so its fenced attempts can be retried.
+    let held = work.with(|c| {
+        c.view
+            .query("step_worker", &[kordlet_types::IndexArg::from(worker_id.as_str())])
+    });
+    for doc in held {
+        let Some(step) = Step::from_doc(&doc) else {
+            continue;
+        };
+        let mut job = dict(&step);
+        let status = lease::status_of(&step);
+        if ["blocked", "lost", "failed"].contains(&status.as_str())
+            && job.get("lease_fenced").is_some_and(truthy)
+            && !job.get("outcome_reconciled").is_some_and(truthy)
+        {
+            job.insert("outcome_reconciled".into(), Value::Bool(true));
+            job.insert("outcome_reconciled_by".into(), Value::from("worker_restart"));
+            work.put::<Step>(step.id(), &job);
+        }
+    }
+    let mut shown = worker;
+    shown.insert("last_seen".into(), lease::float(v1_time(now)));
+    let mut decision = Decision::events(work.events);
+    decision.leases.push(seen_op(&worker_id, now));
+    decision.reply = Reply::V1(Value::Object(obj([("worker", Value::Object(shown))])));
+    Ok(decision)
+}
+
+/// The text v1's `normalize_repo` raises for a value that is not a repository.
+const NOT_A_REPO: &str = "Use a GitHub owner/repository or HTTPS repository URL";
+
+fn repo_part(part: &str) -> bool {
+    let mut chars = part.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && part.len() <= 100
+        && chars.all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+}
+
+/// v1 `projects.normalize_repo` (`swarmhub/projects.py:133-150`): `owner/name` from a name, an HTTPS URL or an SSH
+/// remote of github.com.
+pub fn normalize_repo(value: &str) -> Result<String, Rejection> {
+    if value.chars().count() > 240 || value.chars().any(|c| (c as u32) <= 32) {
+        return Err(bad(NOT_A_REPO));
+    }
+    let mut value = value.to_string();
+    if value.starts_with("github.com/") {
+        value = format!("https://{value}");
+    }
+    if let Some(rest) = value.strip_prefix("git@github.com:") {
+        value = rest.to_string();
+    }
+    if let Some(rest) = value.strip_prefix("https://") {
+        let cut = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (netloc, tail) = rest.split_at(cut);
+        let (before_fragment, fragment) = tail.split_once('#').unwrap_or((tail, ""));
+        let (path, query) = before_fragment.split_once('?').unwrap_or((before_fragment, ""));
+        let (userinfo, host) = match netloc.rsplit_once('@') {
+            Some((user, host)) => (Some(user), host),
+            None => (None, netloc),
+        };
+        // `urlsplit`: a bracketed host is an IPv6 literal; brackets that do not pair are refused.
+        let (hostname, port) = if let Some(bracketed) = host.strip_prefix('[') {
+            let (name, after) = bracketed.split_once(']').ok_or_else(|| bad("Invalid IPv6 URL"))?;
+            (name, after.strip_prefix(':').unwrap_or(""))
+        } else if netloc.contains('[') || netloc.contains(']') {
+            return Err(bad("Invalid IPv6 URL"));
+        } else {
+            host.split_once(':').unwrap_or((host, ""))
+        };
+        // `SplitResult.port`: ASCII digits or a refusal naming the text, then the 0-65535 range.
+        let port = if port.is_empty() {
+            0
+        } else if port.chars().all(|c| c.is_ascii_digit()) {
+            let digits = port.trim_start_matches('0');
+            match digits.parse::<u32>() {
+                Ok(n) if n <= 65_535 => n,
+                _ if digits.is_empty() => 0,
+                _ => return Err(bad("Port out of range 0-65535")),
+            }
+        } else {
+            return Err(bad(&format!("Port could not be cast to integer value as '{port}'")));
+        };
+        // `username or password`: `https://:@github.com/...` has neither.
+        let credentials = userinfo.is_some_and(|u| u.split(':').any(|part| !part.is_empty()));
+        if !hostname.eq_ignore_ascii_case("github.com")
+            || credentials
+            || port != 0
+            || !query.is_empty()
+            || !fragment.is_empty()
+        {
+            return Err(bad("Use a credential-free github.com repository URL"));
+        }
+        let path = path.strip_prefix('/').unwrap_or(path);
+        value = path.strip_suffix('/').unwrap_or(path).to_string();
+    }
+    let value = value.strip_suffix(".git").unwrap_or(&value).to_string();
+    let parts: Vec<&str> = value.split('/').collect();
+    if parts.len() != 2 || !parts.iter().all(|p| repo_part(p)) || parts.iter().any(|p| *p == "." || *p == "..") {
+        return Err(bad(NOT_A_REPO));
+    }
+    Ok(value)
+}
+
+/// v1 `github_api.branch_name` (`swarmhub/github_api.py:21-28`).
+pub fn branch_name(value: &Value) -> Result<String, Rejection> {
+    let invalid = || bad("Invalid target branch");
+    let text = value.as_str().ok_or_else(invalid)?;
+    let len = text.chars().count();
+    if !(1..=240).contains(&len)
+        || text.starts_with(['-', '/', '.'])
+        || text.ends_with('/')
+        || text.ends_with('.')
+        || text.ends_with(".lock")
+    {
+        return Err(invalid());
+    }
+    if text
+        .chars()
+        .any(|c| (c as u32) <= 32 || c as u32 == 127 || "~^:?*[\\".contains(c))
+        || text.contains("..")
+        || text.contains("@{")
+        || text.contains("//")
+        || text == "@"
+    {
+        return Err(invalid());
+    }
+    if text
+        .split('/')
+        .any(|part| part.starts_with('.') || part.ends_with(".lock"))
+    {
+        return Err(invalid());
+    }
+    Ok(text.to_string())
+}
+
+/// v1 `management.publication_scopes` (`swarmhub/management.py:18-39`): public authorization metadata only.
+pub fn publication_scopes(value: &Value) -> Result<Vec<Value>, Rejection> {
+    let items = value
+        .as_array()
+        .filter(|items| items.len() <= 32)
+        .ok_or_else(|| bad("Invalid publication scopes"))?;
+    let mut clean = Vec::new();
+    let mut seen = BTreeSet::new();
+    for item in items {
+        let keys: Option<BTreeSet<&str>> = item.as_object().map(|m| m.keys().map(String::as_str).collect());
+        if keys != Some(BTreeSet::from(["branches", "policy", "repo"])) {
+            return Err(bad("Publication scopes accept only repository, branches and policy"));
+        }
+        let repo = item["repo"]
+            .as_str()
+            .ok_or_else(|| bad("Invalid publication repository"))?;
+        if normalize_repo(repo)? != repo || repo.chars().count() > 201 {
+            return Err(bad("Invalid publication repository"));
+        }
+        let repo = repo.to_lowercase();
+        let policy = item["policy"]
+            .as_str()
+            .filter(|p| ["pull_request", "protected_pr"].contains(p));
+        let branches = item["branches"].as_array().filter(|b| (1..=100).contains(&b.len()));
+        let (Some(policy), Some(branches)) = (policy, branches) else {
+            return Err(bad("Invalid publication scope"));
+        };
+        if seen.contains(&repo) {
+            return Err(bad("Invalid publication scope"));
+        }
+        let mut names: Vec<Value> = Vec::new();
+        for branch in branches {
+            let name = Value::String(branch_name(branch)?);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        clean.push(Value::Object(obj([
+            ("repo", Value::from(repo.as_str())),
+            ("branches", Value::Array(names)),
+            ("policy", Value::from(policy)),
+        ])));
+        seen.insert(repo);
+    }
+    Ok(clean)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::lease::testing::*;
+    use crate::view::View;
+
+    fn reg(world: &mut World, body_value: Value) -> Result<Decision, Rejection> {
+        register_with(&mut world.ctx(), "worker-1", &body(body_value), &Fake::default())
+    }
+
+    fn base() -> Value {
+        json!({"id": "worker-1", "machine": "host-a", "harnesses": ["codex"], "projects": ["demo"], "capacity": 2,
+            "version": "0123abcd", "capabilities": ["gpu", 5]})
+    }
+
+    fn with(key: &str, value: Value) -> Value {
+        let mut b = base();
+        b[key] = value;
+        b
+    }
+
+    #[test]
+    fn a_registration_writes_the_worker_and_its_event() {
+        let mut w = World::new();
+        let decision = reg(&mut w, base()).unwrap();
+        assert_eq!(kinds(&decision), ["worker.fields_set", "worker.registered"]);
+        assert!(matches!(&decision.leases[..], [crate::engine::LeaseOp::Seen { worker, .. }] if worker == "worker-1"));
+        let Reply::V1(reply) = &decision.reply else { panic!() };
+        assert_eq!(reply["worker"]["capabilities"], json!(["gpu", "5"]));
+        assert_eq!(reply["worker"]["last_seen"], json!(1_700_000_000.0));
+        assert_eq!(reply["worker"]["registered_at"], "2023-11-14T22:13:20+00:00");
+        assert_eq!(reply["worker"]["version"], "0123abcd");
+        w.commit(&decision);
+        let worker = w.view.worker("worker-1").unwrap();
+        assert_eq!(worker.capacity.get(), Some(&2));
+        assert!(worker.last_seen.is_absent(), "last contact lives in worker_liveness");
+        // A second registration replaces the row: keys v1 would not write again are removed.
+        let mut doc = dict(&worker);
+        doc.insert("update".into(), json!({"status": "ok"}));
+        w.view.put(&crate::lease::typed::<Worker>(&doc));
+        let decision = reg(&mut w, with("version", json!("not-hex"))).unwrap();
+        w.commit(&decision);
+        let worker = w.view.worker("worker-1").unwrap();
+        assert!(worker.update.is_absent());
+        assert!(worker.version.is_null());
+    }
+
+    #[test]
+    fn registration_refuses_with_v1_texts() {
+        let mut w = World::new();
+        w.config = crate::config::Config::from_v1(&json!({"projects": {"demo": {}, "other": {}},
+            "worker_projects": {"worker-1": ["demo"]},
+            "session_history": {"worker_nodes": {"worker-1": "host-a"}}}));
+        let cases = [
+            (
+                with("id", json!("worker-2")),
+                Rejection::Forbidden("Worker credential does not match worker id".into()),
+            ),
+            (with("id", json!("")), Rejection::BadRequest("Invalid worker id".into())),
+            (
+                with("harnesses", json!(["gemini"])),
+                Rejection::BadRequest("Invalid worker harnesses".into()),
+            ),
+            (
+                with("projects", json!(["nope"])),
+                Rejection::BadRequest("Worker advertised an unenrolled project".into()),
+            ),
+            (
+                with("projects", json!(["other"])),
+                Rejection::Forbidden("Worker is not authorized for that project".into()),
+            ),
+            (
+                with("evidence_harnesses", json!(["codex"])),
+                Rejection::BadRequest("Invalid context-only evidence capability".into()),
+            ),
+            (
+                with("private_history_node", json!("host-a")),
+                Rejection::BadRequest("Invalid private history capability".into()),
+            ),
+            (
+                with("local_harness_profiles", json!({"gemini": {}})),
+                Rejection::BadRequest("Invalid local harness profiles".into()),
+            ),
+            (
+                with("local_harness_profiles", json!({"codex": {"model": "bad"}})),
+                Rejection::BadRequest("Invalid codex model".into()),
+            ),
+            (
+                with("publication_scopes", json!({})),
+                Rejection::BadRequest("Invalid publication scopes".into()),
+            ),
+            (
+                with("capacity", json!(9)),
+                Rejection::BadRequest("Invalid worker capacity".into()),
+            ),
+            (
+                with("capacity", json!(true)),
+                Rejection::BadRequest("Invalid worker capacity".into()),
+            ),
+            (
+                with("machine", json!("bad machine")),
+                Rejection::BadRequest("Invalid machine".into()),
+            ),
+        ];
+        for (b, want) in cases {
+            assert_eq!(reg(&mut w, b.clone()), Err(want), "{b}");
+        }
+        let mut b = with("private_history", json!(true));
+        b["private_history_node"] = json!("host-b");
+        assert_eq!(
+            reg(&mut w, b),
+            Err(Rejection::Forbidden(
+                "Private history machine differs from owner enrollment".into()
+            ))
+        );
+        let mut b = with("evidence_answers", json!(true));
+        b["evidence_harnesses"] = json!(["codex"]);
+        assert!(reg(&mut w, b).is_ok());
+    }
+
+    #[test]
+    fn a_revoked_or_narrower_node_refuses_the_projects() {
+        let mut w = World::new();
+        w.view
+            .put(&crate::entities::node::Node::from_v1(&json!({"id": "worker-1", "revoked": true})).unwrap());
+        assert_eq!(
+            reg(&mut w, base()),
+            Err(Rejection::Forbidden(
+                "Node enrollment does not allow these projects".into()
+            ))
+        );
+        w.view
+            .put(&crate::entities::node::Node::from_v1(&json!({"id": "worker-1", "projects": ["other"]})).unwrap());
+        assert!(reg(&mut w, base()).is_err());
+        w.view
+            .put(&crate::entities::node::Node::from_v1(&json!({"id": "worker-1", "projects": ["demo"]})).unwrap());
+        assert!(reg(&mut w, base()).is_ok());
+    }
+
+    #[test]
+    fn a_fresh_registration_reconciles_fenced_attempts() {
+        let mut w = World::new();
+        w.put_step(json!({"id": "job-1", "run_id": "run-1", "status": "blocked", "worker_id": "worker-1", "lease_fenced": true}));
+        w.put_step(
+            json!({"id": "job-2", "run_id": "run-1", "status": "blocked", "worker_id": "worker-1", "lease_fenced": true,
+            "outcome_reconciled": true, "outcome_reconciled_by": "owner"}),
+        );
+        w.put_step(json!({"id": "job-3", "run_id": "run-1", "status": "succeeded", "worker_id": "worker-1", "lease_fenced": true}));
+        w.put_step(
+            json!({"id": "job-4", "run_id": "run-1", "status": "lost", "worker_id": "worker-1", "lease_fenced": true}),
+        );
+        w.put_step(json!({"id": "job-5", "run_id": "run-1", "status": "failed", "worker_id": "worker-2", "lease_fenced": true}));
+        let decision = reg(&mut w, base()).unwrap();
+        w.commit(&decision);
+        let by = |id: &str| w.view.step(id).and_then(|s| s.outcome_reconciled_by.get().cloned());
+        assert_eq!(by("job-1").as_deref(), Some("worker_restart"));
+        assert_eq!(by("job-2").as_deref(), Some("owner"));
+        assert_eq!(by("job-3"), None);
+        assert_eq!(by("job-4").as_deref(), Some("worker_restart"));
+        assert_eq!(by("job-5"), None);
+    }
+
+    #[test]
+    fn publication_scopes_are_validated_as_v1() {
+        let ok = json!([{"repo": "Acme/Demo", "branches": ["main", "main", "release/1"], "policy": "pull_request"}]);
+        assert_eq!(
+            publication_scopes(&ok),
+            Ok(vec![
+                json!({"repo": "acme/demo", "branches": ["main", "release/1"], "policy": "pull_request"})
+            ])
+        );
+        let refused = [
+            (
+                json!([{"repo": "a/b"}]),
+                "Publication scopes accept only repository, branches and policy",
+            ),
+            (
+                json!([{"repo": "a/b.git", "branches": ["m"], "policy": "pull_request"}]),
+                "Invalid publication repository",
+            ),
+            (
+                json!([{"repo": "https://github.com/a/b", "branches": ["m"], "policy": "pull_request"}]),
+                "Invalid publication repository",
+            ),
+            (
+                json!([{"repo": "a", "branches": ["m"], "policy": "pull_request"}]),
+                NOT_A_REPO,
+            ),
+            (
+                json!([{"repo": "a/b", "branches": [], "policy": "pull_request"}]),
+                "Invalid publication scope",
+            ),
+            (
+                json!([{"repo": "a/b", "branches": ["m"], "policy": "direct"}]),
+                "Invalid publication scope",
+            ),
+            (
+                json!([{"repo": "a/b", "branches": ["-x"], "policy": "pull_request"}]),
+                "Invalid target branch",
+            ),
+            (
+                json!([{"repo": "a/b", "branches": ["m"], "policy": "pull_request"},
+                    {"repo": "A/B", "branches": ["m"], "policy": "pull_request"}]),
+                "Invalid publication scope",
+            ),
+        ];
+        for (value, text) in refused {
+            assert_eq!(
+                publication_scopes(&value),
+                Err(Rejection::BadRequest(text.into())),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            normalize_repo("https://github.com/acme/demo.git"),
+            Ok("acme/demo".into())
+        );
+        assert_eq!(normalize_repo("git@github.com:acme/demo"), Ok("acme/demo".into()));
+        assert_eq!(normalize_repo("github.com/acme/demo/"), Ok("acme/demo".into()));
+        assert_eq!(
+            normalize_repo("https://user@github.com/acme/demo"),
+            Err(Rejection::BadRequest(
+                "Use a credential-free github.com repository URL".into()
+            ))
+        );
+        for name in ["a..b", "a/.b", "x.lock", "a b", "@", "a@{b"] {
+            assert!(branch_name(&json!(name)).is_err(), "{name}");
+        }
+        assert!(is_node(&json!("host-a_1")) && !is_node(&json!("Host")));
+    }
+
+    #[test]
+    fn repository_urls_are_refused_with_v1_texts() {
+        // Captured from v1 `projects.normalize_repo` (urlsplit's port and IPv6 rules).
+        let refused = |text: &str| Err(Rejection::BadRequest(text.to_string()));
+        for (input, expected) in [
+            ("https://github.com:99999/a/b", refused("Port out of range 0-65535")),
+            (
+                "https://[::1]/a/b",
+                refused("Use a credential-free github.com repository URL"),
+            ),
+            ("https://:@github.com/a/b", Ok("a/b".to_string())),
+            ("https://github.com:0000/a/b", Ok("a/b".to_string())),
+            ("https://[github.com/a/b", refused("Invalid IPv6 URL")),
+            ("https://gith]ub.com/a/b", refused("Invalid IPv6 URL")),
+            (
+                "https://github.com:443/a/b",
+                refused("Use a credential-free github.com repository URL"),
+            ),
+            (
+                concat!("https://github.com", ":12a/a/b"),
+                refused("Port could not be cast to integer value as '12a'"),
+            ),
+            ("https://github.com:/a/b", Ok("a/b".to_string())),
+            ("https://[::1:/a/b", refused("Invalid IPv6 URL")),
+        ] {
+            assert_eq!(normalize_repo(input), expected, "{input}");
+        }
+    }
 }
