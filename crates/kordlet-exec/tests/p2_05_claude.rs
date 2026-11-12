@@ -19,7 +19,7 @@ use kordlet_exec::events::{EntryKind, ExecEvent, TranscriptState, transcript_ent
 use kordlet_exec::probe::{Env, ProbeRunner};
 use kordlet_exec::registry::ExecutorConfig;
 use kordlet_exec::steer::SteerMode;
-use kordlet_proc::EnvSpec;
+
 use kordlet_proc::run::{
     BoundedCommand, CancelToken, OutputSink, RunError, RunResult, Runner, Scripted, ScriptedRunner,
 };
@@ -460,7 +460,7 @@ cat >/dev/null
         os: std::env::consts::OS,
     };
     opts.remote_control = false;
-    opts.child_env = EnvSpec::InheritStripped;
+    opts.child_env = kordlet_proc::EnvSpec::InheritStripped;
     let mut exec = ClaudeCli::new(opts);
     let mut stream = exec.events();
     let handle = exec
