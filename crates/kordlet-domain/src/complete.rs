@@ -219,7 +219,7 @@ fn validate(
     work.with(|c| seams.check_evidence(c.view, c.config, step, &result, c.now))?;
     work.with(|c| seams.validate_git(c.view, c.config, step, &result))?;
     if error == "publication_pending" || data.contains_key("publication_pending") {
-        work.with(|c| seams.publication_validate(c.view, c.config, run, step, &result))
+        work.with(|c| seams.publication_validate(c.view, c.config, run, step, &result, c.now))
             .map_err(Invalid::of)?;
         chain.publication_pending = true;
     }

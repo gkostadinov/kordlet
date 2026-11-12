@@ -52,7 +52,7 @@ pub fn validate_destination_with(
     now: TsUs,
     seams: &Seams,
 ) -> Result<Value, Rejection> {
-    let expected = (seams.authority)(view, config, run, step, true, false)?;
+    let expected = (seams.authority)(view, config, run, step, true, false, now)?;
     let project = effective_project(view, config, run.project())?.to_v1();
     check_receipt(&expected, &project, &step.to_v1(), &Value::Object(result.clone()), now)
 }
@@ -484,6 +484,7 @@ fn checkpoint(
     config: &Config,
     run_id: &str,
     body: &Map<String, Value>,
+    now: TsUs,
     seams: &Seams,
 ) -> Result<(Value, Value, Value), Rejection> {
     let run = view.run(run_id).ok_or(Rejection::NotFound)?.to_v1();
@@ -509,7 +510,7 @@ fn checkpoint(
     let typed_job = view
         .step(gs(&job, "id").unwrap_or_default())
         .ok_or(Rejection::NotFound)?;
-    let expected = (seams.authority)(view, config, &typed_run, &typed_job, false, false)?;
+    let expected = (seams.authority)(view, config, &typed_run, &typed_job, false, false, now)?;
     Ok((run, job, expected))
 }
 
@@ -531,21 +532,23 @@ pub fn update_reads(
     config: &Config,
     run_id: &str,
     body: &Map<String, Value>,
+    now: TsUs,
 ) -> Result<Value, Rejection> {
-    update_reads_with(view, config, run_id, body, &SEAMS)
+    update_reads_with(view, config, run_id, body, now, &SEAMS)
 }
 
-/// [`update_reads`] with the given seams.
+/// [`update_reads`] with the given seams. `now` is the controller clock the publication authority reads.
 pub fn update_reads_with(
     view: &dyn View,
     config: &Config,
     run_id: &str,
     body: &Map<String, Value>,
+    now: TsUs,
     seams: &Seams,
 ) -> Result<Value, Rejection> {
     identifier(run_id, "run id")?;
     owner_body(body)?;
-    let (run, job, expected) = checkpoint(view, config, run_id, body, seams)?;
+    let (run, job, expected) = checkpoint(view, config, run_id, body, now, seams)?;
     let target = gs(&expected, "target_branch").unwrap_or_default();
     let source = format!("codex/kordlet/{run_id}");
     let owner = gs(&expected, "repo")
@@ -595,7 +598,7 @@ pub fn start_update_with(
         .remove("github")
         .ok_or_else(|| value_error("Bringing a task up to date needs the destination read first"))?;
     owner_body(&owner)?;
-    let (run, job, expected) = checkpoint(ctx.view, ctx.config, run_id, &owner, seams)?;
+    let (run, job, expected) = checkpoint(ctx.view, ctx.config, run_id, &owner, ctx.now, seams)?;
     let first = g(&observed, "checkpoint");
     if g(first, "job_id") != g(&job, "id")
         || !py_eq(g(first, "attempt"), g(&job, "attempt"))
@@ -983,7 +986,7 @@ mod tests {
     }
 
     fn reads(world: &World, body: Value) -> Result<Value, Rejection> {
-        update_reads_with(&world.view, &world.config, "run-root", &obj(body), &FAKE)
+        update_reads_with(&world.view, &world.config, "run-root", &obj(body), world.now, &FAKE)
     }
 
     #[test]
@@ -1009,9 +1012,16 @@ mod tests {
             reads(&world, json!({"job_id": "job-other"})),
             Err(Rejection::Conflict(_))
         ));
-        assert!(update_reads_with(&world.view, &world.config, "../x", &obj(json!({})), &FAKE).is_err());
+        assert!(update_reads_with(&world.view, &world.config, "../x", &obj(json!({})), world.now, &FAKE).is_err());
         assert_eq!(
-            update_reads_with(&world.view, &world.config, "run-gone", &obj(json!({})), &FAKE),
+            update_reads_with(
+                &world.view,
+                &world.config,
+                "run-gone",
+                &obj(json!({})),
+                world.now,
+                &FAKE
+            ),
             Err(Rejection::NotFound)
         );
         world.put(

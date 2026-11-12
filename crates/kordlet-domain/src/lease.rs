@@ -1112,7 +1112,9 @@ pub trait Seams {
             .map(|change| change.events)
             .unwrap_or_default()
     }
-    /// P1-07 `publication::authority::authority`.
+    /// P1-07 `publication::authority::authority_at`: v1 `_publication_authority`, whose publisher freshness reads
+    /// the controller clock `now`.
+    #[allow(clippy::too_many_arguments)]
     fn publication_authority(
         &self,
         view: &dyn View,
@@ -1120,10 +1122,12 @@ pub trait Seams {
         run: &Run,
         step: &Step,
         require_available: bool,
+        now: TsUs,
     ) -> Result<Value, Rejection> {
-        crate::publication::authority::authority(view, config, run, step, require_available, false)
+        crate::publication::authority::authority_at(view, config, run, step, require_available, false, now)
     }
-    /// P1-07 `publication::validate::validate`.
+    /// P1-07 `publication::validate::validate_at`: v1 `_publication_validate` at the controller clock `now`.
+    #[allow(clippy::too_many_arguments)]
     fn publication_validate(
         &self,
         view: &dyn View,
@@ -1131,8 +1135,9 @@ pub trait Seams {
         run: &Run,
         step: &Step,
         result: &Map<String, Value>,
+        now: TsUs,
     ) -> Result<Value, Rejection> {
-        crate::publication::validate::validate(view, config, run, step, result, false)
+        crate::publication::validate::validate_at(view, config, run, step, result, false, now)
     }
     /// P1-07 `publication::pending::wait`.
     fn publication_wait(&self, ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Decision, Rejection> {
@@ -2283,6 +2288,7 @@ pub(crate) mod testing {
             _: &Run,
             _: &Step,
             available: bool,
+            _: TsUs,
         ) -> Result<Value, Rejection> {
             self.log(&format!("authority:{available}"));
             if self.authority_refuses {
@@ -2298,6 +2304,7 @@ pub(crate) mod testing {
             _: &Run,
             _: &Step,
             _: &Map<String, Value>,
+            _: TsUs,
         ) -> Result<Value, Rejection> {
             self.log("publication_validate");
             Ok(Value::Null)

@@ -58,8 +58,8 @@ pub type AdvanceFn = fn(&mut Ctx<'_>, &Run, &Step) -> Vec<NewEvent>;
 pub type ValidatePlanFn = fn(&Map<String, Value>, &[String]) -> Result<Vec<Map<String, Value>>, Rejection>;
 /// `plan::structured`.
 pub type StructuredFn = fn(&Map<String, Value>) -> Result<Map<String, Value>, Rejection>;
-/// `publication::authority::authority`.
-pub type AuthorityFn = fn(&dyn View, &Config, &Run, &Step, bool, bool) -> Result<Value, Rejection>;
+/// `publication::authority::authority_at`.
+pub type AuthorityFn = fn(&dyn View, &Config, &Run, &Step, bool, bool, TsUs) -> Result<Value, Rejection>;
 /// `operator::retry_advice`.
 pub type RetryAdviceFn = fn(&dyn View, &Config, &Run, Option<&Step>, TsUs) -> Value;
 
@@ -80,7 +80,7 @@ pub const SEAMS: Seams = Seams {
     advance: crate::pipeline::advance,
     validate_plan: crate::plan::validate_plan,
     structured: crate::plan::structured,
-    authority: crate::publication::authority::authority,
+    authority: crate::publication::authority::authority_at,
     retry_advice: crate::operator::retry_advice,
 };
 
@@ -1384,7 +1384,7 @@ pub fn validate_controller(
     now: TsUs,
     seams: &Seams,
 ) -> Result<Value, Rejection> {
-    let expected = (seams.authority)(view, config, run, step, true, false)?;
+    let expected = (seams.authority)(view, config, run, step, true, false, now)?;
     let result = Value::Object(result.clone());
     let data = g(&result, "data");
     let step_doc = step.to_v1();
@@ -2694,7 +2694,15 @@ pub(crate) mod testing {
     }
 
     /// The publication authority of the fixture: a merge step of a run that is not cancelled.
-    fn fake_authority(_: &dyn View, _: &Config, run: &Run, step: &Step, _: bool, _: bool) -> Result<Value, Rejection> {
+    fn fake_authority(
+        _: &dyn View,
+        _: &Config,
+        run: &Run,
+        step: &Step,
+        _: bool,
+        _: bool,
+        _: TsUs,
+    ) -> Result<Value, Rejection> {
         let doc = run.to_v1();
         let job = step.to_v1();
         if step.stage() != "merge" || gs(&doc, "status") == Some("cancelled") || step.run_id() != run.id() {
