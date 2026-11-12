@@ -207,15 +207,7 @@ pub(crate) fn command(cmd: &BoundedCommand, detached: bool) -> io::Result<Comman
 /// the variant is called). This match is deliberately not exhaustive, so P2-04 can change the enum without editing
 /// this file; it then replaces this body with one call to its `build_env`.
 fn apply_env(spec: &crate::env::EnvSpec, command: &mut Command) {
-    #[allow(irrefutable_let_patterns, unreachable_patterns)]
-    if let crate::env::EnvSpec::Allowlist(names) = spec {
-        command.env_clear();
-        for name in names {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-    }
+    crate::env::apply(spec, command);
 }
 
 /// Where the process table comes from; injectable so a test can make it unreadable.
