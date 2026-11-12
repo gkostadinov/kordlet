@@ -1,0 +1,98 @@
+name = "a-global-alternative-cannot-relax-missing-pinned-node-requirements"
+area = "scheduler"
+description = """
+Steps that require a worker, a machine, a capability or a stage worker that nobody offers are not given to another
+machine just because it is online. They stay queued with their harness unchanged."""
+guarantees = [5, 8]
+covers = ["tests/test_scheduler_fallback.py::test_global_alternative_cannot_relax_missing_pinned_node_requirements"]
+
+[fixture.projects.demo]
+authorization = "Local scheduler fixture only"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "claude"
+max_parallel = 2
+stage_workers = { plan = "missing" }
+
+[[fixture.workers]]
+id = "elsewhere"
+machine = "other-host"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Constrained by worker", idempotency_key = "constrained-worker", brain_harness = "codex", external_plan = { summary = "Plan", tasks = [{ id = "work", title = "Work", prompt = "Implement it", harness = "claude", depends_on = [], requirements = { worker_id = "missing" } }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run_worker = "/id" }
+
+[[step]]
+as = "worker:elsewhere"
+path = "/api/v1/workers/elsewhere/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run_worker}"
+expect = [
+  { pointer = "/jobs/[stage=implement]/0/harness", equals = "claude" },
+  { pointer = "/jobs/[stage=implement]/0/status", equals = "queued" },
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Constrained by machine", idempotency_key = "constrained-machine", brain_harness = "codex", external_plan = { summary = "Plan", tasks = [{ id = "work", title = "Work", prompt = "Implement it", harness = "claude", depends_on = [], requirements = { machines = ["missing-host"] } }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run_machine = "/id" }
+
+[[step]]
+as = "worker:elsewhere"
+path = "/api/v1/workers/elsewhere/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run_machine}"
+expect = [
+  { pointer = "/jobs/[stage=implement]/0/harness", equals = "claude" },
+  { pointer = "/jobs/[stage=implement]/0/status", equals = "queued" },
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Constrained by capability", idempotency_key = "constrained-capability", brain_harness = "codex", external_plan = { summary = "Plan", tasks = [{ id = "work", title = "Work", prompt = "Implement it", harness = "claude", depends_on = [], requirements = { capabilities = ["gpu"] } }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run_capability = "/id" }
+
+[[step]]
+as = "worker:elsewhere"
+path = "/api/v1/workers/elsewhere/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run_capability}"
+expect = [
+  { pointer = "/jobs/[stage=implement]/0/harness", equals = "claude" },
+  { pointer = "/jobs/[stage=implement]/0/status", equals = "queued" },
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Planner pinned to a missing worker", idempotency_key = "stage-pinned" }
+save = { run_stage = "/id" }
+
+[[step]]
+as = "worker:elsewhere"
+path = "/api/v1/workers/elsewhere/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run_stage}"
+expect = [{ pointer = "/jobs/0/harness", equals = "claude" }, { pointer = "/jobs/0/status", equals = "queued" }]
+
+[[expect]]
+get = "/api/v1/runs/${run_stage}"
+pointer = "/jobs/0/attempt"
+equals = 0

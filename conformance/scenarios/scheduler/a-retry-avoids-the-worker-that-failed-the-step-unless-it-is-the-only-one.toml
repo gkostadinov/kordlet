@@ -1,0 +1,91 @@
+name = "a-retry-avoids-the-worker-that-failed-the-step-unless-it-is-the-only-one"
+area = "scheduler"
+description = """
+After a step fails on a worker, the retry is offered to the other workers first. The failing worker is offered it
+again only when no other worker can take it."""
+guarantees = [1, 5]
+covers = ["swarmhub/controller.py::_eligible"]
+
+[fixture.projects.demo]
+authorization = "Local scheduler fixture only"
+allowed_harnesses = ["codex"]
+max_attempts = 2
+max_parallel = 2
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "First idea", idempotency_key = "first" }
+save = { run1 = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Planner unavailable" } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/claim"
+body = {}
+save = { retry = "/job/id", retry_token = "/job/lease_token" }
+expect = [{ pointer = "/job/attempt", equals = 2 }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run1}"
+expect = [{ pointer = "/jobs/0/failed_workers", equals = ["a"] }]
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/complete"
+body = { job_id = "${retry}", lease_token = "${retry_token}", result = { ok = false, summary = "Planner unavailable" } }
+
+[[step]]
+advance_clock = "60s"
+keep_fresh = ["a"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Second idea", idempotency_key = "second" }
+save = { run2 = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job2 = "/job/id", token2 = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job2}", lease_token = "${token2}", result = { ok = false, summary = "Planner unavailable" } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/attempt", equals = 2 }, { pointer = "/job/run_id", equals = "${run2}" }]

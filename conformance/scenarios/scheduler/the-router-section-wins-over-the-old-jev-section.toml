@@ -1,0 +1,55 @@
+name = "the-router-section-wins-over-the-old-jev-section"
+area = "scheduler"
+description = """
+When a controller has both a `router` section and an older `jev` section, only the `router` section is used: the
+model it names is the one asked for."""
+guarantees = [8]
+covers = ["tests/test_routing.py::test_factory_accepts_old_jev_settings_and_prefers_router"]
+
+[fixture.controller]
+router = { enabled = true, endpoint = "${router_url}", name = "fixture-router", timeout_s = 1, model = "english" }
+jev = { model = "jev-1.13.0" }
+
+[fixture.projects.demo]
+authorization = "Local routing fixture only"
+allowed_harnesses = ["codex"]
+max_parallel = 4
+
+[[fixture.workers]]
+id = "alpha"
+harnesses = ["codex"]
+projects = ["demo"]
+capacity = 4
+
+[[fixture.workers]]
+id = "beta"
+harnesses = ["codex"]
+projects = ["demo"]
+capacity = 4
+
+[[router_script]]
+answer = "choice"
+choice = 1
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Change", idempotency_key = "run", external_plan = { summary = "Change", tasks = [{ id = "code", title = "Code", prompt = "Implement", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/requested_model"
+equals = "english"

@@ -1,0 +1,237 @@
+name = "each-failed-source-gets-three-owner-repairs-and-no-more"
+area = "pipeline"
+description = """
+Owner repairs of one task are limited to three, however the repaired source fails afterwards. The fourth request is
+refused and names the limit; each earlier request moved the task one cycle on."""
+guarantees = [5, 8]
+covers = ["tests/test_operator_repair.py::test_bad_body_old_cycle_unstarted_failure_and_cycle_budgets_are_rejected"]
+
+[fixture.projects.demo]
+authorization = "Repair only this isolated fixture"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+repair_harness = "claude"
+review_harness = "codex"
+max_repairs = 0
+github_repo = "owner/repo"
+source_sync = { remote = "origin", branches = ["main", "preview"], default_branch = "main" }
+test_commands = [["@python", "-m", "unittest"]]
+completion_action = "verify"
+merge_policy = "never"
+
+[[fixture.workers]]
+id = "alpha"
+harnesses = ["codex", "claude"]
+projects = ["demo"]
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:create", "runs:read", "runs:message", "nodes:manage", "cards:merge", "runs:deploy"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement the original human feature", idempotency_key = "original", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement the feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { impl = "/job/id", impl_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/cycle", equals = 0 }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/artifacts"
+body = { job_id = "${impl}", lease_token = "${impl_token}", name = "changes.bundle", data = "aW1wbGVtZW50YXRpb24gY2hlY2twb2ludCAw" }
+save = { impl_bundle_id = "/id", impl_bundle_sha = "/sha256" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${impl}", lease_token = "${impl_token}", result = { ok = true, summary = "Original implementation", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${impl_bundle_id}", sha256 = "${impl_bundle_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { test = "/job/id", test_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }, { pointer = "/job/cycle", equals = 0 }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/artifacts"
+body = { job_id = "${test}", lease_token = "${test_token}", name = "tested.bundle", data = "ZXhhY3QgY2hlY2twb2ludCBieXRlcyAw" }
+save = { test_bundle_id = "/id", test_bundle_sha = "/sha256" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${test}", lease_token = "${test_token}", result = { ok = true, summary = "Recorded test receipt", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${test_bundle_id}", sha256 = "${test_bundle_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }, commands = [{ argv = ["@python", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { review = "/job/id", review_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }, { pointer = "/job/cycle", equals = 0 }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${review}", lease_token = "${review_token}", result = { ok = true, summary = "{\"approved\": false, \"summary\": \"The design system and narrow-screen layout are wrong\"}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/status", equals = "failed" }]
+
+[[step]]
+path = "/api/v1/runs/${run}/repair"
+body = { job_id = "${review}", idempotency_key = "repair-1" }
+expect = [{ pointer = "/new_cycle", equals = 1 }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { impl1 = "/job/id", impl1_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/cycle", equals = 1 }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${impl1}", lease_token = "${impl1_token}", result = { ok = true, summary = "Repair 1", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { test1 = "/job/id", test1_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${test1}", lease_token = "${test1_token}", result = { ok = true, summary = "Tests pass", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["@python", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { review1 = "/job/id", review1_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${review1}", lease_token = "${review1_token}", result = { ok = true, summary = "{\"approved\": false, \"summary\": \"The design system and narrow-screen layout are wrong\"}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/status", equals = "failed" }]
+
+[[step]]
+path = "/api/v1/runs/${run}/repair"
+body = { job_id = "${review1}", idempotency_key = "repair-2" }
+expect = [{ pointer = "/new_cycle", equals = 2 }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { impl2 = "/job/id", impl2_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/cycle", equals = 2 }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${impl2}", lease_token = "${impl2_token}", result = { ok = true, summary = "Repair 2", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { test2 = "/job/id", test2_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${test2}", lease_token = "${test2_token}", result = { ok = true, summary = "Tests pass", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["@python", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { review2 = "/job/id", review2_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${review2}", lease_token = "${review2_token}", result = { ok = true, summary = "{\"approved\": false, \"summary\": \"The design system and narrow-screen layout are wrong\"}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/status", equals = "failed" }]
+
+[[step]]
+path = "/api/v1/runs/${run}/repair"
+body = { job_id = "${review2}", idempotency_key = "repair-3" }
+expect = [{ pointer = "/new_cycle", equals = 3 }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { impl3 = "/job/id", impl3_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/cycle", equals = 3 }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${impl3}", lease_token = "${impl3_token}", result = { ok = true, summary = "Repair 3", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { test3 = "/job/id", test3_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${test3}", lease_token = "${test3_token}", result = { ok = true, summary = "Tests pass", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["@python", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { review3 = "/job/id", review3_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${review3}", lease_token = "${review3_token}", result = { ok = true, summary = "{\"approved\": false, \"summary\": \"The design system and narrow-screen layout are wrong\"}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/status", equals = "failed" }]
+
+[[step]]
+path = "/api/v1/runs/${run}/repair"
+body = { job_id = "${review3}", idempotency_key = "repair-4" }
+status = 409
+expect = [{ pointer = "/error", contains = "three" }]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/cycle"
+equals = 3

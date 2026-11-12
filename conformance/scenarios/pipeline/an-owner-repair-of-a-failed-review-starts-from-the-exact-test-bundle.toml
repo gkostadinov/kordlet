@@ -1,0 +1,142 @@
+name = "an-owner-repair-of-a-failed-review-starts-from-the-exact-test-bundle"
+area = "pipeline"
+description = """
+An owner repair of a rejected review queues one new implementation step in the next cycle. It starts from the exact
+bundle the successful test step stored, runs on the project's repair harness, keeps the original request and source, and
+leaves every earlier step as it was. Its prompt tells the agent to follow the repository rules, not to weaken checks and
+not to merge, push or deploy."""
+guarantees = [3, 5]
+covers = ["tests/test_operator_repair.py::test_review_repair_uses_exact_test_bundle_and_preserves_old_rows_and_branch_context"]
+
+[fixture.projects.demo]
+authorization = "Repair only this isolated fixture"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+repair_harness = "claude"
+review_harness = "codex"
+max_repairs = 0
+github_repo = "owner/repo"
+source_sync = { remote = "origin", branches = ["main", "preview"], default_branch = "main" }
+test_commands = [["@python", "-m", "unittest"]]
+completion_action = "verify"
+merge_policy = "never"
+
+[[fixture.workers]]
+id = "alpha"
+harnesses = ["codex", "claude"]
+projects = ["demo"]
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:create", "runs:read", "runs:message", "nodes:manage", "cards:merge", "runs:deploy"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement the original human feature", idempotency_key = "original", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement the feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { impl = "/job/id", impl_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/cycle", equals = 0 }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/artifacts"
+body = { job_id = "${impl}", lease_token = "${impl_token}", name = "changes.bundle", data = "aW1wbGVtZW50YXRpb24gY2hlY2twb2ludCAw" }
+save = { impl_bundle_id = "/id", impl_bundle_sha = "/sha256" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${impl}", lease_token = "${impl_token}", result = { ok = true, summary = "Original implementation", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${impl_bundle_id}", sha256 = "${impl_bundle_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { test = "/job/id", test_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }, { pointer = "/job/cycle", equals = 0 }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/artifacts"
+body = { job_id = "${test}", lease_token = "${test_token}", name = "tested.bundle", data = "ZXhhY3QgY2hlY2twb2ludCBieXRlcyAw" }
+save = { test_bundle_id = "/id", test_bundle_sha = "/sha256" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${test}", lease_token = "${test_token}", result = { ok = true, summary = "Recorded test receipt", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${test_bundle_id}", sha256 = "${test_bundle_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }, commands = [{ argv = ["@python", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { review = "/job/id", review_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }, { pointer = "/job/cycle", equals = 0 }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${review}", lease_token = "${review_token}", result = { ok = true, summary = "{\"approved\": false, \"summary\": \"The design system and narrow-screen layout are wrong\"}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/status", equals = "failed" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+save = { base = "/base_commit", idea = "/idea" }
+
+[[step]]
+id = "repaired"
+path = "/api/v1/runs/${run}/repair"
+body = { job_id = "${review}", idempotency_key = "repair", instructions = "Follow DESIGN_SYSTEM and fix the portable UI guard" }
+save = { repair_job = "/job_id" }
+expect = [
+  { pointer = "/new_cycle", equals = 1 },
+  { pointer = "/job/stage", equals = "implement" },
+  { pointer = "/job/harness", equals = "claude" },
+  { pointer = "/job/attempt", equals = 0 },
+  { pointer = "/job/depends_on", equals = [] },
+  { pointer = "/job/operator_repair", equals = true },
+  { pointer = "/job/repair_checkpoint_job_id", equals = "${test}" },
+  { pointer = "/job/repair_bundle", equals = { id = "${test_bundle_id}", sha256 = "${test_bundle_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/base_commit", equals = "${base}" },
+  { pointer = "/idea", equals = "${idea}" },
+  { pointer = "/cycle", equals = 1 },
+  { pointer = "/jobs/[id=${impl}]/0/status", equals = "succeeded" },
+  { pointer = "/jobs/[id=${test}]/0/status", equals = "succeeded" },
+  { pointer = "/jobs/[id=${review}]/0/status", equals = "failed" },
+  { pointer = "/jobs/[id=${review}]/0/attempt", equals = 1 },
+]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { fixed = "/job/id", fixed_token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/id", equals = "${repair_job}" },
+  { pointer = "/job/cycle", equals = 1 },
+  { pointer = "/job/workspace/bundles", equals = [{ id = "${test_bundle_id}", sha256 = "${test_bundle_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }] },
+  { pointer = "/job/prompt", contains = "Implement the original human feature" },
+  { pointer = "/job/prompt", contains = "Follow DESIGN_SYSTEM and fix the portable UI guard" },
+  { pointer = "/job/prompt", contains = "DESIGN_SYSTEM.md" },
+  { pointer = "/job/prompt", contains = "AGENTS.md" },
+  { pointer = "/job/prompt", contains = "Do not weaken" },
+  { pointer = "/job/prompt", contains = "merge, push, deploy" },
+  { pointer = "/job/prompt", contains = "The design system and narrow-screen layout are wrong" },
+]

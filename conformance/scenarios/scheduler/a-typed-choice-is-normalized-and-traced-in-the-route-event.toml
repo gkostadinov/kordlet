@@ -1,0 +1,122 @@
+name = "a-typed-choice-is-normalized-and-traced-in-the-route-event"
+area = "scheduler"
+description = """
+A confident typed choice is followed, and the route event keeps a bounded trace of it: the raw confidence the router
+reported, a confidence computed from the answer's own distribution, the model asked for and the model that answered,
+the distribution over the candidates and which worker each candidate stood for."""
+guarantees = [8]
+covers = ["tests/test_routing.py::test_laya_native_confidence_is_normalized_and_traced"]
+
+[fixture.controller]
+router = { enabled = true, endpoint = "${router_url}", name = "fixture-router", timeout_s = 1 }
+
+[fixture.projects.demo]
+authorization = "Local routing fixture only"
+allowed_harnesses = ["codex"]
+max_parallel = 4
+
+[[fixture.workers]]
+id = "alpha"
+harnesses = ["codex"]
+projects = ["demo"]
+capacity = 4
+
+[[fixture.workers]]
+id = "beta"
+harnesses = ["codex"]
+projects = ["demo"]
+capacity = 4
+
+[[router_script]]
+answer = "choice"
+choice = 1
+probability = 0.9
+model = "router-fixture-2"
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Change", idempotency_key = "run", external_plan = { summary = "Change", tasks = [{ id = "code", title = "Code", prompt = "Implement", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/worker_id"
+equals = "beta"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/raw_confidence"
+gte = 0.8999
+lte = 0.9001
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/confidence"
+gte = 0.7999
+lte = 0.8001
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/max_probability"
+gte = 0.8999
+lte = 0.9001
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/returned_model"
+equals = "router-fixture-2"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/requested_model"
+equals = "jev-1.14.0"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/backend"
+equals = "fixture-router"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/confidence_metric"
+equals = "jev_choice_concentration"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/distribution/w000"
+gte = 0.0999
+lte = 0.1001
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/distribution/w001"
+gte = 0.8999
+lte = 0.9001
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/candidates/w000/worker_id"
+equals = "alpha"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/candidates/w001/worker_id"
+equals = "beta"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/latency_ms"
+gte = 0

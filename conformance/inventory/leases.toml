@@ -1,0 +1,8 @@
+# The v1 tests that the `leases` scenarios draw from, and what became of each.
+# A test either names the scenarios of this area that cover its behaviour, or the reason none does.
+
+area = "leases"
+
+[[test]]
+test = "tests/test_failover.py::test_failover_retains_a_viable_harness_on_a_single_harness_fleet"
+scenarios = ["single-harness-fleet-keeps-its-harness-on-failover"]

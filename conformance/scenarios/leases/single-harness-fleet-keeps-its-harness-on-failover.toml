@@ -1,0 +1,57 @@
+name = "single-harness-fleet-keeps-its-harness-on-failover"
+area = "leases"
+description = """
+A step that failed on one machine of a fleet that offers only one harness is retried on another machine with
+that same harness. The failover never invents a harness the fleet lacks: the second attempt keeps the requested one
+and counts as attempt 2."""
+guarantees = [1]
+covers = ["tests/test_failover.py::test_failover_retains_a_viable_harness_on_a_single_harness_fleet"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+allowed_harnesses = ["codex", "claude"]
+max_attempts = 2
+max_parallel = 2
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement feature", idempotency_key = "request" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }, { pointer = "/job/harness", equals = "codex" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Worker unavailable" } }
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/claim"
+body = {}
+save = { retry = "/job/id", retry_token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/harness", equals = "codex" },
+  { pointer = "/job/attempt", equals = 2 },
+  { pointer = "/job/id", equals = "${job}" },
+]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "planning"

@@ -1,0 +1,55 @@
+name = "disabled-routing-picks-the-same-worker-whatever-order-they-registered-in"
+area = "scheduler"
+description = """
+With routing switched off the controller never calls the router. It picks the worker that sorts first, so the
+result does not depend on registration order, and it records that routing was disabled."""
+guarantees = [8]
+covers = ["tests/test_routing.py::test_disabled_routing_is_stable_and_does_not_read_credentials"]
+
+[fixture.controller]
+router = { enabled = false, name = "fixture-router", key_file = "${workdir}/no-such-router.key" }
+
+[fixture.projects.demo]
+authorization = "Local routing fixture only"
+allowed_harnesses = ["codex"]
+max_parallel = 4
+
+[[fixture.workers]]
+id = "beta"
+harnesses = ["codex"]
+projects = ["demo"]
+capacity = 4
+
+[[fixture.workers]]
+id = "alpha"
+harnesses = ["codex"]
+projects = ["demo"]
+capacity = 4
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Change", idempotency_key = "run", external_plan = { summary = "Change", tasks = [{ id = "code", title = "Code", prompt = "Implement", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/reason"
+equals = "fixture-router_disabled"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/worker_id"
+equals = "alpha"

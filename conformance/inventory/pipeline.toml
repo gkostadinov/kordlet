@@ -1,0 +1,44 @@
+# The v1 tests that the `pipeline` scenarios draw from, and what became of each.
+# A test either names the scenarios of this area that cover its behaviour, or the reason none does.
+
+area = "pipeline"
+
+[[test]]
+test = "tests/test_controller.py::test_plan_preserves_required_machine_through_dispatch"
+scenarios = ["a-plan-keeps-a-required-machine-through-dispatch"]
+
+[[test]]
+test = "tests/test_controller.py::test_trusted_stage_policy_pins_tests_to_enrolled_machine"
+scenarios = ["a-trusted-stage-policy-pins-the-tests-to-the-enrolled-machine"]
+
+[[test]]
+test = "tests/test_operator_repair.py::test_review_repair_uses_exact_test_bundle_and_preserves_old_rows_and_branch_context"
+scenarios = ["an-owner-repair-of-a-failed-review-starts-from-the-exact-test-bundle"]
+
+[[test]]
+test = "tests/test_operator_repair.py::test_repair_receipt_is_idempotent_after_restart_and_cannot_change_instructions"
+scenarios = ["an-owner-repair-receipt-is-idempotent-across-a-restart-and-cannot-change-its-instructions"]
+
+[[test]]
+test = "tests/test_operator_repair.py::test_bad_body_old_cycle_unstarted_failure_and_cycle_budgets_are_rejected"
+scenarios = ["an-owner-repair-request-must-be-well-formed-and-name-a-real-failed-step", "each-failed-source-gets-three-owner-repairs-and-no-more"]
+
+[[test]]
+test = "tests/test_operator_repair.py::test_active_workflow_publication_and_missing_checkpoint_are_rejected"
+scenarios = ["an-owner-repair-waits-for-active-work-and-never-touches-an-open-question"]
+
+[[test]]
+test = "tests/test_operator_repair.py::test_checkpoint_checksum_failure_is_rejected_without_mutating_workflow"
+dropped = "Needs the stored bundle file to be altered on the controller's disk after upload; a black-box scenario has no way to change a stored artifact."
+
+[[test]]
+test = "tests/test_operator_repair.py::test_readonly_question_is_not_cancelled_or_rewritten"
+scenarios = ["an-owner-repair-waits-for-active-work-and-never-touches-an-open-question"]
+
+[[test]]
+test = "tests/test_operator_repair.py::test_owner_http_authorization_rejects_worker_and_broad_brain"
+scenarios = ["only-the-owner-can-request-a-repair"]
+
+[[test]]
+test = "tests/test_operator_repair.py::test_new_implementation_runs_trusted_tests_then_independent_review"
+scenarios = ["a-repaired-implementation-runs-the-trusted-tests-and-an-independent-review-again"]

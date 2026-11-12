@@ -1,0 +1,61 @@
+name = "stale-disabled-and-wrong-project-workers-do-not-block-the-fallback"
+area = "scheduler"
+description = """
+Workers that are offline, switched off by the owner or enrolled for another project do not count as offering a
+harness. A fleet whose only Claude machines are such workers lets a Claude step fall back to the online Codex machine."""
+guarantees = [5]
+covers = ["tests/test_scheduler_fallback.py::test_stale_disabled_and_wrong_project_harnesses_do_not_block_fallback"]
+
+[fixture.projects.demo]
+authorization = "Local scheduler fixture only"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "claude"
+max_parallel = 2
+
+[fixture.projects.other]
+authorization = "Unrelated project"
+
+[[fixture.workers]]
+id = "codex-node"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "stale"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "disabled"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "other-project"
+harnesses = ["claude"]
+projects = ["other"]
+
+[[step]]
+path = "/api/v1/nodes/disabled"
+body = { enabled = false }
+
+[[step]]
+advance_clock = "60s"
+keep_fresh = ["codex-node"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement approved behavior", idempotency_key = "request" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:codex-node"
+path = "/api/v1/workers/codex-node/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/harness", equals = "codex" }, { pointer = "/job/requested_harness", equals = "claude" }]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=job.harness_fallback]"
+len = 1

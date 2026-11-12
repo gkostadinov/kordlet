@@ -1,0 +1,54 @@
+name = "a-router-key-file-that-others-can-read-is-refused"
+area = "scheduler"
+description = """
+A router key file that is readable by other users is never used: the router call is abandoned, the step goes to
+the worker that sorts first even though the router would have chosen the other one, and the recorded reason says the
+router was unavailable. This scenario needs a POSIX file system, where the file mode is checked."""
+guarantees = [6, 8]
+covers = ["tests/test_routing.py::test_private_file_required"]
+
+[fixture.controller]
+router = { enabled = true, endpoint = "${router_url}", name = "fixture-router", timeout_s = 1, key_file = "/etc/hosts" }
+
+[fixture.projects.demo]
+authorization = "Local routing fixture only"
+allowed_harnesses = ["codex"]
+max_parallel = 4
+
+[[fixture.workers]]
+id = "alpha"
+harnesses = ["codex"]
+projects = ["demo"]
+capacity = 4
+
+[[fixture.workers]]
+id = "beta"
+harnesses = ["codex"]
+projects = ["demo"]
+capacity = 4
+
+[[router_script]]
+answer = "choice"
+choice = 1
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Change", idempotency_key = "run", external_plan = { summary = "Change", tasks = [{ id = "code", title = "Code", prompt = "Implement", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/reason"
+equals = "escalation_required:fixture-router_unavailable_or_invalid"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/worker_id"
+equals = "alpha"

@@ -1,0 +1,76 @@
+name = "a-worker-counts-as-online-for-forty-five-seconds-after-its-last-contact"
+area = "leases"
+description = """
+A worker is online for 45 seconds after its last contact and offline afterwards, and any contact brings it back.
+The snapshot reports the state, and a claim counts as contact: a worker that was offline is online again as it
+asks for work."""
+guarantees = [1]
+covers = [
+  "swarmhub/controller.py::snapshot",
+  "swarmhub/controller.py::_eligible",
+]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+allowed_harnesses = ["codex"]
+max_attempts = 2
+max_parallel = 2
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+advance_clock = "40s"
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/workers/[id=a]/0/online", equals = true }]
+
+[[step]]
+advance_clock = "10s"
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [
+  { pointer = "/workers/[id=a]/0/online", equals = false },
+  { pointer = "/workers/[id=b]/0/online", equals = false },
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement feature", idempotency_key = "request" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/heartbeat"
+body = {}
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [
+  { pointer = "/workers/[id=b]/0/online", equals = true },
+  { pointer = "/workers/[id=a]/0/online", equals = false },
+]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }, { pointer = "/job/attempt", equals = 1 }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/workers/[id=a]/0/online", equals = true }]

@@ -1,0 +1,61 @@
+name = "a-busy-requested-harness-keeps-its-queue-assignment"
+area = "scheduler"
+description = """
+A harness that exists but is busy is not absent: a queued step waits for it, stays assigned to it, has had no
+attempt and records no fallback, while a machine of the other harness is told there is nothing for it."""
+guarantees = [5]
+covers = ["tests/test_scheduler_fallback.py::test_busy_requested_harness_keeps_its_queue_assignment"]
+
+[fixture.projects.demo]
+authorization = "Local scheduler fixture only"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "claude"
+max_parallel = 2
+
+[[fixture.workers]]
+id = "claude-node"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "codex-node"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Occupy the Claude machine", idempotency_key = "occupy-claude" }
+save = { run_busy = "/id" }
+
+[[step]]
+as = "worker:claude-node"
+path = "/api/v1/workers/claude-node/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/harness", equals = "claude" }]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Queued behind Claude", idempotency_key = "queued-behind-claude" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:codex-node"
+path = "/api/v1/workers/codex-node/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/jobs/0/harness", equals = "claude" },
+  { pointer = "/jobs/0/status", equals = "queued" },
+  { pointer = "/jobs/0/attempt", equals = 0 },
+  { pointer = "/events/[kind=job.harness_fallback]", len = 0 },
+]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/0/harness"
+equals = "claude"
