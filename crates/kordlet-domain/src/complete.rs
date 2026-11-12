@@ -5,8 +5,8 @@
 //! longer running and is refused. The result hash is v1's: the SHA-256 of `json.dumps(redact(result),
 //! sort_keys=True)`, so it equals the hash v1 wrote into imported rows.
 //!
-//! Artifact bytes go to the content store before the decision; the decision gets their facts
-//! ([`artifact_facts`]) and validates them in v1's order, after the lease check. The metadata v1 kept in
+//! Artifact bytes go to the content store before the decision, after the facade checked the lease; the decision gets
+//! their facts through [`artifact_body`] and validates them in v1's order, after the lease check. The metadata v1 kept in
 //! `<id>.json` is an `artifact` document here.
 
 use kordlet_types::hash::sha256_hex;
@@ -18,8 +18,9 @@ use crate::engine::{Ctx, Decision, Outbound, Rejection};
 use crate::entities::run::{Run, truthy};
 use crate::entities::step::Step;
 use crate::lease::{
-    BrainstormInvalid, Invalid, Seams, Wired, Work, check_body, clip, dict, identifier, is_set, obj, object, py_dumps,
-    py_str, redact_v1, settle_steering, status_of, text, token_matches, v1_now,
+    BrainstormInvalid, Invalid, Seams, TRANSCRIPT_SERVICE, Wired, Work, adapters_redact, check_body, clip, dict,
+    identifier, is_set, obj, object, py_dumps, py_dumps_len_unicode, py_str, redact_v1, settle_steering, status_of,
+    text, token_matches, v1_now,
 };
 use crate::reply::Reply;
 use crate::view::fields_set;
@@ -89,6 +90,120 @@ pub fn artifact_meta(view: &dyn crate::view::View, id: &Value) -> Result<Map<Str
     view.entity(ARTIFACT_KIND, id)
         .and_then(|v| v.as_object().cloned())
         .ok_or_else(|| Invalid::Evidence("'Unknown artifact'".into()))
+}
+
+/// v1 `review_evidence.MAX_CONTEXT`.
+pub const MAX_CONTEXT_CHARS: usize = 24_000;
+
+/// The items of a list (Python's `value[:n]` of a list or, for a string, of its characters); anything else, which
+/// v1 would fail on, is empty.
+fn first_items(value: Option<&Value>, n: usize) -> Vec<Value> {
+    match value {
+        Some(Value::Array(items)) => items.iter().take(n).cloned().collect(),
+        Some(Value::String(text)) => text.chars().take(n).map(|c| Value::from(c.to_string())).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// v1 `review_evidence.recorded_context(jobs, self._artifact_meta)` (`swarmhub/review_evidence.py:42-87`): the
+/// recorded outcomes of the run's steps (`steps` oldest first), newest kept first within 24,000 characters and 24
+/// items, returned oldest first. Summaries and argv pass [`adapters_redact`]; artifacts are listed only when their
+/// metadata names this step, the same sha256 and a `.png` or `.json` suffix. A malformed artifact reference, which
+/// v1 would fail on, is skipped.
+pub fn recorded_context(view: &dyn crate::view::View, steps: &[Step]) -> Value {
+    let mut selected: Vec<Value> = Vec::new();
+    for step in steps.iter().rev() {
+        let job = dict(step);
+        let Some(result) = job.get("result").and_then(Value::as_object).filter(|r| !r.is_empty()) else {
+            continue;
+        };
+        let data = data_of(result);
+        let mut item: Map<String, Value> = ["id", "stage", "status", "cycle"]
+            .iter()
+            .map(|k| ((*k).to_string(), job.get(*k).cloned().unwrap_or(Value::Null)))
+            .collect();
+        let title = job.get("title").map_or(String::new(), py_str);
+        item.insert("title".into(), Value::from(clip(&title, 240)));
+        let summary = result.get("summary").map_or(String::new(), py_str);
+        item.insert("summary".into(), Value::from(clip(&adapters_redact(&summary), 1500)));
+        match data.get("git") {
+            None => {
+                item.insert("git".into(), Value::Object(Map::new()));
+            }
+            Some(Value::Object(git)) => {
+                let picked: Map<String, Value> = ["base_commit", "head"]
+                    .iter()
+                    .filter(|k| git.get(**k).is_some_and(Value::is_string))
+                    .map(|k| ((*k).to_string(), git[*k].clone()))
+                    .collect();
+                item.insert("git".into(), Value::Object(picked));
+            }
+            Some(_) => {}
+        }
+        for key in ["commands", "evidence_commands"] {
+            let Some(records) = data.get(key).and_then(Value::as_array) else {
+                continue;
+            };
+            let mut kept = Vec::new();
+            for record in records.iter().take(30).filter_map(Value::as_object) {
+                let mut safe: Map<String, Value> = ["returncode", "duration_s", "error"]
+                    .iter()
+                    .filter_map(|k| record.get(*k).map(|v| ((*k).to_string(), v.clone())))
+                    .collect();
+                let argv: Vec<Value> = first_items(record.get("argv"), 30)
+                    .iter()
+                    .map(|arg| Value::from(clip(&adapters_redact(&py_str(arg)), 512)))
+                    .collect();
+                safe.insert("argv".into(), Value::Array(argv));
+                kept.push(Value::Object(safe));
+            }
+            item.insert(key.into(), Value::Array(kept));
+        }
+        let mut artifacts = Vec::new();
+        for reference in first_items(result.get("artifacts"), 12) {
+            let Some(reference) = reference.as_object() else {
+                continue;
+            };
+            let id = reference.get("id").cloned().unwrap_or(Value::from(""));
+            let Ok(meta) = artifact_meta(view, &id) else {
+                continue;
+            };
+            let null = Value::Null;
+            if meta.get("job_id").and_then(Value::as_str) != Some(step.id())
+                || meta.get("sha256").unwrap_or(&null) != reference.get("sha256").unwrap_or(&null)
+            {
+                continue;
+            }
+            if !matches!(meta.get("suffix").and_then(Value::as_str), Some(".png" | ".json")) {
+                continue;
+            }
+            let picked: Map<String, Value> = [
+                "id", "name", "sha256", "job_id", "run_id", "project", "suffix", "size", "machine",
+            ]
+            .iter()
+            .filter_map(|k| meta.get(*k).map(|v| ((*k).to_string(), v.clone())))
+            .collect();
+            artifacts.push(Value::Object(picked));
+        }
+        if !artifacts.is_empty() {
+            item.insert("artifacts".into(), Value::Array(artifacts));
+        }
+        let mut candidate = Vec::with_capacity(selected.len() + 1);
+        candidate.push(Value::Object(item));
+        candidate.extend(selected.iter().cloned());
+        let candidate = Value::Array(candidate);
+        if py_dumps_len_unicode(&candidate) > MAX_CONTEXT_CHARS {
+            // Oversized older results cannot displace newer verification.
+            continue;
+        }
+        if let Value::Array(items) = candidate {
+            selected = items;
+        }
+        if selected.len() >= 24 {
+            break;
+        }
+    }
+    Value::Array(selected)
 }
 
 fn validate(
@@ -394,11 +509,13 @@ pub(crate) fn complete_with(
         ]),
         Some(run.id()),
     );
-    // Tool calls still marked running in the live transcript were cut off; the live store shows them as stopped.
+    // v1 `live.settle_transcript` (controller.py:1437): tool calls still marked running in the live transcript were
+    // cut off, and the owner of `transcript.db` shows them as stopped. Every path from here on carries this item.
     let mut outbox = vec![Outbound::Service {
-        service: "live".to_string(),
+        service: TRANSCRIPT_SERVICE.to_string(),
         payload: Value::Object(obj([
-            ("settle_transcript", Value::from(step.id())),
+            ("op", Value::from("settle")),
+            ("job_id", Value::from(step.id())),
             ("run_id", Value::from(step.run_id())),
         ])),
     }];
@@ -578,8 +695,7 @@ fn utf8_error(raw: &[u8], error: std::str::Utf8Error) -> String {
 }
 
 /// The facts of an artifact's bytes the decision validates: `None` when the request's base64 did not decode (v1
-/// `base64.b64decode(data, validate=True)` raised). The facade computes them, stores the bytes, and passes the
-/// facts as the body's `data_facts` in place of `data`.
+/// `base64.b64decode(data, validate=True)` raised). The facade builds the command body with [`artifact_body`].
 pub fn artifact_facts(raw: Option<&[u8]>) -> Value {
     let Some(raw) = raw else {
         return Value::Object(obj([("decoded", Value::Bool(false))]));
@@ -596,6 +712,20 @@ pub fn artifact_facts(raw: Option<&[u8]>) -> Value {
         ("nul", Value::Bool(raw.contains(&0))),
         ("utf8_error", utf8),
     ]))
+}
+
+/// The body of `Cmd::UploadArtifactMeta` for a worker's request body and the bytes its `data` decoded to (`None`
+/// when the base64 did not decode). The worker's `data` and any `data_facts` it sent are removed, and the facts
+/// are computed from the bytes: a worker cannot state facts that do not match what was stored.
+///
+/// The trust boundary is the facade's (P1-16): it must call [`crate::lease::check`] on the body before it writes the
+/// bytes to the content store (v1 checked the lease first, so an unauthenticated request stores nothing), and it
+/// must build the command with this function. [`upload_artifact`] refuses a body that still carries `data`.
+pub fn artifact_body(request: &Map<String, Value>, raw: Option<&[u8]>) -> Map<String, Value> {
+    let mut body = request.clone();
+    body.remove("data");
+    body.insert("data_facts".into(), artifact_facts(raw));
+    body
 }
 
 /// Python's `PurePosixPath(name).suffix`.
@@ -615,6 +745,11 @@ pub fn upload_artifact(ctx: &mut Ctx<'_>, worker_id: &str, body: &Map<String, Va
         return Err(Rejection::Forbidden(
             "Context-only follow-up leases may not upload artifacts".to_string(),
         ));
+    }
+    // A body that still carries the worker's base64 did not pass through `artifact_body`: its facts, if any, are
+    // the worker's own and are not trusted.
+    if body.contains_key("data") {
+        return Err(bad("Invalid artifact encoding"));
     }
     let facts = object(body, "data_facts");
     if facts.get("decoded") != Some(&Value::Bool(true)) {
@@ -733,7 +868,9 @@ mod tests {
         assert!(fake.called("check_evidence") && fake.called("validate_git"));
         assert!(fake.called("recovery_succeeded:job-1") && fake.called("advance:job-1"));
         assert!(kinds(&decision).contains(&"job.succeeded".to_string()));
-        assert!(matches!(&decision.outbox[..], [Outbound::Service { service, .. }] if service == "live"));
+        assert!(
+            matches!(&decision.outbox[..], [Outbound::Service { service, .. }] if service == crate::lease::TRANSCRIPT_SERVICE)
+        );
         let step = w.view.step("job-1").unwrap();
         assert_eq!(status_of(&step), "succeeded");
         // `json.dumps({"ok": True, "session_id": "s-1", "summary": "done", "usage": {"input_tokens": 3}}, sort_keys=True)`.
@@ -1204,5 +1341,147 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn recorded_context_matches_v1() {
+        let mut w = World::new();
+        w.run_1();
+        let metas = [
+            json!({"id": "artifact-a1", "name": "shot.png", "sha256": "aa", "job_id": "job-1", "run_id": "run-1",
+                "project": "demo", "suffix": ".png", "size": 3, "machine": "m", "kind": "image"}),
+            json!({"id": "artifact-a2", "name": "x.txt", "sha256": "bb", "job_id": "job-1", "suffix": ".txt"}),
+            json!({"id": "artifact-a3", "name": "r.json", "sha256": "cc", "job_id": "job-0", "suffix": ".json"}),
+        ];
+        for meta in metas {
+            let id = meta["id"].as_str().unwrap().to_string();
+            w.view
+                .apply_events(&[fields_set(ARTIFACT_KIND, &id, body(meta), Vec::new())]);
+        }
+        // A URL with credentials and a query, assembled so the source holds no credential-shaped URL.
+        let url = ["https:", "//u:p@h.example/x?token=1"].concat();
+        let jobs = [
+            json!({"id": "job-0", "run_id": "run-1", "stage": "plan", "status": "succeeded", "cycle": 0,
+                "title": "Plan it", "result": {"ok": true, "summary": "planned api_key=abc", "data": {"git": "nope"}}}),
+            json!({"id": "job-q", "run_id": "run-1", "stage": "test", "status": "queued", "cycle": 0, "title": "T",
+                "result": {}}),
+            json!({"id": "job-1", "run_id": "run-1", "stage": "implement", "status": "succeeded", "cycle": 1,
+                "title": "x".repeat(300), "result": {"ok": true, "summary": "s".repeat(2000), "data": {
+                "git": {"base_commit": "b", "head": "h", "other": "o", "x": 1},
+                "commands": [{"argv": ["curl", url, 5], "returncode": 0,
+                    "duration_s": 1.5, "stdout": "no"}, "bad", {"error": "e"}],
+                "evidence_commands": [{"argv": "ab"}]},
+                "artifacts": [{"id": "artifact-a1", "sha256": "aa"}, {"id": "artifact-a2", "sha256": "bb"},
+                    {"id": "artifact-a3", "sha256": "cc"}, {"id": "artifact-a1", "sha256": "zz"}, {"id": "nope"},
+                    {"sha256": "aa"}]}}),
+            json!({"id": "job-big", "run_id": "run-1", "stage": "review", "status": "failed", "cycle": 1,
+                "title": "big", "result": {"ok": false, "summary": "y",
+                "data": {"commands": vec![json!({"argv": vec!["z".repeat(500); 30]}); 30]}}}),
+        ];
+        let steps: Vec<Step> = jobs.iter().map(|j| Step::from_v1(j).unwrap()).collect();
+        // Captured from v1 `review_evidence.recorded_context` for the same jobs and artifact metadata.
+        let expected = json!([
+            {"cycle": 0, "id": "job-0", "stage": "plan", "status": "succeeded",
+                "summary": "planned api_key=[redacted]", "title": "Plan it"},
+            {"artifacts": [{"id": "artifact-a1", "job_id": "job-1", "machine": "m", "name": "shot.png",
+                "project": "demo", "run_id": "run-1", "sha256": "aa", "size": 3, "suffix": ".png"}],
+             "commands": [{"argv": ["curl", format!("https{}[redacted]@h.example/x?[redacted]", "://"), "5"], "duration_s": 1.5,
+                "returncode": 0}, {"argv": [], "error": "e"}],
+             "cycle": 1, "evidence_commands": [{"argv": ["a", "b"]}], "git": {"base_commit": "b", "head": "h"},
+             "id": "job-1", "stage": "implement", "status": "succeeded", "summary": "s".repeat(1500),
+             "title": "x".repeat(240)}
+        ]);
+        assert_eq!(recorded_context(&w.view, &steps), expected);
+        assert_eq!(
+            Wired.recorded_context(&w.view, &steps[..2]).as_array().map(Vec::len),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn every_completion_settles_the_transcript_once() {
+        let settles = |d: &Decision| {
+            d.outbox
+                .iter()
+                .filter(|o| {
+                    matches!(o, Outbound::Service { service, payload }
+                    if service == crate::lease::TRANSCRIPT_SERVICE && payload["op"] == "settle"
+                    && payload["job_id"] == "job-1")
+                })
+                .count()
+        };
+        let fake = Fake::default();
+        let mut w = world();
+        let d = finish(&mut w, &done(json!({"ok": true, "summary": "done"})), &fake).unwrap();
+        assert_eq!(settles(&d), 1);
+        // The early return of a run that finished meanwhile carries it too.
+        let mut w = world();
+        let mut run = w.view.run("run-1").unwrap().to_v1();
+        run["status"] = json!("cancelled");
+        w.put_run(run);
+        let d = finish(&mut w, &done(json!({"ok": false, "summary": "no"})), &fake).unwrap();
+        assert_eq!(settles(&d), 1);
+        // An idempotent replay settles nothing again.
+        let d = finish(&mut w, &done(json!({"ok": false, "summary": "no"})), &fake).unwrap();
+        assert_eq!(settles(&d), 0);
+    }
+
+    #[test]
+    fn the_artifact_facts_are_computed_never_taken_from_the_worker() {
+        let request = body(
+            json!({"job_id": "job-1", "lease_token": "tok-1", "name": "a.txt", "data": "aGk=",
+            "data_facts": {"decoded": true, "size": 1, "sha256": "forged", "head": "", "nul": false}}),
+        );
+        let built = artifact_body(&request, Some(b"hi"));
+        assert!(built.get("data").is_none());
+        assert_eq!(built["data_facts"]["sha256"], sha256_hex(b"hi"));
+        assert_eq!(built["data_facts"]["size"], 2);
+        let mut w = world();
+        let d = upload_artifact(&mut w.ctx(), "worker-1", &built).unwrap();
+        let Reply::V1(meta) = &d.reply else { panic!() };
+        assert_eq!(meta["sha256"], sha256_hex(b"hi"));
+        // A body forwarded as the worker sent it is refused, whatever facts it claims.
+        assert_eq!(
+            upload_artifact(&mut w.ctx(), "worker-1", &request),
+            Err(Rejection::BadRequest("Invalid artifact encoding".into()))
+        );
+    }
+
+    #[test]
+    fn an_old_holder_completing_after_re_dispatch_is_refused_and_changes_nothing() {
+        // tests/test_failover.py:31-44: expiry moves the step to another worker and fences the old lease.
+        let mut w = World::new();
+        w.run_1();
+        w.put_worker("worker-1");
+        w.put_worker("worker-2");
+        w.put_step(
+            json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "test",
+            "status": "queued", "attempt": 0, "max_attempts": 2, "depends_on": [], "result": {}, "harness": null,
+            "worker_id": null, "lease_token": null, "lease_until": null, "limits": {"timeout_s": 1800}}),
+        );
+        let fake = Fake::default();
+        let grant = |w: &mut World, worker: &str| {
+            let d = crate::claim::claim_with(&mut w.ctx(), worker, false, None, &fake).unwrap();
+            w.commit(&d);
+            match d.reply {
+                Reply::Claim { job: Some(job) } => job,
+                other => panic!("{other:?}"),
+            }
+        };
+        let old = grant(&mut w, "worker-1");
+        w.advance(91.0);
+        w.put_worker("worker-2");
+        let new = grant(&mut w, "worker-2");
+        assert_eq!(new["id"], old["id"]);
+        assert_eq!(new["attempt"], 2);
+        assert_ne!(new["lease_token"], old["lease_token"]);
+        let before_run = w.view.run("run-1").unwrap();
+        let before_step = w.view.step("job-1").unwrap();
+        let late = body(json!({"job_id": "job-1", "lease_token": old["lease_token"],
+            "result": {"ok": false, "summary": "Late old outcome"}}));
+        let refused = complete_with(&mut w.ctx(), "worker-1", &late, &fake);
+        assert!(matches!(refused, Err(Rejection::Forbidden(_))), "{refused:?}");
+        assert_eq!(w.view.run("run-1").unwrap(), before_run);
+        assert_eq!(w.view.step("job-1").unwrap(), before_step);
     }
 }

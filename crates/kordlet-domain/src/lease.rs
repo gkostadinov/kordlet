@@ -12,8 +12,11 @@
 //! document's `lease_until`, as v1 reads it.
 //!
 //! [`Seams`] names every call these deciders make into another package's module. [`Wired`] calls the real seams;
-//! tests pass their own. The calls whose owner has not exported a function yet are marked as such in their default
-//! bodies (see the method documentation): P1-12 wires them.
+//! tests pass their own. The calls whose owner has not exported a function yet end in a bare `todo!()` (see the
+//! method documentation for the v1 function each one ports): P1-12 wires them, and its grep gate finds them.
+//!
+//! A running step without a row (imported from v1, or a lost row) gets one on its next heartbeat: the token that
+//! passed the check is adopted into a new row, so expiry reads the renewed deadline.
 
 use std::cmp::Ordering;
 use std::fmt::Write as _;
@@ -22,7 +25,7 @@ use kordlet_types::{Entropy, LeaseState, NewEvent, TsUs};
 use serde_json::{Map, Number, Value};
 
 use crate::config::Config;
-use crate::engine::{Ctx, Decision, LeaseOp, Rejection, on_top};
+use crate::engine::{Ctx, Decision, LeaseOp, Outbound, Rejection, on_top};
 use crate::entities::run::{BlockCause, Run, RunStatus, V1Entity, truthy};
 use crate::entities::settings;
 use crate::entities::step::{self, Step};
@@ -427,6 +430,336 @@ pub fn redact_v1(value: &Value) -> Value {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// v1 `adapters.redact` and `live.scrub`, ported from their regular expressions
+// ---------------------------------------------------------------------------------------------------------------
+//
+// The crate has no regex engine, so each pattern is a hand-written matcher with Python `re`'s semantics: the
+// leftmost match wins, `\w`, `\s` and `\b` are Unicode-aware, greedy runs give back characters until a trailing
+// `\b` holds, and `(?i)` folds ASCII letters plus the four non-ASCII letters Python folds onto them (`İ` and `ı`
+// onto `i`, `ſ` onto `s`, `K` onto `k`). Known difference: `\w` is Rust's `char::is_alphanumeric` (plus `_`),
+// which also accepts combining marks with the Alphabetic property that Python's `str.isalnum` rejects.
+
+/// Whether `c` matches the lowercase ASCII letter `p` under Python's `re.IGNORECASE`.
+fn fold_eq(c: char, p: char) -> bool {
+    c.to_ascii_lowercase() == p
+        || (p == 'i' && (c == '\u{130}' || c == '\u{131}'))
+        || (p == 's' && c == '\u{17f}')
+        || (p == 'k' && c == '\u{212a}')
+}
+
+/// Whether `word` (lowercase ASCII) starts at `at`, ignoring case as `(?i)` does.
+fn at_ci(chars: &[char], at: usize, word: &str) -> bool {
+    word.chars()
+        .enumerate()
+        .all(|(k, p)| chars.get(at + k).is_some_and(|&c| fold_eq(c, p)))
+}
+
+/// Whether `word` starts at `at`, case-sensitive.
+fn at_cs(chars: &[char], at: usize, word: &str) -> bool {
+    word.chars().enumerate().all(|(k, p)| chars.get(at + k) == Some(&p))
+}
+
+/// Whether `\b` holds before index `at` (the end of the text counts as a non-word character).
+fn boundary(chars: &[char], at: usize) -> bool {
+    let before = at > 0 && chars.get(at - 1).is_some_and(|&c| is_word(c));
+    let after = chars.get(at).is_some_and(|&c| is_word(c));
+    before != after
+}
+
+/// The end of the maximal run of `class` from `start`.
+fn run_end(chars: &[char], start: usize, class: impl Fn(char) -> bool) -> usize {
+    let mut end = start;
+    while end < chars.len() && class(chars[end]) {
+        end += 1;
+    }
+    end
+}
+
+/// `class{min,}\b` from `start`: the greedy run, given back until `\b` holds; `None` when no length works.
+fn run_then_boundary(chars: &[char], start: usize, min: usize, class: impl Fn(char) -> bool) -> Option<usize> {
+    let end = run_end(chars, start, class);
+    (start + min..=end).rev().find(|&p| boundary(chars, p))
+}
+
+type Matcher = fn(&[char], usize) -> Option<(usize, String)>;
+
+/// Applies a matcher at every position from left to right, as `re.sub` does: `matcher(chars, i)` returns the end
+/// of a match at `i` and the text that replaces it.
+fn substitute(chars: &[char], matcher: Matcher) -> Vec<char> {
+    let mut out = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some((end, replacement)) = matcher(chars, i)
+            && end > i
+        {
+            out.extend(replacement.chars());
+            i = end;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn text_of(chars: &[char], from: usize, to: usize) -> String {
+    chars[from..to].iter().collect()
+}
+
+fn is_quote(c: char) -> bool {
+    c == '"' || c == '\''
+}
+
+/// After a key: `["']?\s*[:=]\s*["']?` then a value run of `[^\s"',}]` of at least `min` characters. Returns where
+/// the value starts and ends.
+fn assignment(chars: &[char], mut i: usize, min: usize) -> Option<(usize, usize)> {
+    if chars.get(i).is_some_and(|&c| is_quote(c)) {
+        i += 1;
+    }
+    i = run_end(chars, i, is_space);
+    if !chars.get(i).is_some_and(|&c| c == ':' || c == '=') {
+        return None;
+    }
+    i = run_end(chars, i + 1, is_space);
+    if chars.get(i).is_some_and(|&c| is_quote(c)) {
+        i += 1;
+    }
+    let end = run_end(chars, i, |c| !is_space(c) && !is_quote(c) && c != ',' && c != '}');
+    (end >= i + min.max(1)).then_some((i, end))
+}
+
+/// `(?i)(authorization\s*[:=]\s*bearer\s+)[^\s"']+`.
+fn authorization_header(chars: &[char], at: usize) -> Option<(usize, String)> {
+    if !at_ci(chars, at, "authorization") {
+        return None;
+    }
+    let mut i = run_end(chars, at + 13, is_space);
+    if !chars.get(i).is_some_and(|&c| c == ':' || c == '=') {
+        return None;
+    }
+    i = run_end(chars, i + 1, is_space);
+    if !at_ci(chars, i, "bearer") {
+        return None;
+    }
+    let token = run_end(chars, i + 6, is_space);
+    if token == i + 6 {
+        return None;
+    }
+    let end = run_end(chars, token, |c| !is_space(c) && !is_quote(c));
+    (end > token).then(|| (end, format!("{}[redacted]", text_of(chars, at, token))))
+}
+
+fn key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// `\b(?:(?:sk-|ts_live_|ts_test_)[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b`.
+fn provider_key(chars: &[char], at: usize) -> Option<(usize, String)> {
+    if !boundary(chars, at) {
+        return None;
+    }
+    let replaced = |end: usize| (end, "[redacted]".to_string());
+    for prefix in ["sk-", "ts_live_", "ts_test_"] {
+        if at_cs(chars, at, prefix)
+            && let Some(end) = run_then_boundary(chars, at + prefix.len(), 12, key_char)
+        {
+            return Some(replaced(end));
+        }
+    }
+    if at_cs(chars, at, "eyJ") {
+        let first = run_end(chars, at + 3, key_char);
+        if first < at + 11 || chars.get(first) != Some(&'.') {
+            return None;
+        }
+        let second = run_end(chars, first + 1, key_char);
+        if second == first + 1 || chars.get(second) != Some(&'.') {
+            return None;
+        }
+        return run_then_boundary(chars, second + 1, 1, key_char).map(replaced);
+    }
+    None
+}
+
+/// `(?i)([\w-]*(?:api[_-]?key|access[_-]?token|password|secret)[\w-]*["']?\s*[:=]\s*["']?)[^\s"',}]+`.
+///
+/// The key run is maximal (only `["']?\s*[:=]` may follow it), so a match can only start where a run of `[\w-]`
+/// starts, and it needs one of the words inside that run: a later start in the same run cannot match either.
+fn secret_assignment(chars: &[char], at: usize) -> Option<(usize, String)> {
+    let key = |c: char| is_word(c) || c == '-';
+    if !chars.get(at).is_some_and(|&c| key(c)) || (at > 0 && key(chars[at - 1])) {
+        return None;
+    }
+    let end = run_end(chars, at, key);
+    let word_at = |i: usize| -> bool {
+        if at_ci(chars, i, "password") || at_ci(chars, i, "secret") {
+            return true;
+        }
+        [("api", "key"), ("access", "token")].iter().any(|(head, tail)| {
+            let j = i + head.len();
+            at_ci(chars, i, head)
+                && (at_ci(chars, j, tail)
+                    || (chars.get(j).is_some_and(|&c| c == '_' || c == '-') && at_ci(chars, j + 1, tail)))
+        })
+    };
+    if !(at..end).any(word_at) {
+        return None;
+    }
+    let (value, value_end) = assignment(chars, end, 1)?;
+    Some((value_end, format!("{}[redacted]", text_of(chars, at, value))))
+}
+
+/// `https?://`: the length of the scheme at `at`.
+fn scheme(chars: &[char], at: usize) -> Option<usize> {
+    if at_cs(chars, at, "https://") {
+        Some(8)
+    } else if at_cs(chars, at, "http://") {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+/// `(https?://)[^/@\s:]+:[^/@\s]+@`.
+fn url_credentials(chars: &[char], at: usize) -> Option<(usize, String)> {
+    let start = at + scheme(chars, at)?;
+    let user = run_end(chars, start, |c| c != '/' && c != '@' && c != ':' && !is_space(c));
+    if user == start || chars.get(user) != Some(&':') {
+        return None;
+    }
+    let password = run_end(chars, user + 1, |c| c != '/' && c != '@' && !is_space(c));
+    if password == user + 1 || chars.get(password) != Some(&'@') {
+        return None;
+    }
+    Some((password + 1, format!("{}[redacted]@", text_of(chars, at, start))))
+}
+
+/// `(?i)(bearer\s+)[A-Za-z0-9._~+/-]{8,}`.
+fn bearer_token(chars: &[char], at: usize) -> Option<(usize, String)> {
+    if !at_ci(chars, at, "bearer") {
+        return None;
+    }
+    let token = run_end(chars, at + 6, is_space);
+    if token == at + 6 {
+        return None;
+    }
+    let class = |c: char| c.is_ascii_alphanumeric() || "._~+/-\u{130}\u{131}\u{17f}\u{212a}".contains(c);
+    let end = run_end(chars, token, class);
+    (end >= token + 8).then(|| (end, format!("{}[redacted]", text_of(chars, at, token))))
+}
+
+/// `(https?://[^\s"'<>?]+)\?[^\s"'<>]*`.
+fn url_query(chars: &[char], at: usize) -> Option<(usize, String)> {
+    let start = at + scheme(chars, at)?;
+    let plain = |c: char| !is_space(c) && !is_quote(c) && c != '<' && c != '>';
+    let path = run_end(chars, start, |c| plain(c) && c != '?');
+    if path == start || chars.get(path) != Some(&'?') {
+        return None;
+    }
+    let end = run_end(chars, path + 1, plain);
+    Some((end, format!("{}?[redacted]", text_of(chars, at, path))))
+}
+
+/// v1 `adapters.redact(value)` (`swarmhub/adapters.py:52-64`) without explicit secrets: authorization headers,
+/// provider keys and JWTs, secret assignments, URL credentials, bearer tokens and URL queries, in that order.
+pub fn adapters_redact(text: &str) -> String {
+    let mut chars: Vec<char> = text.chars().collect();
+    let matchers: [Matcher; 6] = [
+        authorization_header,
+        provider_key,
+        secret_assignment,
+        url_credentials,
+        bearer_token,
+        url_query,
+    ];
+    for matcher in matchers {
+        chars = substitute(&chars, matcher);
+    }
+    chars.into_iter().collect()
+}
+
+/// `(?i)(\b(?:token|auth|credential|private[_-]?key)[\w-]*["']?\s*[:=]\s*["']?)[^\s"',}]{6,}`.
+fn credential_assignment(chars: &[char], at: usize) -> Option<(usize, String)> {
+    if !boundary(chars, at) {
+        return None;
+    }
+    let mut word_end = ["token", "auth", "credential"]
+        .iter()
+        .find(|w| at_ci(chars, at, w))
+        .map(|w| at + w.len());
+    if word_end.is_none() && at_ci(chars, at, "private") {
+        let j = at + 7;
+        if at_ci(chars, j, "key") {
+            word_end = Some(j + 3);
+        } else if chars.get(j).is_some_and(|&c| c == '_' || c == '-') && at_ci(chars, j + 1, "key") {
+            word_end = Some(j + 4);
+        }
+    }
+    let end = run_end(chars, word_end?, |c| is_word(c) || c == '-');
+    let (value, value_end) = assignment(chars, end, 6)?;
+    Some((value_end, format!("{}[redacted]", text_of(chars, at, value))))
+}
+
+/// `\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[abpors]-[A-Za-z0-9-]{10,}|
+/// glpat-[A-Za-z0-9_-]{20,})\b`.
+fn forge_token(chars: &[char], at: usize) -> Option<(usize, String)> {
+    if !boundary(chars, at) {
+        return None;
+    }
+    let one_of = |i: usize, set: &str| chars.get(i).is_some_and(|&c| set.contains(c));
+    let end = if at_cs(chars, at, "gh") && one_of(at + 2, "pousr") && chars.get(at + 3) == Some(&'_') {
+        run_then_boundary(chars, at + 4, 20, |c| c.is_ascii_alphanumeric())
+    } else if at_cs(chars, at, "github_pat_") {
+        run_then_boundary(chars, at + 11, 20, |c| c.is_ascii_alphanumeric() || c == '_')
+    } else if at_cs(chars, at, "AKIA") {
+        let fixed = (at + 4..at + 20).all(|i| {
+            chars
+                .get(i)
+                .is_some_and(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+        });
+        (fixed && boundary(chars, at + 20)).then_some(at + 20)
+    } else if at_cs(chars, at, "xox") && one_of(at + 3, "abpors") && chars.get(at + 4) == Some(&'-') {
+        run_then_boundary(chars, at + 5, 10, |c| c.is_ascii_alphanumeric() || c == '-')
+    } else if at_cs(chars, at, "glpat-") {
+        run_then_boundary(chars, at + 6, 20, key_char)
+    } else {
+        None
+    };
+    end.map(|end| (end, "[redacted]".to_string()))
+}
+
+/// `<head>[A-Z ]*PRIVATE KEY-----` at `at`: where it ends.
+fn key_armor(chars: &[char], at: usize, head: &str) -> Option<usize> {
+    if !at_cs(chars, at, head) {
+        return None;
+    }
+    let start = at + head.len();
+    let end = run_end(chars, start, |c| c.is_ascii_uppercase() || c == ' ');
+    let label = end.checked_sub(11).filter(|&l| l >= start)?;
+    (at_cs(chars, label, "PRIVATE KEY") && at_cs(chars, end, "-----")).then_some(end + 5)
+}
+
+/// `-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)`.
+fn private_key(chars: &[char], at: usize) -> Option<(usize, String)> {
+    let body = key_armor(chars, at, "-----BEGIN ")?;
+    let end = (body..=chars.len()).find_map(|k| {
+        key_armor(chars, k, "-----END ")
+            .or((k == chars.len() || (k + 1 == chars.len() && chars[k] == '\n')).then_some(k))
+    })?;
+    Some((end, "[redacted private key]".to_string()))
+}
+
+/// v1 `live.scrub` (`swarmhub/live.py:20-31`): [`adapters_redact`] of `str(value)`, then the credential
+/// assignments, forge and cloud tokens and private keys the live feed also removes.
+pub fn scrub(value: &Value) -> String {
+    let mut chars: Vec<char> = adapters_redact(&py_str(value)).chars().collect();
+    let matchers: [Matcher; 3] = [credential_assignment, forge_token, private_key];
+    for matcher in matchers {
+        chars = substitute(&chars, matcher);
+    }
+    chars.into_iter().collect()
+}
+
 /// v1 `config.identifier`: `[A-Za-z0-9][A-Za-z0-9_.-]{0,95}`, or `ConfigError(f"Invalid {name}")` (a 400).
 pub fn identifier<'v>(value: Option<&'v Value>, name: &str) -> Result<&'v str, Rejection> {
     let text = value.and_then(Value::as_str).unwrap_or_default();
@@ -751,9 +1084,12 @@ pub struct BrainstormInvalid {
     pub format: bool,
 }
 
+/// A seam whose owner package has not exported its function yet; P1-12 replaces each call. It is a bare `todo!()`
+/// so P1-12's `grep -r "todo!()"` gate finds every one; `#[track_caller]` makes the panic name the seam's line.
+#[track_caller]
 fn not_exported(what: &str) -> ! {
-    // A seam whose owner package has not exported its function yet; P1-12 replaces each call.
-    panic!("seam not wired yet: {what}")
+    let _ = what;
+    todo!()
 }
 
 /// Every call the worker-protocol deciders make into another package's module. The default bodies call the real
@@ -985,18 +1321,18 @@ pub trait Seams {
         not_exported("exec_settings: validate_profile (P1-10)")
     }
     /// v1 `review_evidence.recorded_context` (`swarmhub/review_evidence.py:42-87`) over the run's steps, oldest
-    /// first. It needs v1's `adapters.redact`, which no domain module exports yet. Not exported yet.
+    /// first: [`crate::complete::recorded_context`].
     fn recorded_context(&self, view: &dyn View, steps: &[Step]) -> Value {
-        let _ = (view, steps);
-        not_exported("review evidence: recorded_context with adapters.redact")
+        crate::complete::recorded_context(view, steps)
     }
-    /// v1 `adapters.redact` of a dispatch refusal (`controller.py:688`). Not exported yet.
+    /// v1 `adapters.redact` of a dispatch refusal (`controller.py:688`): [`adapters_redact`].
     fn redact_message(&self, text: &str) -> String {
-        let _ = text;
-        not_exported("adapters.redact")
+        adapters_redact(text)
     }
     /// v1 `release.version()`, echoed by every heartbeat: the release digest the controller serves. Until the
-    /// configuration carries it as a typed field it is the v1 configuration key `release`, `null` when absent.
+    /// configuration carries it as a typed field it is the v1 configuration key `release`, `null` when absent. This
+    /// is a placeholder for P3-02's release service: under it, v1 workers receive no release to follow (in parity
+    /// mode the facade of P1-16 echoes each worker's own version on the release route, so none self-updates).
     fn release_version(&self, config: &Config) -> Value {
         config.get("release").cloned().unwrap_or(Value::Null)
     }
@@ -1187,12 +1523,29 @@ pub(crate) fn heartbeat_with(
         result.insert("cancelled".into(), Value::Bool(status == "cancelled"));
         if status == "running" {
             let until = now.0 + work.ctx.config.lease_seconds * 1_000_000;
-            leases.push(LeaseOp::Renew {
-                step: step.id().to_string(),
-                attempt: step.attempt(),
-                lease_until_us: u64::try_from(until).unwrap_or(0),
-                last_beat_us: u64::try_from(now.0).unwrap_or(0),
-            });
+            let lease_until_us = u64::try_from(until).unwrap_or(0);
+            let last_beat_us = u64::try_from(now.0).unwrap_or(0);
+            let has_row = work.with(|c| current_lease(c.view, &step)).is_some();
+            if has_row {
+                leases.push(LeaseOp::Renew {
+                    step: step.id().to_string(),
+                    attempt: step.attempt(),
+                    lease_until_us,
+                    last_beat_us,
+                });
+            } else {
+                // A running step without a row (imported from v1, or a lost row) passed the check on its document's
+                // token: adopt that token into a new row, or the renewal would move nothing and expiry would fence
+                // a worker that keeps beating.
+                let token = body.get("lease_token").and_then(Value::as_str).unwrap_or_default();
+                leases.push(LeaseOp::Put(LeaseState {
+                    step: step.id().to_string(),
+                    attempt: step.attempt(),
+                    token_hash: token_sha256(token).to_vec(),
+                    lease_until_us,
+                    last_beat_us,
+                }));
+            }
             result.insert("lease_until".into(), float(v1_time(TsUs(until))));
             result.insert("steer".into(), pending_steer(&dict(&step)));
         }
@@ -1228,7 +1581,9 @@ pub fn save_github(ctx: &mut Ctx<'_>, worker_id: &str, observations: &Value) -> 
             ));
         }
         let project = crate::config::effective_project(ctx.view, ctx.config, project_id)?;
-        if item.get("repo") != dict(&project).get("github_repo") {
+        // v1 compares `item.get("repo")` with `project.get("github_repo")`: an absent key reads as `None`.
+        let null = Value::Null;
+        if item.get("repo").unwrap_or(&null) != dict(&project).get("github_repo").unwrap_or(&null) {
             return Err(Rejection::Forbidden(
                 "GitHub observation is outside worker project scope".into(),
             ));
@@ -1353,18 +1708,315 @@ pub fn worker_event(ctx: &mut Ctx<'_>, worker_id: &str, body: &Map<String, Value
 
 /// v1 `live.record` (`swarmhub/live.py:108-137`): a worker's transcript batch under its lease (`check` with
 /// `allow_cancelled`), steering settled to `applied` or `rejected` with `job.steer_updated`, and the reply
-/// `{ok, cancelled, steer}`. The transcript rows themselves are the live store's: P1-19 fills this with them.
+/// `{ok, cancelled, steer}`.
+///
+/// The transcript rows live in `transcript.db`, which has its own writer, so the cleaned entries leave as one
+/// [`Outbound::Service`] item for the service named [`TRANSCRIPT_SERVICE`]: `{"op": "upsert", "job_id", "run_id",
+/// "entries"}`. Its consumer (the owner of `transcript.db`) upserts them by `(job_id, entry id)`.
 pub fn transcript(ctx: &mut Ctx<'_>, worker_id: &str, body: &Map<String, Value>) -> Result<Decision, Rejection> {
-    let _ = (ctx, worker_id, body);
-    todo!("P1-19: lease::transcript")
+    let now = ctx.now;
+    let step = check_body(ctx.view, worker_id, body, now, true)?;
+    let raw = body.get("entries").cloned().unwrap_or(Value::Array(Vec::new()));
+    let mut entries = clean_entries(&raw, Some(worker_id), now)?;
+    let mut job = dict(&step);
+    let mut changed = false;
+    if let Some(Value::Array(steering)) = job.get_mut("steering") {
+        let mut by_id: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for (n, item) in steering.iter().enumerate() {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                by_id.insert(id.to_string(), n);
+            }
+        }
+        for entry in &mut entries {
+            let Some(&n) = entry
+                .get("steer_id")
+                .and_then(Value::as_str)
+                .and_then(|id| by_id.get(id))
+            else {
+                continue;
+            };
+            let Some(item) = steering[n].as_object_mut().filter(|i| !i.is_empty()) else {
+                continue;
+            };
+            let field = |item: &Map<String, Value>, key: &str| item.get(key).cloned().unwrap_or(Value::Null);
+            let status = text(item, "status").to_string();
+            if text(entry, "kind") == "user" && status == "pending" {
+                item.insert("status".into(), Value::from("applied"));
+                item.insert("applied_at".into(), Value::from(v1_now(now)));
+                let shown = entry
+                    .get("text")
+                    .filter(|t| truthy(t))
+                    .cloned()
+                    .unwrap_or_else(|| field(item, "text"));
+                entry.insert("status".into(), Value::from("applied"));
+                entry.insert("text".into(), shown);
+                entry.insert("mode".into(), field(item, "mode"));
+                changed = true;
+            } else if text(entry, "status") == "error" && status == "pending" {
+                let reason = entry
+                    .get("text")
+                    .filter(|t| truthy(t))
+                    .map_or("Steering unavailable".to_string(), py_str);
+                item.insert("status".into(), Value::from("rejected"));
+                item.insert("reason".into(), Value::from(clip(&reason, 400)));
+                // Keep the owner's bubble and show why it was not delivered.
+                entry.insert("kind".into(), Value::from("user"));
+                entry.insert("text".into(), field(item, "text"));
+                entry.insert("status".into(), Value::from("rejected"));
+                entry.insert("reason".into(), field(item, "reason"));
+                entry.insert("mode".into(), field(item, "mode"));
+                entry.remove("output");
+                changed = true;
+            } else if status == "rejected" {
+                entry.insert("kind".into(), Value::from("user"));
+                entry.insert("text".into(), field(item, "text"));
+                entry.insert("reason".into(), field(item, "reason"));
+            }
+            entry.insert("id".into(), Value::from(format!("steer-{}", text(item, "id"))));
+            entry.insert("status".into(), field(item, "status"));
+            entry.insert("mode".into(), field(item, "mode"));
+        }
+    }
+    let mut work = Work::new(ctx);
+    let mut outbox = Vec::new();
+    if !entries.is_empty() {
+        outbox.push(Outbound::Service {
+            service: TRANSCRIPT_SERVICE.to_string(),
+            payload: Value::Object(obj([
+                ("op", Value::from("upsert")),
+                ("job_id", Value::from(step.id())),
+                ("run_id", Value::from(step.run_id())),
+                (
+                    "entries",
+                    Value::Array(entries.into_iter().map(Value::Object).collect()),
+                ),
+            ])),
+        });
+    }
+    if changed {
+        work.put::<Step>(step.id(), &job);
+        let public: Vec<Value> = job
+            .get("steering")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .map(|item| {
+                let picked: Map<String, Value> = ["id", "text", "mode", "status", "created_at", "applied_at", "reason"]
+                    .iter()
+                    .filter_map(|k| item.get(*k).map(|v| ((*k).to_string(), v.clone())))
+                    .collect();
+                Value::Object(picked)
+            })
+            .collect();
+        work.event(
+            "job.steer_updated",
+            obj([("job_id", Value::from(step.id())), ("steering", Value::Array(public))]),
+            Some(step.run_id()),
+        );
+    }
+    let mut decision = Decision::events(work.events);
+    decision.outbox = outbox;
+    decision.reply = Reply::V1(Value::Object(obj([
+        ("ok", Value::Bool(true)),
+        ("cancelled", Value::Bool(status_of(&step) == "cancelled")),
+        ("steer", pending_steer(&job)),
+    ])));
+    Ok(decision)
+}
+
+/// The controller service that owns `transcript.db`: [`transcript`] sends it `op: "upsert"` and a completion sends
+/// it `op: "settle"` (v1 `live.settle_transcript`, `swarmhub/live.py:147-152`).
+pub const TRANSCRIPT_SERVICE: &str = "transcript";
+
+/// v1 `live.KINDS`.
+const ENTRY_KINDS: [&str; 9] = [
+    "message",
+    "reasoning",
+    "tool",
+    "todo",
+    "command",
+    "user",
+    "system",
+    "result",
+    "error",
+];
+
+/// `re.fullmatch(r"[A-Za-z0-9_.:-]{1,<max>}", text)`.
+fn entry_token(text: &str, max: usize) -> bool {
+    let n = text.chars().count();
+    (1..=max).contains(&n) && text.chars().all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c))
+}
+
+/// `re.fullmatch(r"https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?", text)`.
+fn entry_url(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+        .unwrap_or(rest.len());
+    if host == 0 {
+        return false;
+    }
+    let path = &rest[host..];
+    path.is_empty()
+        || (path.starts_with('/')
+            && path
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._~:/?#[]@!$&'()*+,;=%-".contains(c)))
+}
+
+/// A JSON integer that is not a boolean (Python `isinstance(v, int) and not isinstance(v, bool)`).
+fn is_int(value: &Value) -> bool {
+    value.as_number().is_some_and(|n| n.is_i64() || n.is_u64())
+}
+
+/// v1 `live._clip`: `scrub(value)[:limit]`, `None` for `None`.
+fn scrub_clip(value: Option<&Value>, limit: usize) -> Value {
+    match value {
+        None | Some(Value::Null) => Value::Null,
+        Some(v) => Value::from(clip(&scrub(v), limit)),
+    }
+}
+
+/// v1 `live.clean_entries` (`swarmhub/live.py:46-93`): at most 200 entries, each bounded and scrubbed, unknown
+/// fields dropped; a later entry with the same id replaces an earlier one in its place. Objects in `usage` are
+/// read in key order (v2's objects are sorted), so of more than 20 usage keys v1 may keep others.
+pub fn clean_entries(
+    entries: &Value,
+    worker_id: Option<&str>,
+    now: TsUs,
+) -> Result<Vec<Map<String, Value>>, Rejection> {
+    let bad = |text: &str| Rejection::BadRequest(text.to_string());
+    let Some(entries) = entries.as_array().filter(|e| e.len() <= 200) else {
+        return Err(bad("Transcript batches contain at most 200 entries"));
+    };
+    let mut cleaned: Vec<Map<String, Value>> = Vec::new();
+    let mut place: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for raw in entries {
+        let Some(raw) = raw.as_object() else {
+            return Err(bad("Transcript entries must be objects"));
+        };
+        let id = raw.get("id").and_then(Value::as_str).filter(|id| entry_token(id, 120));
+        let kind = raw
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|k| ENTRY_KINDS.contains(k));
+        let (Some(id), Some(kind)) = (id, kind) else {
+            return Err(bad("Transcript entry requires a valid id and kind"));
+        };
+        let ts = match raw.get("ts") {
+            Some(Value::Number(n)) => n.as_f64().unwrap_or(v1_time(now)),
+            _ => v1_time(now),
+        };
+        let mut entry = obj([
+            ("id", Value::from(id)),
+            ("kind", Value::from(kind)),
+            ("ts", float(ts)),
+            ("updated_at", Value::from(v1_now(now))),
+        ]);
+        if let Some(worker) = worker_id.filter(|w| !w.is_empty()) {
+            entry.insert("worker_id".into(), Value::from(worker));
+        }
+        for (key, limit) in [("text", 16_000), ("output", 8000)] {
+            if raw.get(key).is_some_and(|v| !v.is_null()) {
+                entry.insert(key.into(), scrub_clip(raw.get(key), limit));
+            }
+        }
+        if let Some(turn) = raw.get("turn").filter(|t| is_int(t)) {
+            let n = turn.as_i64().unwrap_or(i64::MAX);
+            entry.insert("turn".into(), Value::from(n.clamp(0, 99)));
+        }
+        if let Some(status) = raw.get("status").and_then(Value::as_str)
+            && ["running", "ok", "error", "pending", "applied", "rejected"].contains(&status)
+        {
+            entry.insert("status".into(), Value::from(status));
+        }
+        if let Some(code) = raw.get("exit_code").filter(|c| is_int(c)) {
+            entry.insert("exit_code".into(), code.clone());
+        }
+        if let Some(tool) = raw.get("tool").and_then(Value::as_object) {
+            let kept: Map<String, Value> = [("name", 120), ("title", 400), ("input", 4000)]
+                .iter()
+                .filter(|(k, _)| tool.get(*k).is_some_and(|v| !v.is_null()))
+                .map(|(k, n)| ((*k).to_string(), scrub_clip(tool.get(*k), *n)))
+                .collect();
+            entry.insert("tool".into(), Value::Object(kept));
+        }
+        if let Some(files) = raw.get("files").and_then(Value::as_array) {
+            let kept: Vec<Value> = files
+                .iter()
+                .take(50)
+                .filter_map(Value::as_object)
+                .filter(|f| f.get("path").is_some_and(truthy))
+                .map(|f| {
+                    let change = f.get("change").map_or("update".to_string(), py_str);
+                    Value::Object(obj([
+                        ("path", scrub_clip(f.get("path"), 400)),
+                        ("change", Value::from(clip(&change, 16))),
+                    ]))
+                })
+                .collect();
+            entry.insert("files".into(), Value::Array(kept));
+        }
+        if let Some(items) = raw.get("items").and_then(Value::as_array) {
+            let kept: Vec<Value> = items
+                .iter()
+                .take(50)
+                .filter_map(Value::as_object)
+                .map(|i| {
+                    Value::Object(obj([
+                        ("text", scrub_clip(i.get("text"), 400)),
+                        ("done", Value::Bool(i.get("done").is_some_and(truthy))),
+                    ]))
+                })
+                .collect();
+            entry.insert("items".into(), Value::Array(kept));
+        }
+        if let Some(usage) = raw.get("usage").and_then(Value::as_object) {
+            let kept: Map<String, Value> = usage
+                .iter()
+                .take(20)
+                .filter(|(_, v)| v.is_number())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            entry.insert("usage".into(), Value::Object(kept));
+        }
+        if let Some(steer) = raw.get("steer_id").and_then(Value::as_str) {
+            entry.insert("steer_id".into(), Value::from(clip(steer, 120)));
+        }
+        if let Some(mode) = raw.get("mode").and_then(Value::as_str) {
+            entry.insert("mode".into(), Value::from(clip(mode, 16)));
+        }
+        if let Some(session) = raw.get("session_id").and_then(Value::as_str)
+            && entry_token(session, 160)
+        {
+            entry.insert("session_id".into(), Value::from(session));
+        }
+        if let Some(url) = raw.get("url").and_then(Value::as_str) {
+            let url = clip(url, 500);
+            if entry_url(&url) {
+                entry.insert("url".into(), Value::from(url));
+            }
+        }
+        match place.get(id) {
+            Some(&n) => cleaned[n] = entry,
+            None => {
+                place.insert(id.to_string(), cleaned.len());
+                cleaned.push(entry);
+            }
+        }
+    }
+    Ok(cleaned)
 }
 
 /// v1 `live.steer` (`swarmhub/live.py:169-196`): appends to the running step's `steering`, writes the owner's
-/// message and emits `job.steer`; idempotent on `idempotency_key`. Its block reason reads the live transcript, so
-/// P1-19 fills it.
+/// message and emits `job.steer`; idempotent on `idempotency_key`. Its block reason reads the live transcript
+/// (`transcript_tail`), which no `View` offers, so P1-19 fills it; P1-12's grep gate lists it until then.
 pub fn steer(ctx: &mut Ctx<'_>, job_id: &str, body: &Map<String, Value>) -> Result<Decision, Rejection> {
     let _ = (ctx, job_id, body);
-    todo!("P1-19: lease::steer")
+    todo!()
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2079,6 +2731,10 @@ mod tests {
             save_github(&mut w.ctx(), "worker-1", &bad_branch),
             Err(Rejection::BadRequest("Invalid branch".into()))
         );
+        // v1 reads an absent `github_repo` as `None`, equal to an observation's `"repo": null`.
+        w.config = Config::from_v1(&json!({"projects": {"demo": {}}}));
+        let unset = json!({"demo": {"repo": null, "default_branch": "main", "observed_at": observed, "branches": []}});
+        assert_eq!(save_github(&mut w.ctx(), "worker-1", &unset).map(|e| e.len()), Ok(1));
     }
 
     #[test]
@@ -2153,5 +2809,342 @@ mod tests {
                 }
             }
         }
+    }
+    /// `adapters.redact` of each input, captured from v1 (`swarmhub/adapters.py:52-64`). Credential shapes are
+    /// spelled as `{..}` placeholders ([`expand`]) so the source holds no key- or URL-shaped literal.
+    const V1_REDACT: &str = r#"[
+        ["Authorization: Bearer abc.def-ghi", "Authorization: Bearer [redacted]"],
+        ["authorization = bearer   'quoted'", "authorization = bearer   'quoted'"],
+        ["AUTHORİZATION:bearer x", "AUTHORİZATION:bearer [redacted]"],
+        ["key {SK}abcdefghijklmnop and {SK}short", "key [redacted] and {SK}short"],
+        ["{SK}abcdefghijkl-", "[redacted]-"],
+        ["x{SK}abcdefghijklmnop", "x{SK}abcdefghijklmnop"],
+        ["{SK}abcdefghijklmnoé", "{SK}abcdefghijklmnoé"],
+        ["{TSL}ABCDEFGHIJKL_9 {TST}123456789012", "[redacted] [redacted]"],
+        ["jwt {EYJ}hbGciOiJIUzI1.{EYJ}zdWIiOiIx.c2lnbmF0dXJl end", "jwt [redacted] end"],
+        ["{EYJ}abc.def.ghi", "{EYJ}abc.def.ghi"],
+        ["api_key=supersecret, other", "api_key=[redacted], other"],
+        ["my-API-KEY: \"value123\" next", "my-API-KEY: \"[redacted]\" next"],
+        ["password = 'hunter2'", "password = '[redacted]'"],
+        ["db_password:", "db_password:"],
+        ["access-token=tok next accessToken=x", "access-token=[redacted] next accessToken=[redacted]"],
+        ["ſecret=abc", "ſecret=[redacted]"],
+        ["apikey=1 api-key=2 apixkey=3", "apikey=[redacted] api-key=[redacted] apixkey=3"],
+        ["https{CS}user:pass@host.example/path", "https{CS}[redacted]@host.example/path"],
+        ["http{CS}user@host.example", "http{CS}user@host.example"],
+        ["Bearer abcdefgh1234 and bearer short", "Bearer [redacted] and bearer short"],
+        ["bearer\tabcdefghıjkl", "bearer\t[redacted]"],
+        ["see https{CS}host.example/a?token=1&b=2 now", "see https{CS}host.example/a?[redacted] now"],
+        ["https{CS}host.example/?", "https{CS}host.example/?[redacted]"],
+        ["plain text with nothing", "plain text with nothing"],
+        ["multiple: api_key=a password=b secret=c", "multiple: api_key=[redacted] password=[redacted] secret=[redacted]"],
+        ["x='https{CS}u:p@h.example/p?q=1'", "x='https{CS}[redacted]@h.example/p?[redacted]'"]
+    ]"#;
+
+    /// `live.scrub` of each input, captured from v1 (`swarmhub/live.py:20-31`), spelled as [`V1_REDACT`].
+    const V1_SCRUB: &str = r#"[
+        ["Authorization: Bearer abc.def-ghi", "Authorization: [redacted] [redacted]"],
+        ["authorization = bearer   'quoted'", "authorization = [redacted]   'quoted'"],
+        ["AUTHORİZATION:bearer x", "AUTHORİZATION:[redacted] [redacted]"],
+        ["key {SK}abcdefghijklmnop and {SK}short", "key [redacted] and {SK}short"],
+        ["{SK}abcdefghijkl-", "[redacted]-"],
+        ["x{SK}abcdefghijklmnop", "x{SK}abcdefghijklmnop"],
+        ["{SK}abcdefghijklmnoé", "{SK}abcdefghijklmnoé"],
+        ["{TSL}ABCDEFGHIJKL_9 {TST}123456789012", "[redacted] [redacted]"],
+        ["jwt {EYJ}hbGciOiJIUzI1.{EYJ}zdWIiOiIx.c2lnbmF0dXJl end", "jwt [redacted] end"],
+        ["{EYJ}abc.def.ghi", "{EYJ}abc.def.ghi"],
+        ["api_key=supersecret, other", "api_key=[redacted], other"],
+        ["my-API-KEY: \"value123\" next", "my-API-KEY: \"[redacted]\" next"],
+        ["password = 'hunter2'", "password = '[redacted]'"],
+        ["db_password:", "db_password:"],
+        ["access-token=tok next accessToken=x", "access-token=[redacted] next accessToken=[redacted]"],
+        ["ſecret=abc", "ſecret=[redacted]"],
+        ["apikey=1 api-key=2 apixkey=3", "apikey=[redacted] api-key=[redacted] apixkey=3"],
+        ["https{CS}user:pass@host.example/path", "https{CS}[redacted]@host.example/path"],
+        ["http{CS}user@host.example", "http{CS}user@host.example"],
+        ["Bearer abcdefgh1234 and bearer short", "Bearer [redacted] and bearer short"],
+        ["bearer\tabcdefghıjkl", "bearer\t[redacted]"],
+        ["see https{CS}host.example/a?token=1&b=2 now", "see https{CS}host.example/a?[redacted] now"],
+        ["https{CS}host.example/?", "https{CS}host.example/?[redacted]"],
+        ["plain text with nothing", "plain text with nothing"],
+        ["multiple: api_key=a password=b secret=c", "multiple: api_key=[redacted] password=[redacted] secret=[redacted]"],
+        ["x='https{CS}u:p@h.example/p?q=1'", "x='https{CS}[redacted]@h.example/p?[redacted]'"],
+        ["token=abcdef12345 short token=abc", "token=[redacted] short token=abc"],
+        ["Auth_header: \"abcdefgh\"", "Auth_header: \"[redacted]\""],
+        ["my-credential=1234567", "my-credential=[redacted]"],
+        ["private_key=ABCDEFGH privatekey: 12345678 private-Key=xxxxxx", "private_key=[redacted] privatekey: [redacted] private-Key=[redacted]"],
+        ["{GHP}abcdefghijklmnopqrstuvwxyz0123 {GHP}short", "[redacted] {GHP}short"],
+        ["{GHPAT}ABCDEFGHIJKLMNOPQRSTUV_xyz", "[redacted]"],
+        ["{AKIA}ABCDEFGHIJKLMNOP {AKIA}ABCDEFGHIJKLMNOPQ", "[redacted] {AKIA}ABCDEFGHIJKLMNOPQ"],
+        ["{XOXB}1234567890-abc {XOXB}123", "[redacted] {XOXB}123"],
+        ["{GLPAT}abcdefghijklmnopqrst-", "[redacted]-"],
+        ["-----BEGIN RSA {PK}-----\nMIIabc\n-----END RSA {PK}-----\nafter", "[redacted private key]\nafter"],
+        ["-----BEGIN {PK}-----\nunterminated\n", "[redacted private key]\n"],
+        ["-----BEGIN {PK}-----tail", "[redacted private key]"],
+        ["authtoken = abcdefgh", "authtoken = [redacted]"],
+        ["x_token=abcdefgh", "x_token=abcdefgh"]
+    ]"#;
+
+    /// The text a placeholder of [`V1_REDACT`] and [`V1_SCRUB`] stands for.
+    fn expand(text: &str) -> String {
+        const PLACEHOLDERS: [(&str, &str); 11] = [
+            ("{CS}", "://"),
+            ("{GHPAT}", "github_pat_"),
+            ("{GHP}", "ghp_"),
+            ("{TSL}", "ts_live_"),
+            ("{TST}", "ts_test_"),
+            ("{SK}", "sk-"),
+            ("{AKIA}", "AKIA"),
+            ("{XOXB}", "xoxb-"),
+            ("{GLPAT}", "glpat-"),
+            ("{EYJ}", "eyJ"),
+            ("{PK}", "PRIVATE KEY"),
+        ];
+        PLACEHOLDERS
+            .iter()
+            .fold(text.to_string(), |acc, (from, to)| acc.replace(from, to))
+    }
+
+    fn pairs(table: &str) -> Vec<(String, String)> {
+        let rows: Vec<(String, String)> = serde_json::from_str(table).expect("table");
+        rows.into_iter().map(|(i, o)| (expand(&i), expand(&o))).collect()
+    }
+
+    #[test]
+    fn adapters_redact_matches_v1_on_its_table() {
+        for (input, expected) in pairs(V1_REDACT) {
+            assert_eq!(adapters_redact(&input), expected, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn live_scrub_matches_v1_on_its_table() {
+        for (input, expected) in pairs(V1_SCRUB) {
+            assert_eq!(scrub(&Value::from(input.as_str())), expected, "input {input:?}");
+        }
+        // `scrub(str(value))`: a non-string is rendered as Python's `str` first.
+        assert_eq!(scrub(&json!(7)), "7");
+        assert_eq!(scrub(&Value::Null), "None");
+    }
+
+    proptest! {
+        #[test]
+        fn redaction_never_panics_and_is_stable_on_clean_text(text in "[a-z :=_./-]{0,80}") {
+            let _ = scrub(&Value::from(text.as_str()));
+            if !text.contains(':') && !text.contains('=') && !text.contains("/") {
+                prop_assert_eq!(adapters_redact(&text), text);
+            }
+        }
+    }
+
+    #[test]
+    fn redact_v1_keeps_the_first_100_keys_in_key_order() {
+        // v1 keeps the first 100 in insertion order; v2's objects are sorted, so it keeps the 100 smallest keys.
+        // Results with more than 100 keys therefore hash differently from v1 (a flagged difference).
+        let map: Map<String, Value> = (0..150).rev().map(|n| (format!("k{n:03}"), json!(n))).collect();
+        let red = redact_v1(&Value::Object(map));
+        let keys: Vec<&String> = red.as_object().unwrap().keys().collect();
+        assert_eq!(keys.len(), 100);
+        assert_eq!(keys.first().map(|k| k.as_str()), Some("k000"));
+        assert_eq!(keys.last().map(|k| k.as_str()), Some("k099"));
+    }
+
+    #[test]
+    fn transcript_entries_are_cleaned_as_v1_cleans_them() {
+        let raw = json!([{"id": "e1", "kind": "tool", "ts": 5, "text": "api_key=abc", "output": null, "turn": 150,
+            "status": "ok", "exit_code": 2, "tool": {"name": "Bash", "title": null, "input": "password=x"},
+            "files": [{"path": "a.rs"}, {"path": ""}, "x", {"path": "b", "change": null}],
+            "items": [{"text": "do", "done": 1}, {"done": 0}], "usage": {"in": 3, "out": 1.5, "bad": "x", "b": true},
+            "steer_id": "s".repeat(130), "mode": "interruptxxxxxxxxx", "session_id": "sess-1",
+            "url": "https://example.com/a?b=1"}]);
+        let cleaned = clean_entries(&raw, Some("worker-1"), TsUs(T0)).unwrap();
+        // Captured from v1 `live.clean_entries` with the clock at T0.
+        let expected = json!({"exit_code": 2, "files": [{"change": "update", "path": "a.rs"},
+            {"change": "None", "path": "b"}], "id": "e1", "items": [{"done": true, "text": "do"},
+            {"done": false, "text": null}], "kind": "tool", "mode": "interruptxxxxxxx", "session_id": "sess-1",
+            "status": "ok", "steer_id": "s".repeat(120), "text": "api_key=[redacted]",
+            "tool": {"input": "password=[redacted]", "name": "Bash"}, "ts": 5.0, "turn": 99,
+            "updated_at": "2023-11-14T22:13:20+00:00", "url": "https://example.com/a?b=1",
+            "usage": {"in": 3, "out": 1.5}, "worker_id": "worker-1"});
+        assert_eq!(Value::Object(cleaned[0].clone()), expected);
+        // A later entry with the same id replaces the earlier one in its place.
+        let raw = json!([{"id": "e1", "kind": "tool"}, {"id": "e2", "kind": "message", "turn": -3,
+            "url": "http://example.com", "session_id": "bad id"}, {"id": "e1", "kind": "message", "text": 7}]);
+        let cleaned = clean_entries(&raw, Some("worker-1"), TsUs(T0)).unwrap();
+        assert_eq!(cleaned.len(), 2);
+        assert_eq!(cleaned[0]["kind"], "message");
+        assert_eq!(cleaned[0]["text"], "7");
+        assert_eq!(cleaned[0]["ts"], json!(1_700_000_000.0));
+        assert_eq!(cleaned[1]["turn"], 0);
+        assert!(cleaned[1].get("url").is_none() && cleaned[1].get("session_id").is_none());
+        for (bad, text) in [
+            (json!({}), "Transcript batches contain at most 200 entries"),
+            (
+                Value::Array(vec![json!({"id": "x", "kind": "message"}); 201]),
+                "Transcript batches contain at most 200 entries",
+            ),
+            (json!(["x"]), "Transcript entries must be objects"),
+            (
+                json!([{"id": "bad id", "kind": "message"}]),
+                "Transcript entry requires a valid id and kind",
+            ),
+            (
+                json!([{"id": "x", "kind": "shout"}]),
+                "Transcript entry requires a valid id and kind",
+            ),
+        ] {
+            assert_eq!(
+                clean_entries(&bad, None, TsUs(T0)),
+                Err(Rejection::BadRequest(text.into()))
+            );
+        }
+    }
+
+    fn with_steering(w: &mut World) {
+        let mut step = w.view.step("job-1").unwrap();
+        step.ext.insert(
+            "steering".into(),
+            json!([{"id": "s1", "text": "use tabs", "mode": "queue", "status": "pending", "created_at": "t"},
+                {"id": "s2", "text": "stop", "mode": "interrupt", "status": "pending", "created_at": "t"},
+                {"id": "s3", "text": "old", "mode": "queue", "status": "rejected", "reason": "late", "created_at": "t"}]),
+        );
+        w.view.put(&step);
+    }
+
+    #[test]
+    fn a_transcript_batch_settles_steering_and_goes_to_the_transcript_store() {
+        let mut w = world();
+        with_steering(&mut w);
+        let b = body(json!({"job_id": "job-1", "lease_token": "tok-1", "entries": [
+            {"id": "u1", "kind": "user", "steer_id": "s1"},
+            {"id": "x2", "kind": "system", "status": "error", "steer_id": "s2", "text": "busy", "output": "o"},
+            {"id": "x3", "kind": "message", "steer_id": "s3"},
+            {"id": "m4", "kind": "message", "text": "token=abcdefgh"}]}));
+        let decision = transcript(&mut w.ctx(), "worker-1", &b).unwrap();
+        assert!(kinds(&decision).contains(&"job.steer_updated".to_string()));
+        let [Outbound::Service { service, payload }] = &decision.outbox[..] else {
+            panic!("{decision:?}")
+        };
+        assert_eq!(service, TRANSCRIPT_SERVICE);
+        assert_eq!(payload["op"], "upsert");
+        assert_eq!(payload["run_id"], "run-1");
+        let entries = payload["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["id"], "steer-s1");
+        assert_eq!(entries[0]["status"], "applied");
+        assert_eq!(entries[0]["text"], "use tabs");
+        assert_eq!(entries[1]["id"], "steer-s2");
+        assert_eq!(entries[1]["kind"], "user");
+        assert_eq!(entries[1]["status"], "rejected");
+        assert_eq!(entries[1]["reason"], "busy");
+        assert!(entries[1].get("output").is_none());
+        assert_eq!(entries[2]["kind"], "user");
+        assert_eq!(entries[2]["reason"], "late");
+        assert_eq!(entries[3]["text"], "token=[redacted]");
+        let Reply::V1(reply) = &decision.reply else { panic!() };
+        assert_eq!(reply["cancelled"], false);
+        assert_eq!(reply["steer"], json!([]));
+        w.commit(&decision);
+        let steering = w.view.step("job-1").unwrap().to_v1()["steering"].clone();
+        assert_eq!(steering[0]["status"], "applied");
+        assert_eq!(steering[0]["applied_at"], "2023-11-14T22:13:20+00:00");
+        assert_eq!(steering[1]["status"], "rejected");
+        // A batch that settles nothing writes nothing and still answers the pending steering.
+        let mut w = world();
+        with_steering(&mut w);
+        let b = body(json!({"job_id": "job-1", "lease_token": "tok-1"}));
+        let decision = transcript(&mut w.ctx(), "worker-1", &b).unwrap();
+        assert!(decision.events.is_empty() && decision.outbox.is_empty());
+        let Reply::V1(reply) = &decision.reply else { panic!() };
+        assert_eq!(reply["steer"].as_array().map(Vec::len), Some(2));
+        // Under someone else's lease the batch is refused.
+        let b = body(json!({"job_id": "job-1", "lease_token": "tok-1", "entries": []}));
+        assert!(matches!(
+            transcript(&mut w.ctx(), "worker-2", &b),
+            Err(Rejection::Forbidden(_))
+        ));
+    }
+
+    #[test]
+    fn a_heartbeat_adopts_an_imported_lease_that_has_no_row() {
+        let mut w = world();
+        // A step imported from v1: the deadline is only in the document.
+        w.view.leases.clear();
+        let b = body(json!({"job_id": "job-1", "lease_token": "tok-1"}));
+        for _ in 0..4 {
+            w.advance(60.0);
+            let decision = heartbeat_with(&mut w.ctx(), "worker-1", &b, &Fake::default()).unwrap();
+            w.commit(&decision);
+            assert!(w.view.lease("job-1").is_some(), "the renewal wrote a row");
+            assert!(crate::expiry::recover_with(&mut w.ctx(), &Fake::default()).is_empty());
+        }
+        // 240 s after the document's deadline the worker still holds a live lease.
+        assert!(check(&w.view, "worker-1", "job-1", "tok-1", w.now, false).is_ok());
+        assert_eq!(
+            w.view.lease("job-1").unwrap().token_hash,
+            token_sha256("tok-1").to_vec()
+        );
+    }
+
+    fn worker_submission(cmd: crate::command::worker::Cmd) -> crate::engine::Submission {
+        crate::engine::Submission::new(
+            crate::engine::Command::Worker(cmd),
+            crate::engine::Actor::new("worker-1"),
+        )
+    }
+
+    #[test]
+    fn worker_commands_decide_end_to_end_without_unwired_seams() {
+        use crate::command::worker::Cmd;
+        let mut w = world();
+        // A progress event.
+        let event = Cmd::Event {
+            worker_id: "worker-1".into(),
+            body: body(
+                json!({"job_id": "job-1", "lease_token": "tok-1", "kind": "command.started",
+                "data": {"argv": ["ls"], "api_token": "tok-1"}}),
+            ),
+        };
+        let decision = crate::engine::decide(&mut w.ctx(), worker_submission(event)).unwrap();
+        assert!(
+            kinds(&decision).iter().any(|k| k.contains("worker.command.started")),
+            "{decision:?}"
+        );
+        assert!(!format!("{decision:?}").contains("tok-1"));
+        w.commit(&decision);
+        // A transcript batch.
+        let batch = Cmd::Transcript {
+            worker_id: "worker-1".into(),
+            body: body(json!({"job_id": "job-1", "lease_token": "tok-1", "entries": [{"id": "a", "kind": "message"}]})),
+        };
+        let decision = crate::engine::decide(&mut w.ctx(), worker_submission(batch)).unwrap();
+        assert_eq!(decision.outbox.len(), 1);
+        // An artifact upload.
+        let upload = Cmd::UploadArtifactMeta {
+            worker_id: "worker-1".into(),
+            body: crate::complete::artifact_body(
+                &body(json!({"job_id": "job-1", "lease_token": "tok-1", "name": "notes.txt", "data": "aGk="})),
+                Some(b"hi"),
+            ),
+        };
+        let decision = crate::engine::decide(&mut w.ctx(), worker_submission(upload)).unwrap();
+        assert!(
+            kinds(&decision).iter().any(|k| k.contains("artifact.created")),
+            "{decision:?}"
+        );
+        w.commit(&decision);
+        // A completion of a cancelled step is acknowledged.
+        let mut doc = w.view.step("job-1").unwrap().to_v1();
+        doc["status"] = json!("cancelled");
+        w.put_step(doc);
+        let complete = Cmd::Complete {
+            worker_id: "worker-1".into(),
+            body: body(json!({"job_id": "job-1", "lease_token": "tok-1", "result": {"ok": true, "summary": "done"}})),
+        };
+        let decision = crate::engine::decide(&mut w.ctx(), worker_submission(complete)).unwrap();
+        assert_eq!(decision.reply, Reply::V1(json!({"ok": true, "cancelled": true})));
+        assert!(
+            kinds(&decision).iter().any(|k| k.contains("job.cancel_acknowledged")),
+            "{decision:?}"
+        );
     }
 }

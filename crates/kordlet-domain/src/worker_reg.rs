@@ -256,17 +256,30 @@ pub fn normalize_repo(value: &str) -> Result<String, Rejection> {
             Some((user, host)) => (Some(user), host),
             None => (None, netloc),
         };
-        let (hostname, port) = match host.split_once(':') {
-            Some((name, port)) => (name, port),
-            None => (host, ""),
+        // `urlsplit`: a bracketed host is an IPv6 literal; brackets that do not pair are refused.
+        let (hostname, port) = if let Some(bracketed) = host.strip_prefix('[') {
+            let (name, after) = bracketed.split_once(']').ok_or_else(|| bad("Invalid IPv6 URL"))?;
+            (name, after.strip_prefix(':').unwrap_or(""))
+        } else if netloc.contains('[') || netloc.contains(']') {
+            return Err(bad("Invalid IPv6 URL"));
+        } else {
+            host.split_once(':').unwrap_or((host, ""))
         };
+        // `SplitResult.port`: ASCII digits or a refusal naming the text, then the 0-65535 range.
         let port = if port.is_empty() {
             0
+        } else if port.chars().all(|c| c.is_ascii_digit()) {
+            let digits = port.trim_start_matches('0');
+            match digits.parse::<u32>() {
+                Ok(n) if n <= 65_535 => n,
+                _ if digits.is_empty() => 0,
+                _ => return Err(bad("Port out of range 0-65535")),
+            }
         } else {
-            port.parse::<u32>()
-                .map_err(|_| bad(&format!("Port could not be cast to integer value as '{port}'")))?
+            return Err(bad(&format!("Port could not be cast to integer value as '{port}'")));
         };
-        let credentials = userinfo.is_some_and(|u| !u.is_empty());
+        // `username or password`: `https://:@github.com/...` has neither.
+        let credentials = userinfo.is_some_and(|u| u.split(':').any(|part| !part.is_empty()));
         if !hostname.eq_ignore_ascii_case("github.com")
             || credentials
             || port != 0
@@ -596,5 +609,34 @@ mod tests {
             assert!(branch_name(&json!(name)).is_err(), "{name}");
         }
         assert!(is_node(&json!("host-a_1")) && !is_node(&json!("Host")));
+    }
+
+    #[test]
+    fn repository_urls_are_refused_with_v1_texts() {
+        // Captured from v1 `projects.normalize_repo` (urlsplit's port and IPv6 rules).
+        let refused = |text: &str| Err(Rejection::BadRequest(text.to_string()));
+        for (input, expected) in [
+            ("https://github.com:99999/a/b", refused("Port out of range 0-65535")),
+            (
+                "https://[::1]/a/b",
+                refused("Use a credential-free github.com repository URL"),
+            ),
+            ("https://:@github.com/a/b", Ok("a/b".to_string())),
+            ("https://github.com:0000/a/b", Ok("a/b".to_string())),
+            ("https://[github.com/a/b", refused("Invalid IPv6 URL")),
+            ("https://gith]ub.com/a/b", refused("Invalid IPv6 URL")),
+            (
+                "https://github.com:443/a/b",
+                refused("Use a credential-free github.com repository URL"),
+            ),
+            (
+                concat!("https://github.com", ":12a/a/b"),
+                refused("Port could not be cast to integer value as '12a'"),
+            ),
+            ("https://github.com:/a/b", Ok("a/b".to_string())),
+            ("https://[::1:/a/b", refused("Invalid IPv6 URL")),
+        ] {
+            assert_eq!(normalize_repo(input), expected, "{input}");
+        }
     }
 }
