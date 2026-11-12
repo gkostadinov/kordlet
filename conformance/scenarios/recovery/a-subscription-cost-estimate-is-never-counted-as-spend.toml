@@ -1,0 +1,113 @@
+name = "a-subscription-cost-estimate-is-never-counted-as-spend"
+area = "recovery"
+description = """
+An API-price estimate that a subscription session reports is not money spent: a step with a 26 dollar estimate does not
+reach the 25 dollar limit, and a later infrastructure failure is still recovered. Only a billed cost counts, and when a step
+reports 26 dollars billed the next recovery stops at the cost limit and says what was spent."""
+guarantees = [5]
+covers = [
+  "tests/test_controller_recovery.py::test_a_subscription_estimate_never_reaches_the_cost_limit",
+  "tests/test_controller_recovery.py::test_successful_source_cost_counts_towards_later_recovery_limit",
+  "tests/test_recovery.py::test_a_subscription_cost_estimate_is_not_spend",
+]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0 }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement and verify a bounded feature", idempotency_key = "estimated", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { estimated = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { i1 = "/job/id", t1 = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${i1}", lease_token = "${t1}", result = { ok = true, summary = "Implemented", usage = { total_cost_usd = 26 }, data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { x1 = "/job/id", y1 = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${x1}", lease_token = "${y1}", result = { ok = false, summary = "Runtime missing", data = { failure = { category = "dependency", reason = "dependency_tool_missing" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${estimated}"
+expect = [
+  { pointer = "/recovery/reason_code", not_equals = "cost_budget_exhausted" },
+  { pointer = "/recovery/status", one_of = ["queued", "waiting"] },
+]
+
+[[step]]
+path = "/api/v1/runs/${estimated}/cancel"
+body = {}
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement and verify a bounded feature", idempotency_key = "billed", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { billed = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { i2 = "/job/id", t2 = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${i2}", lease_token = "${t2}", result = { ok = true, summary = "Implemented", usage = { total_cost_usd = 26, billed_cost_usd = 26 }, data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { x2 = "/job/id", y2 = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${x2}", lease_token = "${y2}", result = { ok = false, summary = "Runtime missing", data = { failure = { category = "dependency", reason = "dependency_tool_missing" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${billed}"
+expect = [
+  { pointer = "/recovery/reason_code", equals = "cost_budget_exhausted" },
+  { pointer = "/recovery/observed_cost_usd", equals = 26 },
+  { pointer = "/recovery/cost_limit_usd", equals = 25 },
+]

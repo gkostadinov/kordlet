@@ -1,0 +1,74 @@
+name = "a-failed-dependency-test-retries-the-same-pinned-source-without-a-code-cycle"
+area = "recovery"
+description = """
+A test step that fails because a tool is missing, before it recorded any source, is an infrastructure failure: it is
+retried on another machine with exactly the same workspace and no repair cycle is spent."""
+guarantees = [3, 5]
+covers = ["tests/test_controller_recovery.py::test_pre_git_dependency_test_failure_retries_same_pinned_source_without_code_cycle"]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0 }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement and verify a bounded feature", idempotency_key = "fixture", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { impl = "/job/id", impl_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${impl}", lease_token = "${impl_token}", result = { ok = true, summary = "Implemented", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { test = "/job/id", test_token = "/job/lease_token", workspace = "/job/workspace" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${test}", lease_token = "${test_token}", result = { ok = false, summary = "Runtime executable missing", data = { failure = { category = "dependency", reason = "dependency_tool_missing" } } } }
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/claim"
+body = {}
+save = { retest = "/job/id", retest_token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/stage", equals = "test" },
+  { pointer = "/job/id", equals = "${test}" },
+  { pointer = "/job/workspace", equals = "${workspace}" },
+]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/cycle"
+equals = 0

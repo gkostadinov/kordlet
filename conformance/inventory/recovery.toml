@@ -1,0 +1,180 @@
+# The v1 tests that the `recovery` scenarios draw from, and what became of each.
+# A test either names the scenarios of this area that cover its behaviour, or the reason none does.
+
+area = "recovery"
+
+[[test]]
+test = "tests/test_retry.py::test_identical_failures_on_different_leases_are_not_http_replays"
+scenarios = ["identical-failures-on-different-leases-are-not-replays-of-one-request"]
+
+[[test]]
+test = "tests/test_retry.py::test_explicit_third_attempt_does_not_increase_automatic_budget"
+scenarios = ["an-explicit-third-attempt-does-not-raise-the-automatic-budget"]
+
+[[test]]
+test = "tests/test_retry.py::test_cancelled_unstarted_parallel_tasks_resume_from_original_plan"
+scenarios = ["cancelled-unstarted-parallel-steps-resume-from-the-original-plan"]
+
+[[test]]
+test = "tests/test_retry.py::test_publication_exhaustion_active_jobs_and_old_cycles_are_rejected"
+scenarios = ["a-retry-is-refused-for-a-step-that-did-not-fail-or-while-work-is-active"]
+
+[[test]]
+test = "tests/test_retry.py::test_lane_retry_restores_current_stage_without_creating_a_new_run"
+scenarios = ["a-retry-in-a-card-lane-restores-the-current-stage-in-the-same-run"]
+
+[[test]]
+test = "tests/test_recovery.py::test_a_subscription_cost_estimate_is_not_spend"
+scenarios = ["a-subscription-cost-estimate-is-never-counted-as-spend"]
+
+[[test]]
+test = "tests/test_recovery.py::test_review_findings_get_six_repair_rounds_by_default"
+scenarios = ["review-findings-get-six-repair-rounds-by-default"]
+
+[[test]]
+test = "tests/test_recovery.py::test_parallel_steps_that_conflict_get_a_combining_step_not_an_owner_stop"
+scenarios = ["parallel-steps-that-conflict-are-combined-by-a-new-step-and-tested-again"]
+
+[[test]]
+test = "tests/test_recovery.py::test_repeated_fingerprint_and_source_without_progress_escalates_across_restart"
+scenarios = ["a-repair-that-changes-nothing-stops-after-three-identical-findings"]
+
+[[test]]
+test = "tests/test_recovery.py::test_manual_retries_infrastructure_in_current_lane_but_never_repairs_code"
+scenarios = ["a-manual-review-finding-stops-for-an-owner-repair-in-the-implementation-lane"]
+
+[[test]]
+test = "tests/test_recovery.py::test_completed_and_imported_history_questions_can_only_retry_the_answer_stage"
+scenarios = ["a-failed-answer-on-a-finished-run-is-retried-as-an-answer-and-never-gains-source-authority"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_a_review_answer_without_a_readable_verdict_is_reviewed_again"
+scenarios = ["a-review-answer-without-a-readable-verdict-is-reviewed-again"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_a_step_the_worker_stopped_for_time_is_retried_with_twice_the_time"
+scenarios = ["a-step-the-worker-stopped-for-time-is-retried-with-twice-the-time"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_a_timed_out_step_hands_its_finished_work_to_the_retry"
+scenarios = ["a-timed-out-step-hands-its-finished-work-to-the-retry"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_a_plan_split_into_parts_becomes_one_step_whose_agent_runs_subagents"
+scenarios = ["a-plan-split-into-parts-becomes-one-step-unless-the-project-runs-parts-in-parallel"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_an_owner_chosen_harness_survives_a_retry_and_auto_may_switch"
+scenarios = ["an-auto-step-may-switch-harness-on-an-owner-retry", "an-owner-chosen-harness-survives-a-retry"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_an_auto_step_takes_a_free_machine_of_the_other_harness"
+scenarios = ["an-auto-step-takes-a-free-machine-of-the-other-harness", "an-owner-chosen-step-waits-for-its-harness-rather-than-take-the-other"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_a_timeout_whose_agent_may_still_run_still_waits_for_reconciliation"
+scenarios = ["a-timeout-whose-agent-may-still-run-waits-for-reconciliation"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_a_step_whose_harness_no_online_worker_offers_moves_to_one_that_is_offered"
+scenarios = ["a-step-whose-harness-no-online-worker-offers-moves-to-one-that-is-offered"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_a_busy_worker_that_offers_the_harness_is_waited_for"
+scenarios = ["a-busy-worker-that-offers-the-harness-is-waited-for"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_only_an_object_that_ends_the_answer_counts_as_a_verdict"
+scenarios = ["only-a-json-object-that-ends-the-answer-counts-as-a-review-verdict"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_managed_default_static_optin_and_explicit_disable"
+scenarios = ["automatic-recovery-is-off-by-default-and-on-for-managed-projects-unless-disabled"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_infrastructure_retry_exceeds_legacy_attempt_limit_and_preserves_full_failure"
+scenarios = ["an-infrastructure-retry-goes-beyond-the-attempt-limit-and-keeps-the-whole-failure"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_first_wait_survives_restart_and_remains_free_until_worker_returns"
+scenarios = ["a-first-wait-survives-a-restart-and-is-free-until-a-machine-returns"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_active_workflow_defers_repair_without_rejecting_valid_completion"
+dropped = "Needs a second workflow step queued in the same run while the review completes; only an edit of the stored steps creates that state."
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_pause_and_cancel_cannot_spend_recovery_or_start_new_source_attempt"
+scenarios = ["pause-and-cancel-cannot-start-a-recovery-attempt"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_disappeared_target_releases_routing_pin_without_changing_human_requirements"
+scenarios = ["a-disappeared-recovery-target-releases-the-pin-but-not-the-human-requirements"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_pre_git_dependency_test_failure_retries_same_pinned_source_without_code_cycle"
+scenarios = ["a-failed-dependency-test-retries-the-same-pinned-source-without-a-code-cycle"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_a_project_without_its_own_limit_gets_six_repairs_and_none_goes_past_ten"
+scenarios = ["a-project-repair-limit-below-the-default-wins", "no-repair-limit-goes-past-ten-rounds", "review-findings-get-six-repair-rounds-by-default"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_failed_step_with_unbundled_changes_still_recovers"
+scenarios = ["a-failed-step-with-unbundled-changes-still-recovers"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_manual_review_finding_stops_for_owner_repair_in_implement"
+scenarios = ["a-manual-review-finding-stops-for-an-owner-repair-in-the-implementation-lane"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_uncertain_implementation_and_vanished_queued_target_both_stop_boundedly"
+scenarios = ["an-uncertain-implementation-waits-a-bounded-time-and-then-stops-for-the-owner"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_a_subscription_estimate_never_reaches_the_cost_limit"
+scenarios = ["a-subscription-cost-estimate-is-never-counted-as-spend"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_successful_source_cost_counts_towards_later_recovery_limit"
+scenarios = ["a-subscription-cost-estimate-is-never-counted-as-spend"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_missing_recovery_target_never_returns_to_known_bad_quota_pair_and_wait_is_finite"
+scenarios = ["a-missing-recovery-target-never-sends-the-step-back-to-the-failing-machine-and-the-wait-is-finite"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_old_completed_run_answer_recovery_cannot_gain_source_authority"
+scenarios = ["a-failed-answer-on-a-finished-run-is-retried-as-an-answer-and-never-gains-source-authority"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_retarget_respects_narrow_recovery_provider_policy_and_busy_wait_bound"
+scenarios = ["recovery-keeps-to-a-narrow-provider-policy-and-resumes-when-the-allowed-machine-returns"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_failed_implementation_repairs_same_dag_task_without_dropping_dependent_work"
+scenarios = ["a-failed-implementation-is-repaired-in-place-without-dropping-its-dependent-work"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_parallel_steps_that_conflict_are_combined_by_a_new_step_and_tested_again"
+scenarios = ["parallel-steps-that-conflict-are-combined-by-a-new-step-and-tested-again"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_waiting_answer_recovery_never_backfills_failure_and_final_reply_is_single"
+scenarios = ["a-waiting-answer-shows-no-failure-and-ends-with-a-single-reply"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_two_failed_parallel_roots_repair_in_place_and_preserve_both_dependent_chains"
+scenarios = ["two-failed-parallel-roots-are-repaired-in-place-and-keep-both-dependent-chains"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_owner_repair_clears_only_source_notice_and_wait_without_resetting_automatic_history"
+scenarios = ["an-owner-repair-clears-the-recovery-notice-and-queues-the-owner-repair"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_owner_retry_clears_stale_notice_and_routing_but_keeps_other_attention_and_budgets"
+scenarios = ["an-owner-retry-clears-a-stale-recovery-notice-and-routing-and-resumes-the-step"]
+
+[[test]]
+test = "tests/test_controller_recovery.py::test_invalid_policy_stops_visibly_without_rolling_back_result"
+scenarios = ["an-invalid-recovery-policy-stops-visibly-without-undoing-the-result"]

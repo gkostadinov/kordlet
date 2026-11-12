@@ -1,0 +1,149 @@
+name = "parallel-steps-that-conflict-are-combined-by-a-new-step-and-tested-again"
+area = "recovery"
+description = """
+When the trusted test step reports that two parallel steps changed the same lines, the owner is not asked: recovery
+queues a step that combines the parallel changes from their two bundles and the details of both, and runs the tests again on the
+combined source in a new cycle."""
+guarantees = [3, 5]
+covers = [
+  "tests/test_controller_recovery.py::test_parallel_steps_that_conflict_are_combined_by_a_new_step_and_tested_again",
+  "tests/test_recovery.py::test_parallel_steps_that_conflict_get_a_combining_step_not_an_owner_stop",
+]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0 }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement and verify a bounded feature", idempotency_key = "fixture", external_plan = { summary = "One task", tasks = [{ id = "model", title = "Model", prompt = "Build the model", harness = "codex", depends_on = [] }, { id = "layout", title = "Layout", prompt = "Use it in layout", harness = "codex", depends_on = ["model"] }, { id = "project", title = "Project", prompt = "Use it in project", harness = "codex", depends_on = ["model"] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { m = "/job/id", m_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/artifacts"
+body = { job_id = "${m}", lease_token = "${m_token}", name = "m.bundle", data = "c291cmNlIGI=" }
+save = { mb_id = "/id", mb_sha = "/sha256" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${m}", lease_token = "${m_token}", result = { ok = true, summary = "Model built", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${mb_id}", sha256 = "${mb_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { layout = "/job/id", layout_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/title", equals = "Layout" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/artifacts"
+body = { job_id = "${layout}", lease_token = "${layout_token}", name = "layout.bundle", data = "c291cmNlIGM=" }
+save = { layout_b_id = "/id", layout_b_sha = "/sha256" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${layout}", lease_token = "${layout_token}", result = { ok = true, summary = "Layout done", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "cccccccccccccccccccccccccccccccccccccccc", bundle = { id = "${layout_b_id}", sha256 = "${layout_b_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "cccccccccccccccccccccccccccccccccccccccc" } } } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { project = "/job/id", project_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/title", equals = "Project" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/artifacts"
+body = { job_id = "${project}", lease_token = "${project_token}", name = "project.bundle", data = "c291cmNlIGQ=" }
+save = { project_b_id = "/id", project_b_sha = "/sha256" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${project}", lease_token = "${project_token}", result = { ok = true, summary = "Project done", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "dddddddddddddddddddddddddddddddddddddddd", bundle = { id = "${project_b_id}", sha256 = "${project_b_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "dddddddddddddddddddddddddddddddddddddddd" } } } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { test = "/job/id", test_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${test}", lease_token = "${test_token}", result = { ok = false, summary = "Dependency merge conflict; requires repair: apps/desktop/DESIGN_SYSTEM.md", error = "authority_required", data = { failure = { category = "configuration", reason = "authority_required", repair_code = false } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/recovery/status", equals = "queued" },
+  { pointer = "/recovery/requires_owner", equals = false },
+  { pointer = "/recovery/summary", contains = "Parallel steps changed the same lines; combining them" },
+]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { combine = "/job/id", combine_token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/stage", equals = "implement" },
+  { pointer = "/job/title", equals = "Combine parallel changes" },
+  { pointer = "/job/cycle", equals = 1 },
+  { pointer = "/job/workspace/bundles/*/head", equals = ["cccccccccccccccccccccccccccccccccccccccc", "dddddddddddddddddddddddddddddddddddddddd"] },
+  { pointer = "/job/prompt", contains = "Layout done" },
+  { pointer = "/job/prompt", contains = "Project done" },
+]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/artifacts"
+body = { job_id = "${combine}", lease_token = "${combine_token}", name = "combined.bundle", data = "c291cmNlIGU=" }
+save = { cb_id = "/id", cb_sha = "/sha256" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${combine}", lease_token = "${combine_token}", result = { ok = true, summary = "Combined", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", bundle = { id = "${cb_id}", sha256 = "${cb_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" } } } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { retest = "/job/id", retest_token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/stage", equals = "test" },
+  { pointer = "/job/cycle", equals = 1 },
+  { pointer = "/job/workspace/bundles/*/head", equals = ["eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"] },
+]

@@ -1,0 +1,67 @@
+name = "identical-failures-on-different-leases-are-not-replays-of-one-request"
+area = "recovery"
+description = """
+A step that fails the same way on two different leases is two failures, not one repeated request. The second attempt
+has a new token and its failure ends the run; only repeating that second request, with the same lease, is answered as an
+idempotent replay."""
+guarantees = [1, 15]
+covers = ["tests/test_retry.py::test_identical_failures_on_different_leases_are_not_http_replays"]
+
+[fixture.projects.demo]
+authorization = "Local retry fixture only"
+parallel_steps = true
+allowed_harnesses = ["codex"]
+max_attempts = 2
+max_repairs = 0
+test_commands = [["@python", "-m", "unittest"]]
+
+[[fixture.workers]]
+id = "worker"
+machine = "local"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Read-only planner failover", idempotency_key = "same-result" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { first = "/job/id", first_token = "/job/lease_token" }
+expect = [{ pointer = "/job/attempt", equals = 1 }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${first}", lease_token = "${first_token}", result = { ok = false, summary = "Temporary network unavailable", error = "network", data = { failure = { category = "network", reason = "transport_unavailable" } } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { second = "/job/id", second_token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/attempt", equals = 2 },
+  { pointer = "/job/id", equals = "${first}" },
+  { pointer = "/job/lease_token", not_equals = "${first_token}" },
+]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${second}", lease_token = "${second_token}", result = { ok = false, summary = "Temporary network unavailable", error = "network", data = { failure = { category = "network", reason = "transport_unavailable" } } } }
+expect = [{ pointer = "/ok", equals = true }, { pointer = "/idempotent", exists = false }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/status", equals = "failed" }, { pointer = "/jobs/0/status", equals = "failed" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${second}", lease_token = "${second_token}", result = { ok = false, summary = "Temporary network unavailable", error = "network", data = { failure = { category = "network", reason = "transport_unavailable" } } } }
+expect = [{ pointer = "/idempotent", equals = true }]

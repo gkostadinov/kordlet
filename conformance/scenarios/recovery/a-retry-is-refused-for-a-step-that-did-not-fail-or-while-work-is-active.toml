@@ -1,0 +1,83 @@
+name = "a-retry-is-refused-for-a-step-that-did-not-fail-or-while-work-is-active"
+area = "recovery"
+description = """
+An owner retry needs a failed step of the current stage. A step that succeeded cannot be retried, an unknown step
+is not found, and while the retried step is queued another retry request is refused."""
+guarantees = [8]
+covers = ["tests/test_retry.py::test_publication_exhaustion_active_jobs_and_old_cycles_are_rejected"]
+
+[fixture.projects.demo]
+authorization = "Local retry fixture only"
+parallel_steps = true
+allowed_harnesses = ["codex"]
+max_attempts = 2
+max_repairs = 0
+test_commands = [["@python", "-m", "unittest"]]
+
+[[fixture.workers]]
+id = "worker"
+machine = "local"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Verify existing behavior", idempotency_key = "idea", external_plan = { summary = "Inspect", tasks = [{ id = "inspect", title = "Inspect", prompt = "Inspect approved behavior", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { impl = "/job/id", impl_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${impl}", lease_token = "${impl_token}", result = { ok = true, summary = "Behavior exists", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { test = "/job/id", test_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${test}", lease_token = "${test_token}", result = { ok = false, summary = "Incorrect discovery configuration", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/status", equals = "failed" }]
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${impl}", idempotency_key = "succeeded-step" }
+status = 409
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "job-does-not-exist", idempotency_key = "unknown" }
+status = 404
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${test}", idempotency_key = "accepted" }
+expect = [{ pointer = "/next_attempt", equals = 2 }]
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${test}", idempotency_key = "active" }
+status = 409
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/jobs/[id=${test}]/0/status", equals = "queued" },
+  { pointer = "/jobs/[id=${test}]/0/attempt", equals = 1 },
+]

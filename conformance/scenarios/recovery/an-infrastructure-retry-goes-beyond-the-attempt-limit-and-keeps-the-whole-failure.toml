@@ -1,0 +1,73 @@
+name = "an-infrastructure-retry-goes-beyond-the-attempt-limit-and-keeps-the-whole-failure"
+area = "recovery"
+description = """
+A quota failure is an infrastructure problem: recovery retries the step on the other machine and harness although the
+project allows a single attempt, charges no repair cycle, tells the owner what happened, and keeps the failed attempt's
+complete failure in the step's history. The step's public view hides its dispatch workspace."""
+guarantees = [5]
+covers = ["tests/test_controller_recovery.py::test_infrastructure_retry_exceeds_legacy_attempt_limit_and_preserves_full_failure"]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0 }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement and verify a bounded feature", idempotency_key = "fixture", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Provider unavailable", data = { failure = { category = "quota" }, git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/cycle", equals = 0 },
+  { pointer = "/recovery/status", equals = "queued" },
+  { pointer = "/recovery/summary", contains = "Quota unavailable" },
+]
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/claim"
+body = {}
+save = { retry = "/job/id", retry_token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/id", equals = "${job}" },
+  { pointer = "/job/attempt", equals = 2 },
+  { pointer = "/job/harness", equals = "claude" },
+  { pointer = "/job/attempt_history/0/result/data/failure/category", equals = "quota" },
+]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/-1/dispatch_workspace"
+exists = false

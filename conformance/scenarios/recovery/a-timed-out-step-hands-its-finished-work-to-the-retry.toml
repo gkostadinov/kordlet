@@ -1,0 +1,63 @@
+name = "a-timed-out-step-hands-its-finished-work-to-the-retry"
+area = "recovery"
+description = """
+When a step runs out of time after it produced a source checkpoint, the retry starts from that checkpoint instead
+of from scratch: the bundle the failed attempt uploaded is part of the retry's workspace."""
+guarantees = [2, 3, 5]
+covers = ["tests/test_controller_recovery.py::test_a_timed_out_step_hands_its_finished_work_to_the_retry"]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0 }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement and verify a bounded feature", idempotency_key = "fixture", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "unfinished.bundle", data = "dW5maW5pc2hlZCB3b3Jr" }
+save = { kept_id = "/id", kept_sha = "/sha256" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "The worker stopped Codex after 3602 s because the step ran out of time.", error = "timeout", data = { agent_stopped = true, git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${kept_id}", sha256 = "${kept_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } } }
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/claim"
+body = {}
+save = { again = "/job/id", again_token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/id", equals = "${job}" },
+  { pointer = "/job/attempt", equals = 2 },
+  { pointer = "/job/workspace/bundles", contains = { id = "${kept_id}", sha256 = "${kept_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } },
+]

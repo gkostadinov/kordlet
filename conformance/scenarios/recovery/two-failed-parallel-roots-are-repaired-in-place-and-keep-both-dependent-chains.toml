@@ -1,0 +1,124 @@
+name = "two-failed-parallel-roots-are-repaired-in-place-and-keep-both-dependent-chains"
+area = "recovery"
+description = """
+Two independent chains of steps each lose their first step to a finding. Both first steps are repaired in place and
+both dependent steps follow, so all four steps of the original plan succeed in the first cycle and the tests start; no repair
+cycle is spent and no step is added."""
+guarantees = [5]
+covers = ["tests/test_controller_recovery.py::test_two_failed_parallel_roots_repair_in_place_and_preserve_both_dependent_chains"]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0 }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement and verify a bounded feature", idempotency_key = "fixture", external_plan = { summary = "One task", tasks = [{ id = "first", title = "first", prompt = "Implement first", harness = "codex", depends_on = [] }, { id = "second", title = "second", prompt = "Implement second", harness = "codex", depends_on = ["first"] }, { id = "third", title = "third", prompt = "Implement third", harness = "claude", depends_on = [] }, { id = "fourth", title = "fourth", prompt = "Implement fourth", harness = "claude", depends_on = ["third"] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { r1 = "/job/id", r1_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/claim"
+body = {}
+save = { r2 = "/job/id", r2_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${r1}", lease_token = "${r1_token}", result = { ok = false, summary = "Concrete task finding", data = { failure = { category = "code" }, git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/complete"
+body = { job_id = "${r2}", lease_token = "${r2_token}", result = { ok = false, summary = "Concrete task finding", data = { failure = { category = "code" }, git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { s1 = "/job/id", s1_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${s1}", lease_token = "${s1_token}", result = { ok = true, summary = "Original DAG task succeeded", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { s2 = "/job/id", s2_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${s2}", lease_token = "${s2_token}", result = { ok = true, summary = "Original DAG task succeeded", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { s3 = "/job/id", s3_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${s3}", lease_token = "${s3_token}", result = { ok = true, summary = "Original DAG task succeeded", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/claim"
+body = {}
+save = { s4 = "/job/id", s4_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/complete"
+body = { job_id = "${s4}", lease_token = "${s4_token}", result = { ok = true, summary = "Original DAG task succeeded", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/cycle", equals = 0 },
+  { pointer = "/jobs/[stage=implement]", len = 4 },
+  { pointer = "/jobs/[stage=implement]/*/title", equals = ["first", "second", "third", "fourth"] },
+  { pointer = "/jobs/[stage=implement]/*/status", equals = ["succeeded", "succeeded", "succeeded", "succeeded"] },
+]

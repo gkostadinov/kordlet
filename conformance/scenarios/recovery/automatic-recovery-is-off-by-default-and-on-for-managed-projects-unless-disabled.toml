@@ -1,0 +1,114 @@
+name = "automatic-recovery-is-off-by-default-and-on-for-managed-projects-unless-disabled"
+area = "recovery"
+description = """
+A project without a recovery enrolment gets no automatic recovery: a quota failure ends its run and no recovery notice
+is recorded. A managed project gets recovery without enrolment, and an explicit disable wins over being managed."""
+guarantees = [5, 8]
+covers = ["tests/test_controller_recovery.py::test_managed_default_static_optin_and_explicit_disable"]
+
+[fixture.projects.static]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+
+[fixture.projects.disabled]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+managed = true
+recovery = { enabled = false }
+
+[fixture.projects.managed]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+managed = true
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["static", "disabled", "managed"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "static", idea = "Implement and verify a bounded feature", idempotency_key = "static", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run_static = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job_static = "/job/id", token_static = "/job/lease_token" }
+expect = [{ pointer = "/job/run_id", equals = "${run_static}" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job_static}", lease_token = "${token_static}", result = { ok = false, summary = "Provider unavailable", data = { failure = { category = "quota" }, git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "disabled", idea = "Implement and verify a bounded feature", idempotency_key = "disabled", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run_disabled = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job_disabled = "/job/id", token_disabled = "/job/lease_token" }
+expect = [{ pointer = "/job/run_id", equals = "${run_disabled}" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job_disabled}", lease_token = "${token_disabled}", result = { ok = false, summary = "Provider unavailable", data = { failure = { category = "quota" }, git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "managed", idea = "Implement and verify a bounded feature", idempotency_key = "managed", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run_managed = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job_managed = "/job/id", token_managed = "/job/lease_token" }
+expect = [{ pointer = "/job/run_id", equals = "${run_managed}" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job_managed}", lease_token = "${token_managed}", result = { ok = false, summary = "Provider unavailable", data = { failure = { category = "quota" }, git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run_static}"
+expect = [{ pointer = "/recovery", exists = false }, { pointer = "/status", equals = "failed" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run_disabled}"
+expect = [{ pointer = "/recovery", exists = false }, { pointer = "/status", equals = "failed" }]
+
+[[expect]]
+get = "/api/v1/runs/${run_managed}"
+pointer = "/recovery/status"
+one_of = ["queued", "waiting"]

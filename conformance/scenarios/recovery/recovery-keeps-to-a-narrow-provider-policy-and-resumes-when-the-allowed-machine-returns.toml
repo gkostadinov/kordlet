@@ -1,0 +1,92 @@
+name = "recovery-keeps-to-a-narrow-provider-policy-and-resumes-when-the-allowed-machine-returns"
+area = "recovery"
+description = """
+A project that allows recovery only on Claude does not hand a failed Codex step to a Codex machine that is online. The step
+waits for the Claude machine, and when it is back it takes the step."""
+guarantees = [5, 8]
+covers = ["tests/test_controller_recovery.py::test_retarget_respects_narrow_recovery_provider_policy_and_busy_wait_bound"]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0, allowed_harnesses = ["claude"], failover_harnesses = ["claude"] }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "c"
+harnesses = ["codex"]
+projects = ["demo"]
+register = false
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement and verify a bounded feature", idempotency_key = "fixture", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Provider unavailable", data = { failure = { category = "quota" }, git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+advance_clock = "50s"
+keep_fresh = ["a"]
+
+[[step]]
+as = "worker:c"
+path = "/api/v1/workers/register"
+body = { id = "c", machine = "c", harnesses = ["codex"], projects = ["demo"], capacity = 1 }
+
+[[step]]
+tick = true
+
+[[step]]
+as = "worker:c"
+path = "/api/v1/workers/c/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/heartbeat"
+body = {}
+
+[[step]]
+tick = true
+
+[[step]]
+advance_clock = "10s"
+keep_fresh = ["b"]
+
+[[step]]
+tick = true
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/claim"
+body = {}
+save = { moved = "/job/id", moved_token = "/job/lease_token" }
+expect = [{ pointer = "/job/id", equals = "${job}" }, { pointer = "/job/harness", equals = "claude" }]
