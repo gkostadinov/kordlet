@@ -245,7 +245,6 @@ async fn a_brain_submits_runs_with_its_own_source_and_trusted_permissions() {
 }
 
 #[tokio::test]
-#[ignore = "the follow-up decider calls a seam that P1-12 wires (followups.refresh_actions)"]
 async fn a_follow_up_question_goes_through_the_message_route_with_the_brains_scope() {
     let server = Server::start(seed()).await;
     let asked = server

@@ -98,7 +98,6 @@ async fn v1_checks_run_in_v1s_order_and_health_needs_no_credential() {
 }
 
 #[tokio::test]
-#[ignore = "claims run through domain seams that P1-12 wires (sched fallback and free harness)"]
 async fn a_grant_leaves_the_token_in_the_vault_and_only_its_hash_in_the_journal() {
     let server = Server::start(vec![demo_project(), run_doc(), step("plan", Value::Null)]).await;
     let registered = server.post("/api/v1/workers/register", registration(), WORKER_1).await;
@@ -244,7 +243,6 @@ async fn artifacts_are_stored_by_content_and_served_to_enrolled_callers_only() {
 }
 
 #[tokio::test]
-#[ignore = "claims run through domain seams that P1-12 wires (sched fallback, free harness, execution profile)"]
 async fn a_claim_waits_for_the_routers_answer_and_then_grants() {
     let server = Server::start(vec![demo_project(), run_doc(), step("implement", json!("codex"))]).await;
     let registered = server.post("/api/v1/workers/register", registration(), WORKER_1).await;
