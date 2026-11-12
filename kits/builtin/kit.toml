@@ -1,0 +1,8 @@
+# The builtin kit (L0). It ships in the repository and holds v1's prompts, review standard and output schemas.
+# Kit files are hashed byte for byte; prompt templates are rendered exactly as written, with no trailing newline.
+id = "builtin"
+layer = "L0"
+# The workflow whose prompts live under prompts/<workflow>/.
+workflow = "code-change"
+# Characters of always-on text (guardrails.md, playbook.md, tools.md) every session receives. L0 has none.
+context_cost = 0
