@@ -195,6 +195,11 @@ mod publication {
         }
     }
 
+    /// A change to a v1 result or row.
+    type Mutation = Box<dyn Fn(&mut Value)>;
+    /// A named change to a PR row.
+    type NamedMutation = (&'static str, fn(&mut Value));
+
     fn obj(value: Value) -> Map<String, Value> {
         value.as_object().cloned().unwrap_or_default()
     }
@@ -826,7 +831,7 @@ mod publication {
         // ::test_substituted_pending_pr_and_worker_reconciliation_claim_are_rejected
         let mismatch = bad("Pending publication does not match the exact authorized PR and source");
         let w = World::new();
-        let mutations: Vec<Box<dyn Fn(&mut Value)>> = vec![
+        let mutations: Vec<Mutation> = vec![
             Box::new(|r| r["ok"] = json!(true)),
             Box::new(|r| r["error"] = json!("merge_failed")),
             Box::new(|r| r["data"]["publication_pending"]["pending"] = json!(1)),
@@ -1336,7 +1341,7 @@ mod publication {
     #[test]
     fn retargeted_foreign_closed_or_unknown_prs_never_schedule_publication() {
         // test_publication_reconcile.py::test_retarged_fork_closed_and_unknown_pr_never_schedule_publication
-        let mutations: [(&str, fn(&mut Value)); 7] = [
+        let mutations: [NamedMutation; 7] = [
             ("target", |r| r["base"]["ref"] = json!("release")),
             ("source", |r| r["head"]["ref"] = json!("another-run")),
             ("fork", |r| r["head"]["repo"]["full_name"] = json!("foreign/demo")),
@@ -1766,7 +1771,6 @@ mod publication {
                 .ends_with("follow-up within its project scope:\nAdd a flag\nand docs")
         );
         assert_eq!(spec.request, task);
-        drop(ctx);
         w.view.apply_events(&decision.events);
         let child = w.view.run("run-child").unwrap().to_v1();
         assert_eq!(child["publication_title"], "Add a flag");
