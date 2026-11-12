@@ -17,7 +17,8 @@
 //!
 //! Cargo writes into `$CARGO_TARGET_DIR` when it is set, otherwise `target/` (with `spike/` below it for the spike).
 //! The output directory defaults to `<that>/dist` (`<that>/dist/spike` with `--spike`). Artifacts of earlier runs
-//! that this run did not build are removed from it, so `SHA256SUMS` always covers exactly the files beside it.
+//! that this run did not build are removed from it, so `SHA256SUMS` always covers exactly the files beside it. The old
+//! `SHA256SUMS` is removed before the first build, so a run that fails part way leaves no checksum list at all.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -380,7 +381,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     if !missing.is_empty() {
         return Err(format!("missing before building anything:\n  {}", missing.join("\n  ")));
     }
-    std::fs::create_dir_all(&out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
+    prepare_out_dir(&out)?;
     let mut sums = Vec::new();
     for p in &plans {
         println!("\n==> {}", p.artifact);
@@ -407,6 +408,19 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     std::fs::write(&sums_path, sha256sums(&sums)).map_err(|e| format!("cannot write {}: {e}", sums_path.display()))?;
     println!("\ndist: {} artifacts and SHA256SUMS in {}", plans.len(), out.display());
     Ok(())
+}
+
+/// Creates the output directory and removes its `SHA256SUMS` before the first build, so a run that fails or is
+/// interrupted part way leaves no checksum list that disagrees with the artifacts beside it. The new list is written
+/// only after every selected target was built and copied.
+pub fn prepare_out_dir(out: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
+    let sums_path = out.join("SHA256SUMS");
+    match std::fs::remove_file(&sums_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot remove {}: {e}", sums_path.display())),
+    }
 }
 
 /// The host triple from `rustc -vV`, if it can be read.
@@ -1254,6 +1268,29 @@ mod tests {
         let twice = format!("{base}[[target]]\ntriple = \"t\"\nbuilder = \"cargo\"\nstatic = false\n").repeat(1)
             + "[[target]]\ntriple = \"t\"\nbuilder = \"cargo\"\nstatic = false\n";
         assert!(parse_targets(&twice).is_err());
+    }
+
+    #[test]
+    fn preparing_the_output_removes_an_old_checksum_list_before_any_build() {
+        let dir = std::env::temp_dir().join(format!(
+            "kordlet-dist-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("dist");
+        // A fresh directory is created and holds no checksum list.
+        prepare_out_dir(&out).unwrap();
+        assert!(out.is_dir());
+        assert!(!out.join("SHA256SUMS").exists());
+        // The state after an earlier run: an artifact and its checksum list. A new run that fails after preparing the
+        // directory must not leave that list beside artifacts it may already have replaced.
+        std::fs::write(out.join("kordlet-x86_64-unknown-linux-musl"), b"old").unwrap();
+        std::fs::write(out.join("SHA256SUMS"), b"0000  kordlet-x86_64-unknown-linux-musl\n").unwrap();
+        prepare_out_dir(&out).unwrap();
+        assert!(!out.join("SHA256SUMS").exists());
+        assert!(out.join("kordlet-x86_64-unknown-linux-musl").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

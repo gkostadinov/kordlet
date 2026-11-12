@@ -133,14 +133,18 @@ fn run_all() -> ExitCode {
 }
 
 fn emit(line: Value) {
-    println!("{line}");
+    // The receipt is written first: it exists for runs whose stdout is lost, so a closed stdout must not prevent it.
     if let Some(file) = RECEIPT.get() {
         let mut file = file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // Flushed per line, so a crash later in the run still leaves the earlier lines.
         if writeln!(file, "{line}").and_then(|()| file.flush()).is_err() {
-            eprintln!("kordlet-spike: cannot write the receipt");
+            let _ = writeln!(std::io::stderr(), "kordlet-spike: cannot write the receipt");
         }
     }
+    // A stdout error (a pipe closed early, as over an SSH session or a headless console) is ignored instead of
+    // panicking like `println!`; the exit code stays driven by the check results.
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "{line}").and_then(|()| stdout.flush());
 }
 
 fn target_env() -> &'static str {
@@ -429,6 +433,9 @@ fn check_process_tree() -> Result<Value, String> {
     let grandchild_pid = match read_pid_file(&pid_file, Duration::from_secs(10)) {
         Ok(pid) => pid,
         Err(err) => {
+            // The child may already have started the grandchild without writing its pid yet: kill the whole group.
+            // SAFETY: signals the process group whose leader is our own child, created above with `process_group(0)`.
+            unsafe { libc::killpg(child_pid as libc::pid_t, libc::SIGKILL) };
             let _ = child.kill();
             let _ = child.wait();
             return Err(err);
