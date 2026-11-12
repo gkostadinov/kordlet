@@ -4,7 +4,11 @@ description = """
 An implementation turn writes half of its change and then runs past the step's time limit. The worker stops the
 agent, commits what exists as an unfinished checkpoint and reports a timeout. The retry starts from that
 checkpoint instead of from scratch and is told that the earlier attempt ran out of time. The finished step carries
-the unfinished commit in its history."""
+the unfinished commit in its history.
+
+Slow, in real time: the 30 second step limit of the worker does not follow the shared test clock, so the scenario waits
+about 35 seconds for it to pass. A system under test whose step deadline follows the test clock can advance it instead
+(runner gap (worker timers))."""
 guarantees = [3, 12]
 covers = ["tests/test_worker.py::test_a_step_that_runs_out_of_time_keeps_its_work_for_the_retry"]
 

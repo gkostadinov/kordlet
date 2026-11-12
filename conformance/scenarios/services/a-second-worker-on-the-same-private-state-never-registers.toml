@@ -4,7 +4,12 @@ description = """
 Two worker processes are started with different ids but one private state directory, as a service manager that starts
 a replacement before the old process is gone would do. The state directory is owned by one process at a time: one of
 the two registers and runs a whole job, which takes longer than the other one's startup grace, while the other
-gives up without ever registering. After the job only one worker is known to the controller."""
+gives up without ever registering. After the job only one worker is known to the controller.
+
+Slow, in real time, and sensitive to a loaded host: the startup grace of the waiting worker (five seconds) and the
+provider delay (eight seconds) are both wall-clock, because the grace is a monotonic deadline that the shared test
+clock cannot move. A system under test whose startup grace follows the test clock can advance it instead
+(runner gap (worker timers))."""
 guarantees = [17, 1]
 covers = ["tests/test_worker_startup_lock.py::test_held_past_deadline_fails_bounded_and_immediate_default_is_preserved"]
 

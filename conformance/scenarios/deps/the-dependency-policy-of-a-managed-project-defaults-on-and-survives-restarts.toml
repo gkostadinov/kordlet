@@ -8,6 +8,10 @@ worker and in the job a worker claims, also after the controller restarts."""
 guarantees = [5, 14]
 covers = ["tests/test_dependency_policy_integration.py::test_default_enabled_policy_survives_create_restart_manifest_and_actual_claim"]
 
+# The fake-claude binary stands in for `gh` here: every `github_cli` setting below points at it. The `cli = "claude"` and
+# `stage` labels of the scripted turns are labels only; each turn is a `gh` answer chosen by the arguments it was called
+# with. A system under test whose fake CLI checks stage names, or logs provider sessions, must not count these as
+# provider turns. Closing the runner gap (fixture executables) gives `gh` a program of its own.
 [fixture.controller]
 project_management = { github_cli = "${workdir}/bin/claude" }
 
@@ -31,6 +35,7 @@ kind = "process"
 harnesses = ["claude"]
 projects = ["demo"]
 
+# `gh` answers, chosen by argv (see the note at the top of the fixture).
 [[provider_script]]
 cli = "claude"
 stage = "metadata"

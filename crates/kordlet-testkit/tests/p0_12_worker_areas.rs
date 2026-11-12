@@ -8,6 +8,8 @@
 //!
 //! Work packages may touch only their own paths, so this package could not extend the P0-05 runner. Each gap below
 //! is the exact extension P0-05's runner needs; the tests an inventory marks with the gap are what it would unlock.
+//! The gaps are listed in the order a runner-extension package should land them (the order is checked), and the
+//! `cli step` gap, which the real-Windows gate of P3-09 depends on, carries the closed list of its operations.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -50,15 +52,32 @@ const FILES: &[&str] = &[
 ];
 
 /// The runner capabilities an inventory reason may name as `runner gap (<name>)`, each with the extension the P0-05
-/// runner needs to close it.
+/// runner needs to close it. The order is the backlog of a runner-extension package: each gap is the one that makes the
+/// most tests of the inventories portable once the gaps before it are closed (ties: the gap more tests name, then its
+/// name), and `the_runner_gap_backlog_is_in_the_order_that_unlocks_the_most_tests` recomputes it. P3-09 needs `cli step`
+/// whatever its place, because its `needs-real-windows` scenarios cannot be written without it.
 const GAPS: &[(&str, &str)] = &[
     (
+        "fixture executables",
+        "fixture files with a mode and symlinks, and a per-worker directory of scripted programs on the worker's search \
+         path (fake `node`, `npm`, `corepack`, `pnpm`, `gh`), each logging its argv, environment and working directory; \
+         it also lets the six managed-project scenarios that now point `github_cli` at the fake-claude binary use a fake \
+         `gh` of their own",
+    ),
+    (
         "cli step",
-        "`[[step]] cli = { op, args, stdin }`, which the system under test maps to its own command line or library call \
-         (`Sut::cli(op, args) -> { exit_code, stdout, stderr, json }`; for the Python oracle `sut_shim.py cli` calls \
-         `scripts/install_service.py` in dry-run mode, its install and remove functions with a recording service manager, \
-         and `swarmhub.release` install, prune and the worker-path loader), the outcome saved for `[[expect]]` pointers, \
-         plus a scenario `tags` field and a `--tag` filter so P3-09 can run the `needs-real-windows` scenarios",
+        "`[[step]] cli = { op, args, stdin }` with the operations of `CLI_OPS`, which the system under test maps to its own \
+         command line or library call (`Sut::cli(op, args) -> { exit_code, stdout, stderr, json }`), the outcome saved for \
+         `[[expect]]` pointers; a scenario `tags` field (closed set: `needs-real-windows`, `slow`) and a `--tag` filter on \
+         `cargo xtask conformance` so P3-09 can run the `needs-real-windows` scenarios on the real machine. Files: \
+         `crates/kordlet-testkit/src/{scenario,sut,python_sut}.rs`, `conformance/python/sut_shim.py`, \
+         `xtask/src/conformance.rs` and `conformance/SCHEMA.md`",
+    ),
+    (
+        "fixture remote",
+        "`remote_url` on `[[fixture.repos]]`: the origin identifies as a canonical github.com repository while an \
+         `insteadOf` rule in the runner-owned git configuration of the worker and controller fetches from the local bare \
+         origin offline",
     ),
     (
         "hostile controller",
@@ -72,25 +91,9 @@ const GAPS: &[(&str, &str)] = &[
          managed-source directories before it starts (the worker must still create those directories private itself)",
     ),
     (
-        "fixture remote",
-        "`remote_url` on `[[fixture.repos]]`: the origin identifies as a canonical github.com repository while an \
-         `insteadOf` rule in the runner-owned git configuration of the worker and controller fetches from the local bare \
-         origin offline",
-    ),
-    (
-        "fixture executables",
-        "fixture files with a mode and symlinks, and a per-worker directory of scripted programs on the worker's search \
-         path (fake `node`, `npm`, `corepack`, `pnpm`, `gh`), each logging its argv, environment and working directory",
-    ),
-    (
-        "free space",
-        "a control file, like the clock file, that the worker's free-disk reading follows (honoured by the Python shim \
-         and by the Rust worker)",
-    ),
-    (
-        "worker timers",
-        "the worker's own sweeps and timers (retention every ten minutes, disk pressure every minute, managed-project \
-         sync every thirty seconds) follow the shared test clock, or `[[step]] sweep = \"<worker>\"` runs them now",
+        "restart worker",
+        "`restart_worker = \"<id>\"` stops a process worker gracefully (so its stop handling runs) and starts it again on \
+         the same configuration and private state, and `stop_worker` stops it while it waits for its startup lock",
     ),
     (
         "provider environment",
@@ -98,19 +101,17 @@ const GAPS: &[(&str, &str)] = &[
          variable) and a provider turn can `expect_env` and `forbid_env`",
     ),
     (
-        "controller request log",
-        "the shim records the path, method and caller role of every request, and `[[expect]] requests = { path, count }` \
-         reads that log",
-    ),
-    (
         "second code version",
         "the runner can start the controller from a second copy of the source tree (`[fixture.release]` with a changed \
          file), so the controller publishes a release that differs from the one its workers run",
     ),
     (
-        "restart worker",
-        "`restart_worker = \"<id>\"` stops a process worker gracefully (so its stop handling runs) and starts it again on \
-         the same configuration and private state, and `stop_worker` stops it while it waits for its startup lock",
+        "worker timers",
+        "the worker's own sweeps and timers follow the shared test clock, or `[[step]] sweep = \"<worker>\"` runs them now: \
+         retention every ten minutes, disk pressure every minute and managed-project sync every thirty seconds, and for the \
+         Rust worker also the step timeout and the startup-lock grace (v1 reads monotonic time for those two, so the Python \
+         shim cannot move them). Then the three real-time scenarios (two step timeouts of 30 s and the startup grace of 5 s) \
+         advance the clock instead of sleeping and lose their `slow` tag",
     ),
     (
         "fault injection",
@@ -118,9 +119,76 @@ const GAPS: &[(&str, &str)] = &[
          and worker-side faults (a timeout, a full disk) triggered through a control file",
     ),
     (
+        "free space",
+        "a control file, like the clock file, that the worker's free-disk reading follows (honoured by the Python shim \
+         and by the Rust worker)",
+    ),
+    (
+        "controller request log",
+        "the shim records the path, method and caller role of every request, and `[[expect]] requests = { path, count }` \
+         reads that log",
+    ),
+    (
         "controller state",
         "a step that edits the controller's stored settings between a stop and a restart (`edit_state = { setting, remove }` \
          through the shim's database access)",
+    ),
+];
+
+/// The operations of the `cli step` gap: what each one passes to the system under test and what it returns as `json`,
+/// with the v1 call the Python oracle maps it to. An inventory reason that names the gap says which operations the
+/// scenario needs (`op `service.plan``), and every operation here is needed by at least one entry.
+const CLI_OPS: &[(&str, &str)] = &[
+    (
+        "service.plan",
+        "args = the arguments of `scripts.install_service.build_plan` (`kind name source config python platform home uid \
+         username`); json = the plan without its two byte strings, plus `content_text` and `runner_text`, the launchd \
+         property list parsed as `plist` and the Windows task XML parsed as `task`; an argument the planner refuses is \
+         `exit_code` 1 with the exception class as `error`",
+    ),
+    (
+        "service.systemd_arg",
+        "args = { value }; json = { quoted } (`scripts.install_service.systemd_arg`)",
+    ),
+    (
+        "service.tunnel",
+        "args = the tunnel configuration; json = { command }, or the refusal as `error` (`tunnel_command`)",
+    ),
+    (
+        "service.apply",
+        "args = a plan's arguments, `remove`, and a recording service manager (`manager = { fail_on = <n> }` refuses the \
+         n-th command); runs `apply` in a temporary home; json = { commands, receipt, modes, files, error }",
+    ),
+    (
+        "service.dry_run",
+        "args = the installer's command line without `--install` or `--remove`, run as a subprocess with every \
+         service-manager call refused; json = the printed plan, `exit_code` and the listing of the working directory \
+         afterwards",
+    ),
+    (
+        "service.runner",
+        "args = a plan's arguments and `mode` (`compile`, `closed_descriptors` or `reload_after_75`); the generated runner \
+         is written and started as the mode says; json = { exit_code, log_text, marker_text }",
+    ),
+    (
+        "release.install",
+        "args = a bundle (`published`, `tampered`, `escaping_path` or `broken_import`) and an install directory holding an \
+         old module and local state; json = { previous, version, files, kept, error } (`swarmhub.release.install`)",
+    ),
+    (
+        "release.prune",
+        "args = previous installs with modification times and a stale update directory beside an install directory; \
+         json = { remaining } (`swarmhub.release.prune`)",
+    ),
+    (
+        "deps.install",
+        "args = a checkout and the manifest edits between installs; json = { runs } counting the real installer runs of \
+         each call (`swarmhub.dependencies.prepare` with a recording runner)",
+    ),
+    (
+        "worker.config",
+        "args = a worker configuration file with relative paths; json = { worktree_dir, state_dir } as loaded \
+         (`swarmhub.config.load`)",
     ),
 ];
 
@@ -161,8 +229,13 @@ const HANDOFFS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The services tests that need a real Windows machine; P3-09 runs their scenarios there.
+/// The tests, in any inventory, that need a real Windows machine; P3-09 runs their scenarios there or checks the
+/// behaviour by hand, as each reason says. Every inventory is scanned for the `needs-real-windows:` prefix, so a test
+/// tagged anywhere is in the set the gate receives.
 const NEEDS_REAL_WINDOWS: &[&str] = &[
+    "tests/test_dependencies.py::test_windows_npm_uses_installed_node_cli_without_cmd_shell",
+    "tests/test_runtime_preflight.py::test_windows_npm_cmd_resolves_to_selected_node_and_fixed_js_without_shell",
+    "tests/test_runtime_preflight.py::test_absolute_manager_command_cannot_silently_replace_a_different_cli",
     "tests/test_service_install.py::test_windows_task_uses_interactive_least_privilege_and_quoted_argv",
     "tests/test_service_install.py::test_windows_identity_uses_actual_sid_instead_of_ssh_workgroup_environment",
     "tests/test_service_install.py::test_runner_keeps_log_descriptor_and_replaces_missing_windows_streams",
@@ -204,6 +277,36 @@ fn defined_tests(file: &str) -> Vec<String> {
         .filter_map(|rest| rest.split('(').next())
         .map(|name| format!("test_{name}"))
         .collect()
+}
+
+/// The runner gaps a reason names, as `runner gap (<name>)`, in order of appearance.
+fn gaps_named(reason: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut rest = reason;
+    while let Some(at) = rest.find("runner gap (") {
+        let after = &rest[at + "runner gap (".len()..];
+        found.push(after.split(')').next().unwrap_or_default());
+        rest = after;
+    }
+    found
+}
+
+/// The `cli step` operations a reason names, written `; op `<name>`` or `; ops `<name>`, `<name>``.
+fn ops_named(reason: &str) -> Vec<&str> {
+    let Some(at) = ["; ops `", "; op `"]
+        .iter()
+        .find_map(|marker| reason.find(marker).map(|at| at + marker.len() - 1))
+    else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let mut rest = &reason[at..];
+    while let Some(after) = rest.strip_prefix('`') {
+        let Some(end) = after.find('`') else { break };
+        found.push(&after[..end]);
+        rest = after[end + 1..].strip_prefix(", ").unwrap_or_default();
+    }
+    found
 }
 
 #[test]
@@ -276,10 +379,7 @@ fn runner_gaps_in_inventory_reasons_come_from_one_closed_list() {
     for (area, inv) in inventories() {
         for entry in &inv.tests {
             let Some(reason) = &entry.dropped else { continue };
-            let mut rest = reason.as_str();
-            while let Some(at) = rest.find("runner gap (") {
-                let after = &rest[at + "runner gap (".len()..];
-                let name = after.split(')').next().unwrap_or_default();
+            for name in gaps_named(reason) {
                 if GAPS.iter().any(|(gap, _)| *gap == name) {
                     seen.insert(name.to_string());
                 } else {
@@ -288,7 +388,6 @@ fn runner_gaps_in_inventory_reasons_come_from_one_closed_list() {
                         entry.test
                     ));
                 }
-                rest = after;
             }
         }
     }
@@ -306,24 +405,119 @@ fn runner_gaps_in_inventory_reasons_come_from_one_closed_list() {
 }
 
 #[test]
-fn behaviour_that_needs_a_real_windows_machine_says_so_in_its_inventory_reason() {
-    let services = &inventories()["services"];
-    let tagged: BTreeSet<&str> = services
-        .tests
-        .iter()
-        .filter(|t| {
-            t.dropped
-                .as_deref()
-                .is_some_and(|reason| reason.starts_with("needs-real-windows:"))
-        })
-        .map(|t| t.test.as_str())
+fn the_runner_gap_backlog_is_in_the_order_that_unlocks_the_most_tests() {
+    // A dropped test waits for every gap its reason names. Land the gaps one by one, each time the one that makes the
+    // most waiting tests portable (ties: the gap more tests name, then the name), and the order is the backlog.
+    let all = inventories();
+    let waiting: Vec<BTreeSet<&str>> = all
+        .values()
+        .flat_map(|inv| inv.tests.iter())
+        .filter_map(|t| t.dropped.as_deref())
+        .map(|reason| gaps_named(reason).into_iter().collect::<BTreeSet<_>>())
+        .filter(|gaps| !gaps.is_empty())
         .collect();
+    let named_by = |gap: &str| waiting.iter().filter(|gaps| gaps.contains(gap)).count();
+    let mut closed: BTreeSet<&str> = BTreeSet::new();
+    let mut remaining: Vec<&str> = GAPS.iter().map(|(gap, _)| *gap).collect();
+    let mut order = Vec::new();
+    while !remaining.is_empty() {
+        let unlocked = |gap: &str| {
+            waiting
+                .iter()
+                .filter(|gaps| gaps.contains(gap) && gaps.iter().all(|g| *g == gap || closed.contains(g)))
+                .count()
+        };
+        let best = remaining
+            .iter()
+            .copied()
+            .max_by(|a, b| {
+                (unlocked(a), named_by(a))
+                    .cmp(&(unlocked(b), named_by(b)))
+                    .then_with(|| b.cmp(a))
+            })
+            .expect("a gap remains");
+        let line = format!("{best} ({} tests when its turn comes)", unlocked(best));
+        closed.insert(best);
+        remaining.retain(|gap| *gap != best);
+        order.push((best, line));
+    }
+    let expected: Vec<&str> = order.iter().map(|(gap, _)| *gap).collect();
+    let listed: Vec<&str> = GAPS.iter().map(|(gap, _)| *gap).collect();
+    assert_eq!(
+        listed,
+        expected,
+        "list GAPS in this order:\n{}",
+        order
+            .iter()
+            .map(|(_, line)| line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+#[test]
+fn every_cli_step_entry_names_the_operations_it_needs_and_every_operation_is_needed() {
+    let known: BTreeSet<&str> = CLI_OPS.iter().map(|(op, _)| *op).collect();
+    let mut used = BTreeSet::new();
+    let mut problems = Vec::new();
+    for (area, inv) in inventories() {
+        for entry in &inv.tests {
+            let Some(reason) = entry.dropped.as_deref() else {
+                continue;
+            };
+            if !gaps_named(reason).contains(&"cli step") {
+                continue;
+            }
+            let ops = ops_named(reason);
+            if ops.is_empty() {
+                problems.push(format!(
+                    "{area}: `{}` names the cli step gap but no operation",
+                    entry.test
+                ));
+            }
+            for op in ops {
+                if known.contains(op) {
+                    used.insert(op.to_string());
+                } else {
+                    problems.push(format!("{area}: `{}` names the unknown operation `{op}`", entry.test));
+                }
+            }
+        }
+    }
+    for op in known.iter().filter(|op| !used.contains(**op)) {
+        problems.push(format!("operation `{op}` is needed by no inventory entry"));
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn behaviour_that_needs_a_real_windows_machine_says_so_in_its_inventory_reason() {
+    // Every inventory is scanned, so a test tagged outside the services area is in the set P3-09 receives too.
+    let all = inventories();
+    let mut tagged = BTreeSet::new();
+    let mut problems = Vec::new();
+    for (area, inv) in &all {
+        for entry in &inv.tests {
+            let reason = entry.dropped.as_deref().unwrap_or_default();
+            if reason.starts_with("needs-real-windows:") {
+                tagged.insert(entry.test.as_str());
+            } else if entry.scenarios.is_empty()
+                && (entry.test.to_lowercase().contains("windows") || reason.to_lowercase().contains("windows"))
+            {
+                problems.push(format!(
+                    "{area}: `{}` is about Windows and has no scenario, so its reason has to start with `needs-real-windows:`",
+                    entry.test
+                ));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
     let expected: BTreeSet<&str> = NEEDS_REAL_WINDOWS.iter().copied().collect();
     assert_eq!(
         tagged, expected,
-        "the services tests tagged for the real-Windows gate of P3-09 changed"
+        "the tests tagged for the real-Windows gate of P3-09 changed"
     );
-    let console = services
+    let console = all["services"]
         .tests
         .iter()
         .filter(|t| t.test.starts_with("tests/test_windows_console.py::"))

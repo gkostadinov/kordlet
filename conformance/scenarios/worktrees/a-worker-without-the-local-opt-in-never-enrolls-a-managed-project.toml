@@ -10,6 +10,10 @@ heartbeat again before it is seen online."""
 guarantees = [17, 14]
 covers = ["swarmhub/managed_worker_projects.py::sync"]
 
+# The fake-claude binary stands in for `gh` here: every `github_cli` setting below points at it. The `cli = "claude"` and
+# `stage` labels of the scripted turns are labels only; each turn is a `gh` answer chosen by the arguments it was called
+# with. A system under test whose fake CLI checks stage names, or logs provider sessions, must not count these as
+# provider turns. Closing the runner gap (fixture executables) gives `gh` a program of its own.
 [fixture.controller]
 project_management = { github_cli = "${workdir}/bin/claude" }
 worker_projects = { worker-a = ["demo"] }
@@ -30,6 +34,7 @@ harnesses = ["claude"]
 projects = ["demo"]
 extra = { managed_projects = { github_cli = "${workdir}/bin/claude", publication = { "owner/demo" = { branches = ["main"], policy = "pull_request", command = ["/trusted/private-publisher"] } } } }
 
+# `gh` answers, chosen by argv (see the note at the top of the fixture).
 [[provider_script]]
 cli = "claude"
 stage = "metadata"

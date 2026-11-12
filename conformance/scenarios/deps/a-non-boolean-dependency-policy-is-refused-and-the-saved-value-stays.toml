@@ -7,6 +7,10 @@ view and in the manifest served to its worker."""
 guarantees = [5, 14]
 covers = ["tests/test_dependency_policy_integration.py::test_nonboolean_owner_policy_is_rejected_without_overwriting_saved_value"]
 
+# The fake-claude binary stands in for `gh` here: every `github_cli` setting below points at it. The `cli = "claude"` and
+# `stage` labels of the scripted turns are labels only; each turn is a `gh` answer chosen by the arguments it was called
+# with. A system under test whose fake CLI checks stage names, or logs provider sessions, must not count these as
+# provider turns. Closing the runner gap (fixture executables) gives `gh` a program of its own.
 [fixture.controller]
 project_management = { github_cli = "${workdir}/bin/claude" }
 
@@ -30,6 +34,7 @@ kind = "process"
 harnesses = ["claude"]
 projects = ["demo"]
 
+# `gh` answers, chosen by argv (see the note at the top of the fixture).
 [[provider_script]]
 cli = "claude"
 stage = "metadata"

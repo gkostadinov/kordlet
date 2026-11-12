@@ -4,7 +4,11 @@ description = """
 A combining step is given two earlier steps that changed the same file differently, and its agent runs past the
 30 second step limit without resolving anything. The worker reports the timeout, but it does not save the half-merged
 tree as an unfinished checkpoint: the result carries the git base and head and no bundle, so a retry can never start
-from conflict markers."""
+from conflict markers.
+
+Slow, in real time: the 30 second step limit of the worker does not follow the shared test clock, so the scenario waits
+about 35 seconds for it to pass. A system under test whose step deadline follows the test clock can advance it instead
+(runner gap (worker timers))."""
 guarantees = [3, 12]
 covers = ["tests/test_worker.py::test_unresolved_conflicts_are_not_kept_when_a_step_runs_out_of_time"]
 
