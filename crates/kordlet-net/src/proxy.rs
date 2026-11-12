@@ -433,9 +433,11 @@ fn log(r: &TunnelRecord) {
             "egress tunnel closed"
         );
     } else {
+        // A refused host is attacker-chosen text (an agent can spell data into a host name), so the log line leaves
+        // it out; the tunnel record keeps it for the owner's surfaces.
         tracing::warn!(
             target: "kordlet::egress",
-            host = %r.host, port = r.port, outcome = ?r.outcome,
+            port = r.port, outcome = ?r.outcome,
             "egress tunnel refused"
         );
     }
@@ -776,10 +778,23 @@ mod tests {
         connect(&proxy, &format!("GET http://{MARKER}/ HTTP/1.1\r\n{secret_header}\r\n"));
         connect(&proxy, &format!("CONNECT /{MARKER} HTTP/1.1\r\n{secret_header}\r\n"));
         assert!(proxy.wait_records(4, Duration::from_secs(10)));
+        let records = proxy.records();
         drop(proxy);
+        assert!(records.iter().any(|r| r.outcome == Outcome::Tunnelled), "{records:?}");
+        assert!(
+            records.iter().any(|r| r.host.contains(MARKER)),
+            "the record keeps the refused host"
+        );
 
+        // What the proxy's thread logged can miss lines here: under the parallel test run, `tracing` may cache another
+        // test's verdict for a callsite. So every record is also logged on this thread, where the capture is certain.
+        tracing::subscriber::with_default(Capture(lines.clone()), || {
+            tracing::callsite::rebuild_interest_cache();
+            records.iter().for_each(log);
+        });
         let lines = lines.lock().unwrap();
         assert!(lines.iter().any(|l| l.contains("egress tunnel closed")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("egress tunnel refused")), "{lines:?}");
         for l in lines.iter() {
             for forbidden in [
                 MARKER,

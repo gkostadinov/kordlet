@@ -470,14 +470,14 @@ mod tests {
             .route(
                 "/ticks",
                 get(|| async {
-                    // A keep-alive comment first, so the headers leave at once, then five ticks 1 s apart.
+                    // A keep-alive comment first, so the headers leave at once, then five ticks 400 ms apart.
                     let hello =
                         futures_util::stream::once(async { Ok::<_, io::Error>(Bytes::from_static(b": hi\n\n")) });
                     let ticks = futures_util::stream::unfold(0u32, |n| async move {
                         if n == 5 {
                             return None;
                         }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        tokio::time::sleep(Duration::from_millis(400)).await;
                         Some((
                             Ok::<_, io::Error>(Bytes::from(format!("id: {n}\ndata: tick {n}\n\n"))),
                             n + 1,
@@ -559,7 +559,11 @@ mod tests {
     async fn local_server() -> (String, oneshot::Sender<()>) {
         let l = tcp("127.0.0.1:0".parse().expect("addr"), NetPolicy::new()).expect("bind");
         let addr = l.local_addr().expect("addr");
-        (format!("http://{addr}"), serve(l).await)
+        let stop = serve(l).await;
+        // A host network filter (LuLu, Little Snitch) may hold the first connection of a freshly built test binary
+        // for seconds while it decides; one connection before the test keeps that out of every timeout measured.
+        let _ = tokio::net::TcpStream::connect(addr).await;
+        (format!("http://{addr}"), stop)
     }
 
     #[tokio::test]
@@ -805,7 +809,7 @@ mod tests {
     async fn an_event_stream_outlives_the_request_timeout() {
         let (base, _stop) = local_server().await;
         let policy = NetPolicy::new()
-            .with_timeout(Duration::from_secs(3))
+            .with_timeout(Duration::from_secs(1))
             .with_sse_idle_timeout(Duration::from_secs(10));
         let client = Client::new(policy);
         let mut events = client
@@ -816,7 +820,7 @@ mod tests {
         while let Some(event) = events.next().await {
             seen.push(event.expect("no timeout while the server keeps sending").data);
         }
-        assert_eq!(seen.len(), 5, "5 s of events through a 3 s request timeout: {seen:?}");
+        assert_eq!(seen.len(), 5, "2 s of events through a 1 s request timeout: {seen:?}");
         assert_eq!(events.last_event_id(), "4");
         let idle = Client::new(NetPolicy::new().with_sse_idle_timeout(Duration::from_millis(100)));
         let mut events = idle
