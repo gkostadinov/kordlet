@@ -161,47 +161,120 @@ pub enum RemoveError {
     Io(#[from] io::Error),
 }
 
-/// Whether an error means "something holds this file open, try again".
+/// Whether an error certainly means "something holds this file open, try again": a sharing or lock violation on
+/// Windows (32, 33), a directory that is not empty yet while a handle closes (145), or `EBUSY` on POSIX.
 pub fn is_lock_error(error: &io::Error) -> bool {
-    // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33), ERROR_DIR_NOT_EMPTY (145)
-    // while a handle closes; EBUSY on POSIX.
-    matches!(error.raw_os_error(), Some(5 | 32 | 33 | 145)) && cfg!(windows)
+    matches!(error.raw_os_error(), Some(32 | 33 | 145)) && cfg!(windows)
         || matches!(
             error.kind(),
             io::ErrorKind::ResourceBusy | io::ErrorKind::DirectoryNotEmpty
         )
 }
 
-/// Removes a directory tree, retrying while a process holds a file open, then reports `Locked`.
-pub fn remove_dir_all_retry(path: &Path, attempts: u32, delay: Duration) -> Result<(), RemoveError> {
-    remove_with_retry(path, attempts, delay, |p| match std::fs::remove_dir_all(p) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    })
+/// Whether an error may mean a file is held open: `ERROR_ACCESS_DENIED` (5) on Windows, which is also what a file
+/// in the delete-pending state returns while another process still has it open. It is retried, but reported as
+/// `Locked` only when a holder is found; otherwise it is a real permission error and is reported as `Io`.
+pub fn is_maybe_lock_error(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(5) && cfg!(windows)
 }
 
-/// The retry loop of `remove_dir_all_retry` with an injectable remover.
+/// The process that holds a file under a path open, when the OS can tell. Windows needs the Restart Manager for
+/// this, which this build does not link yet, so it answers `None` everywhere for now.
+pub fn find_holder(path: &Path) -> Option<String> {
+    let _ = path;
+    None
+}
+
+/// Removes a directory tree, retrying while a process holds a file open, then reports `Locked { holder }`.
+pub fn remove_dir_all_retry(path: &Path, attempts: u32, delay: Duration) -> Result<(), RemoveError> {
+    remove_with_retry(
+        path,
+        attempts,
+        delay,
+        |p| match std::fs::remove_dir_all(p) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+        find_holder,
+    )
+}
+
+/// The retry loop of `remove_dir_all_retry` with an injectable remover and holder lookup.
 pub fn remove_with_retry(
     path: &Path,
     attempts: u32,
     delay: Duration,
     mut remove: impl FnMut(&Path) -> io::Result<()>,
+    holder: impl Fn(&Path) -> Option<String>,
 ) -> Result<(), RemoveError> {
     let attempts = attempts.max(1);
+    let mut held = false;
+    let mut last_error = None;
     for attempt in 1..=attempts {
         match remove(path) {
             Ok(()) => return Ok(()),
-            Err(e) if is_lock_error(&e) => {
-                if attempt == attempts {
-                    return Err(RemoveError::Locked { holder: None });
+            Err(e) if is_lock_error(&e) || is_maybe_lock_error(&e) => {
+                held |= is_lock_error(&e);
+                last_error = Some(e);
+                if attempt < attempts {
+                    std::thread::sleep(delay);
                 }
-                std::thread::sleep(delay);
             }
             Err(e) => return Err(RemoveError::Io(e)),
         }
     }
-    Err(RemoveError::Locked { holder: None })
+    let name = holder(path);
+    match (name, last_error) {
+        (Some(name), _) => Err(RemoveError::Locked { holder: Some(name) }),
+        (None, Some(e)) if !held => Err(RemoveError::Io(e)),
+        _ => Err(RemoveError::Locked { holder: None }),
+    }
 }
+
+// ------------------------------------------------------------------------------------------------------ creation flags
+
+/// `CREATE_SUSPENDED`.
+pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
+/// `DETACHED_PROCESS`: no console at all. Its own console children would each open a new, visible console.
+pub const DETACHED_PROCESS: u32 = 0x0000_0008;
+/// `CREATE_NEW_PROCESS_GROUP`.
+pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+/// `CREATE_BREAKAWAY_FROM_JOB`: needs `JOB_OBJECT_LIMIT_BREAKAWAY_OK` on the caller's job, or `CreateProcess` fails
+/// with `ERROR_ACCESS_DENIED`.
+pub const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+/// `CREATE_NO_WINDOW`: a console that is never shown, which the child's own console children inherit.
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// The creation flags of a child that runs in a job: no window (unless the caller asks for one), its own process
+/// group, created suspended so it can be put in its job before it runs. For a detached child see `detached_flags`.
+pub fn creation_flags(window: crate::run::WindowMode, detached: bool) -> u32 {
+    if detached {
+        return detached_flags(window, true);
+    }
+    let hidden = if window == crate::run::WindowMode::Hidden {
+        CREATE_NO_WINDOW
+    } else {
+        0
+    };
+    CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | hidden
+}
+
+/// The creation flags of a detached child: its own process group, a hidden console (`CREATE_NO_WINDOW`, so neither
+/// it nor any console program it starts opens a window; `WindowMode::Inherit` gives `DETACHED_PROCESS` instead),
+/// and, when `breakaway`, outside the caller's job.
+pub fn detached_flags(window: crate::run::WindowMode, breakaway: bool) -> u32 {
+    let console = if window == crate::run::WindowMode::Hidden {
+        CREATE_NO_WINDOW
+    } else {
+        DETACHED_PROCESS
+    };
+    let leave = if breakaway { CREATE_BREAKAWAY_FROM_JOB } else { 0 };
+    console | CREATE_NEW_PROCESS_GROUP | leave
+}
+
+/// The exit code a tree stopped by Kordlet is given (`TerminateJobObject`): "KDST". `run` reports a leader that
+/// ended with it as stopped (`exit_code: None`, `signal: Some(9)`), as POSIX reports a `SIGKILL`.
+pub const STOPPED_EXIT_CODE: u32 = 0x4B44_5354;
 
 // ------------------------------------------------------------------------------------------------------ Win32
 
@@ -223,12 +296,10 @@ mod win32 {
         SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS,
-        GetProcessTimes, OpenProcess, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread,
-        THREAD_SUSPEND_RESUME,
+        GetProcessTimes, OpenProcess, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, ResumeThread,
+        THREAD_SUSPEND_RESUME, TerminateProcess,
     };
 
-    use crate::run::WindowMode;
     use crate::tree::ProcRow;
 
     fn last() -> io::Error {
@@ -248,20 +319,6 @@ mod win32 {
                 unsafe { CloseHandle(self.0) };
             }
         }
-    }
-
-    /// The creation flags of a child: no window, its own process group, created suspended so it can be put in its
-    /// job before it runs. A detached child instead leaves the caller's console and job.
-    pub fn creation_flags(window: WindowMode, detached: bool) -> u32 {
-        if detached {
-            return DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB;
-        }
-        let hidden = if window == WindowMode::Hidden {
-            CREATE_NO_WINDOW
-        } else {
-            0
-        };
-        CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | hidden
     }
 
     /// A Job Object with kill-on-close: closing the last handle kills every process in it.
@@ -398,6 +455,28 @@ mod win32 {
         Ok(())
     }
 
+    /// Ends one process by pid with `STOPPED_EXIT_CODE`. `Ok(false)` when it cannot be opened (already gone).
+    pub fn terminate_process(pid: u32) -> io::Result<bool> {
+        // SAFETY: opening a process for termination only.
+        let process = Owned(unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) });
+        if process.0.is_null() {
+            return Ok(false);
+        }
+        // SAFETY: a live process handle.
+        if unsafe { TerminateProcess(process.0, crate::windows::STOPPED_EXIT_CODE) } == 0 {
+            return Err(last());
+        }
+        Ok(true)
+    }
+
+    /// Cancels every pending I/O on a handle, from any thread (`CancelIoEx`); a blocked read or write on it then
+    /// fails. Used to bound I/O on a synchronous pipe handle.
+    pub fn cancel_io(handle: RawHandle) {
+        use windows_sys::Win32::System::IO::CancelIoEx;
+        // SAFETY: a handle the caller keeps alive; a null OVERLAPPED cancels everything on it.
+        unsafe { CancelIoEx(handle as HANDLE, std::ptr::null()) };
+    }
+
     fn filetime_us(ft: &FILETIME) -> u64 {
         ((u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)) / 10
     }
@@ -448,7 +527,9 @@ mod win32 {
             // SAFETY: as above.
             more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
         }
-        Some(rows)
+        // Only trusted when it shows this process (see `posix::processes`).
+        let me = std::process::id();
+        rows.iter().any(|r| r.pid == me).then_some(rows)
     }
 
     /// One process by pid.
@@ -594,7 +675,9 @@ mod win32 {
     /// Whether the volume of a path is a network drive (`GetDriveTypeW`).
     pub fn is_remote(path: &Path) -> io::Result<bool> {
         use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
-        let text = crate::windows::strip_verbatim(&path.to_string_lossy());
+        // A relative path is judged by the drive it resolves to, not by its first two characters.
+        let absolute = std::path::absolute(path)?;
+        let text = crate::windows::strip_verbatim(&absolute.to_string_lossy());
         if text.starts_with(r"\\") {
             return Ok(true); // a UNC path
         }
@@ -729,6 +812,65 @@ mod tests {
     }
 
     #[test]
+    fn every_child_hides_its_console_and_a_job_child_starts_suspended_in_its_own_group() {
+        use crate::run::WindowMode;
+        let hidden = creation_flags(WindowMode::Hidden, false);
+        assert_eq!(hidden, CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP);
+        // Inherit drops only the hidden console.
+        assert_eq!(creation_flags(WindowMode::Inherit, false), hidden & !CREATE_NO_WINDOW);
+        // A detached child also hides its console (so its own console children inherit a hidden one), is not
+        // suspended (nobody resumes it), and leaves the caller's job when it may.
+        let detached = creation_flags(WindowMode::Hidden, true);
+        assert_eq!(
+            detached,
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB
+        );
+        assert_eq!(detached & (CREATE_SUSPENDED | DETACHED_PROCESS), 0);
+        assert_eq!(
+            detached_flags(WindowMode::Hidden, false),
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        );
+        assert_eq!(
+            detached_flags(WindowMode::Inherit, true),
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_flag_values_match_the_windows_headers() {
+        use windows_sys::Win32::System::Threading as t;
+        assert_eq!(CREATE_SUSPENDED, t::CREATE_SUSPENDED);
+        assert_eq!(DETACHED_PROCESS, t::DETACHED_PROCESS);
+        assert_eq!(CREATE_NEW_PROCESS_GROUP, t::CREATE_NEW_PROCESS_GROUP);
+        assert_eq!(CREATE_BREAKAWAY_FROM_JOB, t::CREATE_BREAKAWAY_FROM_JOB);
+        assert_eq!(CREATE_NO_WINDOW, t::CREATE_NO_WINDOW);
+    }
+
+    /// A file held open without delete sharing keeps its tree from being removed: every attempt is retried and the
+    /// result is `Locked`, never a permission error; once the handle closes the removal succeeds.
+    #[cfg(windows)]
+    #[test]
+    fn a_tree_with_a_file_held_open_is_reported_locked_and_removed_once_released() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("work");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        let held_path = tree.join("sub").join("held.txt");
+        std::fs::write(&held_path, "x").unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&held_path)
+            .unwrap();
+        let result = remove_dir_all_retry(&tree, 3, Duration::from_millis(20));
+        assert!(matches!(result, Err(RemoveError::Locked { .. })), "{result:?}");
+        drop(held);
+        remove_dir_all_retry(&tree, 10, Duration::from_millis(50)).unwrap();
+        assert!(!tree.exists());
+    }
+
+    #[test]
     fn verbatim_paths_round_trip() {
         assert_eq!(to_verbatim(r"C:\work\demo"), r"\\?\C:\work\demo");
         assert_eq!(to_verbatim("C:/work/demo"), r"\\?\C:\work\demo");
@@ -744,18 +886,55 @@ mod tests {
     fn removal_retries_while_a_file_is_held_and_then_reports_locked() {
         let busy = || io::Error::from(io::ErrorKind::ResourceBusy);
         let mut calls = 0;
-        let result = remove_with_retry(Path::new("x"), 3, Duration::ZERO, |_| {
-            calls += 1;
-            if calls < 3 { Err(busy()) } else { Ok(()) }
-        });
+        let nobody = |_: &Path| None;
+        let result = remove_with_retry(
+            Path::new("x"),
+            3,
+            Duration::ZERO,
+            |_| {
+                calls += 1;
+                if calls < 3 { Err(busy()) } else { Ok(()) }
+            },
+            nobody,
+        );
         assert!(result.is_ok());
         assert_eq!(calls, 3);
-        let result = remove_with_retry(Path::new("x"), 2, Duration::ZERO, |_| Err(busy()));
+        let result = remove_with_retry(Path::new("x"), 2, Duration::ZERO, |_| Err(busy()), nobody);
         assert!(matches!(result, Err(RemoveError::Locked { holder: None })));
-        let result = remove_with_retry(Path::new("x"), 5, Duration::ZERO, |_| {
-            Err(io::ErrorKind::PermissionDenied.into())
-        });
+        // The holder is named when it can be found.
+        let result = remove_with_retry(
+            Path::new("x"),
+            2,
+            Duration::ZERO,
+            |_| Err(busy()),
+            |_| Some("editor.exe (pid 42)".to_string()),
+        );
+        assert!(
+            matches!(&result, Err(RemoveError::Locked { holder: Some(h) }) if h == "editor.exe (pid 42)"),
+            "{result:?}"
+        );
+        let result = remove_with_retry(
+            Path::new("x"),
+            5,
+            Duration::ZERO,
+            |_| Err(io::ErrorKind::PermissionDenied.into()),
+            nobody,
+        );
         assert!(matches!(result, Err(RemoveError::Io(_))));
+        // Access denied (5) is retried on Windows, but without a holder it is a permission error, not a lock.
+        let mut denied = 0;
+        let result = remove_with_retry(
+            Path::new("x"),
+            3,
+            Duration::ZERO,
+            |_| {
+                denied += 1;
+                Err(io::Error::from_raw_os_error(5))
+            },
+            nobody,
+        );
+        assert!(matches!(result, Err(RemoveError::Io(_))), "{result:?}");
+        assert_eq!(denied, if cfg!(windows) { 3 } else { 1 });
         let dir = tempfile::tempdir().unwrap();
         let tree = dir.path().join("t");
         std::fs::create_dir_all(tree.join("a/b")).unwrap();

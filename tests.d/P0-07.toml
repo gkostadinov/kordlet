@@ -1,6 +1,8 @@
 # Rust tests added by work package P0-07, per crate. See docs/v2/README.md.
+# The lowest count over macOS, Linux and Windows: kordlet-proc has 51 on macOS, 52 on Windows and 50 on Linux (the
+# power assertion test is macOS-only); kordlet-net's IPC module has 11 on POSIX and 8 on Windows.
 package = "P0-07"
 
 [added]
-kordlet-proc = 41
-kordlet-net = 7
+kordlet-proc = 50
+kordlet-net = 8

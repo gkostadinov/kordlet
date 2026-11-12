@@ -11,6 +11,15 @@
 //!
 //! The Win32 calls that create pipe instances live in `kordlet_proc::windows` (this crate has no `unsafe`); naming,
 //! the accept loop, the peer rule and the protocol are here.
+//!
+//! Every read and write is bounded by the listener's I/O timeout (`IO_TIMEOUT` unless set): socket timeouts on POSIX,
+//! and on Windows, whose synchronous pipe handles have none, a watchdog that cancels the pending I/O
+//! (`CancelIoEx`). The handler's own time is not bounded here.
+//!
+//! The payload is JSON (`serde_json::Value`) and the handler sees the checked peer: this differs from the
+//! `Request`/`Response` signature of BUILD_PLAN 3.4, which names HTTP types; the change is recorded for the
+//! orchestrator. A listener bound elsewhere (`kordlet_net::listen`) is served through `LocalListener::from_unix` or
+//! `from_pipe`, so the socket and DACL rules live in one place.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -158,6 +167,10 @@ pub struct LocalListener {
     endpoint: Endpoint,
     stop: Arc<AtomicBool>,
     stats: Arc<IpcStats>,
+    io_timeout: Duration,
+    /// Whether dropping the listener removes its socket file (only when this module bound it). Pipes have no file.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    owns_path: bool,
 }
 
 enum Inner {
@@ -206,12 +219,7 @@ pub fn bind(endpoint: &Endpoint) -> io::Result<LocalListener> {
             ));
         }
     };
-    Ok(LocalListener {
-        inner,
-        endpoint: endpoint.clone(),
-        stop: Arc::new(AtomicBool::new(false)),
-        stats: Arc::new(IpcStats::default()),
-    })
+    Ok(LocalListener::new(inner, endpoint.clone(), true))
 }
 
 #[cfg(unix)]
@@ -248,6 +256,45 @@ fn bind_unix(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
 }
 
 impl LocalListener {
+    fn new(inner: Inner, endpoint: Endpoint, owns_path: bool) -> Self {
+        LocalListener {
+            inner,
+            endpoint,
+            stop: Arc::new(AtomicBool::new(false)),
+            stats: Arc::new(IpcStats::default()),
+            io_timeout: IO_TIMEOUT,
+            owns_path,
+        }
+    }
+
+    /// Serves on a Unix listener that was bound elsewhere (by `kordlet_net::listen::unix`, which keeps the socket
+    /// file and removes it). The listener is switched to blocking accepts.
+    #[cfg(unix)]
+    pub fn from_unix(listener: std::os::unix::net::UnixListener, path: &Path) -> io::Result<Self> {
+        listener.set_nonblocking(false)?;
+        Ok(LocalListener::new(
+            Inner::Unix(listener),
+            Endpoint::Unix(path.to_path_buf()),
+            false,
+        ))
+    }
+
+    /// Serves on a named pipe whose first instance was created elsewhere (by `kordlet_net::listen::pipe`, with its
+    /// DACL); later instances are created here with `PIPE_SDDL`.
+    #[cfg(windows)]
+    pub fn from_pipe(first: std::os::windows::io::OwnedHandle, name: &str) -> Self {
+        LocalListener::new(
+            Inner::Pipe { first: Some(first) },
+            Endpoint::Pipe(name.to_string()),
+            false,
+        )
+    }
+
+    /// How long one side waits for the other to send or take a frame (default `IO_TIMEOUT`).
+    pub fn set_io_timeout(&mut self, timeout: Duration) {
+        self.io_timeout = timeout.max(Duration::from_millis(1));
+    }
+
     /// A handle that stops `serve`.
     pub fn stopper(&self) -> Stopper {
         Stopper {
@@ -270,7 +317,7 @@ impl LocalListener {
 impl Drop for LocalListener {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if let (Endpoint::Unix(path), Inner::Unix(_)) = (&self.endpoint, &self.inner) {
+        if let (Endpoint::Unix(path), Inner::Unix(_), true) = (&self.endpoint, &self.inner, self.owns_path) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -317,24 +364,90 @@ pub fn serve(l: impl Into<LocalListener>, rule: PeerRule, handler: impl Handler)
             conn.close();
             continue;
         }
-        active.fetch_add(1, Ordering::SeqCst);
-        let (handler, active, stats) = (handler.clone(), active.clone(), listener.stats.clone());
+        // The slot is given back however the connection ends: a handler that panics, or a thread that never starts
+        // (the guard is dropped with the closure).
+        let slot = Slot::take(&active);
+        let (handler, stats, timeout) = (handler.clone(), listener.stats.clone(), listener.io_timeout);
         let spawned = std::thread::Builder::new()
             .name("kordlet-ipc-conn".into())
             .spawn(move || {
-                let mut stream = conn.stream;
-                if let Ok(req) = read_frame(&mut stream) {
+                let _slot = slot;
+                let stream = conn.stream;
+                if let Ok(req) = bounded(&stream, timeout, |s| read_frame(s)) {
                     let resp = handler.handle(&peer, req);
-                    if write_frame(&mut stream, &resp).is_ok() {
+                    let sent = bounded(&stream, timeout, |s| {
+                        write_frame(s, &resp)?;
+                        finish_write(s).map_err(IpcError::Io)
+                    });
+                    if sent.is_ok() {
                         stats.served.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                let _ = stream.flush();
-                active.fetch_sub(1, Ordering::SeqCst);
             });
         if spawned.is_err() {
             tracing::warn!("cannot start a thread for a local IPC connection");
         }
+    }
+}
+
+/// One of the `MAX_CONCURRENT` connection slots, given back on drop.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(active: &Arc<AtomicUsize>) -> Slot {
+        active.fetch_add(1, Ordering::SeqCst);
+        Slot(active.clone())
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Runs one I/O step on a connection within `timeout`. POSIX sockets carry their own timeouts; a Windows pipe
+/// handle has none, so a watchdog cancels its pending I/O when the step overruns.
+fn bounded<T>(
+    stream: &Stream,
+    timeout: Duration,
+    step: impl FnOnce(&mut &Stream) -> Result<T, IpcError>,
+) -> Result<T, IpcError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let handle = stream.as_raw_handle() as usize;
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let dog = std::thread::Builder::new()
+            .name("kordlet-ipc-watchdog".into())
+            .spawn(move || {
+                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(timeout) {
+                    kordlet_proc::windows::cancel_io(handle as std::os::windows::io::RawHandle);
+                }
+            })
+            .map_err(IpcError::Io)?;
+        let out = step(&mut &*stream);
+        drop(done);
+        let _ = dog.join();
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = timeout;
+        step(&mut &*stream)
+    }
+}
+
+/// Makes sure the peer can read what was written before the server end is closed: `FlushFileBuffers` on a Windows
+/// pipe (it returns once the client has read everything), nothing on a socket.
+fn finish_write(stream: &mut &Stream) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        stream.sync_all()
+    }
+    #[cfg(not(windows))]
+    {
+        stream.flush()
     }
 }
 
@@ -359,8 +472,8 @@ fn accept(listener: &mut LocalListener) -> Option<Conn> {
         #[cfg(unix)]
         Inner::Unix(l) => {
             let (stream, _) = l.accept().ok()?;
-            stream.set_read_timeout(Some(IO_TIMEOUT)).ok()?;
-            stream.set_write_timeout(Some(IO_TIMEOUT)).ok()?;
+            stream.set_read_timeout(Some(listener.io_timeout)).ok()?;
+            stream.set_write_timeout(Some(listener.io_timeout)).ok()?;
             Some(Conn { stream })
         }
         #[cfg(windows)]
@@ -417,11 +530,11 @@ type Stream = std::os::unix::net::UnixStream;
 #[cfg(windows)]
 type Stream = std::fs::File;
 
-/// Calls a local server: one request, one response.
+/// Calls a local server: one request, one response. Each direction waits at most `IO_TIMEOUT`.
 pub fn call(endpoint: &Endpoint, req: &Value) -> Result<Value, IpcError> {
-    let mut stream = connect(endpoint)?;
-    write_frame(&mut stream, req)?;
-    match read_frame(&mut stream) {
+    let stream = connect(endpoint)?;
+    bounded(&stream, IO_TIMEOUT, |s| write_frame(s, req))?;
+    match bounded(&stream, IO_TIMEOUT, |s| read_frame(s)) {
         Err(IpcError::Io(e))
             if matches!(
                 e.kind(),
@@ -599,6 +712,108 @@ mod tests {
         drop(again);
         std::fs::write(path, "not a socket").unwrap();
         assert_eq!(bind(&ep).err().map(|e| e.kind()), Some(io::ErrorKind::AlreadyExists));
+    }
+
+    /// Opens a raw connection that sends nothing.
+    fn silent(ep: &Endpoint) -> Stream {
+        connect(ep).unwrap()
+    }
+
+    /// Whether the server closed a silent connection within `limit`: a read sees end of file or an error.
+    fn closed_by_server(stream: &Stream, limit: Duration) -> bool {
+        let started = kordlet_proc::continuous_us();
+        let mut byte = [0u8; 1];
+        let result = bounded(stream, limit, |s| s.read(&mut byte).map_err(IpcError::Io));
+        let quick = kordlet_proc::continuous_us() - started < limit.as_micros() as u64;
+        quick && matches!(result, Ok(0) | Err(_))
+    }
+
+    #[test]
+    fn a_refused_peer_is_closed_without_sending_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ep, stopper, stats, calls, server) = start(dir.path(), "mute", PeerRule::in_tree(stranger()));
+        // The client never writes, so the refusal cannot depend on reading its request.
+        let stream = silent(&ep);
+        assert!(
+            closed_by_server(&stream, Duration::from_secs(5)),
+            "the refused peer was kept open"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        stopper.stop();
+        server.join().unwrap();
+        assert_eq!(stats.refused.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_silent_client_is_dropped_after_the_io_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep = endpoint(dir.path(), "slow");
+        let mut listener = bind(&ep).unwrap();
+        listener.set_io_timeout(Duration::from_millis(300));
+        let stopper = listener.stopper();
+        let server = std::thread::spawn(move || serve(listener, PeerRule::same_user(), |_: &PeerCred, v: Value| v));
+        let stream = silent(&ep);
+        assert!(
+            closed_by_server(&stream, Duration::from_secs(5)),
+            "a silent client pinned the server"
+        );
+        assert_eq!(call(&ep, &json!("still serving")).unwrap(), json!("still serving"));
+        stopper.stop();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_panicking_handler_never_uses_up_the_connection_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep = endpoint(dir.path(), "panic");
+        let listener = bind(&ep).unwrap();
+        let (stopper, stats) = (listener.stopper(), listener.stats());
+        let server = std::thread::spawn(move || {
+            serve(listener, PeerRule::same_user(), |_: &PeerCred, v: Value| {
+                if v == json!("boom") {
+                    panic!("handler failure (expected by the test)");
+                }
+                v
+            })
+        });
+        for _ in 0..(MAX_CONCURRENT + 2) {
+            assert!(call(&ep, &json!("boom")).is_err());
+        }
+        // Give the panicking threads a moment to unwind and hand their slots back.
+        let mut answer = None;
+        for _ in 0..100 {
+            match call(&ep, &json!("fine")) {
+                Ok(v) => {
+                    answer = Some(v);
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        assert_eq!(
+            answer,
+            Some(json!("fine")),
+            "the server stopped answering after handler panics"
+        );
+        stopper.stop();
+        server.join().unwrap();
+        assert!(stats.refused.load(Ordering::SeqCst) < MAX_CONCURRENT as u64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listener_bound_elsewhere_is_served_and_its_socket_is_left_to_its_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outer.sock");
+        let raw = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        raw.set_nonblocking(true).unwrap();
+        let listener = LocalListener::from_unix(raw, &path).unwrap();
+        let stopper = listener.stopper();
+        let server = std::thread::spawn(move || serve(listener, PeerRule::same_user(), |_: &PeerCred, v: Value| v));
+        assert_eq!(call(&Endpoint::Unix(path.clone()), &json!(7)).unwrap(), json!(7));
+        stopper.stop();
+        server.join().unwrap();
+        assert!(path.exists(), "the socket file belongs to whoever bound it");
     }
 
     #[test]

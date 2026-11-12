@@ -183,17 +183,7 @@ pub(crate) fn command(cmd: &BoundedCommand, detached: bool) -> io::Result<Comman
     }
     let mut command = Command::new(program);
     command.args(&cmd.argv[1..]).current_dir(&cmd.cwd);
-    match &cmd.env {
-        crate::env::EnvSpec::InheritStripped => {}
-        crate::env::EnvSpec::Allowlist(names) => {
-            command.env_clear();
-            for name in names {
-                if let Some(value) = std::env::var_os(name) {
-                    command.env(name, value);
-                }
-            }
-        }
-    }
+    apply_env(&cmd.env, &mut command);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -212,6 +202,25 @@ pub(crate) fn command(cmd: &BoundedCommand, detached: bool) -> io::Result<Comman
     Ok(command)
 }
 
+/// Applies an environment spec to a command. Only `Allowlist` is acted on here; every other spec inherits this
+/// process's environment unchanged until P2-04 fills the construction in `env.rs` (no secret is stripped yet, whatever
+/// the variant is called). This match is deliberately not exhaustive, so P2-04 can change the enum without editing
+/// this file; it then replaces this body with one call to its `build_env`.
+fn apply_env(spec: &crate::env::EnvSpec, command: &mut Command) {
+    #[allow(irrefutable_let_patterns, unreachable_patterns)]
+    if let crate::env::EnvSpec::Allowlist(names) = spec {
+        command.env_clear();
+        for name in names {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+    }
+}
+
+/// Where the process table comes from; injectable so a test can make it unreadable.
+pub type ProcessTable = fn() -> Option<Vec<ProcRow>>;
+
 /// A started process tree: the leader, its group or job, and the descendants seen so far.
 pub struct Spawned {
     child: Child,
@@ -220,6 +229,11 @@ pub struct Spawned {
     #[cfg(unix)]
     identity_ok: bool,
     exited: bool,
+    /// `stop` has run at least once.
+    stopped: bool,
+    /// `finish` reaped the leader.
+    finished: bool,
+    table: ProcessTable,
     #[cfg(windows)]
     job: crate::windows::Job,
 }
@@ -245,6 +259,9 @@ impl Spawned {
                 known: BTreeMap::new(),
                 identity_ok: true,
                 exited: false,
+                stopped: false,
+                finished: false,
+                table: processes,
             })
         }
         #[cfg(windows)]
@@ -254,6 +271,9 @@ impl Spawned {
             let mut spawned = Spawned {
                 child,
                 exited: false,
+                stopped: false,
+                finished: false,
+                table: processes,
                 job,
             };
             if let Err(error) = spawned.adopt_suspended() {
@@ -263,6 +283,13 @@ impl Spawned {
             }
             Ok(spawned)
         }
+    }
+
+    /// Reads the process table from `table` instead of the OS (tests: an unreadable table must never give a clean
+    /// stop). On Windows the job, not the table, decides membership, so this changes nothing there.
+    pub fn with_table(mut self, table: ProcessTable) -> Self {
+        self.table = table;
+        self
     }
 
     #[cfg(windows)]
@@ -295,7 +322,7 @@ impl Spawned {
             if self.exited {
                 return;
             }
-            match processes() {
+            match (self.table)() {
                 Some(rows) => {
                     for row in descendants(self.pid(), &rows) {
                         if self.known.len() < MAX_TRACKED {
@@ -338,7 +365,12 @@ impl Spawned {
 
     /// Stops the whole tree: the polite signal, `grace` for the leader to go, then the forced kill, then a check that
     /// every recorded descendant is gone. Never reaps the leader; `finish` does.
+    ///
+    /// Windows has no polite signal for a console-less child, so there the job is terminated at once, whatever the
+    /// grace, with `windows::STOPPED_EXIT_CODE` (the runner gives a child that reported a terminal result its grace
+    /// before it calls this).
     pub fn stop(&mut self, grace: Duration) -> StopReport {
+        self.stopped = true;
         let leader_had_exited = self.has_exited().unwrap_or(false);
         #[cfg(unix)]
         {
@@ -362,11 +394,8 @@ impl Spawned {
         }
         #[cfg(windows)]
         {
-            if !leader_had_exited && !grace.is_zero() {
-                // Windows has no polite signal for a console-less child; the grace only lets it finish on its own.
-                self.wait_exit(grace);
-            }
-            let _ = self.job.terminate(1);
+            let _ = grace;
+            let _ = self.job.terminate(crate::windows::STOPPED_EXIT_CODE);
             let leader_gone = self.wait_exit(STOP_GRACE);
             let deadline = continuous_us().saturating_add(SETTLE.as_micros() as u64);
             let mut empty = self.job.active_processes().map(|n| n == 0).unwrap_or(false);
@@ -394,7 +423,7 @@ impl Spawned {
         let pid = self.pid();
         let deadline = continuous_us().saturating_add(SETTLE.as_micros() as u64);
         loop {
-            let Some(rows) = processes() else {
+            let Some(rows) = (self.table)() else {
                 self.identity_ok = false;
                 return false;
             };
@@ -419,32 +448,79 @@ impl Spawned {
     }
 
     /// Reaps the leader and returns its status. Call after `stop` or once `has_exited` is true and the tree has been
-    /// cleaned up.
+    /// cleaned up. When the leader has not exited this would block until it does; `run` never calls it then.
     pub fn finish(mut self) -> io::Result<ExitStatus> {
+        self.finished = true;
         self.child.wait()
     }
 }
 
 impl Drop for Spawned {
     fn drop(&mut self) {
-        // A tree is never left running behind a dropped handle.
-        if let Ok(None) = self.child.try_wait() {
-            if !self.exited {
-                let _ = self.stop(Duration::ZERO);
-            }
+        if self.finished {
+            return;
+        }
+        // A tree is never left running behind a dropped handle, also when its leader already exited: group members
+        // may survive it, and its pid (so its group id) is only reserved until it is reaped.
+        if !self.stopped {
+            let _ = self.stop(Duration::ZERO);
+        }
+        if self.has_exited().unwrap_or(false) {
             let _ = self.child.wait();
+        } else {
+            // A leader that would not die (uninterruptible I/O): reap it in the background instead of blocking the
+            // caller. Windows has no zombies; dropping the handle is enough there.
+            #[cfg(unix)]
+            {
+                let pid = self.pid();
+                let _ = std::thread::Builder::new()
+                    .name("kordlet-tree-reaper".into())
+                    .spawn(move || crate::posix::wait_blocking(pid));
+            }
         }
     }
 }
 
+/// A started detached process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Detached {
+    pub pid: u32,
+    /// The child is outside every job and group of the caller: a new session on POSIX, a breakaway from the caller's
+    /// job on Windows. `false` on Windows when the caller's job forbids breakaway (`ERROR_ACCESS_DENIED`): the child
+    /// then still runs on its own, but it ends when that job is closed or terminated.
+    pub outside_job: bool,
+}
+
 /// Starts a command in a new session (POSIX) or outside the caller's job (Windows) and does not wait for it.
 pub fn spawn_detached(cmd: &BoundedCommand) -> io::Result<u32> {
+    spawn_detached_report(cmd).map(|d| d.pid)
+}
+
+/// `spawn_detached`, saying whether the child could leave the caller's job.
+pub fn spawn_detached_report(cmd: &BoundedCommand) -> io::Result<Detached> {
     let mut command = command(cmd, true)?;
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let mut child = command.spawn()?;
+    #[cfg(unix)]
+    let (mut child, outside_job) = (command.spawn()?, true);
+    #[cfg(windows)]
+    let (mut child, outside_job) = match command.spawn() {
+        Ok(child) => (child, true),
+        // The caller's job does not allow breakaway: start it inside that job instead.
+        Err(e) if e.raw_os_error() == Some(5) => {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(crate::windows::detached_flags(cmd.window, false));
+            let child = command.spawn()?;
+            tracing::info!(
+                pid = child.id(),
+                "the caller's job forbids breakaway; the detached child stays in that job"
+            );
+            (child, false)
+        }
+        Err(e) => return Err(e),
+    };
     let pid = child.id();
     // Reap it in the background so it never lingers as a zombie of this process.
     std::thread::Builder::new()
@@ -453,7 +529,7 @@ pub fn spawn_detached(cmd: &BoundedCommand) -> io::Result<u32> {
             let _ = child.wait();
         })
         .map_err(io::Error::other)?;
-    Ok(pid)
+    Ok(Detached { pid, outside_job })
 }
 
 #[cfg(test)]

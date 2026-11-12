@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use kordlet_proc::run::{LongLines, Stream};
 use kordlet_proc::tree::{self, ProcIdentity};
 use kordlet_proc::{BoundedCommand, CancelToken, OutputSink, RunError, StdinSpec, StreamCaps, run};
 
@@ -40,9 +41,18 @@ fn helper() {
         }
         "sleep" => std::thread::sleep(Duration::from_secs(60)),
         "hang-after-result" | "hang-without-result" => {
-            // A background tool in its own session, outside the leader's group.
-            let child = sub_command(&me, "sleep");
-            let pid = kordlet_proc::spawn_detached(&child).unwrap();
+            // A background tool. On POSIX it runs in its own session, outside the leader's group, and the runner
+            // must still find it by identity. On Windows it stays in the leader's job (a detached child may break
+            // away from it, which is the point of detaching) and must die with the job.
+            #[cfg(unix)]
+            let pid = kordlet_proc::spawn_detached(&sub_command(&me, "sleep")).unwrap();
+            #[cfg(windows)]
+            let pid = std::process::Command::new(&me)
+                .args(["--exact", "helper", "--nocapture", "--test-threads=1", "-q"])
+                .current_dir(sleep_dir())
+                .spawn()
+                .unwrap()
+                .id();
             std::fs::write(PID_FILE, pid.to_string()).unwrap();
             if role == "hang-after-result" {
                 println!("{RESULT_LINE}");
@@ -91,6 +101,25 @@ fn helper() {
             }
             std::thread::sleep(Duration::from_secs(30));
         }
+        "echo-lines" => {
+            // A long-lived stdin: answer each line as it comes, and stop at end of input.
+            let mut line = String::new();
+            let stdin = std::io::stdin();
+            loop {
+                line.clear();
+                if std::io::BufRead::read_line(&mut stdin.lock(), &mut line).unwrap() == 0 {
+                    break;
+                }
+                println!("GOT {}", line.trim_end());
+            }
+            println!("STDIN-CLOSED");
+        }
+        "long-line-then-more" => {
+            let mut out = std::io::stdout().lock();
+            std::io::Write::write_all(&mut out, b"before\n").unwrap();
+            std::io::Write::write_all(&mut out, &vec![b'z'; 3 * 1024 * 1024]).unwrap();
+            std::io::Write::write_all(&mut out, b"\nafter\n").unwrap();
+        }
         other => panic!("unknown helper role {other}"),
     }
 }
@@ -103,6 +132,7 @@ fn sleep_dir() -> PathBuf {
     dir
 }
 
+#[cfg(unix)]
 fn sub_command(me: &Path, role: &str) -> BoundedCommand {
     let dir = if role == "sleep" { sleep_dir() } else { unreachable!() };
     helper_command(me, &dir, Duration::from_secs(60))
@@ -145,13 +175,18 @@ impl Fixture {
     }
 }
 
+/// Called with every stdout line.
+type LineHook<'a> = Box<dyn FnMut(&[u8]) + 'a>;
+
 /// Collects output and reports a terminal result to the token when the result line arrives.
 struct Watcher<'a> {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     on_result: Option<Box<dyn FnMut() + 'a>>,
+    on_line: Option<LineHook<'a>>,
     fixture: &'a Fixture,
     grandchild: Option<ProcIdentity>,
+    skipped: Vec<(Stream, u64)>,
 }
 
 impl<'a> Watcher<'a> {
@@ -160,8 +195,10 @@ impl<'a> Watcher<'a> {
             stdout: vec![],
             stderr: vec![],
             on_result: None,
+            on_line: None,
             fixture,
             grandchild: None,
+            skipped: vec![],
         }
     }
 }
@@ -170,6 +207,9 @@ impl OutputSink for Watcher<'_> {
     fn stdout(&mut self, chunk: &[u8]) {
         if self.stdout.len() < 1 << 16 {
             self.stdout.extend_from_slice(chunk);
+        }
+        if let Some(f) = self.on_line.as_mut() {
+            f(chunk);
         }
         if chunk.starts_with(RESULT_LINE.as_bytes()) {
             self.grandchild = self.fixture.grandchild();
@@ -180,6 +220,9 @@ impl OutputSink for Watcher<'_> {
     }
     fn stderr(&mut self, chunk: &[u8]) {
         self.stderr.extend_from_slice(chunk);
+    }
+    fn skipped_line(&mut self, stream: Stream, bytes: u64) {
+        self.skipped.push((stream, bytes));
     }
 }
 
@@ -227,8 +270,9 @@ fn stdin_is_piped_only_when_given_and_stderr_stays_separate() {
     assert!(String::from_utf8_lossy(&sink.stdout).contains("HELPER-STDIN 0 "));
 }
 
+/// On POSIX the background child runs in its own session; on Windows it is in the leader's job.
 #[test]
-fn a_terminal_result_bounds_a_hanging_cli_and_stops_its_child_in_another_session() {
+fn a_terminal_result_bounds_a_hanging_cli_and_stops_its_background_child() {
     let fixture = Fixture::new("hang-after-result");
     let cancel = CancelToken::new();
     let token = cancel.clone();
@@ -320,6 +364,7 @@ fn output_over_the_general_cap_kills_and_reports_truncation() {
         line: 4096,
         general: 2 << 20,
         session: 256 << 20,
+        long_lines: LongLines::Kill,
     };
     let mut sink = Watcher::new(&fixture);
     let started = kordlet_proc::continuous_us();
@@ -349,10 +394,13 @@ fn a_line_over_the_line_cap_kills_and_reports_truncation() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_detached_child_survives_in_its_own_session() {
     let fixture = Fixture::new("sleep");
-    let pid = kordlet_proc::spawn_detached(&fixture.command(Duration::from_secs(60))).unwrap();
+    let detached = tree::spawn_detached_report(&fixture.command(Duration::from_secs(60))).unwrap();
+    assert!(detached.outside_job);
+    let pid = detached.pid;
     let mut id = None;
     for _ in 0..100 {
         id = tree::identity(pid);
@@ -363,24 +411,144 @@ fn a_detached_child_survives_in_its_own_session() {
     }
     let id = id.expect("the detached child is running");
     let row = tree::process(pid).unwrap();
-    #[cfg(unix)]
-    {
-        // It leads its own group, not ours.
-        assert_eq!(row.pgid, pid);
-        assert!(tree::signal_identity(&id, libc_sigkill()).unwrap());
-    }
-    #[cfg(windows)]
-    {
-        let _ = row;
-    }
-    let _ = &id;
-    #[cfg(unix)]
+    // It leads its own group, not ours.
+    assert_eq!(row.pgid, pid);
+    assert!(tree::signal_identity(&id, 9).unwrap());
     assert!(wait_gone(&id));
 }
 
+/// On Windows a detached child leaves the caller's job when that job allows it, and otherwise still starts (inside
+/// the job) instead of failing; either way it runs on its own.
+#[cfg(windows)]
+#[test]
+fn a_detached_child_starts_whether_or_not_the_callers_job_allows_breakaway() {
+    let fixture = Fixture::new("sleep");
+    let detached = tree::spawn_detached_report(&fixture.command(Duration::from_secs(60))).unwrap();
+    let mut id = None;
+    for _ in 0..100 {
+        id = tree::identity(detached.pid);
+        if id.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let id = id.expect("the detached child is running");
+    eprintln!("detached child outside the caller's job: {}", detached.outside_job);
+    assert!(kordlet_proc::windows::terminate_process(detached.pid).unwrap());
+    assert!(wait_gone(&id));
+}
+
+#[test]
+fn a_stdin_feed_stays_open_after_the_prompt_and_closes_on_request() {
+    let fixture = Fixture::new("echo-lines");
+    let mut cmd = fixture.command(Duration::from_secs(60));
+    let (stdin, writer) = StdinSpec::feed(b"prompt\n".to_vec());
+    cmd.stdin = stdin;
+    let mut sink = Watcher::new(&fixture);
+    // Each answer triggers the next message, so the child provably reads them one by one from an open stdin.
+    let replies = writer.clone();
+    sink.on_line = Some(Box::new(move |line: &[u8]| {
+        if line.starts_with(b"GOT prompt") {
+            replies.write_line("{\"type\":\"user\"}").unwrap();
+        } else if line.starts_with(b"GOT {\"type\":\"user\"}") {
+            replies.write("control\n").unwrap();
+        } else if line.starts_with(b"GOT control") {
+            replies.close();
+        }
+    }));
+    let result = run(&cmd, &mut sink, &CancelToken::new()).unwrap();
+    assert!(result.success(), "{result:?}");
+    // The test harness of the child prints its own lines around the helper's.
+    let out = String::from_utf8_lossy(&sink.stdout);
+    let lines: Vec<&str> = out
+        .lines()
+        .filter(|l| l.starts_with("GOT ") || l.starts_with("STDIN-"))
+        .collect();
+    assert_eq!(
+        lines,
+        ["GOT prompt", "GOT {\"type\":\"user\"}", "GOT control", "STDIN-CLOSED"]
+    );
+    drop(sink);
+    // The run is over: the writer cannot reach the child any more, and the feed cannot be used twice.
+    assert!(matches!(
+        run(&cmd, &mut kordlet_proc::run::NullSink, &CancelToken::new()),
+        Err(RunError::Refused(_))
+    ));
+}
+
+#[test]
+fn a_session_skips_a_line_over_the_line_cap_and_counts_it() {
+    let fixture = Fixture::new("long-line-then-more");
+    let mut cmd = fixture.command(Duration::from_secs(60));
+    cmd.caps = StreamCaps::SESSION;
+    let mut sink = Watcher::new(&fixture);
+    let result = run(&cmd, &mut sink, &CancelToken::new()).unwrap();
+    assert!(result.success(), "{result:?}");
+    let out = String::from_utf8_lossy(&sink.stdout);
+    let lines: Vec<&str> = out
+        .lines()
+        .filter(|l| *l == "before" || *l == "after" || l.starts_with("zz"))
+        .collect();
+    assert_eq!(lines, ["before", "after"]);
+    assert_eq!(sink.skipped, vec![(Stream::Out, 3 * 1024 * 1024 + 1)]);
+    // The skipped bytes still count toward the total.
+    cmd.caps.general = 2 << 20;
+    let fixture2 = Fixture::new("long-line-then-more");
+    let mut cmd2 = fixture2.command(Duration::from_secs(60));
+    cmd2.caps = cmd.caps;
+    let mut sink = Watcher::new(&fixture2);
+    let result = run(&cmd2, &mut sink, &CancelToken::new()).unwrap();
+    assert!(result.stdout_truncated && !result.success(), "{result:?}");
+}
+
+/// v1's `test_missing_ownership_inspection_never_claims_successful_cleanup`: when the process table cannot be read,
+/// ownership cannot be proven and the run never ends as a success.
 #[cfg(unix)]
-fn libc_sigkill() -> i32 {
-    9
+#[test]
+fn an_unreadable_process_table_never_claims_a_clean_stop() {
+    let fixture = Fixture::new("echo-stdin");
+    let mut sink = Watcher::new(&fixture);
+    let err = kordlet_proc::run::run_with_table(
+        &fixture.command(Duration::from_secs(60)),
+        &mut sink,
+        &CancelToken::new(),
+        || None,
+    )
+    .unwrap_err();
+    match err {
+        RunError::CleanupFailed { result } => assert_eq!(result.exit_code, Some(3)),
+        other => panic!("{other:?}"),
+    }
+
+    let fixture = Fixture::new("sleep");
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "helper", "--nocapture", "--test-threads=1", "-q"])
+        .current_dir(fixture.dir.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut spawned = tree::Spawned::start(command, kordlet_proc::WindowMode::Hidden)
+        .unwrap()
+        .with_table(|| None);
+    let report = spawned.stop(Duration::ZERO);
+    assert!(!report.clean);
+    // The leader itself is gone even so; it is reaped normally.
+    assert!(spawned.finish().unwrap().code().is_none());
+}
+
+#[test]
+fn a_cancel_before_the_start_never_starts_the_command() {
+    let fixture = Fixture::new("echo-stdin");
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let err = run(
+        &fixture.command(Duration::from_secs(60)),
+        &mut kordlet_proc::run::NullSink,
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(matches!(err, RunError::Cancelled { clean: true }), "{err:?}");
 }
 
 #[cfg(windows)]

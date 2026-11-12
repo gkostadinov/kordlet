@@ -102,7 +102,22 @@ pub fn private_dir(path: &Path) -> io::Result<()> {
                 std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
             }
             #[cfg(windows)]
-            std::fs::create_dir_all(path)?;
+            {
+                // Every directory created here gets the protected DACL, as POSIX makes each one 0700.
+                let mut missing = Vec::new();
+                let mut probe = Some(path);
+                while let Some(p) = probe {
+                    if p.as_os_str().is_empty() || p.exists() {
+                        break;
+                    }
+                    missing.push(p.to_path_buf());
+                    probe = p.parent();
+                }
+                std::fs::create_dir_all(path)?;
+                for dir in missing.iter().skip(1) {
+                    crate::windows::protect(dir)?;
+                }
+            }
         }
         Err(e) => return Err(e),
     }
@@ -214,7 +229,9 @@ pub fn symlink_ancestor(base: &Path, path: &Path) -> io::Result<Option<PathBuf>>
 }
 
 /// Copies a file or a directory tree, cloning where the filesystem can (`clonefile` on APFS, `FICLONE` on Linux)
-/// and copying otherwise. The destination must not exist. Symlinks are copied as symlinks, never followed.
+/// and copying otherwise. The destination must not exist. Symlinks are copied as symlinks, never followed. On Windows
+/// a tree that holds a symlink or a junction is refused (`ErrorKind::Unsupported`): creating links there needs a
+/// privilege a worker may not have, so a warm tree (P4-13) with links is rebuilt instead of copied on Windows.
 pub fn clone_or_copy(src: &Path, dst: &Path) -> io::Result<CopyKind> {
     if std::fs::symlink_metadata(dst).is_ok() {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "the destination exists"));

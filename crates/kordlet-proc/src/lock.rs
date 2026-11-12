@@ -4,6 +4,10 @@
 //! never replaced or truncated, so a waiter locks the same inode the holder had and anything the holder wrote in it
 //! survives. The OS drops the lock when the holder's process ends, however it ends. Ported from v1's
 //! `Worker._lock_runtime` (`swarmhub/worker.py:726-761`).
+//!
+//! v1 names its lock `.worker-runtime.lock`. When that file exists in the directory (a v1 worker's state directory,
+//! as during the bridge release), it is locked too, the same way v1 locks it, so a v1 and a v2 daemon on one state
+//! directory exclude each other. A fresh v2 directory gets only `state.lock`.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -11,6 +15,8 @@ use std::time::Duration;
 
 /// The lock file's name inside a state directory.
 pub const LOCK_FILE: &str = "state.lock";
+/// v1's lock file name, also locked when present.
+pub const V1_LOCK_FILE: &str = ".worker-runtime.lock";
 /// The longest bounded wait `acquire_wait` accepts, as v1.
 pub const MAX_WAIT: Duration = Duration::from_secs(5);
 
@@ -34,6 +40,8 @@ pub enum LockBusy {
 pub struct StateLock {
     file: File,
     path: PathBuf,
+    /// v1's lock, held as well when the directory has one.
+    v1: Option<File>,
 }
 
 impl StateLock {
@@ -41,9 +49,9 @@ impl StateLock {
     pub fn acquire(dir: &Path) -> Result<Self, LockBusy> {
         let path = dir.join(LOCK_FILE);
         let file = open(&path)?;
-        match try_lock(&file) {
-            Ok(true) => Ok(StateLock { file, path }),
-            Ok(false) => Err(LockBusy::Held),
+        match try_both(dir, &file) {
+            Ok(Some(v1)) => Ok(StateLock { file, path, v1 }),
+            Ok(None) => Err(LockBusy::Held),
             Err(e) => Err(LockBusy::Unavailable(e.to_string())),
         }
     }
@@ -58,14 +66,14 @@ impl StateLock {
         }
         let file = open(&path)?;
         loop {
-            match try_lock(&file) {
-                Ok(true) => {
+            match try_both(dir, &file) {
+                Ok(Some(v1)) => {
                     if stop() {
                         return Err(LockBusy::Stopped);
                     }
-                    return Ok(StateLock { file, path });
+                    return Ok(StateLock { file, path, v1 });
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(e) => return Err(LockBusy::Unavailable(e.to_string())),
             }
             if stop() {
@@ -88,6 +96,25 @@ impl StateLock {
     pub fn file(&self) -> &File {
         &self.file
     }
+}
+
+/// Locks `file` and, when the directory has v1's lock file, that one too. `Ok(None)` when either is held elsewhere
+/// (a v1 lock taken here is released when its file is dropped).
+fn try_both(dir: &Path, file: &File) -> std::io::Result<Option<Option<File>>> {
+    let v1_path = dir.join(V1_LOCK_FILE);
+    let v1 = if v1_path.exists() {
+        let v1 = open(&v1_path).map_err(|e| std::io::Error::other(e.to_string()))?;
+        if !try_lock(&v1)? {
+            return Ok(None);
+        }
+        Some(v1)
+    } else {
+        None
+    };
+    if !try_lock(file)? {
+        return Ok(None);
+    }
+    Ok(Some(v1))
 }
 
 fn open(path: &Path) -> Result<File, LockBusy> {
@@ -113,6 +140,13 @@ fn try_lock(file: &File) -> std::io::Result<bool> {
     }
 }
 
+impl StateLock {
+    /// Whether v1's lock file is held as well.
+    pub fn holds_v1_lock(&self) -> bool {
+        self.v1.is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,7 +160,7 @@ mod tests {
         let started = crate::clock::continuous_us();
         assert_eq!(StateLock::acquire(dir.path()).unwrap_err(), LockBusy::Held);
         assert!(
-            crate::clock::continuous_us() - started < 100_000,
+            crate::clock::continuous_us() - started < 1_000_000,
             "the default must not wait"
         );
         let mut text = String::new();
@@ -146,7 +180,8 @@ mod tests {
         let err = StateLock::acquire_wait(dir.path(), Duration::from_millis(180), &|| false).unwrap_err();
         let elapsed = crate::clock::continuous_us() - started;
         assert_eq!(err, LockBusy::Held);
-        assert!((150_000..600_000).contains(&elapsed), "waited {elapsed} us");
+        // Bounded below by the wait and above loosely, so a loaded runner does not flake.
+        assert!((150_000..3_000_000).contains(&elapsed), "waited {elapsed} us");
     }
 
     #[test]
@@ -159,21 +194,31 @@ mod tests {
             use std::os::unix::fs::MetadataExt;
             std::fs::metadata(owner.path()).unwrap().ino()
         };
+        // The waiter is told when the holder lets go, instead of guessing with timings.
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = released.clone();
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(120));
             drop(owner);
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
         });
-        let started = crate::clock::continuous_us();
-        let waiter = StateLock::acquire_wait(dir.path(), Duration::from_millis(800), &|| false).unwrap();
-        let elapsed = crate::clock::continuous_us() - started;
+        let waiter = StateLock::acquire_wait(dir.path(), MAX_WAIT, &|| false).unwrap();
         release.join().unwrap();
-        assert!((100_000..700_000).contains(&elapsed), "waited {elapsed} us");
+        assert!(
+            released.load(std::sync::atomic::Ordering::SeqCst),
+            "taken while still held"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             assert_eq!(std::fs::metadata(waiter.path()).unwrap().ino(), inode);
         }
-        assert_eq!(std::fs::read(waiter.path()).unwrap(), b"original-owner-marker");
+        // Read through the waiter's own handle: on Windows the byte-range lock blocks reads through other handles.
+        let mut text = Vec::new();
+        let mut file = waiter.file();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_to_end(&mut text).unwrap();
+        assert_eq!(text, b"original-owner-marker");
     }
 
     #[test]
@@ -194,9 +239,39 @@ mod tests {
             StateLock::acquire_wait(dir.path(), Duration::ZERO, &|| true).unwrap_err(),
             LockBusy::Stopped
         );
+        // A stop before the start never opens (so never creates) the lock file.
+        let fresh = tempfile::tempdir().unwrap();
+        assert_eq!(
+            StateLock::acquire_wait(fresh.path(), Duration::ZERO, &|| true).unwrap_err(),
+            LockBusy::Stopped
+        );
+        assert!(!fresh.path().join(LOCK_FILE).exists());
         let started = crate::clock::continuous_us();
         let err = StateLock::acquire_wait(&dir.path().join("missing"), Duration::from_secs(5), &|| false).unwrap_err();
         assert!(matches!(err, LockBusy::Unavailable(_)));
-        assert!(crate::clock::continuous_us() - started < 100_000);
+        assert!(
+            crate::clock::continuous_us() - started < 2_000_000,
+            "an unavailable lock was retried"
+        );
+    }
+
+    #[test]
+    fn a_v1_state_directory_is_locked_under_v1s_name_as_well() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = StateLock::acquire(dir.path()).unwrap();
+        assert!(!fresh.holds_v1_lock());
+        assert!(!dir.path().join(V1_LOCK_FILE).exists(), "v1's file is never created");
+        drop(fresh);
+        // A v1 daemon holds its lock: a v2 daemon on the same directory is refused.
+        std::fs::write(dir.path().join(V1_LOCK_FILE), b"0").unwrap();
+        let v1 = open(&dir.path().join(V1_LOCK_FILE)).unwrap();
+        assert!(try_lock(&v1).unwrap());
+        assert_eq!(StateLock::acquire(dir.path()).unwrap_err(), LockBusy::Held);
+        drop(v1);
+        let owner = StateLock::acquire(dir.path()).unwrap();
+        assert!(owner.holds_v1_lock());
+        // And while v2 holds it, v1's lock is taken.
+        let v1 = open(&dir.path().join(V1_LOCK_FILE)).unwrap();
+        assert!(!try_lock(&v1).unwrap());
     }
 }

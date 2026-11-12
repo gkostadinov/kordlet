@@ -144,6 +144,18 @@ pub fn exited_nowait(pid: u32) -> io::Result<bool> {
     Ok(child != 0)
 }
 
+/// Reaps a child, blocking until it exits. For a background reaper of a leader that would not die in time.
+pub fn wait_blocking(pid: u32) {
+    let mut status = 0;
+    loop {
+        // SAFETY: a pointer to a local; pid is a child of this process.
+        let rc = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+        if rc >= 0 || last().raw_os_error() != Some(libc::EINTR) {
+            return;
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------------ processes
 
 /// Every process the caller can see: pid, parent, group, birth time and whether it is a zombie. `None` when the
@@ -174,7 +186,7 @@ pub fn processes() -> Option<Vec<ProcRow>> {
             rows.push(row);
         }
     }
-    Some(rows)
+    readable(rows)
 }
 
 /// One process, or `None` when it does not exist (or cannot be read).
@@ -218,7 +230,14 @@ pub fn processes() -> Option<Vec<ProcRow>> {
             rows.push(row);
         }
     }
-    Some(rows)
+    readable(rows)
+}
+
+/// A table is only trusted when it shows this process: a read that skips every row it may not see (or all of
+/// them) would otherwise look like a tree with no descendants, and a stop would be reported clean.
+fn readable(rows: Vec<ProcRow>) -> Option<Vec<ProcRow>> {
+    let me = std::process::id();
+    rows.iter().any(|r| r.pid == me).then_some(rows)
 }
 
 /// One process (Linux: `/proc/<pid>/stat`).

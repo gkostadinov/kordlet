@@ -61,29 +61,122 @@ impl BoundedCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StdinSpec {
     Null,
+    /// These bytes, then end of input.
     Bytes(Vec<u8>),
+    /// A long-lived stdin (stream-json user messages, control requests, JSON-RPC): the feed's first bytes, then
+    /// whatever its `StdinWriter` sends, until the writer closes it or the run ends. Made by `StdinSpec::feed`.
+    Feed(StdinFeed),
 }
 
-/// Limits on the child's output, in bytes.
+impl StdinSpec {
+    /// A stdin that stays open after `initial` and receives what the returned writer sends.
+    pub fn feed(initial: Vec<u8>) -> (StdinSpec, StdinWriter) {
+        let (tx, rx) = mpsc::channel();
+        let feed = StdinFeed {
+            initial,
+            rx: Arc::new(std::sync::Mutex::new(Some(rx))),
+        };
+        (StdinSpec::Feed(feed), StdinWriter { tx })
+    }
+}
+
+/// The reading side of a stdin feed. A feed is used by one run; a second run of the same command is refused.
+#[derive(Clone)]
+pub struct StdinFeed {
+    initial: Vec<u8>,
+    rx: Arc<std::sync::Mutex<Option<FeedReceiver>>>,
+}
+
+/// Messages to a fed stdin: bytes, or `None` for end of input.
+type FeedReceiver = Receiver<Option<Vec<u8>>>;
+
+impl std::fmt::Debug for StdinFeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StdinFeed")
+            .field("initial", &self.initial.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for StdinFeed {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.rx, &other.rx)
+    }
+}
+
+impl Eq for StdinFeed {}
+
+impl StdinFeed {
+    fn take(&self) -> Option<FeedReceiver> {
+        self.rx.lock().ok().and_then(|mut r| r.take())
+    }
+}
+
+/// Writes to a running child's stdin. Clones write to the same stdin; `close` (from any clone), or dropping every
+/// clone, ends the child's input.
+#[derive(Debug, Clone)]
+pub struct StdinWriter {
+    tx: mpsc::Sender<Option<Vec<u8>>>,
+}
+
+/// The feed is closed or its run has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the child's stdin is closed")]
+pub struct FeedClosed;
+
+impl StdinWriter {
+    /// Sends bytes as they are.
+    pub fn write(&self, bytes: impl Into<Vec<u8>>) -> Result<(), FeedClosed> {
+        self.tx.send(Some(bytes.into())).map_err(|_| FeedClosed)
+    }
+    /// Sends one line, adding the newline when it is missing.
+    pub fn write_line(&self, line: &str) -> Result<(), FeedClosed> {
+        let mut bytes = line.as_bytes().to_vec();
+        if !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        self.write(bytes)
+    }
+    /// Ends the child's input (end of file).
+    pub fn close(&self) {
+        let _ = self.tx.send(None);
+    }
+}
+
+/// What happens to a line longer than the line cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LongLines {
+    /// Stop the tree and mark the stream truncated (v1's default).
+    Kill,
+    /// Drop the line, count it (`OutputSink::skipped_line`) and go on; its bytes still count toward the general and
+    /// session caps. v1's `skip_long_lines`, which harness sessions use: a stream-json line over the cap (a large
+    /// tool result) is routine there.
+    Skip,
+}
+
+/// Limits on the child's output, in bytes. `line` includes the line's terminator, as v1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamCaps {
     pub line: usize,
     pub general: usize,
     pub session: usize,
+    pub long_lines: LongLines,
 }
 
 impl StreamCaps {
-    /// v1's caps for a command: 1 MiB per line, 8 MiB in total.
+    /// v1's caps for a command: 1 MiB per line, 8 MiB in total; a longer line kills.
     pub const COMMAND: StreamCaps = StreamCaps {
         line: 1 << 20,
         general: 8 << 20,
         session: 256 << 20,
+        long_lines: LongLines::Kill,
     };
-    /// The caps of an executor session: 1 MiB per line, 256 MiB in total.
+    /// The caps of an executor session: 1 MiB per line, 256 MiB in total; a longer line is skipped and counted.
     pub const SESSION: StreamCaps = StreamCaps {
         line: 1 << 20,
         general: 256 << 20,
         session: 256 << 20,
+        long_lines: LongLines::Skip,
     };
 
     /// The total the run may produce across both streams.
@@ -110,6 +203,10 @@ pub enum WindowMode {
 pub trait OutputSink {
     fn stdout(&mut self, chunk: &[u8]);
     fn stderr(&mut self, chunk: &[u8]);
+    /// A line over the line cap was dropped (`LongLines::Skip`); `bytes` is its whole length.
+    fn skipped_line(&mut self, stream: Stream, bytes: u64) {
+        let _ = (stream, bytes);
+    }
 }
 
 /// A sink that keeps everything (for tests and short commands).
@@ -173,6 +270,12 @@ impl CancelToken {
 }
 
 /// How a command ended.
+///
+/// A leader that Kordlet stopped has `exit_code: None` and a signal: the signal it died of on POSIX, and
+/// `Some(9)` on Windows, where the job is terminated with the reserved `windows::STOPPED_EXIT_CODE`. A caller tells
+/// "the runner stopped it after its terminal result" (v1's `completion_cleanup = terminal_result`) from
+/// `CancelToken::is_terminal()` together with `exit_code: None`. A leader that exited by itself keeps its exit code
+/// even when the runner then stopped an orphan that held its output; that cleanup is not visible here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunResult {
     pub exit_code: Option<i32>,
@@ -284,8 +387,9 @@ impl Runner for ScriptedRunner {
     }
 }
 
+/// One of the child's output streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stream {
+pub enum Stream {
     Out,
     Err,
 }
@@ -293,6 +397,7 @@ enum Stream {
 enum Msg {
     Line(Stream, Vec<u8>),
     TooLong(Stream),
+    Skipped(Stream, u64),
     Eof(Stream),
 }
 
@@ -327,10 +432,13 @@ fn validate(cmd: &BoundedCommand) -> Result<(), RunError> {
     Ok(())
 }
 
-/// Reads one stream line by line, under the line cap.
-fn reader(stream: Stream, mut source: impl Read, line_cap: usize, tx: SyncSender<Msg>) {
+/// Reads one stream line by line, under the line cap (terminator included). With `skip`, a longer line is dropped
+/// and reported as `Skipped`; without, the reader reports `TooLong` and stops.
+fn reader(stream: Stream, mut source: impl Read, line_cap: usize, skip: bool, tx: SyncSender<Msg>) {
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
     let mut chunk = vec![0u8; 64 * 1024];
+    // Bytes dropped so far of an over-long line whose end has not arrived yet.
+    let mut skipping: Option<u64> = None;
     loop {
         let n = match source.read(&mut chunk) {
             Ok(0) => break,
@@ -338,79 +446,175 @@ fn reader(stream: Stream, mut source: impl Read, line_cap: usize, tx: SyncSender
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        buf.extend_from_slice(&chunk[..n]);
-        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buf.drain(..=pos).collect();
-            if line.len() > line_cap + 1 {
-                let _ = tx.send(Msg::TooLong(stream));
-                return;
+        let data = &chunk[..n];
+        let mut start = 0;
+        while start < n {
+            let newline = data[start..].iter().position(|&b| b == b'\n');
+            if let Some(dropped) = skipping.as_mut() {
+                match newline {
+                    Some(pos) => {
+                        *dropped += (pos + 1) as u64;
+                        if tx.send(Msg::Skipped(stream, *dropped)).is_err() {
+                            return;
+                        }
+                        skipping = None;
+                        start += pos + 1;
+                    }
+                    None => {
+                        *dropped += (n - start) as u64;
+                        start = n;
+                    }
+                }
+                continue;
             }
-            if tx.send(Msg::Line(stream, line)).is_err() {
-                return;
+            let end = newline.map_or(n, |pos| start + pos + 1);
+            let len = buf.len() + (end - start);
+            if len > line_cap {
+                if !skip {
+                    let _ = tx.send(Msg::TooLong(stream));
+                    return;
+                }
+                buf.clear();
+                if newline.is_some() {
+                    if tx.send(Msg::Skipped(stream, len as u64)).is_err() {
+                        return;
+                    }
+                } else {
+                    skipping = Some(len as u64);
+                }
+            } else if newline.is_some() {
+                let line = if buf.is_empty() {
+                    data[start..end].to_vec()
+                } else {
+                    buf.extend_from_slice(&data[start..end]);
+                    std::mem::take(&mut buf)
+                };
+                if tx.send(Msg::Line(stream, line)).is_err() {
+                    return;
+                }
+            } else {
+                buf.extend_from_slice(&data[start..end]);
             }
-        }
-        if buf.len() > line_cap {
-            let _ = tx.send(Msg::TooLong(stream));
-            return;
+            start = end;
         }
     }
-    if !buf.is_empty() {
+    if let Some(dropped) = skipping {
+        let _ = tx.send(Msg::Skipped(stream, dropped));
+    } else if !buf.is_empty() {
         let _ = tx.send(Msg::Line(stream, buf));
     }
     let _ = tx.send(Msg::Eof(stream));
 }
 
+/// Feeds a child's stdin: the initial bytes, then each message until the feed is closed or the run is done.
+fn feed_stdin(mut stdin: std::process::ChildStdin, initial: Vec<u8>, rx: Option<FeedReceiver>, done: Arc<AtomicBool>) {
+    if !initial.is_empty() && (stdin.write_all(&initial).is_err() || stdin.flush().is_err()) {
+        return;
+    }
+    let Some(rx) = rx else { return };
+    while !done.load(Ordering::SeqCst) {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Some(bytes)) => {
+                if stdin.write_all(&bytes).is_err() || stdin.flush().is_err() {
+                    return;
+                }
+            }
+            Ok(None) | Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+    // Dropping stdin closes it: the child sees end of input.
+}
+
 /// Runs a command to completion, a deadline or a cancel.
 pub fn run(cmd: &BoundedCommand, sink: &mut dyn OutputSink, cancel: &CancelToken) -> Result<RunResult, RunError> {
+    run_with_table(cmd, sink, cancel, tree::processes)
+}
+
+/// `run` with the process table read from `table` (tests: an unreadable table must end in `CleanupFailed`).
+pub fn run_with_table(
+    cmd: &BoundedCommand,
+    sink: &mut dyn OutputSink,
+    cancel: &CancelToken,
+    table: tree::ProcessTable,
+) -> Result<RunResult, RunError> {
     validate(cmd)?;
+    if cancel.is_cancelled() {
+        return Err(RunError::Cancelled { clean: true });
+    }
+    let feed = match &cmd.stdin {
+        StdinSpec::Null => None,
+        StdinSpec::Bytes(bytes) => Some((bytes.clone(), None)),
+        StdinSpec::Feed(feed) => match feed.take() {
+            Some(rx) => Some((feed.initial.clone(), Some(rx))),
+            None => {
+                return Err(RunError::Refused(
+                    "this stdin feed was already used by another run".into(),
+                ));
+            }
+        },
+    };
     let mut command = tree::command(cmd, false)?;
     command
-        .stdin(match cmd.stdin {
-            StdinSpec::Null => Stdio::null(),
-            StdinSpec::Bytes(_) => Stdio::piped(),
-        })
+        .stdin(if feed.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let started = continuous_us();
     let deadline = started.saturating_add(cmd.deadline.as_micros().min(u64::MAX as u128) as u64);
-    let mut spawned = Spawned::start(command, cmd.window)?;
+    let mut spawned = Spawned::start(command, cmd.window)?.with_table(table);
 
-    if let StdinSpec::Bytes(bytes) = &cmd.stdin
-        && let Some(mut stdin) = spawned.child_mut().stdin.take()
+    let feed_done = Arc::new(AtomicBool::new(false));
+    if let Some((initial, rx)) = feed
+        && let Some(stdin) = spawned.child_mut().stdin.take()
     {
-        let bytes = bytes.clone();
+        let done = feed_done.clone();
         std::thread::Builder::new()
             .name("kordlet-run-stdin".into())
-            .spawn(move || {
-                let _ = stdin.write_all(&bytes);
-                // Dropping stdin closes it: the child sees end of input.
-            })
+            .spawn(move || feed_stdin(stdin, initial, rx, done))
             .map_err(std::io::Error::other)?;
     }
     let (tx, rx) = mpsc::sync_channel::<Msg>(128);
     let line_cap = cmd.caps.line.max(1);
+    let skip = cmd.caps.long_lines == LongLines::Skip;
     if let Some(out) = spawned.child_mut().stdout.take() {
         let tx = tx.clone();
         std::thread::Builder::new()
             .name("kordlet-run-stdout".into())
-            .spawn(move || reader(Stream::Out, out, line_cap, tx))
+            .spawn(move || reader(Stream::Out, out, line_cap, skip, tx))
             .map_err(std::io::Error::other)?;
     }
     if let Some(err) = spawned.child_mut().stderr.take() {
         let tx = tx.clone();
         std::thread::Builder::new()
             .name("kordlet-run-stderr".into())
-            .spawn(move || reader(Stream::Err, err, line_cap, tx))
+            .spawn(move || reader(Stream::Err, err, line_cap, skip, tx))
             .map_err(std::io::Error::other)?;
     }
     drop(tx);
 
     let outcome = watch(&mut spawned, &rx, cmd, deadline, sink, cancel);
+    feed_done.store(true, Ordering::SeqCst);
     let grace = match outcome.ending {
         Ending::Finished | Ending::OrphanHolders => Duration::ZERO,
         _ => tree::STOP_GRACE,
     };
     let report = spawned.stop(grace);
+    let cancelled = outcome.ending == Ending::Cancelled || cancel.is_cancelled();
+    if !report.clean && !spawned.has_exited().unwrap_or(false) {
+        // The leader would not die: never block on it. The handle's drop reaps it in the background.
+        if cancelled {
+            return Err(RunError::Cancelled { clean: false });
+        }
+        return Err(RunError::CleanupFailed {
+            result: RunResult {
+                exit_code: None,
+                signal: None,
+                timed_out: outcome.ending == Ending::Timeout,
+                stdout_truncated: outcome.truncated[0],
+                stderr_truncated: outcome.truncated[1],
+            },
+        });
+    }
     let status = spawned.finish()?;
     let (exit_code, signal) = decode(status);
     let result = RunResult {
@@ -421,7 +625,7 @@ pub fn run(cmd: &BoundedCommand, sink: &mut dyn OutputSink, cancel: &CancelToken
         stderr_truncated: outcome.truncated[1],
     };
     // Cancellation wins even when exit and end of output happened together.
-    if outcome.ending == Ending::Cancelled || cancel.is_cancelled() {
+    if cancelled {
         return Err(RunError::Cancelled { clean: report.clean });
     }
     if !report.clean {
@@ -494,6 +698,14 @@ fn watch(
                     Stream::Err => sink.stderr(&line),
                 }
             }
+            Ok(Msg::Skipped(stream, bytes)) => {
+                total += bytes;
+                if total > total_cap {
+                    truncated[idx(stream)] = true;
+                    break Ending::Overflow;
+                }
+                sink.skipped_line(stream, bytes);
+            }
             Ok(Msg::TooLong(stream)) => {
                 truncated[idx(stream)] = true;
                 break Ending::Overflow;
@@ -520,7 +732,10 @@ fn decode(status: std::process::ExitStatus) -> (Option<i32>, Option<i32>) {
     }
     #[cfg(not(unix))]
     {
-        (status.code(), None)
+        match status.code() {
+            Some(code) if code as u32 == crate::windows::STOPPED_EXIT_CODE => (None, Some(9)),
+            code => (code, None),
+        }
     }
 }
 
@@ -554,7 +769,7 @@ mod tests {
     #[test]
     fn the_reader_splits_lines_and_stops_at_the_line_cap() {
         let (tx, rx) = mpsc::sync_channel(16);
-        reader(Stream::Out, &b"one\ntwo\nthree"[..], 8, tx);
+        reader(Stream::Out, &b"one\ntwo\nthree"[..], 8, false, tx);
         let got: Vec<Vec<u8>> = rx
             .iter()
             .filter_map(|m| match m {
@@ -564,8 +779,73 @@ mod tests {
             .collect();
         assert_eq!(got, vec![b"one\n".to_vec(), b"two\n".to_vec(), b"three".to_vec()]);
         let (tx, rx) = mpsc::sync_channel(16);
-        reader(Stream::Err, &b"0123456789abcdef\n"[..], 8, tx);
+        reader(Stream::Err, &b"0123456789abcdef\n"[..], 8, false, tx);
         assert!(matches!(rx.recv().unwrap(), Msg::TooLong(Stream::Err)));
+        // The cap includes the terminator, as v1: 7 bytes and a newline fit in 8, 8 and a newline do not.
+        let (tx, rx) = mpsc::sync_channel(16);
+        reader(Stream::Out, &b"1234567\n12345678\n"[..], 8, false, tx);
+        assert!(matches!(rx.recv().unwrap(), Msg::Line(_, l) if l == b"1234567\n"));
+        assert!(matches!(rx.recv().unwrap(), Msg::TooLong(Stream::Out)));
+    }
+
+    /// A source that hands out its bytes a few at a time, so lines span reads.
+    struct Trickle<'a>(&'a [u8], usize);
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.1.min(self.0.len()).min(out.len());
+            out[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_skipped_long_line_is_counted_and_the_lines_around_it_survive_across_reads() {
+        let input = b"keep\n0123456789abcdefghij\nafter\nzzzzzzzzzzzz";
+        for step in [1, 3, 7, 64] {
+            let (tx, rx) = mpsc::sync_channel(64);
+            reader(Stream::Out, Trickle(input, step), 8, true, tx);
+            let got: Vec<String> = rx
+                .iter()
+                .map(|m| match m {
+                    Msg::Line(_, l) => String::from_utf8(l).unwrap(),
+                    Msg::Skipped(_, n) => format!("<skipped {n}>"),
+                    Msg::TooLong(_) => "<too long>".into(),
+                    Msg::Eof(_) => "<eof>".into(),
+                })
+                .collect();
+            assert_eq!(
+                got,
+                ["keep\n", "<skipped 21>", "after\n", "<skipped 12>", "<eof>"],
+                "step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn many_tiny_lines_in_one_chunk_are_split_in_linear_time() {
+        let input = b"a\n".repeat(64 * 1024);
+        let (tx, rx) = mpsc::sync_channel(200_000);
+        let started = continuous_us();
+        reader(Stream::Out, &input[..], 1 << 20, false, tx);
+        assert!(continuous_us() - started < 2_000_000);
+        assert_eq!(rx.iter().filter(|m| matches!(m, Msg::Line(..))).count(), 64 * 1024);
+    }
+
+    #[test]
+    fn a_feed_writer_sends_lines_and_closes() {
+        let (spec, writer) = StdinSpec::feed(b"first\n".to_vec());
+        let StdinSpec::Feed(feed) = &spec else { unreachable!() };
+        assert_eq!(spec.clone(), spec);
+        writer.write_line("second").unwrap();
+        writer.close();
+        let rx = feed.take().unwrap();
+        assert!(feed.take().is_none(), "a feed is used once");
+        assert_eq!(rx.recv().unwrap(), Some(b"second\n".to_vec()));
+        assert_eq!(rx.recv().unwrap(), None);
+        drop(rx);
+        assert_eq!(writer.write("late"), Err(FeedClosed));
     }
 
     #[test]
