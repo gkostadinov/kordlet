@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use kordlet_exec::claude::stream::{ClaudeCli, ClaudeOptions, SandboxLaunch};
@@ -41,6 +41,7 @@ use kordlet_targets::worktree::checkout::{
     AppProjectRoot, Checkout, DEPENDENCY_EXCLUDES, Git, JobSpec, ProjectSpec, Workspace,
 };
 use kordlet_targets::worktree::deps::{CommandExec, CommandRequest};
+use kordlet_targets::worktree::sync::SourceSyncSpec;
 use kordlet_types::failure::{FailureClass, FailureCode};
 use kordlet_types::{Clock, Known, SessionStart};
 use serde_json::{Map, Value, json};
@@ -50,9 +51,10 @@ use super::merge::{CommandsOutcome, StageHost};
 use super::modes::{self, NodeSandbox, SessionSandbox};
 use crate::evidence::{self, FetchError};
 use crate::preflight::{self, PreflightResult};
-use crate::hub_bridge::{HubBridge, HubLocks, LockHub};
+use crate::hub_bridge::{HubLink, HubLocks, LockHub};
 use crate::reservation::{self, JobIds, Release};
-use crate::run_loop::{Job, JobCtx, JobResult, JobRunner};
+use crate::lease::CancelSignal;
+use crate::run_loop::{Emitter, Job, JobCtx, JobResult, JobRunner};
 use crate::steer_inbox::STEERABLE_STAGES;
 use crate::v1_client::V1Client;
 
@@ -250,8 +252,9 @@ pub struct WorkerHost {
     pub machine: String,
     pub state: PathBuf,
     pub worktrees: PathBuf,
-    /// Local project enrollments by id.
-    pub projects: BTreeMap<String, Value>,
+    /// Local project enrollments by id: the configured ones, and the owner-approved managed projects once a sync
+    /// has provisioned them ([`WorkerHost::set_projects`]).
+    projects: RwLock<BTreeMap<String, Value>>,
     /// Local harness settings by v1 harness name.
     pub harnesses: BTreeMap<String, Value>,
     /// The enrollments were imported from v1 (bypass, stripped environment).
@@ -272,7 +275,7 @@ pub struct WorkerHost {
     pub secrets: Vec<String>,
     /// Set when a release needs inspection: the worker stops.
     pub stop: Arc<AtomicBool>,
-    pub hub: Option<Mutex<HubBridge>>,
+    pub hub: Option<Mutex<HubLink>>,
     pub hub_locks: HubLocks,
     pub history: Option<Arc<dyn PrivateHistory>>,
     /// The owner's private-history grant bindings, read from the controller.
@@ -282,6 +285,8 @@ pub struct WorkerHost {
     /// Uploads one evidence file (v1 `/artifacts`), answering the controller's reply.
     pub upload_evidence: PostArtifact,
     current: Mutex<Option<(String, PathBuf)>>,
+    /// The running job's event emitter and cancel signal, for the stages that run through [`StageHost`].
+    current_ctx: Mutex<Option<(Emitter, CancelSignal)>>,
 }
 
 /// What [`WorkerHost::new`] needs; the rest has v1's defaults.
@@ -311,7 +316,7 @@ impl WorkerHost {
             machine: parts.machine,
             state: parts.state,
             worktrees: parts.worktrees,
-            projects: parts.projects,
+            projects: RwLock::new(parts.projects),
             harnesses: parts.harnesses,
             imported: true,
             evidence_answers: false,
@@ -332,7 +337,23 @@ impl WorkerHost {
             fetch: Arc::new(|_| Err(FetchError::Network)),
             upload_evidence: Arc::new(|_| Err("Controller transport is unavailable".into())),
             current: Mutex::new(None),
+            current_ctx: Mutex::new(None),
         }
+    }
+
+    /// The enrollment of one project.
+    pub fn project(&self, id: &str) -> Option<Value> {
+        self.projects.read().unwrap_or_else(|p| p.into_inner()).get(id).cloned()
+    }
+
+    /// The enrolled projects, by id.
+    pub fn projects(&self) -> BTreeMap<String, Value> {
+        self.projects.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Replaces the enrolled projects (the managed ones come and go with the owner's selection).
+    pub fn set_projects(&self, projects: BTreeMap<String, Value>) {
+        *self.projects.write().unwrap_or_else(|p| p.into_inner()) = projects;
     }
 
     pub(crate) fn secret_refs(&self) -> Vec<&str> {
@@ -363,7 +384,7 @@ impl WorkerHost {
             return super::evidence_answer::execute(self, job, ctx);
         }
         let project = spec["project"].as_str().unwrap_or_default();
-        let local = self.projects.get(project).cloned().unwrap_or(Value::Null);
+        let local = self.project(project).unwrap_or(Value::Null);
         let root = PathBuf::from(local.get("root").and_then(Value::as_str).unwrap_or_default());
         let ids = JobIds {
             worker_id: &self.worker_id,
@@ -374,13 +395,16 @@ impl WorkerHost {
         let cancel = ctx.cancel.clone();
         let cancelled_fn = move || cancel.is_cancelled();
         let mut hub = self.hub.as_ref().map(|h| h.lock().unwrap_or_else(|p| p.into_inner()));
+        let nonce = format!("{:x}", kordlet_proc::continuous_us());
         let (holds, taken) = reservation::acquire(
             &local,
             &root,
             ids,
             self.exec.as_ref(),
             &cancelled_fn,
-            hub.as_deref_mut().map(|h| h as &mut dyn LockHub),
+            hub.as_mut()
+                .and_then(|link| link.bridge(kordlet_proc::continuous_us(), &nonce))
+                .map(|b| b as &mut dyn LockHub),
             &self.hub_locks,
         );
         let result = match taken {
@@ -392,13 +416,16 @@ impl WorkerHost {
             &local,
             &root,
             self.exec.as_ref(),
-            hub.as_deref_mut().map(|h| h as &mut dyn LockHub),
+            hub.as_mut()
+                .and_then(|link| link.bridge(kordlet_proc::continuous_us(), &nonce))
+                .map(|b| b as &mut dyn LockHub),
             &self.hub_locks,
         );
         if let Release::StopForInspection(_) = released {
             self.stop.store(true, Ordering::SeqCst);
         }
         *self.current.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.current_ctx.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.workspace.finish(&job.id, self.clock.now());
         result
     }
@@ -424,7 +451,7 @@ impl WorkerHost {
             ));
         }
         let project = spec["project"].as_str().unwrap_or_default();
-        if !self.projects.contains_key(project) && !truthy(spec.get("evidence_only")) {
+        if self.project(project).is_none() && !truthy(spec.get("evidence_only")) {
             return Err(StageError::config("Project is not locally enrolled"));
         }
         if spec
@@ -494,6 +521,7 @@ impl WorkerHost {
         };
         ctx.emit("workspace.ready", json!({"base_commit": base}));
         *self.current.lock().unwrap_or_else(|p| p.into_inner()) = Some((job.id.clone(), cwd.clone()));
+        *self.current_ctx.lock().unwrap_or_else(|p| p.into_inner()) = Some((ctx.emitter.clone(), ctx.cancel.clone()));
         let emit = |kind: &str, data: Value| ctx.emit(kind, data);
         let cancel = ctx.cancel.clone();
         let cancelled_fn = move || cancel.is_cancelled();
@@ -923,7 +951,8 @@ impl WorkerHost {
             self.node,
         )
         .map_err(|e| StageError::new(&e, "sandbox", "sandbox"))?;
-        let config = executor_config(call.harness, call.settings).map_err(|e| StageError::config(&e))?;
+        let mut config = executor_config(call.harness, call.settings).map_err(|e| StageError::config(&e))?;
+        config.inherit_permission = call.harness == "claude" && effective == "default";
         let mut exec = self
             .drivers
             .driver(call.harness, config.clone(), &sandbox)
@@ -945,7 +974,12 @@ impl WorkerHost {
         // Rule R9; the learning fields carry no archived text, so a private answer emits them too.
         ctx.emit("attempt.started", start_json(&spec.start));
         if let Some(refusal) = exec.refusal(&spec) {
-            return Err(StageError::new(&refusal.reason, "sandbox", "sandbox"));
+            // v1 builds the command before it starts anything: a refusal is a process that could not start.
+            return Ok(AgentRun {
+                start_failure: Some(refusal.reason),
+                permission_mode: effective,
+                ..AgentRun::default()
+            });
         }
         let mut run = drive(
             exec.as_mut(),
@@ -1196,7 +1230,7 @@ impl JobRunner for Arc<WorkerHost> {
 
 impl StageHost for WorkerHost {
     fn local_enrollment(&self, job: &Job) -> Option<Value> {
-        self.projects.get(job.spec.get("project")?.as_str()?).cloned()
+        self.project(job.spec.get("project")?.as_str()?)
     }
 
     fn workspace(&self, job: &Job) -> Option<PathBuf> {
@@ -1213,54 +1247,60 @@ impl StageHost for WorkerHost {
         job: &Job,
         stage: &str,
         commands: &[Vec<String>],
-        emit: &dyn Fn(&str, Value),
+        _emit: &dyn Fn(&str, Value),
     ) -> CommandsOutcome {
-        let Some(cwd) = StageHost::workspace(self, job) else {
-            return CommandsOutcome {
-                ok: false,
-                error: Some("workspace_missing".into()),
-                summary: "The job's checkout is not prepared".into(),
-                commands: Vec::new(),
-            };
+        let refused = |summary: &str, error: &str| CommandsOutcome {
+            ok: false,
+            error: Some(error.into()),
+            summary: summary.into(),
+            commands: Vec::new(),
         };
-        let timeout = stage_timeout(&job.spec, 1800.0);
-        let mut records = Vec::new();
-        for (index, argv) in commands.iter().enumerate() {
-            emit("command.started", json!({"stage": stage, "index": index + 1}));
-            let mut tail: Vec<String> = Vec::new();
-            let outcome = self.exec.run(
-                &CommandRequest::new(argv.clone(), &cwd, timeout),
-                &mut |_, line| {
-                    tail.push(self.redact(line, 1000));
-                    if tail.len() > 12 {
-                        tail.remove(0);
-                    }
+        let Some(cwd) = StageHost::workspace(self, job) else {
+            return refused("The job's checkout is not prepared", "workspace_missing");
+        };
+        let Some((emitter, cancel)) = self.current_ctx.lock().unwrap_or_else(|p| p.into_inner()).clone() else {
+            return refused("The job is not running", "workspace_missing");
+        };
+        let local = StageHost::local_enrollment(self, job).unwrap_or(Value::Null);
+        let env = match self.command_env(job, &local, Some(&cwd), None) {
+            Ok(env) => env,
+            Err(e) => return refused(&e.message, &e.reason),
+        };
+        let cancelled_fn = move || cancel.is_cancelled();
+        let input = StageInput {
+            job: &job.spec,
+            local: &local,
+            cwd: &cwd,
+            git: self.workspace.git(),
+            exec: self.exec.as_ref(),
+            env,
+            runtime: None,
+            emit: Arc::new(move |kind, data| emitter.emit(kind, data)),
+            clock: self.clock.clone(),
+            secrets: self.secrets.clone(),
+            cancelled: &cancelled_fn,
+        };
+        let mut result = super::command_stage::new_result();
+        let ran = super::command_stage::run_commands(&input, commands, None, &[], &mut result);
+        let list = data(&mut result).get("commands").cloned().and_then(|c| c.as_array().cloned()).unwrap_or_default();
+        let _ = stage;
+        match ran {
+            Ok(ok) => CommandsOutcome {
+                ok,
+                error: result.extra.get("error").and_then(Value::as_str).map(str::to_string),
+                summary: if ok {
+                    format!("All {} enrolled {stage} commands passed.", commands.len())
+                } else {
+                    result.summary.clone()
                 },
-                &|| false,
-            );
-            let (returncode, error, duration) = match &outcome {
-                Ok(o) => (o.returncode, o.error.clone(), o.duration_s),
-                Err(_) => (Some(127), Some("executable_missing".to_string()), 0.0),
-            };
-            emit(
-                "command.completed",
-                json!({"stage": stage, "index": index + 1, "returncode": returncode}),
-            );
-            records.push(json!({"argv": argv, "returncode": returncode, "error": error, "duration_s": duration}));
-            if returncode != Some(0) || error.is_some() {
-                return CommandsOutcome {
-                    ok: false,
-                    error: Some(error.unwrap_or_else(|| "command_failed".into())),
-                    summary: format!("Enrolled {stage} command {} failed.\n{}", index + 1, tail.join("\n")),
-                    commands: records,
-                };
-            }
-        }
-        CommandsOutcome {
-            ok: true,
-            error: None,
-            summary: format!("All {} enrolled {stage} commands passed.", commands.len()),
-            commands: records,
+                commands: list,
+            },
+            Err(e) => CommandsOutcome {
+                ok: false,
+                error: Some(e.reason.clone()),
+                summary: e.message.clone(),
+                commands: list,
+            },
         }
     }
 
@@ -1351,6 +1391,35 @@ pub struct AgentRun {
     pub steering_turns: u32,
     pub transport: String,
     pub permission_mode: String,
+    /// The command could not be built or started (a refused enrollment argument, a disabled harness).
+    pub start_failure: Option<String>,
+    /// Canonical events seen (v1 `events_seen`).
+    pub events_seen: u64,
+}
+
+/// An integral number is an integer in JSON, as v1's usage counters are.
+fn number(value: f64) -> Value {
+    if value.fract() == 0.0 && value.abs() < 9.0e15 {
+        json!(value as i64)
+    } else {
+        json!(value)
+    }
+}
+
+/// The session ids v1 announces (`[A-Za-z0-9_.:-]{1,160}`).
+fn announceable(id: &str) -> bool {
+    (1..=160).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
+/// The raw event names v1 reports as coarse liveness: the first event of a session and its terminal event.
+fn progress_kind(harness: &str, terminal: bool, failed: bool) -> &'static str {
+    match (harness, terminal, failed) {
+        ("codex", false, _) => "thread.started",
+        ("codex", true, false) => "turn.completed",
+        ("codex", true, true) => "turn.failed",
+        (_, false, _) => "system",
+        (_, true, _) => "result",
+    }
 }
 
 fn session_start(harness: &str, cfg: &ExecutorConfig, stage: &str, sandbox: &str) -> SessionStart {
@@ -1399,6 +1468,8 @@ pub(crate) fn drive(
         run.persistent = handle.persistent;
         run.transport = handle.transport.clone();
         let started = tokio::time::Instant::now();
+        let mut announced = false;
+        let mut pending: Option<SessionStart> = None;
         loop {
             if ctx.cancelled() {
                 let _ = exec.interrupt(InterruptMode::Interrupt).await;
@@ -1433,17 +1504,27 @@ pub(crate) fn drive(
                 Ok(None) => break,
                 Err(_) => continue,
             };
+            if !private {
+                if run.events_seen == 0 {
+                    ctx.emit(
+                        "progress",
+                        json!({"harness": harness, "event_type": progress_kind(harness, false, false), "events_seen": 1}),
+                    );
+                }
+            }
+            run.events_seen += 1;
+            let finished = matches!(event, ExecEvent::Result(_) | ExecEvent::Failure(_));
             match event {
                 ExecEvent::Entry(entry) if !private => {
                     ctx.emit("transcript", super::brainstorm::redacted(&entry.to_json(), &refs));
                 }
                 ExecEvent::SessionStarted(start) if !private => {
-                    ctx.emit("session.started", start_json(&start));
+                    pending = Some(start);
                 }
                 ExecEvent::Usage(usage) => {
                     for (k, v) in usage.fields {
                         let sum = run.usage.get(&k).and_then(Value::as_f64).unwrap_or(0.0) + v;
-                        run.usage.insert(k, json!(sum));
+                        run.usage.insert(k, number(sum));
                     }
                 }
                 ExecEvent::Result(result) => {
@@ -1452,7 +1533,7 @@ pub(crate) fn drive(
                     if result.session_id.is_some() {
                         run.session_id = result.session_id;
                     }
-                    run.usage = result.usage.fields.into_iter().map(|(k, v)| (k, json!(v))).collect();
+                    run.usage = result.usage.fields.into_iter().map(|(k, v)| (k, number(v))).collect();
                     break;
                 }
                 ExecEvent::Failure(code) => {
@@ -1461,16 +1542,51 @@ pub(crate) fn drive(
                 }
                 _ => {}
             }
+            if !private && !announced && announce(ctx, harness, run.session_id.as_deref(), pending.as_ref()) {
+                announced = true;
+            }
+            let _ = finished;
         }
         let record = exec.close(Close::Graceful).await;
         if run.failure.is_none() && !run.ok {
             run.failure = record.failure;
+        }
+        if run.session_id.is_none() {
+            run.session_id = record.session_id.clone();
+        }
+        if !private {
+            if !announced && !announce(ctx, harness, run.session_id.as_deref(), pending.as_ref()) {
+                if let Some(start) = &pending {
+                    let mut body = start_json(start);
+                    body["harness"] = json!(harness);
+                    ctx.emit("session.started", body);
+                }
+            }
+            if run.events_seen > 0 {
+                ctx.emit(
+                    "progress",
+                    json!({"harness": harness, "event_type": progress_kind(harness, true, run.failure.is_some()),
+                           "events_seen": run.events_seen}),
+                );
+            }
         }
         if private && let Some(id) = run.session_id.as_deref().filter(|id| uuid_shaped(id)) {
             ctx.emit("session.started", json!({"harness": harness, "session_id": id}));
         }
         run
     })
+}
+
+/// The one `session.started` event of a session (v1 announces it when the stream first names the session).
+fn announce(ctx: &JobCtx, harness: &str, session: Option<&str>, start: Option<&SessionStart>) -> bool {
+    let Some(id) = session.filter(|id| announceable(id)) else {
+        return false;
+    };
+    let mut body = start.map(start_json).and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    body.insert("harness".into(), json!(harness));
+    body.insert("session_id".into(), json!(id));
+    ctx.emit("session.started", Value::Object(body));
+    true
 }
 
 pub(crate) fn uuid_shaped(id: &str) -> bool {
@@ -1492,6 +1608,19 @@ pub(crate) fn shape_result(
 ) -> JobResult {
     let mut data = Map::new();
     data.insert("harness".into(), json!(harness));
+    if let Some(message) = &run.start_failure {
+        let detail = kordlet_exec::failure_map::diagnose(message, "process_start", secrets);
+        data.insert(
+            "failure".into(),
+            detail
+                .map(|d| json!({"category": d.category, "message": d.message, "source": d.source}))
+                .unwrap_or(Value::Null),
+        );
+        let mut out = JobResult::failure("Agent process could not start.", "process_start_failed");
+        out.extra.insert("session_persistent".into(), json!(false));
+        out.extra.insert("data".into(), Value::Object(data));
+        return out;
+    }
     data.insert("permission_mode".into(), json!(run.permission_mode));
     if stage != "evidence_answer"
         && let Ok(mode) = modes::validate_permission_mode(harness, settings.get("permission_mode"))
@@ -1529,8 +1658,26 @@ pub(crate) fn shape_result(
         out.extra.insert("error".into(), json!(error));
     } else if let Some(code) = &run.failure {
         let v1 = render_v1(code);
-        out.extra.insert("error".into(), json!(v1.reason));
-        data.insert("failure".into(), json!({"category": v1.category, "reason": v1.reason}));
+        let param = |key: &str| code.params.get(key).and_then(Value::as_str).map(str::to_string);
+        if let (Some(message), Some(category), Some(source)) = (
+            param("diagnostic_message"),
+            param("diagnostic_category"),
+            param("diagnostic_source"),
+        ) {
+            // v1 publishes the bounded diagnostic and leaves the error to what the process did: a stream that
+            // ended without a result is incomplete, an error the stream itself reported is a failed agent.
+            let error = if source == "stderr" { "incomplete_agent_stream" } else { "agent_failed" };
+            out.extra.insert("error".into(), json!(error));
+            let mut failure = json!({"category": category, "message": message, "source": source});
+            if let Some(provider) = param("provider_code") {
+                failure["provider_code"] = json!(provider);
+            }
+            data.insert("failure".into(), failure);
+            out.summary = format!("Agent failed ({category}): {message}");
+        } else {
+            out.extra.insert("error".into(), json!(v1.reason));
+            data.insert("failure".into(), json!({"category": v1.category, "reason": v1.reason}));
+        }
     }
     if out.ok && matches!(stage, "plan" | "brainstorm") {
         super::brainstorm::structured(&mut out, &mut data, stage, &run.text, secrets);
@@ -1605,10 +1752,9 @@ fn value_result(value: Value) -> JobResult {
 /// A v1 failure result from a failure code.
 pub(crate) fn failure_result(code: &FailureCode, secrets: &[&str]) -> JobResult {
     let v1 = render_v1(code);
-    let message = code
-        .params
-        .get("message")
-        .and_then(Value::as_str)
+    let message = ["message", "detail"]
+        .iter()
+        .find_map(|key| code.params.get(*key).and_then(Value::as_str).filter(|m| !m.is_empty()))
         .map(str::to_string)
         .unwrap_or_else(|| code.full_code());
     let mut out = JobResult::failure(
@@ -1620,7 +1766,7 @@ pub(crate) fn failure_result(code: &FailureCode, secrets: &[&str]) -> JobResult 
     );
     out.extra.insert(
         "data".into(),
-        json!({"failure": {"category": v1.category, "reason": v1.reason}}),
+        json!({"failure": {"category": v1.category, "reason": v1.reason, "repair_code": false}}),
     );
     out
 }
@@ -1652,7 +1798,18 @@ pub fn project_spec(local: &Value) -> ProjectSpec {
         github_repo: text("github_repo"),
         default_branch: text("default_branch"),
         base_ref: text("base_ref"),
-        source_sync: None,
+        source_sync: local.get("source_sync").map(|v| {
+            let text = |key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
+            SourceSyncSpec {
+                remote: text("remote"),
+                branches: v
+                    .get("branches")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default(),
+                default_branch: text("default_branch"),
+            }
+        }),
         managed: local.get("managed") == Some(&Value::Bool(true)),
         app_project_root: app,
     }

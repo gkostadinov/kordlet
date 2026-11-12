@@ -7,7 +7,6 @@
 //! A configuration read from a v1 `worker.json` is an imported enrollment: its sessions run without an OS profile, as
 //! v1's did, and with the stripped environment.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -21,10 +20,10 @@ use kordlet_targets::worktree::deps::ProcExec;
 use kordlet_worker::config::WorkerConfig;
 use kordlet_worker::evidence::FetchError;
 use kordlet_worker::execute::agent::{self, ControllerArtifacts, HostParts, SystemDrivers, WorkerHost};
-use kordlet_worker::hub_bridge::HubBridge;
+use kordlet_worker::hub_bridge::HubLink;
 use kordlet_worker::run_loop::{self, Deps, ExitReason, RealWaiter, STARTUP_LOCK_WAIT};
 use kordlet_worker::v1_client::{HttpTransport, V1Client};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// The `worker` command.
 pub fn command() -> Command {
@@ -185,32 +184,15 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         })
     });
     if cfg.hub_configured() {
-        match HubBridge::from_config(&cfg.hub) {
-            Ok(bridge) => host.hub = Some(std::sync::Mutex::new(bridge)),
-            Err(e) => tracing::warn!(error = %e.0, "the hub bridge is unavailable; hub-locked projects are refused"),
-        }
+        host.hub = Some(std::sync::Mutex::new(HubLink::new(cfg.hub.clone(), &state, &cfg.id)));
     }
     let stop = host.stop.clone();
     let host = Arc::new(host);
     agent::install(host.clone());
-    let available: Vec<String> = cfg.harnesses.keys().cloned().collect();
-    let evidence: Vec<String> = cfg
-        .harnesses
-        .iter()
-        .filter(|(_, s)| s.get("context_only_enabled").is_none_or(|v| v == &Value::Bool(true)))
-        .map(|(h, _)| h.clone())
-        .collect();
-    let mut register_body = run_loop::advertise(
-        &cfg,
-        &available,
-        &evidence,
-        env!("CARGO_PKG_VERSION"),
-        host.hub.is_some(),
-    );
-    let harnesses: BTreeMap<String, Value> = cfg.harnesses.clone();
-    if let Ok(profiles) = kordlet_worker::execute::modes::local_profiles(&harnesses) {
-        register_body["local_harness_profiles"] = profiles;
-    }
+    let live = live::Live::new(&cfg, host.clone(), client.clone(), &state, &worktrees);
+    // The hub is tried before the first registration, so the worker advertises what it can really do.
+    live.hub_heartbeat("active", false);
+    let register_body = live.advertise();
     let gc_host = host.clone();
     let last_gc: Arc<std::sync::Mutex<Option<std::time::Instant>>> = Arc::new(std::sync::Mutex::new(None));
     let deps = Deps {
@@ -240,7 +222,13 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
             }
             gc_host.workspace.relieve_disk_pressure(now).is_ok()
         }),
-        heartbeat_fields: Arc::new(Map::new),
+        heartbeat_fields: {
+            let live = live.clone();
+            Arc::new(move || {
+                live.tick();
+                live.heartbeat_fields()
+            })
+        },
         register_body,
         secrets,
         once,
@@ -248,6 +236,7 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     };
     let reason = run_loop::run(&cfg, deps);
     stop.store(true, Ordering::SeqCst);
+    live.hub_heartbeat("offline", false);
     Ok(match reason {
         ExitReason::Stopped | ExitReason::Once => ExitCode::SUCCESS,
         ExitReason::Rejected(e) => {
@@ -263,4 +252,601 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
             ExitCode::FAILURE
         }
     })
+}
+
+/// What the worker keeps live beside its jobs: the hub session, the owner-approved managed projects and the body it
+/// registers with (v1 `Worker._advertise`, `_heartbeat_hub` and `managed_worker_projects.py`).
+mod live {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use kordlet_targets::worktree::deps::CommandRequest;
+    use kordlet_targets::worktree::sync;
+    use kordlet_worker::config::{WorkerConfig, identifier_ok};
+    use kordlet_worker::execute::agent::{WorkerHost, project_spec};
+    use kordlet_worker::execute::command_stage::commands;
+    use kordlet_worker::run_loop;
+    use kordlet_worker::v1_client::V1Client;
+    use serde_json::{Map, Value, json};
+
+    /// A managed project's source is looked at again at most this often.
+    const SYNC_EVERY: Duration = Duration::from_secs(30);
+    /// The hub hears from the worker at least this often.
+    const HUB_EVERY: Duration = Duration::from_secs(180);
+
+    fn truthy(value: Option<&Value>) -> bool {
+        match value {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+            Some(Value::String(s)) => !s.is_empty(),
+            Some(Value::Number(n)) => n.as_f64() != Some(0.0),
+            Some(Value::Array(a)) => !a.is_empty(),
+            Some(Value::Object(o)) => !o.is_empty(),
+            Some(Value::Bool(true)) => true,
+        }
+    }
+
+    /// An executable by name on `PATH`, or by path.
+    fn which(name: &str) -> Option<PathBuf> {
+        let candidate = Path::new(name);
+        if candidate.components().count() > 1 {
+            return candidate.is_file().then(|| candidate.to_path_buf());
+        }
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path).map(|dir| dir.join(name)).find(|p| p.is_file())
+    }
+
+    /// Whether a harness enrollment names an executable this machine has (v1 `resolve_binary`).
+    pub fn resolvable(harness: &str, settings: &Value) -> bool {
+        if settings.get("enabled") == Some(&Value::Bool(false)) {
+            return false;
+        }
+        let configured = settings.get("binary").and_then(Value::as_str).filter(|b| !b.is_empty());
+        configured.and_then(which).or_else(|| which(harness)).is_some()
+    }
+
+    /// The managed projects of the worker: what the owner approved, what is cloned, and the status reported.
+    struct Managed {
+        enabled: bool,
+        options: Value,
+        root: PathBuf,
+        cache: PathBuf,
+        hub: bool,
+        status: Mutex<BTreeMap<String, Value>>,
+        entries: Mutex<BTreeMap<String, Value>>,
+        last_sync: Mutex<Option<Instant>>,
+        running: AtomicBool,
+    }
+
+    impl Managed {
+        fn new(cfg: &WorkerConfig, state: &Path, worktrees: &Path) -> Managed {
+            let options = cfg.managed_projects.clone();
+            let enabled = options == Value::Bool(true) || options.get("enabled") == Some(&Value::Bool(true));
+            let root = worktrees
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| state.to_path_buf())
+                .join("managed-sources")
+                .join(&cfg.id);
+            let managed = Managed {
+                enabled,
+                options: if options.is_object() { options } else { json!({}) },
+                root,
+                cache: state.join("managed-projects.json"),
+                hub: cfg.hub_configured(),
+                status: Mutex::new(BTreeMap::new()),
+                entries: Mutex::new(BTreeMap::new()),
+                last_sync: Mutex::new(None),
+                running: AtomicBool::new(false),
+            };
+            if enabled
+                && std::fs::symlink_metadata(&managed.cache).is_ok_and(|m| m.is_file())
+                && let Some(saved) = std::fs::read_to_string(&managed.cache)
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Map<String, Value>>(&t).ok())
+            {
+                // A saved manifest is a local cache, not current authorization: it is published only after the
+                // live owner manifest is reconciled.
+                let mut kept = BTreeMap::new();
+                for (name, entry) in saved {
+                    let id = entry.get("id").and_then(Value::as_str).map(str::to_string);
+                    if managed.local(&entry).is_ok() && id.as_deref() == Some(name.as_str()) && managed.owned(&entry) {
+                        kept.insert(name, entry);
+                    } else {
+                        kept.clear();
+                        break;
+                    }
+                }
+                *managed.entries.lock().unwrap_or_else(|p| p.into_inner()) = kept;
+            }
+            managed
+        }
+
+        fn path(&self, entry: &Value) -> PathBuf {
+            self.root.join(entry.get("id").and_then(Value::as_str).unwrap_or_default())
+        }
+
+        fn owned(&self, entry: &Value) -> bool {
+            let (Some(id), Some(repo)) = (
+                entry.get("id").and_then(Value::as_str),
+                entry.get("github_repo").and_then(Value::as_str),
+            ) else {
+                return false;
+            };
+            sync::is_owned(&self.path(entry), id, repo)
+        }
+
+        /// The worker's local enrollment of an owner-approved project (v1 `_local`): verification, or publication
+        /// only through the fixed pull-request adapter the worker's own registry enrolls.
+        fn local(&self, entry: &Value) -> Result<Value, String> {
+            let invalid = |m: &str| m.to_string();
+            if !entry.is_object() {
+                return Err(invalid("Invalid project manifest"));
+            }
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|i| identifier_ok(i))
+                .ok_or_else(|| invalid("Invalid project"))?;
+            let settings = sync::policy(&project_spec(entry))
+                .map_err(|e| e.full_code())?
+                .ok_or_else(|| invalid("Managed project requires verification or separately enrolled PR publication"))?;
+            let action = entry.get("completion_action").and_then(Value::as_str);
+            if !matches!(action, Some("verify" | "merge")) || truthy(entry.get("auto_deploy")) || truthy(entry.get("deploy_commands")) {
+                return Err(invalid(
+                    "Managed project requires verification or separately enrolled PR publication",
+                ));
+            }
+            let publishing = action == Some("merge");
+            let adapter = json!([["@adapter:github-merge"]]);
+            if publishing
+                && (!matches!(
+                    entry.get("merge_policy").and_then(Value::as_str),
+                    Some("pull_request" | "protected_pr")
+                ) || entry.get("merge_commands") != Some(&adapter))
+            {
+                return Err(invalid("Managed publication requires the fixed PR adapter"));
+            }
+            if !publishing && truthy(entry.get("merge_commands")) {
+                return Err(invalid("Verification enrollment cannot contain publication commands"));
+            }
+            let checks = commands(entry.get("test_commands").unwrap_or(&json!([]))).map_err(|e| e.message)?;
+            let auto_install = match entry.get("auto_install_dependencies") {
+                None => true,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(invalid("Invalid managed dependency policy")),
+            };
+            let evidence = json!(["*.png", "*.json"]);
+            if entry.get("evidence_globs").unwrap_or(&evidence) != &evidence {
+                return Err(invalid("Managed evidence collection accepts only private PNG and JSON outputs"));
+            }
+            let mut local = json!({
+                "root": self.path(entry).to_string_lossy(), "managed": true,
+                "github_repo": settings.github_repo, "github_metadata": true,
+                "source_sync": entry.get("source_sync").cloned().unwrap_or(Value::Null), "test_commands": checks,
+                "completion_action": "verify", "auto_deploy": false, "merge_policy": "never",
+                "merge_commands": [], "deploy_commands": [], "environment": {"CI": "true"},
+                "auto_install_dependencies": auto_install, "evidence_globs": evidence,
+            });
+            if self.hub {
+                local["hub_resource"] = json!("kordlet:managed:{worker_id}:{project_id}");
+            }
+            if publishing {
+                local["completion_action"] = json!("merge");
+                // Controller enrollment alone cannot authorize a local publisher.
+                let registry = self.options.get("publication").and_then(Value::as_object);
+                let private = registry
+                    .into_iter()
+                    .flatten()
+                    .find(|(repo, value)| repo.to_lowercase() == settings.github_repo.to_lowercase() && value.is_object())
+                    .map(|(_, value)| value.clone());
+                if let Some(private) = private {
+                    let branches: Vec<String> = private
+                        .get("branches")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    let policy = private.get("policy").and_then(Value::as_str).unwrap_or_default();
+                    if branches.is_empty()
+                        || private.get("branches").and_then(Value::as_array).map(Vec::len) != Some(branches.len())
+                        || !branches.iter().all(|b| settings.branches.contains(b))
+                        || !matches!(policy, "pull_request" | "protected_pr")
+                    {
+                        return Err(invalid("Invalid private publication enrollment"));
+                    }
+                    let mut named = Vec::new();
+                    for branch in &branches {
+                        let name = sync::branch_name(branch).map_err(|e| e.full_code())?.to_string();
+                        if !named.contains(&name) {
+                            named.push(name);
+                        }
+                    }
+                    let command = commands(&json!([private.get("command").cloned().unwrap_or(Value::Null)]))
+                        .map_err(|e| e.message)?
+                        .remove(0);
+                    if entry.get("merge_policy").and_then(Value::as_str) == Some(policy) {
+                        let allowed: Vec<&Value> = entry
+                            .get("merge_branches")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter(|b| b.as_str().is_some_and(|b| named.iter().any(|n| n == b)))
+                            .collect();
+                        local["merge_enabled"] = json!(!allowed.is_empty());
+                        local["merge_policy"] = json!(policy);
+                        local["merge_branches"] = json!(allowed);
+                        local["merge_commands"] = adapter;
+                        local["command_adapters"] = json!({"github-merge": command});
+                        // Pushing straight to a non-default branch needs this machine's own enrollment too.
+                        if private.get("direct_push") == Some(&json!(true))
+                            && entry.get("direct_push") == Some(&json!(true))
+                            && let Some(default) = entry.get("default_branch").and_then(Value::as_str)
+                        {
+                            local["direct_push"] = json!(true);
+                            local["default_branch"] = json!(default);
+                        }
+                    }
+                }
+            }
+            let _ = id;
+            Ok(local)
+        }
+
+        /// The projects the worker runs: its configured ones and the provisioned managed ones.
+        fn publish(&self, statics: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+            let mut all: BTreeMap<String, Value> = statics
+                .iter()
+                .filter(|(_, v)| v.get("managed") != Some(&json!(true)))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for (key, entry) in self.entries.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+                if let Ok(local) = self.local(entry) {
+                    all.insert(key.clone(), local);
+                }
+            }
+            all
+        }
+
+        fn save(&self) {
+            let text = serde_json::to_vec(&*self.entries.lock().unwrap_or_else(|p| p.into_inner())).unwrap_or_default();
+            let temporary = self.cache.with_extension("tmp");
+            if kordlet_proc::atomic_write(&temporary, &text, true).is_ok() {
+                let _ = std::fs::rename(&temporary, &self.cache);
+            }
+        }
+
+        fn observations(&self) -> Value {
+            json!(*self.status.lock().unwrap_or_else(|p| p.into_inner()))
+        }
+
+        fn set_status(&self, key: &str, status: &str, reason: &str) {
+            self.status
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key.to_string(), json!({"status": status, "reason": reason}));
+        }
+
+        /// Clones a project's repository without a checkout into the worker's private sources, with the owner's
+        /// GitHub CLI when it is installed (v1 `_clone`).
+        fn clone_one(&self, host: &WorkerHost, entry: &Value) -> Result<(), String> {
+            let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
+            let repo = entry.get("github_repo").and_then(Value::as_str).unwrap_or_default();
+            let target = self.path(entry);
+            let conflict = || "managed_source_conflict".to_string();
+            if std::fs::symlink_metadata(&target).is_ok() {
+                return if self.owned(entry) { Ok(()) } else { Err(conflict()) };
+            }
+            std::fs::create_dir_all(&self.root).map_err(|_| conflict())?;
+            if std::fs::canonicalize(&self.root).map_err(|_| conflict())? != self.root {
+                return Err(conflict());
+            }
+            let cli = self.options.get("github_cli").and_then(Value::as_str).unwrap_or("gh");
+            let Some(binary) = which(cli) else {
+                return sync::provision(host.workspace.git(), &self.root, id, repo).map_err(|e| e.to_string());
+            };
+            let temporary = self.root.join(format!(".provision-{}-{}", std::process::id(), kordlet_proc::continuous_us()));
+            let outcome = self.clone_with(host, &binary, id, repo, &temporary, &target);
+            if std::fs::symlink_metadata(&temporary).is_ok_and(|m| m.is_dir()) {
+                let _ = std::fs::remove_dir_all(&temporary);
+            }
+            outcome
+        }
+
+        fn clone_with(
+            &self,
+            host: &WorkerHost,
+            binary: &Path,
+            id: &str,
+            repo: &str,
+            temporary: &Path,
+            target: &Path,
+        ) -> Result<(), String> {
+            let mut request = CommandRequest::new(
+                vec![
+                    binary.to_string_lossy().into_owned(),
+                    "repo".into(),
+                    "clone".into(),
+                    format!("https://github.com/{repo}"),
+                    temporary.to_string_lossy().into_owned(),
+                    "--".into(),
+                    "--no-checkout".into(),
+                ],
+                &self.root,
+                Duration::from_secs(180),
+            );
+            request.set = vec![
+                ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+                ("GH_PROMPT_DISABLED".into(), "1".into()),
+            ];
+            let cloned = host.exec.run(&request, &mut |_, _| {}, &|| false);
+            if !cloned.is_ok_and(|o| o.returncode == Some(0) && o.error.is_none()) {
+                return Err("repository_access_required".into());
+            }
+            let origin = host
+                .workspace
+                .git()
+                .run_unchecked(temporary, &["remote", "get-url", "--all", "origin"], Duration::from_secs(15))
+                .map_err(|_| "repository_connection_failed".to_string())?;
+            if !origin.ok() || sync::remote_repo(origin.text()).as_deref() != Some(repo.to_lowercase().as_str()) {
+                return Err("repository_remote_mismatch".into());
+            }
+            let marker = temporary.join(".git");
+            if !std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_dir()) {
+                return Err("managed_source_conflict".into());
+            }
+            std::fs::write(
+                marker.join(sync::OWNER_MARKER),
+                json!({"project": id, "github_repo": repo}).to_string(),
+            )
+            .map_err(|_| "repository_connection_failed".to_string())?;
+            if std::fs::symlink_metadata(target).is_ok() {
+                return Err("managed_source_conflict".into());
+            }
+            std::fs::rename(temporary, target).map_err(|_| "repository_connection_failed".to_string())
+        }
+    }
+
+    /// Everything the worker advertises and reports besides its jobs.
+    pub struct Live {
+        cfg: WorkerConfig,
+        host: Arc<WorkerHost>,
+        client: V1Client,
+        available: Vec<String>,
+        evidence: Vec<String>,
+        profiles: Value,
+        statics: BTreeMap<String, Value>,
+        managed: Managed,
+        last_hub: Mutex<Option<Instant>>,
+    }
+
+    impl Live {
+        pub fn new(
+            cfg: &WorkerConfig,
+            host: Arc<WorkerHost>,
+            client: V1Client,
+            state: &Path,
+            worktrees: &Path,
+        ) -> Arc<Live> {
+            let available: Vec<String> = cfg
+                .harnesses
+                .iter()
+                .filter(|(h, s)| resolvable(h, s))
+                .map(|(h, _)| h.clone())
+                .collect();
+            let evidence = available
+                .iter()
+                .filter(|h| {
+                    let s = &cfg.harnesses[*h];
+                    s.get("context_only_enabled").is_none_or(|v| v == &Value::Bool(true)) && !truthy(s.get("args"))
+                })
+                .cloned()
+                .collect();
+            let profiles = kordlet_worker::execute::modes::local_profiles(&cfg.harnesses).unwrap_or_else(|_| json!({}));
+            Arc::new(Live {
+                cfg: cfg.clone(),
+                host,
+                client,
+                available,
+                evidence,
+                profiles,
+                statics: cfg.projects.clone(),
+                managed: Managed::new(cfg, state, worktrees),
+                last_hub: Mutex::new(None),
+            })
+        }
+
+        fn hub_ready(&self) -> bool {
+            self.host
+                .hub
+                .as_ref()
+                .is_some_and(|h| h.lock().unwrap_or_else(|p| p.into_inner()).ready())
+        }
+
+        /// The publication scopes the worker's own registry enrolls (v1 `_advertise`): public metadata only.
+        fn publication_scopes(&self) -> Vec<Value> {
+            let mut scopes: Vec<Value> = Vec::new();
+            let Some(registry) = self.managed.options.get("publication").and_then(Value::as_object) else {
+                return scopes;
+            };
+            if !self.managed.enabled || registry.len() > 32 {
+                return scopes;
+            }
+            for (repo, enrollment) in registry {
+                let valid = (|| -> Option<Value> {
+                    let enrollment = enrollment.as_object()?;
+                    commands(&json!([enrollment.get("command")?])).ok()?;
+                    if !sync::is_repo_name(repo) || repo.len() > 201 {
+                        return None;
+                    }
+                    let policy = enrollment.get("policy")?.as_str()?;
+                    let branches = enrollment.get("branches")?.as_array()?;
+                    if !matches!(policy, "pull_request" | "protected_pr") || !(1..=100).contains(&branches.len()) {
+                        return None;
+                    }
+                    let mut named: Vec<String> = Vec::new();
+                    for branch in branches {
+                        let name = sync::branch_name(branch.as_str()?).ok()?.to_string();
+                        if !named.contains(&name) {
+                            named.push(name);
+                        }
+                    }
+                    Some(json!({"repo": repo.to_lowercase(), "branches": named, "policy": policy}))
+                })();
+                match valid {
+                    Some(scope) if !scopes.iter().any(|s| s["repo"] == scope["repo"]) => scopes.push(scope),
+                    Some(_) => return Vec::new(),
+                    None => tracing::warn!("invalid private publication enrollment; not advertising its scope"),
+                }
+            }
+            scopes
+        }
+
+        /// The registration body.
+        pub fn advertise(&self) -> Value {
+            let hub_ready = self.hub_ready();
+            let mut body = run_loop::advertise(&self.cfg, &self.available, &self.evidence, env!("CARGO_PKG_VERSION"), hub_ready);
+            let projects: Vec<String> = self
+                .host
+                .projects()
+                .into_iter()
+                .filter(|(_, p)| hub_ready || !truthy(p.get("hub_resource")))
+                .map(|(name, _)| name)
+                .collect();
+            body["projects"] = json!(projects);
+            body["project_enrollment"] = self.managed.observations();
+            body["local_harness_profiles"] = self.profiles.clone();
+            let scopes = self.publication_scopes();
+            if !scopes.is_empty()
+                && let Some(list) = body["capabilities"].as_array_mut()
+            {
+                list.push(json!("github-pr-merge-v1"));
+            }
+            body["publication_scopes"] = json!(scopes);
+            body
+        }
+
+        /// Heartbeats the hub; when its availability changed the worker advertises again (v1 `_heartbeat_hub`).
+        pub fn hub_heartbeat(&self, status: &str, advertise: bool) {
+            let Some(link) = &self.host.hub else {
+                return;
+            };
+            let nonce = format!("{:x}", kordlet_proc::continuous_us());
+            let (_, changed) = link
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .heartbeat(status, kordlet_proc::continuous_us(), &nonce);
+            *self.last_hub.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+            if changed && advertise {
+                let _ = self.client.register(&self.advertise());
+            }
+        }
+
+        /// What the idle loop and every running job do between heartbeats: look at the managed projects again,
+        /// keep the hub informed.
+        pub fn tick(self: &Arc<Self>) {
+            self.start_sync();
+            let due = self
+                .last_hub
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none_or(|t| t.elapsed() > HUB_EVERY);
+            if due && self.host.hub.is_some() {
+                self.hub_heartbeat("active", true);
+            }
+        }
+
+        /// The extra fields of a heartbeat.
+        pub fn heartbeat_fields(&self) -> Map<String, Value> {
+            let mut fields = Map::new();
+            let hub = match &self.host.hub {
+                Some(link) => link.lock().unwrap_or_else(|p| p.into_inner()).status().clone(),
+                None => json!({"availability": "not_configured"}),
+            };
+            fields.insert("hub".into(), hub);
+            fields.insert("project_enrollment".into(), self.managed.observations());
+            fields
+        }
+
+        fn start_sync(self: &Arc<Self>) {
+            if !self.managed.enabled || self.managed.running.load(Ordering::SeqCst) {
+                return;
+            }
+            {
+                let mut last = self.managed.last_sync.lock().unwrap_or_else(|p| p.into_inner());
+                if last.is_some_and(|t| t.elapsed() < SYNC_EVERY) {
+                    return;
+                }
+                *last = Some(Instant::now());
+            }
+            self.managed.running.store(true, Ordering::SeqCst);
+            let live = self.clone();
+            let spawned = std::thread::Builder::new()
+                .name("project-enrollment".into())
+                .spawn(move || {
+                    live.sync();
+                    live.managed.running.store(false, Ordering::SeqCst);
+                });
+            if spawned.is_err() {
+                self.managed.running.store(false, Ordering::SeqCst);
+            }
+        }
+
+        /// Reads the owner's manifest, provisions what is approved and reports each project's status. Operational
+        /// status never carries CLI output or URLs; work already enrolled stays available when anything fails.
+        fn sync(&self) {
+            let Ok(reply) = self.client.projects() else {
+                return;
+            };
+            let Some(listed) = reply.get("projects").and_then(Value::as_array).filter(|l| l.len() <= 100) else {
+                return;
+            };
+            let mut approved: BTreeMap<String, Value> = BTreeMap::new();
+            for entry in listed {
+                if self.managed.local(entry).is_err() {
+                    return;
+                }
+                if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                    approved.insert(id.to_string(), entry.clone());
+                }
+            }
+            // Revocation removes dispatch eligibility; retained owned sources are never deleted automatically.
+            self.managed
+                .entries
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|k, _| approved.contains_key(k));
+            self.managed
+                .status
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|k, _| approved.contains_key(k));
+            for (key, entry) in &approved {
+                self.managed.set_status(key, "connecting", "cloning_repository");
+                match self.managed.clone_one(&self.host, entry) {
+                    Ok(()) => {
+                        self.managed
+                            .entries
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(key.clone(), entry.clone());
+                        self.managed.set_status(key, "ready", "");
+                    }
+                    Err(reason) => {
+                        self.managed.entries.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
+                        let known = matches!(
+                            reason.as_str(),
+                            "repository_access_required" | "repository_remote_mismatch" | "managed_source_conflict"
+                        );
+                        self.managed
+                            .set_status(key, "error", if known { &reason } else { "repository_connection_failed" });
+                    }
+                }
+            }
+            self.host.set_projects(self.managed.publish(&self.statics));
+            self.managed.save();
+            let _ = self.client.register(&self.advertise());
+        }
+    }
 }

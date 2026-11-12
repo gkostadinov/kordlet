@@ -16,6 +16,7 @@ use std::sync::Mutex;
 
 use kordlet_testkit::python_sut::PythonSut;
 use kordlet_testkit::rust_controller_sut::{Matrix, RustControllerSut};
+use kordlet_testkit::rust_worker_sut::RustWorkerSut;
 use kordlet_testkit::scenario::{self, Inventory, RunEnv, ScenarioReport};
 use kordlet_testkit::sut::Sut;
 
@@ -131,6 +132,8 @@ fn conformance() {
         match name {
             "python" => Box::new(PythonSut::new(&root())),
             "rust-controller" => Box::new(RustControllerSut::new(&root())),
+            "rust-worker" => Box::new(RustWorkerSut::new(&root())),
+            "rust" => Box::new(RustWorkerSut::with_rust_controller(&root())),
             other => panic!("system under test `{other}` is not built yet"),
         }
     };

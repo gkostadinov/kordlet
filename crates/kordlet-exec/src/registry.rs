@@ -252,6 +252,10 @@ pub struct ExecutorConfig {
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
+    /// The owner chose the CLI's own permission default: a writing stage then carries no permission flag (v1's
+    /// `default` mode). Read-only stages keep theirs whatever is set.
+    #[serde(default)]
+    pub inherit_permission: bool,
 }
 
 fn yes() -> bool {
@@ -274,6 +278,7 @@ impl ExecutorConfig {
             context_only_enabled: true,
             model: None,
             effort: None,
+            inherit_permission: false,
         }
     }
 }

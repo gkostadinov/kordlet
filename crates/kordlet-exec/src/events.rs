@@ -750,8 +750,43 @@ impl TranscriptState {
 pub fn json_text(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
-        other => other.to_string().chars().take(INPUT_CHARS + 4096).collect(),
+        other => py_json(other).chars().take(INPUT_CHARS + 4096).collect(),
     }
+}
+
+/// Python's `json.dumps(value, ensure_ascii=False)`: the default separators `", "` and `": "`, which is how v1
+/// writes the structured answer and tool inputs into texts the controller reads back.
+pub fn py_json(value: &Value) -> String {
+    fn write(out: &mut String, value: &Value) {
+        match value {
+            Value::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write(out, item);
+                }
+                out.push(']');
+            }
+            Value::Object(map) => {
+                out.push('{');
+                for (i, (key, item)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&Value::String(key.clone()).to_string());
+                    out.push_str(": ");
+                    write(out, item);
+                }
+                out.push('}');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let mut out = String::new();
+    write(&mut out, value);
+    out
 }
 
 /// The text of a tool result's content blocks (`adapters._result_text`).

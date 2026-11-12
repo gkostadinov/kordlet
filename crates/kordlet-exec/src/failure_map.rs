@@ -238,11 +238,17 @@ impl FailureMap for V1FailureMap {
     fn map(&self, signal: &DriverSignal, secrets: &[&str]) -> FailureCode {
         match signal {
             DriverSignal::Message { text, source } => match diagnose(text, source, secrets) {
-                Some(Diagnostic {
-                    provider_code: Some(code),
-                    ..
-                }) => from_v1_provider_code(code),
-                Some(d) => from_v1_reason(d.category),
+                // The bounded, redacted text rides along as parameters, so a v1 controller reads the same
+                // `data.failure` (`category`, `message`, `source`, `provider_code`) as v1's adapters published.
+                Some(d) => {
+                    let base = match d.provider_code {
+                        Some(code) => from_v1_provider_code(code).with_param("provider_code", code),
+                        None => from_v1_reason(d.category),
+                    };
+                    base.with_param("diagnostic_category", d.category)
+                        .with_param("diagnostic_message", d.message)
+                        .with_param("diagnostic_source", d.source)
+                }
                 None => from_v1_reason("unclassified_executor_failure"),
             },
             DriverSignal::Timeout => from_v1_reason("timeout"),

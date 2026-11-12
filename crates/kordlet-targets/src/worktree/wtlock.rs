@@ -5,7 +5,8 @@
 //! previous holder's tree is confirmed dead; until then it reports `Busy` and the caller turns that into
 //! `capacity.workspace_busy`.
 //!
-//! Two files sit beside the worktree directory `dir`: `<name>.wtlock` carries the operating system's advisory lock
+//! Two files sit in a `.wtlocks` directory beside the worktree directory `dir` (so that nothing in the run directory
+//! but the checkouts matches the attempt names v1 lists): `<name>.wtlock` carries the operating system's advisory lock
 //! (released by the kernel when the locking process dies, and never read), and `<name>.wtholder` carries the
 //! holder record as JSON. They are separate because a locked file cannot be read through another handle on
 //! Windows. The lock alone is not enough: the process that took it may be gone while the step's own tree, which
@@ -163,10 +164,10 @@ impl WorktreeLock {
             holder: None,
             error: Some(error.to_string()),
         };
-        if let Some(parent) = dir.parent() {
+        let lock_path = Self::lock_path(dir);
+        if let Some(parent) = lock_path.parent() {
             std::fs::create_dir_all(parent).map_err(unavailable)?;
         }
-        let lock_path = Self::lock_path(dir);
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -208,13 +209,17 @@ impl WorktreeLock {
     /// Removes the two files of a worktree that is gone. Takes the lock first and does nothing when it is held.
     pub fn remove(dir: &Path) {
         let lock = Self::lock_path(dir);
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock) else {
+        if let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock) {
+            if file.try_lock().is_ok() && !Self::read_holder(dir).is_some_and(|h| h.holder_alive()) {
+                let _ = std::fs::remove_file(Self::holder_path(dir));
+                let _ = std::fs::remove_file(&lock);
+            }
+        } else {
             let _ = std::fs::remove_file(Self::holder_path(dir));
-            return;
-        };
-        if file.try_lock().is_ok() && !Self::read_holder(dir).is_some_and(|h| h.holder_alive()) {
-            let _ = std::fs::remove_file(Self::holder_path(dir));
-            let _ = std::fs::remove_file(&lock);
+        }
+        // The directory goes with its last file, so an emptied run directory can be removed.
+        if let Some(parent) = lock.parent() {
+            let _ = std::fs::remove_dir(parent);
         }
     }
 }
@@ -223,7 +228,7 @@ fn sibling(dir: &Path, extension: &str) -> PathBuf {
     let name = dir
         .file_name()
         .map_or_else(|| "worktree".into(), |n| n.to_string_lossy().into_owned());
-    dir.with_file_name(format!(".{name}.{extension}"))
+    dir.with_file_name(".wtlocks").join(format!("{name}.{extension}"))
 }
 
 /// Holds the lock of a worktree until dropped; dropping removes the holder record.
