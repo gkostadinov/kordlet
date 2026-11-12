@@ -92,4 +92,4 @@ status = 200
 path = "/api/v1/workers/two/projects"
 method = "GET"
 as = "worker:two"
-expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/merge_branches", equals = ["release"] }]
+expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/merge_branches", equals = ["release"] }, { pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/merge_worker", equals = "two" }]

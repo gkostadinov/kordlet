@@ -1,5 +1,9 @@
 # The v1 tests of the files this area converts, and what became of each: the scenarios that cover it, or why it has none.
 # A test of another area's file that a scenario here also covers is listed after them.
+#
+# An entry that lists scenarios covers its v1 test, with one exception that a comment above it states: a line that
+# starts with `# Partial:` names the part of the v1 test that no HTTP step can reach and the package that pins it.
+# The schema has no field for that, so the comment is the record.
 
 area = "environments"
 
@@ -23,6 +27,9 @@ scenarios = ["failed-and-unverified-deploys-are-reported-and-never-replayed"]
 test = "tests/test_environments.py::test_blocked_reasons"
 scenarios = ["a-second-deploy-request-is-refused-while-one-is-in-progress-and-phrasings-are-recognised", "an-environment-the-project-never-enrolled-is-refused-with-the-enrolled-names"]
 
+# Partial: the second half of the v1 test, deciding an approval whose head differs from the run's raises a conflict, is not
+# covered. It plants the approval with a store edit and no HTTP step can do that. P1-08 pins it on the Rust domain
+# (an approval for one head cannot deploy another).
 [[test]]
 test = "tests/test_environments.py::test_board_completion_auto_deploys_staging"
 scenarios = ["a-done-task-deploys-staging-and-production-waits-for-the-owner-approval"]

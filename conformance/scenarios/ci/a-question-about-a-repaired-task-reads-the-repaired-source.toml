@@ -2,8 +2,9 @@ name = "a-question-about-a-repaired-task-reads-the-repaired-source"
 area = "ci"
 description = """
 After the repair merged, a question about the original task is answered from the repaired source: its step leases
-the repair's base and head and exactly one bundle, completing it leaves the original run's own base and verified
-commit untouched."""
+the repair's base and head and exactly one bundle that belongs to the original run and the answer step and names the
+repair as its source, completing it leaves the original run's own base and verified commit untouched, and an answer
+that reports the original run's source (or the repair's base with the original head) fails its step."""
 guarantees = [3, 4]
 covers = [
   "tests/test_ci_worker.py::test_original_chat_question_uses_repaired_source_and_own_artifact_namespace",
@@ -290,8 +291,13 @@ body = { kind = "question", text = "Which code changed in the repaired implement
 as = "worker:worker"
 path = "/api/v1/workers/worker/claim"
 body = {}
-save = { job = "/job/id", token = "/job/lease_token" }
+save = { job = "/job/id", token = "/job/lease_token", answer_bundle = "/job/workspace/bundles/0/id" }
 expect = [{ pointer = "/job/stage", equals = "answer" }, { pointer = "/job/workspace/base_commit", equals = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }, { pointer = "/job/workspace/expected_commit", equals = "ffffffffffffffffffffffffffffffffffffffff" }, { pointer = "/job/workspace/bundles", len = 1 }]
+
+[[step]]
+path = "/api/v1/artifacts/${answer_bundle}"
+method = "GET"
+expect = [{ pointer = "/run_id", equals = "${child}" }, { pointer = "/job_id", equals = "${job}" }, { pointer = "/provenance/source_run_id", equals = "${repair}" }]
 
 [[step]]
 as = "worker:worker"
@@ -301,4 +307,46 @@ body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summ
 [[step]]
 path = "/api/v1/runs/${child}"
 method = "GET"
-expect = [{ pointer = "/base_commit", equals = "cccccccccccccccccccccccccccccccccccccccc" }, { pointer = "/verified_commit", equals = "dddddddddddddddddddddddddddddddddddddddd" }, { pointer = "/status", equals = "completed" }]
+expect = [{ pointer = "/base_commit", equals = "cccccccccccccccccccccccccccccccccccccccc" }, { pointer = "/verified_commit", equals = "dddddddddddddddddddddddddddddddddddddddd" }, { pointer = "/status", equals = "completed" }, { pointer = "/jobs/[stage=answer]/0/delegated_source/source_run_id", equals = "${repair}" }, { pointer = "/jobs/[stage=answer]/0/delegated_source/head", equals = "ffffffffffffffffffffffffffffffffffffffff" }, { pointer = "/messages/*/text", contains = "The repaired source is the actual published result" }]
+
+[[step]]
+path = "/api/v1/runs/${child}/messages"
+body = { kind = "question", text = "Read the original source", idempotency_key = "inspect-original-source" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "answer" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Read the original source", data = { git = { base_commit = "cccccccccccccccccccccccccccccccccccccccc", head = "dddddddddddddddddddddddddddddddddddddddd" } } } }
+
+[[step]]
+path = "/api/v1/runs/${child}"
+method = "GET"
+expect = [{ pointer = "/jobs/[stage=answer]/1/status", equals = "failed" }, { pointer = "/base_commit", equals = "cccccccccccccccccccccccccccccccccccccccc" }, { pointer = "/verified_commit", equals = "dddddddddddddddddddddddddddddddddddddddd" }, { pointer = "/status", equals = "completed" }]
+
+[[step]]
+path = "/api/v1/runs/${child}/messages"
+body = { kind = "question", text = "Right base but the original head", idempotency_key = "inspect-right-base-original-head" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "answer" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Right base but the original head", data = { git = { base_commit = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", head = "dddddddddddddddddddddddddddddddddddddddd" } } } }
+
+[[step]]
+path = "/api/v1/runs/${child}"
+method = "GET"
+expect = [{ pointer = "/jobs/[stage=answer]/2/status", equals = "failed" }, { pointer = "/base_commit", equals = "cccccccccccccccccccccccccccccccccccccccc" }, { pointer = "/verified_commit", equals = "dddddddddddddddddddddddddddddddddddddddd" }, { pointer = "/status", equals = "completed" }]

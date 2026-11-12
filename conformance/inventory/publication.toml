@@ -1,5 +1,11 @@
 # The v1 tests of the files this area converts, and what became of each: the scenarios that cover it, or why it has none.
-# A test of another area's file that a scenario here also covers is listed after them.
+# A test of another area's file that a scenario here also covers is listed after them. The two tests of
+# `tests/test_github_api.py` that the destination scenarios cover are inventoried in `destination.toml`, where those
+# scenarios live.
+#
+# An entry that lists scenarios covers its v1 test, with one exception that a comment above it states: a line that
+# starts with `# Partial:` names the part of the v1 test that no HTTP step can reach and the package that pins it.
+# The schema has no field for that, so the comment is the record.
 
 area = "publication"
 
@@ -115,6 +121,9 @@ scenarios = ["automatic-publication-infers-the-private-branch-intersection-and-f
 test = "tests/test_publication_policy.py::test_explicit_unenrolled_branch_and_policy_mismatch_are_rejected"
 scenarios = ["explicit-publication-choices-outside-the-private-scope-are-refused"]
 
+# Partial: the stored `publication.protection` ("strict") is internal and appears in no HTTP response. The scenario pins
+# what it is derived from (the protected-PR policy the worker sees, an explicit `strict` request accepted and a
+# `repository` request refused, at creation and on edit). P1-10 pins the stored value on the Rust domain.
 [[test]]
 test = "tests/test_publication_policy.py::test_strict_private_policy_is_inferred_and_cannot_be_weakened_by_request"
 scenarios = ["a-strict-private-policy-is-inferred-and-cannot-be-weakened-by-the-request"]
@@ -171,6 +180,9 @@ dropped = "depends on a store edit, an injected race or a patched internal seam 
 test = "tests/test_publication_reconcile.py::test_actual_merged_pr_queues_independent_tree_verification_without_claiming_done"
 dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created, while a fake CLI's script is fixed before it (the runner would have to write the variables a scenario saved beside each fake CLI and substitute them into its turns, or answer from the fake forge, whose model a step can patch once the run id is saved); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
 
+# Partial: the second half, a reconciliation that the current enrollment refuses, needs the enrolled project configuration to
+# change under a running controller, which no HTTP step can do (see the four entries dropped for that reason below).
+# P1-07 pins it on the Rust domain.
 [[test]]
 test = "tests/test_publication_reconcile.py::test_owner_cannot_supply_preflight_evidence_and_current_gates_remain_authoritative"
 scenarios = ["owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing"]
@@ -267,9 +279,11 @@ scenarios = ["pending-after-a-failed-command-blocks-the-run"]
 test = "tests/test_publication_wait.py::test_deadline_bounds_queued_poll_even_without_worker"
 scenarios = ["the-poll-deadline-blocks-a-queued-merge-even-without-a-worker"]
 
+# The v1 test forces the poll count to 90 with a store edit. Through HTTP the budget runs out in two ways, each pinned by
+# one scenario: the three-hour deadline (the first scenario) and the ninety polls of two minutes (the second).
 [[test]]
 test = "tests/test_publication_wait.py::test_poll_budget_is_not_reset_by_another_successful_pending_command"
-scenarios = ["another-pending-answer-never-resets-the-poll-budget"]
+scenarios = ["another-pending-answer-never-resets-the-poll-budget", "the-ninety-poll-limit-stops-a-pending-publication-for-the-owner"]
 
 [[test]]
 test = "tests/test_publication_wait.py::test_substituted_pending_pr_and_worker_reconciliation_claim_are_rejected"
@@ -430,14 +444,6 @@ scenarios = ["a-destination-branch-name-that-is-not-a-git-ref-is-refused-before-
 [[test]]
 test = "tests/test_github_api.py::test_direct_api_uses_private_token_and_fixed_https_host"
 dropped = "unit test of the token path of the GitHub adapter with the HTTP opener patched; the token path opens `https://api.github.com` itself, which neither the forge's `gh` nor a git setting can redirect. P2-09 ports it as a Rust test of `forge/github.rs`"
-
-[[test]]
-test = "tests/test_github_api.py::test_cli_fallback_is_read_only_argv_without_token_export"
-dropped = "covered by the destination scenario `a-merge-stopped-before-the-worker-reported-moves-can-be-brought-up-to-date`, whose scripted `gh` asserts the exact read-only argv"
-
-[[test]]
-test = "tests/test_github_api.py::test_a_commit_github_never_saw_reads_as_not_found_not_as_lost_access"
-dropped = "covered by the destination scenario `the-owner-can-update-a-change-whose-tested-head-github-never-saw`"
 
 [[test]]
 test = "tests/test_github_api.py::test_missing_access_never_fabricates_main"

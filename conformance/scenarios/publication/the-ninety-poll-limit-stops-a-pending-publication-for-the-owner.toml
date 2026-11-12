@@ -8,6 +8,7 @@ blocked for the owner, the known pull request stays recorded and no poll beyond 
 at least two minutes apart, so the poll limit and the deadline come together; this scenario pins them as one limit."""
 guarantees = [3, 4]
 covers = [
+  "tests/test_publication_wait.py::test_poll_budget_is_not_reset_by_another_successful_pending_command",
   "swarmhub/controller.py::_publication_wait",
 ]
 

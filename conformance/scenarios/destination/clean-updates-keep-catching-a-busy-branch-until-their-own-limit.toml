@@ -245,7 +245,7 @@ as = "worker:worker"
 path = "/api/v1/workers/worker/claim"
 body = {}
 save = { job = "/job/id", token = "/job/lease_token" }
-expect = [{ pointer = "/job/stage", equals = "implement" }]
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/workspace/base_commit", equals = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }]
 
 [[step]]
 as = "worker:worker"
@@ -311,7 +311,7 @@ as = "worker:worker"
 path = "/api/v1/workers/worker/claim"
 body = {}
 save = { job = "/job/id", token = "/job/lease_token" }
-expect = [{ pointer = "/job/stage", equals = "implement" }]
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/workspace/base_commit", equals = "222222222222222222222222222222222222222d" }]
 
 [[step]]
 as = "worker:worker"
@@ -377,7 +377,7 @@ as = "worker:worker"
 path = "/api/v1/workers/worker/claim"
 body = {}
 save = { job = "/job/id", token = "/job/lease_token" }
-expect = [{ pointer = "/job/stage", equals = "implement" }]
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/workspace/base_commit", equals = "333333333333333333333333333333333333333d" }]
 
 [[step]]
 as = "worker:worker"
@@ -443,7 +443,7 @@ as = "worker:worker"
 path = "/api/v1/workers/worker/claim"
 body = {}
 save = { job = "/job/id", token = "/job/lease_token" }
-expect = [{ pointer = "/job/stage", equals = "implement" }]
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/workspace/base_commit", equals = "444444444444444444444444444444444444444d" }]
 
 [[step]]
 as = "worker:worker"
@@ -509,7 +509,7 @@ as = "worker:worker"
 path = "/api/v1/workers/worker/claim"
 body = {}
 save = { job = "/job/id", token = "/job/lease_token" }
-expect = [{ pointer = "/job/stage", equals = "implement" }]
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/workspace/base_commit", equals = "555555555555555555555555555555555555555d" }]
 
 [[step]]
 as = "worker:worker"
@@ -575,7 +575,7 @@ as = "worker:worker"
 path = "/api/v1/workers/worker/claim"
 body = {}
 save = { job = "/job/id", token = "/job/lease_token" }
-expect = [{ pointer = "/job/stage", equals = "implement" }]
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/workspace/base_commit", equals = "666666666666666666666666666666666666666d" }]
 
 [[step]]
 as = "worker:worker"
@@ -641,7 +641,7 @@ as = "worker:worker"
 path = "/api/v1/workers/worker/claim"
 body = {}
 save = { job = "/job/id", token = "/job/lease_token" }
-expect = [{ pointer = "/job/stage", equals = "implement" }]
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/workspace/base_commit", equals = "777777777777777777777777777777777777777d" }]
 
 [[step]]
 as = "worker:worker"
@@ -707,7 +707,7 @@ as = "worker:worker"
 path = "/api/v1/workers/worker/claim"
 body = {}
 save = { job = "/job/id", token = "/job/lease_token" }
-expect = [{ pointer = "/job/stage", equals = "implement" }]
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/workspace/base_commit", equals = "888888888888888888888888888888888888888d" }]
 
 [[step]]
 as = "worker:worker"
@@ -773,7 +773,7 @@ as = "worker:worker"
 path = "/api/v1/workers/worker/claim"
 body = {}
 save = { job = "/job/id", token = "/job/lease_token" }
-expect = [{ pointer = "/job/stage", equals = "implement" }]
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/workspace/base_commit", equals = "999999999999999999999999999999999999999d" }]
 
 [[step]]
 as = "worker:worker"
@@ -839,7 +839,7 @@ as = "worker:worker"
 path = "/api/v1/workers/worker/claim"
 body = {}
 save = { job = "/job/id", token = "/job/lease_token" }
-expect = [{ pointer = "/job/stage", equals = "implement" }]
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/workspace/base_commit", equals = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaad" }]
 
 [[step]]
 as = "worker:worker"
@@ -905,7 +905,7 @@ as = "worker:worker"
 path = "/api/v1/workers/worker/claim"
 body = {}
 save = { job = "/job/id", token = "/job/lease_token" }
-expect = [{ pointer = "/job/stage", equals = "implement" }]
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/workspace/base_commit", equals = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbd" }]
 
 [[step]]
 as = "worker:worker"
@@ -971,7 +971,7 @@ as = "worker:worker"
 path = "/api/v1/workers/worker/claim"
 body = {}
 save = { job = "/job/id", token = "/job/lease_token" }
-expect = [{ pointer = "/job/stage", equals = "implement" }]
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/workspace/base_commit", equals = "cccccccccccccccccccccccccccccccccccccccd" }]
 
 [[step]]
 as = "worker:worker"

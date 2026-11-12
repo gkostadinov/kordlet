@@ -3,7 +3,8 @@ area = "publication"
 description = """
 Renaming a project keeps its publication policy; choosing verification withdraws the merge enrollment entirely and the
 project reports verify as ready. Direct push of non-default branches is an owner switch that accepts only a boolean and
-is published to the worker's manifest."""
+is published to the worker's manifest. While a step of the project is running, a rename is refused but the direct-push
+switch is still accepted."""
 guarantees = [3, 4]
 covers = [
   "tests/test_publication_policy.py::test_verify_selection_withdraws_publication_and_unrelated_edit_preserves_policy",
@@ -87,6 +88,23 @@ as = "worker:one"
 expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/merge_branches", equals = ["release"] }]
 
 [[step]]
+path = "/api/v1/runs"
+body = { project = "repo-owner-repo-65e817ee", idea = "Keep the project busy", idempotency_key = "busy" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:one"
+path = "/api/v1/workers/one/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+
+[[step]]
+path = "/api/v1/projects/repo-owner-repo-65e817ee"
+body = { name = "Renamed while busy" }
+status = 409
+
+[[step]]
 path = "/api/v1/projects/repo-owner-repo-65e817ee"
 body = { direct_push = "yes" }
 status = 400
@@ -103,6 +121,11 @@ as = "worker:one"
 expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/direct_push", equals = true }]
 
 [[step]]
+as = "worker:one"
+path = "/api/v1/workers/one/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, error = "stopped", summary = "The plan step is stopped so that the project is idle again" } }
+
+[[step]]
 path = "/api/v1/projects/repo-owner-repo-65e817ee"
 body = { publication = { mode = "verify" } }
 expect = [{ pointer = "/project/publication/mode", equals = "verify" }, { pointer = "/project/publication/status", equals = "ready" }]
@@ -111,4 +134,4 @@ expect = [{ pointer = "/project/publication/mode", equals = "verify" }, { pointe
 path = "/api/v1/workers/one/projects"
 method = "GET"
 as = "worker:one"
-expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/merge_commands", equals = [] }]
+expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/merge_commands", equals = [] }, { pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/merge_enabled", equals = false }]

@@ -183,7 +183,7 @@ body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summ
 path = "/api/v1/runs/${run}"
 method = "GET"
 save = { approval = "/approvals/-1/id" }
-expect = [{ pointer = "/deployments/-1/status", equals = "healthy" }, { pointer = "/approvals/-1/environment", equals = "production" }, { pointer = "/approvals/-1/status", equals = "pending" }, { pointer = "/messages/[status=awaiting_approval]/0/text", contains = "waiting for your approval" }]
+expect = [{ pointer = "/deployments/-1/status", equals = "healthy" }, { pointer = "/approvals/-1/environment", equals = "production" }, { pointer = "/approvals/-1/status", equals = "pending" }, { pointer = "/messages/[status=awaiting_approval]/0/text", contains = "waiting for your approval" }, { pointer = "/messages/[status=answered]/-1/text", contains = "Live on staging" }]
 
 [[step]]
 as = "worker:alpha"

@@ -1,5 +1,9 @@
 # The v1 tests of the files this area converts, and what became of each: the scenarios that cover it, or why it has none.
 # A test of another area's file that a scenario here also covers is listed after them.
+#
+# An entry that lists scenarios covers its v1 test, with one exception that a comment above it states: a line that
+# starts with `# Partial:` names the part of the v1 test that no HTTP step can reach and the package that pins it.
+# The schema has no field for that, so the comment is the record.
 
 area = "destination"
 
@@ -69,8 +73,10 @@ dropped = "unit test of the worker's command stage with the process runner and `
 
 [[test]]
 test = "tests/test_github_api.py::test_a_commit_github_never_saw_reads_as_not_found_not_as_lost_access"
-scenarios = ["the-owner-can-update-a-change-whose-tested-head-github-never-saw"]
+scenarios = ["the-owner-can-update-a-change-whose-tested-head-github-never-saw", "a-lost-github-access-while-comparing-never-starts-the-owner-update"]
 
+# Partial: the scripted `gh` asserts the exact read-only argv. The v1 test also asserts that the call passes no `shell` and no
+# `env` argument, which the runner's fake CLI does not record. P2-09 pins both on `forge/github.rs`.
 [[test]]
 test = "tests/test_github_api.py::test_cli_fallback_is_read_only_argv_without_token_export"
 scenarios = ["a-merge-stopped-before-the-worker-reported-moves-can-be-brought-up-to-date"]

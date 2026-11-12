@@ -202,7 +202,7 @@ body = { job_id = "${mjob}", lease_token = "${mtoken}", result = { ok = false, e
 path = "/api/v1/runs/${child}"
 method = "GET"
 id = "after-pending"
-expect = [{ pointer = "/status", equals = "merging" }, { pointer = "/completion", exists = false }, { pointer = "/jobs/[stage=merge]/0/status", equals = "queued" }, { pointer = "/jobs/[stage=merge]/0/publication_pending/pr_number", equals = 17 }, { pointer = "/jobs/[stage=merge]/0/attempt_history", len = 1 }, { pointer = "/jobs", len = 5 }]
+expect = [{ pointer = "/status", equals = "merging" }, { pointer = "/completion", exists = false }, { pointer = "/jobs/[stage=merge]/0/status", equals = "queued" }, { pointer = "/jobs/[stage=merge]/0/publication_pending/pr_number", equals = 17 }, { pointer = "/jobs/[stage=merge]/0/publication_not_before", exists = true }, { pointer = "/jobs/[stage=merge]/0/attempt_history", len = 1 }, { pointer = "/jobs", len = 5 }]
 
 [[step]]
 as = "worker:worker"

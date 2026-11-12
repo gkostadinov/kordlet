@@ -1,5 +1,9 @@
 # The v1 tests of the files this area converts, and what became of each: the scenarios that cover it, or why it has none.
 # A test of another area's file that a scenario here also covers is listed after them.
+#
+# An entry that lists scenarios covers its v1 test, with one exception that a comment above it states: a line that
+# starts with `# Partial:` names the part of the v1 test that no HTTP step can reach and the package that pins it.
+# The schema has no field for that, so the comment is the record.
 
 area = "ci"
 
@@ -31,6 +35,11 @@ dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with
 test = "tests/test_ci_helper.py::test_real_log_subprocess_is_bounded_and_only_fixed_gh_job_endpoint_is_used"
 dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
 
+# Partial: the last part of the v1 test, a verified-only follow-up task after the repair (its base commit, its continuation
+# source head and the run binding of the continuation bundle), is not covered. The v1 test first edits the project to
+# verification only; over HTTP the owner's follow-up on a merge project takes the merge follow-up path and a brain
+# without the merge scope may not create work on it. The same holds for the test's direct reads of the internal workspace
+# and of the verified source. P1-07 pins the continuation on the Rust domain.
 [[test]]
 test = "tests/test_ci_recovery.py::test_exact_failure_restarts_durably_and_only_completes_via_fresh_test_review_and_merge"
 scenarios = ["a-question-about-a-repaired-task-reads-the-repaired-source", "exact-ci-failure-restarts-durably-and-completes-only-through-fresh-test-review-and-merge"]

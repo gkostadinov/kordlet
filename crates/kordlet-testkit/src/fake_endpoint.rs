@@ -3,8 +3,11 @@
 //!
 //! Publication reads and writes GitHub through the REST API (`repos/<owner>/<repo>/...`): branches and their
 //! protection, pull requests and their merge, the comparison of two revisions, check runs, commit statuses, Actions runs
-//! and jobs with their logs. The real service cannot be used in tests, and v1 reaches it only through the `gh` command
-//! (`gh api --hostname github.com ...`), so the test kit offers both halves:
+//! and jobs with their logs. The real service cannot be used in tests. v1 reaches it through the `gh` command
+//! (`gh api --hostname github.com ...`) by default; it also has a token path (`swarmhub/github_api.py`, a project with a
+//! token file) and a path without the command (`github_cli_fallback` off), and both of those open
+//! `https://api.github.com` themselves through `urllib`, which the forge does not intercept. The forge therefore covers
+//! the command path, and the test kit offers both halves of it:
 //!
 //! * [`ForgeServer`] holds a small model of a few repositories (branches with a commit graph, pull requests, check
 //!   data) and serves it over loopback. A pull request created through it, merged through it, then compared answers
@@ -45,6 +48,19 @@
 //! contains `?` compares the path and the query string (`GET /repos/o/r/pulls?state=all*`). `responses` are
 //! `{status, body}` answers used in order, the last one repeating. A patch (see [`ForgeServer::patch`]) may replace
 //! `script` or add `repos`; a replaced script starts over, with its first answers.
+//!
+//! # Status: not yet wired into the scenario runner
+//!
+//! No conformance scenario starts the forge yet. The runner (`scenario.rs`, `python_sut.rs`) has no way to: the
+//! scenarios that need a forge answer `gh api` through `[[provider_script]]` turns of the fake CLI instead, and the v1
+//! tests that need a real `gh` on a worker's `PATH`, a git `insteadOf` redirect to a bare repository, or a reply that
+//! carries the run id or the head of a run that does not exist yet are listed as dropped in `conformance/inventory`,
+//! each with that reason. Wiring it takes an optional `[forge]` scenario section that starts a [`ForgeServer`] with an
+//! inline spec, puts [`ForgeServer::bin_dir`] first on the `PATH` of the controller and the workers, applies
+//! [`git_redirect_env`] to the workers' environments and accepts `bare = "<fixture repository>"`; a `forge_patch`
+//! step that applies [`ForgeServer::patch`] with `${variable}` substitution from the values earlier steps saved (the
+//! run id, a head); and the same substitution in `[[provider_script]]` lines. Until then the forge is exercised by the
+//! unit tests below only.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -654,23 +670,22 @@ mod tests {
     const HEAD: &str = "1111111111111111111111111111111111111111";
     const SIDE: &str = "2222222222222222222222222222222222222222";
 
-    /// Starts a forge for `spec`, or returns none when the Python interpreter itself is missing. Any other failure to
-    /// start is a real breakage and fails the test.
-    fn start(dir: &Path, spec: &Value) -> Option<ForgeServer> {
+    /// Starts a forge for `spec`. The forge is a Python process, so a missing interpreter fails the test: a test that
+    /// returned early would count as passed without exercising anything.
+    fn start(dir: &Path, spec: &Value) -> ForgeServer {
         let interpreter = python_executable();
-        if !Command::new(&interpreter)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
-            eprintln!("{interpreter} is not available; skipping");
-            return None;
-        }
-        Some(ForgeServer::start(dir, spec).expect("the forge starts"))
+        assert!(
+            Command::new(&interpreter)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success()),
+            "the fake forge needs a Python 3 interpreter; `{interpreter}` does not run (set KORDLET_PYTHON to one that does)"
+        );
+        ForgeServer::start(dir, spec).expect("the forge starts")
     }
 
-    /// A forge with a default branch and a source branch one commit ahead of it, or none when Python is missing.
-    fn forge(dir: &Path, mutate: impl FnOnce(&mut Value)) -> Option<ForgeServer> {
+    /// A forge with a default branch and a source branch one commit ahead of it.
+    fn forge(dir: &Path, mutate: impl FnOnce(&mut Value)) -> ForgeServer {
         let mut spec = basic_spec("owner/repo", "main", HEAD);
         {
             let repo = &mut spec["repos"]["owner/repo"];
@@ -688,7 +703,7 @@ mod tests {
     #[test]
     fn the_model_answers_repository_branch_and_comparison_reads() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let Some(f) = forge(dir.path(), |_| {}) else { return };
+        let f = forge(dir.path(), |_| {});
         let repo = get(&f, "repos/owner/repo");
         assert_eq!((repo.code, repo.json()["default_branch"].clone()), (0, json!("main")));
         let mut branches = get(&f, "repos/owner/repo/branches?per_page=100&page=1")
@@ -732,7 +747,7 @@ mod tests {
     #[test]
     fn errors_print_their_body_with_a_status_and_exit_nonzero_like_gh() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let Some(f) = forge(dir.path(), |_| {}) else { return };
+        let f = forge(dir.path(), |_| {});
         let missing = get(&f, "repos/owner/repo/branches/absent");
         assert_eq!(missing.code, 1);
         assert_eq!(missing.json()["status"], "404");
@@ -745,7 +760,7 @@ mod tests {
     #[test]
     fn a_pull_request_is_created_refused_while_blocked_and_merged_into_a_merge_commit() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let Some(f) = forge(dir.path(), |_| {}) else { return };
+        let f = forge(dir.path(), |_| {});
         let body =
             json!({"title": "Change", "body": "text", "head": "codex/kordlet/run-1", "base": "main"}).to_string();
         let created = f.api(
@@ -848,14 +863,12 @@ mod tests {
     #[test]
     fn diverged_branches_are_compared_by_their_commit_graph() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let Some(f) = forge(dir.path(), |spec| {
+        let f = forge(dir.path(), |spec| {
             let repo = &mut spec["repos"]["owner/repo"];
             repo["branches"]["main"]["sha"] = json!("4444444444444444444444444444444444444444");
             repo["commits"]["4444444444444444444444444444444444444444"] =
                 json!({"parents": [HEAD], "tree": "5555555555555555555555555555555555555555"});
-        }) else {
-            return;
-        };
+        });
         let diverged = get(&f, &format!("repos/owner/repo/compare/{SIDE}...main")).json();
         assert_eq!(diverged["status"], "diverged");
         assert_eq!(
@@ -870,7 +883,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let check = json!({"id": 71, "name": "Engine tests", "head_sha": SIDE, "status": "completed", "conclusion": "failure",
             "details_url": "https://github.com/owner/repo/actions/runs/90/job/800"});
-        let Some(f) = forge(dir.path(), |spec| {
+        let f = forge(dir.path(), |spec| {
             let repo = &mut spec["repos"]["owner/repo"];
             repo["checks"] = json!({SIDE: [check.clone()]});
             repo["statuses"] = json!({SIDE: {"state": "success", "statuses": [{"state": "success"}]}});
@@ -879,9 +892,7 @@ mod tests {
                 json!({"90": {"id": 90, "head_sha": SIDE, "status": "completed", "conclusion": "failure"}});
             repo["jobs"] = json!({"800": {"id": 800, "run_id": 90, "head_sha": SIDE, "status": "completed", "conclusion": "failure"}});
             repo["logs"] = json!({"800": "FAILED frame_fixture\nassertion failed: expected LF, got CRLF\n"});
-        }) else {
-            return;
-        };
+        });
         let runs = get(
             &f,
             &format!("repos/owner/repo/commits/{SIDE}/check-runs?filter=latest&per_page=100&page=1"),
@@ -928,9 +939,7 @@ mod tests {
             {"status": 200, "body": {"number": 7, "merged": true, "merge_commit_sha": "6666666666666666666666666666666666666666"}},
             {"status": 502, "body": {"message": "Bad gateway"}}]},
             {"match": "GET /repos/owner/repo/commits/*", "responses": [{"status": 500, "body": {"message": "outage"}}]}]);
-        let Some(f) = forge(dir.path(), |spec| spec["script"] = script) else {
-            return;
-        };
+        let f = forge(dir.path(), |spec| spec["script"] = script);
         let first = get(&f, "repos/owner/repo/pulls/7");
         assert_eq!((first.code, first.json()["merged"].clone()), (0, json!(false)));
         assert_eq!(get(&f, "repos/owner/repo/pulls/7").json()["merged"], true);
@@ -956,7 +965,7 @@ mod tests {
     #[test]
     fn the_log_records_bodies_and_the_shim_refuses_another_host_without_a_request() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let Some(f) = forge(dir.path(), |_| {}) else { return };
+        let f = forge(dir.path(), |_| {});
         let body = json!({"title": "Change", "head": "codex/kordlet/run-1", "base": "main"});
         let created = f.api(
             &[
@@ -995,9 +1004,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let first =
             json!([{"match": "GET /repos/owner/repo/pulls/7", "responses": [{"status": 200, "body": {"n": 1}}]}]);
-        let Some(f) = start(dir.path(), &json!({"script": first})) else {
-            return;
-        };
+        let f = start(dir.path(), &json!({"script": first}));
         assert_eq!(get(&f, "repos/owner/repo/pulls/7").json()["n"], 1);
         assert_eq!(
             get(&f, "repos/owner/repo").code,
@@ -1037,9 +1044,7 @@ mod tests {
         let script = json!([
             {"match": "GET /repos/owner/repo/pulls?state=all*", "responses": [{"status": 200, "body": [{"number": 9}]}]},
             {"match": "GET /repos/owner/repo/branches", "responses": [{"status": 200, "body": [{"name": "scripted"}]}]}]);
-        let Some(f) = forge(dir.path(), |spec| spec["script"] = script) else {
-            return;
-        };
+        let f = forge(dir.path(), |spec| spec["script"] = script);
         let all = get(&f, "repos/owner/repo/pulls?state=all&head=owner:x&per_page=100&page=1");
         assert_eq!(
             all.json()[0]["number"],
@@ -1111,9 +1116,7 @@ mod tests {
         let base = repo.head().to_string();
         let spec = json!({"repos": {"owner/repo": {"default_branch": "main", "bare": bare.to_string_lossy(),
             "branches": {"main": {"protected": true}}, "pulls": []}}});
-        let Some(f) = start(&dir.path().join("forge"), &spec) else {
-            return;
-        };
+        let f = start(&dir.path().join("forge"), &spec);
         let checkout = repo.path();
         let main = get(&f, "repos/owner/repo/branches/main").json();
         assert_eq!(
@@ -1200,7 +1203,7 @@ mod tests {
     #[test]
     fn the_gh_directory_goes_first_on_a_path_and_the_command_needs_no_executable_bit() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let Some(f) = forge(dir.path(), |_| {}) else { return };
+        let f = forge(dir.path(), |_| {});
         let other = std::env::join_paths(["alpha", "beta"]).expect("a path");
         let joined = f.path_with_gh_first(Some(&other));
         let parts: Vec<PathBuf> = std::env::split_paths(&joined).collect();
@@ -1240,7 +1243,7 @@ mod tests {
     #[test]
     fn a_windows_launcher_sits_beside_the_gh_script() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let Some(f) = forge(dir.path(), |_| {}) else { return };
+        let f = forge(dir.path(), |_| {});
         let launcher = std::fs::read_to_string(f.bin_dir().join("gh.cmd")).expect("a launcher");
         assert!(launcher.contains("%~dp0gh"), "{launcher}");
     }

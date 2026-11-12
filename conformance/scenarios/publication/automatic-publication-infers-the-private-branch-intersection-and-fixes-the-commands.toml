@@ -86,4 +86,4 @@ expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/publication", e
 path = "/api/v1/workers/one/projects"
 method = "GET"
 as = "worker:one"
-expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/merge_branches", equals = ["release"] }, { pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/merge_commands", equals = [["@adapter:github-merge"]] }]
+expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/merge_branches", equals = ["release"] }, { pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/merge_commands", equals = [["@adapter:github-merge"]] }, { pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/default_target_branch", equals = "release" }, { pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/merge_policy", equals = "pull_request" }, { pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/merge_worker", equals = "one" }, { pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/auto_merge", equals = true }]

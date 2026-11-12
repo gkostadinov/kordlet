@@ -2,7 +2,10 @@ name = "a-strict-private-policy-is-inferred-and-cannot-be-weakened-by-the-reques
 area = "publication"
 description = """
 When the publisher's private scope requires strict protection, the project is created with that policy; a request for
-the weaker repository policy is refused."""
+the weaker repository policy is refused, at creation and again when the project is edited, with the error that names
+the missing private authorization. The v1 test also reads the stored `publication.protection` ("strict"); that value
+is internal and appears in no HTTP response, so the scenario pins what it is derived from: the worker sees the
+protected-PR merge policy, an explicit `strict` request is accepted, and the `repository` request is not."""
 guarantees = [3, 4]
 covers = [
   "tests/test_publication_policy.py::test_strict_private_policy_is_inferred_and_cannot_be_weakened_by_request",
@@ -94,6 +97,7 @@ lines = ["[]"]
 path = "/api/v1/projects"
 body = { github_repo = "owner/repo", idempotency_key = "weaker", worker_ids = ["one"], test_command = "npm test", publication = { mode = "auto_merge", protection = "repository" } }
 status = 400
+expect = [{ pointer = "/error", contains = "privately authorized to publish" }]
 
 [[step]]
 path = "/api/v1/projects"
@@ -106,6 +110,23 @@ path = "/api/v1/workers/register"
 as = "worker:one"
 body = { id = "one", machine = "one", harnesses = ["codex"], projects = ["fixture", "repo-owner-repo-65e817ee"], capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["release"], policy = "protected_pr" }] }
 status = 200
+
+[[step]]
+path = "/api/v1/workers/one/projects"
+method = "GET"
+as = "worker:one"
+expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/merge_policy", equals = "protected_pr" }]
+
+[[step]]
+path = "/api/v1/projects/repo-owner-repo-65e817ee"
+body = { publication = { mode = "auto_merge", protection = "repository" } }
+status = 400
+expect = [{ pointer = "/error", contains = "privately authorized to publish" }]
+
+[[step]]
+path = "/api/v1/projects/repo-owner-repo-65e817ee"
+body = { publication = { mode = "auto_merge", protection = "strict" } }
+expect = [{ pointer = "/project/publication/mode", equals = "auto_merge" }, { pointer = "/project/publication/status", equals = "ready" }]
 
 [[step]]
 path = "/api/v1/workers/one/projects"

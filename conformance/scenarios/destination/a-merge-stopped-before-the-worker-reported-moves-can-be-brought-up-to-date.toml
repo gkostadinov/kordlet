@@ -252,7 +252,7 @@ body = { job_id = "${mjob}", lease_token = "${mtoken}", result = { ok = false, e
 [[step]]
 path = "/api/v1/cards/${root_card}"
 method = "GET"
-expect = [{ pointer = "/attention/title", equals = "release moved before the merge" }, { pointer = "/attention/actions/0/id", equals = "update-destination" }, { pointer = "/attention/actions/0/primary", equals = true }, { pointer = "/attention/actions/0/path", equals = "/api/v1/runs/${child}/update-destination" }]
+expect = [{ pointer = "/attention/title", equals = "release moved before the merge" }, { pointer = "/attention/explanation", exists = true, not_contains = "won't retry automatically" }, { pointer = "/attention/actions/0/id", equals = "update-destination" }, { pointer = "/attention/actions/0/primary", equals = true }, { pointer = "/attention/actions/0/path", equals = "/api/v1/runs/${child}/update-destination" }]
 
 [[step]]
 path = "/api/v1/runs/${child}/update-destination"

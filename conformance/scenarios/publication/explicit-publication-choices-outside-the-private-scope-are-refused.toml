@@ -2,7 +2,7 @@ name = "explicit-publication-choices-outside-the-private-scope-are-refused"
 area = "publication"
 description = """
 An explicit destination branch the publisher is not enrolled for, another worker, a protection policy the scope does
-not grant, an empty or malformed branch list: each is refused, and no project is recorded."""
+not grant, an empty, null or malformed branch list: each is refused, and no project is recorded."""
 guarantees = [3, 4]
 covers = [
   "tests/test_publication_policy.py::test_explicit_unenrolled_branch_and_policy_mismatch_are_rejected",
@@ -204,6 +204,33 @@ forbid_argv = ["--method", "--input"]
 times = 1
 lines = ["[]"]
 
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo"]
+expect_argv = ["api", "--hostname", "github.com", "repos/owner/repo"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["{\"full_name\":\"owner/repo\",\"name\":\"repo\",\"default_branch\":\"main\"}"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo/branches?per_page=100&page=1"]
+expect_argv = ["api", "--hostname", "github.com", "repos/owner/repo/branches?per_page=100&page=1"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["[{\"name\":\"main\",\"protected\":true},{\"name\":\"release\",\"protected\":false}]"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo/contents/?ref=main"]
+expect_argv = ["api", "--hostname", "github.com"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["[]"]
+
 [[step]]
 path = "/api/v1/projects"
 body = { github_repo = "owner/repo", idempotency_key = "refused-0", worker_ids = ["one"], test_command = "npm test", publication = { mode = "auto_merge", branches = ["main"] } }
@@ -233,6 +260,14 @@ status = 400
 path = "/api/v1/projects"
 body = { github_repo = "owner/repo", idempotency_key = "refused-5", worker_ids = ["one"], test_command = "npm test", publication = { mode = "auto_merge", worker_id = "two" } }
 status = 400
+
+[[step]]
+path = "/api/v1/projects"
+method = "POST"
+headers = { "Content-Type" = "application/json" }
+raw_body = '{"github_repo":"owner/repo","idempotency_key":"refused-6","worker_ids":["one"],"test_command":"npm test","publication":{"mode":"auto_merge","branches":null}}'
+status = 400
+expect = [{ pointer = "/error", contains = "Select at least one enrolled destination branch" }]
 
 [[step]]
 path = "/api/v1/projects"
