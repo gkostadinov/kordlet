@@ -24,9 +24,9 @@
 
 use kordlet_domain::command::{run as run_cmd, system, worker as worker_cmd};
 use kordlet_domain::config::Config;
-use kordlet_domain::entities::{run, step};
-use kordlet_domain::{Actor, Command, Rejection, Reply, Submission, View};
-use kordlet_types::{Flags, TsUs};
+use kordlet_domain::entities::run;
+use kordlet_domain::{Actor, Command, Reply, Submission, View};
+use kordlet_types::Flags;
 use serde_json::{Map, Value, json};
 
 use crate::world::{Deciders, Sim, SimConfig, SubmitError};
@@ -365,6 +365,7 @@ pub fn publishing_project() -> Value {
             ("merge_enabled", json!(true)),
             ("auto_merge", json!(true)),
             ("merge_worker", json!("worker-1")),
+            ("source_sync", json!({"branches": ["main"]})),
             ("merge_policy", json!("pull_request")),
             ("merge_commands", json!([MERGE_ARGV])),
             ("merge_branches", json!(["main"])),
@@ -461,9 +462,251 @@ pub fn card_to_merge(seed: u64) -> (EngineFlow, String, Vec<String>) {
     (flow, card, stages)
 }
 
+// ---- the incidents ------------------------------------------------------------------------------------------------
+
+/// What one incident seed left: the flow, the run it watched, and the stages worked after the incident.
+pub struct Incident {
+    pub flow: EngineFlow,
+    pub run_id: String,
+    pub stages: Vec<String>,
+}
+
+/// The implementation step of a two-worker run fails on `worker-1` with `failure`; everything else goes well.
+/// Answers the incident with the stages worked after the failure.
+fn failed_implementation(seed: u64, failure: Value, error: &str) -> Incident {
+    let mut flow = EngineFlow::new(seed, demo_config(demo_project()));
+    flow.register("worker-1");
+    let run_id = flow.submit_run("Add a CSV export");
+    assert_eq!(
+        flow.work("worker-1", |job| success_for(text(job, "stage"))).as_deref(),
+        Some("plan")
+    );
+    let job = flow.claim("worker-1").expect("the implementation");
+    assert_eq!(text(&job, "stage"), "implement");
+    let reply = flow.complete("worker-1", &job, failed_result("The agent stopped", error, failure));
+    assert!(reply.is_ok(), "{reply:?}");
+    flow.register("worker-2");
+    let stages = drain(&mut flow, &["worker-2", "worker-1"], |job| {
+        success_for(text(job, "stage"))
+    });
+    Incident { flow, run_id, stages }
+}
+
+/// A worker cancelled its own agent at the lease edge and reported `cancelled`, which v1 once read as the owner's
+/// cancel and stopped the run (R:acme-usage section 8). A failed step whose reason is `cancelled` is a worker that
+/// went away (`recovery.classify_failure`): the attempt is retried and the run goes on.
+pub fn worker_cancel_is_not_owner_cancel(seed: u64) -> Incident {
+    failed_implementation(seed, json!({"category": "runtime", "reason": "cancelled"}), "cancelled")
+}
+
+/// A provider login expired mid-run. It is an availability failure: no code repair is spent and the step is retried
+/// on a worker that can run it.
+pub fn expired_login(seed: u64) -> Incident {
+    failed_implementation(
+        seed,
+        json!({"category": "authentication", "reason": "authentication", "provider_code": "authentication_error"}),
+        "agent_failed",
+    )
+}
+
+/// One node's disk is full. Its step fails with an infrastructure failure and runs again; the other node finishes
+/// it.
+pub fn full_disk_on_one_node(seed: u64) -> Incident {
+    failed_implementation(
+        seed,
+        json!({"category": "runtime", "reason": "disk_full"}),
+        "agent_failed",
+    )
+}
+
+/// The controller restarts while a step is running. The lease row survives the restart, the worker's heartbeat
+/// keeps it, and its one completion is accepted; a replayed completion changes nothing.
+pub fn restart_with_running_jobs(seed: u64) -> Incident {
+    let mut flow = EngineFlow::new(seed, demo_config(demo_project()));
+    flow.register("worker-1");
+    let run_id = flow.submit_run("Add a CSV export");
+    assert_eq!(
+        flow.work("worker-1", |job| success_for(text(job, "stage"))).as_deref(),
+        Some("plan")
+    );
+    let job = flow.claim("worker-1").expect("the implementation");
+    flow.pass(20_000_000);
+    if let Err(violation) = flow.sim.restart_controller() {
+        panic!("restart: {violation}");
+    }
+    flow.pass(10_000_000);
+    let beat = flow.heartbeat("worker-1", &job);
+    assert!(beat.is_ok(), "the lease survives the restart: {beat:?}");
+    flow.pass(10_000_000);
+    let result = success_for("implement");
+    let done = flow.complete("worker-1", &job, result.clone());
+    assert!(done.is_ok(), "{done:?}");
+    let before = flow.sim.world().log().len();
+    let again = flow.complete("worker-1", &job, result);
+    assert!(again.is_ok(), "a replayed completion is idempotent: {again:?}");
+    assert_eq!(
+        flow.sim.world().log().len(),
+        before,
+        "a replayed completion journals nothing"
+    );
+    let stages = drain(&mut flow, &["worker-1"], |job| success_for(text(job, "stage")));
+    Incident { flow, run_id, stages }
+}
+
+/// Two cards publish into the same release branch. The first merges; when the second merges, the destination has
+/// moved, and its publisher reports the newer head instead of merging. The controller brings the change up to date
+/// in one linked task instead of marking the card done.
+pub fn release_branch_race(seed: u64) -> (EngineFlow, String, String) {
+    let mut flow = EngineFlow::new(seed, demo_config(publishing_project()));
+    flow.register_publisher("worker-1");
+    flow.observe_branches();
+    let first = flow.create_card("Add a CSV export");
+    let second = flow.create_card("Add a JSON export");
+    let moved = "2222222222222222222222222222222222222222";
+    let merges = std::cell::Cell::new(0);
+    let now_s = |flow: &EngineFlow| flow.sim.world().now().0 as f64 / 1e6;
+    let mut stages = Vec::new();
+    let mut idle = 0;
+    while idle < IDLE_PASSES {
+        let observed = now_s(&flow);
+        let worked = flow.work("worker-1", |job| match text(job, "stage") {
+            "merge" => {
+                merges.set(merges.get() + 1);
+                if merges.get() == 1 {
+                    merged_result(BASE, 7)
+                } else {
+                    json!({"ok": false, "error": "destination_changed",
+                        "summary": "The destination branch moved before the merge",
+                        "data": {"git": {"base_commit": BASE, "head": BASE},
+                            "commands": [{"argv": MERGE_ARGV, "returncode": 1}],
+                            "destination": {"target_branch": "main", "target_head": moved,
+                                "observed_at": observed, "verified_via": "github_api"}}})
+                }
+            }
+            stage => success_for(stage),
+        });
+        let any = worked.is_some();
+        if let Some(stage) = worked {
+            stages.push(stage);
+        }
+        flow.pass(TICK_US);
+        idle = if any { 0 } else { idle + 1 };
+        if merges.get() >= 2 {
+            break;
+        }
+    }
+    assert_eq!(merges.get(), 2, "{stages:?}");
+    (flow, first, second)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn implement_attempts(flow: &EngineFlow, run_id: &str) -> Vec<(String, String)> {
+        flow.steps(run_id)
+            .iter()
+            .filter(|s| text(s, "stage") == "implement")
+            .map(|s| (text(s, "status").to_string(), text(s, "worker_id").to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_worker_cancel_is_retried_and_never_cancels_the_run() {
+        let incident = worker_cancel_is_not_owner_cancel(5);
+        let run = incident.flow.run(&incident.run_id);
+        assert_ne!(text(&run, "status"), "cancelled", "{run:?}");
+        assert_eq!(
+            text(&run, "status"),
+            "completed",
+            "{:?}",
+            incident.flow.stages(&incident.run_id)
+        );
+        assert_eq!(run["cycle"], json!(0), "no code repair was spent");
+        assert_eq!(
+            incident.stages,
+            ["implement", "test", "review"],
+            "{:?}",
+            implement_attempts(&incident.flow, &incident.run_id)
+        );
+        incident.flow.check_all();
+    }
+
+    #[test]
+    fn an_expired_login_spends_no_code_repair() {
+        let incident = expired_login(6);
+        let run = incident.flow.run(&incident.run_id);
+        assert_eq!(
+            text(&run, "status"),
+            "completed",
+            "{:?}",
+            incident.flow.stages(&incident.run_id)
+        );
+        assert_eq!(run["cycle"], json!(0), "no code repair was spent");
+        assert_eq!(incident.stages, ["implement", "test", "review"]);
+        incident.flow.check_all();
+    }
+
+    #[test]
+    fn a_full_disk_on_one_node_is_retried_and_finished() {
+        let incident = full_disk_on_one_node(7);
+        let run = incident.flow.run(&incident.run_id);
+        assert_eq!(
+            text(&run, "status"),
+            "completed",
+            "{:?}",
+            incident.flow.stages(&incident.run_id)
+        );
+        assert_eq!(run["cycle"], json!(0));
+        assert_eq!(incident.stages, ["implement", "test", "review"]);
+        incident.flow.check_all();
+    }
+
+    #[test]
+    fn a_controller_restart_keeps_running_leases() {
+        let incident = restart_with_running_jobs(8);
+        let run = incident.flow.run(&incident.run_id);
+        assert_eq!(
+            text(&run, "status"),
+            "completed",
+            "{:?}",
+            incident.flow.stages(&incident.run_id)
+        );
+        assert_eq!(incident.stages, ["test", "review"]);
+        let attempts: Vec<_> = implement_attempts(&incident.flow, &incident.run_id);
+        assert_eq!(attempts, [("succeeded".to_string(), "worker-1".to_string())]);
+        incident.flow.check_all();
+    }
+
+    #[test]
+    fn a_moved_release_branch_gets_one_update_instead_of_done() {
+        let (flow, first, second) = release_branch_race(9);
+        assert_eq!(text(&flow.card(&first), "lane"), "done", "{:?}", flow.card(&first));
+        let card = flow.card(&second);
+        assert_ne!(text(&card, "lane"), "done", "{card:?}");
+        let run_id = text(&card, "run_id").to_string();
+        let updates: Vec<Value> = flow
+            .sim
+            .world()
+            .nonterminal_runs()
+            .iter()
+            .map(run::V1Entity::to_v1)
+            .filter(|r| r.get("ci_recovery_root_run_id").and_then(Value::as_str) == Some(run_id.as_str()))
+            .collect();
+        assert_eq!(
+            updates.len(),
+            1,
+            "one linked destination update: {:?}",
+            flow.run(&run_id)
+        );
+        assert_eq!(
+            text(&updates[0], "recovery_kind"),
+            "destination_update",
+            "{:?}",
+            updates[0]
+        );
+        flow.check_all();
+    }
 
     #[test]
     fn a_card_completes_plan_implement_test_review_and_merge() {
@@ -514,7 +757,7 @@ mod tests {
 
     #[test]
     fn an_expired_lease_is_dispatched_again_and_the_run_completes() {
-        let (flow, run_id, silent) = lease_expiry(3);
+        let (mut flow, run_id, silent) = lease_expiry(3);
         let stale = flow
             .steps(&run_id)
             .into_iter()
@@ -527,6 +770,32 @@ mod tests {
             "{:?}",
             flow.stages(&run_id)
         );
+        // The silent worker comes back with its old lease: fenced, and nothing changes.
+        let before = flow.sim.world().log().len();
+        let late = flow.complete("worker-1", &silent, success_for("implement"));
+        assert!(late.is_err(), "a stale lease is fenced: {late:?}");
+        assert_eq!(flow.sim.world().log().len(), before);
         flow.check_all();
+    }
+
+    #[test]
+    fn every_incident_seed_passes_for_many_seeds() {
+        for seed in 0..16 {
+            for incident in [
+                worker_cancel_is_not_owner_cancel(seed),
+                expired_login(seed),
+                full_disk_on_one_node(seed),
+                restart_with_running_jobs(seed),
+            ] {
+                let run = incident.flow.run(&incident.run_id);
+                assert_eq!(text(&run, "status"), "completed", "seed {seed}: {run:?}");
+                incident.flow.check_all();
+            }
+            let (flow, _, second) = release_branch_race(seed);
+            assert_ne!(text(&flow.card(&second), "lane"), "done", "seed {seed}");
+            flow.check_all();
+            let (flow, card, _) = card_to_merge(seed);
+            assert_eq!(text(&flow.card(&card), "lane"), "done", "seed {seed}");
+        }
     }
 }
