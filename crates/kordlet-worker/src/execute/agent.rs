@@ -49,6 +49,7 @@ use super::command_stage::{DependencyScope, StageError, StageInput, run_test_sta
 use super::merge::{CommandsOutcome, StageHost};
 use super::modes::{self, NodeSandbox, SessionSandbox};
 use crate::evidence::{self, FetchError};
+use crate::preflight::{self, PreflightResult};
 use crate::hub_bridge::{HubBridge, HubLocks, LockHub};
 use crate::reservation::{self, JobIds, Release};
 use crate::run_loop::{Job, JobCtx, JobResult, JobRunner};
@@ -238,6 +239,11 @@ pub trait PrivateHistory: Send + Sync {
 /// Reads one recorded artifact from the controller.
 pub type Fetch = Arc<dyn Fn(&str) -> Result<Value, FetchError> + Send + Sync>;
 
+const EVIDENCE_MODIFIED: &str = "Trusted evidence changed the recorded source; evidence is not valid for this checkpoint.";
+
+/// Posts one evidence file to the controller and returns its answer.
+pub type PostArtifact = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
+
 /// Everything a job runs with besides its lease.
 pub struct WorkerHost {
     pub worker_id: String,
@@ -252,6 +258,8 @@ pub struct WorkerHost {
     pub imported: bool,
     /// Local opt-in for context-only answers.
     pub evidence_answers: bool,
+    /// The worker's own `runtime_preflight` settings (a bool or an object); `Null` when not configured.
+    pub runtime_preflight: Value,
     pub node: NodeSandbox,
     pub grant: LiveGrant,
     pub drivers: Arc<dyn DriverFactory>,
@@ -271,6 +279,8 @@ pub struct WorkerHost {
     pub history_grants: Arc<dyn Fn() -> Result<Value, String> + Send + Sync>,
     /// Reads recorded evidence from the controller (review inputs).
     pub fetch: Fetch,
+    /// Uploads one evidence file (v1 `/artifacts`), answering the controller's reply.
+    pub upload_evidence: PostArtifact,
     current: Mutex<Option<(String, PathBuf)>>,
 }
 
@@ -305,6 +315,7 @@ impl WorkerHost {
             harnesses: parts.harnesses,
             imported: true,
             evidence_answers: false,
+            runtime_preflight: Value::Null,
             node: NodeSandbox::default(),
             grant: parts.grant,
             drivers: parts.drivers,
@@ -319,6 +330,7 @@ impl WorkerHost {
             history: None,
             history_grants: Arc::new(|| Err("Private history grants are unavailable".into())),
             fetch: Arc::new(|_| Err(FetchError::Network)),
+            upload_evidence: Arc::new(|_| Err("Controller transport is unavailable".into())),
             current: Mutex::new(None),
         }
     }
@@ -483,8 +495,23 @@ impl WorkerHost {
         ctx.emit("workspace.ready", json!({"base_commit": base}));
         *self.current.lock().unwrap_or_else(|p| p.into_inner()) = Some((job.id.clone(), cwd.clone()));
         let emit = |kind: &str, data: Value| ctx.emit(kind, data);
+        let cancel = ctx.cancel.clone();
+        let cancelled_fn = move || cancel.is_cancelled();
+        let refs = self.secret_refs();
+        let runtime = self
+            .prepare_runtime(job, &cwd, local, &cancelled_fn)
+            .map_err(|e| e.to_result(None, &refs))?;
+        if let Some(rt) = runtime.as_ref().filter(|r| !r.ready) {
+            let mut result = value_result(rt.failure_result());
+            let uploaded = checkout
+                .upload_bundle(self.artifacts.as_ref())
+                .map_err(|e| self.failure(&e))?;
+            data(&mut result).insert("git".into(), json!(uploaded));
+            return Ok(result);
+        }
+        let mut dependency_python = None;
         let mut result = match stage {
-            "test" => self.test_stage(job, ctx, local, &cwd),
+            "test" => self.test_stage(job, ctx, local, &cwd, runtime.as_ref()),
             "merge" => super::merge::execute(self, job, &emit),
             "deploy" => super::deploy::execute(self, job, &emit),
             _ => match &integration {
@@ -494,10 +521,17 @@ impl WorkerHost {
                 }
                 _ => {
                     let integration = integration.as_ref().map(|i| json!(i));
-                    self.agent_stage(job, ctx, local, &checkout, integration, &marker)?
+                    let (result, python) =
+                        self.agent_stage(job, ctx, local, &checkout, integration, &marker, runtime.as_ref())?;
+                    dependency_python = python;
+                    result
                 }
             },
         };
+        let dependencies_ready = data(&mut result).contains_key("dependencies");
+        if let Some(rt) = &runtime {
+            data(&mut result).insert("runtime".into(), rt.public());
+        }
         if ctx.cancelled() {
             return Ok(cancelled(
                 "Job cancelled; any local changes are retained for inspection.",
@@ -515,7 +549,9 @@ impl WorkerHost {
         if result.ok && stage == "implement" {
             checkout.check_merge_resolution(false).map_err(|e| self.failure(&e))?;
             let mut add = vec!["add", "--all", "--", "."];
-            add.extend(DEPENDENCY_EXCLUDES);
+            if dependencies_ready {
+                add.extend(DEPENDENCY_EXCLUDES);
+            }
             git.git(&cwd, &add).map_err(|e| self.failure(&e))?;
             let merging = git
                 .try_git(&cwd, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
@@ -574,6 +610,18 @@ impl WorkerHost {
                     return Ok(result);
                 }
             }
+            if let Some(early) = self.evidence_commands(
+                job,
+                ctx,
+                local,
+                &cwd,
+                &mut result,
+                runtime.as_ref(),
+                dependency_python.as_deref(),
+                &cancelled_fn,
+            )? {
+                return Ok(early);
+            }
         }
         let git_data = if stage == "implement" && data(&mut result).contains_key("git") {
             None
@@ -589,37 +637,255 @@ impl WorkerHost {
         if let Some(g) = git_data {
             data(&mut result).insert("git".into(), g);
         }
+        if let Some(rt) = &runtime {
+            data(&mut result).insert("runtime".into(), rt.public());
+        }
+        if stage != "brainstorm" && truthy(local.get("evidence_globs")) {
+            let dir = evidence::evidence_dir(&self.state, &job.spec).map_err(|e| e.to_result(None, &refs))?;
+            let mut upload = |name: &str, raw: &[u8]| -> Result<Value, StageError> {
+                let body = evidence::artifact_body(&job.spec, name, raw);
+                (self.upload_evidence)(&body).map_err(|_| StageError::config("Controller transport is unavailable"))
+            };
+            let (uploaded, skipped) = evidence::gather_evidence(&job.spec, local, &dir, &mut upload)
+                .map_err(|e| e.to_result(runtime.as_ref(), &refs))?;
+            result.extra.insert("artifacts".into(), json!(uploaded));
+            if skipped > 0 {
+                data(&mut result).insert("skipped_evidence_artifacts".into(), json!(skipped));
+            }
+        }
         Ok(result)
     }
 
-    fn test_stage(&self, job: &Job, ctx: &JobCtx, local: &Value, cwd: &Path) -> JobResult {
-        let evidence = match evidence::evidence_dir(&self.state, &job.spec) {
-            Ok(d) => d,
-            Err(e) => return e.to_result(None, &self.secret_refs()),
+    /// The facts a trusted command of the job starts with: the process environment, the worker-owned `KORDLET_*`
+    /// variables, and a ready runtime's `PATH` (v1 `_command_environment`).
+    fn command_env(
+        &self,
+        job: &Job,
+        local: &Value,
+        cwd: Option<&Path>,
+        runtime: Option<&PreflightResult>,
+    ) -> Result<Vec<(String, String)>, StageError> {
+        let evidence = evidence::evidence_dir(&self.state, &job.spec)?;
+        let source = cwd.and_then(|c| {
+            self.workspace
+                .git()
+                .git(c, &["rev-parse", "HEAD"])
+                .ok()
+                .map(|o| o.text().trim().to_string())
+        });
+        let mut env = evidence::command_environment(&job.spec, local, &evidence, source.as_deref(), &self.secret_refs());
+        if let Some(rt) = runtime.filter(|r| r.ready) {
+            for (k, v) in &rt.env {
+                env.retain(|(n, _)| n != k);
+                env.push((k.clone(), v.clone()));
+            }
+        }
+        Ok(env)
+    }
+
+    /// Selects the runtime of an implementation or test job when the settings ask for it (v1 `_prepare_runtime`).
+    fn prepare_runtime(
+        &self,
+        job: &Job,
+        cwd: &Path,
+        local: &Value,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<PreflightResult>, StageError> {
+        let Some(settings) = preflight::settings_for(&job.stage, &self.runtime_preflight, local)? else {
+            return Ok(None);
         };
-        let source = self
-            .workspace
-            .git()
-            .git(cwd, &["rev-parse", "HEAD"])
-            .ok()
-            .map(|o| o.text().trim().to_string());
-        let env = evidence::command_environment(&job.spec, local, &evidence, source.as_deref(), &self.secret_refs());
+        let enrolled = preflight::enrolled_for(&job.stage, local)?;
+        let mut env: Vec<(String, String)> = std::env::vars().collect();
+        for (k, v) in self.command_env(job, local, None, None)? {
+            env.retain(|(n, _)| *n != k);
+            env.push((k, v));
+        }
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let opts = preflight::AssessOpts {
+            exec: self.exec.as_ref(),
+            env,
+            home,
+            platform: preflight::host_platform().to_string(),
+            arch: preflight::arch_name(std::env::consts::ARCH),
+            cancelled,
+        };
+        Ok(Some(preflight::preflight(cwd, &enrolled, &settings, &opts)))
+    }
+
+    fn stage_input<'a>(
+        &'a self,
+        job: &'a Job,
+        ctx: &JobCtx,
+        local: &'a Value,
+        cwd: &'a Path,
+        runtime: Option<&'a PreflightResult>,
+        env: Vec<(String, String)>,
+        cancelled: &'a (dyn Fn() -> bool + Sync),
+    ) -> StageInput<'a> {
         let emitter = ctx.emitter.clone();
-        let cancel = ctx.cancel.clone();
-        let cancelled_fn = move || cancel.is_cancelled();
-        let input = StageInput {
+        StageInput {
             job: &job.spec,
             local,
             cwd,
             git: self.workspace.git(),
             exec: self.exec.as_ref(),
             env,
-            runtime: None,
+            runtime,
             emit: Arc::new(move |kind, data| emitter.emit(kind, data)),
             clock: self.clock.clone(),
             secrets: self.secrets.clone(),
-            cancelled: &cancelled_fn,
+            cancelled,
+        }
+    }
+
+    /// The enrolled evidence commands, run after the source is recorded (v1 `execute`): none may change it. `Some`
+    /// is the failed result to return at once.
+    #[allow(clippy::too_many_arguments)]
+    fn evidence_commands(
+        &self,
+        job: &Job,
+        ctx: &JobCtx,
+        local: &Value,
+        cwd: &Path,
+        result: &mut JobResult,
+        runtime: Option<&PreflightResult>,
+        dependency_python: Option<&str>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<JobResult>, JobResult> {
+        let refs = self.secret_refs();
+        let git = self.workspace.git();
+        let recorded = data(result)
+            .get("git")
+            .and_then(|g| g.get("head"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let moved = |git: &Git| -> bool {
+            let dirty = git
+                .git(cwd, &["diff", "--name-only", "HEAD"])
+                .map(|o| !o.text().trim().is_empty())
+                .unwrap_or(true);
+            let head = git.git(cwd, &["rev-parse", "HEAD"]).map(|o| o.text().trim().to_string());
+            dirty || head.map(|h| h != recorded).unwrap_or(true)
         };
+        let enrolled = super::command_stage::commands(local.get("evidence_commands").unwrap_or(&json!([])))
+            .map_err(|e| e.to_result(runtime, &refs))?;
+        for (index, command) in enrolled.iter().enumerate() {
+            let executable = super::command_stage::resolve_command(command, local, runtime, dependency_python)
+                .map_err(|e| e.to_result(runtime, &refs))?;
+            ctx.emit("command.started", json!({"stage": "evidence", "index": index + 1}));
+            let env = self
+                .command_env(job, local, Some(cwd), runtime)
+                .map_err(|e| e.to_result(runtime, &refs))?;
+            let mut tail: Vec<String> = Vec::new();
+            let emitter = ctx.emitter.clone();
+            let mut feed = crate::transcript_buf::CommandFeed::new(
+                Arc::new(move |kind, data| emitter.emit(kind, data)),
+                self.clock.clone(),
+                &executable,
+                "evidence",
+                self.secrets.clone(),
+                &super::command_stage::feed_id(&job.id, "evidence", index, self.clock.now().0),
+            );
+            let mut req = CommandRequest::new(executable.clone(), cwd, Duration::from_secs(120));
+            req.set = env;
+            let outcome = self.exec.run(
+                &req,
+                &mut |_, line| {
+                    tail.push(clip(&kordlet_secrets::redact::redact_with(line, &refs), 1000));
+                    if tail.len() > 8 {
+                        tail.remove(0);
+                    }
+                    feed.line(line);
+                },
+                cancelled,
+            );
+            let (returncode, error, duration) = match outcome {
+                Ok(o) => (o.returncode, o.error.clone(), o.duration_s),
+                Err(_) => (Some(127), Some("executable_missing".to_string()), 0.0),
+            };
+            feed.finish(returncode, error.as_deref());
+            data(result)
+                .entry("evidence_commands")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .map(|list| {
+                    list.push(json!({"argv": command, "returncode": returncode, "duration_s": duration, "error": error}))
+                });
+            ctx.emit(
+                "command.completed",
+                json!({"stage": "evidence", "index": index + 1, "returncode": returncode}),
+            );
+            if moved(git) {
+                let mut out = result.clone();
+                out.ok = false;
+                out.extra.insert("error".into(), json!("evidence_modified_source"));
+                out.summary = EVIDENCE_MODIFIED.into();
+                data(&mut out).insert(
+                    "failure".into(),
+                    json!({"category": "integrity", "reason": "evidence_modified_source"}),
+                );
+                return Ok(Some(out));
+            }
+            if returncode != Some(0) || error.is_some() {
+                let agent = clip(&result.summary, 1500);
+                result.ok = false;
+                result
+                    .extra
+                    .insert("error".into(), json!("evidence_command_failed"));
+                result.summary = format!(
+                    "Enrolled evidence command {} failed.\n{}\nAgent result:\n{}",
+                    index + 1,
+                    tail.join("\n"),
+                    agent
+                );
+                let ordinary = returncode.is_some_and(|c| c > 0) && error.is_none();
+                let reason = if ordinary {
+                    "code_findings"
+                } else {
+                    match error.as_deref() {
+                        Some("cancelled") => "cancelled",
+                        Some("timeout") => "timeout",
+                        Some("executable_missing") => "runtime_missing",
+                        _ => "runtime_probe_failed",
+                    }
+                };
+                data(result).insert(
+                    "failure".into(),
+                    json!({"category": if ordinary { "code" } else { "runtime" }, "reason": reason}),
+                );
+                return Ok(Some(result.clone()));
+            }
+        }
+        if moved(git) {
+            let mut out = result.clone();
+            out.ok = false;
+            out.extra.insert("error".into(), json!("evidence_modified_source"));
+            out.summary = EVIDENCE_MODIFIED.into();
+            return Ok(Some(out));
+        }
+        Ok(None)
+    }
+
+    fn test_stage(
+        &self,
+        job: &Job,
+        ctx: &JobCtx,
+        local: &Value,
+        cwd: &Path,
+        runtime: Option<&PreflightResult>,
+    ) -> JobResult {
+        let refs = self.secret_refs();
+        let env = match self.command_env(job, local, Some(cwd), runtime) {
+            Ok(e) => e,
+            Err(e) => return e.to_result(runtime, &refs),
+        };
+        let cancel = ctx.cancel.clone();
+        let cancelled_fn = move || cancel.is_cancelled();
+        let input = self.stage_input(job, ctx, local, cwd, runtime, env, &cancelled_fn);
         let cache = self.state.join("dependency-cache");
         let scope = DependencyScope {
             worktrees: &self.worktrees,
@@ -702,7 +968,8 @@ impl WorkerHost {
         checkout: &Checkout,
         integration: Option<Value>,
         marker: &[u8],
-    ) -> Result<JobResult, JobResult> {
+        runtime: Option<&PreflightResult>,
+    ) -> Result<(JobResult, Option<String>), JobResult> {
         let spec = &job.spec;
         let stage = job.stage.as_str();
         let refs = self.secret_refs();
@@ -765,6 +1032,54 @@ impl WorkerHost {
                 );
             }
         }
+        let cancel = ctx.cancel.clone();
+        let cancelled_fn = move || cancel.is_cancelled();
+        let mut dependency_receipt = None;
+        let mut dependency_python = None;
+        if stage == "implement" {
+            let env = self
+                .command_env(job, local, None, runtime)
+                .map_err(|e| e.to_result(runtime, &refs))?;
+            let input = self.stage_input(job, ctx, local, cwd, runtime, env, &cancelled_fn);
+            let cache = self.state.join("dependency-cache");
+            let scope = DependencyScope {
+                worktrees: &self.worktrees,
+                cache: &cache,
+                owner_worktree: false,
+            };
+            match super::command_stage::prepare_dependencies(&input, &scope) {
+                Ok(Some((receipt, python))) => {
+                    dependency_receipt = Some(receipt);
+                    dependency_python = python;
+                }
+                Ok(None) => {}
+                Err(e) => return Err(super::command_stage::dependency_failure(&e, runtime, &refs)),
+            }
+            if truthy(local.get("evidence_globs")) {
+                preamble.push_str(&format!(
+                    "Write requested verification PNGs and concise JSON receipts to the private KORDLET_EVIDENCE_DIR \
+                     environment path, at most {max} files; the worker keeps only the first {max} by name. Label \
+                     fixtures versus actual app renders accurately. Keep credentials, config and transcripts out of \
+                     artifacts. The worker binds these files to this job's resulting source checkpoint; screenshots \
+                     alone do not prove tests passed.\n",
+                    max = evidence::MAX_EVIDENCE_ARTIFACTS
+                ));
+            }
+        }
+        if let Some(python) = &dependency_python {
+            preamble.push_str(&format!("Trusted project Python environment: {python}\n"));
+        }
+        if let Some(rt) = runtime {
+            let tools: BTreeMap<&String, &Vec<String>> = rt
+                .tools
+                .iter()
+                .filter(|(k, _)| matches!(k.as_str(), "node" | "npm" | "npx" | "corepack" | "pnpm" | "yarn" | "python"))
+                .collect();
+            preamble.push_str(&format!(
+                "Trusted installed tools (absolute argv prefixes; use these for commands): {}\n",
+                clip(&json!(tools).to_string(), 8000)
+            ));
+        }
         let context = spec.get("context").cloned().unwrap_or(json!([]));
         let mut context_text: String = context.to_string().chars().take(24_000).collect();
         if stage == "review" {
@@ -825,8 +1140,11 @@ impl WorkerHost {
                 },
                 ctx,
             )
-            .map_err(|e| e.to_result(None, &refs))?;
+            .map_err(|e| e.to_result(runtime, &refs))?;
         let mut result = shape_result(&run, stage, &harness, &settings, &refs);
+        if let Some(receipt) = dependency_receipt {
+            data(&mut result).insert("dependencies".into(), receipt);
+        }
         if let Some(session) = run.session_id.as_deref() {
             let facts = kordlet_exec::session_links::SessionFacts {
                 harness: &harness,
@@ -849,7 +1167,7 @@ impl WorkerHost {
                 "source_mismatch",
             ));
         }
-        Ok(result)
+        Ok((result, dependency_python))
     }
 }
 

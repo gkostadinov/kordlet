@@ -297,7 +297,7 @@ pub fn advertise(
         "private_history": cfg.private_history.get("enabled") == Some(&Value::Bool(true)),
         "private_history_node": Value::Null,
         "evidence_harnesses": evidence,
-        "project_enrollment": [],
+        "project_enrollment": {},
         "publication_scopes": [],
         "projects": projects,
         "capacity": 1,

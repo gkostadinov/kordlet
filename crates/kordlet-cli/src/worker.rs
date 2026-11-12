@@ -16,6 +16,7 @@ use std::sync::atomic::Ordering;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use kordlet_net::LiveGrant;
 use kordlet_targets::deploy::NetHealth;
+use kordlet_targets::worktree::retention::GcPolicy;
 use kordlet_targets::worktree::deps::ProcExec;
 use kordlet_worker::config::WorkerConfig;
 use kordlet_worker::evidence::FetchError;
@@ -165,6 +166,15 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     host.imported = imported;
     host.evidence_answers = cfg.evidence_answers();
     host.secrets = secrets.clone();
+    host.runtime_preflight = cfg.runtime_preflight.clone();
+    let upload_client = client.clone();
+    host.upload_evidence = Arc::new(move |body| upload_client.artifact(body).map_err(|e| e.message));
+    let mut workspace = kordlet_targets::worktree::checkout::WorkspaceConfig::new(&cfg.id, &state, &worktrees);
+    workspace.job_retention_hours = cfg.retention_hours("job_worktree_retention_hours").map_err(|e| e.0)?;
+    workspace.owner_retention_hours = cfg.retention_hours("app_worktree_retention_hours").map_err(|e| e.0)?;
+    workspace.min_free_bytes = cfg.min_free_bytes();
+    workspace.external_worktrees = cfg.worktree_dir.is_some();
+    host.workspace = kordlet_targets::worktree::checkout::Workspace::new(workspace);
     host.history_grants = Arc::new(move || history_client.history_grants().map_err(|e| e.message));
     host.fetch = Arc::new(move |path| {
         let id = path.rsplit('/').next().unwrap_or_default();
@@ -201,8 +211,8 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     if let Ok(profiles) = kordlet_worker::execute::modes::local_profiles(&harnesses) {
         register_body["local_harness_profiles"] = profiles;
     }
-    let min_free = cfg.min_free_bytes();
-    let disk_dir = worktrees.clone();
+    let gc_host = host.clone();
+    let last_gc: Arc<std::sync::Mutex<Option<std::time::Instant>>> = Arc::new(std::sync::Mutex::new(None));
     let deps = Deps {
         client,
         clock: Arc::new(kordlet_proc::clock::SystemClock),
@@ -215,12 +225,20 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         }),
         stop: stop.clone(),
         disk_ok: Arc::new(move || {
-            let probe = if disk_dir.exists() {
-                disk_dir.clone()
-            } else {
-                state.clone()
+            let now = gc_host.clock.now();
+            let due = {
+                let mut last = last_gc.lock().unwrap_or_else(|p| p.into_inner());
+                let due = last.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(600));
+                if due {
+                    *last = Some(std::time::Instant::now());
+                }
+                due
             };
-            kordlet_targets::worktree::retention::free_bytes(&probe).is_none_or(|free| free >= min_free)
+            if due {
+                let policy = GcPolicy::from_config(gc_host.workspace.config(), false);
+                let _ = gc_host.workspace.gc(&policy, now);
+            }
+            gc_host.workspace.relieve_disk_pressure(now).is_ok()
         }),
         heartbeat_fields: Arc::new(Map::new),
         register_body,
