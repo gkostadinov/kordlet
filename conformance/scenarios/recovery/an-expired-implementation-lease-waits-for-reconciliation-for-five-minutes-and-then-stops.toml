@@ -67,7 +67,7 @@ expect = [{ pointer = "/recovery/status", equals = "waiting" }]
 as = "worker:b"
 path = "/api/v1/workers/b/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
 
 [[step]]
 advance_clock = "301s"
@@ -88,4 +88,4 @@ expect = [
 as = "worker:b"
 path = "/api/v1/workers/b/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]

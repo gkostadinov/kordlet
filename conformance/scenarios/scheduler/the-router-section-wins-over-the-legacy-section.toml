@@ -1,14 +1,15 @@
-name = "the-router-section-wins-over-the-old-jev-section"
+name = "the-router-section-wins-over-the-legacy-section"
 area = "scheduler"
 description = """
-When a controller has both a `router` section and an older `jev` section, only the `router` section is used: the
-model it names is the one asked for."""
+When a controller has both a `router` section and the older router section that v1 read before it, only the `router`
+section is used: the model it names is the one asked for."""
 guarantees = [8]
 covers = ["tests/test_routing.py::test_factory_accepts_old_jev_settings_and_prefers_router"]
 
+# The key `jev` is the older section name that v1 still reads; a Rust controller keeps reading it.
 [fixture.controller]
 router = { enabled = true, endpoint = "${router_url}", name = "fixture-router", timeout_s = 1, model = "english" }
-jev = { model = "jev-1.13.0" }
+jev = { model = "legacy-model-1.13.0" }
 
 [fixture.projects.demo]
 authorization = "Local routing fixture only"
@@ -40,7 +41,7 @@ save = { run = "/id" }
 as = "worker:alpha"
 path = "/api/v1/workers/alpha/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
 
 [[step]]
 as = "worker:beta"

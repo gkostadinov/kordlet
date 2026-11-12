@@ -35,7 +35,7 @@ save = { run = "/id" }
 as = "worker:beta"
 path = "/api/v1/workers/beta/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
 
 [[step]]
 as = "worker:alpha"

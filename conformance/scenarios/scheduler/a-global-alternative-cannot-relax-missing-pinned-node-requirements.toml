@@ -28,7 +28,7 @@ save = { run_worker = "/id" }
 as = "worker:elsewhere"
 path = "/api/v1/workers/elsewhere/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
 
 [[step]]
 method = "GET"
@@ -47,7 +47,7 @@ save = { run_machine = "/id" }
 as = "worker:elsewhere"
 path = "/api/v1/workers/elsewhere/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
 
 [[step]]
 method = "GET"
@@ -66,7 +66,7 @@ save = { run_capability = "/id" }
 as = "worker:elsewhere"
 path = "/api/v1/workers/elsewhere/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
 
 [[step]]
 method = "GET"
@@ -85,7 +85,7 @@ save = { run_stage = "/id" }
 as = "worker:elsewhere"
 path = "/api/v1/workers/elsewhere/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
 
 [[step]]
 method = "GET"

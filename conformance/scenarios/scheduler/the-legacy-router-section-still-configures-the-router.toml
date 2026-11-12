@@ -1,13 +1,14 @@
-name = "the-old-jev-settings-still-configure-the-router"
+name = "the-legacy-router-section-still-configures-the-router"
 area = "scheduler"
 description = """
-A controller configured only with the older `jev` section routes through it: the model named there is the one asked
-for, and the router's typed choice is followed."""
+A controller configured only with the older router section, the one v1 read before the `router` section existed,
+routes through it: the model named there is the one asked for, and the router's typed choice is followed."""
 guarantees = [8]
 covers = ["tests/test_routing.py::test_factory_accepts_old_jev_settings_and_prefers_router"]
 
+# The key `jev` is the older section name that v1 still reads; a Rust controller keeps reading it.
 [fixture.controller]
-jev = { enabled = true, endpoint = "${router_url}", name = "fixture-router", timeout_s = 1, model = "jev-1.13.0" }
+jev = { enabled = true, endpoint = "${router_url}", name = "fixture-router", timeout_s = 1, model = "legacy-model-1.13.0" }
 
 [fixture.projects.demo]
 authorization = "Local routing fixture only"
@@ -39,7 +40,7 @@ save = { run = "/id" }
 as = "worker:alpha"
 path = "/api/v1/workers/alpha/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
 
 [[step]]
 as = "worker:beta"
@@ -51,7 +52,7 @@ expect = [{ pointer = "/job/stage", equals = "implement" }]
 [[expect]]
 get = "/api/v1/runs/${run}"
 pointer = "/events/[kind=route.selected]/0/data/requested_model"
-equals = "jev-1.13.0"
+equals = "legacy-model-1.13.0"
 
 [[expect]]
 get = "/api/v1/runs/${run}"

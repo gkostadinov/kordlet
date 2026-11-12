@@ -147,7 +147,7 @@ body = { job_id = "${job_many3}", lease_token = "${token_many3}", result = { ok 
 as = "worker:a"
 path = "/api/v1/workers/a/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
 
 [[expect]]
 get = "/api/v1/runs/${run_many}"

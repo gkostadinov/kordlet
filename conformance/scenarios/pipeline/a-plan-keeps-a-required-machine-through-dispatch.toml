@@ -54,7 +54,7 @@ expect = [{ pointer = "/jobs/[stage=implement]/0/requirements", equals = { machi
 as = "worker:alpha"
 path = "/api/v1/workers/alpha/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
 
 [[step]]
 as = "worker:beta"

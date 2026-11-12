@@ -50,7 +50,7 @@ expect = [{ pointer = "/job/stage", equals = "implement" }]
 as = "worker:c"
 path = "/api/v1/workers/c/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
 
 [[step]]
 as = "worker:a"
@@ -68,7 +68,7 @@ expect = [{ pointer = "/job/stage", equals = "implement" }]
 as = "worker:c"
 path = "/api/v1/workers/c/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
 
 [[expect]]
 get = "/api/v1/runs/${run}"

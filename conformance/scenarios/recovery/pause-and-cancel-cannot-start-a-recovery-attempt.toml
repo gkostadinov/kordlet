@@ -53,7 +53,7 @@ body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, sum
 as = "worker:b"
 path = "/api/v1/workers/b/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
 
 [[step]]
 path = "/api/v1/runs/${run}/cancel"
@@ -75,10 +75,10 @@ expect = [{ pointer = "/status", equals = "cancelled" }]
 as = "worker:b"
 path = "/api/v1/workers/b/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
 
 [[step]]
 as = "worker:a"
 path = "/api/v1/workers/a/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]

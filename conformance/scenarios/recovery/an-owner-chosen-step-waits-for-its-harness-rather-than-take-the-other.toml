@@ -48,7 +48,7 @@ save = { card2 = "/id", waiting = "/run_id" }
 as = "worker:b"
 path = "/api/v1/workers/b/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
 
 [[step]]
 method = "GET"

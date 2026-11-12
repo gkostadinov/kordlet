@@ -43,7 +43,7 @@ save = { run = "/id" }
 as = "worker:codex-node"
 path = "/api/v1/workers/codex-node/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
 
 [[step]]
 method = "GET"

@@ -190,4 +190,4 @@ expect = [
 as = "worker:a"
 path = "/api/v1/workers/a/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]

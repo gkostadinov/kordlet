@@ -210,7 +210,8 @@ fn the_pinned_v1_defaults_each_have_a_scenario() {
         ("recovery", "review-findings-get-six-repair-rounds-by-default"),
         ("recovery", "no-repair-limit-goes-past-ten-rounds"),
         ("pipeline", "each-failed-source-gets-three-owner-repairs-and-no-more"),
-        // The external scorer: a choice, a low-confidence answer, a timeout, and what each claim returns.
+        // The external scorer: a choice, a low-confidence answer, a timeout, a failed re-validation, and what each claim
+        // returns.
         (
             "scheduler",
             "a-typed-choice-is-normalized-and-traced-in-the-route-event",
@@ -222,6 +223,10 @@ fn the_pinned_v1_defaults_each_have_a_scenario() {
         (
             "scheduler",
             "a-malformed-or-failed-router-answer-never-routes-and-falls-back-deterministically",
+        ),
+        (
+            "scheduler",
+            "a-routed-worker-that-went-offline-during-the-router-call-is-not-leased",
         ),
     ];
     let mut missing = Vec::new();

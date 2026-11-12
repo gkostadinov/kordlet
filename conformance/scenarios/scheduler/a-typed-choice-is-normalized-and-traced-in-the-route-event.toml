@@ -42,7 +42,7 @@ save = { run = "/id" }
 as = "worker:alpha"
 path = "/api/v1/workers/alpha/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
 
 [[step]]
 as = "worker:beta"
@@ -79,6 +79,8 @@ get = "/api/v1/runs/${run}"
 pointer = "/events/[kind=route.selected]/0/data/returned_model"
 equals = "router-fixture-2"
 
+# v1 reports its default model name and its confidence metric label under these exact names; both are wire values
+# that parity keeps, not names this repository chooses.
 [[expect]]
 get = "/api/v1/runs/${run}"
 pointer = "/events/[kind=route.selected]/0/data/requested_model"

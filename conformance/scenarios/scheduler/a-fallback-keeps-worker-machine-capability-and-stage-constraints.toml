@@ -35,7 +35,7 @@ save = { run = "/id" }
 as = "worker:elsewhere"
 path = "/api/v1/workers/elsewhere/claim"
 body = {}
-expect = [{ pointer = "/job", exists = false }]
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
 
 [[step]]
 as = "worker:pinned"

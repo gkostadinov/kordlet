@@ -88,7 +88,24 @@ as = "worker:b"
 path = "/api/v1/workers/b/claim"
 body = {}
 save = { retry = "/job/id", retry_token = "/job/lease_token" }
-expect = [{ pointer = "/job/id", equals = "${job}" }, { pointer = "/job/attempt", equals = 2 }]
+expect = [
+  { pointer = "/job/id", equals = "${job}" },
+  { pointer = "/job/attempt", equals = 2 },
+  { pointer = "/job/lease_token", not_equals = "${token}" },
+]
+
+# The new attempt has its own token: it is accepted, and the first attempt's token stays refused.
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/heartbeat"
+body = { job_id = "${job}", lease_token = "${retry_token}" }
+expect = [{ pointer = "/ok", equals = true }, { pointer = "/cancelled", equals = false }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/heartbeat"
+body = { job_id = "${job}", lease_token = "${token}" }
+status = 403
 
 [[expect]]
 get = "/api/v1/runs/${run}"

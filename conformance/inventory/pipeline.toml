@@ -3,6 +3,16 @@
 
 area = "pipeline"
 
+# Cases the scenario format cannot express yet. They are required, and a later change to the P0-05 runner converts them:
+#
+# - A `reconfigure` step that changes the controller's configuration (the project's enrolled source branches) between
+#   two requests without a restart. Five tests of `test_dispatch_preflight.py` need it: the dispatch block that
+#   follows a source change, its owner retry, the zero-attempt retry rule, the parallel queue that is cancelled by the
+#   block, and the policy change that happens while a claim waits for the router. Until then the dispatch-preflight
+#   behaviour is carried by the unit tests of the workspace policy in P1-05.
+# - For the last of these, a step that runs while a claim waits for the router (a concurrent step during the fake
+#   router's answer time). `conformance/inventory/scheduler.toml` lists it with the other claim cases of the router.
+
 [[test]]
 test = "tests/test_controller.py::test_plan_preserves_required_machine_through_dispatch"
 scenarios = ["a-plan-keeps-a-required-machine-through-dispatch"]
