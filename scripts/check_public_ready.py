@@ -32,7 +32,10 @@ def inspect(root: Path):
             (r"-----BEGIN (?:OPENSSH|RSA|EC|DSA|PRIVATE|ENCRYPTED PRIVATE) KEY-----\s+[A-Za-z0-9+/=\r\n]{80,}", "private key material"),
             (r"\bgh[pousr]_[A-Za-z0-9]{30,}\b", "GitHub credential"),
             (r"\bsk-(?:proj-)?[A-Za-z0-9_-]{40,}\b", "provider credential"),
-            (r"/(?:Users|home)/(?!your-user/|example/|user/)[A-Za-z][A-Za-z0-9._-]+/", "personal machine path"),
+            # POSIX home directories and Windows ones (also as escaped in source text), whatever the length of the user
+            # name. The placeholder names stay allowed; `person` and `owner` join them because existing fixtures spell
+            # Windows paths that way.
+            (r"(?:/(?:Users|home)/|(?:[A-Za-z]:)?\\{1,2}Users\\{1,2})(?!(?i:your-user|example|user|person|owner)(?:/|\\))[A-Za-z][A-Za-z0-9._-]*(?:/|\\)", "personal machine path"),
         ]
         for pattern, reason in checks:
             if re.search(pattern, text):
