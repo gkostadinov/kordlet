@@ -1,7 +1,13 @@
 # Every test of tests/test_auth.py. Passkey ceremonies need a WebAuthn authenticator, which a TOML step cannot be: the
 # response must be signed over a challenge the controller chose a moment ago. Those tests are run by
-# crates/kordlet-testkit/tests/p0_14_passkeys.rs against the same oracle, with the software authenticator of
-# crates/kordlet-testkit/src/soft_passkey.rs, and listed here with the reason.
+# crates/kordlet-testkit/tests/p0_14_passkeys.rs against the same system under test, with the software authenticator
+# of crates/kordlet-testkit/src/soft_passkey.rs, and listed here with the reason.
+#
+# NOT COVERED: that a session cookie authenticates later requests, and that logout ends a session. v1 checks both
+# (`session_identity(cookie)` and `logout(cookie)` in the two tests below), but the oracle's HTTP relay returns no
+# response headers, so the `Set-Cookie` of a ceremony is never seen. Until work package P0-05 returns the headers of
+# an `HttpResponse` and lets a step send a saved cookie, sessions are read through the owner's device list only, and
+# only the malformed-or-unknown-cookie half of the cookie rules has a scenario.
 
 area = "auth"
 
@@ -15,7 +21,7 @@ dropped = "the controller refuses to start with such a configuration; a scenario
 
 [[test]]
 test = "tests/test_auth.py::test_sessions_are_hashed_persistent_expiring_and_revocable"
-dropped = "needs a signed-in session, hence an authenticator; run as `sessions_last_thirty_days_and_end_with_their_passkey` in crates/kordlet-testkit/tests/p0_14_passkeys.rs. Hashing of the stored token is a storage detail covered by P1-15"
+dropped = "needs a signed-in session, hence an authenticator; run as `sessions_last_thirty_days_and_end_with_their_passkey` in crates/kordlet-testkit/tests/p0_14_passkeys.rs. Hashing of the stored token is a storage detail covered by P1-15. Not covered until P0-05 returns response headers: that the session cookie authenticates a later request"
 
 [[test]]
 test = "tests/test_auth.py::test_expired_and_malformed_cookie_never_authenticate"
@@ -31,7 +37,7 @@ scenarios = ["authentication-attempts-are-limited-per-address-and-action"]
 
 [[test]]
 test = "tests/test_auth.py::test_real_registration_login_logout_and_key_revocation"
-dropped = "needs an authenticator; run as `every_algorithm_registers_and_signs_in` and `sessions_last_thirty_days_and_end_with_their_passkey` in crates/kordlet-testkit/tests/p0_14_passkeys.rs"
+dropped = "needs an authenticator; run as `every_algorithm_registers_and_signs_in` and `sessions_last_thirty_days_and_end_with_their_passkey` in crates/kordlet-testkit/tests/p0_14_passkeys.rs. Not covered until P0-05 returns response headers: that the session cookie authenticates later requests, that logout ends the session, and that revoking a passkey ends the sessions it opened as the cookie sees them (the device list shows them gone)"
 
 [[test]]
 test = "tests/test_auth.py::test_real_signature_origin_rp_and_user_verification_fail_closed"

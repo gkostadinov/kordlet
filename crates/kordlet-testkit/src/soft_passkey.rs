@@ -13,9 +13,11 @@
 //! let assertion = key.assertion(&challenge, &ceremony.counter(Counter::Fixed(0)));   // PublicKeyCredential with a signature
 //! ```
 //!
-//! Keys derive from a seed, so a run is repeatable. The RS256 key is a fixed throwaway test key (ring signs with
-//! RSA but cannot generate keys, and the workspace has no RSA crate); it protects nothing, and every RS256 passkey
-//! shares it under its own credential id.
+//! Keys derive from a seed, so a run is repeatable. ES256 and EdDSA keys are derived from the seed itself. ring signs
+//! with RSA but cannot generate keys, and the workspace has no RSA crate, so an RS256 key is one of two fixed
+//! throwaway test keys, picked by the seed: two RS256 passkeys have different credential ids but may share a key.
+//! A test that needs a key that is certain to differ (a signature by the wrong key under an enrolled credential)
+//! asks for [`SoftPasskey::other_key`].
 //!
 //! [`verify_assertion_signature`] is an independent verifier over the COSE key a registration carries. The unit
 //! tests use it to prove the authenticator signs what it claims to sign; it is also what a Rust verifier's own tests
@@ -28,26 +30,49 @@ use p256::ecdsa::signature::{Signer as _, Verifier as _};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// A fixed throwaway RSA-2048 key (PKCS#8, base64), generated once for tests. It has no authority anywhere.
-const RS256_TEST_KEY: &str = concat!(
-    "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDOpo851R728sbmVGyXMnlOAjfzfvCfMQOft5UW5aK6A03dzgxz",
-    "xTHuFJZCnAovmOf7MMER64xwW5NTsApCRgiFO9tSI03QKYoKbVxv+M/2aEbBBbAbHX/Uq2YtPa9bfnxk3mKNtTvvd/ycBOCgUnza",
-    "N+xlV0v9ylWWP5BOSsEog0dND30B36tZKzOC3Fk5nmrB87pl7F6CvWMnDqHJbJsGBihqLlk7tcuK3Mln1xIbfwv1tV8lPnIjFS7U",
-    "n6SOatbr8rPeBVt96Fu1KNUlIDUHz6D6rtCafNHexbRkkjxvZCUs1bDl25itOKJv/6aDiSN3GbjZEEdy1b5QvH0/cDyfAgMBAAEC",
-    "ggEADOF66frrzC7D0RWQEziVMRSYUjgmXXXbqPfzdhLoOrn7/4hZZFn1S8bCuvIo/GCGjTSzxB8viM1ceInvicP9wfhCKnOC5SfB",
-    "r/azHVOf+tbzGhL1sCr9jc8FNmqy5HwU2uC1uemDC+EpwLvZGIUrvRphRMvVM8OJ5CygHRExywmPDFIF0vhRxuFKNxiewuiiuKg3",
-    "w0cgrBbymh7v6CmyWWOl6gsyq+uGAlsVdpeRyK5gXPrGpe9reKR46DjBYAxhEJTqDYWd66og/sZ3OMKho5kTyp10GU7VEQ4DiZii",
-    "ze20qKN+AL8fVbLm1vTVB2IL6ZrUob1Pd0zJZDbZFgejIQKBgQD0505E6cYVrierDv6HcmiWZ2GKK0dMUOTOC4TiQMOeFrmR2XY6",
-    "eJrPADeNt+IVL1Dt9Gf/G+IkoI0/fE/qx9kyIKdeBnm1r9QQwn2xqbgoerSL+sIe2TFd0lWl2t0NtBqNx65bWVonUJf9weVkEx3M",
-    "Dn2UaTqORXk2MlHzIj7PzwKBgQDYA4yRlb2qhikgxmkz4jIHqSkxU3fj7pBoa7g/DruBeQtU2Hem/uD1x+3ghnfw7+4hTd/Kp0fI",
-    "5l15XBe5uay1l3gKbLd83W4OGl8POd1WzHsw1/1Rwx3OrIzY2wpS2xdLa2k4lMUelpSz2s4+ajXd6qmp8oB7SQuFXIFlBaWqMQKB",
-    "gEO5Lxi5eNCH/2o7VEGKbsegwQVfYHEHMa6U2uNiO3YdHKXrd9lFfrHdgn9LKVboZb3Xx2ZxhIDScRzsOIFZUIOfKglDSybl/4O+",
-    "9NlLcKSpAgJvjnzPXOpv/sVFl7lxY6JvZJTYSajzjYRbuR6KdsP2Ad4nl0y+g31sPuM4RhxbAoGBALVgJYOIa7zm8Vmnv2XlI4Tz",
-    "MLdOEni8M1y6NfYcdKx96lnPeIgrstAskzvXLJaNnzEvph0O4GN7qjjgbrtvf+jpyc1XA6pAcsw8sFykhYkAIOAeO4GPh1Ol5o2f",
-    "PcfcVm7pPWxY3jqUzT9HFa2qmJhBFTyxddgOuTG9PpiIaVXBAoGAUHBpXRTlwXkFK+BWYJuhjqvlKuBjrHreOBgKegUgrz7tsqHI",
-    "D+x9q/IMLwXFAeSKydl0FFSaFNGGF/dvfsaYIdbDmO5LdQx3x24g5fJCH9h/zm0ILwsfF9tWJevAMi+rKugGRubQxnJHduqWZboK",
-    "Pmx2UtCaKoDwrzMo7PAWqVI="
-);
+/// Two fixed throwaway RSA-2048 keys (PKCS#8, base64), generated once with
+/// `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048`. They are published on purpose, have no authority
+/// anywhere and protect nothing; a secret scanner that flags them has found test data. [`SoftPasskey::new`] picks
+/// one by its seed.
+const RS256_TEST_KEYS: [&str; 2] = [
+    concat!(
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDOpo851R728sbmVGyXMnlOAjfzfvCfMQOft5UW5aK6A03dzgxz",
+        "xTHuFJZCnAovmOf7MMER64xwW5NTsApCRgiFO9tSI03QKYoKbVxv+M/2aEbBBbAbHX/Uq2YtPa9bfnxk3mKNtTvvd/ycBOCgUnza",
+        "N+xlV0v9ylWWP5BOSsEog0dND30B36tZKzOC3Fk5nmrB87pl7F6CvWMnDqHJbJsGBihqLlk7tcuK3Mln1xIbfwv1tV8lPnIjFS7U",
+        "n6SOatbr8rPeBVt96Fu1KNUlIDUHz6D6rtCafNHexbRkkjxvZCUs1bDl25itOKJv/6aDiSN3GbjZEEdy1b5QvH0/cDyfAgMBAAEC",
+        "ggEADOF66frrzC7D0RWQEziVMRSYUjgmXXXbqPfzdhLoOrn7/4hZZFn1S8bCuvIo/GCGjTSzxB8viM1ceInvicP9wfhCKnOC5SfB",
+        "r/azHVOf+tbzGhL1sCr9jc8FNmqy5HwU2uC1uemDC+EpwLvZGIUrvRphRMvVM8OJ5CygHRExywmPDFIF0vhRxuFKNxiewuiiuKg3",
+        "w0cgrBbymh7v6CmyWWOl6gsyq+uGAlsVdpeRyK5gXPrGpe9reKR46DjBYAxhEJTqDYWd66og/sZ3OMKho5kTyp10GU7VEQ4DiZii",
+        "ze20qKN+AL8fVbLm1vTVB2IL6ZrUob1Pd0zJZDbZFgejIQKBgQD0505E6cYVrierDv6HcmiWZ2GKK0dMUOTOC4TiQMOeFrmR2XY6",
+        "eJrPADeNt+IVL1Dt9Gf/G+IkoI0/fE/qx9kyIKdeBnm1r9QQwn2xqbgoerSL+sIe2TFd0lWl2t0NtBqNx65bWVonUJf9weVkEx3M",
+        "Dn2UaTqORXk2MlHzIj7PzwKBgQDYA4yRlb2qhikgxmkz4jIHqSkxU3fj7pBoa7g/DruBeQtU2Hem/uD1x+3ghnfw7+4hTd/Kp0fI",
+        "5l15XBe5uay1l3gKbLd83W4OGl8POd1WzHsw1/1Rwx3OrIzY2wpS2xdLa2k4lMUelpSz2s4+ajXd6qmp8oB7SQuFXIFlBaWqMQKB",
+        "gEO5Lxi5eNCH/2o7VEGKbsegwQVfYHEHMa6U2uNiO3YdHKXrd9lFfrHdgn9LKVboZb3Xx2ZxhIDScRzsOIFZUIOfKglDSybl/4O+",
+        "9NlLcKSpAgJvjnzPXOpv/sVFl7lxY6JvZJTYSajzjYRbuR6KdsP2Ad4nl0y+g31sPuM4RhxbAoGBALVgJYOIa7zm8Vmnv2XlI4Tz",
+        "MLdOEni8M1y6NfYcdKx96lnPeIgrstAskzvXLJaNnzEvph0O4GN7qjjgbrtvf+jpyc1XA6pAcsw8sFykhYkAIOAeO4GPh1Ol5o2f",
+        "PcfcVm7pPWxY3jqUzT9HFa2qmJhBFTyxddgOuTG9PpiIaVXBAoGAUHBpXRTlwXkFK+BWYJuhjqvlKuBjrHreOBgKegUgrz7tsqHI",
+        "D+x9q/IMLwXFAeSKydl0FFSaFNGGF/dvfsaYIdbDmO5LdQx3x24g5fJCH9h/zm0ILwsfF9tWJevAMi+rKugGRubQxnJHduqWZboK",
+        "Pmx2UtCaKoDwrzMo7PAWqVI="
+    ),
+    concat!(
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDG/WvlI7a8ATcxXSwAgYrPXkonTiUaixiCfw37/VPwXM35V7pnw9mi",
+        "f3nBiW6INOfxwR1Sl51MyagPDLbE8JSSft5q03gPdOqHEaM458EvpzkkQmlTwEhfXwpFO7WCoQk46C++9yt9SZxUA38eoZPdwOH0bfIa",
+        "hatOvuqgAVa0vhLw8YiAt83dnt7+dHnxwpflT7a0kqLllpDrPHu2jBUlWvGlE2GT570cfGexaVMAtVa5YKU7dXDePpSh6/G+EI2eyaMC",
+        "cs3BV4kh5z42q6aCqeenMDtjplvJcmQSXUIonfoLIj4UHAMR5Cp4Zefx1MaErolK+uvrnU1LfRQ+LU7RAgMBAAECggEAC0zZg2rKr65O",
+        "ZC5bPdbqOzCqrsTuyxOXSDqorVgFAmAOAfkCTzs3HdXCyp1TdBO0Q+CiGcGEMssId3y5PygKxkj2UeqBZZ6Cy20Fr/xLo1LW2WEvs9kp",
+        "b8hCmcAayvjHJv6ntRIHQh2ohx+nTxkaf9wHJa2kTO8TVXnDcpbkEogKs1GSsI/4AGGbC5vyh/Bp0u+KlXAAz0Kh/ToQ+ARzSTC5elM8",
+        "dU6E60DgKni6TA+AUidgxKoLOsWNksYBBvGR4UkfzCnmB/mKQeoCJgw1oXMkTFQtcSKWv0l2/RFEQ1PoNYYa1rMUUFeC9In5sweCtQGb",
+        "yUIu2+sKqfew0J8YSwKBgQDnin3PjX/yuYxuVfl/NvvK+AiOiTIygyhBuQGL75/SS/y+EoaB76pD+uL6fI7ImyOxMZPUY16r6UexQwGX",
+        "rq+zkVWnPVnOAKrxRdryVXBo4pcgWVduyIVMk9sV7Ku8fSHY46JYGDbFJgr8LRf8NW1OIsD3TdKpX08OOxuLoYuR9wKBgQDcAqjTEo2P",
+        "Bqiji3lTZvqLL1eaLSqB+bxtC44XkFjRkCGMYNvFozlBPOFQMj2BPf8gl1+MT1eNXrsI2a3QOxI95Crkk4Ddq857UtDeOXyG23/QfvKk",
+        "4Z5hpNSfYYpHHA4Kz4BCNi0p0hRX+1M293TB1LBp0f1LjxWkzexde3nzdwKBgHdus3i1B3OfjDV5uYmKRhUrHdbQJAl0J/bGxGp3PxxN",
+        "v+AXVDR/+Ha6WgxU5Z3KkH2dEiDy5OmOGkHwS0j/fXgFloX+mm0tYP+1RbvMoIApqUSxcO0fF8spVVAY1XkTnrruqFYCn3XQKshrRjz9",
+        "HhW4zYqDJQ/irrere4jp2kF/AoGAXzWDa7xGqFOAXS35dh9FY0A8j8rl71NsuF/cwNPFrALMkdxEnzWwjEvVUYg8V5bFtovrXGPlhpct",
+        "J3pUHp3BmikIatxuUv+LnpDLNK/59L4+hLK7PKEqkiTrooFqfrVkWkdLwNuDFesExMJNU6cozszE/zZRgAZOnoBCvn2126cCgYEAnS8i",
+        "HV/InDcLaBYHaAE70RzXwIVsXpwd83uhuuen6680dYFc8yA6eMukzr/MAgVgV//IXrXcULfqMrsi3feEKWTZpfVA/BVp5CvCH91XE1fC",
+        "b4cuCPuCfPhco9tmPQqBd2hteE/H2Df0qJNpdz7H1qEAJK2xs72IfHCoM5fneio="
+    ),
+];
 
 /// The public-key algorithms of the controller's passkey verifier, by COSE identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,13 +267,42 @@ pub struct SoftPasskey {
     alg: Alg,
     credential_id: Vec<u8>,
     signer: Signer,
+    /// What the key derives from (ES256, EdDSA) or is picked by (RS256).
+    key_seed: String,
+    /// Which of [`RS256_TEST_KEYS`] an RS256 passkey signs with; 0 for the other algorithms.
+    rsa_slot: usize,
     counter: u32,
 }
 
 impl SoftPasskey {
-    /// A passkey whose key and credential id derive from `seed` (an RS256 key is the shared test key).
+    /// A passkey whose credential id and key derive from `seed`.
+    ///
+    /// ES256 and EdDSA keys are derived from the seed, so different seeds give different keys. RS256 keys cannot be
+    /// generated here: an RS256 passkey signs with one of two embedded test keys, picked by the seed, so two RS256
+    /// passkeys have different credential ids but may share a key. A test that relies on two passkeys having
+    /// different keys takes the second one from [`SoftPasskey::other_key`].
     pub fn new(alg: Alg, seed: &str) -> SoftPasskey {
-        let derive = |label: &str, round: u32| -> [u8; 32] {
+        SoftPasskey::build(alg, seed, seed, None)
+    }
+
+    /// A passkey of the same algorithm, with a credential id derived from `seed`, whose key is certain to differ
+    /// from this one's: presented under this passkey's credential id (see [`SoftPasskey::with_credential_id`]) it is
+    /// a signature by the wrong key.
+    pub fn other_key(&self, seed: &str) -> SoftPasskey {
+        let key_seed = format!("{}/other-key", self.key_seed);
+        let slot = (self.alg == Alg::Rs256).then_some(1 - self.rsa_slot);
+        SoftPasskey::build(self.alg, seed, &key_seed, slot)
+    }
+
+    /// The same key under another credential id.
+    pub fn with_credential_id(mut self, id: &[u8]) -> SoftPasskey {
+        self.credential_id = id.to_vec();
+        self
+    }
+
+    /// `id_seed` gives the credential id and `key_seed` the key; `rsa_slot` forces the embedded RSA key.
+    fn build(alg: Alg, id_seed: &str, key_seed: &str, rsa_slot: Option<usize>) -> SoftPasskey {
+        let derive = |label: &str, seed: &str, round: u32| -> [u8; 32] {
             let mut h = Sha256::new();
             h.update(b"kordlet-soft-passkey/");
             h.update(label.as_bytes());
@@ -257,26 +311,33 @@ impl SoftPasskey {
             h.update(round.to_be_bytes());
             h.finalize().into()
         };
-        let signer = match alg {
+        let rsa_slot = rsa_slot.unwrap_or_else(|| usize::from(derive("rs256-key", key_seed, 0)[0] & 1));
+        let (signer, rsa_slot) = match alg {
             Alg::Es256 => {
                 // A hash is a valid P-256 scalar except with negligible probability; the loop makes that exact.
                 let key = (0u32..)
-                    .find_map(|round| p256::ecdsa::SigningKey::from_slice(&derive("es256", round)).ok())
+                    .find_map(|round| p256::ecdsa::SigningKey::from_slice(&derive("es256", key_seed, round)).ok())
                     .expect("some round gives a valid scalar");
-                Signer::Es256(key)
+                (Signer::Es256(key), 0)
             }
-            Alg::EdDsa => Signer::EdDsa(ed25519_dalek::SigningKey::from_bytes(&derive("eddsa", 0))),
+            Alg::EdDsa => (
+                Signer::EdDsa(ed25519_dalek::SigningKey::from_bytes(&derive("eddsa", key_seed, 0))),
+                0,
+            ),
             Alg::Rs256 => {
                 let der = base64::engine::general_purpose::STANDARD
-                    .decode(RS256_TEST_KEY)
+                    .decode(RS256_TEST_KEYS[rsa_slot])
                     .expect("the embedded test key is base64");
-                Signer::Rs256(ring::signature::RsaKeyPair::from_pkcs8(&der).expect("the embedded test key is PKCS#8"))
+                let pair = ring::signature::RsaKeyPair::from_pkcs8(&der).expect("the embedded test key is PKCS#8");
+                (Signer::Rs256(pair), rsa_slot)
             }
         };
         SoftPasskey {
             alg,
-            credential_id: derive(&format!("credential-{}", alg.name()), 0).to_vec(),
+            credential_id: derive(&format!("credential-{}", alg.name()), id_seed, 0).to_vec(),
             signer,
+            key_seed: key_seed.to_string(),
+            rsa_slot,
             counter: 0,
         }
     }
@@ -813,11 +874,81 @@ mod tests {
 
     #[test]
     fn rsa_public_keys_round_trip_through_der() {
-        let key = SoftPasskey::new(Alg::Rs256, "owner");
-        let Signer::Rs256(pair) = &key.signer else {
-            panic!("RS256")
-        };
-        let (n, e) = rsa_components(pair.public().as_ref());
-        assert_eq!(rsa_public_der(&n, &e), pair.public().as_ref());
+        for slot in 0..RS256_TEST_KEYS.len() {
+            let key = SoftPasskey::build(Alg::Rs256, "owner", "owner", Some(slot));
+            let Signer::Rs256(pair) = &key.signer else {
+                panic!("RS256")
+            };
+            let (n, e) = rsa_components(pair.public().as_ref());
+            assert_eq!(n.len(), 256, "key {slot} is 2048 bits");
+            assert_eq!(rsa_public_der(&n, &e), pair.public().as_ref());
+        }
+    }
+
+    /// Whether an assertion `signer` makes verifies against the COSE public key `cose`.
+    fn signs_for(signer: &mut SoftPasskey, cose: &[u8]) -> bool {
+        let assertion = signer.assertion("bG9naW4", &ceremony());
+        let response = &assertion["response"];
+        verify_assertion_signature(
+            cose,
+            &b64(&response["authenticatorData"]),
+            &b64(&response["clientDataJSON"]),
+            &b64(&response["signature"]),
+        )
+    }
+
+    fn rsa_key(slot: usize) -> Vec<u8> {
+        SoftPasskey::build(Alg::Rs256, "x", "x", Some(slot)).cose_public_key()
+    }
+
+    #[test]
+    fn rs256_seeds_pick_one_of_two_working_keys() {
+        let mut keys = std::collections::BTreeSet::new();
+        for seed in ["one", "two", "three", "four", "five", "six", "seven", "eight"] {
+            let mut key = SoftPasskey::new(Alg::Rs256, seed);
+            let public = key.cose_public_key();
+            assert_eq!(key.rsa_slot, usize::from(public == rsa_key(1)), "{seed}");
+            assert!(
+                signs_for(&mut key, &public),
+                "{seed}: the embedded key signs and verifies"
+            );
+            keys.insert(public);
+        }
+        assert_eq!(keys.len(), 2, "both embedded keys are in use");
+        assert_ne!(rsa_key(0), rsa_key(1));
+    }
+
+    #[test]
+    fn another_key_differs_and_signs_in_vain_under_the_enrolled_credential_id() {
+        for alg in Alg::ALL {
+            for seed in ["one", "two", "three", "four", "five", "six"] {
+                let enrolled = SoftPasskey::new(alg, seed);
+                let enrolled_public = enrolled.cose_public_key();
+                let mut other = enrolled.other_key("attacker");
+                let other_public = other.cose_public_key();
+                assert_ne!(
+                    other_public, enrolled_public,
+                    "{alg:?} {seed}: the keys differ whatever the seed"
+                );
+                assert_eq!(other.alg(), alg);
+                assert_eq!(
+                    other.credential_id(),
+                    SoftPasskey::new(alg, "attacker").credential_id(),
+                    "the credential id follows the seed that was given"
+                );
+                assert!(
+                    signs_for(&mut other, &other_public),
+                    "{alg:?} {seed}: it signs with its own key"
+                );
+                let mut forged = enrolled
+                    .other_key("attacker")
+                    .with_credential_id(enrolled.credential_id());
+                assert_eq!(forged.credential_id_b64(), enrolled.credential_id_b64());
+                assert!(
+                    !signs_for(&mut forged, &enrolled_public),
+                    "{alg:?} {seed}: the enrolled key does not accept it"
+                );
+            }
+        }
     }
 }

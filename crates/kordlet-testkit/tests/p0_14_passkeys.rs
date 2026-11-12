@@ -1,15 +1,22 @@
-//! Passkey ceremonies against the v1 oracle.
+//! Passkey ceremonies against a system under test.
 //!
 //! The TOML scenarios of the `auth` area cover everything an HTTP client can do without a WebAuthn authenticator.
 //! A ceremony needs one: the response must be signed over a challenge the controller chose a moment ago. These tests
-//! drive v1 (installed with its optional `passkeys` extra, `webauthn==3.0.1`) with the software authenticator of
-//! `soft_passkey.rs` and pin what the Rust verifier has to reproduce: all three algorithms, the sign-counter rule
-//! (0 then 0 is accepted, a lower non-zero counter is not), user verification, origin, relying-party and client-data
-//! checks, single-use and expiring challenges, the owner-only registration, and session lifetime and revocation as
-//! the owner sees them through the device list.
+//! drive the system named by `KORDLET_CONFORMANCE_SUT` with the software authenticator of `soft_passkey.rs` and pin
+//! what every implementation of the passkey verifier has to do: all three algorithms, the sign-counter rule (0 then
+//! 0 is accepted, a lower non-zero counter is not), user verification, origin, relying-party and client-data checks,
+//! single-use and expiring challenges, the owner-only registration, and session lifetime and revocation as the owner
+//! sees them through the device list.
 //!
-//! They run only when `KORDLET_CONFORMANCE_SUT=python` is set, and then fail loudly when the interpreter named by
-//! `KORDLET_PYTHON` (default `python3`) lacks the extra, so a missing dependency can never pass for a green run:
+//! The system comes from [`make_sut`], the same factory shape as `p0_05_conformance`, so the Rust controller joins
+//! by adding its arm there and these checks then run against its verifier unchanged. Against the Python oracle
+//! (v1 installed with its optional `passkeys` extra, `webauthn==3.0.1`) they are the `auth` area's ceremonies:
+//! `cargo xtask conformance --sut python --area auth` runs them after the scenarios of the area (`passkeys` in
+//! `xtask/src/conformance.rs`).
+//!
+//! The tests run only when `KORDLET_CONFORMANCE_SUT` is set. Against the oracle they then fail loudly when the
+//! interpreter named by `KORDLET_PYTHON` (default `python3`) lacks the extra, so a missing dependency can never pass
+//! for a green run:
 //!
 //! ```text
 //! python3 -m venv .venv && .venv/bin/pip install 'webauthn==3.0.1'
@@ -17,9 +24,11 @@
 //!     cargo test -p kordlet-testkit --test p0_14_passkeys
 //! ```
 //!
-//! The session cookie itself is not exercised: the oracle's HTTP relay returns neither response headers nor lets a
-//! step set a cookie from one, so session behaviour is read from the owner's device list (see `conformance/SCHEMA.md`
-//! and the notes of work package P0-14).
+//! Not covered: that the session cookie authenticates later requests and that logout ends the session (v1's
+//! `test_real_registration_login_logout_and_key_revocation` checks both). The oracle's HTTP relay returns no response
+//! headers (`HttpResponse` carries the status, the body and the content type), so the `Set-Cookie` of a ceremony is
+//! never seen. Session behaviour is read from the owner's device list instead. Closing the gap needs headers on
+//! `HttpResponse` (work package P0-05); `conformance/inventory/auth.toml` lists what stays uncovered until then.
 
 use std::time::Duration;
 
@@ -36,9 +45,33 @@ const HOST: &str = "app.example.com";
 const ORIGIN: &str = "https://app.example.com";
 const ADMIN: &str = "admin-credential-for-passkey-tests-0123456789";
 
-/// A running v1 controller with passkeys enabled, and the calls the ceremonies need.
+/// The system under test named `name`, as `p0_05_conformance` makes it. A Rust system under test adds its arm here
+/// when its package lands.
+fn make_sut(name: &str) -> Box<dyn Sut + Send> {
+    match name {
+        "python" => Box::new(PythonSut::new(&kordlet_testkit::pyfunc::repo_root())),
+        other => panic!("system under test `{other}` is not built yet"),
+    }
+}
+
+/// Fails unless the interpreter of the Python oracle has the optional `passkeys` extra of v1.
+fn require_the_oracles_passkey_extra() {
+    let python = python_executable();
+    let has_extra = std::process::Command::new(&python)
+        .args(["-c", "import webauthn, cbor2"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    assert!(
+        has_extra,
+        "`{python}` lacks the optional passkeys extra of v1. Install `webauthn==3.0.1` into a virtual \
+         environment and point KORDLET_PYTHON at its interpreter"
+    );
+}
+
+/// A running controller with passkeys enabled, and the calls the ceremonies need.
 struct Rig {
-    sut: PythonSut,
+    sut: Box<dyn Sut + Send>,
     _dir: tempfile::TempDir,
 }
 
@@ -50,23 +83,16 @@ enum Who {
 }
 
 impl Rig {
-    /// Starts the oracle, or returns `None` when this run is not a conformance run.
+    /// Starts the system under test, or returns `None` when this run is not a conformance run.
     fn start() -> Option<Rig> {
-        if std::env::var("KORDLET_CONFORMANCE_SUT").as_deref() != Ok("python") {
-            eprintln!("KORDLET_CONFORMANCE_SUT is not `python`; the passkey ceremonies are skipped");
+        let Ok(name) = std::env::var("KORDLET_CONFORMANCE_SUT") else {
+            eprintln!("KORDLET_CONFORMANCE_SUT is not set; the passkey ceremonies are skipped");
             return None;
+        };
+        if name == "python" {
+            require_the_oracles_passkey_extra();
         }
-        let python = python_executable();
-        let has_extra = std::process::Command::new(&python)
-            .args(["-c", "import webauthn, cbor2"])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        assert!(
-            has_extra,
-            "`{python}` lacks the optional passkeys extra of v1. Install `webauthn==3.0.1` into a virtual \
-             environment and point KORDLET_PYTHON at its interpreter"
-        );
+        let mut sut = make_sut(&name);
         let dir = tempfile::tempdir().expect("temporary directory");
         let mut controller = Map::new();
         controller.insert("auth".into(), json!({"rp_id": RP_ID, "origin": ORIGIN}));
@@ -79,8 +105,7 @@ impl Rig {
             },
             ..Fixture::default()
         };
-        let mut sut = PythonSut::new(&kordlet_testkit::pyfunc::repo_root());
-        sut.start(&fixture).expect("the oracle starts");
+        sut.start(&fixture).expect("the system under test starts");
         Some(Rig { sut, _dir: dir })
     }
 
@@ -94,7 +119,7 @@ impl Rig {
                 .headers
                 .push(("Authorization".into(), format!("Bearer {ADMIN}")));
         }
-        let response = self.sut.http(&request).expect("the oracle answers");
+        let response = self.sut.http(&request).expect("the system under test answers");
         let doc = response.json().unwrap_or(Value::String(response.body_text));
         (response.status, doc)
     }
@@ -417,6 +442,24 @@ fn a_damaged_signature_a_foreign_origin_or_site_and_odd_client_data_fail_closed(
             rig.login(&mut key, &ceremony()).0,
             200,
             "{alg:?}: the owner can still sign in"
+        );
+    }
+}
+
+#[test]
+fn a_signature_by_another_key_under_an_enrolled_credential_id_is_refused() {
+    for alg in Alg::ALL {
+        let mut rig = rig!();
+        let mut key = SoftPasskey::new(alg, "owner");
+        rig.enroll(&mut key, &ceremony(), "Owner");
+        // Everything is right but the key: the credential id is enrolled, the counter rises, the flags are good.
+        let mut forger = key.other_key("forger").with_credential_id(key.credential_id());
+        let (status, body) = rig.login(&mut forger, &ceremony().counter(Counter::Fixed(1000)));
+        assert_eq!(status, 400, "{alg:?}: {body}");
+        assert_eq!(
+            rig.login(&mut key, &ceremony().counter(Counter::Fixed(2000))).0,
+            200,
+            "{alg:?}: the refused attempt neither consumed the counter nor locked the owner out"
         );
     }
 }
