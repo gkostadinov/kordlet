@@ -310,7 +310,13 @@ impl SoftPasskey {
                 let point = key.verifying_key().to_sec1_point(false);
                 let x = point.x().expect("an uncompressed point has x").to_vec();
                 let y = point.y().expect("an uncompressed point has y").to_vec();
-                vec![(int(1), int(2)), (int(3), int(-7)), (int(-1), int(1)), (int(-2), bytes(x)), (int(-3), bytes(y))]
+                vec![
+                    (int(1), int(2)),
+                    (int(3), int(-7)),
+                    (int(-1), int(1)),
+                    (int(-2), bytes(x)),
+                    (int(-3), bytes(y)),
+                ]
             }
             Signer::EdDsa(key) => vec![
                 (int(1), int(1)),
@@ -320,7 +326,12 @@ impl SoftPasskey {
             ],
             Signer::Rs256(key) => {
                 let (n, e) = rsa_components(key.public().as_ref());
-                vec![(int(1), int(3)), (int(3), int(-257)), (int(-1), bytes(n)), (int(-2), bytes(e))]
+                vec![
+                    (int(1), int(3)),
+                    (int(3), int(-257)),
+                    (int(-1), bytes(n)),
+                    (int(-2), bytes(e)),
+                ]
             }
         };
         cbor(&Cbor::Map(map))
@@ -334,7 +345,11 @@ impl SoftPasskey {
         auth.push(c.flags(true));
         auth.extend_from_slice(&counter.to_be_bytes());
         auth.extend_from_slice(&[0u8; 16]); // AAGUID: none
-        auth.extend_from_slice(&u16::try_from(self.credential_id.len()).unwrap_or(u16::MAX).to_be_bytes());
+        auth.extend_from_slice(
+            &u16::try_from(self.credential_id.len())
+                .unwrap_or(u16::MAX)
+                .to_be_bytes(),
+        );
         auth.extend_from_slice(&self.credential_id);
         auth.extend_from_slice(&self.cose_public_key());
         let attestation = cbor(&Cbor::Map(vec![
@@ -498,7 +513,11 @@ fn der_length(len: usize) -> Vec<u8> {
     } else if len <= 0xff {
         vec![0x81, u8::try_from(len).unwrap_or(0)]
     } else {
-        vec![0x82, u8::try_from(len >> 8).unwrap_or(0), u8::try_from(len & 0xff).unwrap_or(0)]
+        vec![
+            0x82,
+            u8::try_from(len >> 8).unwrap_or(0),
+            u8::try_from(len & 0xff).unwrap_or(0),
+        ]
     }
 }
 
@@ -531,22 +550,36 @@ pub fn verify_assertion_signature(
     message.extend_from_slice(&Sha256::digest(client_data_json));
     match integer(3) {
         Some(-7) => {
-            let (Some(x), Some(y)) = (bytes(-2), bytes(-3)) else { return false };
+            let (Some(x), Some(y)) = (bytes(-2), bytes(-3)) else {
+                return false;
+            };
             let mut sec1 = vec![0x04];
             sec1.extend(x);
             sec1.extend(y);
-            let Ok(key) = p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1) else { return false };
-            let Ok(signature) = p256::ecdsa::Signature::from_der(signature) else { return false };
+            let Ok(key) = p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1) else {
+                return false;
+            };
+            let Ok(signature) = p256::ecdsa::Signature::from_der(signature) else {
+                return false;
+            };
             key.verify(&message, &signature).is_ok()
         }
         Some(-8) => {
-            let Some(x) = bytes(-2).and_then(|x| <[u8; 32]>::try_from(x).ok()) else { return false };
-            let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&x) else { return false };
-            let Ok(signature) = ed25519_dalek::Signature::from_slice(signature) else { return false };
+            let Some(x) = bytes(-2).and_then(|x| <[u8; 32]>::try_from(x).ok()) else {
+                return false;
+            };
+            let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&x) else {
+                return false;
+            };
+            let Ok(signature) = ed25519_dalek::Signature::from_slice(signature) else {
+                return false;
+            };
             ed25519_dalek::Verifier::verify(&key, &message, &signature).is_ok()
         }
         Some(-257) => {
-            let (Some(n), Some(e)) = (bytes(-1), bytes(-2)) else { return false };
+            let (Some(n), Some(e)) = (bytes(-1), bytes(-2)) else {
+                return false;
+            };
             let der = rsa_public_der(&n, &e);
             ring::signature::UnparsedPublicKey::new(&ring::signature::RSA_PKCS1_2048_8192_SHA256, der)
                 .verify(&message, signature)
@@ -561,7 +594,9 @@ mod tests {
     use super::*;
 
     fn b64(value: &Value) -> Vec<u8> {
-        URL_SAFE_NO_PAD.decode(value.as_str().expect("a string")).expect("base64url")
+        URL_SAFE_NO_PAD
+            .decode(value.as_str().expect("a string"))
+            .expect("base64url")
     }
 
     fn ceremony() -> Ceremony {
@@ -646,7 +681,10 @@ mod tests {
                 b64(&response["clientDataJSON"]),
                 b64(&response["signature"]),
             );
-            assert!(verify_assertion_signature(&key.cose_public_key(), &auth, &client, &signature), "{alg:?}");
+            assert!(
+                verify_assertion_signature(&key.cose_public_key(), &auth, &client, &signature),
+                "{alg:?}"
+            );
             assert_eq!(b64(&response["userHandle"]), b"handle");
             let (_, flag_byte, counter, tail) = parse(&auth);
             assert_eq!(flag_byte, flags::UP | flags::UV);
@@ -657,12 +695,27 @@ mod tests {
             // The verifier is not a rubber stamp: another key, other data or a damaged signature fail.
             let other = SoftPasskey::new(alg, "other");
             if alg != Alg::Rs256 {
-                assert!(!verify_assertion_signature(&other.cose_public_key(), &auth, &client, &signature));
+                assert!(!verify_assertion_signature(
+                    &other.cose_public_key(),
+                    &auth,
+                    &client,
+                    &signature
+                ));
             }
-            assert!(!verify_assertion_signature(&key.cose_public_key(), &auth, b"{}", &signature));
+            assert!(!verify_assertion_signature(
+                &key.cose_public_key(),
+                &auth,
+                b"{}",
+                &signature
+            ));
             let mut broken = signature.clone();
             broken[signature.len() - 1] ^= 1;
-            assert!(!verify_assertion_signature(&key.cose_public_key(), &auth, &client, &broken));
+            assert!(!verify_assertion_signature(
+                &key.cose_public_key(),
+                &auth,
+                &client,
+                &broken
+            ));
         }
     }
 
@@ -687,7 +740,10 @@ mod tests {
         };
         assert_eq!(flag_byte(&ceremony().without_user_verification()), flags::UP);
         assert_eq!(flag_byte(&ceremony().without_user_presence()), flags::UV);
-        assert_eq!(flag_byte(&ceremony().synced()), flags::UP | flags::UV | flags::BE | flags::BS);
+        assert_eq!(
+            flag_byte(&ceremony().synced()),
+            flags::UP | flags::UV | flags::BE | flags::BS
+        );
     }
 
     #[test]
@@ -697,9 +753,15 @@ mod tests {
             let assertion = key.assertion("a", c);
             serde_json::from_slice(&b64(&assertion["response"]["clientDataJSON"])).expect("JSON")
         };
-        assert_eq!(client(&ceremony().origin("https://elsewhere.example"))["origin"], "https://elsewhere.example");
+        assert_eq!(
+            client(&ceremony().origin("https://elsewhere.example"))["origin"],
+            "https://elsewhere.example"
+        );
         assert_eq!(client(&ceremony().cross_origin())["crossOrigin"], true);
-        assert_eq!(client(&ceremony().client_data_type("webauthn.create"))["type"], "webauthn.create");
+        assert_eq!(
+            client(&ceremony().client_data_type("webauthn.create"))["type"],
+            "webauthn.create"
+        );
         let scoped = key.assertion("a", &ceremony().scoped_to("elsewhere.example"));
         let (hash, ..) = parse(&b64(&scoped["response"]["authenticatorData"]));
         assert_eq!(hash.to_vec(), Sha256::digest(b"elsewhere.example").to_vec());
@@ -739,14 +801,22 @@ mod tests {
         let ed = entries(Alg::EdDsa);
         assert_eq!(ed.iter().map(|(k, _)| *k).collect::<Vec<_>>(), [1, 3, -1, -2]);
         let rs = entries(Alg::Rs256);
-        assert!(matches!(&rs[2].1, Cbor::Bytes(n) if n.len() == 256), "a 2048-bit modulus");
-        assert!(matches!(&rs[3].1, Cbor::Bytes(e) if e == &[1, 0, 1]), "the exponent 65537");
+        assert!(
+            matches!(&rs[2].1, Cbor::Bytes(n) if n.len() == 256),
+            "a 2048-bit modulus"
+        );
+        assert!(
+            matches!(&rs[3].1, Cbor::Bytes(e) if e == &[1, 0, 1]),
+            "the exponent 65537"
+        );
     }
 
     #[test]
     fn rsa_public_keys_round_trip_through_der() {
         let key = SoftPasskey::new(Alg::Rs256, "owner");
-        let Signer::Rs256(pair) = &key.signer else { panic!("RS256") };
+        let Signer::Rs256(pair) = &key.signer else {
+            panic!("RS256")
+        };
         let (n, e) = rsa_components(pair.public().as_ref());
         assert_eq!(rsa_public_der(&n, &e), pair.public().as_ref());
     }

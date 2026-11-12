@@ -53,14 +53,14 @@ save = { job = "/job/id", token = "/job/lease_token" }
 [[step]]
 as = "worker:w"
 path = "/api/v1/workers/w/complete"
-body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Agent failed (provider): You've hit your session limit \u00b7 resets 4:50am (Europe/Sofia)", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, failure = { category = "provider", message = "You've hit your session limit \u00b7 resets 4:50am (Europe/Sofia)" } } } }
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Agent failed (provider): You've hit your session limit \u00b7 resets 4:50am (Europe/Paris)", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, failure = { category = "provider", message = "You've hit your session limit \u00b7 resets 4:50am (Europe/Paris)" } } } }
 
 [[step]]
 method = "GET"
 path = "/api/v1/cards/${card}"
 expect = [
   { pointer = "/attention/title", equals = "Codex hit its usage limit" },
-  { pointer = "/attention/explanation", contains = "resets 4:50am (Europe/Sofia)" },
+  { pointer = "/attention/explanation", contains = "resets 4:50am (Europe/Paris)" },
   { pointer = "/attention/explanation", contains = "Nothing is wrong with the code" },
   { pointer = "/attention/actions/[id=retry]/0/primary", equals = true },
   { pointer = "/attention/actions/[id=restart]/0/primary", exists = false },

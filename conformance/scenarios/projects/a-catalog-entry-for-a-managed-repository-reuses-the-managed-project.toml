@@ -30,30 +30,30 @@ files = { "README.md" = "fixture\n" }
 
 [[provider_script]]
 cli = "claude"
-when_argv = ["owner/orbit", "branches"]
+when_argv = ["owner/harbor", "branches"]
 lines = ['[{"name": "main", "protected": true}, {"name": "preview", "protected": false}]']
 
 [[provider_script]]
 cli = "claude"
-when_argv = ["owner/orbit", "contents"]
+when_argv = ["owner/harbor", "contents"]
 lines = ["[]"]
 
 [[provider_script]]
 cli = "claude"
-when_argv = ["owner/orbit"]
-lines = ['{"full_name": "owner/orbit", "name": "orbit", "default_branch": "main"}']
+when_argv = ["owner/harbor"]
+lines = ['{"full_name": "owner/harbor", "name": "harbor", "default_branch": "main"}']
 
 [[step]]
 wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/*/id", contains = "ghstub" }] }
 
 [[step]]
 path = "/api/v1/projects"
-body = { github_repo = "owner/orbit", name = "Orbit", test_command = "npm test", worker_ids = ["answer"], idempotency_key = "managed" }
+body = { github_repo = "owner/harbor", name = "Harbor", test_command = "npm test", worker_ids = ["answer"], idempotency_key = "managed" }
 save = { managed = "/project/id" }
 
 [[step]]
 path = "/api/v1/projects/import"
-body = { entries = [{ source_id = "codex-project-a", name = "Orbit", machine = "host-a", path = "/home/user/Development/Research", github_repo = "owner/orbit" }, { source_id = "codex-ipad", name = "Orbit iPad", machine = "host-a", path = "/home/user/Development/Orbit-Mobile", github_repo = "owner/orbit" }] }
+body = { entries = [{ source_id = "codex-project-a", name = "Harbor", machine = "host-a", path = "/home/user/Development/Research", github_repo = "owner/harbor" }, { source_id = "codex-mobile", name = "Harbor Mobile", machine = "host-a", path = "/home/user/Development/Harbor-Mobile", github_repo = "owner/harbor" }] }
 expect = [
   { pointer = "/reused", equals = 1 },
   { pointer = "/imported", equals = 1 },
@@ -62,7 +62,7 @@ expect = [
   { pointer = "/projects/1/history_only", equals = true },
   { pointer = "/projects/0/managed", equals = true },
 ]
-save = { ipad = "/projects/1/id" }
+save = { mobile = "/projects/1/id" }
 
 [[step]]
 as = "worker:answer"
@@ -79,7 +79,7 @@ method = "GET"
 path = "/api/v1/workers/answer/history-grants"
 expect = [
   { pointer = "/bindings/[project=${managed}]", len = 1 },
-  { pointer = "/bindings/[project=${ipad}]", len = 1 },
+  { pointer = "/bindings/[project=${mobile}]", len = 1 },
 ]
 
 [[step]]
@@ -88,7 +88,7 @@ body = { test_command = "cargo test" }
 
 [[step]]
 path = "/api/v1/projects/${managed}/directories"
-body = { machine = "host-b", path = "/home/user/Orbit" }
+body = { machine = "host-b", path = "/home/user/Harbor" }
 expect = [{ pointer = "/bindings", len = 2 }]
 
 [[step]]

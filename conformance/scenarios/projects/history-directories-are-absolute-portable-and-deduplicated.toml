@@ -51,12 +51,12 @@ expect = [
 
 [[step]]
 path = "/api/v1/projects/${pid}/directories"
-body = { machine = "windows", path = "C:\\Users\\Owner\\Development\\Project" }
+body = { machine = "windows", path = "C:\\Users\\user\\Development\\Project" }
 expect = [{ pointer = "/bindings", len = 3 }]
 
 [[step]]
 path = "/api/v1/projects/${pid}/directories"
-body = { machine = "windows", path = "c:/users/owner/development/project/" }
+body = { machine = "windows", path = "c:/users/user/development/project/" }
 expect = [{ pointer = "/bindings", len = 3 }]
 
 [[step]]

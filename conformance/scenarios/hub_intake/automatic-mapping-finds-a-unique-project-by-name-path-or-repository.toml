@@ -9,9 +9,9 @@ covers = ["tests/test_hub_intake.py::test_automatic_mapping_supports_unique_plai
 [fixture.projects.fixture]
 authorization = "Local conformance fixture only"
 
-[fixture.projects.orbit]
+[fixture.projects.harbor]
 managed = true
-github_repo = "owner/Orbit"
+github_repo = "owner/Harbor"
 authorization = "Observe only"
 
 [fixture.controller]
@@ -19,7 +19,7 @@ hub_intake = { enabled = true, command = ["${python}", "${repo.hub}/read_only_hu
 
 [[fixture.repos]]
 name = "hub"
-files = { "read_only_hub.py" = "import json, subprocess, sys\nfrom pathlib import Path\nif sys.argv[2:] not in ([\"tasks\"], [\"agents\"]):\n    raise SystemExit(92)\nraw = subprocess.run([\"git\", \"--git-dir\", sys.argv[1], \"show\", \"main:fixture.json\"], capture_output=True, text=True, check=True).stdout\nrows = json.loads(raw)\nif rows.get(\"unavailable\"):\n    print(\"Bearer fixture-private-diagnostic\", file=sys.stderr)\n    raise SystemExit(3)\nprint(json.dumps(rows[sys.argv[2]]))\n", "fixture.json" = "{\"tasks\": [{\"id\": \"task-plain\", \"title\": \"plain\", \"description\": \"Human-authorized existing work\", \"project\": \"Orbit\", \"created_by\": \"direct-codex\", \"owner\": \"direct-codex\", \"created_at\": \"2026-06-01T00:00:00+00:00\", \"updated_at\": \"2026-06-01T00:00:01+00:00\", \"status\": \"active\", \"note\": \"Stage: plan\\nInspecting the approved source\", \"claim\": {\"machine\": \"original-machine\"}}, {\"id\": \"task-windows\", \"title\": \"windows\", \"description\": \"Human-authorized existing work\", \"project\": \"C:\\\\Users\\\\Person\\\\Development\\\\Orbit\", \"created_by\": \"direct-codex\", \"owner\": \"direct-codex\", \"created_at\": \"2026-06-01T00:00:00+00:00\", \"updated_at\": \"2026-06-01T00:00:01+00:00\", \"status\": \"active\", \"note\": \"Stage: plan\\nInspecting the approved source\", \"claim\": {\"machine\": \"original-machine\"}}, {\"id\": \"task-posix\", \"title\": \"posix\", \"description\": \"Human-authorized existing work\", \"project\": \"/home/user/code/Orbit/\", \"created_by\": \"direct-codex\", \"owner\": \"direct-codex\", \"created_at\": \"2026-06-01T00:00:00+00:00\", \"updated_at\": \"2026-06-01T00:00:01+00:00\", \"status\": \"active\", \"note\": \"Stage: plan\\nInspecting the approved source\", \"claim\": {\"machine\": \"original-machine\"}}, {\"id\": \"task-canonical\", \"title\": \"canonical\", \"description\": \"Human-authorized existing work\", \"project\": \"owner/Orbit\", \"created_by\": \"direct-codex\", \"owner\": \"direct-codex\", \"created_at\": \"2026-06-01T00:00:00+00:00\", \"updated_at\": \"2026-06-01T00:00:01+00:00\", \"status\": \"active\", \"note\": \"Stage: plan\\nInspecting the approved source\", \"claim\": {\"machine\": \"original-machine\"}}], \"agents\": [{\"id\": \"direct-codex\", \"machine\": \"original-machine\", \"tool\": \"codex\", \"thread\": \"original-chat-123\", \"heartbeat_at\": \"2026-06-01T00:00:01+00:00\"}]}" }
+files = { "read_only_hub.py" = "import json, subprocess, sys\nfrom pathlib import Path\nif sys.argv[2:] not in ([\"tasks\"], [\"agents\"]):\n    raise SystemExit(92)\nraw = subprocess.run([\"git\", \"--git-dir\", sys.argv[1], \"show\", \"main:fixture.json\"], capture_output=True, text=True, check=True).stdout\nrows = json.loads(raw)\nif rows.get(\"unavailable\"):\n    print(\"Bearer fixture-private-diagnostic\", file=sys.stderr)\n    raise SystemExit(3)\nprint(json.dumps(rows[sys.argv[2]]))\n", "fixture.json" = "{\"tasks\": [{\"id\": \"task-plain\", \"title\": \"plain\", \"description\": \"Human-authorized existing work\", \"project\": \"Harbor\", \"created_by\": \"direct-codex\", \"owner\": \"direct-codex\", \"created_at\": \"2026-06-01T00:00:00+00:00\", \"updated_at\": \"2026-06-01T00:00:01+00:00\", \"status\": \"active\", \"note\": \"Stage: plan\\nInspecting the approved source\", \"claim\": {\"machine\": \"original-machine\"}}, {\"id\": \"task-windows\", \"title\": \"windows\", \"description\": \"Human-authorized existing work\", \"project\": \"C:\\\\Users\\\\user\\\\Development\\\\Harbor\", \"created_by\": \"direct-codex\", \"owner\": \"direct-codex\", \"created_at\": \"2026-06-01T00:00:00+00:00\", \"updated_at\": \"2026-06-01T00:00:01+00:00\", \"status\": \"active\", \"note\": \"Stage: plan\\nInspecting the approved source\", \"claim\": {\"machine\": \"original-machine\"}}, {\"id\": \"task-posix\", \"title\": \"posix\", \"description\": \"Human-authorized existing work\", \"project\": \"/home/user/code/Harbor/\", \"created_by\": \"direct-codex\", \"owner\": \"direct-codex\", \"created_at\": \"2026-06-01T00:00:00+00:00\", \"updated_at\": \"2026-06-01T00:00:01+00:00\", \"status\": \"active\", \"note\": \"Stage: plan\\nInspecting the approved source\", \"claim\": {\"machine\": \"original-machine\"}}, {\"id\": \"task-canonical\", \"title\": \"canonical\", \"description\": \"Human-authorized existing work\", \"project\": \"owner/Harbor\", \"created_by\": \"direct-codex\", \"owner\": \"direct-codex\", \"created_at\": \"2026-06-01T00:00:00+00:00\", \"updated_at\": \"2026-06-01T00:00:01+00:00\", \"status\": \"active\", \"note\": \"Stage: plan\\nInspecting the approved source\", \"claim\": {\"machine\": \"original-machine\"}}], \"agents\": [{\"id\": \"direct-codex\", \"machine\": \"original-machine\", \"tool\": \"codex\", \"thread\": \"original-chat-123\", \"heartbeat_at\": \"2026-06-01T00:00:01+00:00\"}]}" }
 
 [[step]]
 wait = { get = "/api/v1/board", timeout = "60s", until = [{ pointer = "/cards", len = 4 }] }
@@ -27,7 +27,7 @@ wait = { get = "/api/v1/board", timeout = "60s", until = [{ pointer = "/cards", 
 [[step]]
 method = "GET"
 path = "/api/v1/board"
-expect = [{ pointer = "/cards/*/project", equals = ["orbit", "orbit", "orbit", "orbit"] }]
+expect = [{ pointer = "/cards/*/project", equals = ["harbor", "harbor", "harbor", "harbor"] }]
 
 [[step]]
 method = "GET"

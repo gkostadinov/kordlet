@@ -70,12 +70,14 @@ impl Rig {
         let dir = tempfile::tempdir().expect("temporary directory");
         let mut controller = Map::new();
         controller.insert("auth".into(), json!({"rp_id": RP_ID, "origin": ORIGIN}));
-        let mut fixture = Fixture::default();
-        fixture.runtime = Runtime {
-            workdir: dir.path().to_path_buf(),
-            tokens: [("admin".to_string(), ADMIN.to_string())].into_iter().collect(),
-            controller,
-            ..Runtime::default()
+        let fixture = Fixture {
+            runtime: Runtime {
+                workdir: dir.path().to_path_buf(),
+                tokens: [("admin".to_string(), ADMIN.to_string())].into_iter().collect(),
+                controller,
+                ..Runtime::default()
+            },
+            ..Fixture::default()
         };
         let mut sut = PythonSut::new(&kordlet_testkit::pyfunc::repo_root());
         sut.start(&fixture).expect("the oracle starts");
@@ -88,7 +90,9 @@ impl Rig {
         request.headers.push(("Host".into(), HOST.into()));
         request.headers.push(("Origin".into(), ORIGIN.into()));
         if who == Who::Owner {
-            request.headers.push(("Authorization".into(), format!("Bearer {ADMIN}")));
+            request
+                .headers
+                .push(("Authorization".into(), format!("Bearer {ADMIN}")));
         }
         let response = self.sut.http(&request).expect("the oracle answers");
         let doc = response.json().unwrap_or(Value::String(response.body_text));
@@ -106,7 +110,10 @@ impl Rig {
         assert_eq!(status, 200, "{options}");
         (
             options["challenge_id"].as_str().expect("challenge id").to_string(),
-            options["publicKey"]["challenge"].as_str().expect("challenge").to_string(),
+            options["publicKey"]["challenge"]
+                .as_str()
+                .expect("challenge")
+                .to_string(),
         )
     }
 
@@ -132,7 +139,10 @@ impl Rig {
         assert_eq!(status, 200, "{options}");
         (
             options["challenge_id"].as_str().expect("challenge id").to_string(),
-            options["publicKey"]["challenge"].as_str().expect("challenge").to_string(),
+            options["publicKey"]["challenge"]
+                .as_str()
+                .expect("challenge")
+                .to_string(),
         )
     }
 
@@ -192,7 +202,10 @@ fn every_algorithm_registers_and_signs_in() {
         let enrolled = rig.enroll(key, &ceremony(), &format!("Passkey {}", key.alg().name()));
         assert_eq!(enrolled["ok"], true, "{:?}", key.alg());
         assert_eq!(enrolled["authenticated"], true);
-        assert!(enrolled.get("session_token").is_none(), "the session token travels in a cookie only");
+        assert!(
+            enrolled.get("session_token").is_none(),
+            "the session token travels in a cookie only"
+        );
         assert_eq!(rig.status()["passkeys_registered"], n + 1);
     }
     for key in keys.iter_mut() {
@@ -214,7 +227,11 @@ fn every_algorithm_registers_and_signs_in() {
         Some(3),
         "three credentials stay registered"
     );
-    assert_eq!(devices["sessions"].as_array().map(Vec::len), Some(6), "one session per ceremony");
+    assert_eq!(
+        devices["sessions"].as_array().map(Vec::len),
+        Some(6),
+        "one session per ceremony"
+    );
     for p in devices["passkeys"].as_array().expect("passkeys") {
         assert!(p.get("public_key").is_none(), "key material is not listed: {p}");
     }
@@ -234,7 +251,10 @@ fn registration_and_login_options_pin_the_shape_clients_rely_on() {
     assert_eq!(public["rp"]["id"], RP_ID);
     assert!(public["rp"]["name"].is_string());
     assert_eq!(public["user"]["name"], "administrator");
-    assert!(b64(public["challenge"].as_str().expect("challenge")).len() >= 32, "an unguessable challenge");
+    assert!(
+        b64(public["challenge"].as_str().expect("challenge")).len() >= 32,
+        "an unguessable challenge"
+    );
     assert_eq!(public["timeout"], 120_000);
     assert_eq!(public["authenticatorSelection"]["residentKey"], "required");
     assert_eq!(public["authenticatorSelection"]["userVerification"], "required");
@@ -253,16 +273,29 @@ fn registration_and_login_options_pin_the_shape_clients_rely_on() {
         options["challenge_id"].as_str().expect("id").to_string(),
         public["challenge"].as_str().expect("challenge").to_string(),
     );
-    assert_eq!(rig.complete_registration(&id, key.registration(&challenge, &ceremony())).0, 200);
+    assert_eq!(
+        rig.complete_registration(&id, key.registration(&challenge, &ceremony()))
+            .0,
+        200
+    );
 
-    let (_, second) = rig.call(Who::Owner, "POST", "/api/v1/auth/register/begin", Some(json!({"name": "Phone"})));
+    let (_, second) = rig.call(
+        Who::Owner,
+        "POST",
+        "/api/v1/auth/register/begin",
+        Some(json!({"name": "Phone"})),
+    );
     let excluded: Vec<&str> = second["publicKey"]["excludeCredentials"]
         .as_array()
         .expect("excluded")
         .iter()
         .filter_map(|c| c["id"].as_str())
         .collect();
-    assert_eq!(excluded, [key.credential_id_b64()], "a second key cannot repeat an enrolled credential");
+    assert_eq!(
+        excluded,
+        [key.credential_id_b64()],
+        "a second key cannot repeat an enrolled credential"
+    );
 
     let (status, login) = rig.call(Who::Nobody, "POST", "/api/v1/auth/login/begin", Some(json!({})));
     assert_eq!(status, 200);
@@ -291,10 +324,22 @@ fn the_sign_counter_may_stay_at_zero_but_never_go_back() {
     assert_eq!(rig.login(&mut key, &synced).0, 200, "0 after 0 is accepted");
     // A counter that starts counting is accepted and must then keep rising.
     assert_eq!(rig.login(&mut key, &ceremony().counter(Counter::Fixed(5))).0, 200);
-    assert_eq!(rig.login(&mut key, &ceremony().counter(Counter::Fixed(5))).0, 400, "a repeated counter is a replay");
-    assert_eq!(rig.login(&mut key, &ceremony().counter(Counter::Fixed(3))).0, 400, "a lower non-zero counter");
+    assert_eq!(
+        rig.login(&mut key, &ceremony().counter(Counter::Fixed(5))).0,
+        400,
+        "a repeated counter is a replay"
+    );
+    assert_eq!(
+        rig.login(&mut key, &ceremony().counter(Counter::Fixed(3))).0,
+        400,
+        "a lower non-zero counter"
+    );
     assert_eq!(rig.login(&mut key, &synced).0, 400, "a counter that fell back to 0");
-    assert_eq!(rig.login(&mut key, &ceremony().counter(Counter::Fixed(6))).0, 200, "the key still works");
+    assert_eq!(
+        rig.login(&mut key, &ceremony().counter(Counter::Fixed(6))).0,
+        200,
+        "the key still works"
+    );
     let (_, body) = rig.call(Who::Owner, "GET", "/api/v1/auth/devices", None);
     assert_eq!(body["passkeys"].as_array().map(Vec::len), Some(1));
 }
@@ -319,7 +364,11 @@ fn user_verification_and_presence_are_required_on_both_ceremonies() {
     ] {
         assert_eq!(rig.login(&mut key, &refused).0, 400);
     }
-    assert_eq!(rig.login(&mut key, &ceremony()).0, 200, "a refused assertion leaves the passkey usable");
+    assert_eq!(
+        rig.login(&mut key, &ceremony()).0,
+        200,
+        "a refused assertion leaves the passkey usable"
+    );
 }
 
 #[test]
@@ -330,11 +379,27 @@ fn a_damaged_signature_a_foreign_origin_or_site_and_odd_client_data_fail_closed(
         rig.enroll(&mut key, &ceremony(), "Owner");
         for (label, refused, replay) in [
             ("damaged signature", ceremony().tampered(), true),
-            ("foreign origin", ceremony().origin("https://attacker.example.net"), true),
-            ("origin with another scheme", ceremony().origin("http://app.example.com"), false),
-            ("another site's authenticator data", ceremony().scoped_to("attacker.example.net"), false),
+            (
+                "foreign origin",
+                ceremony().origin("https://attacker.example.net"),
+                true,
+            ),
+            (
+                "origin with another scheme",
+                ceremony().origin("http://app.example.com"),
+                false,
+            ),
+            (
+                "another site's authenticator data",
+                ceremony().scoped_to("attacker.example.net"),
+                false,
+            ),
             ("cross-origin ceremony", ceremony().cross_origin(), false),
-            ("registration client data type", ceremony().client_data_type("webauthn.create"), false),
+            (
+                "registration client data type",
+                ceremony().client_data_type("webauthn.create"),
+                false,
+            ),
         ] {
             let (id, challenge) = rig.begin_login();
             let assertion = key.assertion(&challenge, &refused);
@@ -348,7 +413,11 @@ fn a_damaged_signature_a_foreign_origin_or_site_and_odd_client_data_fail_closed(
                 );
             }
         }
-        assert_eq!(rig.login(&mut key, &ceremony()).0, 200, "{alg:?}: the owner can still sign in");
+        assert_eq!(
+            rig.login(&mut key, &ceremony()).0,
+            200,
+            "{alg:?}: the owner can still sign in"
+        );
     }
 }
 
@@ -360,7 +429,10 @@ fn registration_refuses_a_foreign_origin_a_foreign_site_and_a_repeated_credentia
         ("foreign origin", ceremony().origin("https://attacker.example.net")),
         ("foreign site", ceremony().scoped_to("attacker.example.net")),
         ("cross-origin", ceremony().cross_origin()),
-        ("assertion client data type", ceremony().client_data_type("webauthn.get")),
+        (
+            "assertion client data type",
+            ceremony().client_data_type("webauthn.get"),
+        ),
     ] {
         let (id, challenge) = rig.begin_registration("Refused");
         let (status, body) = rig.complete_registration(&id, key.registration(&challenge, &refused));
@@ -377,11 +449,21 @@ fn registration_refuses_a_foreign_origin_a_foreign_site_and_a_repeated_credentia
 #[test]
 fn registration_and_the_device_list_belong_to_the_owner() {
     let mut rig = rig!();
-    let (status, body) = rig.call(Who::Nobody, "POST", "/api/v1/auth/register/begin", Some(json!({"name": "Denied"})));
+    let (status, body) = rig.call(
+        Who::Nobody,
+        "POST",
+        "/api/v1/auth/register/begin",
+        Some(json!({"name": "Denied"})),
+    );
     assert_eq!(status, 403, "{body}");
     let (status, _) = rig.call(Who::Nobody, "GET", "/api/v1/auth/devices", None);
     assert_eq!(status, 403);
-    let (status, _) = rig.call(Who::Owner, "POST", "/api/v1/auth/register/begin", Some(json!({"name": ""})));
+    let (status, _) = rig.call(
+        Who::Owner,
+        "POST",
+        "/api/v1/auth/register/begin",
+        Some(json!({"name": ""})),
+    );
     assert_eq!(status, 400, "a passkey needs a name");
     let (status, _) = rig.call(
         Who::Owner,
@@ -428,9 +510,18 @@ fn a_challenge_is_single_use_expires_and_belongs_to_one_ceremony() {
     assert_eq!(status, 400, "a login challenge is not a registration challenge");
     let (reg_id, reg_challenge) = rig.begin_registration("Other");
     let assertion = key.assertion(&reg_challenge, &ceremony());
-    assert_eq!(rig.complete_login(&reg_id, assertion).0, 400, "a registration challenge is not a login challenge");
+    assert_eq!(
+        rig.complete_login(&reg_id, assertion).0,
+        400,
+        "a registration challenge is not a login challenge"
+    );
     // Unknown, malformed and missing challenge ids.
-    for id in [json!("unknown-challenge-id-0123456789012345678901234567890"), json!("short"), json!(5), Value::Null] {
+    for id in [
+        json!("unknown-challenge-id-0123456789012345678901234567890"),
+        json!("short"),
+        json!(5),
+        Value::Null,
+    ] {
         let (status, _) = rig.call(
             Who::Nobody,
             "POST",
@@ -453,8 +544,16 @@ fn the_user_handle_must_be_the_owner_and_the_credential_must_be_enrolled() {
         "an assertion for another user handle"
     );
     let mut stranger = SoftPasskey::new(Alg::Es256, "stranger");
-    assert_eq!(rig.login(&mut stranger, &ceremony()).0, 400, "a credential nobody enrolled");
-    assert_eq!(rig.login(&mut key, &ceremony()).0, 200, "no user handle at all is acceptable");
+    assert_eq!(
+        rig.login(&mut stranger, &ceremony()).0,
+        400,
+        "a credential nobody enrolled"
+    );
+    assert_eq!(
+        rig.login(&mut key, &ceremony()).0,
+        200,
+        "no user handle at all is acceptable"
+    );
 }
 
 #[test]
@@ -466,7 +565,10 @@ fn sessions_last_thirty_days_and_end_with_their_passkey() {
     let devices = rig.devices();
     let sessions = devices["sessions"].as_array().expect("sessions");
     assert_eq!(sessions.len(), 2, "enrollment and login each opened one");
-    assert!(sessions.iter().all(|s| s["current"] == false), "no cookie was presented");
+    assert!(
+        sessions.iter().all(|s| s["current"] == false),
+        "no cookie was presented"
+    );
     let id = sessions[0]["id"].as_str().expect("session id").to_string();
     // One session can be ended on its own.
     let (status, body) = rig.call(Who::Owner, "DELETE", &format!("/api/v1/auth/sessions/{id}"), None);
@@ -474,9 +576,17 @@ fn sessions_last_thirty_days_and_end_with_their_passkey() {
     assert_eq!(rig.devices()["sessions"].as_array().map(Vec::len), Some(1));
     // The rest expire after 30 days.
     rig.sut.advance_clock(Duration::from_secs(29 * 86_400)).expect("clock");
-    assert_eq!(rig.devices()["sessions"].as_array().map(Vec::len), Some(1), "still valid on day 29");
+    assert_eq!(
+        rig.devices()["sessions"].as_array().map(Vec::len),
+        Some(1),
+        "still valid on day 29"
+    );
     rig.sut.advance_clock(Duration::from_secs(2 * 86_400)).expect("clock");
-    assert_eq!(rig.devices()["sessions"].as_array().map(Vec::len), Some(0), "expired after day 30");
+    assert_eq!(
+        rig.devices()["sessions"].as_array().map(Vec::len),
+        Some(0),
+        "expired after day 30"
+    );
     // Revoking the passkey ends the sessions it opened and the ability to sign in.
     assert_eq!(rig.login(&mut key, &ceremony()).0, 200);
     assert_eq!(rig.devices()["sessions"].as_array().map(Vec::len), Some(1));
@@ -500,7 +610,10 @@ fn authentication_attempts_are_limited_per_address_and_action() {
     let mut rig = rig!();
     for attempt in 1..=12 {
         let (status, _) = rig.call(Who::Nobody, "POST", "/api/v1/auth/login/begin", Some(json!({})));
-        assert_eq!(status, 400, "attempt {attempt} fails on the missing passkey, not on the limit");
+        assert_eq!(
+            status, 400,
+            "attempt {attempt} fails on the missing passkey, not on the limit"
+        );
     }
     let (status, body) = rig.call(Who::Nobody, "POST", "/api/v1/auth/login/begin", Some(json!({})));
     assert_eq!(status, 429, "{body}");
