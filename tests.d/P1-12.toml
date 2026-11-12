@@ -2,6 +2,6 @@
 package = "P1-12"
 
 [added]
-kordlet-domain = 5
+kordlet-domain = 6
 kordlet-kit = 2
 kordlet-sim = 10

@@ -15,7 +15,7 @@ use kordlet_domain::entities::message;
 use kordlet_domain::prompts::{PromptKey, PromptVars, Prompts, Rendered};
 use kordlet_domain::view::MemView;
 use kordlet_domain::{Actor, Command, Ctx, Rejection, Reply, Submission, View};
-use kordlet_types::{Entropy, Flags, TsUs};
+use kordlet_types::{Entropy, Envelope, Flags, TsUs};
 use serde_json::{Map, Value, json};
 
 const BASE: &str = "1111111111111111111111111111111111111111";
@@ -83,6 +83,8 @@ struct Driver {
     config: Config,
     now: TsUs,
     entropy: Counter,
+    /// Submissions `react` asked for after commits; parity mode asks for none (the clock drives every pass).
+    reacted: usize,
 }
 
 impl Driver {
@@ -94,11 +96,36 @@ impl Driver {
             config: Config::from_v1(&json!({"projects": {"demo": project}})),
             now: TsUs::from_secs(1_800_000_000),
             entropy: Counter(3),
+            reacted: 0,
         }
     }
 
     fn commit(&mut self, decision: Decision) -> Reply {
         self.view.apply_events(&decision.events);
+        let applied: Vec<Envelope> = decision
+            .events
+            .iter()
+            .enumerate()
+            .map(|(i, e)| Envelope {
+                seq: i as i64 + 1,
+                v1_cursor: None,
+                id: format!("e{i}"),
+                ts: self.now,
+                stream: e.stream.clone(),
+                stream_rev: 0,
+                kind: e.event.kind_name().to_string(),
+                ver: 1,
+                actor: e.actor.clone(),
+                cause: e.cause.clone(),
+                corr: e.corr.clone(),
+                epoch: 0,
+                payload: e.event.payload(),
+                payload_sha256: [0; 32],
+                prev_hash: [0; 32],
+                hash: [0; 32],
+            })
+            .collect();
+        self.reacted += kordlet_domain::react(&self.view, &applied, self.now, &Flags::none(), &self.config).len();
         for op in decision.leases {
             match op {
                 LeaseOp::Put(lease) => {
@@ -272,6 +299,14 @@ fn completed_parent() -> (Driver, String) {
     assert_eq!(d.drain(), ["plan", "implement", "test", "review"]);
     assert_eq!(d.run_doc(&run_id)["status"], json!("completed"));
     (d, run_id)
+}
+
+/// Parity mode: `react` submits nothing after any commit of a whole run, so v1's clock thread duties all come from
+/// the clock's `System::Tick` every 2 s (`swarmhub/server.py:768-781`), which `drain` submits.
+#[test]
+fn parity_mode_react_submits_nothing_over_a_whole_run() {
+    let (d, _) = completed_parent();
+    assert_eq!(d.reacted, 0);
 }
 
 #[test]
