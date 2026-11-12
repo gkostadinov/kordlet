@@ -3449,7 +3449,11 @@ mod tests {
             json!("blocked"),
             "a merge that already ran is not requeued"
         );
-        assert_eq!(world.step("job-c-merge")["ci_paused_queued"], json!(true), "and is left as stored");
+        assert_eq!(
+            world.step("job-c-merge")["ci_paused_queued"],
+            json!(true),
+            "and is left as stored"
+        );
         assert_eq!(world.state("run-root").get("paused_run_id"), None);
         assert_eq!(world.run("run-root")["ci_recovery"]["status"], json!("queued"));
     }
@@ -3595,5 +3599,60 @@ mod tests {
             json!({"result": {"data": {"git": {"base_commit": C, "head": E}}}}),
         );
         assert!(verified_source(&world.view, &world.config, &root, 0).is_err());
+    }
+
+    #[test]
+    fn a_repair_keeps_the_originals_hard_prerequisite_ancestry() {
+        let mut world = World::new();
+        let ancestor = "7777777777777777777777777777777777777777";
+        world.patch("run", "run-root", json!({"required_ancestor_commits": [ancestor]}));
+        with_failure(&mut world, ci_failure(NOW_S));
+        fail(&mut world);
+        let child_id = world.state("run-root")["active_run_id"].as_str().unwrap().to_string();
+        assert_eq!(world.run(&child_id)["required_ancestor_commits"], json!([ancestor]));
+    }
+
+    #[test]
+    fn a_merge_observed_after_the_owner_opts_out_still_records_the_actual_done_without_new_work() {
+        let mut world = World::new();
+        merged_child(&mut world, "run-c", None);
+        world.setting(
+            "ci_recovery:run-root",
+            json!({"attempts": 1, "first_failure_at": NOW_S, "entries": [{"run_id": "run-c"}], "active_run_id": "run-c"}),
+        );
+        world.patch("card", "card-root", json!({"ci_autofix": false}));
+        let steps_before: usize = ["run-root", "run-c"].iter().map(|r| world.steps(r).len()).sum();
+        tick_world(&mut world);
+        let root = world.run("run-root");
+        assert_eq!(root["status"], json!("completed"));
+        assert_eq!(root["completion"]["via_run_id"], json!("run-c"));
+        let steps_after: usize = ["run-root", "run-c"].iter().map(|r| world.steps(r).len()).sum();
+        assert_eq!(steps_before, steps_after, "no new work is queued");
+    }
+
+    #[test]
+    fn a_dependent_task_resolves_the_delegated_source_only_through_the_durable_receipt() {
+        let mut world = World::new();
+        merged_child(&mut world, "run-c", None);
+        world.setting(
+            "ci_recovery:run-root",
+            json!({"attempts": 1, "first_failure_at": NOW_S, "entries": [{"run_id": "run-c"}], "active_run_id": "run-c"}),
+        );
+        let root = world.run("run-root");
+        assert_eq!(resolve_delegate(&world.view, &world.config, &root).unwrap(), None);
+        tick_world(&mut world);
+        let root = world.run("run-root");
+        let child = resolve_delegate(&world.view, &world.config, &root)
+            .unwrap()
+            .expect("delegated");
+        assert_eq!(child["id"], json!("run-c"));
+        let mut forged = root.clone();
+        forged["completion"]["reason"] = json!("owner_said_so");
+        assert!(resolve_delegate(&world.view, &world.config, &forged).is_err());
+        let mut moved = root.clone();
+        moved["completion"]["head"] = json!(A);
+        assert!(resolve_delegate(&world.view, &world.config, &moved).is_err());
+        world.setting("ci_recovery:run-root", json!({"completed_run_id": "run-other"}));
+        assert!(resolve_delegate(&world.view, &world.config, &root).is_err());
     }
 }
