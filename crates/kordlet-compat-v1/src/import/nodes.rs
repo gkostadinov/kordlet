@@ -12,8 +12,9 @@
 //!   harness's own permission checks becomes an enrollment, stored in the journal setting [`BYPASS_KEY`] and
 //!   reported.
 //! * `worker.registered` events (72.5% of v1's event bytes) are counted into hourly liveness buckets (setting
-//!   [`LIVENESS_KEY`]) and their raw rows are stored as one gzip JSON-lines blob per import in the content-addressed
-//!   store (setting [`REGISTERED_BLOBS_KEY`]). Nothing is discarded.
+//!   [`LIVENESS_KEY`]) and their raw rows are stored as gzip JSON-lines blobs in the content-addressed store
+//!   (setting [`REGISTERED_BLOBS_KEY`]): one per import, and in the tailer one per [`REGISTERED_ROWS_PER_BLOB`]
+//!   registrations (the range not yet stored is the setting [`REGISTERED_PENDING_KEY`]). Nothing is discarded.
 
 use std::io::Write;
 
@@ -45,6 +46,10 @@ pub const NODES: Typed = Typed {
 pub const LIVENESS_KEY: &str = "v1.import.liveness";
 /// The setting with the compressed raw `worker.registered` rows: `[{sha256, rows, from_id, through_id}]`.
 pub const REGISTERED_BLOBS_KEY: &str = "v1.import.worker_registered_blobs";
+/// The setting with the `worker.registered` rows copied but not yet in a blob: a [`Pending`].
+pub const REGISTERED_PENDING_KEY: &str = "v1.import.worker_registered_pending";
+/// How many registrations the tailer collects before it stores them as a blob.
+pub const REGISTERED_ROWS_PER_BLOB: u64 = 10_000;
 
 /// The setting with the bypass enrollments of the last import or sweep: a list of [`BypassEnrollment`].
 pub const BYPASS_KEY: &str = "v1.import.bypass_enrollments";
@@ -162,20 +167,27 @@ pub fn sync_bypass(
     Ok(out)
 }
 
-/// Liveness buckets and raw rows of `worker.registered` events, collected while events are copied.
+/// The `worker.registered` rows copied but not yet in a blob: the first and last v1 id and how many there are.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    pub from_id: Option<i64>,
+    pub through_id: i64,
+    pub rows: u64,
+}
+
+/// Liveness buckets of `worker.registered` events, and the range of their raw rows not yet stored as a blob,
+/// collected while events are copied. The raw rows are never held in memory between passes: a flush re-reads the
+/// pending id range from the v1 database (v1 never deletes events), so a tail pass that sees one registration writes
+/// two small settings of a fixed size and no blob.
 #[derive(Debug, Default)]
 pub struct Liveness {
     buckets: Map<String, Value>,
+    pending: Pending,
     changed: bool,
-    lines: Vec<u8>,
-    rows: u64,
-    from_id: Option<i64>,
-    through_id: i64,
-    blobs: Vec<Value>,
 }
 
 impl Liveness {
-    /// The buckets and blob list stored so far.
+    /// The buckets and pending range stored so far.
     pub fn load(journal: &Journal) -> Result<Self, ImportError> {
         let read = journal.readers();
         Ok(Liveness {
@@ -183,12 +195,17 @@ impl Liveness {
                 .setting(LIVENESS_KEY)?
                 .and_then(|v| v.as_object().cloned())
                 .unwrap_or_default(),
-            blobs: read
-                .setting(REGISTERED_BLOBS_KEY)?
-                .and_then(|v| v.as_array().cloned())
+            pending: read
+                .setting(REGISTERED_PENDING_KEY)?
+                .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default(),
-            ..Liveness::default()
+            changed: false,
         })
+    }
+
+    /// The registrations copied and not yet stored in a blob.
+    pub fn pending(&self) -> &Pending {
+        &self.pending
     }
 
     /// Counts one event row if it is a `worker.registered`.
@@ -197,11 +214,10 @@ impl Liveness {
             return;
         }
         let id = row.key.get(0).and_then(Value::as_i64).unwrap_or(0);
-        self.from_id.get_or_insert(id);
-        self.through_id = id;
-        self.rows += 1;
-        self.lines.extend_from_slice(&canonical_json(&hash_form(row)));
-        self.lines.push(b'\n');
+        self.pending.from_id.get_or_insert(id);
+        self.pending.through_id = id;
+        self.pending.rows += 1;
+        self.changed = true;
         let worker = row
             .columns
             .get("data")
@@ -218,44 +234,89 @@ impl Liveness {
             let count = per.get(&hour.to_string()).and_then(Value::as_u64).unwrap_or(0) + 1;
             per.insert(hour.to_string(), json!(count));
         }
-        self.changed = true;
     }
 
-    /// The bucket setting, when it changed since the last call.
+    /// The bucket and pending-range settings, when they changed since the last call. They commit with the event
+    /// cursor, so a crash never loses or double-counts a registration.
     pub fn bucket_ops(&mut self) -> Vec<Op> {
         if !std::mem::take(&mut self.changed) {
             return Vec::new();
         }
-        vec![Op::Setting {
-            key: LIVENESS_KEY.to_string(),
-            value: Value::Object(self.buckets.clone()),
-        }]
+        vec![
+            Op::Setting {
+                key: LIVENESS_KEY.to_string(),
+                value: Value::Object(self.buckets.clone()),
+            },
+            Op::Setting {
+                key: REGISTERED_PENDING_KEY.to_string(),
+                value: serde_json::to_value(&self.pending).unwrap_or(Value::Null),
+            },
+        ]
     }
 
-    /// Stores the raw rows seen as one blob (gzip, no timestamp in the header, so the bytes are deterministic).
-    pub fn blob_ops(&mut self, journal: &Journal) -> Result<Vec<Op>, ImportError> {
-        if self.rows == 0 {
+    /// Stores the pending raw rows as one blob (gzip, no timestamp in the header, so the bytes are deterministic)
+    /// once at least `min_rows` are pending; the import flushes with 1, the tailer with
+    /// [`REGISTERED_ROWS_PER_BLOB`], so the blob list grows by one entry per that many registrations.
+    pub fn flush(
+        &mut self,
+        conn: &rusqlite::Connection,
+        events: &crate::manifest::TableInfo,
+        journal: &Journal,
+        min_rows: u64,
+    ) -> Result<Vec<Op>, ImportError> {
+        let Some(from_id) = self.pending.from_id else {
             return Ok(Vec::new());
+        };
+        if self.pending.rows == 0 || self.pending.rows < min_rows.max(1) {
+            return Ok(Vec::new());
+        }
+        let through_id = self.pending.through_id;
+        let mut lines = Vec::new();
+        let mut rows = 0u64;
+        let mut after = from_id.saturating_sub(1);
+        'read: loop {
+            let batch = crate::manifest::read_rows(conn, events, after, 500)?;
+            let Some((last, _)) = batch.last() else { break };
+            after = *last;
+            for (id, row) in &batch {
+                if *id > through_id {
+                    break 'read;
+                }
+                if row.text("kind") == Some("worker.registered") {
+                    lines.extend_from_slice(&canonical_json(&hash_form(row)));
+                    lines.push(b'\n');
+                    rows += 1;
+                }
+            }
         }
         let mut gz = flate2::GzBuilder::new()
             .mtime(0)
             .write(Vec::new(), flate2::Compression::default());
-        gz.write_all(&self.lines)?;
+        gz.write_all(&lines)?;
         let bytes = gz.finish()?;
         let digest = journal.cas().put(&bytes)?;
-        self.blobs.push(json!({
+        let mut blobs = journal
+            .readers()
+            .setting(REGISTERED_BLOBS_KEY)?
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        blobs.push(json!({
             "sha256": digest.hex(),
-            "rows": self.rows,
-            "from_id": self.from_id,
-            "through_id": self.through_id,
+            "rows": rows,
+            "from_id": from_id,
+            "through_id": through_id,
         }));
-        self.rows = 0;
-        self.lines.clear();
-        self.from_id = None;
-        Ok(vec![Op::Setting {
-            key: REGISTERED_BLOBS_KEY.to_string(),
-            value: Value::Array(self.blobs.clone()),
-        }])
+        self.pending = Pending::default();
+        Ok(vec![
+            Op::Setting {
+                key: REGISTERED_BLOBS_KEY.to_string(),
+                value: Value::Array(blobs),
+            },
+            Op::Setting {
+                key: REGISTERED_PENDING_KEY.to_string(),
+                value: serde_json::to_value(&self.pending).unwrap_or(Value::Null),
+            },
+        ])
     }
 }
 
@@ -384,14 +445,22 @@ mod tests {
             });
         }
         let ops = l.bucket_ops();
-        let [Op::Setting { value, .. }] = &ops[..] else {
-            panic!("one setting")
+        let [Op::Setting { value, .. }, Op::Setting { key, .. }] = &ops[..] else {
+            panic!("the buckets and the pending range")
         };
+        assert_eq!(key, REGISTERED_PENDING_KEY);
         assert_eq!(
             value,
             &json!({"worker-1": {"1767225600000000": 2, "1767229200000000": 1}})
         );
         assert!(l.bucket_ops().is_empty());
-        assert_eq!(l.rows, 3);
+        assert_eq!(
+            l.pending(),
+            &Pending {
+                from_id: Some(1),
+                through_id: 3,
+                rows: 3
+            }
+        );
     }
 }

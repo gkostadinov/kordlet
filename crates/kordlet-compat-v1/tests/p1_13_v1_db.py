@@ -5,7 +5,8 @@ Usage (prints one JSON line describing what it built):
     p1_13_v1_db.py build <data_dir> [--secret TEXT] [--no-running]
     p1_13_v1_db.py old <data_dir>            the shape an older v1 release wrote: no module tables, older columns
     p1_13_v1_db.py mutate <data_dir>         what the Python controller does next: a job finishes, a transcript
-                                             entry is added, a setting changes without an event
+                                             entry is added, the owner pauses (a setting and an event that does not
+                                             name it), and a setting changes without an event
     p1_13_v1_db.py archive <data_dir> <out>  a swarmhub.backup.v1 archive written by v1's own backup()
 
 The tables are created by the v1 modules that own them (Controller, BoardManager, BrainstormManager, HubIntake,
@@ -270,7 +271,13 @@ def mutate(data_dir):
         job.update(status="succeeded", completed_at=now(), result={"ok": True, "summary": "Done"})
         s.put("jobs", job)
         s.event("job.succeeded", {"job_id": job["id"]}, job["run_id"])
+    with s.transaction():
+        # Controller.control: the setting and an event that does not name it (swarmhub/controller.py:2538-2539).
         s.set_setting("paused", True)
+        s.event("controller.paused", {})
+    with s.transaction():
+        # Management.save_accounts writes the setting without an event (swarmhub/management.py:211).
+        s.set_setting("accounts:worker-1", {"codex": {"observed_at": 1.5}})
     s.upsert_transcript(job["id"], job["run_id"], [{"id": "e9", "kind": "result", "status": "done", "text": "Done"}])
     s.close()
     return {"job": job["id"]}

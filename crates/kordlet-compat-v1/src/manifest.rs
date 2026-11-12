@@ -1109,6 +1109,26 @@ pub fn sync_table(
     Ok(out)
 }
 
+/// The settings rows a v1 event kind implies without naming them: v1 writes the setting and an event whose data
+/// does not say which row changed (`controller.py` `control`, `execution_settings.py` `update_defaults` and
+/// `update_node`, `projects.py`). A `node.*` event also re-reads `execution_defaults`, which tells the tailer to
+/// recompute the bypass enrollments.
+pub fn settings_of_kind(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "controller.paused" | "controller.resumed" => &["paused"],
+        "execution.defaults_updated" | "node.execution_updated" => &["execution_defaults"],
+        "project.catalog_imported" => &[
+            "managed_projects",
+            "project_catalog",
+            "project_catalog_sources",
+            "project_history_bindings",
+        ],
+        "project.created" | "project.updated" => &["managed_projects", "project_history_bindings"],
+        "project.archived" | "project.restored" => &["archived_projects"],
+        _ => &[],
+    }
+}
+
 /// Rows of the tables a set of v1 events names, re-read from the live database: `(table, column, value)`.
 pub fn named_rows(events: &[V1Row]) -> BTreeSet<(&'static str, &'static str, String)> {
     let mut out = BTreeSet::new();
@@ -1118,10 +1138,19 @@ pub fn named_rows(events: &[V1Row]) -> BTreeSet<(&'static str, &'static str, Str
             out.insert(("jobs", "run_id", run.to_string()));
             out.insert(("messages", "run_id", run.to_string()));
         }
+        let kind = e.text("kind").unwrap_or_default();
+        for key in settings_of_kind(kind) {
+            out.insert(("settings", "key", (*key).to_string()));
+        }
         let Some(Value::Object(data)) = e.columns.get("data") else {
             continue;
         };
         let text = |k: &str| data.get(k).and_then(Value::as_str).map(str::to_string);
+        if kind.starts_with("project.")
+            && let Some(project) = text("project_id")
+        {
+            out.insert(("settings", "key", format!("github:{project}")));
+        }
         if let Some(v) = text("job_id") {
             out.insert(("jobs", "id", v));
         }

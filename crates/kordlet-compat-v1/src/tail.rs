@@ -5,8 +5,9 @@
 //! 1. pauses, without opening the database, while the live WAL is above a size limit, so the sidecar never holds back
 //!    a checkpoint of the live WAL on a nearly full disk;
 //! 2. copies the v1 events after the stored cursor (`events.id`);
-//! 3. re-reads only the rows those events name (their run, the run's jobs and messages, and any job, card, worker,
-//!    node, draft or message their data names) and the transcript entries above the stored sequence;
+//! 3. re-reads only the rows those events name (their run, the run's jobs and messages, any job, card, worker,
+//!    node, draft or message their data names, and the settings rows their kind implies, such as `paused` after
+//!    `controller.paused`) and the transcript entries above the stored sequence;
 //! 4. every 15 minutes, re-reads every table, to catch rows that changed without an event (settings receipts,
 //!    `last_seen`, `lease_until`, deletions in the sign-in tables).
 //!
@@ -47,6 +48,8 @@ pub struct TailOpts {
     pub force_sweep: bool,
     /// The token vault; by default the journal's.
     pub vault: Option<PathBuf>,
+    /// How many `worker.registered` rows are collected before they are stored as one blob.
+    pub registered_rows_per_blob: u64,
 }
 
 impl Default for TailOpts {
@@ -60,6 +63,7 @@ impl Default for TailOpts {
             now: TsUs(0),
             force_sweep: false,
             vault: None,
+            registered_rows_per_blob: crate::import::nodes::REGISTERED_ROWS_PER_BLOB,
         }
     }
 }
@@ -72,6 +76,7 @@ impl std::fmt::Debug for TailOpts {
             .field("read_bound", &self.read_bound)
             .field("sweep_every", &self.sweep_every)
             .field("now", &self.now)
+            .field("registered_rows_per_blob", &self.registered_rows_per_blob)
             .finish_non_exhaustive()
     }
 }
@@ -195,7 +200,7 @@ pub fn tail(v1_db: &Path, journal: &Journal, cursor: TailCursor, opts: &TailOpts
             }
             copier.copy(journal, rows)?;
         }
-        let synced = copier.finish(journal)?;
+        let synced = copier.finish(journal, &conn, events, opts.registered_rows_per_blob)?;
         report.events = synced.v1_events;
         report.appended += synced.appended;
         report.secret_hits = synced.secret_hits;
@@ -213,6 +218,11 @@ pub fn tail(v1_db: &Path, journal: &Journal, cursor: TailCursor, opts: &TailOpts
         &mut reads,
         &mut report.rows_reread,
     )?;
+
+    if named.contains(&("settings", "key", "execution_defaults".to_string())) {
+        // The node permission defaults or a node's own profile changed: the enrollments follow in this pass.
+        crate::import::nodes::sync_bypass(&conn, &infos, journal, opts.now)?;
+    }
 
     if let Some(transcript) = find(&infos, "transcript") {
         let synced = crate::import::transcript::sync(&conn, transcript, journal, &opts.pragmas, 0, usize::MAX)?;

@@ -11,7 +11,7 @@
 //! every later event; it is reported in `cursor_mismatches` and needs a v1-visible generic event or a cursor
 //! override on append before the flip.
 //!
-//! `worker.registered` rows are counted into liveness buckets and kept in a compressed blob, and, unlike the plan's
+//! `worker.registered` rows are counted into liveness buckets and kept in compressed blobs (`import::nodes`), and, unlike the plan's
 //! "not journaled", also journaled as v1 events: skipping them would leave gaps in `v1_cursor` that the journal
 //! cannot represent. `created_at` is re-rendered from the event time the way Python's
 //! `datetime.isoformat()` writes it; a value that does not round-trip that way is kept in the setting
@@ -529,9 +529,16 @@ impl EventCopier {
         Ok(())
     }
 
-    /// Stores the raw `worker.registered` rows this copier saw as one compressed blob, and returns the totals.
-    pub fn finish(mut self, journal: &Journal) -> Result<EventSync, ImportError> {
-        let ops = self.liveness.blob_ops(journal)?;
+    /// Stores the pending raw `worker.registered` rows as one compressed blob once at least `min_rows` are pending
+    /// (re-read from `events` on `conn`), and returns the totals.
+    pub fn finish(
+        mut self,
+        journal: &Journal,
+        conn: &Connection,
+        events: &TableInfo,
+        min_rows: u64,
+    ) -> Result<EventSync, ImportError> {
+        let ops = self.liveness.flush(conn, events, journal, min_rows)?;
         self.out.appended += apply_ops(journal, ops, self.last_ts)?.appended;
         Ok(self.out)
     }
@@ -552,7 +559,7 @@ pub fn sync_events(
         }
         copier.copy(journal, rows)?;
     }
-    copier.finish(journal)
+    copier.finish(journal, conn, info, 1)
 }
 
 /// The v1 `events` rows the journal holds, rebuilt in hash form: `(key, form)`.
