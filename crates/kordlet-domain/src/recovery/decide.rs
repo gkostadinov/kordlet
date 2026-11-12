@@ -617,7 +617,15 @@ pub fn decide_step(
     policy: &Value,
 ) -> Result<RecoveryDecision, PyError> {
     let now = serde_json::Number::from_f64(now.0 as f64 / 1_000_000.0).map_or(Value::Null, Value::Number);
-    decide_recovery(&run.to_v1(), &step.to_v1(), &now, history, candidates, checkpoints, policy)
+    decide_recovery(
+        &run.to_v1(),
+        &step.to_v1(),
+        &now,
+        history,
+        candidates,
+        checkpoints,
+        policy,
+    )
 }
 
 /// The source head of a failed step: its `source_head`, else its result's Git head (v1 `_source_head`).
@@ -1270,13 +1278,19 @@ mod tests {
         // The typed entry point reads the documents and the controller time as v1 does.
         let run = crate::entities::run::Run::from_v1(&fx.run).unwrap();
         let step = crate::entities::step::Step::from_v1(&fx.job).unwrap();
-        let typed = decide_step(&run, &step, kordlet_types::TsUs(1_010_000_000), &[], &fx.fleet, &[], &Value::Null).unwrap();
+        let typed = decide_step(
+            &run,
+            &step,
+            kordlet_types::TsUs(1_010_000_000),
+            &[],
+            &fx.fleet,
+            &[],
+            &Value::Null,
+        )
+        .unwrap();
         assert_eq!(typed.at, PyNum::Float(1010.0));
         assert_eq!(typed.reason, "verified_exact_checkpoint_required");
-        assert_eq!(
-            super::super::classify::classify_step(&step).unwrap().category,
-            "code"
-        );
+        assert_eq!(super::super::classify::classify_step(&step).unwrap().category, "code");
         assert_eq!(RecoveryAction::parse("failover"), Some(RecoveryAction::Failover));
         assert!(RecoveryAction::Replan.is_applied() && !RecoveryAction::Wait.is_applied());
     }
