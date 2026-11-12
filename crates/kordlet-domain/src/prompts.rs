@@ -1,22 +1,157 @@
 //! The prompt seam: the domain builds the variables, the kit renders the text.
+//!
+//! A kit template only substitutes `{{name}}` placeholders. Everything v1's prompt builders compute (budgets,
+//! clipping, conditional sections, joined lists) is computed by the domain package that owns the prompt and arrives
+//! here as finished text in one typed variable struct per key. The kit checks that a template's placeholders are
+//! exactly [`PromptKey::fields`].
 
-/// The prompts the domain asks the kit to render.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PromptKey {
-    PlanBrief,
-    ImplementTask,
-    RepairPrefix,
-    ReviewBrief,
-    EvidenceAnswer,
-    BrainstormRound,
-    CombineParallel,
-    DestinationUpdate,
-    CiRepair,
+macro_rules! prompt_vars {
+    ($( $(#[$meta:meta])* $key:ident => $name:literal, $vars:ident { $( $(#[$fmeta:meta])* $field:ident ),* $(,)? } )*) => {
+        /// The prompts the domain asks the kit to render.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum PromptKey {
+            $( $(#[$meta])* $key, )*
+        }
+
+        impl PromptKey {
+            /// Every key.
+            pub const ALL: &'static [PromptKey] = &[$( PromptKey::$key ),*];
+
+            /// The template's file stem under `prompts/<workflow>/`.
+            pub fn name(self) -> &'static str {
+                match self {
+                    $( PromptKey::$key => $name, )*
+                }
+            }
+
+            /// The placeholders the template may and must use.
+            pub fn fields(self) -> &'static [&'static str] {
+                match self {
+                    $( PromptKey::$key => &[$( stringify!($field) ),*], )*
+                }
+            }
+        }
+
+        $(
+            $(#[$meta])*
+            #[derive(Debug, Clone, Default, PartialEq, Eq)]
+            pub struct $vars {
+                $( $(#[$fmeta])* pub $field: String, )*
+            }
+        )*
+
+        /// The variables of one prompt: one typed struct per key.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum PromptVars {
+            $( $key($vars), )*
+        }
+
+        impl PromptVars {
+            /// The key these variables are for.
+            pub fn key(&self) -> PromptKey {
+                match self {
+                    $( PromptVars::$key(_) => PromptKey::$key, )*
+                }
+            }
+
+            /// Every placeholder with its value, in declaration order.
+            pub fn fields(&self) -> Vec<(&'static str, &str)> {
+                match self {
+                    $( PromptVars::$key(vars) => vec![$( (stringify!($field), vars.$field.as_str()) ),*], )*
+                }
+            }
+
+            /// The value of one placeholder.
+            pub fn get(&self, name: &str) -> Option<&str> {
+                self.fields().into_iter().find(|(field, _)| *field == name).map(|(_, value)| value)
+            }
+        }
+    };
 }
 
-/// The variables of one prompt. One typed struct per key arrives with the owning package.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct PromptVars;
+prompt_vars! {
+    /// The planner brief of `submit` (`controller.py:278-291`, `single_step` wording 132-154).
+    PlanBrief => "plan", PlanBriefVars {
+        /// The project's allowed harnesses, joined with ", ".
+        allowed_harnesses,
+        /// The parallel-steps or single-step paragraph, chosen by `parallel_steps`.
+        task_shape,
+        /// The human request.
+        idea,
+        /// The project's authorized scope.
+        authorization,
+    }
+    /// One implementation step's prompt: the plan task's own text.
+    ImplementTask => "implement", ImplementTaskVars {
+        /// The task prompt the plan produced.
+        task,
+    }
+    /// The repair prefix of an implement-task repair (`controller.py:1867-1875`).
+    RepairPrefix => "repair", RepairPrefixVars {
+        /// The human request.
+        idea,
+        /// The original DAG task's prompt.
+        original_task,
+    }
+    /// The review brief (`_review_brief`, `controller.py:1551-1571`, and the review prompt at 1522-1533).
+    ReviewBrief => "review", ReviewBriefVars {
+        /// The blocking standard (the kit's `review/rubric.md`).
+        standard,
+        /// The destination-update addition, or empty.
+        destination_update,
+        /// The earlier rounds' section (each clipped to 1,500 characters, newest first within 6,000), or empty.
+        repair_rounds,
+        /// The human request.
+        idea,
+    }
+    /// A follow-up answer from recorded evidence (`controller.py:2555-2645`, `question_evidence.py:191-250`).
+    EvidenceAnswer => "answer", EvidenceAnswerVars {
+        /// The owner's question.
+        question,
+        /// The run's context section.
+        context,
+        /// The packed, bounded facts.
+        facts,
+    }
+    /// One brainstorm round (`swarmhub/brainstorm.py`).
+    BrainstormRound => "brainstorm", BrainstormRoundVars {
+        /// The idea being shaped.
+        idea,
+        /// The conversation so far.
+        conversation,
+        /// The round's instructions (first round, answers received or format retry).
+        instructions,
+    }
+    /// Combine parallel changes (`controller.py:1957-1974`).
+    CombineParallel => "combine", CombineParallelVars {
+        /// The human request, clipped to 12,000 characters.
+        idea,
+        /// The steps being combined, clipped to 12,000 characters.
+        steps,
+        /// The recorded failure, clipped to 2,000 characters.
+        failure,
+    }
+    /// Bring a verified change up to date with a moved destination (`swarmhub/ci_recovery.py:349-495`).
+    DestinationUpdate => "destination-update", DestinationUpdateVars {
+        /// The human request.
+        idea,
+        /// The destination branch.
+        target_branch,
+        /// The destination head the update starts from.
+        destination_head,
+        /// What moved and what to keep.
+        details,
+    }
+    /// Repair a failed CI run of a published change (`swarmhub/ci_recovery.py:155-288`).
+    CiRepair => "ci-repair", CiRepairVars {
+        /// The human request.
+        idea,
+        /// The failing checks.
+        checks,
+        /// The recorded failure evidence.
+        failure,
+    }
+}
 
 /// A rendered prompt and the hash of the kit that rendered it.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,4 +168,28 @@ pub trait Prompts {
     fn data(&self, path: &str) -> Option<&str>;
     /// Sorted paths under a prefix, for example every `templates/` file.
     fn data_paths(&self, prefix: &str) -> Vec<&str>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_key_has_a_name_fields_and_a_vars_struct() {
+        assert_eq!(PromptKey::ALL.len(), 9);
+        let vars = PromptVars::ReviewBrief(ReviewBriefVars {
+            idea: "Add a page".into(),
+            ..Default::default()
+        });
+        assert_eq!(vars.key(), PromptKey::ReviewBrief);
+        assert_eq!(vars.get("idea"), Some("Add a page"));
+        assert_eq!(vars.get("nope"), None);
+        let names: Vec<_> = vars.fields().into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, PromptKey::ReviewBrief.fields());
+        let mut stems: Vec<_> = PromptKey::ALL.iter().map(|k| k.name()).collect();
+        stems.sort_unstable();
+        stems.dedup();
+        assert_eq!(stems.len(), 9);
+        assert!(PromptKey::ALL.iter().all(|k| !k.fields().is_empty()));
+    }
 }

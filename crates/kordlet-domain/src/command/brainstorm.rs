@@ -1,10 +1,39 @@
-//! Command family `brainstorm`. Not built yet.
+//! Command family `brainstorm`: brainstorm drafts (`swarmhub/brainstorm.py`, routes at `server.py:423-486`).
 
+use serde_json::{Map, Value};
+
+use crate::command::run::ActionContext;
 use crate::engine::{Ctx, Decision, Rejection};
 
-/// Commands of the `brainstorm` family.
+/// Commands of the `brainstorm` family. `context` is the route's `context()` (`server.py:429-432`).
 #[derive(Debug, Clone, PartialEq)]
-pub struct Cmd;
+pub enum Cmd {
+    /// `POST /api/v1/brainstorms`.
+    Create {
+        body: Map<String, Value>,
+        context: ActionContext,
+    },
+    /// `POST /api/v1/brainstorms/<id>`.
+    Update { draft_id: String, body: Map<String, Value> },
+    /// `POST /api/v1/brainstorms/<id>/messages`.
+    Message { draft_id: String, body: Map<String, Value> },
+    /// `POST /api/v1/brainstorms/<id>/commit` (owner only).
+    Commit {
+        draft_id: String,
+        body: Map<String, Value>,
+        context: ActionContext,
+    },
+    /// `POST /api/v1/brainstorms/<id>/retry` (owner only).
+    Retry {
+        draft_id: String,
+        body: Map<String, Value>,
+        context: ActionContext,
+    },
+    /// `POST /api/v1/brainstorms/<id>/delete` (owner only).
+    Delete { draft_id: String, context: ActionContext },
+    /// `POST /api/v1/brainstorms/<id>/restore` (owner only).
+    Restore { draft_id: String, context: ActionContext },
+}
 
 /// Replies of the `brainstorm` family.
 #[derive(Debug, Clone, PartialEq)]
@@ -12,6 +41,22 @@ pub enum Reply {}
 
 /// Registration point: decides one command of this family.
 pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection> {
-    let _ = (ctx, cmd);
-    Err(Rejection::BadRequest("not built".to_string()))
+    use crate::brainstorm as b;
+    match cmd {
+        Cmd::Create { body, context } => b::create(ctx, &body, &context),
+        Cmd::Update { draft_id, body } => b::update(ctx, &draft_id, &body),
+        Cmd::Message { draft_id, body } => b::message(ctx, &draft_id, &body),
+        Cmd::Commit {
+            draft_id,
+            body,
+            context,
+        } => b::commit(ctx, &draft_id, &body, &context),
+        Cmd::Retry {
+            draft_id,
+            body,
+            context,
+        } => b::retry(ctx, &draft_id, &body, &context),
+        Cmd::Delete { draft_id, context } => b::delete(ctx, &draft_id, &context),
+        Cmd::Restore { draft_id, context } => b::restore(ctx, &draft_id, &context),
+    }
 }
