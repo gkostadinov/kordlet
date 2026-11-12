@@ -1,0 +1,134 @@
+name = "a-restart-keeps-the-answers-the-plan-and-the-queued-retry"
+area = "brainstorm"
+description = """
+A restart between a failed round and its retry loses nothing: the answers, the revision and the plan are as they
+were, the draft still cannot be committed, and the retry is claimed afterwards and produces the next revision."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm_recovery.py::test_restart_preserves_retry_deadline_answers_revision_and_prompt"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+max_attempts = 3
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[fixture.workers]]
+id = "worker-two"
+projects = ["demo"]
+harnesses = ["claude"]
+machine = "peer"
+
+[[fixture.workers]]
+id = "codex-only"
+projects = ["demo"]
+harnesses = ["codex"]
+machine = "other"
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft", brain_harness = "claude" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Structured response", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "Plan is ready", questions = [{ id = "audience", prompt = "Who is it for?", type = "single_choice", required = true, options = [{ id = "team", label = "Team" }, { id = "public", label = "Public" }] }], plan = { summary = "Two dependent feature cards", tasks = [{ id = "first", title = "First feature", prompt = "Implement the first feature", depends_on = [], acceptance_criteria = ["The first behavior works"] }, { id = "second", title = "Second feature", prompt = "Extend the first feature", depends_on = ["first"] }] } } }, session_id = "session-round" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev = "/revision" }
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/messages"
+body = { answers = { audience = "team" }, revision = "${rev}", idempotency_key = "answer" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [{ pointer = "/answers", equals = { audience = "team" } }]
+save = { rev2 = "/revision" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "brainstorm" },
+  { pointer = "/job/prompt", contains = "team" },
+]
+save = { job = "/job/id", token = "/job/lease_token", prompt2 = "/job/prompt" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Temporary provider connection failure", error = "network", data = { failure = { category = "network", reason = "transport_unavailable" } } } }
+
+[[step]]
+restart_controller = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/revision", equals = "${rev2}" },
+  { pointer = "/answers", equals = { audience = "team" } },
+  { pointer = "/plan/summary", equals = "Two dependent feature cards" },
+]
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/commit"
+body = { revision = "${rev2}", idempotency_key = "must-not-commit" }
+status = 409
+
+[[step]]
+advance_clock = "20s"
+
+[[step]]
+as = "worker:worker-two"
+path = "/api/v1/workers/worker-two/heartbeat"
+body = {}
+
+[[step]]
+as = "worker:worker-two"
+path = "/api/v1/workers/worker-two/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "brainstorm" },
+  { pointer = "/job/prompt", equals = "${prompt2}" },
+]
+save = { job2 = "/job/id", token2 = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker-two"
+path = "/api/v1/workers/worker-two/complete"
+body = { job_id = "${job2}", lease_token = "${token2}", result = { ok = true, summary = "Structured response", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "Plan is ready", questions = [{ id = "audience", prompt = "Who is it for?", type = "single_choice", required = true, options = [{ id = "team", label = "Team" }, { id = "public", label = "Public" }] }], plan = { summary = "Two dependent feature cards", tasks = [{ id = "first", title = "First feature", prompt = "Implement the first feature", depends_on = [], acceptance_criteria = ["The first behavior works"] }, { id = "second", title = "Second feature", prompt = "Extend the first feature", depends_on = ["first"] }] } } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/answers", equals = { audience = "team" } },
+  { pointer = "/status", equals = "ready" },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/cards", equals = [] }]

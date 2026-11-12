@@ -1,0 +1,81 @@
+name = "a-commit-is-atomic-idempotent-and-survives-a-restart"
+area = "brainstorm"
+description = """
+Committing a plan creates all its cards or none, and no job. The same commit replays to the same answer, also after a
+restart, the board then holds exactly the two cards, and a second commit under another key is a 409."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm.py::test_atomic_commit_and_idempotency_survive_restart_without_creating_jobs"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Structured response", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "Plan is ready", questions = [], plan = { summary = "Two dependent feature cards", tasks = [{ id = "first", title = "First feature", prompt = "Implement the first feature", depends_on = [], acceptance_criteria = ["The first behavior works"] }, { id = "second", title = "Second feature", prompt = "Extend the first feature", depends_on = ["first"] }] } } }, session_id = "session-round" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev = "/revision" }
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/commit"
+body = { revision = "${rev}", idempotency_key = "commit" }
+expect = [{ pointer = "/created_cards", len = 2 }]
+save = { card = "/created_cards/0/id" }
+
+[[step]]
+restart_controller = true
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/commit"
+body = { revision = "${rev}", idempotency_key = "commit" }
+expect = [
+  { pointer = "/created_cards", len = 2 },
+  { pointer = "/created_cards/0/id", equals = "${card}" },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/cards", len = 2 }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/queue", equals = { queued = 0, running = 0, blocked = 0 } }]
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/commit"
+body = { revision = "${rev}", idempotency_key = "another" }
+status = 409
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/cards", len = 2 }]

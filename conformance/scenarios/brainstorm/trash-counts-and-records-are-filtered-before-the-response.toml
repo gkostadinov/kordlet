@@ -1,0 +1,108 @@
+name = "trash-counts-and-records-are-filtered-before-the-response"
+area = "brainstorm"
+description = """
+A brain sees only the deleted cards of its own projects and a total that counts only those, a brain with no project
+sees none, nobody but the owner can delete or restore, and a worker sees no trash at all."""
+guarantees = [8, 15]
+covers = ["tests/test_brainstorm_api_security.py::test_trash_counts_and_records_are_filtered_before_the_response"]
+
+[fixture.projects.allowed]
+allowed_harnesses = ["codex"]
+test_commands = [["python3", "-m", "unittest"]]
+authorization = "Local conformance fixture only"
+
+[fixture.projects.private]
+allowed_harnesses = ["codex"]
+test_commands = [["python3", "-m", "unittest"]]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "fixture-worker"
+projects = ["allowed", "private"]
+harnesses = ["codex"]
+machine = "fixture"
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:read", "runs:create", "runs:message", "cards:merge", "runs:deploy", "nodes:manage", "usage:read"]
+projects = ["allowed"]
+
+[[fixture.brains]]
+name = "empty"
+scopes = ["runs:read", "runs:create", "runs:message", "cards:merge", "runs:deploy", "nodes:manage", "usage:read"]
+projects = []
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "allowed", description = "Retained allowed", autopilot = false, start_immediately = false }
+save = { allowed = "/id" }
+
+[[step]]
+path = "/api/v1/cards/${allowed}/delete"
+body = { idempotency_key = "delete-allowed" }
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "private", description = "Retained private", autopilot = false, start_immediately = false }
+save = { private = "/id" }
+
+[[step]]
+path = "/api/v1/cards/${private}/delete"
+body = { idempotency_key = "delete-private" }
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/trash"
+expect = [
+  { pointer = "/total", equals = 1 },
+  { pointer = "/cards/*/id", equals = ["${allowed}"] },
+  { pointer = "/cards/0/can_restore", equals = false },
+]
+
+[[step]]
+as = "brain:empty"
+method = "GET"
+path = "/api/v1/trash"
+expect = [{ pointer = "", equals = { cards = [], total = 0 } }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/trash?project=private"
+status = 403
+
+[[step]]
+as = "worker:fixture-worker"
+method = "GET"
+path = "/api/v1/trash"
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/cards/${allowed}/delete"
+body = { idempotency_key = "deletebrain" }
+status = 403
+
+[[step]]
+as = "worker:fixture-worker"
+path = "/api/v1/cards/${allowed}/delete"
+body = { idempotency_key = "deleteworker" }
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/cards/${allowed}/restore"
+body = { idempotency_key = "restorebrain" }
+status = 403
+
+[[step]]
+as = "worker:fixture-worker"
+path = "/api/v1/cards/${allowed}/restore"
+body = { idempotency_key = "restoreworker" }
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/trash"
+expect = [{ pointer = "/total", equals = 2 }]

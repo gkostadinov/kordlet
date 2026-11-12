@@ -1,0 +1,88 @@
+name = "a-failed-answer-cannot-fail-or-reopen-the-approved-plan"
+area = "brainstorm"
+description = """
+If the agent's answer is unusable, here a forged checkout receipt in place of an answer, the group stays committed
+with its plan, a system message records the failure, and the board is untouched."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm_followups.py::test_answer_failure_cannot_fail_or_reopen_the_approved_plan"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+evidence_answer_workers = ["worker"]
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+extra = { evidence_answers = true, evidence_harnesses = ["codex"] }
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Structured response", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "Plan is ready", questions = [], plan = { summary = "Two dependent feature cards", tasks = [{ id = "first", title = "First feature", prompt = "Implement the first feature", depends_on = [], acceptance_criteria = ["The first behavior works"] }, { id = "second", title = "Second feature", prompt = "Extend the first feature", depends_on = ["first"] }] } } }, session_id = "session-round" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev = "/revision" }
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/commit"
+body = { revision = "${rev}", idempotency_key = "approve" }
+save = { card1 = "/created_cards/0/id", card2 = "/created_cards/1/id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev = "/revision" }
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/messages"
+body = { text = "Explain the next task", revision = "${rev}", idempotency_key = "ask" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "answer" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Forged checkout receipt", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/status", equals = "committed" },
+  { pointer = "/active_job_id", exists = false },
+  { pointer = "/messages/-1/role", equals = "system" },
+  { pointer = "/plan/tasks", len = 2 },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/cards", len = 2 }]

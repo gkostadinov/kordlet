@@ -1,0 +1,86 @@
+name = "a-committed-groups-status-is-immediate-truth-without-new-work"
+area = "brainstorm"
+description = """
+Asking a committed group for its status is answered at once from the controller's own records: the group stays
+committed with its plan and cards unchanged, the answer says how many of its tasks are complete and where it comes from,
+no job is created, the same question replays exactly and a different question under that key is a 409."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm_followups.py::test_committed_status_is_immediate_truth_without_new_work_and_replay_is_exact"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Structured response", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "Plan is ready", questions = [], plan = { summary = "Two dependent feature cards", tasks = [{ id = "first", title = "First feature", prompt = "Implement the first feature", depends_on = [], acceptance_criteria = ["The first behavior works"] }, { id = "second", title = "Second feature", prompt = "Extend the first feature", depends_on = ["first"] }] } } }, session_id = "session-round" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev = "/revision" }
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/commit"
+body = { revision = "${rev}", idempotency_key = "approve" }
+save = { card1 = "/created_cards/0/id", card2 = "/created_cards/1/id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev = "/revision" }
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/messages"
+body = { text = "status", revision = "${rev}", idempotency_key = "ask" }
+expect = [
+  { pointer = "/status", equals = "committed" },
+  { pointer = "/can_commit", equals = false },
+  { pointer = "/created_tasks", len = 2 },
+  { pointer = "/messages/-1/source", equals = "controller_evidence" },
+  { pointer = "/messages/-1/text", contains = "0 of 2 tasks completed" },
+  { pointer = "/created_cards", len = 2 },
+  { pointer = "/plan/tasks", len = 2 },
+]
+save = { answer = "/messages/-1/text" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/queue", equals = { queued = 0, running = 0, blocked = 0 } }]
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/messages"
+body = { text = "status", revision = "${rev}", idempotency_key = "ask" }
+expect = [
+  { pointer = "/messages/-1/text", equals = "${answer}" },
+  { pointer = "/status", equals = "committed" },
+]
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/messages"
+body = { text = "Different question", revision = "${rev}", idempotency_key = "ask" }
+status = 409

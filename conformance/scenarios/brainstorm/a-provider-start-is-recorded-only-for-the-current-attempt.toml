@@ -1,0 +1,59 @@
+name = "a-provider-start-is-recorded-only-for-the-current-attempt"
+area = "brainstorm"
+description = """
+The draft shows when the provider really started only after the worker reported a session, and a new attempt starts
+without one again."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm_response.py::test_real_session_event_metadata_only_current_attempt"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+max_attempts = 3
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft", brain_harness = "claude" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [{ pointer = "/active_job/provider_started_at", exists = false }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/events"
+body = { job_id = "${job}", lease_token = "${token}", kind = "session.started", data = { session_id = "real-session", harness = "claude" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [{ pointer = "/active_job/provider_started_at", exists = true }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Invalid format", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [{ pointer = "/active_job/provider_started_at", exists = false }]

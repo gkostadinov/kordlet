@@ -1,0 +1,99 @@
+name = "a-prose-answer-is-retried-once-with-the-original-request"
+area = "brainstorm"
+description = """
+When the lead wraps its plan in prose, the round is retried once with the original request and none of the prose; the
+failed attempt keeps the lead's real session and usage as evidence. A second malformed answer blocks the draft with a
+system message, offers the owner a retry, and creates nothing."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm_response.py::test_prose_format_failure_retries_once_with_original_source_and_typed_evidence"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+max_attempts = 3
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft", brain_harness = "claude" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "brainstorm" },
+  { pointer = "/job/harness", equals = "claude" },
+]
+save = { job = "/job/id", token = "/job/lease_token", prompt1 = "/job/prompt" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "I didn't change anything. Here is the requested plan.\n```json\n{\"summary\": \"Plan is ready\", \"questions\": [], \"plan\": {\"summary\": \"Two dependent feature cards\", \"tasks\": [{\"id\": \"first\", \"title\": \"First feature\", \"prompt\": \"Implement the first feature\", \"depends_on\": [], \"acceptance_criteria\": [\"The first behavior works\"]}, {\"id\": \"second\", \"title\": \"Second feature\", \"prompt\": \"Extend the first feature\", \"depends_on\": [\"first\"]}]}}\n```", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } }, session_id = "actual-provider-session", usage = { input_tokens = 123 } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/status", equals = "thinking" },
+  { pointer = "/active_job_id", equals = "${job}" },
+]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+advance_clock = "20s"
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/heartbeat"
+body = {}
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "brainstorm" },
+  { pointer = "/job/prompt", starts_with = "${prompt1}" },
+  { pointer = "/job/prompt", not_contains = "I didn't change" },
+  { pointer = "/job/attempt", equals = 2 },
+]
+save = { job2 = "/job/id", token2 = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job2}", lease_token = "${token2}", result = { ok = true, summary = "Still not JSON", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/status", equals = "blocked" },
+  { pointer = "/retry/available", equals = true },
+  { pointer = "/messages/-1/role", equals = "system" },
+  { pointer = "/messages/-1/source", equals = "controller" },
+  { pointer = "/revision", equals = 1 },
+  { pointer = "/can_commit", equals = false },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/cards", equals = [] }]

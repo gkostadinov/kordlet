@@ -1,0 +1,78 @@
+name = "an-unknown-field-or-a-changed-head-is-never-format-retried"
+area = "brainstorm"
+description = """
+An answer with a field the schema does not know fails the round for good, and a round whose read-only checkout moved
+blocks the draft without offering a retry. Neither is mistaken for a formatting slip."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm_response.py::test_invalid_schema_and_readonly_integrity_never_format_retry"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+max_attempts = 3
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft", brain_harness = "claude" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Unknown field", "questions": [], "plan": {}, "command": "forbidden"}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [{ pointer = "/status", equals = "blocked" }]
+save = { brain_run = "/brain_run_id", rev = "/revision" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${brain_run}"
+expect = [
+  { pointer = "/jobs", len = 1 },
+  { pointer = "/jobs/0/status", equals = "failed" },
+]
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/retry"
+body = { revision = "${rev}", idempotency_key = "retry" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Plan is ready", "questions": [], "plan": {"summary": "Two dependent feature cards", "tasks": [{"id": "first", "title": "First feature", "prompt": "Implement the first feature", "depends_on": [], "acceptance_criteria": ["The first behavior works"]}, {"id": "second", "title": "Second feature", "prompt": "Extend the first feature", "depends_on": ["first"]}]}}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/status", equals = "blocked" },
+  { pointer = "/retry/available", equals = false },
+  { pointer = "/active_job_id", exists = false },
+]

@@ -1,0 +1,127 @@
+name = "a-network-failure-retries-the-same-round-on-another-host-after-a-backoff"
+area = "brainstorm"
+description = """
+When the selected lead's provider connection drops, the same round, with the same prompt and the same agent, is
+queued again; no other agent or machine may take it before the backoff has passed, an agent of the wrong kind never
+may, and the machine that does gets a new lease. The draft does not change until a round succeeds."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm_recovery.py::test_second_host_uses_same_harness_backoff_and_same_unchanged_round"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+max_attempts = 3
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[fixture.workers]]
+id = "worker-two"
+projects = ["demo"]
+harnesses = ["claude"]
+machine = "peer"
+
+[[fixture.workers]]
+id = "codex-only"
+projects = ["demo"]
+harnesses = ["codex"]
+machine = "other"
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft", brain_harness = "claude", autopilot = true }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "brainstorm" },
+  { pointer = "/job/harness", equals = "claude" },
+]
+save = { job = "/job/id", token = "/job/lease_token", prompt1 = "/job/prompt" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Temporary provider connection failure", error = "network", data = { failure = { category = "network", reason = "transport_unavailable" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/status", equals = "thinking" },
+  { pointer = "/revision", equals = 0 },
+  { pointer = "/active_job_id", equals = "${job}" },
+]
+
+[[step]]
+as = "worker:worker-two"
+path = "/api/v1/workers/worker-two/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+as = "worker:codex-only"
+path = "/api/v1/workers/codex-only/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+advance_clock = "20s"
+
+[[step]]
+as = "worker:worker-two"
+path = "/api/v1/workers/worker-two/heartbeat"
+body = {}
+
+[[step]]
+as = "worker:codex-only"
+path = "/api/v1/workers/codex-only/heartbeat"
+body = {}
+
+[[step]]
+as = "worker:codex-only"
+path = "/api/v1/workers/codex-only/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+as = "worker:worker-two"
+path = "/api/v1/workers/worker-two/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "brainstorm" },
+  { pointer = "/job/id", equals = "${job}" },
+  { pointer = "/job/attempt", equals = 2 },
+  { pointer = "/job/harness", equals = "claude" },
+  { pointer = "/job/lease_token", not_equals = "${token}" },
+  { pointer = "/job/prompt", equals = "${prompt1}" },
+]
+save = { job2 = "/job/id", token2 = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker-two"
+path = "/api/v1/workers/worker-two/complete"
+body = { job_id = "${job2}", lease_token = "${token2}", result = { ok = true, summary = "One selected brain produced a plan", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "Plan is ready", questions = [], plan = { summary = "Two dependent feature cards", tasks = [{ id = "first", title = "First feature", prompt = "Implement the first feature", depends_on = [], acceptance_criteria = ["The first behavior works"] }, { id = "second", title = "Second feature", prompt = "Extend the first feature", depends_on = ["first"] }] } } }, session_id = "provider-session-2" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/status", equals = "ready" },
+  { pointer = "/revision", equals = 1 },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/cards", equals = [] }]

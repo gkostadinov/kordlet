@@ -1,0 +1,37 @@
+name = "a-queued-round-expires-without-any-available-worker"
+area = "brainstorm"
+description = """
+A planning round that no worker takes within its bounded wait is blocked, says that the wait ran out, and holds no
+job: the owner is told instead of being left waiting."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm_recovery.py::test_first_queue_and_retry_queue_expire_without_any_available_worker"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+max_attempts = 3
+authorization = "Local conformance fixture only"
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft", brain_harness = "claude" }
+save = { draft = "/id" }
+
+[[step]]
+advance_clock = "16m"
+
+[[step]]
+tick = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/status", equals = "blocked" },
+  { pointer = "/active_job_id", exists = false },
+  { pointer = "/messages/-1/text", contains = "bounded wait" },
+]

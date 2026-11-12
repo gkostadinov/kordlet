@@ -1,0 +1,61 @@
+name = "an-invalid-plan-fails-closed-without-another-attempt"
+area = "brainstorm"
+description = """
+A plan that is not a valid task graph, here a cycle, blocks the draft and cannot be committed. The round fails once,
+without a retry, and nothing is repaired or re-dispatched."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm.py::test_invalid_model_plan_fails_closed_without_receipt_rollback_or_code_repair"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Structured response", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "Bad cyclic plan", questions = [], plan = { summary = "Two dependent feature cards", tasks = [{ id = "first", title = "First feature", prompt = "Implement the first feature", depends_on = ["second"], acceptance_criteria = ["The first behavior works"] }, { id = "second", title = "Second feature", prompt = "Extend the first feature", depends_on = ["first"] }] } } }, session_id = "session-round" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/status", equals = "blocked" },
+  { pointer = "/can_commit", equals = false },
+]
+save = { brain_run = "/brain_run_id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${brain_run}"
+expect = [
+  { pointer = "/jobs", len = 1 },
+  { pointer = "/jobs/0/status", equals = "failed" },
+]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]

@@ -1,0 +1,157 @@
+name = "prose-around-the-answer-or-a-damaged-fence-is-a-format-failure-not-a-plan"
+area = "brainstorm"
+description = """
+An answer with prose in front of the fence or after the object, an unterminated fence, an object with a repeated key
+or a bare list is not a plan: the round is retried instead of taking part of it, and the draft gets no plan."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm_response.py::test_only_exact_object_or_fence_is_accepted"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+max_attempts = 3
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[step]]
+id = "d0"
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Keep the actual human feature and answers", brain_harness = "claude", idempotency_key = "rejected-0" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Here is the plan.\n```json\n{\"summary\": \"Plan is ready\", \"questions\": [], \"plan\": {\"summary\": \"Two dependent feature cards\", \"tasks\": [{\"id\": \"first\", \"title\": \"First feature\", \"prompt\": \"Implement the first feature\", \"depends_on\": [], \"acceptance_criteria\": [\"The first behavior works\"]}, {\"id\": \"second\", \"title\": \"Second feature\", \"prompt\": \"Extend the first feature\", \"depends_on\": [\"first\"]}]}}\n```", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/status", equals = "thinking" },
+  { pointer = "/can_commit", equals = false },
+  { pointer = "/plan", exists = false },
+]
+
+[[step]]
+id = "d1"
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Keep the actual human feature and answers", brain_harness = "claude", idempotency_key = "rejected-1" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "{\"summary\": \"Plan is ready\", \"questions\": [], \"plan\": {\"summary\": \"Two dependent feature cards\", \"tasks\": [{\"id\": \"first\", \"title\": \"First feature\", \"prompt\": \"Implement the first feature\", \"depends_on\": [], \"acceptance_criteria\": [\"The first behavior works\"]}, {\"id\": \"second\", \"title\": \"Second feature\", \"prompt\": \"Extend the first feature\", \"depends_on\": [\"first\"]}]}}\nextra", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/status", equals = "thinking" },
+  { pointer = "/can_commit", equals = false },
+  { pointer = "/plan", exists = false },
+]
+
+[[step]]
+id = "d2"
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Keep the actual human feature and answers", brain_harness = "claude", idempotency_key = "rejected-2" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "```json\n{\"summary\": \"Plan is ready\", \"questions\": [], \"plan\": {\"summary\": \"Two dependent feature cards\", \"tasks\": [{\"id\": \"first\", \"title\": \"First feature\", \"prompt\": \"Implement the first feature\", \"depends_on\": [], \"acceptance_criteria\": [\"The first behavior works\"]}, {\"id\": \"second\", \"title\": \"Second feature\", \"prompt\": \"Extend the first feature\", \"depends_on\": [\"first\"]}]}}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/status", equals = "thinking" },
+  { pointer = "/can_commit", equals = false },
+  { pointer = "/plan", exists = false },
+]
+
+[[step]]
+id = "d3"
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Keep the actual human feature and answers", brain_harness = "claude", idempotency_key = "rejected-3" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary":"first","summary":"second"}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/status", equals = "thinking" },
+  { pointer = "/can_commit", equals = false },
+  { pointer = "/plan", exists = false },
+]
+
+[[step]]
+id = "d4"
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Keep the actual human feature and answers", brain_harness = "claude", idempotency_key = "rejected-4" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "[]", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/status", equals = "thinking" },
+  { pointer = "/can_commit", equals = false },
+  { pointer = "/plan", exists = false },
+]

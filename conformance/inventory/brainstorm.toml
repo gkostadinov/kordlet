@@ -1,0 +1,213 @@
+# Every test of the brainstorm test files. The controller side of a planning round, its commit, follow-ups, recovery and
+# response handling is played through HTTP with scripted workers. Tests of the worker's checkout and command line, which
+# run no controller, are listed with their reason.
+
+area = "brainstorm"
+
+[[test]]
+test = "tests/test_brainstorm.py::test_one_readonly_brain_and_no_work_until_explicit_owner_commit"
+scenarios = ["a-draft-creates-no-work-until-the-owner-commits"]
+
+[[test]]
+test = "tests/test_brainstorm.py::test_questions_answers_and_editable_plan_are_versioned_before_commit"
+scenarios = ["answers-and-plan-edits-are-versioned-before-commit"]
+
+[[test]]
+test = "tests/test_brainstorm.py::test_atomic_commit_and_idempotency_survive_restart_without_creating_jobs"
+scenarios = ["a-commit-is-atomic-idempotent-and-survives-a-restart"]
+
+[[test]]
+test = "tests/test_brainstorm.py::test_required_question_cannot_be_deleted_or_reinterpreted_by_main_brain"
+scenarios = ["a-required-question-survives-a-refinement-round"]
+
+[[test]]
+test = "tests/test_brainstorm.py::test_invalid_model_plan_fails_closed_without_receipt_rollback_or_code_repair"
+scenarios = ["an-invalid-plan-fails-closed-without-another-attempt"]
+
+[[test]]
+test = "tests/test_brainstorm.py::test_dependent_manual_and_auto_cards_cannot_start_ahead_of_prerequisites"
+scenarios = ["dependent-cards-cannot-start-ahead-of-their-prerequisites"]
+
+[[test]]
+test = "tests/test_brainstorm.py::test_settings_only_save_and_plan_schema_preserve_manual_defaults"
+scenarios = ["a-settings-only-save-keeps-the-draft-uncommittable-and-plans-are-schema-checked"]
+
+[[test]]
+test = "tests/test_brainstorm_api_security.py::test_ready_board_and_draft_capabilities_do_not_advertise_owner_commit_to_a_brain"
+scenarios = ["a-brain-never-sees-or-uses-the-owner-commit"]
+
+[[test]]
+test = "tests/test_brainstorm_api_security.py::test_owner_commit_creates_manual_cards_without_starting_a_second_run"
+scenarios = ["an-owner-commit-creates-manual-cards-and-starts-no-second-run"]
+
+[[test]]
+test = "tests/test_brainstorm_api_security.py::test_draft_settings_and_foreign_plans_cannot_be_written_with_all_brain_scopes"
+scenarios = ["a-brain-cannot-change-draft-settings-or-write-a-foreign-plan"]
+
+[[test]]
+test = "tests/test_brainstorm_api_security.py::test_direct_run_terminal_authority_is_derived_from_authenticated_identity"
+scenarios = ["direct-run-terminal-authority-follows-the-authenticated-identity"]
+
+[[test]]
+test = "tests/test_brainstorm_api_security.py::test_trash_counts_and_records_are_filtered_before_the_response"
+scenarios = ["trash-counts-and-records-are-filtered-before-the-response"]
+
+[[test]]
+test = "tests/test_brainstorm_dependencies.py::test_verified_bundle_is_copied_to_child_and_used_by_plan_and_every_implementation"
+dropped = "needs a real Git bundle uploaded as an artifact and a checkout built from it by the worker; run in the `worktrees` area"
+
+[[test]]
+test = "tests/test_brainstorm_dependencies.py::test_missing_or_tampered_prerequisite_proof_never_creates_dependent_run"
+dropped = "tampers with an artifact file in the controller's private store; run as a Rust integrity test in P1-06"
+
+[[test]]
+test = "tests/test_brainstorm_dependencies.py::test_publishing_dependency_uses_fresh_target_and_requires_actual_merged_ancestor"
+dropped = "needs a merged pull request, a remote and a worker checkout; run in the `publication` and `worktrees` areas"
+
+[[test]]
+test = "tests/test_brainstorm_followups.py::test_committed_status_is_immediate_truth_without_new_work_and_replay_is_exact"
+scenarios = ["a-committed-groups-status-is-immediate-truth-without-new-work"]
+
+[[test]]
+test = "tests/test_brainstorm_followups.py::test_plan_answers_and_commit_stay_immutable"
+scenarios = ["an-approved-plan-and-its-answers-stay-immutable"]
+
+[[test]]
+test = "tests/test_brainstorm_followups.py::test_unavailable_worker_answers_from_records_without_checkout_or_new_tasks"
+scenarios = ["a-question-about-a-committed-group-is-answered-from-records-without-a-checkout"]
+
+[[test]]
+test = "tests/test_brainstorm_followups.py::test_scoped_foreign_or_missing_card_never_enters_parent_context"
+dropped = "internal controller state or a patched clock inside the process, which a black-box scenario cannot set"
+
+[[test]]
+test = "tests/test_brainstorm_followups.py::test_deleted_child_stays_deleted_in_group_and_status_never_resurrects_it"
+scenarios = ["a-deleted-task-stays-deleted-in-its-group"]
+
+[[test]]
+test = "tests/test_brainstorm_followups.py::test_foreign_execution_binding_cannot_leak_other_project_results"
+dropped = "internal controller state or a patched clock inside the process, which a black-box scenario cannot set"
+
+[[test]]
+test = "tests/test_brainstorm_followups.py::test_parent_execution_identity_must_match_before_answer_dispatch"
+dropped = "internal controller state or a patched clock inside the process, which a black-box scenario cannot set"
+
+[[test]]
+test = "tests/test_brainstorm_followups.py::test_answer_failure_cannot_fail_or_reopen_the_approved_plan"
+scenarios = ["a-failed-answer-cannot-fail-or-reopen-the-approved-plan"]
+
+[[test]]
+test = "tests/test_brainstorm_followups.py::test_agent_answer_is_context_only_and_cannot_replace_approved_plan"
+scenarios = ["an-agent-answer-is-context-only-and-cannot-replace-the-approved-plan"]
+
+[[test]]
+test = "tests/test_brainstorm_recovery.py::test_second_host_uses_same_harness_backoff_and_same_unchanged_round"
+scenarios = ["a-network-failure-retries-the-same-round-on-another-host-after-a-backoff"]
+
+[[test]]
+test = "tests/test_brainstorm_recovery.py::test_repeated_identical_failures_on_new_leases_consume_attempts_and_stop"
+scenarios = ["repeated-identical-failures-use-up-the-attempts-and-stop"]
+
+[[test]]
+test = "tests/test_brainstorm_recovery.py::test_lease_expiry_fences_old_completion_and_retries_selected_brain"
+scenarios = ["an-expired-lease-is-fenced-and-the-round-is-retried-by-the-selected-lead"]
+
+[[test]]
+test = "tests/test_brainstorm_recovery.py::test_restart_preserves_retry_deadline_answers_revision_and_prompt"
+scenarios = ["a-restart-keeps-the-answers-the-plan-and-the-queued-retry"]
+
+[[test]]
+test = "tests/test_brainstorm_recovery.py::test_first_queue_and_retry_queue_expire_without_any_available_worker"
+scenarios = ["a-queued-retry-expires-the-same-way", "a-queued-round-expires-without-any-available-worker"]
+
+[[test]]
+test = "tests/test_brainstorm_recovery.py::test_disabled_recovery_schema_unknown_integrity_and_authority_do_not_retry"
+scenarios = ["failures-that-are-not-transient-are-never-retried", "recovery-can-be-switched-off-and-a-single-attempt-limit-is-honoured"]
+
+[[test]]
+test = "tests/test_brainstorm_recovery.py::test_disabling_queued_retry_or_cancelling_never_starts_new_work"
+scenarios = ["cancelling-a-run-with-a-queued-retry-starts-no-new-work"]
+
+[[test]]
+test = "tests/test_brainstorm_recovery.py::test_late_failure_for_old_revision_cannot_change_the_current_draft"
+dropped = "internal controller state or a patched clock inside the process, which a black-box scenario cannot set"
+
+[[test]]
+test = "tests/test_brainstorm_recovery.py::test_lost_retry_receipt_is_idempotent_after_restart_but_different_old_result_is_fenced"
+scenarios = ["a-lost-retry-receipt-replays-after-a-restart-and-a-different-late-result-is-fenced"]
+
+[[test]]
+test = "tests/test_brainstorm_recovery.py::test_legacy_queued_round_gets_original_creation_deadline_not_a_fresh_window"
+dropped = "internal controller state or a patched clock inside the process, which a black-box scenario cannot set"
+
+[[test]]
+test = "tests/test_brainstorm_recovery.py::test_deadline_crossed_between_dispatch_checks_does_not_grant_a_new_lease"
+dropped = "internal controller state or a patched clock inside the process, which a black-box scenario cannot set"
+
+[[test]]
+test = "tests/test_brainstorm_recovery.py::test_project_single_attempt_limit_remains_stricter_than_the_global_cap"
+scenarios = ["a-single-attempt-project-never-retries-a-planning-round", "recovery-can-be-switched-off-and-a-single-attempt-limit-is-honoured"]
+
+[[test]]
+test = "tests/test_brainstorm_response.py::test_only_exact_object_or_fence_is_accepted"
+scenarios = ["an-exact-object-or-a-whole-fence-is-a-planning-answer", "prose-around-the-answer-or-a-damaged-fence-is-a-format-failure-not-a-plan"]
+
+[[test]]
+test = "tests/test_brainstorm_response.py::test_prose_format_failure_retries_once_with_original_source_and_typed_evidence"
+scenarios = ["a-prose-answer-is-retried-once-with-the-original-request"]
+
+[[test]]
+test = "tests/test_brainstorm_response.py::test_invalid_schema_and_readonly_integrity_never_format_retry"
+scenarios = ["an-unknown-field-or-a-changed-head-is-never-format-retried"]
+
+[[test]]
+test = "tests/test_brainstorm_response.py::test_worker_cannot_forge_controller_format_retry_after_failed_or_foreign_evidence"
+scenarios = ["a-worker-cannot-forge-the-controllers-format-retry"]
+
+[[test]]
+test = "tests/test_brainstorm_response.py::test_owner_retry_after_deadline_and_cap_is_new_job_without_fake_human_message"
+scenarios = ["an-owner-retry-is-a-new-job-with-the-saved-prompt-and-adds-no-human-message"]
+
+[[test]]
+test = "tests/test_brainstorm_response.py::test_legacy_parse_error_retry_clones_saved_prompt_not_last_system_failure"
+scenarios = ["a-retry-after-an-old-parse-error-clones-the-saved-prompt"]
+
+[[test]]
+test = "tests/test_brainstorm_response.py::test_real_session_event_metadata_only_current_attempt"
+scenarios = ["a-provider-start-is-recorded-only-for-the-current-attempt"]
+
+[[test]]
+test = "tests/test_brainstorm_response.py::test_native_schema_full_object_over_24k_reaches_controller_without_json_clipping"
+dropped = "a unit test of the v1 worker's code (its checkout, command line or provider call), not of the controller; it belongs to the `worker` and `adapters` areas and the Rust worker packages"
+
+[[test]]
+test = "tests/test_brainstorm_response.py::test_oversize_object_and_inexact_fence_fail_instead_of_truncating_into_valid_json"
+dropped = "a unit test of the response decoder; its fence rules are pinned by the `prose-around-the-answer...` scenario and the bound by the Rust decoder's own test in P1-09"
+
+[[test]]
+test = "tests/test_brainstorm_response.py::test_owner_only_retry_is_idempotent_and_never_commits"
+scenarios = ["a-failed-round-is-retried-only-by-the-owner-and-the-retry-commits-nothing"]
+
+[[test]]
+test = "tests/test_brainstorm_worker.py::test_codex_isolates_global_integrations_and_retains_read_only_source_shell_and_host"
+dropped = "a unit test of the v1 worker's code (its checkout, command line or provider call), not of the controller; it belongs to the `worker` and `adapters` areas and the Rust worker packages"
+
+[[test]]
+test = "tests/test_brainstorm_worker.py::test_claude_only_has_read_grep_glob_and_no_global_mcp_browser_or_commands"
+dropped = "a unit test of the v1 worker's code (its checkout, command line or provider call), not of the controller; it belongs to the `worker` and `adapters` areas and the Rust worker packages"
+
+[[test]]
+test = "tests/test_brainstorm_worker.py::test_missing_cli_isolation_or_extra_arguments_fail_before_model_start"
+dropped = "a unit test of the v1 worker's code (its checkout, command line or provider call), not of the controller; it belongs to the `worker` and `adapters` areas and the Rust worker packages"
+
+[[test]]
+test = "tests/test_brainstorm_worker.py::test_read_only_brain_round_returns_exact_git_and_does_not_run_commands_install_or_gather"
+dropped = "a unit test of the v1 worker's code (its checkout, command line or provider call), not of the controller; it belongs to the `worker` and `adapters` areas and the Rust worker packages"
+
+[[test]]
+test = "tests/test_brainstorm_worker.py::test_provider_source_or_head_write_is_rejected"
+dropped = "a unit test of the v1 worker's code (its checkout, command line or provider call), not of the controller; it belongs to the `worker` and `adapters` areas and the Rust worker packages"
+
+[[test]]
+test = "tests/test_brainstorm_worker.py::test_missing_or_malformed_merged_prerequisite_stops_before_worktree_and_provider"
+dropped = "a unit test of the v1 worker's code (its checkout, command line or provider call), not of the controller; it belongs to the `worker` and `adapters` areas and the Rust worker packages"

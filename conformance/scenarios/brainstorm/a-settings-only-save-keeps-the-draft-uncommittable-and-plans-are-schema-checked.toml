@@ -1,0 +1,72 @@
+name = "a-settings-only-save-keeps-the-draft-uncommittable-and-plans-are-schema-checked"
+area = "brainstorm"
+description = """
+Without a plan the owner can still save the task settings, which leaves the draft uncommittable. A plan with no
+tasks, or one whose task carries a command, is refused with a 400."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm.py::test_settings_only_save_and_plan_schema_preserve_manual_defaults"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Need a plan", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "Need a plan", questions = [] } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev = "/revision" }
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}"
+body = { autopilot = true, revision = "${rev}", idempotency_key = "mode" }
+expect = [
+  { pointer = "/autopilot", equals = true },
+  { pointer = "/can_commit", equals = false },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev = "/revision" }
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}"
+body = { plan = { summary = "x", tasks = [] }, revision = "${rev}", idempotency_key = "empty" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}"
+body = { plan = { summary = "Two dependent feature cards", tasks = [{ id = "first", title = "First feature", prompt = "Implement the first feature", depends_on = [], acceptance_criteria = ["The first behavior works"], command = ["execute"] }, { id = "second", title = "Second feature", prompt = "Extend the first feature", depends_on = ["first"] }] }, revision = "${rev}", idempotency_key = "unsafe" }
+status = 400
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [{ pointer = "/can_commit", equals = false }]

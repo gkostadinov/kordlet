@@ -1,0 +1,89 @@
+name = "a-lost-retry-receipt-replays-after-a-restart-and-a-different-late-result-is-fenced"
+area = "brainstorm"
+description = """
+If the answer to a failed result was lost, sending the same result again after a restart is a replay, not a second
+failure; a different result from the old lease is refused, and the retry's own failure is a new event that leaves the
+draft where it was."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm_recovery.py::test_lost_retry_receipt_is_idempotent_after_restart_but_different_old_result_is_fenced"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+max_attempts = 3
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[fixture.workers]]
+id = "worker-two"
+projects = ["demo"]
+harnesses = ["claude"]
+machine = "peer"
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft", brain_harness = "claude" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { first = "/job/id", first_token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${first}", lease_token = "${first_token}", result = { ok = false, summary = "Temporary provider connection failure", error = "network", data = { failure = { category = "network", reason = "transport_unavailable" } } } }
+
+[[step]]
+restart_controller = true
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${first}", lease_token = "${first_token}", result = { ok = false, summary = "Temporary provider connection failure", error = "network", data = { failure = { category = "network", reason = "transport_unavailable" } } } }
+expect = [{ pointer = "/idempotent", equals = true }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${first}", lease_token = "${first_token}", result = { ok = false, summary = "Different late result", error = "network", data = { failure = { category = "network", reason = "transport_unavailable" } } } }
+status = 403
+
+[[step]]
+advance_clock = "20s"
+
+[[step]]
+as = "worker:worker-two"
+path = "/api/v1/workers/worker-two/heartbeat"
+body = {}
+
+[[step]]
+as = "worker:worker-two"
+path = "/api/v1/workers/worker-two/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job2 = "/job/id", token2 = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker-two"
+path = "/api/v1/workers/worker-two/complete"
+body = { job_id = "${job2}", lease_token = "${token2}", result = { ok = false, summary = "Temporary provider connection failure", error = "network", data = { failure = { category = "network", reason = "transport_unavailable" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/revision", equals = 0 },
+  { pointer = "/status", equals = "thinking" },
+]

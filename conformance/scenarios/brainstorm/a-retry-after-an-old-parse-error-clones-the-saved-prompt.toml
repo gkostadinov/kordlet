@@ -1,0 +1,60 @@
+name = "a-retry-after-an-old-parse-error-clones-the-saved-prompt"
+area = "brainstorm"
+description = """
+A round that failed with an old-style parse error is retried from the prompt saved with the round, never from the
+failure text that the last system message happens to hold."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm_response.py::test_legacy_parse_error_retry_clones_saved_prompt_not_last_system_failure"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+max_attempts = 3
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Keep the actual human feature and answers", idempotency_key = "draft", brain_harness = "claude" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token", prompt1 = "/job/prompt" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Invalid worker evidence: Expecting value: line 1 column 1 (char 0)", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev = "/revision" }
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/retry"
+body = { revision = "${rev}", idempotency_key = "legacy" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "brainstorm" },
+  { pointer = "/job/prompt", equals = "${prompt1}" },
+  { pointer = "/job/prompt", not_contains = "Expecting value" },
+  { pointer = "/job/prompt", contains = "Keep the actual human feature" },
+]
+save = { job = "/job/id", token = "/job/lease_token" }

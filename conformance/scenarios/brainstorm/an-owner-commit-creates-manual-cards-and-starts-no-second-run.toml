@@ -1,0 +1,76 @@
+name = "an-owner-commit-creates-manual-cards-and-starts-no-second-run"
+area = "brainstorm"
+description = """
+The owner's commit turns the plan into cards that start nowhere: in To do, off autopilot, with no run, carrying the
+owner's merge and deploy rights, and the replay returns the same receipt."""
+guarantees = [8, 15]
+covers = ["tests/test_brainstorm_api_security.py::test_owner_commit_creates_manual_cards_without_starting_a_second_run"]
+
+[fixture.projects.allowed]
+allowed_harnesses = ["codex"]
+test_commands = [["python3", "-m", "unittest"]]
+authorization = "Local conformance fixture only"
+
+[fixture.projects.private]
+allowed_harnesses = ["codex"]
+test_commands = [["python3", "-m", "unittest"]]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "fixture-worker"
+projects = ["allowed", "private"]
+harnesses = ["codex"]
+machine = "fixture"
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:read", "runs:create", "runs:message", "cards:merge", "runs:deploy", "nodes:manage", "usage:read"]
+projects = ["allowed"]
+
+[[fixture.brains]]
+name = "empty"
+scopes = ["runs:read", "runs:create", "runs:message", "cards:merge", "runs:deploy", "nodes:manage", "usage:read"]
+projects = []
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "allowed", idea = "Discuss an isolated feature", idempotency_key = "draft-allowed" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:fixture-worker"
+path = "/api/v1/workers/fixture-worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:fixture-worker"
+path = "/api/v1/workers/fixture-worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Deterministic test response", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "Ready for owner approval", questions = [], plan = { summary = "One feature", tasks = [{ id = "feature", title = "Implement the feature", prompt = "Make the approved change", depends_on = [] }] } } }, session_id = "test-round-one" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev_draft = "/revision" }
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/commit"
+body = { revision = "${rev_draft}", idempotency_key = "owner-commit" }
+expect = [
+  { pointer = "/created_cards/0/lane", equals = "backlog" },
+  { pointer = "/created_cards/0/run_id", exists = false },
+  { pointer = "/created_cards/0/autopilot", equals = false },
+  { pointer = "/created_cards/0/terminal_permissions", equals = { merge = true, deploy = true } },
+]
+save = { card = "/created_cards/0/id" }
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/commit"
+body = { revision = "${rev_draft}", idempotency_key = "owner-commit" }
+expect = [{ pointer = "/created_cards/0/id", equals = "${card}" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/queue", equals = { queued = 0, running = 0, blocked = 0 } }]

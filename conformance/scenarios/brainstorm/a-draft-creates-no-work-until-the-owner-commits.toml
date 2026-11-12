@@ -1,0 +1,100 @@
+name = "a-draft-creates-no-work-until-the-owner-commits"
+area = "brainstorm"
+description = """
+A brainstorm is one read-only round of the selected lead agent. It adds nothing to the board until the owner
+commits the plan, no brain can commit however it is scoped, and the owner's commit creates the cards in To do,
+off autopilot, without a run, each with its acceptance criteria in its description."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm.py::test_one_readonly_brain_and_no_work_until_explicit_owner_commit"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[fixture.brains]]
+name = "agent"
+scopes = ["runs:read", "runs:create", "runs:message", "cards:merge", "runs:deploy", "nodes:manage", "usage:read"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", brain_harness = "claude", idempotency_key = "draft" }
+expect = [
+  { pointer = "/can_commit", equals = false },
+  { pointer = "/status", equals = "thinking" },
+]
+save = { draft = "/id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [
+  { pointer = "/cards", equals = [] },
+  { pointer = "/brainstorms/0/id", equals = "${draft}" },
+]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "brainstorm" },
+  { pointer = "/job/harness", equals = "claude" },
+]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Structured response", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "Plan ready", questions = [], plan = { summary = "Two dependent feature cards", tasks = [{ id = "first", title = "First feature", prompt = "Implement the first feature", depends_on = [], acceptance_criteria = ["The first behavior works"] }, { id = "second", title = "Second feature", prompt = "Extend the first feature", depends_on = ["first"] }] } } }, session_id = "session-round-1" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev = "/revision" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/can_commit", equals = true },
+  { pointer = "/status", equals = "ready" },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/cards", equals = [] }]
+
+[[step]]
+as = "brain:agent"
+path = "/api/v1/brainstorms/${draft}/commit"
+body = { revision = "${rev}", idempotency_key = "unauthorized" }
+status = 403
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/commit"
+body = { revision = "${rev}", idempotency_key = "commit" }
+expect = [
+  { pointer = "/created_cards", len = 2 },
+  { pointer = "/created_cards/*/lane", equals = ["backlog", "backlog"] },
+  { pointer = "/created_cards/*/autopilot", equals = [false, false] },
+  { pointer = "/created_cards/0/run_id", exists = false },
+  { pointer = "/created_cards/1/run_id", exists = false },
+  { pointer = "/created_cards/0/description", contains = "Acceptance criteria" },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/queue", equals = { queued = 0, running = 0, blocked = 0 } }]
