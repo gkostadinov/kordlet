@@ -896,23 +896,27 @@ fn message_inner(
     }
     // An agent answer: the bounded facts packed into one prompt.
     let run_doc = run.to_v1();
-    let (relevant, historical) = current_jobs(ctx.view, &run_doc);
-    let mut evidence_items: Vec<Obj> = Vec::new();
-    let mut recent_items: Vec<Json>;
-    let mut run_info;
-    if kind == "workspace" {
-        run_info = Json::from(&host.workspace_facts(ctx.view, run.project()));
-    } else {
-        let mut facts = run_facts(host, ctx.view, ctx.config, &run_doc);
-        facts.set("historical_counts", historical.to_json());
-        run_info = Json::Obj(facts);
-        for saved in &relevant {
-            if s(saved, "stage") == "answer" {
-                continue;
+    // v1 reads the rows `refresh_actions` just wrote, so the facts are built over the view with `events` folded in.
+    let (mut evidence_items, mut run_info) = on_top(ctx, &events, |ctx| {
+        let (relevant, historical) = current_jobs(ctx.view, &run_doc);
+        let mut evidence_items: Vec<Obj> = Vec::new();
+        let run_info;
+        if kind == "workspace" {
+            run_info = Json::from(&host.workspace_facts(ctx.view, run.project()));
+        } else {
+            let mut facts = run_facts(host, ctx.view, ctx.config, &run_doc);
+            facts.set("historical_counts", historical.to_json());
+            run_info = Json::Obj(facts);
+            for saved in &relevant {
+                if s(saved, "stage") == "answer" {
+                    continue;
+                }
+                evidence_items.push(evidence_of(host, ctx, saved));
             }
-            evidence_items.push(evidence_of(host, ctx, saved));
         }
-    }
+        (evidence_items, run_info)
+    });
+    let mut recent_items: Vec<Json>;
     let _ = &mut run_info;
     if kind == "workspace" {
         evidence_items.clear();
