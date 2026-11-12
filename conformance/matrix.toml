@@ -44,21 +44,3 @@ areas = [
 areas = [
   "worker", "worktrees", "deps", "runtime", "adapters", "evidence", "private_history", "hub_bridge",
 ]
-
-# The Rust controller builds these answer prompts differently from v1 (the same three scenarios fail with v1's
-# worker against the Rust controller; the evidence area is not in that system's list). The defect is in the
-# controller's evidence module, not in the worker.
-[[open-gap]]
-scenario = "a-running-linked-merge-is-reported-with-its-branches-and-current-stage"
-systems = ["rust"]
-reason = "the Rust controller's answer prompt lacks the linked merge facts v1 writes (controller side)"
-
-[[open-gap]]
-scenario = "a-requeued-publication-reports-its-pull-request-attempt-and-verified-checks"
-systems = ["rust"]
-reason = "the Rust controller's answer prompt lacks the publication polling facts v1 writes (controller side)"
-
-[[open-gap]]
-scenario = "a-merged-linked-merge-is-proven-by-its-receipt-before-a-question-and-a-summary"
-systems = ["rust"]
-reason = "the Rust controller's answer prompt lacks the merged linked action facts v1 writes (controller side)"

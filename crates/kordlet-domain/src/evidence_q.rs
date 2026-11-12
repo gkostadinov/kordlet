@@ -548,9 +548,22 @@ fn stage_facts(config: &Config, view: &dyn View, run: &Value, job: &Value) -> Ob
                     320,
                 ),
             );
+            // v2 keeps the poll counters in a volatile row under the step; the imported v1 document field is the
+            // fallback (`publication::state::polling`).
+            let polling = view
+                .volatile(
+                    crate::entities::step::KIND,
+                    text(job, "id"),
+                    crate::publication::state::POLLING_KEY,
+                )
+                .filter(|v| !v.is_null());
             result.set(
                 "publication_polling",
-                fields(sub(job, "publication_polling"), &["polls"], 120),
+                fields(
+                    polling.as_ref().unwrap_or_else(|| sub(job, "publication_polling")),
+                    &["polls"],
+                    120,
+                ),
             );
             if pending.get("pending") == Some(&Value::Bool(true)) && text(job, "status") == "queued" {
                 result.set(
