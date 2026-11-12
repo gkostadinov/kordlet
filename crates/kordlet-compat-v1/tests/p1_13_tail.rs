@@ -204,4 +204,23 @@ mod tail {
         let digest = kordlet_journal::cas::Sha256::from_hex(blobs[1]["sha256"].as_str().unwrap()).unwrap();
         assert!(j.cas().contains(&digest).unwrap());
     }
+
+    #[test]
+    fn nothing_is_imported_or_tailed_once_the_journal_took_authority() {
+        let (v1, _dir, j) = imported();
+        v1.mutate();
+        j.writer()
+            .submit(|tx| tx.authority_acquire("kordlet", TsUs(T0 + 5)).map(|_| ()))
+            .wait()
+            .unwrap();
+        let head = j.readers().head().unwrap();
+        let refused = tail(&v1.db(), &j, swept_at(T0), &tail_opts(TsUs(T0 + 10)));
+        assert!(
+            matches!(refused, Err(manifest::ImportError::AuthorityTaken(1))),
+            "{refused:?}"
+        );
+        let refused = manifest::import(&v1.db(), &j, &import_opts());
+        assert!(matches!(refused, Err(manifest::ImportError::AuthorityTaken(1))));
+        assert_eq!(j.readers().head().unwrap(), head, "nothing was written");
+    }
 }

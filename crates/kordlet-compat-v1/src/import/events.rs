@@ -18,7 +18,8 @@
 //! [`CREATED_AT_KEY`].
 //!
 //! The redaction patterns (`kordlet_secrets::redact`, by layer) and the canary marker scan run over every string of
-//! every copied event; a hit is reported by journal sequence, v1 id and rule, never by text.
+//! every copied event and every journaled document change ([`record_doc_hits`]); a hit is reported by journal
+//! sequence, v1 id and rule, never by text.
 
 use std::collections::BTreeSet;
 
@@ -314,6 +315,44 @@ pub fn secret_rules(value: &Value) -> Vec<&'static str> {
         }
     }
     rules
+}
+
+/// Scans the document changes of `applied` (envelopes without a v1 cursor: job results and prompts, messages, card
+/// and draft text, settings, passthrough rows) with [`secret_rules`], adds the hits to the per-rule counts in
+/// [`REDACTION_HITS_KEY`] and returns them by sequence number and rule. The counts are written in a commit of their
+/// own right after the documents'.
+pub fn record_doc_hits(journal: &Journal, applied: &Applied, now: TsUs) -> Result<Vec<SecretHit>, ImportError> {
+    let mut hits = Vec::new();
+    for env in applied.envelopes.iter().filter(|e| e.v1_cursor.is_none()) {
+        for rule in secret_rules(&env.payload) {
+            hits.push(SecretHit {
+                seq: env.seq,
+                v1_id: None,
+                rule: rule.to_string(),
+            });
+        }
+    }
+    if hits.is_empty() {
+        return Ok(hits);
+    }
+    let mut counts = journal
+        .readers()
+        .setting(REDACTION_HITS_KEY)?
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    for hit in &hits {
+        let count = counts.get(&hit.rule).and_then(Value::as_u64).unwrap_or(0) + 1;
+        counts.insert(hit.rule.clone(), json!(count));
+    }
+    apply_ops(
+        journal,
+        vec![Op::Setting {
+            key: REDACTION_HITS_KEY.to_string(),
+            value: Value::Object(counts),
+        }],
+        now,
+    )?;
+    Ok(hits)
 }
 
 /// What copying v1 events did.

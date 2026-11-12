@@ -81,6 +81,18 @@ pub enum ImportError {
     Io(#[from] std::io::Error),
     #[error("invalid: {0}")]
     Invalid(String),
+    /// The journal has taken authority (epoch above 0): v1's rows are no longer the source of truth, so an import
+    /// or a tail pass would overwrite live documents with stale ones.
+    #[error("the journal took authority (epoch {0}); v1 is no longer imported or tailed into it")]
+    AuthorityTaken(i64),
+}
+
+/// Refuses once the journal has taken authority (`authority.acquired` is journaled).
+pub fn refuse_after_authority(journal: &Journal) -> Result<(), ImportError> {
+    match journal.readers().epoch()? {
+        0 => Ok(()),
+        epoch => Err(ImportError::AuthorityTaken(epoch)),
+    }
 }
 
 impl From<rusqlite::Error> for ImportError {
@@ -866,7 +878,8 @@ pub struct ImportReport {
     pub v1_events: usize,
     /// Rows that held a `NaN` or an infinity (mapped to sentinels).
     pub nonfinite: Vec<RowRef>,
-    /// Redaction-pattern and canary hits in copied events, by sequence number and rule.
+    /// Redaction-pattern and canary hits in copied events and journaled document changes, by sequence number and
+    /// rule.
     pub secret_hits: Vec<SecretHit>,
     /// v1 event ids whose journal cursor differs from the id.
     pub cursor_mismatches: Vec<i64>,
@@ -901,6 +914,7 @@ pub fn vault_path(journal: &Journal, opts: &ImportOpts) -> PathBuf {
 ///
 /// The snapshot copy (which holds v1's plaintext lease tokens) is removed on every exit path, failures included.
 pub fn import(v1_db: &Path, journal: &Journal, opts: &ImportOpts) -> Result<ImportReport, ImportError> {
+    refuse_after_authority(journal)?;
     let work = journal.dir().join("v1-import");
     db::private_dir(&work)?;
     let snapshot_path = work.join("snapshot.sqlite3");
@@ -946,13 +960,16 @@ pub fn snapshot(v1_db: &Path, dest: &Path, pragmas: &Pragmas) -> Result<Connecti
     let mut dst = db::open(dest, Mode::ReadWrite, pragmas.clone())?;
     {
         let backup = rusqlite::backup::Backup::new(&src, &mut dst)?;
-        backup.run_to_completion(1024, std::time::Duration::ZERO, None)?;
+        // One step: the copy holds one read transaction on the source, so a write to the live database between
+        // steps cannot restart it, and it never livelocks on a busy controller.
+        backup.run_to_completion(i32::MAX, std::time::Duration::ZERO, None)?;
     }
     Ok(dst)
 }
 
 /// Imports from an open v1 connection (a snapshot, or a stopped database).
 pub fn import_from(conn: &Connection, journal: &Journal, opts: &ImportOpts) -> Result<ImportReport, ImportError> {
+    refuse_after_authority(journal)?;
     let infos = table_infos(conn)?;
     let mut report = ImportReport {
         unknown_tables: infos.iter().filter(|t| !t.known).map(|t| t.name.clone()).collect(),
@@ -983,6 +1000,7 @@ pub fn import_from(conn: &Connection, journal: &Journal, opts: &ImportOpts) -> R
         let synced = sync_table(conn, info, journal, &vault, now, opts.batch, true)?;
         report.events_appended += synced.appended;
         report.live_leases += synced.tokens;
+        report.secret_hits.extend(synced.secret_hits);
     }
     report.bypass_enrollments = import::nodes::sync_bypass(conn, &infos, journal, now)?;
     if let Some(transcript) = infos.iter().find(|t| t.name == "transcript") {
@@ -1068,6 +1086,8 @@ pub struct TableSync {
     pub reads: usize,
     pub longest_read: std::time::Duration,
     pub max_rows_per_read: usize,
+    /// Redaction-pattern and canary hits in the document changes journaled, by sequence number and rule.
+    pub secret_hits: Vec<import::events::SecretHit>,
 }
 
 /// Brings the journal in line with every row of one table. With `full`, documents and passthrough rows of rows
@@ -1100,7 +1120,10 @@ pub fn sync_table(
             out.tokens += row_ops.store_tokens(vault)?;
             ops.extend(row_ops.ops);
         }
-        out.appended += import::events::apply_ops(journal, ops, now)?.appended;
+        let applied = import::events::apply_ops(journal, ops, now)?;
+        out.appended += applied.appended;
+        out.secret_hits
+            .extend(import::events::record_doc_hits(journal, &applied, now)?);
     }
     if full {
         let clears = import::settings::clears_for_missing(journal, info, &seen)?;

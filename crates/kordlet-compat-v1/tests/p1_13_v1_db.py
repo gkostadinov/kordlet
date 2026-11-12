@@ -149,7 +149,8 @@ def build(data_dir, secret=None, running=True):
                        "prompt": "Plan it", "harness": "codex", "status": "succeeded", "depends_on": [],
                        "attempt": 1, "max_attempts": 3, "created_at": now(), "started_at": now(),
                        "completed_at": now(), "lease_token": secrets.token_urlsafe(32), "lease_until": stamp - 30.25,
-                       "result": {"ok": True, "summary": "", "data": {"tasks": [{"id": "t1", "title": "Do it"}]}},
+                       "result": {"ok": True, "summary": "planned with " + secret if secret else "",
+                                  "data": {"tasks": [{"id": "t1", "title": "Do it"}]}},
                        "attempt_history": [{"attempt": 1, "worker_id": "worker-1", "status": "succeeded"}]})
         s.event("job.queued", {"job_id": plan_id}, run_id)
         s.event("job.started", {"job_id": plan_id, "worker_id": "worker-1"}, run_id)
@@ -191,7 +192,8 @@ def build(data_dir, secret=None, running=True):
                         "execution_profiles": {"codex": {"permission_mode": "read_only"}}})
         for i in range(12):
             s.event("worker.registered", {"worker_id": "worker-1" if i % 3 else "worker-2", "machine": "host-a"})
-        s.put("messages", {"id": uid("msg"), "run_id": run_id, "role": "user", "text": "Please hurry",
+        s.put("messages", {"id": uid("msg"), "run_id": run_id, "role": "user",
+                           "text": "Please hurry" + (" " + secret if secret else ""),
                            "created_at": now(), "status": "answered", "source": "agent"})
         s.put("messages", {"id": uid("msg"), "run_id": run_id, "role": "assistant", "text": "On it",
                            "created_at": now(), "status": "answered", "source": "agent"})
@@ -230,6 +232,7 @@ def build(data_dir, secret=None, running=True):
         s.db.execute("INSERT INTO auth_sessions(id,token_hash,credential_id,created,last_seen,expires,revoked)"
                      " VALUES(?,?,?,?,?,?,?)", ("sess-1", "a" * 64, "cred-1", stamp, stamp + 1.5, stamp + 86400.25, 0))
         info["run_id"] = run_id
+        info["plan_job"] = plan_id
     s.upsert_transcript(plan_id, run_id, [{"id": "e1", "kind": "message", "status": "done", "text": "Planning"},
                                           {"id": "e2", "kind": "tool", "status": "done", "tool": {"name": "Edit"}}])
     s.upsert_transcript(plan_id, run_id, [{"id": "e1", "kind": "message", "status": "done", "text": "Planned"}])

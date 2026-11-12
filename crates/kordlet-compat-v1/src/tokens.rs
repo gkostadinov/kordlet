@@ -33,6 +33,9 @@ impl std::fmt::Debug for TokenVault {
     }
 }
 
+/// The vault's schema version (`PRAGMA user_version`).
+pub const VAULT_SCHEMA: i64 = 1;
+
 fn sqlite(e: rusqlite::Error) -> JournalError {
     JournalError::from(e)
 }
@@ -49,12 +52,27 @@ impl TokenVault {
             db::private_dir(dir)?;
         }
         let conn = db::open(path, Mode::ReadWrite, pragmas)?;
-        conn.execute_batch(
-            "PRAGMA secure_delete=ON;
-             CREATE TABLE IF NOT EXISTS lease_tokens (job TEXT NOT NULL, attempt INTEGER NOT NULL,
-                                                      token TEXT NOT NULL, PRIMARY KEY (job, attempt)) STRICT;",
-        )
-        .map_err(sqlite)?;
+        conn.execute_batch("PRAGMA secure_delete=ON;").map_err(sqlite)?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(sqlite)?;
+        if version > VAULT_SCHEMA {
+            return Err(JournalError::TooNew {
+                min_reader: version,
+                ours: VAULT_SCHEMA,
+            });
+        }
+        if version < VAULT_SCHEMA {
+            // Numbered migrations (`ARCHITECTURE.md` 3.6); version 1 is the first schema.
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE IF NOT EXISTS lease_tokens (job TEXT NOT NULL, attempt INTEGER NOT NULL,
+                                                          token TEXT NOT NULL, PRIMARY KEY (job, attempt)) STRICT;
+                 PRAGMA user_version = 1;
+                 COMMIT;",
+            )
+            .map_err(sqlite)?;
+        }
         Ok(TokenVault {
             path: path.to_path_buf(),
             conn: Mutex::new(conn),
@@ -170,6 +188,30 @@ mod tests {
             ..Pragmas::default()
         };
         TokenVault::open(&TokenVault::default_path(dir), pragmas).unwrap()
+    }
+
+    #[test]
+    fn the_vault_is_versioned_and_refuses_a_newer_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = vault(dir.path());
+        v.put("job-1", 1, "tok-a").unwrap();
+        let version: i64 = v
+            .with(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(version, VAULT_SCHEMA);
+        drop(v);
+        assert_eq!(vault(dir.path()).get("job-1", 1).unwrap().as_deref(), Some("tok-a"));
+        let conn = rusqlite::Connection::open(TokenVault::default_path(dir.path())).unwrap();
+        conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+        drop(conn);
+        let pragmas = Pragmas {
+            fs_check: local,
+            ..Pragmas::default()
+        };
+        assert!(matches!(
+            TokenVault::open(&TokenVault::default_path(dir.path()), pragmas),
+            Err(JournalError::TooNew { min_reader: 99, .. })
+        ));
     }
 
     #[test]

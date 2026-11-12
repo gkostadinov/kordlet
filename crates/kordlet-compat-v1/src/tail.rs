@@ -165,6 +165,7 @@ pub fn tail(v1_db: &Path, journal: &Journal, cursor: TailCursor, opts: &TailOpts
         cursor: cursor.clone(),
         ..TailReport::default()
     };
+    crate::manifest::refuse_after_authority(journal)?;
     let wal = wal_bytes(v1_db);
     if wal > opts.wal_limit_bytes {
         report.paused = Some(format!(
@@ -208,7 +209,7 @@ pub fn tail(v1_db: &Path, journal: &Journal, cursor: TailCursor, opts: &TailOpts
         report.cursor.event_id = synced.last_id;
         named = synced.named;
     }
-    report.appended += reread(
+    let applied = reread(
         &conn,
         &infos,
         journal,
@@ -218,6 +219,10 @@ pub fn tail(v1_db: &Path, journal: &Journal, cursor: TailCursor, opts: &TailOpts
         &mut reads,
         &mut report.rows_reread,
     )?;
+    report.appended += applied.appended;
+    report
+        .secret_hits
+        .extend(crate::import::events::record_doc_hits(journal, &applied, opts.now)?);
 
     if named.contains(&("settings", "key", "execution_defaults".to_string())) {
         // The node permission defaults or a node's own profile changed: the enrollments follow in this pass.
@@ -241,6 +246,7 @@ pub fn tail(v1_db: &Path, journal: &Journal, cursor: TailCursor, opts: &TailOpts
         for info in infos.iter().filter(|t| t.name != "events" && t.name != "transcript") {
             let synced = sync_table(&conn, info, journal, &vault, opts.now, reads.batch, true)?;
             report.appended += synced.appended;
+            report.secret_hits.extend(synced.secret_hits);
             reads.count += synced.reads;
             reads.longest = reads.longest.max(synced.longest_read);
             reads.max_rows = reads.max_rows.max(synced.max_rows_per_read);
@@ -265,7 +271,7 @@ fn reread(
     now: TsUs,
     reads: &mut Reads,
     count: &mut usize,
-) -> Result<usize, ImportError> {
+) -> Result<crate::import::events::Applied, ImportError> {
     let mut seen = BTreeSet::new();
     let mut ops = Vec::new();
     for (table, column, value) in named {
@@ -286,7 +292,7 @@ fn reread(
             }
         }
     }
-    Ok(apply_ops(journal, ops, now)?.appended)
+    apply_ops(journal, ops, now)
 }
 
 /// A tailer that keeps its cursor between passes.

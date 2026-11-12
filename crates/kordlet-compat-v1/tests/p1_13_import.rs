@@ -294,10 +294,26 @@ mod import {
         let report = manifest::import(&v1.db(), &j, &import_opts()).unwrap();
         let secret_id = v1.info["secret_event_id"].as_i64().unwrap();
         let hits: Vec<_> = report.secret_hits.iter().filter(|h| h.rule == "canary").collect();
-        assert_eq!(hits.len(), 1, "{:?}", report.secret_hits);
-        assert_eq!(hits[0].v1_id, Some(secret_id));
+        assert_eq!(
+            hits.len(),
+            3,
+            "the event, the job result and the message: {:?}",
+            report.secret_hits
+        );
+        let event_hit = hits.iter().find(|h| h.v1_id.is_some()).unwrap();
+        assert_eq!(event_hit.v1_id, Some(secret_id));
         let env = j.readers().events_after_v1(secret_id - 1, 1).unwrap().remove(0);
-        assert_eq!(hits[0].seq, env.seq);
+        assert_eq!(event_hit.seq, env.seq);
+        // The document hits name the journal events that carry the job result and the message.
+        let plan = v1.info["plan_job"].as_str().unwrap();
+        let mut streams = Vec::new();
+        for hit in hits.iter().filter(|h| h.v1_id.is_none()) {
+            let env = j.readers().events_after(hit.seq - 1, 1).unwrap().remove(0);
+            assert_eq!(env.seq, hit.seq);
+            streams.push(env.stream.clone());
+        }
+        assert!(streams.iter().any(|s| s.contains(plan)), "{streams:?}");
+        assert!(streams.iter().any(|s| s.contains("msg")), "{streams:?}");
         let shown = format!("{report:?}{}", serde_json::to_string(&report).unwrap());
         assert!(!shown.contains(&marker), "the report never carries the text");
         // The counts survive the process, in the manifest event.
@@ -305,7 +321,7 @@ mod import {
         let Ok(Event::System(SystemEvent::ImportManifest(m))) = events[0].event() else {
             panic!("a system.import_manifest event")
         };
-        assert_eq!(m.redaction_hits.get("canary"), Some(&json!(1)));
+        assert_eq!(m.redaction_hits.get("canary"), Some(&json!(3)));
         assert!(!serde_json::to_string(&m).unwrap().contains(&marker));
     }
 
