@@ -1,8 +1,35 @@
 //! `kordlet controller`: runs the controller, or the read-only sidecar next to a v1 hub.
+//!
+//! `kordlet controller --config kordlet.toml` is the role entry point of the controller process. It reads the
+//! configuration (`config.rs`), issues the `LiveGrant`, reads the credentials, takes the lock of the data directory,
+//! opens the journal, starts the shell with the services and projections of every crate (`kordlet_controller::start`),
+//! builds the HTTP application from the routes of the API and of the v1 facade, binds the listeners through
+//! `kordlet_net::listen` and serves until it is told to stop. It stops on SIGINT or SIGTERM, and also when the
+//! controller's recovery clock fails, because a controller that cannot run its recovery checks must not go on
+//! accepting work: it exits non-zero and the supervisor restarts it (as v1's clock thread did,
+//! `swarmhub/server.py:777-794`). One line on standard output, `Kordlet controller listening on <address>`, says
+//! where it listens (with port 0 in the configuration, the port the system chose).
+//!
+//! A build with the `test-clock` feature reads the clock from the control file of the conformance runner and refuses
+//! to start without `--test-clock`; a release build is made without the feature.
 
+use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
+use kordlet_api::auth::identity::Auth;
+use kordlet_api::server::{self, Listeners};
+use kordlet_api::state::{ApiConfig, AppState};
+use kordlet_controller::Extensions;
+use kordlet_controller::startup::{StartOptions, try_start_with};
+use kordlet_journal::{Journal, JournalError, OpenOpts};
+use kordlet_net::{LiveGrant, NetPolicy, listen};
+use kordlet_proc::{LockBusy, StateLock};
+use kordlet_types::{Clock, FailureCode, GateResult};
+use serde_json::Value;
+
+use crate::config::{self, Failure, Kordlet};
 
 /// The `controller` command.
 pub fn command() -> Command {
@@ -42,10 +69,454 @@ pub fn command() -> Command {
     cmd
 }
 
+/// The clock every part of the controller reads: the system clock, or in a test build the control file's.
+fn clock(matches: &ArgMatches) -> Result<Arc<dyn Clock>, Failure> {
+    #[cfg(feature = "test-clock")]
+    {
+        test_clock::from_args(matches)
+    }
+    #[cfg(not(feature = "test-clock"))]
+    {
+        let _ = matches;
+        Ok(Arc::new(kordlet_proc::clock::SystemClock))
+    }
+}
+
+/// The clock of the conformance runner (`ARCHITECTURE.md`/`BUILD_PLAN` 3.8): the real clocks plus the offset that a
+/// control file holds, in microseconds. It exists only in a build with the `test-clock` feature.
+#[cfg(feature = "test-clock")]
+mod test_clock {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use clap::ArgMatches;
+    use kordlet_types::{Clock, TsUs};
+
+    use crate::config::Failure;
+
+    /// The environment variable that names the control file.
+    pub const ENV: &str = "KORDLET_TEST_CLOCK_FILE";
+    /// The marker `xtask dist` looks for in a release binary.
+    const MARKER: &str = "kordlet_test_clock";
+
+    pub struct ControlClock {
+        path: PathBuf,
+    }
+
+    impl std::fmt::Debug for ControlClock {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(MARKER)
+        }
+    }
+
+    impl ControlClock {
+        fn offset_us(&self) -> i64 {
+            std::fs::read_to_string(&self.path)
+                .ok()
+                .and_then(|t| t.trim().parse().ok())
+                .unwrap_or(0)
+        }
+
+        fn shifted(&self, base: u64) -> u64 {
+            let offset = self.offset_us();
+            if offset >= 0 {
+                base.saturating_add(offset as u64)
+            } else {
+                base.saturating_sub(offset.unsigned_abs())
+            }
+        }
+    }
+
+    impl Clock for ControlClock {
+        fn now(&self) -> TsUs {
+            TsUs(kordlet_proc::clock::wall_us().0.saturating_add(self.offset_us()))
+        }
+        fn monotonic_us(&self) -> u64 {
+            self.shifted(kordlet_proc::awake_us())
+        }
+        fn continuous_us(&self) -> u64 {
+            self.shifted(kordlet_proc::continuous_us())
+        }
+    }
+
+    pub fn from_args(matches: &ArgMatches) -> Result<Arc<dyn Clock>, Failure> {
+        if !matches.get_flag("test-clock") {
+            return Err(Failure(
+                "this build reads a test clock and refuses to start without --test-clock".to_string(),
+            ));
+        }
+        let path = std::env::var_os(ENV).ok_or_else(|| Failure(format!("--test-clock needs {ENV}")))?;
+        Ok(Arc::new(ControlClock { path: path.into() }))
+    }
+
+    // These run with `cargo test -p kordlet-cli --features test-clock`; the default build has no test clock.
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_clock_adds_the_offset_the_control_file_holds() {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("clock");
+            let clock = ControlClock { path: path.clone() };
+            std::fs::write(&path, "0\n").expect("write");
+            let before = clock.now().0;
+            std::fs::write(&path, "5000000\n").expect("write");
+            let after = clock.now().0;
+            assert!(after - before >= 4_900_000, "{before} -> {after}");
+            std::fs::write(&path, "not a number").expect("write");
+            assert!(clock.continuous_us() > 0, "an unreadable file means offset zero");
+            assert_eq!(format!("{clock:?}"), MARKER);
+        }
+
+        #[test]
+        fn a_test_build_refuses_to_start_without_the_flag() {
+            let command = crate::controller::command();
+            let without = command.clone().get_matches_from(["controller", "--config", "x"]);
+            assert!(from_args(&without).is_err());
+        }
+    }
+}
+
+/// Options of the journal as the controller and the admin commands open it: the domain's indexes, the chain-head
+/// key, the free-space probe and floor, and the reserve file.
+pub fn journal_opts(
+    clock: Arc<dyn Clock>,
+    head_key: Option<Vec<u8>>,
+    floor_bytes: u64,
+    reserve_bytes: u64,
+) -> OpenOpts {
+    let mut opts = OpenOpts::new(clock);
+    opts.head_key = head_key;
+    opts.indexes = kordlet_domain::indexes();
+    opts.min_free_bytes = floor_bytes;
+    opts.reserve_bytes = reserve_bytes;
+    opts.free_bytes = Some(kordlet_proc::sysfacts::free_disk);
+    opts
+}
+
+/// Opens the journal of a data directory with the production options.
+pub fn open_journal(
+    dir: &Path,
+    clock: Arc<dyn Clock>,
+    head_key: Option<Vec<u8>>,
+    floor_bytes: u64,
+) -> Result<Journal, JournalError> {
+    Journal::open(
+        dir,
+        journal_opts(clock, head_key, floor_bytes, kordlet_journal::reserve::RESERVE_BYTES),
+    )
+}
+
+/// Takes the lock of a data directory, so one controller or one offline admin command works on it at a time.
+pub fn lock_data_dir(dir: &Path) -> Result<StateLock, Failure> {
+    kordlet_proc::private_dir(dir).map_err(|e| Failure(format!("cannot prepare {}: {e}", dir.display())))?;
+    StateLock::acquire(dir).map_err(|e| match e {
+        LockBusy::Held => Failure(format!(
+            "another controller or admin command is using {}; stop it first",
+            dir.display()
+        )),
+        other => Failure(format!("cannot lock {}: {other}", dir.display())),
+    })
+}
+
+/// The services, projections and projections with their own database of every crate except the controller's own,
+/// which `start` adds.
+fn extensions() -> Extensions {
+    let mut projections = Vec::new();
+    projections.extend(kordlet_api::projections());
+    projections.extend(kordlet_memory::projections());
+    projections.extend(kordlet_eval::projections());
+    projections.extend(kordlet_hub::projections());
+    projections.extend(kordlet_compat_v1::projections());
+    let mut async_projections = Vec::new();
+    async_projections.extend(kordlet_api::async_projections());
+    async_projections.extend(kordlet_memory::async_projections());
+    async_projections.extend(kordlet_eval::async_projections());
+    async_projections.extend(kordlet_hub::async_projections());
+    async_projections.extend(kordlet_compat_v1::async_projections());
+    Extensions {
+        services: kordlet_compat_v1::services(),
+        projections,
+        async_projections,
+    }
+}
+
+/// The adapter over `kordlet_compat_v1::classify::classify_v1` that the API takes (`AppState::v1_classify`): the API
+/// crate cannot depend on the compatibility crate.
+fn v1_classify(result: &Value, stage: &str) -> (Option<FailureCode>, Option<GateResult>) {
+    let classified = kordlet_compat_v1::classify::classify_v1(result, stage);
+    (classified.failure, classified.gate)
+}
+
+/// Resolves when the process is asked to stop.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// How long open connections may take to finish after a stop request.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Everything the controller needs once the configuration is read and the credentials are in hand.
+struct Boot {
+    config: Kordlet,
+    grant: LiveGrant,
+    tokens: kordlet_api::auth::identity::Tokens,
+    head_key: Option<Vec<u8>>,
+    clock: Arc<dyn Clock>,
+}
+
+async fn run_controller(boot: Boot) -> Result<(), Failure> {
+    let Boot {
+        config,
+        grant,
+        tokens,
+        head_key,
+        clock,
+    } = boot;
+    let settings = config.auth_settings()?;
+    // Bind first, so a taken port fails before anything starts.
+    let mut policy = NetPolicy::new();
+    if config.server.listen_beyond_loopback {
+        policy = policy.allow_listen_beyond_loopback();
+    }
+    let public = listen::tcp(config.server.addr, policy)
+        .map_err(|e| Failure(format!("cannot listen on {}: {e}", config.server.addr)))?;
+    let worker = match &config.server.worker_listener {
+        None => None,
+        Some(l) => {
+            let tls = listen::TlsConfig::from_files(&l.cert_file, &l.key_file)
+                .map_err(|e| Failure(format!("cannot read the worker listener's TLS files: {e}")))?;
+            Some(listen::tls(l.addr, tls).map_err(|e| Failure(format!("cannot listen on {} with TLS: {e}", l.addr)))?)
+        }
+    };
+    let bound = public.local_addr().unwrap_or(config.server.addr);
+    let floor = config.limits.disk_floor_mib * 1024 * 1024;
+    let journal = open_journal(&config.server.data_dir, clock.clone(), head_key, floor)?;
+    let controller = try_start_with(
+        config.controller_config(),
+        journal.clone(),
+        kordlet_kit::Kit::load_embedded(),
+        clock.clone(),
+        grant,
+        extensions(),
+        StartOptions::default(),
+    )
+    .map_err(|e| Failure(e.to_string()))?;
+    let auth = Auth::new(
+        journal.clone(),
+        clock,
+        settings,
+        tokens,
+        config.server.trusted_proxies.clone(),
+    );
+    let state = AppState {
+        controller: controller.clone(),
+        journal: journal.clone(),
+        auth,
+        cfg: Arc::new(ApiConfig::default()),
+        v1_classify: Some(v1_classify),
+    };
+    let app = server::app(state, vec![kordlet_compat_v1::routes()]);
+    println!("Kordlet controller listening on {bound}");
+    {
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+    }
+    // The stop request: a signal, or the recovery clock failing. After it, open connections get a grace period; a
+    // long-lived stream (a viewer's live feed) must not keep a restart from happening.
+    let (stop, mut stopped) = tokio::sync::watch::channel(false);
+    let watching = controller.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = stop_signal() => {}
+            () = watching.clock_failed_signal() => {}
+        }
+        let _ = stop.send(true);
+    });
+    let mut asked = stopped.clone();
+    let shutdown = async move {
+        let _ = asked.wait_for(|stop| *stop).await;
+    };
+    let served = server::serve(app, Listeners { public, worker }, shutdown);
+    tokio::pin!(served);
+    let served = tokio::select! {
+        done = &mut served => done,
+        () = async {
+            let _ = stopped.wait_for(|stop| *stop).await;
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+        } => Ok(()),
+    };
+    let clock_failed = controller.clock_failed();
+    controller.shutdown().await;
+    journal.close();
+    served.map_err(|e| Failure(format!("the listener stopped: {e}")))?;
+    if clock_failed {
+        return Err(Failure(
+            "the recovery clock failed; a supervisor must restart the controller".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn serve(matches: &ArgMatches, path: &Path) -> Result<(), Failure> {
+    let config = Kordlet::load(path)?;
+    let grant = LiveGrant::issue("controller");
+    let tokens = config.read_tokens(&grant)?;
+    config.check_project_tokens(&grant)?;
+    let head_key = config.head_key(&grant)?;
+    let clock = clock(matches)?;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_writer(std::io::stderr)
+        .try_init();
+    let _lock = lock_data_dir(&config.server.data_dir)?;
+    kordlet_proc::private_dir(&config.server.run_dir)
+        .map_err(|e| Failure(format!("cannot prepare {}: {e}", config.server.run_dir.display())))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Failure(format!("cannot start the async runtime: {e}")))?;
+    let outcome = runtime.block_on(run_controller(Boot {
+        config,
+        grant,
+        tokens,
+        head_key,
+        clock,
+    }));
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    outcome
+}
+
 /// Runs the `controller` command; `--sidecar` is handed to the sidecar.
 pub fn run(matches: &ArgMatches) -> ExitCode {
     if matches.get_flag("sidecar") {
         return crate::sidecar::run(matches);
     }
-    crate::not_built("controller")
+    let Some(path) = matches.get_one::<String>("config") else {
+        eprintln!("kordlet controller: --config is required");
+        return ExitCode::from(2);
+    };
+    config::finish("controller", serve(matches, Path::new(path)))
+}
+
+/// A running controller for the tests of the admin commands.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::Arc;
+
+    use kordlet_controller::{Config, Extensions, Handle};
+    use kordlet_journal::Journal;
+    use kordlet_types::Clock;
+
+    use super::*;
+
+    /// Opens a journal in `dir` with a small reserve.
+    pub fn journal(dir: &Path, clock: Arc<dyn Clock>) -> Journal {
+        Journal::open(dir, journal_opts(clock, None, 0, 4096)).expect("the journal opens")
+    }
+
+    /// A controller on a journal of `dir` that serves its admin socket in `run_dir`. Call it inside a runtime.
+    pub fn start(dir: &Path, run_dir: &Path) -> Handle {
+        let clock: Arc<dyn Clock> = Arc::new(kordlet_proc::clock::SystemClock);
+        let journal = journal(dir, clock.clone());
+        kordlet_proc::private_dir(run_dir).expect("the run directory");
+        let mut config = Config::new(kordlet_domain::config::Config::default());
+        config.run_dir = Some(run_dir.to_path_buf());
+        config.limits.disk_check_interval = std::time::Duration::ZERO;
+        config.limits.disk_floor_bytes = 0;
+        config.limits.free_bytes = |_| Ok(u64::MAX / 2);
+        kordlet_controller::start(
+            config,
+            journal,
+            kordlet_kit::Kit::load_embedded(),
+            clock,
+            kordlet_testkit::sut::test_grant(),
+            Extensions::default(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn the_journal_opens_with_the_domains_indexes_and_the_configured_floor() {
+        let opts = journal_opts(Arc::new(kordlet_proc::clock::SystemClock), Some(vec![1; 32]), 7, 4096);
+        assert_eq!(opts.min_free_bytes, 7);
+        assert_eq!(opts.reserve_bytes, 4096);
+        assert_eq!(opts.head_key.as_deref(), Some(&[1u8; 32][..]));
+        assert_eq!(opts.indexes.len(), kordlet_domain::indexes().len());
+        assert!(opts.free_bytes.is_some());
+    }
+
+    #[test]
+    fn every_crate_contributes_to_the_extensions_and_the_controller_adds_its_own() {
+        let ext = extensions();
+        assert_eq!(ext.services.len(), kordlet_compat_v1::services().len());
+        let own = kordlet_controller::projections().len();
+        let all = ext.projections.len();
+        assert!(all >= kordlet_compat_v1::projections().len());
+        // The controller's own projections are not passed twice.
+        assert_eq!(
+            all,
+            kordlet_api::projections().len()
+                + kordlet_memory::projections().len()
+                + kordlet_eval::projections().len()
+                + kordlet_hub::projections().len()
+                + kordlet_compat_v1::projections().len()
+        );
+        let _ = own;
+    }
+
+    #[test]
+    fn the_classifier_adapter_is_the_compatibility_crates() {
+        let result = json!({"ok": false, "error": "timeout", "summary": "Timed out"});
+        let (failure, gate) = v1_classify(&result, "implement");
+        let expected = kordlet_compat_v1::classify::classify_v1(&result, "implement");
+        assert_eq!((failure, gate), (expected.failure, expected.gate));
+    }
+
+    #[test]
+    fn a_data_directory_has_one_user_at_a_time() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let data = dir.path().join("data");
+        let first = lock_data_dir(&data).expect("the first lock");
+        let second = lock_data_dir(&data).unwrap_err();
+        assert!(second.0.contains("another controller or admin command"), "{}", second.0);
+        drop(first);
+        lock_data_dir(&data).expect("free again after the first is gone");
+    }
+
+    #[test]
+    fn a_controller_needs_a_configuration() {
+        let matches = command().get_matches_from(["controller"]);
+        assert_eq!(run(&matches), ExitCode::from(2));
+        let matches = command().get_matches_from(["controller", "--config", "/nonexistent/kordlet.toml"]);
+        assert_eq!(run(&matches), ExitCode::FAILURE);
+    }
 }

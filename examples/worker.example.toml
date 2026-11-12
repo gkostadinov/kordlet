@@ -1,0 +1,24 @@
+# Example configuration for a Kordlet worker. Copy it and change every value.
+#
+# The keys keep the names of a v1 worker.json. The token is a file, never a value in this file: a regular file that
+# only its owner can read (mode 0600) holding a single line of 20 to 8192 characters.
+schema = 1
+id = "worker-1"
+machine = "host-a"
+controller = "http://127.0.0.1:8787"
+token_file = "keys/worker-1.key"
+state_dir = "worker-state"
+poll_s = 3
+capacity = 1
+
+[harnesses.codex]
+binary = "/home/user/.local/bin/codex"
+
+[harnesses.claude]
+binary = "/absolute/path/to/claude"
+
+[projects.demo]
+root = "/absolute/path/to/enrolled/git/repository"
+test_commands = [["@python", "-m", "unittest", "discover", "-s", "tests"]]
+deploy_commands = []
+auto_deploy = false
