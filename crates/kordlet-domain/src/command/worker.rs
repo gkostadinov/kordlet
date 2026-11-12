@@ -134,18 +134,19 @@ fn record_status(ctx: &mut Ctx<'_>, first: Decision, worker_id: &str, body: &Map
         first,
         body,
         |ctx, enrollment| crate::projects::record_worker_status(ctx, worker_id, enrollment),
-        |ctx, paths| crate::session_history::record_paths(ctx, worker_id, paths),
+        |ctx, paths| crate::session_history::record_paths_partial(ctx, worker_id, paths),
     )
 }
 
-type Part<'p> = dyn FnOnce(&mut Ctx<'_>, &Value) -> Result<Vec<NewEvent>, Rejection> + 'p;
+/// The history part: the bindings made before a refusal stay (v1 keeps them), and the refusal, if any, follows.
+type PathsOutcome = (Vec<NewEvent>, Option<Rejection>);
 
 fn record_status_with(
     ctx: &mut Ctx<'_>,
     mut decision: Decision,
     body: &Map<String, Value>,
     enrollment_part: impl FnOnce(&mut Ctx<'_>, &Value) -> Result<Vec<NewEvent>, Rejection>,
-    paths_part: impl FnOnce(&mut Ctx<'_>, &Value) -> Result<Vec<NewEvent>, Rejection>,
+    paths_part: impl FnOnce(&mut Ctx<'_>, &Value) -> PathsOutcome,
 ) -> Decision {
     // v1 passes `body.get(key, default)`: an explicit `null` reaches the part as `None` and is refused there.
     let enrollment = body
@@ -153,16 +154,17 @@ fn record_status_with(
         .cloned()
         .unwrap_or(Value::Object(Map::new()));
     let paths = body.get("history_paths").cloned().unwrap_or(Value::Array(Vec::new()));
-    let parts: [(&Value, Box<Part<'_>>); 2] =
-        [(&enrollment, Box::new(enrollment_part)), (&paths, Box::new(paths_part))];
-    for (input, part) in parts {
-        match on_top(ctx, &decision.events, |ctx| part(ctx, input)) {
-            Ok(events) => decision.events.extend(events),
-            Err(rejection) => {
-                decision.reply = AnyReply::RejectedAfterCommit(rejection);
-                return decision;
-            }
+    match on_top(ctx, &decision.events, |ctx| enrollment_part(ctx, &enrollment)) {
+        Ok(events) => decision.events.extend(events),
+        Err(rejection) => {
+            decision.reply = AnyReply::RejectedAfterCommit(rejection);
+            return decision;
         }
+    }
+    let (events, refusal) = on_top(ctx, &decision.events, |ctx| paths_part(ctx, &paths));
+    decision.events.extend(events);
+    if let Some(rejection) = refusal {
+        decision.reply = AnyReply::RejectedAfterCommit(rejection);
     }
     decision
 }
@@ -239,7 +241,10 @@ mod tests {
             |ctx, input| {
                 assert_eq!(ctx.view.setting("enrollment"), Some(json!(2)));
                 seen_paths.push(input.clone());
-                paths.map(|()| vec![settings::put("paths", json!(3))])
+                match paths {
+                    Ok(()) => (vec![settings::put("paths", json!(3))], None),
+                    Err(rejection) => (Vec::new(), Some(rejection)),
+                }
             },
         );
         (decision, seen_enrollment, seen_paths)
@@ -304,6 +309,40 @@ mod tests {
         // An explicit null reaches the part, which refuses it as v1 does.
         let (_, enrollment, _) = run(json!({"project_enrollment": null}), Ok(()), Ok(()));
         assert_eq!(enrollment, [Value::Null]);
+    }
+
+    #[test]
+    fn a_refused_history_report_keeps_the_bindings_made_before_the_refusal() {
+        let mut entropy = Zero;
+        let view = MemView::new();
+        let config = Config::default();
+        let flags = Flags::none();
+        let mut ctx = Ctx {
+            view: &view,
+            now: TsUs(0),
+            config: &config,
+            flags: &flags,
+            prompts: &NoKit,
+            entropy: &mut entropy,
+        };
+        let first = Decision {
+            reply: AnyReply::V1(json!({"ok": true})),
+            ..Decision::events(vec![settings::put("first", json!(1))])
+        };
+        let bad = Rejection::BadRequest("Invalid history path".into());
+        let decision = record_status_with(
+            &mut ctx,
+            first,
+            &Map::new(),
+            |_, _| Ok(Vec::new()),
+            |_, _| (vec![settings::put("bound", json!(4))], Some(bad.clone())),
+        );
+        assert_eq!(
+            decision.events.len(),
+            2,
+            "the binding made before the refusal still commits"
+        );
+        assert_eq!(decision.reply, AnyReply::RejectedAfterCommit(bad));
     }
 
     #[test]

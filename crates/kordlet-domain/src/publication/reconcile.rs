@@ -18,9 +18,8 @@
 //!
 //! The body is held to exactly the three keys on both submissions, as v1 holds it (`publication.py:34`), so a client
 //! can never supply the observation: a body that carries an `observation` key is refused. The trusted observation
-//! travels only in its own parameter. P1-01's `Cmd::ReconcilePublication { run_id, body }` has no slot for it yet,
-//! so through that command only the first submission can succeed; the orchestrator adds
-//! `observation: Option<Map<String, Value>>` to the command and routes it to [`reconcile_observed`].
+//! travels only in its own parameter: `Cmd::ReconcilePublication { run_id, body, observation }` carries it and routes
+//! to [`reconcile_observed`]; only the facade, after its own trusted GitHub read, sets `observation`.
 
 use serde_json::{Map, Value, json};
 

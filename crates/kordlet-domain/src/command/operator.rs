@@ -20,8 +20,13 @@ pub enum Cmd {
     Control { body: Map<String, Value> },
     /// `POST /api/v1/runs/<id>/update-destination`.
     UpdateDestination { run_id: String, body: Map<String, Value> },
-    /// `POST /api/v1/runs/<id>/reconcile-publication`.
-    ReconcilePublication { run_id: String, body: Map<String, Value> },
+    /// `POST /api/v1/runs/<id>/reconcile-publication`. `observation` is the controller's own GitHub read, set only
+    /// by the facade after its trusted call and never taken from a client body.
+    ReconcilePublication {
+        run_id: String,
+        body: Map<String, Value>,
+        observation: Option<Map<String, Value>>,
+    },
     /// `POST /api/v1/runs/<id>/approvals/<approval_id>`.
     DecideApproval {
         run_id: String,
@@ -53,7 +58,11 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         Cmd::Repair { run_id, body } => crate::operator::repair(ctx, &run_id, &body),
         Cmd::Control { body } => crate::operator::control(ctx, &body),
         Cmd::UpdateDestination { run_id, body } => crate::destination::start_update(ctx, &run_id, &body),
-        Cmd::ReconcilePublication { run_id, body } => crate::publication::reconcile::reconcile(ctx, &run_id, &body),
+        Cmd::ReconcilePublication {
+            run_id,
+            body,
+            observation,
+        } => crate::publication::reconcile::reconcile_observed(ctx, &run_id, &body, observation.as_ref()),
         Cmd::DecideApproval {
             run_id,
             approval_id,

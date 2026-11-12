@@ -1585,8 +1585,7 @@ pub fn environment_settings(project: &Value, name: &str) -> Result<Map<String, V
 /// records as `Invalid worker evidence: <text>`.
 ///
 /// `now` is the clock v1's `_publication_authority(..., require_available=True)` reads for publisher freshness
-/// (R7: time arrives as an argument). The base `publication::authority::authority` stub takes no clock yet; the
-/// P1-07 merge passes `now` as its seventh argument at the call below.
+/// (R7: time arrives as an argument); it is passed to `publication::authority::authority_at`.
 pub fn check_evidence(
     view: &dyn View,
     config: &Config,
@@ -1594,7 +1593,6 @@ pub fn check_evidence(
     result: &Map<String, Value>,
     now: TsUs,
 ) -> Result<(), String> {
-    let _ = now;
     let job = step.to_v1().as_object().cloned().unwrap_or_default();
     let stage = text(g(&job, "stage"));
     if !matches!(stage, "test" | "deploy" | "merge") || g(result, "ok") != &Value::Bool(true) {
@@ -1684,13 +1682,13 @@ pub fn check_evidence(
         if py::truthy(&anchor) {
             if !leased_on {
                 let run_typed = Run::from_v1(&run).unwrap_or_default();
-                crate::publication::authority::authority(view, config, &run_typed, step, true, true).map_err(|e| {
-                    match e {
+                crate::publication::authority::authority_at(view, config, &run_typed, step, true, true, now).map_err(
+                    |e| match e {
                         Rejection::BadRequest(t) | Rejection::Conflict(t) | Rejection::Forbidden(t) => t,
                         Rejection::NotFound => "'Unknown run'".to_string(),
                         Rejection::RateLimited => "Rate limited".to_string(),
-                    }
-                })?;
+                    },
+                )?;
             }
             if ["pr_number", "pr_url", "head", "target_branch"]
                 .iter()
