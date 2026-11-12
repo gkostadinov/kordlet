@@ -3,6 +3,6 @@
   "transcript": "stream-structured-review.jsonl",
   "stage": "review",
   "expect": {
-    "result_text": "{\"approved\":true,\"summary\":\"Looks right\"}"
+    "result_text": "{\"approved\": true, \"summary\": \"Looks right\"}"
   }
 }

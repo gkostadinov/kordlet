@@ -29,7 +29,7 @@ use kordlet_exec::claude::stream::{ClaudeCli, ClaudeOptions, SandboxLaunch};
 use kordlet_exec::codex::appserver::CodexAppServer;
 use kordlet_exec::codex::exec::CodexOptions;
 use kordlet_exec::contract::{Close, Executor, InterruptMode, SessionSpec, TurnInput, unknown_start};
-use kordlet_exec::events::ExecEvent;
+use kordlet_exec::events::{ExecEvent, RateLimit};
 use kordlet_exec::failure_map::render_v1;
 use kordlet_exec::registry::ExecutorConfig;
 use kordlet_exec::steer::SteerMode;
@@ -43,17 +43,18 @@ use kordlet_targets::worktree::checkout::{
 use kordlet_targets::worktree::deps::{CommandExec, CommandRequest};
 use kordlet_targets::worktree::sync::SourceSyncSpec;
 use kordlet_types::failure::{FailureClass, FailureCode};
-use kordlet_types::{Clock, Known, SessionStart};
+use kordlet_types::time::{parse_rfc3339, rfc3339};
+use kordlet_types::{Clock, Known, SessionStart, TsUs};
 use serde_json::{Map, Value, json};
 
 use super::command_stage::{DependencyScope, StageError, StageInput, run_test_stage};
 use super::merge::{CommandsOutcome, StageHost};
 use super::modes::{self, NodeSandbox, SessionSandbox};
 use crate::evidence::{self, FetchError};
-use crate::preflight::{self, PreflightResult};
 use crate::hub_bridge::{HubLink, HubLocks, LockHub};
-use crate::reservation::{self, JobIds, Release};
 use crate::lease::CancelSignal;
+use crate::preflight::{self, PreflightResult};
+use crate::reservation::{self, JobIds, Release};
 use crate::run_loop::{Emitter, Job, JobCtx, JobResult, JobRunner};
 use crate::steer_inbox::STEERABLE_STAGES;
 use crate::v1_client::V1Client;
@@ -241,7 +242,8 @@ pub trait PrivateHistory: Send + Sync {
 /// Reads one recorded artifact from the controller.
 pub type Fetch = Arc<dyn Fn(&str) -> Result<Value, FetchError> + Send + Sync>;
 
-const EVIDENCE_MODIFIED: &str = "Trusted evidence changed the recorded source; evidence is not valid for this checkpoint.";
+const EVIDENCE_MODIFIED: &str =
+    "Trusted evidence changed the recorded source; evidence is not valid for this checkpoint.";
 
 /// Posts one evidence file to the controller and returns its answer.
 pub type PostArtifact = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
@@ -287,6 +289,8 @@ pub struct WorkerHost {
     current: Mutex<Option<(String, PathBuf)>>,
     /// The running job's event emitter and cancel signal, for the stages that run through [`StageHost`].
     current_ctx: Mutex<Option<(Emitter, CancelSignal)>>,
+    /// The account readings the worker keeps for its heartbeats (v1 `_accounts`).
+    accounts: Mutex<Vec<Value>>,
 }
 
 /// What [`WorkerHost::new`] needs; the rest has v1's defaults.
@@ -338,7 +342,16 @@ impl WorkerHost {
             upload_evidence: Arc::new(|_| Err("Controller transport is unavailable".into())),
             current: Mutex::new(None),
             current_ctx: Mutex::new(None),
+            accounts: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Merges account readings and answers what the heartbeat reports; a reading expires after fifteen minutes or
+    /// at its reset (v1 `_merge_accounts`).
+    pub fn merge_accounts(&self, incoming: &[Value]) -> Vec<Value> {
+        let mut kept = self.accounts.lock().unwrap_or_else(|p| p.into_inner());
+        *kept = merge_account_observations(&kept, incoming, wall_now());
+        kept.clone()
     }
 
     /// The enrollment of one project.
@@ -568,7 +581,7 @@ impl WorkerHost {
         if stage == "implement" && result.extra.get("error") == Some(&json!("timeout")) {
             match checkout.keep_unfinished(self.artifacts.as_ref()) {
                 Ok(Some(kept)) => {
-                    data(&mut result).insert("unfinished".into(), json!(kept));
+                    data(&mut result).insert("git".into(), json!(kept));
                 }
                 Ok(None) => {}
                 Err(e) => tracing::warn!(code = %e.full_code(), "unfinished work was not kept"),
@@ -701,7 +714,8 @@ impl WorkerHost {
                 .ok()
                 .map(|o| o.text().trim().to_string())
         });
-        let mut env = evidence::command_environment(&job.spec, local, &evidence, source.as_deref(), &self.secret_refs());
+        let mut env =
+            evidence::command_environment(&job.spec, local, &evidence, source.as_deref(), &self.secret_refs());
         if let Some(rt) = runtime.filter(|r| r.ready) {
             for (k, v) in &rt.env {
                 env.retain(|(n, _)| n != k);
@@ -743,6 +757,7 @@ impl WorkerHost {
         Ok(Some(preflight::preflight(cwd, &enrolled, &settings, &opts)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stage_input<'a>(
         &'a self,
         job: &'a Job,
@@ -796,7 +811,9 @@ impl WorkerHost {
                 .git(cwd, &["diff", "--name-only", "HEAD"])
                 .map(|o| !o.text().trim().is_empty())
                 .unwrap_or(true);
-            let head = git.git(cwd, &["rev-parse", "HEAD"]).map(|o| o.text().trim().to_string());
+            let head = git
+                .git(cwd, &["rev-parse", "HEAD"])
+                .map(|o| o.text().trim().to_string());
             dirty || head.map(|h| h != recorded).unwrap_or(true)
         };
         let enrolled = super::command_stage::commands(local.get("evidence_commands").unwrap_or(&json!([])))
@@ -816,7 +833,7 @@ impl WorkerHost {
                 &executable,
                 "evidence",
                 self.secrets.clone(),
-                &super::command_stage::feed_id(&job.id, "evidence", index, self.clock.now().0),
+                &evidence_feed_id(&job.id, index, self.clock.now().0),
             );
             let mut req = CommandRequest::new(executable.clone(), cwd, Duration::from_secs(120));
             req.set = env;
@@ -836,13 +853,13 @@ impl WorkerHost {
                 Err(_) => (Some(127), Some("executable_missing".to_string()), 0.0),
             };
             feed.finish(returncode, error.as_deref());
-            data(result)
+            if let Some(list) = data(result)
                 .entry("evidence_commands")
                 .or_insert_with(|| json!([]))
                 .as_array_mut()
-                .map(|list| {
-                    list.push(json!({"argv": command, "returncode": returncode, "duration_s": duration, "error": error}))
-                });
+            {
+                list.push(json!({"argv": command, "returncode": returncode, "duration_s": duration, "error": error}));
+            }
             ctx.emit(
                 "command.completed",
                 json!({"stage": "evidence", "index": index + 1, "returncode": returncode}),
@@ -861,9 +878,7 @@ impl WorkerHost {
             if returncode != Some(0) || error.is_some() {
                 let agent = clip(&result.summary, 1500);
                 result.ok = false;
-                result
-                    .extra
-                    .insert("error".into(), json!("evidence_command_failed"));
+                result.extra.insert("error".into(), json!("evidence_command_failed"));
                 result.summary = format!(
                     "Enrolled evidence command {} failed.\n{}\nAgent result:\n{}",
                     index + 1,
@@ -994,6 +1009,7 @@ impl WorkerHost {
         Ok(run)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn agent_stage(
         &self,
         job: &Job,
@@ -1107,7 +1123,12 @@ impl WorkerHost {
             let tools: BTreeMap<&String, &Vec<String>> = rt
                 .tools
                 .iter()
-                .filter(|(k, _)| matches!(k.as_str(), "node" | "npm" | "npx" | "corepack" | "pnpm" | "yarn" | "python"))
+                .filter(|(k, _)| {
+                    matches!(
+                        k.as_str(),
+                        "node" | "npm" | "npx" | "corepack" | "pnpm" | "yarn" | "python"
+                    )
+                })
                 .collect();
             preamble.push_str(&format!(
                 "Trusted installed tools (absolute argv prefixes; use these for commands): {}\n",
@@ -1179,6 +1200,7 @@ impl WorkerHost {
         if let Some(receipt) = dependency_receipt {
             data(&mut result).insert("dependencies".into(), receipt);
         }
+        self.merge_accounts(&run.accounts);
         if let Some(session) = run.session_id.as_deref() {
             let facts = kordlet_exec::session_links::SessionFacts {
                 harness: &harness,
@@ -1282,7 +1304,11 @@ impl StageHost for WorkerHost {
         };
         let mut result = super::command_stage::new_result();
         let ran = super::command_stage::run_commands(&input, commands, None, &[], &mut result);
-        let list = data(&mut result).get("commands").cloned().and_then(|c| c.as_array().cloned()).unwrap_or_default();
+        let list = data(&mut result)
+            .get("commands")
+            .cloned()
+            .and_then(|c| c.as_array().cloned())
+            .unwrap_or_default();
         let _ = stage;
         match ran {
             Ok(ok) => CommandsOutcome {
@@ -1395,6 +1421,121 @@ pub struct AgentRun {
     pub start_failure: Option<String>,
     /// Canonical events seen (v1 `events_seen`).
     pub events_seen: u64,
+    /// The account readings of the session's rate-limit events (v1 `account_observations`).
+    pub accounts: Vec<Value>,
+}
+
+/// Seconds an account reading stays fresh (v1 `ACCOUNT_FRESHNESS_S`).
+const ACCOUNT_FRESHNESS_S: f64 = 900.0;
+
+fn wall_now() -> TsUs {
+    TsUs(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX)),
+    )
+}
+
+/// `usage.normalize_claude_rate_limit`: a Claude rate-limit event becomes one account reading; nothing of the raw
+/// provider payload leaves it.
+fn claude_observation(limit: &RateLimit, now: TsUs) -> Value {
+    let observed = rfc3339(now);
+    let unavailable = |reason: &str| {
+        json!({"provider": "claude", "observed_at": observed, "availability": "unavailable", "reason": reason,
+               "source": "harness_stream"})
+    };
+    let Some(name) = limit.window.as_deref() else {
+        return unavailable("rate_limit_window_not_returned");
+    };
+    let Some(utilization) = limit.utilization else {
+        return unavailable("rate_limit_utilization_not_returned");
+    };
+    let minutes = match name {
+        "five_hour" => json!(300),
+        n if n.starts_with("seven_day") => json!(10080),
+        _ => Value::Null,
+    };
+    json!({"provider": "claude", "observed_at": observed, "availability": "available", "source": "harness_stream",
+           "limits": [{"name": name, "used_percent": (utilization * 100.0 * 1e6).round() / 1e6,
+                       "reset_at": limit.resets_at, "window_minutes": minutes}]})
+}
+
+/// `usage.merge_account_observations`: a genuine fresh reading survives an unavailable one, and a failed read
+/// never refreshes the age of an earlier success.
+pub fn merge_account_observations(previous: &[Value], incoming: &[Value], now: TsUs) -> Vec<Value> {
+    let current = now.0 as f64 / 1e6;
+    let seconds = |text: &str| parse_rfc3339(text).map(|t| t.0 as f64 / 1e6);
+    let parsed = |item: &Value| -> Option<Value> {
+        let provider = item
+            .get("provider")?
+            .as_str()
+            .filter(|p| matches!(*p, "codex" | "claude"))?;
+        let availability = item
+            .get("availability")?
+            .as_str()
+            .filter(|a| matches!(*a, "available" | "unavailable"))?;
+        let observed = seconds(item.get("observed_at")?.as_str()?)?;
+        if observed > current + 60.0 {
+            return None;
+        }
+        let mut result = item.clone();
+        let mut expiry = observed + ACCOUNT_FRESHNESS_S;
+        if availability == "available" {
+            let limits = item.get("limits")?.as_array().filter(|l| !l.is_empty())?;
+            for limit in limits {
+                let reset = limit.as_object()?.get("reset_at").and_then(Value::as_f64);
+                if let Some(reset) = reset.filter(|r| r.is_finite()) {
+                    expiry = expiry.min(reset);
+                }
+            }
+            if current >= expiry {
+                return Some(
+                    json!({"provider": provider, "observed_at": rfc3339(now), "availability": "unavailable",
+                                   "reason": "cached_account_observation_expired",
+                                   "last_observed_at": item["observed_at"],
+                                   "source": item.get("source").cloned().unwrap_or(json!("supported_reader"))}),
+                );
+            }
+            result["fresh_until"] = json!(rfc3339(TsUs((expiry * 1e6) as i64)));
+        }
+        Some(result)
+    };
+    let mut merged: BTreeMap<String, Value> = BTreeMap::new();
+    for item in previous.iter().take(8) {
+        if let Some(value) = parsed(item) {
+            merged.insert(value["provider"].as_str().unwrap_or_default().to_string(), value);
+        }
+    }
+    for item in incoming.iter().take(8) {
+        let Some(value) = parsed(item) else { continue };
+        let provider = value["provider"].as_str().unwrap_or_default().to_string();
+        let old = merged.get(&provider);
+        let keeps_old = value["availability"] == "unavailable"
+            && old.is_some_and(|o| o["availability"] == "available")
+            && !matches!(
+                value.get("reason").and_then(Value::as_str),
+                Some("collection_disabled" | "login_required" | "executor_disabled")
+            );
+        if keeps_old {
+            continue;
+        }
+        if let Some(old) = old
+            && old["availability"] == "available"
+            && value["availability"] == "available"
+            && let (Some(new_at), Some(old_at)) = (
+                value["observed_at"].as_str().and_then(seconds),
+                old["observed_at"].as_str().and_then(seconds),
+            )
+            && new_at < old_at
+        {
+            continue;
+        }
+        merged.insert(provider, value);
+    }
+    ["codex", "claude"]
+        .iter()
+        .filter_map(|name| merged.remove(*name))
+        .collect()
 }
 
 /// An integral number is an integer in JSON, as v1's usage counters are.
@@ -1408,7 +1549,10 @@ fn number(value: f64) -> Value {
 
 /// The session ids v1 announces (`[A-Za-z0-9_.:-]{1,160}`).
 fn announceable(id: &str) -> bool {
-    (1..=160).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+    (1..=160).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
 }
 
 /// The raw event names v1 reports as coarse liveness: the first event of a session and its terminal event.
@@ -1504,22 +1648,23 @@ pub(crate) fn drive(
                 Ok(None) => break,
                 Err(_) => continue,
             };
-            if !private {
-                if run.events_seen == 0 {
-                    ctx.emit(
-                        "progress",
-                        json!({"harness": harness, "event_type": progress_kind(harness, false, false), "events_seen": 1}),
-                    );
-                }
+            if !private && run.events_seen == 0 {
+                ctx.emit(
+                    "progress",
+                    json!({"harness": harness, "event_type": progress_kind(harness, false, false), "events_seen": 1}),
+                );
             }
             run.events_seen += 1;
-            let finished = matches!(event, ExecEvent::Result(_) | ExecEvent::Failure(_));
             match event {
                 ExecEvent::Entry(entry) if !private => {
                     ctx.emit("transcript", super::brainstorm::redacted(&entry.to_json(), &refs));
                 }
                 ExecEvent::SessionStarted(start) if !private => {
                     pending = Some(start);
+                }
+                ExecEvent::RateLimit(limit) if harness == "claude" => {
+                    let now = wall_now();
+                    run.accounts = merge_account_observations(&run.accounts, &[claude_observation(&limit, now)], now);
                 }
                 ExecEvent::Usage(usage) => {
                     for (k, v) in usage.fields {
@@ -1545,7 +1690,6 @@ pub(crate) fn drive(
             if !private && !announced && announce(ctx, harness, run.session_id.as_deref(), pending.as_ref()) {
                 announced = true;
             }
-            let _ = finished;
         }
         let record = exec.close(Close::Graceful).await;
         if run.failure.is_none() && !run.ok {
@@ -1555,12 +1699,13 @@ pub(crate) fn drive(
             run.session_id = record.session_id.clone();
         }
         if !private {
-            if !announced && !announce(ctx, harness, run.session_id.as_deref(), pending.as_ref()) {
-                if let Some(start) = &pending {
-                    let mut body = start_json(start);
-                    body["harness"] = json!(harness);
-                    ctx.emit("session.started", body);
-                }
+            if !announced
+                && !announce(ctx, harness, run.session_id.as_deref(), pending.as_ref())
+                && let Some(start) = &pending
+            {
+                let mut body = start_json(start);
+                body["harness"] = json!(harness);
+                ctx.emit("session.started", body);
             }
             if run.events_seen > 0 {
                 ctx.emit(
@@ -1582,7 +1727,10 @@ fn announce(ctx: &JobCtx, harness: &str, session: Option<&str>, start: Option<&S
     let Some(id) = session.filter(|id| announceable(id)) else {
         return false;
     };
-    let mut body = start.map(start_json).and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    let mut body = start
+        .map(start_json)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
     body.insert("harness".into(), json!(harness));
     body.insert("session_id".into(), json!(id));
     ctx.emit("session.started", Value::Object(body));
@@ -1666,7 +1814,11 @@ pub(crate) fn shape_result(
         ) {
             // v1 publishes the bounded diagnostic and leaves the error to what the process did: a stream that
             // ended without a result is incomplete, an error the stream itself reported is a failed agent.
-            let error = if source == "stderr" { "incomplete_agent_stream" } else { "agent_failed" };
+            let error = if source == "stderr" {
+                "incomplete_agent_stream"
+            } else {
+                "agent_failed"
+            };
             out.extra.insert("error".into(), json!(error));
             let mut failure = json!({"category": category, "message": message, "source": source});
             if let Some(provider) = param("provider_code") {
@@ -1685,6 +1837,9 @@ pub(crate) fn shape_result(
     out.extra.insert("session_id".into(), json!(run.session_id));
     out.extra.insert("session_persistent".into(), json!(run.persistent));
     out.extra.insert("usage".into(), Value::Object(run.usage.clone()));
+    if !run.accounts.is_empty() {
+        out.extra.insert("account_observations".into(), json!(run.accounts));
+    }
     out.extra.insert("data".into(), Value::Object(data));
     out
 }
@@ -1733,6 +1888,13 @@ pub(crate) fn data(result: &mut JobResult) -> &mut Map<String, Value> {
         *entry = json!({});
     }
     entry.as_object_mut().expect("an object")
+}
+
+/// The id of an evidence command's live entry: twenty hex characters, as v1's `uuid4().hex[:20]` has.
+fn evidence_feed_id(job: &str, index: usize, now_us: i64) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{job}\0evidence\0{index}\0{now_us}").as_bytes());
+    hex::encode(digest)[..20].to_string()
 }
 
 fn clip(text: &str, n: usize) -> String {
@@ -1822,6 +1984,31 @@ pub fn workspace_git(host: &WorkerHost) -> &Git {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_fresh_account_reading_survives_an_unavailable_one_and_expires_with_its_reset() {
+        let now = TsUs(1_900_000_000_000_000);
+        let limits = |reset: f64| json!([{"name": "seven_day", "used_percent": 75.0, "reset_at": reset, "window_minutes": 10080}]);
+        let reading = json!({"provider": "claude", "observed_at": rfc3339(now), "availability": "available",
+                             "source": "harness_stream", "limits": limits(2_000_000_000.0)});
+        let nothing = json!({"provider": "claude", "observed_at": rfc3339(now), "availability": "unavailable",
+                             "reason": "rate_limit_utilization_not_returned", "source": "harness_stream"});
+        let merged = merge_account_observations(&[], &[reading, nothing], now);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0]["availability"], "available");
+        assert!(merged[0]["fresh_until"].is_string());
+        let later = TsUs(now.0 + 901 * 1_000_000);
+        let expired = merge_account_observations(&merged, &[], later);
+        assert_eq!(expired[0]["availability"], "unavailable");
+        assert_eq!(expired[0]["reason"], "cached_account_observation_expired");
+        let limit = RateLimit {
+            window: Some("five_hour".into()),
+            status: "allowed".into(),
+            utilization: None,
+            resets_at: Some(1.9e9),
+        };
+        assert_eq!(claude_observation(&limit, now)["availability"], "unavailable");
+    }
+
     use std::sync::atomic::AtomicUsize;
 
     use kordlet_exec::attest::{AttestProbe, Attestation};

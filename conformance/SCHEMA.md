@@ -177,8 +177,8 @@ functions that need a controller (`controller.eligible`, `ci_recovery.validate_d
 | `--sut` | Controller | Worker |
 |---|---|---|
 | `python` | v1 | v1 |
-| `rust-controller` | Rust | v1 (not built yet) |
-| `rust-worker` | v1 | Rust (not built yet) |
-| `rust` | Rust | Rust (not built yet) |
+| `rust-controller` | Rust | v1 |
+| `rust-worker` | v1 | Rust |
+| `rust` | Rust | Rust |
 
 The Python system under test needs `python3` (or `KORDLET_PYTHON`) and `git` on the path.

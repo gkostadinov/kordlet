@@ -22,8 +22,8 @@ use crate::{cargo, repo_root, run_inherit};
 const SUTS: &[(&str, bool)] = &[
     ("python", true),
     ("rust-controller", true),
-    ("rust-worker", false),
-    ("rust", false),
+    ("rust-worker", true),
+    ("rust", true),
 ];
 
 /// The areas of build plan section 3.8.
@@ -303,9 +303,9 @@ mod tests {
         );
         assert!(parse_args(&args(&["--pure", "other"])).is_err());
         assert!(
-            parse_args(&args(&["--sut", "rust", "--area", "core"]))
+            parse_args(&args(&["--sut", "other", "--area", "core"]))
                 .unwrap_err()
-                .contains("not built yet")
+                .contains("unknown system under test")
         );
         assert!(parse_args(&args(&["--sut", "python", "--area", "nowhere"])).is_err());
         assert!(parse_args(&args(&["--area", "core"])).is_err());

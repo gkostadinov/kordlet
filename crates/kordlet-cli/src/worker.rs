@@ -14,9 +14,10 @@ use std::sync::atomic::Ordering;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use kordlet_net::LiveGrant;
+use kordlet_proc::sandbox::profile::SandboxProfile;
 use kordlet_targets::deploy::NetHealth;
-use kordlet_targets::worktree::retention::GcPolicy;
 use kordlet_targets::worktree::deps::ProcExec;
+use kordlet_targets::worktree::retention::GcPolicy;
 use kordlet_worker::config::WorkerConfig;
 use kordlet_worker::evidence::FetchError;
 use kordlet_worker::execute::agent::{self, ControllerArtifacts, HostParts, SystemDrivers, WorkerHost};
@@ -174,6 +175,13 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     workspace.min_free_bytes = cfg.min_free_bytes();
     workspace.external_worktrees = cfg.worktree_dir.is_some();
     host.workspace = kordlet_targets::worktree::checkout::Workspace::new(workspace);
+    if !imported {
+        // A native enrollment is confined by Kordlet's own OS profile, so the node first shows it can apply one. The
+        // canary runs a local child only: it opens no connection to anything.
+        let profile = SandboxProfile::workspace_write(&worktrees, Vec::new());
+        let _ = std::fs::create_dir_all(&worktrees);
+        host.node.kordlet_os_supported = kordlet_proc::sandbox::canary::run(&profile, &worktrees).passed(true);
+    }
     host.history_grants = Arc::new(move || history_client.history_grants().map_err(|e| e.message));
     host.fetch = Arc::new(move |path| {
         let id = path.rsplit('/').next().unwrap_or_default();
@@ -295,7 +303,9 @@ mod live {
             return candidate.is_file().then(|| candidate.to_path_buf());
         }
         let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path).map(|dir| dir.join(name)).find(|p| p.is_file())
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|p| p.is_file())
     }
 
     /// Whether a harness enrollment names an executable this machine has (v1 `resolve_binary`).
@@ -365,7 +375,8 @@ mod live {
         }
 
         fn path(&self, entry: &Value) -> PathBuf {
-            self.root.join(entry.get("id").and_then(Value::as_str).unwrap_or_default())
+            self.root
+                .join(entry.get("id").and_then(Value::as_str).unwrap_or_default())
         }
 
         fn owned(&self, entry: &Value) -> bool {
@@ -392,9 +403,14 @@ mod live {
                 .ok_or_else(|| invalid("Invalid project"))?;
             let settings = sync::policy(&project_spec(entry))
                 .map_err(|e| e.full_code())?
-                .ok_or_else(|| invalid("Managed project requires verification or separately enrolled PR publication"))?;
+                .ok_or_else(|| {
+                    invalid("Managed project requires verification or separately enrolled PR publication")
+                })?;
             let action = entry.get("completion_action").and_then(Value::as_str);
-            if !matches!(action, Some("verify" | "merge")) || truthy(entry.get("auto_deploy")) || truthy(entry.get("deploy_commands")) {
+            if !matches!(action, Some("verify" | "merge"))
+                || truthy(entry.get("auto_deploy"))
+                || truthy(entry.get("deploy_commands"))
+            {
                 return Err(invalid(
                     "Managed project requires verification or separately enrolled PR publication",
                 ));
@@ -420,7 +436,9 @@ mod live {
             };
             let evidence = json!(["*.png", "*.json"]);
             if entry.get("evidence_globs").unwrap_or(&evidence) != &evidence {
-                return Err(invalid("Managed evidence collection accepts only private PNG and JSON outputs"));
+                return Err(invalid(
+                    "Managed evidence collection accepts only private PNG and JSON outputs",
+                ));
             }
             let mut local = json!({
                 "root": self.path(entry).to_string_lossy(), "managed": true,
@@ -440,7 +458,9 @@ mod live {
                 let private = registry
                     .into_iter()
                     .flatten()
-                    .find(|(repo, value)| repo.to_lowercase() == settings.github_repo.to_lowercase() && value.is_object())
+                    .find(|(repo, value)| {
+                        repo.to_lowercase() == settings.github_repo.to_lowercase() && value.is_object()
+                    })
                     .map(|(_, value)| value.clone());
                 if let Some(private) = private {
                     let branches: Vec<String> = private
@@ -546,7 +566,11 @@ mod live {
             let Some(binary) = which(cli) else {
                 return sync::provision(host.workspace.git(), &self.root, id, repo).map_err(|e| e.to_string());
             };
-            let temporary = self.root.join(format!(".provision-{}-{}", std::process::id(), kordlet_proc::continuous_us()));
+            let temporary = self.root.join(format!(
+                ".provision-{}-{}",
+                std::process::id(),
+                kordlet_proc::continuous_us()
+            ));
             let outcome = self.clone_with(host, &binary, id, repo, &temporary, &target);
             if std::fs::symlink_metadata(&temporary).is_ok_and(|m| m.is_dir()) {
                 let _ = std::fs::remove_dir_all(&temporary);
@@ -587,7 +611,11 @@ mod live {
             let origin = host
                 .workspace
                 .git()
-                .run_unchecked(temporary, &["remote", "get-url", "--all", "origin"], Duration::from_secs(15))
+                .run_unchecked(
+                    temporary,
+                    &["remote", "get-url", "--all", "origin"],
+                    Duration::from_secs(15),
+                )
                 .map_err(|_| "repository_connection_failed".to_string())?;
             if !origin.ok() || sync::remote_repo(origin.text()).as_deref() != Some(repo.to_lowercase().as_str()) {
                 return Err("repository_remote_mismatch".into());
@@ -706,7 +734,13 @@ mod live {
         /// The registration body.
         pub fn advertise(&self) -> Value {
             let hub_ready = self.hub_ready();
-            let mut body = run_loop::advertise(&self.cfg, &self.available, &self.evidence, env!("CARGO_PKG_VERSION"), hub_ready);
+            let mut body = run_loop::advertise(
+                &self.cfg,
+                &self.available,
+                &self.evidence,
+                env!("CARGO_PKG_VERSION"),
+                hub_ready,
+            );
             let projects: Vec<String> = self
                 .host
                 .projects()
@@ -733,10 +767,10 @@ mod live {
                 return;
             };
             let nonce = format!("{:x}", kordlet_proc::continuous_us());
-            let (_, changed) = link
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .heartbeat(status, kordlet_proc::continuous_us(), &nonce);
+            let (_, changed) =
+                link.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .heartbeat(status, kordlet_proc::continuous_us(), &nonce);
             *self.last_hub.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
             if changed && advertise {
                 let _ = self.client.register(&self.advertise());
@@ -765,6 +799,10 @@ mod live {
                 None => json!({"availability": "not_configured"}),
             };
             fields.insert("hub".into(), hub);
+            let accounts = self.host.merge_accounts(&[]);
+            if !accounts.is_empty() {
+                fields.insert("accounts".into(), json!(accounts));
+            }
             fields.insert("project_enrollment".into(), self.managed.observations());
             fields
         }
@@ -799,7 +837,11 @@ mod live {
             let Ok(reply) = self.client.projects() else {
                 return;
             };
-            let Some(listed) = reply.get("projects").and_then(Value::as_array).filter(|l| l.len() <= 100) else {
+            let Some(listed) = reply
+                .get("projects")
+                .and_then(Value::as_array)
+                .filter(|l| l.len() <= 100)
+            else {
                 return;
             };
             let mut approved: BTreeMap<String, Value> = BTreeMap::new();
@@ -834,13 +876,20 @@ mod live {
                         self.managed.set_status(key, "ready", "");
                     }
                     Err(reason) => {
-                        self.managed.entries.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
+                        self.managed
+                            .entries
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(key);
                         let known = matches!(
                             reason.as_str(),
                             "repository_access_required" | "repository_remote_mismatch" | "managed_source_conflict"
                         );
-                        self.managed
-                            .set_status(key, "error", if known { &reason } else { "repository_connection_failed" });
+                        self.managed.set_status(
+                            key,
+                            "error",
+                            if known { &reason } else { "repository_connection_failed" },
+                        );
                     }
                 }
             }

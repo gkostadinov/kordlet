@@ -1,0 +1,7 @@
+# Rust tests added by work package P2-11, per crate. See docs/v2/README.md.
+package = "P2-11"
+
+[added]
+kordlet-worker = 2
+kordlet-exec = 1
+kordlet-targets = 1

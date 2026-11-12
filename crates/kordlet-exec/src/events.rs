@@ -1026,6 +1026,15 @@ mod tests {
     }
 
     #[test]
+    fn structured_answers_are_written_with_pythons_separators() {
+        let value = json!({"approved": true, "summary": "a, b: c", "tasks": [1, {"k": null}]});
+        assert_eq!(
+            py_json(&value),
+            "{\"approved\": true, \"summary\": \"a, b: c\", \"tasks\": [1, {\"k\": null}]}"
+        );
+    }
+
+    #[test]
     fn the_stream_is_bounded_and_ends() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {

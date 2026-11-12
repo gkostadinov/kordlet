@@ -316,6 +316,21 @@ mod tests {
     }
 
     #[test]
+    fn the_lock_files_stay_out_of_the_run_directory_and_go_with_the_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("job-1-attempt-1");
+        let guard = WorktreeLock::acquire(&dir, Holder::current("step-1", 1, 1)).unwrap();
+        let names: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.contains("-attempt-")), "{names:?}");
+        drop(guard);
+        WorktreeLock::remove(&dir);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn a_reused_pid_with_another_birth_time_is_not_the_holder() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("worktree");

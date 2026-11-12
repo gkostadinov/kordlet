@@ -264,7 +264,12 @@ impl WorkerConfig {
 fn validate_project(project: &Value) -> Result<(), ConfigError> {
     use crate::execute::command_stage::{StageError, commands};
     let bad = |e: StageError| ConfigError(e.message);
-    for key in ["test_commands", "deploy_commands", "merge_commands", "evidence_commands"] {
+    for key in [
+        "test_commands",
+        "deploy_commands",
+        "merge_commands",
+        "evidence_commands",
+    ] {
         commands(project.get(key).unwrap_or(&Value::Array(Vec::new()))).map_err(bad)?;
     }
     let empty = Value::Object(Default::default());
@@ -321,6 +326,48 @@ mod tests {
         let cfg = WorkerConfig::from_toml(toml).unwrap();
         assert!(cfg.interactive_lane());
         assert_eq!(cfg.poll().as_secs(), 1);
+    }
+
+    #[test]
+    fn retention_windows_and_enrolled_commands_are_bounded_as_in_v1() {
+        for bad in [
+            serde_json::json!(-1),
+            serde_json::json!(9000),
+            serde_json::json!(true),
+            serde_json::json!("72"),
+        ] {
+            let mut m = base();
+            m.insert("job_worktree_retention_hours".into(), bad);
+            assert!(parse(m).unwrap_err().0.contains("must be between 0 and 8760"));
+        }
+        let mut m = base();
+        m.insert("job_worktree_retention_hours".into(), serde_json::json!(0));
+        assert_eq!(
+            parse(m).unwrap().retention_hours("job_worktree_retention_hours"),
+            Ok(0.0)
+        );
+        let project = |extra: Value| {
+            let mut m = base();
+            m.insert(
+                "projects".into(),
+                serde_json::json!({"demo": {"root": "/src/demo", "command_adapters": extra}}),
+            );
+            parse(m)
+        };
+        assert!(
+            project(serde_json::json!({"check": ["@adapter:check"]}))
+                .unwrap_err()
+                .0
+                .contains("may not recurse")
+        );
+        assert!(project(serde_json::json!({"check": "python3 check.py && echo done"})).is_err());
+        assert!(project(serde_json::json!({"check": ["python3", "check.py"]})).is_ok());
+        let mut m = base();
+        m.insert(
+            "projects".into(),
+            serde_json::json!({"demo": {"root": "/src/demo", "reservation_command": ["reserve"]}}),
+        );
+        assert!(parse(m).unwrap_err().0.contains("together"));
     }
 
     #[test]

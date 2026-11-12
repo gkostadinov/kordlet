@@ -464,6 +464,8 @@ impl Supervisor {
         };
         let steering = state.refusal.is_none().then(|| state.inbox.clone());
         let done = AtomicBool::new(false);
+        let closing = AtomicBool::new(false);
+        let drained = AtomicBool::new(false);
         self.receipts.set_inflight(&job.id, true);
         let outcome = std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -475,7 +477,7 @@ impl Supervisor {
                     state.beat();
                 }
             });
-            scope.spawn(|| report(self, &state, rx, &done));
+            scope.spawn(|| report(self, &state, rx, &done, &closing, &drained));
             let ctx = JobCtx {
                 runtime: self.runtime.clone(),
                 cancel: state.cancel.clone(),
@@ -484,6 +486,14 @@ impl Supervisor {
             };
             let result = catch_unwind(AssertUnwindSafe(|| runner.execute(job.clone(), ctx)))
                 .unwrap_or_else(|_| JobResult::failure("The worker failed while running the job.", "runtime"));
+            // v1 posts every event before the job completes; the reporter posts what is still queued first.
+            closing.store(true, Ordering::SeqCst);
+            for _ in 0..10_000 {
+                if drained.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let outcome = self.finish(&job, &state, &result);
             done.store(true, Ordering::SeqCst);
             outcome
@@ -511,14 +521,28 @@ impl Supervisor {
     }
 }
 
-fn report(sup: &Supervisor, state: &JobState<'_>, rx: Receiver<(String, Value)>, done: &AtomicBool) {
+fn report(
+    sup: &Supervisor,
+    state: &JobState<'_>,
+    rx: Receiver<(String, Value)>,
+    done: &AtomicBool,
+    closing: &AtomicBool,
+    drained: &AtomicBool,
+) {
     let mut last_flush = sup.clock.monotonic_us();
     while !done.load(Ordering::SeqCst) {
+        if closing.load(Ordering::SeqCst) && !drained.load(Ordering::SeqCst) {
+            while let Ok((kind, data)) = rx.try_recv() {
+                state.post_event(kind, data);
+            }
+            drained.store(true, Ordering::SeqCst);
+            continue;
+        }
         match rx.try_recv() {
             Ok((kind, data)) => state.post_event(kind, data),
-            Err(_) => sup
-                .waiter
-                .wait(Duration::from_millis(100), &|| done.load(Ordering::SeqCst)),
+            Err(_) => sup.waiter.wait(Duration::from_millis(100), &|| {
+                done.load(Ordering::SeqCst) || (closing.load(Ordering::SeqCst) && !drained.load(Ordering::SeqCst))
+            }),
         }
         if let Some(reason) = &state.refusal {
             state.refuse_steers(0, Some(reason));

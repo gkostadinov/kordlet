@@ -4,8 +4,8 @@
 //! inventory matches its scenarios. `conformance` runs the scenarios against a system under test only when
 //! `KORDLET_CONFORMANCE_SUT` is set; `cargo xtask conformance --sut <s> --area <a>` sets it:
 //!
-//! * `KORDLET_CONFORMANCE_SUT`: `python` (the v1 oracle) or `rust-controller` (the Rust controller with Python
-//!   workers); the Rust worker arrives with its package.
+//! * `KORDLET_CONFORMANCE_SUT`: `python` (the v1 oracle), `rust-controller` (the Rust controller with Python
+//!   workers), `rust-worker` (v1's controller with Rust workers) or `rust` (both in Rust).
 //! * `KORDLET_CONFORMANCE_AREA`: an area, or `all`.
 //! * `KORDLET_CONFORMANCE_FILTER`: run only scenarios whose name contains this text.
 //! * `KORDLET_CONFORMANCE_JOBS`: scenarios run at the same time (default 4).

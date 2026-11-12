@@ -359,7 +359,7 @@ fn push_command(result: &mut JobResult, record: Value) {
     }
 }
 
-pub(crate) fn feed_id(job: &str, stage: &str, index: usize, now_us: i64) -> String {
+fn feed_id(job: &str, stage: &str, index: usize, now_us: i64) -> String {
     let digest = Sha256::digest(format!("{job}\0{stage}\0{index}\0{now_us}").as_bytes());
     hex::encode(digest)[..20].to_string()
 }
