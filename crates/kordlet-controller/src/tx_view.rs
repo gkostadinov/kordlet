@@ -85,24 +85,25 @@ impl Catalog {
 
     /// Loads every committed document in insertion order, kind by kind.
     pub fn load(readers: &ReadPool) -> Result<Catalog, JournalError> {
-        let mut kinds: Vec<EntityKind> = readers.all_entities()?.into_iter().map(|d| d.kind).collect();
-        kinds.dedup();
+        Ok(Catalog::from_documents(&crate::live_state::load_documents(readers)?))
+    }
+
+    /// The catalog of documents already read by `live_state::load_documents`.
+    pub fn from_documents(docs: &[EntityDoc]) -> Catalog {
         let mut inner = CatalogInner::default();
-        for kind in kinds {
-            for doc in readers.entities_of(kind.clone())? {
-                inner.insert_committed(
-                    key(&doc.kind, &doc.id),
-                    Entry {
-                        ordinal: inner.next,
-                        status: doc.status.clone(),
-                    },
-                );
-                inner.next += 1;
-            }
+        for doc in docs {
+            inner.insert_committed(
+                key(&doc.kind, &doc.id),
+                Entry {
+                    ordinal: inner.next,
+                    status: doc.status.clone(),
+                },
+            );
+            inner.next += 1;
         }
-        Ok(Catalog {
+        Catalog {
             inner: Mutex::new(inner),
-        })
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, CatalogInner> {

@@ -1,13 +1,17 @@
 //! Ingress: the one queue that feeds the writer.
 //!
 //! Every submission (owner action, worker report, timer firing, reactor output, admin command) goes through one
-//! unbounded channel to a dedicated thread. The thread hands each to the journal's writer as a job and passes the
+//! channel to a dedicated thread. The queue is bounded for callers: at most `Limits::ingress_queue` submissions
+//! through `Handle::submit` may wait for their commit and post-commit work at once, and one more is refused with
+//! `SubmitError::Overloaded` (v1's 429) instead of growing memory. The controller's own work (the clock's tick,
+//! timer firings, reactor output, shell jobs) is not counted, so overload never starves recovery; it is bounded by
+//! what the counted submissions and the clock produce. The thread hands each to the journal's writer as a job and passes the
 //! job's ticket to the post-commit stage in the same order, so the post-commit stage sees commits in the order the
 //! writer made them. Submitting from many tasks at once therefore never reorders `LiveState` or the bus. The
 //! caller's future only waits for an answer: dropping it does not stop the command or its post-commit work.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use kordlet_domain::Submission;
 use kordlet_journal::{Tx, TxError, WriterHandle};
@@ -23,6 +27,7 @@ pub(crate) enum Msg {
         sub: Submission,
         below_floor: bool,
         reply: Option<ReplyTx>,
+        counted: bool,
     },
     Shell {
         job: ShellJob,
@@ -36,6 +41,8 @@ pub(crate) enum Msg {
 #[derive(Clone)]
 pub(crate) struct Ingress {
     tx: mpsc::UnboundedSender<Msg>,
+    queued: Arc<AtomicUsize>,
+    cap: usize,
 }
 
 impl Ingress {
@@ -44,20 +51,34 @@ impl Ingress {
         engine: Arc<Engine>,
         writer: WriterHandle,
         pending: mpsc::UnboundedSender<Pending>,
+        cap: usize,
     ) -> std::io::Result<(Ingress, std::thread::JoinHandle<()>)> {
         let (tx, rx) = mpsc::unbounded_channel();
         let thread = std::thread::Builder::new()
             .name("kordlet-controller-ingress".into())
             .spawn(move || run(engine, writer, pending, rx))?;
-        Ok((Ingress { tx }, thread))
+        Ok((
+            Ingress {
+                tx,
+                queued: Arc::new(AtomicUsize::new(0)),
+                cap: cap.max(1),
+            },
+            thread,
+        ))
     }
 
-    /// Queues a submission. The answer arrives on the returned receiver after the commit and its post-commit work.
+    /// Queues a caller's submission, or refuses it when `cap` submissions are already waiting. The answer arrives
+    /// on the returned receiver after the commit and its post-commit work.
     pub(crate) fn submit(
         &self,
         sub: Submission,
         below_floor: bool,
-    ) -> oneshot::Receiver<Result<JobOutput, SubmitError>> {
+    ) -> Result<oneshot::Receiver<Result<JobOutput, SubmitError>>, SubmitError> {
+        let before = self.queued.fetch_add(1, Ordering::SeqCst);
+        if before >= self.cap {
+            self.queued.fetch_sub(1, Ordering::SeqCst);
+            return Err(SubmitError::Overloaded { queued: before });
+        }
         let (reply, rx) = oneshot::channel();
         if self
             .tx
@@ -65,12 +86,26 @@ impl Ingress {
                 sub,
                 below_floor,
                 reply: Some(reply),
+                counted: true,
             })
             .is_err()
         {
             // The receiver then answers a closed channel, which the caller reads as Unavailable.
+            self.queued.fetch_sub(1, Ordering::SeqCst);
         }
-        rx
+        Ok(rx)
+    }
+
+    /// A counted submission finished its post-commit work (or was dropped).
+    pub(crate) fn settled(&self) {
+        let _ = self
+            .queued
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+    }
+
+    /// Caller submissions waiting for their commit and post-commit work.
+    pub(crate) fn queued(&self) -> usize {
+        self.queued.load(Ordering::SeqCst)
     }
 
     /// Queues a submission nobody waits for (reactor output, the start-up command, the clock's tick).
@@ -79,6 +114,7 @@ impl Ingress {
             sub,
             below_floor,
             reply: None,
+            counted: false,
         });
     }
 
@@ -109,12 +145,13 @@ fn run(
 ) {
     while let Some(msg) = rx.blocking_recv() {
         let job = JOBS.fetch_add(1, Ordering::Relaxed);
-        let (ticket, reply) = match msg {
+        let (ticket, reply, counted) = match msg {
             Msg::Stop => break,
             Msg::Submit {
                 sub,
                 below_floor,
                 reply,
+                counted,
             } => {
                 let engine = engine.clone();
                 let run = move |tx: &mut Tx<'_>| crate::writer_loop::run_submission(&engine, tx, sub, job);
@@ -123,7 +160,7 @@ fn run(
                 } else {
                     writer.submit(run)
                 };
-                (ticket, reply)
+                (ticket, reply, counted)
             }
             Msg::Shell {
                 job: shell,
@@ -137,10 +174,18 @@ fn run(
                 } else {
                     writer.submit(run)
                 };
-                (ticket, reply)
+                (ticket, reply, false)
             }
         };
-        if pending.send(Pending { job, ticket, reply }).is_err() {
+        if pending
+            .send(Pending {
+                job,
+                ticket,
+                reply,
+                counted,
+            })
+            .is_err()
+        {
             break;
         }
     }

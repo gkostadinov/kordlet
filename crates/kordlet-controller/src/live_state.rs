@@ -86,6 +86,17 @@ impl std::fmt::Debug for LiveState {
     }
 }
 
+/// Every entity document, kind by kind, each kind in table order: the order `LiveState` and the catalog keep.
+pub fn load_documents(readers: &ReadPool) -> Result<Vec<EntityDoc>, JournalError> {
+    let mut kinds: Vec<EntityKind> = readers.all_entities()?.into_iter().map(|d| d.kind).collect();
+    kinds.dedup();
+    let mut out = Vec::new();
+    for kind in kinds {
+        out.extend(readers.entities_of(kind)?);
+    }
+    Ok(out)
+}
+
 impl LiveState {
     /// An empty cache that serves `indexes` and reads what it does not hold through `readers`.
     pub fn empty(indexes: Vec<IndexSpec>, readers: Option<ReadPool>) -> LiveState {
@@ -97,6 +108,9 @@ impl LiveState {
     }
 
     /// Rebuilds the cache from the journal's documents, leases and head.
+    ///
+    /// The cache holds every entity document, terminal ones included (plan: "non-terminal"); keeping terminal
+    /// documents out needs a status-filtered read in the journal and is recorded as a follow-up.
     pub fn rebuild(readers: &ReadPool, indexes: Vec<IndexSpec>) -> Result<LiveState, JournalError> {
         let live = LiveState::empty(indexes, Some(readers.clone()));
         live.reload(readers)?;
@@ -106,17 +120,20 @@ impl LiveState {
     /// Replaces the cache's contents with the journal's. The caller makes sure nothing commits meanwhile (it runs
     /// as a writer job, or before the writer loop starts), so the documents and the head belong together.
     pub fn reload(&self, readers: &ReadPool) -> Result<(), JournalError> {
+        let docs = load_documents(readers)?;
+        self.reload_with(readers, docs)
+    }
+
+    /// [`LiveState::reload`] with the documents already read by [`load_documents`] (start-up shares one read with
+    /// the catalog).
+    pub fn reload_with(&self, readers: &ReadPool, docs: Vec<EntityDoc>) -> Result<(), JournalError> {
         let head = readers.head()?.map_or(0, |c| c.seq);
-        let mut kinds: Vec<EntityKind> = readers.all_entities()?.into_iter().map(|d| d.kind).collect();
-        kinds.dedup();
         let mut fresh = Inner {
             last_seq: head,
             ..Inner::default()
         };
-        for kind in kinds {
-            for doc in readers.entities_of(kind)? {
-                fresh.put(&self.indexes, doc);
-            }
+        for doc in docs {
+            fresh.put(&self.indexes, doc);
         }
         for lease in readers.leases()? {
             fresh

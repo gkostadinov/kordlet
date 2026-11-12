@@ -10,7 +10,7 @@
 //! [`try_start_with`] answers the error instead and lets a test or the simulator plant its own decider.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,14 +24,14 @@ use kordlet_kit::Kit;
 use kordlet_net::LiveGrant;
 use kordlet_types::{BoxFut, Clock, Entropy};
 use serde_json::{Map, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::bus::{Bus, BusLimits, EphemeralBus, EventStream};
 use crate::disk_guard::{DiskGuard, FreeBytes};
 use crate::ingress::Ingress;
 use crate::live_state::LiveState;
-use crate::reactor::Outbox;
+use crate::reactor::{Outbox, Reactor, ViolationLimiter};
 use crate::timers::TimerRoute;
 use crate::tx_view::Catalog;
 use crate::writer_loop::{Decider, Engine, JobOutput, SubmitError};
@@ -55,6 +55,8 @@ pub struct Limits {
     pub idem_ttl_us: Option<i64>,
     /// Events at the head of the chain that start-up verifies.
     pub tail_check: usize,
+    /// Caller submissions that may wait for the writer at once before `SubmitError::Overloaded` (see `ingress.rs`).
+    pub ingress_queue: usize,
 }
 
 impl Default for Limits {
@@ -68,6 +70,7 @@ impl Default for Limits {
             disk_check_interval: Duration::from_secs(5),
             idem_ttl_us: Some(7 * 24 * 3600 * 1_000_000),
             tail_check: 1024,
+            ingress_queue: 4096,
         }
     }
 }
@@ -131,6 +134,8 @@ pub struct StartOptions {
     pub entropy: Box<dyn Entropy>,
     /// The kit by default.
     pub prompts: Option<Arc<dyn Prompts + Send + Sync>>,
+    /// `kordlet_domain::react` by default.
+    pub reactor: Reactor,
 }
 
 impl Default for StartOptions {
@@ -140,6 +145,7 @@ impl Default for StartOptions {
             timer_route: crate::timers::route,
             entropy: Box::new(kordlet_secrets::sign::OsEntropy),
             prompts: None,
+            reactor: kordlet_domain::react,
         }
     }
 }
@@ -164,7 +170,12 @@ pub struct Core {
     pub(crate) ephemeral: EphemeralBus,
     pub(crate) outbox: Outbox,
     pub(crate) disk: DiskGuard,
-    pub(crate) clock_failed: AtomicBool,
+    /// Set once when the clock's tick fails (`clock_driver.rs`).
+    pub(crate) clock_failed: watch::Sender<bool>,
+    /// Due timers the clock driver skips until the next start: unknown kind, or a firing that failed.
+    pub(crate) skipped_timers: Mutex<HashSet<(String, i64)>>,
+    pub(crate) reactor: Reactor,
+    pub(crate) violations: ViolationLimiter,
     stopped: AtomicBool,
     reloading: Arc<AtomicBool>,
     services: Mutex<HashMap<&'static str, Arc<dyn Any + Send + Sync>>>,
@@ -174,7 +185,7 @@ pub struct Core {
     hooks: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -187,16 +198,39 @@ impl Core {
         let live = self.live.clone();
         let readers = self.journal.readers();
         let reloading = self.reloading.clone();
+        let job_flag = reloading.clone();
         let rx = self.ingress.shell(
             Box::new(move |_, _tx, _| {
                 let reloaded = live.reload(&readers);
-                reloading.store(false, Ordering::SeqCst);
+                job_flag.store(false, Ordering::SeqCst);
                 reloaded.map_err(|e| TxError::Corrupt(e.to_string()))?;
                 Ok(JobOutput::default())
             }),
             true,
         );
-        drop(rx);
+        // A job that never ran (the writer stopped) or failed must not leave the flag set forever.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                if !matches!(rx.await, Ok(Ok(_))) {
+                    reloading.store(false, Ordering::SeqCst);
+                }
+            });
+        } else {
+            drop(rx);
+            reloading.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// A background part of the controller ended unexpectedly: enter degraded mode `mode` and record it.
+    pub(crate) fn part_failed(&self, mode: &str, what: &str) {
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        tracing::error!(mode, what, "a background part of the controller stopped");
+        let mut detail = Map::new();
+        detail.insert("part".into(), Value::String(what.to_string()));
+        self.live.set_degraded(mode, Some(detail));
+        crate::reactor::record_violation(self, mode, None);
     }
 
     fn spawn(&self, task: JoinHandle<()>) {
@@ -219,8 +253,13 @@ impl Handle {
         &self.core
     }
 
-    /// Submits a command to the single writer. Failures of the shell itself (an internal error, a full disk)
-    /// answer `Rejection::RateLimited`; `submit_detailed` keeps their cause.
+    /// Submits a command to the single writer (the contract of plan section 3.7).
+    ///
+    /// `Rejection` has no variant for a failure of the shell itself, so every [`SubmitError`] other than a
+    /// rejection answers `Rejection::RateLimited` (v1's 429 with `Retry-After: 60`): a decider panic or failed
+    /// transaction (`Internal`), low or full disk, an overloaded queue, a failed clock, a stopped controller. An
+    /// HTTP facade that must answer v1's 500 for an internal error, or show the disk numbers, calls
+    /// [`Handle::submit_detailed`] and maps the cause itself.
     pub fn submit(&self, sub: Submission) -> BoxFut<'static, Result<Reply, Rejection>> {
         let fut = self.submit_detailed(sub);
         Box::pin(async move { fut.await.map_err(SubmitError::into_rejection) })
@@ -232,6 +271,9 @@ impl Handle {
         if core.stopped.load(Ordering::SeqCst) {
             return Box::pin(async { Err(SubmitError::Unavailable) });
         }
+        if *core.clock_failed.borrow() {
+            return Box::pin(async { Err(SubmitError::ClockFailed) });
+        }
         if core.journal.disk_full() && !core.disk.read_only() {
             crate::disk_guard::on_disk_full(&core);
         }
@@ -239,7 +281,10 @@ impl Handle {
             return Box::pin(async move { Err(e) });
         }
         let below_floor = !crate::disk_guard::starts_new_work(&sub.command);
-        let rx = core.ingress.submit(sub, below_floor);
+        let rx = match core.ingress.submit(sub, below_floor) {
+            Ok(rx) => rx,
+            Err(e) => return Box::pin(async move { Err(e) }),
+        };
         Box::pin(async move {
             match rx.await {
                 Ok(Ok(out)) => match out.reply {
@@ -269,9 +314,16 @@ impl Handle {
         let rx = core.ingress.shell(
             Box::new(move |_, tx, _| {
                 let e = tx.redact_event(seq, &reason, &by, now)?;
+                // The tombstoned form, for the bus's ring (the original payload must not be served again).
+                let replaced = tx
+                    .events_after(seq - 1, 1)?
+                    .into_iter()
+                    .filter(|r| r.seq == seq)
+                    .collect();
                 Ok(JobOutput {
                     value: Value::from(e.seq),
                     first_seq: Some(e.seq),
+                    replaced,
                     ..JobOutput::default()
                 })
             }),
@@ -326,9 +378,24 @@ impl Handle {
         self.core.disk.read_only()
     }
 
-    /// Whether the clock's tick failed. The binary exits then, as v1 does, so the service manager restarts it.
+    /// Whether the clock's tick failed. The controller then refuses commands; the binary exits, as v1 does, so the
+    /// service manager restarts it.
     pub fn clock_failed(&self) -> bool {
-        self.core.clock_failed.load(Ordering::SeqCst)
+        *self.core.clock_failed.borrow()
+    }
+
+    /// Resolves when the clock's tick fails. The binary selects on it and exits (v1 shuts its server down "rather
+    /// than keep accepting work without durable recovery checks"), so the service manager restarts the controller.
+    pub fn clock_failed_signal(&self) -> BoxFut<'static, ()> {
+        let mut rx = self.core.clock_failed.subscribe();
+        Box::pin(async move {
+            let _ = rx.wait_for(|failed| *failed).await;
+        })
+    }
+
+    /// Caller submissions waiting for their commit and post-commit work (bounded by `Limits::ingress_queue`).
+    pub fn queued(&self) -> usize {
+        self.core.ingress.queued()
     }
 
     /// One check of the disk guard (it also runs every `Limits::disk_check_interval`).
@@ -402,8 +469,12 @@ pub fn try_start_with(
     let cfg = Arc::new(cfg);
     let readers = journal.readers();
     let last_alive = readers.last_alive()?;
-    let catalog = Arc::new(Catalog::load(&readers)?);
-    let live = Arc::new(LiveState::rebuild(&readers, crate::live_state::declared_indexes())?);
+    // One read of the documents serves the catalog and the live state.
+    let docs = crate::live_state::load_documents(&readers)?;
+    let catalog = Arc::new(Catalog::from_documents(&docs));
+    let live = LiveState::empty(crate::live_state::declared_indexes(), Some(readers.clone()));
+    live.reload_with(&readers, docs)?;
+    let live = Arc::new(live);
     let head = readers.head()?.map_or(0, |c| c.seq);
     let tail = verify_tail(&readers, cfg.limits.tail_check);
     let kit = Arc::new(kit);
@@ -421,7 +492,8 @@ pub fn try_start_with(
         timer_route: opts.timer_route,
     });
     let (pending_tx, pending_rx) = mpsc::unbounded_channel();
-    let (ingress, ingress_thread) = Ingress::spawn(engine.clone(), journal.writer(), pending_tx)?;
+    let (ingress, ingress_thread) =
+        Ingress::spawn(engine.clone(), journal.writer(), pending_tx, cfg.limits.ingress_queue)?;
     let core = Arc::new(Core {
         cfg: cfg.clone(),
         journal: journal.clone(),
@@ -436,7 +508,10 @@ pub fn try_start_with(
             cfg.limits.disk_floor_bytes,
             cfg.limits.free_bytes,
         ),
-        clock_failed: AtomicBool::new(false),
+        clock_failed: watch::channel(false).0,
+        skipped_timers: Mutex::new(HashSet::new()),
+        reactor: opts.reactor,
+        violations: ViolationLimiter::default(),
         stopped: AtomicBool::new(false),
         reloading: Arc::new(AtomicBool::new(false)),
         services: Mutex::new(HashMap::new()),
@@ -495,7 +570,7 @@ pub fn try_start_with(
         if let Some(state) = service.state {
             lock(&core.services).insert(service.name, state);
         }
-        core.spawn(service.task);
+        core.spawn(tokio::spawn(supervise(core.clone(), service.name, service.task)));
     }
     Ok(handle)
 }
@@ -558,7 +633,7 @@ async fn drive_async(core: Arc<Core>, p: Box<dyn AsyncProjection>) {
         })
         .await;
         let Ok((p, outcome)) = stepped else {
-            tracing::error!("a projection with its own database panicked; it stops until the next start");
+            core.part_failed(PROJECTION_FAILED, "a projection with its own database panicked");
             return;
         };
         let name = p.name();
@@ -576,6 +651,33 @@ async fn drive_async(core: Arc<Core>, p: Box<dyn AsyncProjection>) {
             }
         }
     }
+}
+
+/// The degraded mode a projection with its own database that stopped leaves.
+pub const PROJECTION_FAILED: &str = "projection_stopped";
+/// The degraded mode a service task that ended before shutdown leaves.
+pub const SERVICE_FAILED: &str = "service_stopped";
+
+/// Aborts the task it guards when dropped, so aborting the supervisor at shutdown stops the service too.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Watches a service task: one that ends before shutdown (returned or panicked) leaves the degraded mode
+/// [`SERVICE_FAILED`] and an invariant violation, instead of a silent stall.
+async fn supervise(core: Arc<Core>, name: &'static str, task: JoinHandle<()>) {
+    let _guard = AbortOnDrop(task.abort_handle());
+    let ended = task.await;
+    let what = match ended {
+        Err(e) if e.is_panic() => format!("service {name} panicked"),
+        Err(_) => return,
+        Ok(()) => format!("service {name} returned"),
+    };
+    core.part_failed(SERVICE_FAILED, &what);
 }
 
 /// Runs the factory of every service module of this crate and then the ones the binary handed in.

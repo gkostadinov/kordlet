@@ -5,8 +5,12 @@
 //! polling are services of their own). As in v1 a pass waits for the previous one, and the wait comes first. When a
 //! tick fails (its decider panicked or its transaction failed), v1 stops the clock and shuts the controller down
 //! "rather than keep accepting work without durable recovery checks": here the driver stops, the controller enters
-//! the degraded mode `clock_failed`, and `Handle::clock_failed` tells the binary to exit, so the service manager
-//! restarts it (crash-only). A tick refused because the disk is full is not a failure.
+//! the degraded mode `clock_failed`, refuses every later command with `SubmitError::ClockFailed`, and
+//! `Handle::clock_failed_signal` resolves so the binary exits and the service manager restarts it (crash-only).
+//! A tick refused because the disk is full is not a failure.
+//!
+//! A timer the route does not know, or whose firing panicked, is skipped by later passes until the next start (it
+//! stays due in the journal), so it costs one writer job per start rather than one every pass.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,6 +57,10 @@ pub async fn fire_due(handle: &Handle) -> usize {
     };
     let mut fired = 0;
     for timer in due {
+        let skip_key = (timer.id.clone(), timer.due.0);
+        if crate::startup::lock(&core.skipped_timers).contains(&skip_key) {
+            continue;
+        }
         let id = timer.id.clone();
         let out = core
             .ingress
@@ -63,7 +71,16 @@ pub async fn fire_due(handle: &Handle) -> usize {
             .await;
         match out {
             Ok(Ok(out)) if crate::timers::fired(&out.value) => fired += 1,
-            Ok(Ok(_)) => {}
+            Ok(Ok(out)) => {
+                if let Some(kind) = out.value.get("unknown_kind") {
+                    tracing::warn!(timer = %timer.id, %kind, "a due timer has a kind this release does not know; skipped until the next start");
+                    crate::startup::lock(&core.skipped_timers).insert(skip_key);
+                }
+            }
+            Ok(Err(SubmitError::Internal)) => {
+                tracing::error!(timer = %timer.id, "a timer's firing failed; it stays due and is skipped until the next start");
+                crate::startup::lock(&core.skipped_timers).insert(skip_key);
+            }
             Ok(Err(e)) => tracing::warn!(timer = %timer.id, error = %e, "a timer could not fire"),
             Err(_) => return fired,
         }
@@ -87,7 +104,7 @@ pub(crate) async fn run(core: Arc<Core>, period: Duration) {
             let mut detail = Map::new();
             detail.insert("error".into(), Value::String(format!("{:?}", p.tick)));
             core.live.set_degraded(CLOCK_FAILED, Some(detail));
-            core.clock_failed.store(true, std::sync::atomic::Ordering::SeqCst);
+            core.clock_failed.send_replace(true);
             return;
         }
     }

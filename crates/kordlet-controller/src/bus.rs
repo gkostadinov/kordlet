@@ -27,7 +27,8 @@ pub enum StreamItem {
     /// A committed event.
     Event(Arc<Envelope>),
     /// The subscriber fell too far behind: it should subscribe again after `last_seq`, the last sequence this stream
-    /// delivered (or the one it was opened after). The stream ends after this item.
+    /// delivered (or the one it was opened after). Also sent, with the journal head, to a subscriber that resumes
+    /// after a sequence the journal does not have. The stream ends after this item.
     Resync { last_seq: i64 },
 }
 
@@ -149,6 +150,33 @@ impl Bus {
         true
     }
 
+    /// Replaces the ring's copy of a published envelope with its committed form after a redaction, so a subscriber
+    /// that resumes from the ring later gets the tombstone, not the original payload. Subscribers that already
+    /// received the original (live, or holding it in a catch-up batch) cannot be recalled; they learn of the
+    /// redaction from the `system.event_redacted` event that follows. Answers whether the ring held it.
+    pub fn replace(&self, e: Arc<Envelope>) -> bool {
+        let mut ring = self.inner.ring.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(front) = ring.front().map(|f| f.seq) else {
+            return false;
+        };
+        let Ok(at) = usize::try_from(e.seq - front) else {
+            return false;
+        };
+        match ring.get_mut(at) {
+            Some(slot) if slot.seq == e.seq => {
+                *slot = e;
+                true
+            }
+            _ => match ring.iter_mut().find(|s| s.seq == e.seq) {
+                Some(slot) => {
+                    *slot = e;
+                    true
+                }
+                None => false,
+            },
+        }
+    }
+
     /// Events after `after` held by the ring, or `None` when the ring no longer reaches back that far.
     fn ring_after(&self, after: i64) -> Option<Vec<Arc<Envelope>>> {
         let ring = self.inner.ring.lock().unwrap_or_else(|p| p.into_inner());
@@ -184,6 +212,7 @@ impl Bus {
             cursor: after_seq,
             backlog: VecDeque::new(),
             live: after_seq >= self.last_seq(),
+            checked_ahead: false,
             done: false,
         };
         let inner = futures_util::stream::unfold(state, |mut s| async move {
@@ -201,6 +230,8 @@ struct SubState {
     backlog: VecDeque<Arc<Envelope>>,
     /// Caught up: further events come from the live channel, whose lag is the resync signal.
     live: bool,
+    /// Whether a cursor ahead of the bus was checked against the journal head.
+    checked_ahead: bool,
     done: bool,
 }
 
@@ -222,6 +253,20 @@ impl SubState {
                     return Some(StreamItem::Event(e));
                 }
                 continue;
+            }
+            if self.cursor > self.bus.last_seq() && !self.checked_ahead {
+                // Resuming after a sequence the bus has not published: wrong cursor, or one from another journal.
+                // The journal decides, since the post-commit stage may still be publishing a commit.
+                self.checked_ahead = true;
+                let readers = self.bus.inner.readers.clone();
+                let head = tokio::task::spawn_blocking(move || readers.head()).await;
+                if let Ok(Ok(head)) = head {
+                    let head = head.map_or(0, |c| c.seq);
+                    if self.cursor > head {
+                        self.done = true;
+                        return Some(StreamItem::Resync { last_seq: head });
+                    }
+                }
             }
             if self.cursor >= self.bus.last_seq() {
                 self.live = true;

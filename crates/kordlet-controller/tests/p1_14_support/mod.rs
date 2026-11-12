@@ -13,7 +13,9 @@
 //! | `test:lease:<step>` | grants a lease on attempt data.attempt (and a worker contact) |
 //! | `test:renew:<step>` | renews the lease of attempt data.attempt to data.until |
 //! | `test:volatile:<step>` | writes a volatile value |
-//! | `test:timer:<id>` | sets a timer of kind `test.ping`, due data.due (microseconds) |
+//! | `test:timer:<id>` | sets a timer of kind data.kind (default `test.ping`), due data.due (microseconds), payload data.payload |
+//! | `test:rearm:<id>` | re-arms timer `<id>` as a `test.ping` due data.due and writes setting `rearmed` |
+//! | `test:cancel:<id>` | cancels timer `<id>` and writes setting `cancelled` |
 //! | `test:outbox:<service>` | emits an outbound item for `<service>` |
 //! | `test:random` | answers a random number and writes it as setting `random` |
 //! | `test:read` | answers the queued steps and the workers this transaction sees, in order |
@@ -135,9 +137,22 @@ pub fn config() -> Config {
     c
 }
 
-/// The route of the test timers: `test.ping` writes the setting `pinged`.
+/// The route of the test timers: `test.ping` writes the setting `pinged`; `test.rearm` re-arms itself at
+/// payload.next; `test.cancel` cancels itself; `test.reject` is refused; `test.panic` panics; any other kind is
+/// unknown.
 pub fn test_route(timer: &Timer) -> Option<Submission> {
-    (timer.kind == "test.ping").then(|| cmd("test:set:pinged", json!({"id": timer.id})))
+    let id = &timer.id;
+    match timer.kind.as_str() {
+        "test.ping" => Some(cmd("test:set:pinged", json!({"id": id}))),
+        "test.rearm" => Some(cmd(
+            &format!("test:rearm:{id}"),
+            json!({"due": timer.payload.get("next").cloned().unwrap_or(Value::Null)}),
+        )),
+        "test.cancel" => Some(cmd(&format!("test:cancel:{id}"), json!(null))),
+        "test.reject" => Some(cmd("test:nothing", json!(null))),
+        "test.panic" => Some(cmd("test:panic", json!(null))),
+        _ => None,
+    }
 }
 
 /// The kit value the controller is started with. The test commands never render a prompt.
@@ -161,10 +176,29 @@ pub fn start_with_decider(
 ) -> Handle {
     let opts = StartOptions {
         decider,
+        ..test_options()
+    };
+    start_with_options(journal, clock, cfg, ext, opts)
+}
+
+/// The planted parts of the tests: the planted decider, the test timer route, seeded entropy, no kit.
+pub fn test_options() -> StartOptions {
+    StartOptions {
+        decider: planted,
         timer_route: test_route,
         entropy: Box::new(Seeded(7)),
         prompts: Some(Arc::new(NoKit)),
-    };
+        reactor: kordlet_domain::react,
+    }
+}
+
+pub fn start_with_options(
+    journal: Journal,
+    clock: Arc<ManualClock>,
+    cfg: Config,
+    ext: Extensions,
+    opts: StartOptions,
+) -> Handle {
     try_start_with(
         cfg,
         journal,
@@ -285,9 +319,25 @@ fn test_command(ctx: &mut Ctx<'_>, key: &str, data: &Value) -> Result<Decision, 
                 id: arg.to_string(),
                 due: TsUs(data.get("due").and_then(Value::as_i64).unwrap_or(0)),
                 stream: "system".into(),
+                kind: data.get("kind").and_then(Value::as_str).unwrap_or("test.ping").into(),
+                payload: data.get("payload").cloned().unwrap_or_else(|| json!({})),
+            });
+            Ok(d)
+        }
+        "rearm" => {
+            let mut d = Decision::events(vec![settings::put("rearmed", json!(arg))]);
+            d.timers.push(TimerOp::Set {
+                id: arg.to_string(),
+                due: TsUs(data.get("due").and_then(Value::as_i64).unwrap_or(0)),
+                stream: "system".into(),
                 kind: "test.ping".into(),
                 payload: json!({}),
             });
+            Ok(d)
+        }
+        "cancel" => {
+            let mut d = Decision::events(vec![settings::put("cancelled", json!(arg))]);
+            d.timers.push(TimerOp::Cancel { id: arg.to_string() });
             Ok(d)
         }
         "outbox" => {

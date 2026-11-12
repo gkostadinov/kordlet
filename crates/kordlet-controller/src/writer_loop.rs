@@ -38,6 +38,11 @@ pub enum SubmitError {
     ReadOnly { free: Option<u64>, floor: u64 },
     /// The controller is stopping or stopped.
     Unavailable,
+    /// The clock's tick failed: the controller refuses commands and the binary must exit so the service manager
+    /// restarts it (`Handle::clock_failed_signal`).
+    ClockFailed,
+    /// More commands are waiting for the writer than `Limits::ingress_queue` allows; try again shortly.
+    Overloaded { queued: usize },
 }
 
 impl fmt::Display for SubmitError {
@@ -60,6 +65,16 @@ impl fmt::Display for SubmitError {
                 ),
             },
             SubmitError::Unavailable => write!(f, "the controller is not running"),
+            SubmitError::ClockFailed => write!(
+                f,
+                "the controller's clock stopped after a failed tick; it refuses commands until it restarts"
+            ),
+            SubmitError::Overloaded { queued } => {
+                write!(
+                    f,
+                    "{queued} commands are already waiting for the writer; try again shortly"
+                )
+            }
         }
     }
 }
@@ -68,15 +83,18 @@ impl std::error::Error for SubmitError {}
 
 impl SubmitError {
     /// The closest `Rejection`, for callers of `Handle::submit`. `Rejection` has no variant for an internal or
-    /// temporary failure, so those answer `RateLimited` (try again later); `Handle::submit_detailed` keeps the cause
-    /// and its numbers.
+    /// temporary failure, so every failure of the shell answers `RateLimited` (v1's 429, try again later). An HTTP
+    /// facade that must answer v1's 500 for a decider panic, or name a full disk, calls `Handle::submit_detailed`
+    /// and maps [`SubmitError`] itself: `Internal` is v1's 500.
     pub fn into_rejection(self) -> Rejection {
         match self {
             SubmitError::Rejected(r) => r,
             SubmitError::Internal
             | SubmitError::LowDisk { .. }
             | SubmitError::ReadOnly { .. }
-            | SubmitError::Unavailable => Rejection::RateLimited,
+            | SubmitError::Unavailable
+            | SubmitError::ClockFailed
+            | SubmitError::Overloaded { .. } => Rejection::RateLimited,
         }
     }
 
@@ -121,6 +139,10 @@ pub struct JobOutput {
     pub value: Value,
     /// The sequence of the first event the job appended, if any.
     pub first_seq: Option<i64>,
+    /// The ids of the timers the decision set or cancelled.
+    pub timers_touched: Vec<String>,
+    /// Envelopes whose committed form changed (a redacted payload): the bus replaces its copy before publishing.
+    pub replaced: Vec<Envelope>,
 }
 
 impl JobOutput {
@@ -364,7 +386,11 @@ pub(crate) fn write_decision(
     if let Some((scope, key, digest, response, expires)) = receipt {
         tx.put_idem(&scope, &key, &digest, &response, expires)?;
     }
+    let mut timers_touched = Vec::with_capacity(timers.len());
     for op in timers {
+        match &op {
+            TimerOp::Set { id, .. } | TimerOp::Cancel { id } => timers_touched.push(id.clone()),
+        }
         match op {
             TimerOp::Set {
                 id,
@@ -413,6 +439,8 @@ pub(crate) fn write_decision(
         outbox,
         value: Value::Null,
         first_seq: envelopes.first().map(|e| e.seq),
+        timers_touched,
+        replaced: Vec::new(),
     })
 }
 
@@ -432,26 +460,68 @@ pub(crate) struct Pending {
     pub job: u64,
     pub ticket: kordlet_journal::Ticket<JobOutput>,
     pub reply: Option<ReplyTx>,
+    /// Counted against `Limits::ingress_queue` until its post-commit work is done.
+    pub counted: bool,
 }
 
 /// The post-commit stage: waits for each ticket in order and does everything that follows a commit.
+///
+/// Each item runs under `catch_unwind`: a panic in the post-commit work of one commit is recorded (degraded mode
+/// `post_commit`, `system.invariant_violation`), `LiveState` is rebuilt, the caller gets an internal error, and the
+/// stage goes on with the next commit, so the ingress never stops answering.
 pub(crate) async fn post_commit_loop(core: Arc<Core>, mut rx: tokio::sync::mpsc::UnboundedReceiver<Pending>) {
+    use futures_util::FutureExt;
     while let Some(p) = rx.recv().await {
-        let result = p.ticket.await;
-        let answer = match result {
-            Ok(Committed { value, events }) => {
-                core.engine.catalog.promote(p.job);
-                after_commit(&core, &events, &value).await;
-                Ok(value)
-            }
-            Err(e) => {
-                core.engine.catalog.discard(p.job);
-                after_failure(&core, &e).await;
-                Err(SubmitError::from_tx(&e, core.cfg.limits.disk_floor_bytes))
+        let Pending {
+            job,
+            ticket,
+            reply,
+            counted,
+        } = p;
+        let item = AssertUnwindSafe(post_commit_item(&core, job, ticket))
+            .catch_unwind()
+            .await;
+        if counted {
+            core.ingress.settled();
+        }
+        let answer = match item {
+            Ok(answer) => answer,
+            Err(_) => {
+                tracing::error!(
+                    job,
+                    "the post-commit work of a commit panicked; the live state is rebuilt"
+                );
+                core.engine.catalog.discard(job);
+                core.live.set_degraded(POST_COMMIT_FAILED, Some(Map::new()));
+                crate::reactor::record_violation(&core, "post_commit_panicked", None);
+                core.live_doubt();
+                Err(SubmitError::Internal)
             }
         };
-        if let Some(reply) = p.reply {
+        if let Some(reply) = reply {
             let _ = reply.send(answer);
+        }
+    }
+}
+
+/// The degraded mode a panic in the post-commit stage leaves.
+pub const POST_COMMIT_FAILED: &str = "post_commit";
+
+async fn post_commit_item(
+    core: &Arc<Core>,
+    job: u64,
+    ticket: kordlet_journal::Ticket<JobOutput>,
+) -> Result<JobOutput, SubmitError> {
+    match ticket.await {
+        Ok(Committed { value, events }) => {
+            core.engine.catalog.promote(job);
+            after_commit(core, &events, &value).await;
+            Ok(value)
+        }
+        Err(e) => {
+            core.engine.catalog.discard(job);
+            after_failure(core, &e).await;
+            Err(SubmitError::from_tx(&e, core.cfg.limits.disk_floor_bytes))
         }
     }
 }
@@ -524,6 +594,9 @@ fn publish_all(core: &Core, envelopes: &[Envelope]) -> Vec<Envelope> {
 }
 
 async fn after_commit(core: &Arc<Core>, events: &[Envelope], out: &JobOutput) {
+    for e in &out.replaced {
+        core.bus.replace(Arc::new(e.clone()));
+    }
     let fresh = publish(core, events).await;
     core.live.apply_ops(&out.leases, &out.volatile);
     for o in &out.outbox {

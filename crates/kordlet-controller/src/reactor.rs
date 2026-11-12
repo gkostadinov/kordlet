@@ -2,7 +2,9 @@
 //!
 //! The reactor calls the pure `kordlet_domain::react` on `LiveState` with the envelopes just applied and submits
 //! what it returns as new commands. Nothing polls. A reactor that panics is caught: the panic is logged, recorded as
-//! `system.invariant_violation` and the controller goes on.
+//! `system.invariant_violation` and the controller goes on. The reactor never sees `system.invariant_violation`
+//! events, and the shell records at most one violation per invariant per [`VIOLATION_INTERVAL_US`] (counting the
+//! ones it suppressed), so a failure driven by state rather than by one event cannot feed itself through the journal.
 //!
 //! The outbox routes each `Outbound` item to the service that performs it, by name: `Outbound::Service` names its
 //! service, `Outbound::RouteChoice` goes to [`ROUTER_SERVICE`] and `Outbound::Worker` to [`WORKER_SERVICE`]. A
@@ -11,6 +13,9 @@
 //! items are not durable: a decider that needs an answer keeps a timer or re-emits on the next tick.
 
 use std::collections::{HashMap, VecDeque};
+
+use kordlet_domain::Submission;
+use kordlet_types::{Flags, TsUs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
@@ -28,6 +33,44 @@ pub const ROUTER_SERVICE: &str = "router_choice";
 pub const WORKER_SERVICE: &str = "worker_messages";
 /// Items kept per service that has not taken its receiver.
 pub const OUTBOX_BUFFER: usize = 1024;
+/// The shortest interval between two recorded violations of one invariant (one minute).
+pub const VIOLATION_INTERVAL_US: u64 = 60_000_000;
+/// The event kind the reactor never reacts to.
+pub const INVARIANT_VIOLATION_KIND: &str = "system.invariant_violation";
+
+/// The pure reactor the post-commit stage calls; `kordlet_domain::react` unless a test plants another.
+pub type Reactor =
+    fn(&dyn kordlet_domain::View, &[Envelope], TsUs, &Flags, &kordlet_domain::config::Config) -> Vec<Submission>;
+
+/// Rate limit of the shell's own invariant violations, per invariant.
+#[derive(Default)]
+pub struct ViolationLimiter {
+    last: Mutex<HashMap<String, (u64, u64)>>,
+}
+
+impl ViolationLimiter {
+    /// Whether a violation of `invariant` at monotonic time `now_us` is recorded; when it is, answers how many were
+    /// suppressed since the last recorded one.
+    pub fn admit(&self, invariant: &str, now_us: u64) -> Option<u64> {
+        let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        match last.get_mut(invariant) {
+            Some((at, suppressed)) if now_us.saturating_sub(*at) < VIOLATION_INTERVAL_US => {
+                *suppressed += 1;
+                None
+            }
+            Some((at, suppressed)) => {
+                let n = *suppressed;
+                *at = now_us;
+                *suppressed = 0;
+                Some(n)
+            }
+            None => {
+                last.insert(invariant.to_string(), (now_us, 0));
+                Some(0)
+            }
+        }
+    }
+}
 
 /// The service an outbound item goes to.
 pub fn service_of(o: &Outbound) -> &str {
@@ -105,13 +148,25 @@ impl Outbox {
 
 /// Runs the pure reactor on what was just applied and submits its output.
 pub(crate) fn react(core: &Arc<Core>, applied: &[Envelope]) {
+    let owned: Vec<Envelope>;
+    let applied = if applied.iter().any(|e| e.kind == INVARIANT_VIOLATION_KIND) {
+        owned = applied
+            .iter()
+            .filter(|e| e.kind != INVARIANT_VIOLATION_KIND)
+            .cloned()
+            .collect();
+        &owned[..]
+    } else {
+        applied
+    };
     if applied.is_empty() {
         return;
     }
     let now = core.engine.clock.now();
     let live: &crate::LiveState = &core.live;
+    let reactor = core.reactor;
     let reacted = catch_unwind(AssertUnwindSafe(|| {
-        kordlet_domain::react(live, applied, now, &core.cfg.flags, &core.cfg.domain)
+        reactor(live, applied, now, &core.cfg.flags, &core.cfg.domain)
     }));
     match reacted {
         Ok(subs) => {
@@ -127,11 +182,22 @@ pub(crate) fn react(core: &Arc<Core>, applied: &[Envelope]) {
     }
 }
 
-/// Journals `system.invariant_violation` for a failure of the shell itself.
+/// Journals `system.invariant_violation` for a failure of the shell itself, at most once per invariant per
+/// [`VIOLATION_INTERVAL_US`]; the next recorded one carries the number suppressed in between.
 pub(crate) fn record_violation(core: &Core, invariant: &str, seq: Option<i64>) {
+    let Some(suppressed) = core.violations.admit(invariant, core.engine.clock.monotonic_us()) else {
+        tracing::warn!(
+            invariant,
+            "an invariant violation was not journaled: one was recorded less than a minute ago"
+        );
+        return;
+    };
     let mut detail = Map::new();
     if let Some(seq) = seq {
         detail.insert("seq".into(), Value::from(seq));
+    }
+    if suppressed > 0 {
+        detail.insert("suppressed".into(), Value::from(suppressed));
     }
     let event = NewEvent {
         stream: "system:invariants".into(),
@@ -192,6 +258,17 @@ mod tests {
         drop(rx);
         outbox.dispatch(item("push", 3));
         assert_eq!(outbox.waiting("push"), 1, "a stopped service's items are kept");
+    }
+
+    #[test]
+    fn violations_are_recorded_once_a_minute_with_a_count() {
+        let limiter = ViolationLimiter::default();
+        assert_eq!(limiter.admit("a", 0), Some(0));
+        assert_eq!(limiter.admit("a", 1_000), None);
+        assert_eq!(limiter.admit("b", 1_000), Some(0), "per invariant");
+        assert_eq!(limiter.admit("a", 2_000), None);
+        assert_eq!(limiter.admit("a", VIOLATION_INTERVAL_US + 1), Some(2));
+        assert_eq!(limiter.admit("a", VIOLATION_INTERVAL_US + 2), None);
     }
 
     #[test]
