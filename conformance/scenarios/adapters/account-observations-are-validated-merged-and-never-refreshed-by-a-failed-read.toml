@@ -1,0 +1,129 @@
+name = "account-observations-are-validated-merged-and-never-refreshed-by-a-failed-read"
+area = "adapters"
+description = """
+A worker reports account quota readings on its heartbeat. Only whitelisted fields are kept; a reading must have a
+plausible time, source, percentage and window or the heartbeat is refused. An unavailable poll never erases or
+refreshes a genuine reading, except for the reasons that state the account cannot be read at all (login required). A
+cached reading expires after fifteen minutes or at its reset, and then reads as unavailable with the time it was last
+observed and no limits. Account references must be pseudonyms."""
+guarantees = [6, 12]
+covers = ["tests/test_usage.py::test_unavailable_poll_does_not_erase_or_refresh_stream_observation", "tests/test_usage.py::test_disabled_executor_preserves_login_reason_without_starting_process", "tests/test_usage.py::test_claude_standardized_command_is_validated_and_whitelisted"]
+forbidden_strings = ["NEVER_PUBLISH_AUTH0002", "private-email-address@example.com"]
+
+[fixture.projects.demo]
+authorization = "Local fixture only"
+allowed_harnesses = ["codex", "claude"]
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/workers/alpha/heartbeat"
+as = "worker:alpha"
+body = { accounts = [{ provider = "claude", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 82, reset_at = 1900000000, window_minutes = 300 }], raw_auth = "NEVER_PUBLISH_AUTH0002" }] }
+
+[[step]]
+path = "/api/v1/usage"
+method = "GET"
+expect = [{ pointer = "/accounts/[provider=claude]/0/availability", equals = "available" }, { pointer = "/accounts/[provider=claude]/0/source", equals = "harness_stream" }, { pointer = "/accounts/[provider=claude]/0/limits/0/used_percent", equals = 82 }, { pointer = "/accounts/[provider=claude]/0/limits/0/window_minutes", equals = 300 }, { pointer = "/accounts/[provider=claude]/0/fresh_until", exists = true }, { pointer = "/accounts/[provider=claude]/0/raw_auth", exists = false }]
+
+[[step]]
+path = "/api/v1/workers/alpha/heartbeat"
+as = "worker:alpha"
+body = { accounts = [{ provider = "claude", availability = "unavailable", reason = "no_supported_account_reader_configured" }] }
+
+[[step]]
+path = "/api/v1/usage"
+method = "GET"
+expect = [{ pointer = "/accounts/[provider=claude]/0/availability", equals = "available" }, { pointer = "/accounts/[provider=claude]/0/limits/0/used_percent", equals = 82 }]
+
+[[step]]
+path = "/api/v1/workers/alpha/heartbeat"
+as = "worker:alpha"
+body = { accounts = [{ provider = "claude", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 101, reset_at = 1900000000, window_minutes = 300 }] }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/alpha/heartbeat"
+as = "worker:alpha"
+body = { accounts = [{ provider = "claude", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = true }] }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/alpha/heartbeat"
+as = "worker:alpha"
+body = { accounts = [{ provider = "claude", availability = "available", source = "harness_stream", limits = [] }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/alpha/heartbeat"
+as = "worker:alpha"
+body = { accounts = [{ provider = "claude", availability = "available", source = "invented", limits = [{ name = "five_hour", used_percent = 82, reset_at = 1900000000, window_minutes = 300 }] }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/alpha/heartbeat"
+as = "worker:alpha"
+body = { accounts = [{ provider = "claude", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 82, reset_at = 1900000000, window_minutes = 300 }], observed_at = "2020-01-01T00:00:00Z" }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/alpha/heartbeat"
+as = "worker:alpha"
+body = { accounts = [{ provider = "gemini", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 82, reset_at = 1900000000, window_minutes = 300 }] }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/alpha/heartbeat"
+as = "worker:alpha"
+body = { accounts = [{ provider = "codex", availability = "available", source = "supported_reader", limits = [{ name = "five_hour", used_percent = 82, reset_at = 1900000000, window_minutes = 300 }], account_ref = "private-email-address@example.com" }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/alpha/heartbeat"
+as = "worker:alpha"
+body = { accounts = [{ provider = "codex", availability = "available", source = "supported_reader", limits = [{ name = "codex:primary", used_percent = 25, window_minutes = 300 }, { name = "codex:secondary", used_percent = 75 }], account_ref = "acct-0123456789abcdef" }] }
+
+[[step]]
+path = "/api/v1/usage"
+method = "GET"
+expect = [{ pointer = "/accounts/[provider=codex]/0/account_ref", equals = "acct-0123456789abcdef" }, { pointer = "/accounts/[provider=codex]/0/limits/*/used_percent", equals = [25, 75] }, { pointer = "/accounts/[provider=codex]/0/limits/1/reset_at", exists = false }]
+
+[[step]]
+path = "/api/v1/workers/alpha/heartbeat"
+as = "worker:alpha"
+body = { accounts = [{ provider = "claude", availability = "unavailable", reason = "login_required" }] }
+
+[[step]]
+path = "/api/v1/usage"
+method = "GET"
+expect = [{ pointer = "/accounts/[provider=claude]/0/availability", equals = "unavailable" }, { pointer = "/accounts/[provider=claude]/0/reason", equals = "login_required" }]
+
+[[step]]
+path = "/api/v1/workers/alpha/heartbeat"
+as = "worker:alpha"
+body = { accounts = [{ provider = "claude", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 12, reset_at = 1, window_minutes = 300 }] }] }
+
+[[step]]
+path = "/api/v1/usage"
+method = "GET"
+expect = [{ pointer = "/accounts/[provider=claude]/0/availability", equals = "unavailable" }, { pointer = "/accounts/[provider=claude]/0/reason", equals = "cached_account_observation_expired" }, { pointer = "/accounts/[provider=claude]/0/last_observed_at", exists = true }, { pointer = "/accounts/[provider=claude]/0/limits", exists = false }]
+
+[[step]]
+path = "/api/v1/workers/alpha/heartbeat"
+as = "worker:alpha"
+body = { accounts = [{ provider = "claude", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 82, reset_at = 1900000000, window_minutes = 300 }] }] }
+
+[[step]]
+path = "/api/v1/usage"
+method = "GET"
+expect = [{ pointer = "/accounts/[provider=claude]/0/availability", equals = "available" }]
+
+[[step]]
+advance_clock = "16m"
+
+[[step]]
+path = "/api/v1/usage"
+method = "GET"
+expect = [{ pointer = "/accounts/[provider=claude]/0/availability", equals = "unavailable" }, { pointer = "/accounts/[provider=claude]/0/reason", equals = "cached_account_observation_expired" }, { pointer = "/accounts/[provider=claude]/0/last_observed_at", exists = true }, { pointer = "/accounts/[provider=claude]/0/limits", exists = false }]

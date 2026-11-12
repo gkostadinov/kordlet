@@ -1,0 +1,74 @@
+name = "history-grants-are-worker-scoped-and-list-only-approved-directories"
+area = "private_history"
+description = """
+A worker reads the owner's private history grants only for itself: the project, the source machine and the exact
+approved directory, with no reader credential or conversation in the answer. A worker the owner did not select gets
+none, a worker cannot read another's grants, the owner's credential is refused on this route, and a disabled node's
+grants are empty until it is enabled."""
+guarantees = [8, 10]
+covers = ["tests/test_private_history.py::test_grants_require_project_machine_exact_path_or_explicit_boundary_subtree"]
+
+[fixture.controller]
+session_history = { answer_workers = ["reader"], worker_nodes = { reader = "node-a" } }
+history_worker_projects = { reader = ["demo"] }
+
+[fixture.projects.demo]
+authorization = "Private question fixture"
+history_only = true
+allowed_harnesses = ["codex"]
+github_repo = "owner/orbit"
+history_directories = [{ machine = "node-a", path = "/approved/Orbit", subtree = false }]
+
+[[fixture.workers]]
+id = "reader"
+machine = "operational-machine"
+harnesses = ["codex"]
+extra = { evidence_answers = true, evidence_harnesses = ["codex"], private_history = true, private_history_node = "node-a" }
+
+[[fixture.workers]]
+id = "other"
+machine = "other-machine"
+harnesses = ["codex"]
+
+[[step]]
+path = "/api/v1/workers/reader/history-grants"
+method = "GET"
+as = "worker:reader"
+expect = [{ pointer = "/bindings", equals = [{ project = "demo", machine = "node-a", path = "/approved/Orbit", subtree = false }] }, { pointer = "/token", exists = false }]
+
+[[step]]
+path = "/api/v1/workers/other/history-grants"
+method = "GET"
+as = "worker:other"
+expect = [{ pointer = "/bindings", equals = [] }]
+
+[[step]]
+path = "/api/v1/workers/reader/history-grants"
+method = "GET"
+as = "worker:other"
+status = 403
+
+[[step]]
+path = "/api/v1/workers/reader/history-grants"
+method = "GET"
+status = 403
+
+[[step]]
+path = "/api/v1/nodes/reader"
+body = { enabled = false }
+
+[[step]]
+path = "/api/v1/workers/reader/history-grants"
+method = "GET"
+as = "worker:reader"
+expect = [{ pointer = "/bindings", equals = [] }]
+
+[[step]]
+path = "/api/v1/nodes/reader"
+body = { enabled = true }
+
+[[step]]
+path = "/api/v1/workers/reader/history-grants"
+method = "GET"
+as = "worker:reader"
+expect = [{ pointer = "/bindings", len = 1 }]

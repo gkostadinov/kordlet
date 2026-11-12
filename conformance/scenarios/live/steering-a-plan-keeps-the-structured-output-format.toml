@@ -1,0 +1,126 @@
+name = "steering-a-plan-keeps-the-structured-output-format"
+area = "live"
+description = """
+A steering message queued behind a planning turn resumes the planner's session with the structured-output schema still
+in force and a reminder that the answer must keep the original JSON format; the plan the resumed turn returns is the
+one the task uses."""
+guarantees = []
+covers = ["tests/test_live_worker.py::test_structured_plan_resume_keeps_json_schema_and_reminds_format"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "import pathlib, sys\nprint('checking fixture')\nprint('all good')\nsys.exit(0 if pathlib.Path('alpha.txt').exists() else 1)\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[provider_script]]
+cli = "claude"
+stage = "plan"
+when_argv = ["--resume"]
+when_stdin = ["original required JSON format"]
+times = 1
+expect_argv = ["--resume", "--json-schema", "--output-format", "stream-json"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "", "usage": {}, "structured_output": {"summary": "One change", "tasks": [{"id": "a", "title": "Write alpha", "prompt": "Create alpha.txt", "harness": "claude", "depends_on": []}]}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Looks right\"}", "usage": {}, "structured_output": {"approved": true, "summary": "Looks right"}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "plan"
+when_stdin = ["Plan this human request"]
+times = 1
+delay_ms = 12000
+expect_argv = ["--json-schema"]
+forbid_argv = ["--resume"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_1", "role": "assistant", "content": [{"type": "text", "text": "Planning"}]}}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "", "usage": {}, "structured_output": {"summary": "One change", "tasks": [{"id": "a", "title": "Write alpha", "prompt": "Create alpha.txt", "harness": "claude", "depends_on": []}]}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["Create alpha.txt"]
+times = 0
+write_files = { "alpha.txt" = "alpha" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Implemented", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Create alpha.txt", idempotency_key = "plan-steer" }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { plan = "/jobs/[stage=plan]/0/id" }
+
+[[step]]
+wait = { get = "/api/v1/jobs/${plan}/transcript", timeout = "60s", until = [{ pointer = "/job/steerable", equals = true }] }
+
+[[step]]
+path = "/api/v1/jobs/${plan}/steer"
+body = { text = "Split it", mode = "queue" }
+save = { steer = "/steer/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "100s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+id = "done"
+
+[[step]]
+path = "/api/v1/jobs/${plan}/transcript"
+method = "GET"
+id = "feed"
+
+[[expect]]
+step = "done"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=plan]/0/result/data/steering_turns"
+equals = 1
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=plan]/0/result/data/tasks/0/id"
+equals = "a"
+
+[[expect]]
+step = "feed"
+pointer = "/job/steering/*/status"
+equals = ["applied"]

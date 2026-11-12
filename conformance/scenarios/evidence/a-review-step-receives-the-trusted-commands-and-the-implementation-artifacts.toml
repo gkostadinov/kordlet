@@ -1,0 +1,65 @@
+name = "a-review-step-receives-the-trusted-commands-and-the-implementation-artifacts"
+area = "evidence"
+description = """
+The reviewer's step lists the earlier steps' receipts: the trusted test command with its argument vector and exit
+code, and the artifact the implementation uploaded, by its controller-assigned id and canonical name."""
+guarantees = [3]
+covers = ["tests/test_review_evidence.py::test_new_receipts_survive_old_verbose_results_and_metadata_is_canonical"]
+
+[fixture.projects.demo]
+authorization = "Review only this isolated source fixture"
+allowed_harnesses = ["codex"]
+planner_harness = "codex"
+review_harness = "codex"
+max_repairs = 2
+max_attempts = 2
+test_commands = [["python3", "-m", "unittest"]]
+completion_action = "verify"
+
+[[fixture.workers]]
+id = "worker"
+machine = "fixture"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Inspect the exact implementation and its visual receipt", idempotency_key = "source", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "change", title = "Change", prompt = "Implement fixture", harness = "codex" }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/workers/worker/claim"
+as = "worker:worker"
+body = {}
+save = { impl = "/job/id", impl_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+path = "/api/v1/workers/worker/artifacts"
+as = "worker:worker"
+body = { job_id = "${impl}", lease_token = "${impl_token}", name = "fixture.png", data = "iVBORw0KGgpmaXh0dXJl" }
+save = { art = "", art_id = "/id" }
+
+[[step]]
+path = "/api/v1/workers/worker/complete"
+as = "worker:worker"
+body = { job_id = "${impl}", lease_token = "${impl_token}", result = { ok = true, summary = "Implemented fixture", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } }, artifacts = ["${art}"] } }
+
+[[step]]
+path = "/api/v1/workers/worker/claim"
+as = "worker:worker"
+body = {}
+save = { tests = "/job/id", tests_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+path = "/api/v1/workers/worker/complete"
+as = "worker:worker"
+body = { job_id = "${tests}", lease_token = "${tests_token}", result = { ok = true, summary = "Trusted checks passed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["python3", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+path = "/api/v1/workers/worker/claim"
+as = "worker:worker"
+body = {}
+save = { review = "/job/id", review_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }, { pointer = "/job/context/[id=${tests}]/0/commands/0/returncode", equals = 0 }, { pointer = "/job/context/[id=${tests}]/0/commands/0/argv", equals = ["python3", "-m", "unittest"] }, { pointer = "/job/context/[id=${impl}]/0/artifacts/0/id", equals = "${art_id}" }, { pointer = "/job/context/[id=${impl}]/0/artifacts/0/name", equals = "fixture.png" }]

@@ -1,0 +1,140 @@
+name = "session-persistence-follows-the-actual-invocation"
+area = "adapters"
+description = """
+Whether a provider session is reported as persistent depends on the arguments the worker actually passed: an
+enrollment that adds the provider's no-persistence flag (reported, not removed) makes the session non-resumable, with
+no resume command. A provider session id that is not a plain identifier is never published."""
+guarantees = [6]
+covers = [
+  "tests/test_session_links.py::test_actual_invocation_not_stage_assumption_controls_persistence",
+  "tests/test_session_links.py::test_enrollment_ephemeral_args_are_reported_without_changing_command",
+  "tests/test_session_links.py::test_evidence_is_not_saved_and_invalid_provider_id_is_never_published",
+  "tests/test_session_links.py::test_ephemeral_and_evidence_sessions_have_no_resume_command",
+]
+forbidden_strings = ["NEVER_PUBLISH_SESSION_ID"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+parallel_steps = true
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "import pathlib, sys\nprint('checking fixture')\nprint('all good')\nsys.exit(0 if pathlib.Path('alpha.txt').exists() else 1)\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex", "claude"]
+projects = ["demo"]
+extra = { harnesses = { codex = { binary = "${workdir}/bin/codex", transport = "exec", args = ["--ephemeral"] }, claude = { binary = "${workdir}/bin/claude", transport = "exec", args = ["--no-session-persistence"] } } }
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Looks right\"}", "usage": {}, "structured_output": {"approved": true, "summary": "Looks right"}}',
+]
+
+# A sibling task's prompt can appear in a job's input, so each implementation turn is used once, in plan order.
+[[provider_script]]
+cli = "codex"
+stage = "implement"
+when_stdin = ["Ephemeral codex"]
+expect_argv = ["--ephemeral"]
+write_files = { "alpha.txt" = "alpha" }
+times = 1
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "item.completed", "item": {"id": "item_9", "type": "agent_message", "text": "codex done"}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["Ephemeral claude"]
+expect_argv = ["--no-session-persistence"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "claude done", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "implement"
+when_stdin = ["Hostile identifier"]
+expect_argv = ["--ephemeral"]
+times = 1
+lines = [
+  '{"type": "thread.started", "thread_id": "--last;NEVER_PUBLISH_SESSION_ID"}',
+  '{"type": "item.completed", "item": {"id": "item_9", "type": "agent_message", "text": "hostile done"}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Persistence variants", idempotency_key = "persist", base_commit = "${head.demo}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "a", title = "Codex", prompt = "Ephemeral codex", harness = "codex" }, { depends_on = [], id = "b", title = "Claude", prompt = "Ephemeral claude", harness = "claude" }, { depends_on = [], id = "c", title = "Hostile", prompt = "Hostile identifier", harness = "codex" }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+id = "done"
+
+[[expect]]
+step = "done"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[title=Codex]/0/result/session_persistent"
+equals = false
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[title=Codex]/0/result/data/session/resumable"
+equals = false
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[title=Codex]/0/result/data/session/resume_argv"
+equals = []
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[title=Codex]/0/result/data/session/copy_command"
+exists = false
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[title=Claude]/0/result/session_persistent"
+equals = false
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[title=Claude]/0/result/data/session/resumable"
+equals = false
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[title=Hostile]/0/result/session_id"
+exists = false
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[title=Hostile]/0/result/data/session"
+exists = false

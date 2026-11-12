@@ -1,0 +1,153 @@
+# The v1 test functions of the live area, and what became of each.
+# A test either names the scenarios of this area that cover its behaviour, or says why it has none here.
+# A scenario that covers only part of a test says which part in its description.
+
+area = "live"
+
+[[test]]
+test = "tests/test_adapters.py::test_timeout_and_cancel_terminate_process"
+scenarios = ["owner-cancel-wins-over-an-interrupt-steer-and-frees-the-worker"]
+
+[[test]]
+test = "tests/test_live_api.py::test_transcript_upserts_redacts_and_counts"
+scenarios = ["transcript-entries-upsert-by-id-are-redacted-and-counted"]
+
+[[test]]
+test = "tests/test_live_api.py::test_steering_lifecycle"
+scenarios = ["steering-is-idempotent-delivered-on-heartbeat-and-settled"]
+
+[[test]]
+test = "tests/test_live_api.py::test_progress_question_answers_instantly_with_live_activity"
+scenarios = ["progress-questions-are-answered-at-once-from-the-live-feed"]
+
+[[test]]
+test = "tests/test_live_api.py::test_questions_use_a_separate_interactive_lane"
+scenarios = ["questions-use-a-separate-interactive-lane"]
+
+[[test]]
+test = "tests/test_live_api.py::test_workspace_questions_go_to_a_context_only_brain"
+scenarios = ["workspace-questions-go-to-a-context-only-answer-step"]
+
+[[test]]
+test = "tests/test_live_api.py::test_markdown_export"
+scenarios = ["transcript-exports-as-markdown-for-a-job-and-for-a-task"]
+
+[[test]]
+test = "tests/test_live_api.py::test_session_started_event_links_the_running_session"
+scenarios = ["session-start-links-the-running-session-and-the-live-view-lists-it"]
+
+[[test]]
+test = "tests/test_live_api.py::test_live_payload"
+scenarios = ["session-start-links-the-running-session-and-the-live-view-lists-it"]
+
+[[test]]
+test = "tests/test_live_api.py::test_stream_delivers_transcript_and_live_frames"
+scenarios = ["session-start-links-the-running-session-and-the-live-view-lists-it"]
+
+[[test]]
+test = "tests/test_live_worker.py::test_claude_stream_json_maps_to_upsertable_bounded_redacted_entries"
+scenarios = ["claude-stream-maps-to-bounded-redacted-upsertable-transcript-entries"]
+
+[[test]]
+test = "tests/test_live_worker.py::test_codex_exec_json_items_upsert_by_item_id_and_resumed_turns_get_distinct_ids"
+scenarios = ["codex-exec-items-upsert-by-id-and-queued-steering-resumes-with-distinct-ids"]
+
+[[test]]
+test = "tests/test_live_worker.py::test_titles_follow_tool_input_and_malformed_events_are_ignored"
+scenarios = ["claude-stream-maps-to-bounded-redacted-upsertable-transcript-entries"]
+
+[[test]]
+test = "tests/test_live_worker.py::test_claude_interrupt_stops_turn_and_resumes_same_session_with_same_flags"
+scenarios = ["interrupt-steering-stops-the-turn-and-redirects-the-same-session"]
+
+[[test]]
+test = "tests/test_live_worker.py::test_codex_queue_resumes_after_successful_turn_with_parent_exec_options"
+scenarios = ["codex-exec-items-upsert-by-id-and-queued-steering-resumes-with-distinct-ids"]
+
+[[test]]
+test = "tests/test_live_worker.py::test_structured_plan_resume_keeps_json_schema_and_reminds_format"
+scenarios = ["steering-a-plan-keeps-the-structured-output-format"]
+
+[[test]]
+test = "tests/test_live_worker.py::test_ten_turn_cap_dedupe_and_rejections"
+scenarios = ["steering-is-refused-when-it-cannot-reach-an-agent"]
+
+[[test]]
+test = "tests/test_live_worker.py::test_unsteerable_stages_and_missing_session_reject_without_resuming"
+scenarios = ["steering-is-refused-when-it-cannot-reach-an-agent"]
+
+[[test]]
+test = "tests/test_live_worker.py::test_owner_cancellation_is_not_mistaken_for_an_interrupt"
+scenarios = ["owner-cancel-wins-over-an-interrupt-steer-and-frees-the-worker"]
+
+[[test]]
+test = "tests/test_live_worker.py::test_transcript_streams_every_event_while_progress_is_throttled"
+scenarios = ["claude-stream-maps-to-bounded-redacted-upsertable-transcript-entries"]
+
+[[test]]
+test = "tests/test_live_worker.py::test_failed_turn_rejects_queued_steer"
+scenarios = ["a-failed-turn-rejects-the-queued-steer-instead-of-resuming"]
+
+[[test]]
+test = "tests/test_live_worker.py::test_resume_argv_validation_and_session_name_scope"
+dropped = "Builds argument vectors directly; the session name flag appears only when the CLI's help lists it, which the fake's help does not."
+
+[[test]]
+test = "tests/test_live_worker.py::test_buffer_coalesces_by_id_and_drops_reasoning_first_when_full"
+dropped = "Worker-internal behaviour with no black-box surface; its end-to-end effect is exercised by the steering and transcript scenarios of area live."
+
+[[test]]
+test = "tests/test_live_worker.py::test_batches_respect_entry_count_and_body_size"
+scenarios = ["transcript-entries-upsert-by-id-are-redacted-and-counted"]
+
+[[test]]
+test = "tests/test_live_worker.py::test_steer_inbox_dedupes_and_validates"
+dropped = "Worker-internal behaviour with no black-box surface; its end-to-end effect is exercised by the steering and transcript scenarios of area live."
+
+[[test]]
+test = "tests/test_live_worker.py::test_command_feed_publishes_rolling_tail_at_most_once_per_second"
+dropped = "Worker-internal behaviour with no black-box surface; its end-to-end effect is exercised by the steering and transcript scenarios of area live. The one command entry with its exit code and output is checked in `claude-stream-maps-to-bounded-redacted-upsertable-transcript-entries`."
+
+[[test]]
+test = "tests/test_live_worker.py::test_trusted_test_stage_emits_command_entries"
+scenarios = ["claude-stream-maps-to-bounded-redacted-upsertable-transcript-entries"]
+
+[[test]]
+test = "tests/test_live_worker.py::test_run_job_posts_coalesced_transcript_and_routes_steers_to_the_harness"
+dropped = "Worker-internal behaviour with no black-box surface; its end-to-end effect is exercised by the steering and transcript scenarios of area live."
+
+[[test]]
+test = "tests/test_live_worker.py::test_missing_transcript_route_disables_posting_and_late_steers_are_rejected"
+dropped = "Needs a controller without the transcript route (an older release); only a double of the controller can answer 404."
+
+[[test]]
+test = "tests/test_live_worker.py::test_transcript_cancellation_flag_cancels_the_job"
+scenarios = ["owner-cancel-wins-over-an-interrupt-steer-and-frees-the-worker"]
+
+[[test]]
+test = "tests/test_live_worker.py::test_steering_reaches_run_harness_only_for_steerable_agent_stages"
+scenarios = ["steering-is-refused-when-it-cannot-reach-an-agent"]
+
+[[test]]
+test = "tests/test_live_worker.py::test_interactive_lane_claims_answers_and_hands_other_work_to_the_main_lane"
+dropped = "The worker's lane threads are internal; the controller's lane rules are in `questions-use-a-separate-interactive-lane`."
+
+[[test]]
+test = "tests/test_live_worker.py::test_registration_advertises_lane_and_once_mode_never_polls_it"
+dropped = "Worker-internal behaviour with no black-box surface; its end-to-end effect is exercised by the steering and transcript scenarios of area live."
+
+[[test]]
+test = "tests/test_live_worker.py::test_main_loop_runs_handed_off_job_and_interactive_thread_stops_cleanly"
+dropped = "Worker-internal behaviour with no black-box surface; its end-to-end effect is exercised by the steering and transcript scenarios of area live."
+
+[[test]]
+test = "tests/test_live_worker.py::test_concurrent_context_only_answer_leaves_main_job_state_alone"
+dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+
+[[test]]
+test = "tests/test_live_end_to_end.py::test_transcript_streams_and_queued_steering_resumes_the_session"
+scenarios = ["queued-steering-resumes-the-claude-session-with-the-same-flags"]
+
+[[test]]
+test = "tests/test_live_end_to_end.py::test_interrupt_stops_the_turn_and_redirects_the_same_session"
+scenarios = ["interrupt-steering-stops-the-turn-and-redirects-the-same-session"]

@@ -1,0 +1,81 @@
+name = "claude-init-receipt-is-published-once-before-an-authentication-failure"
+area = "adapters"
+description = """
+A Claude stream that repeats its init line and then ends with a not-logged-in error announces its session once, before
+the result, and the failure is classified as authentication."""
+guarantees = []
+covers = ["tests/test_adapters.py::test_claude_init_receipt_precedes_result_and_is_once"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "import pathlib, sys\nprint('checking fixture')\nprint('all good')\nsys.exit(0 if pathlib.Path('alpha.txt').exists() else 1)\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["Create alpha.txt"]
+times = 0
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "error_during_execution", "is_error": true, "errors": ["Not logged in. Run login."], "result": "", "session_id": "${session_id}"}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Create alpha.txt", idempotency_key = "req", base_commit = "${head.demo}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "a", title = "Write alpha", prompt = "Create alpha.txt", harness = "claude" }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+id = "done"
+
+[[step]]
+path = "/api/v1/events?after=0&run_id=${run}"
+method = "GET"
+id = "events"
+
+[[expect]]
+step = "done"
+pointer = "/status"
+equals = "failed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/failure/category"
+equals = "authentication"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/failure/source"
+equals = "result"
+
+[[expect]]
+step = "events"
+pointer = "/events/[kind=worker.session.started]"
+len = 1
+
+[[expect]]
+step = "events"
+pointer = "/events/[kind=worker.session.started]/0/data/harness"
+equals = "claude"

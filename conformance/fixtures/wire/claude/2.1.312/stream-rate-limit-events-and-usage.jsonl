@@ -1,0 +1,4 @@
+{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}
+{"type": "rate_limit_event", "session_id": "${session_id}", "rate_limit_info": {"status": "allowed_warning", "rateLimitType": "seven_day", "utilization": 0.75, "resetsAt": 1900000000}, "raw_auth": "NEVER_PUBLISH_AUTH0001"}
+{"type": "rate_limit_event", "session_id": "${session_id}", "rate_limit_info": {"status": "allowed", "rateLimitType": "five_hour", "resetsAt": 1900000000}}
+{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "done", "usage": {"input_tokens": 42}}

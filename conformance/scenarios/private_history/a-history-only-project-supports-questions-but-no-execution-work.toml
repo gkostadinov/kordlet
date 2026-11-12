@@ -1,0 +1,46 @@
+name = "a-history-only-project-supports-questions-but-no-execution-work"
+area = "private_history"
+description = """
+A project imported only for its history never starts execution work: a task submitted for it is refused with the
+reason, and the refusal leaves no run behind. Its approved directories stay readable through the owner's grants."""
+guarantees = [10]
+covers = ["swarmhub/controller.py::submit"]
+
+[fixture.controller]
+session_history = { answer_workers = ["reader"], worker_nodes = { reader = "node-a" } }
+history_worker_projects = { reader = ["demo"] }
+
+[fixture.projects.demo]
+authorization = "Private question fixture"
+history_only = true
+allowed_harnesses = ["codex"]
+github_repo = "owner/orbit"
+history_directories = [{ machine = "node-a", path = "/approved/Orbit", subtree = false }]
+
+[[fixture.workers]]
+id = "reader"
+machine = "operational-machine"
+harnesses = ["codex"]
+extra = { evidence_answers = true, evidence_harnesses = ["codex"], private_history = true, private_history_node = "node-a" }
+
+[[fixture.workers]]
+id = "other"
+machine = "other-machine"
+harnesses = ["codex"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement something", idempotency_key = "history-only" }
+status = 400
+expect = [{ pointer = "/error", contains = "supports history and questions" }]
+
+[[step]]
+path = "/api/v1/snapshot"
+method = "GET"
+expect = [{ pointer = "/runs", len = 0 }]
+
+[[step]]
+path = "/api/v1/workers/reader/history-grants"
+method = "GET"
+as = "worker:reader"
+expect = [{ pointer = "/bindings", len = 1 }]

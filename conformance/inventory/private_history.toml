@@ -1,0 +1,113 @@
+# The v1 test functions of the private_history area, and what became of each.
+# A test either names the scenarios of this area that cover its behaviour, or says why it has none here.
+# A scenario that covers only part of a test says which part in its description.
+
+area = "private_history"
+
+[[test]]
+test = "tests/test_private_history.py::test_uses_only_fixed_loopback_with_header_auth_no_redirects_or_proxies"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+
+[[test]]
+test = "tests/test_private_history.py::test_redirect_transport_or_oversize_errors_never_copy_private_response"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+
+[[test]]
+test = "tests/test_private_history.py::test_invalid_metadata_row_does_not_prevent_bounded_neighbor_discovery"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+
+[[test]]
+test = "tests/test_private_history.py::test_context_requires_exact_identity_and_never_uses_unrelated_session"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+
+[[test]]
+test = "tests/test_private_history.py::test_same_project_cwd_change_requires_both_live_approved_paths"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+
+[[test]]
+test = "tests/test_private_history.py::test_windows_cwd_parent_move_accepts_two_exact_approved_bindings"
+scenarios = ["directory-mappings-are-owner-only-and-take-exactly-a-machine-and-an-absolute-path"]
+
+[[test]]
+test = "tests/test_private_history.py::test_older_observation_is_labelled_without_inventing_message_loss"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+
+[[test]]
+test = "tests/test_private_history.py::test_context_is_latest_bounded_data_with_hash_only_public_proof"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+
+[[test]]
+test = "tests/test_private_history.py::test_missing_or_tool_context_fails_closed"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+
+[[test]]
+test = "tests/test_private_history.py::test_grants_require_project_machine_exact_path_or_explicit_boundary_subtree"
+scenarios = ["history-grants-are-worker-scoped-and-list-only-approved-directories"]
+
+[[test]]
+test = "tests/test_private_history.py::test_any_configured_machine_name_works_and_windows_paths_are_known_by_their_drive"
+scenarios = ["a-worker-keeps-the-private-history-machine-the-owner-assigned"]
+
+[[test]]
+test = "tests/test_private_history.py::test_reference_digest_is_canonical_but_every_binding_field_changes_it"
+dropped = "Pure Python function with no controller or worker surface; the Rust port gets a golden test from the same cases."
+
+[[test]]
+test = "tests/test_private_history.py::test_path_discovery_reads_only_local_git_metadata_caches_no_session_text_and_rotates"
+scenarios = ["observed-workspace-paths-become-bindings-only-for-a-unique-repository-in-scope"]
+
+[[test]]
+test = "tests/test_private_history.py::test_path_discovery_does_not_publish_credential_urls"
+scenarios = ["observed-workspace-paths-become-bindings-only-for-a-unique-repository-in-scope"]
+
+[[test]]
+test = "tests/test_worker_private_history.py::test_bound_context_is_only_in_model_stdin_and_provenance_has_no_body"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history. It also needs the isolation-capable fake CLIs."
+
+[[test]]
+test = "tests/test_worker_private_history.py::test_missing_opt_in_reference_digest_or_scope_never_reads_context_or_calls_provider"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+
+[[test]]
+test = "tests/test_worker_private_history.py::test_missing_archive_context_returns_truthful_error_with_no_provider"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+
+[[test]]
+test = "tests/test_worker_private_history.py::test_cancellation_during_private_read_never_starts_provider"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+
+[[test]]
+test = "tests/test_worker_private_history.py::test_worker_passes_live_scope_and_warns_about_cached_observation"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+
+[[test]]
+test = "tests/test_worker_private_history.py::test_unapproved_current_cwd_is_context_error_before_provider"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+
+[[test]]
+test = "tests/test_worker_private_history.py::test_transient_archive_failure_is_not_classified_as_provider_auth_or_runtime"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+
+[[test]]
+test = "tests/test_worker_private_history.py::test_provider_failure_diagnostics_cannot_quote_private_context"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+
+[[test]]
+test = "tests/test_worker_private_history.py::test_only_intentional_answer_summary_can_contain_relevant_source_fact"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+
+[[test]]
+test = "tests/test_worker_private_history.py::test_long_private_archive_echo_is_withheld_from_summary_metadata_and_events"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+
+[[test]]
+test = "tests/test_worker_private_history.py::test_quote_guard_threshold_allows_short_facts_but_rejects_exact_240_characters"
+dropped = "Pure Python function with no controller or worker surface; the Rust port gets a golden test from the same cases."
+
+[[test]]
+test = "tests/test_worker_private_history.py::test_private_history_is_never_accepted_by_checkout_stage"
+dropped = "Worker-internal behaviour with no black-box surface; its end-to-end effect is exercised by the steering and transcript scenarios of area live."
+
+[[test]]
+test = "tests/test_worker_private_history.py::test_registration_and_heartbeat_report_opt_in_and_bounded_paths_only"
+scenarios = ["observed-workspace-paths-become-bindings-only-for-a-unique-repository-in-scope"]

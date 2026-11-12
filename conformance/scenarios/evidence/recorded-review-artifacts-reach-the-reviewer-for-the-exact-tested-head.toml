@@ -1,0 +1,99 @@
+name = "recorded-review-artifacts-reach-the-reviewer-for-the-exact-tested-head"
+area = "evidence"
+description = """
+The implementation uploaded an artifact bound to the source head. A real worker that runs the review downloads it,
+verifies it and gives the reviewer's prompt a manifest of the private evidence files for that exact head, saved under
+the artifact's id rather than the uploaded name; the review approves and the task completes."""
+guarantees = [3]
+covers = ["tests/test_review_evidence.py::test_only_exact_head_evidence_downloads_with_safe_filenames_and_bound_hash"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+stage_workers = { implement = "builder", test = "builder", review = "worker-1" }
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "import pathlib, sys\nprint('checking fixture')\nprint('all good')\nsys.exit(0 if pathlib.Path('alpha.txt').exists() else 1)\n" }
+
+[[fixture.workers]]
+id = "builder"
+machine = "build-os"
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+expect_stdin = ["Private review evidence files for this exact source head", ".png"]
+forbid_stdin = ["data:image", "iVBORw0KGgp"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Looks right\"}", "usage": {}, "structured_output": {"approved": true, "summary": "Looks right"}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Inspect the visual receipt", idempotency_key = "evidence-review", base_commit = "${head.demo}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "change", title = "Change", prompt = "Implement fixture", harness = "claude" }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/workers/builder/claim"
+as = "worker:builder"
+body = {}
+save = { impl = "/job/id", impl_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+path = "/api/v1/workers/builder/artifacts"
+as = "worker:builder"
+body = { job_id = "${impl}", lease_token = "${impl_token}", name = "desktop.png", data = "iVBORw0KGgpmaXh0dXJl" }
+save = { art = "" }
+
+[[step]]
+path = "/api/v1/workers/builder/complete"
+as = "worker:builder"
+body = { job_id = "${impl}", lease_token = "${impl_token}", result = { ok = true, summary = "Implemented fixture", artifacts = ["${art}"], data = { git = { base_commit = "${head.demo}", head = "${head.demo}" } } } }
+
+[[step]]
+path = "/api/v1/workers/builder/claim"
+as = "worker:builder"
+body = {}
+save = { tests = "/job/id", tests_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+path = "/api/v1/workers/builder/complete"
+as = "worker:builder"
+body = { job_id = "${tests}", lease_token = "${tests_token}", result = { ok = true, summary = "Trusted checks passed", data = { git = { base_commit = "${head.demo}", head = "${head.demo}" }, commands = [{ argv = ["python3", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+id = "done"
+
+[[expect]]
+step = "done"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=review]/0/worker_id"
+equals = "worker-1"

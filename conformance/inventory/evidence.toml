@@ -1,0 +1,213 @@
+# The v1 test functions of the evidence area, and what became of each.
+# A test either names the scenarios of this area that cover its behaviour, or says why it has none here.
+# A scenario that covers only part of a test says which part in its description.
+
+area = "evidence"
+
+[[test]]
+test = "tests/test_worker_evidence.py::test_context_only_worker_uses_empty_ephemeral_directory_without_git_or_commands"
+dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+
+[[test]]
+test = "tests/test_worker_evidence.py::test_local_opt_in_lease_scope_checksum_and_no_extra_context_are_mandatory"
+dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+
+[[test]]
+test = "tests/test_worker_evidence.py::test_cleaned_project_still_rejects_every_normal_execution_stage"
+dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+
+[[test]]
+test = "tests/test_worker_evidence.py::test_directory_modification_rejects_answer_and_is_cleaned"
+dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+
+[[test]]
+test = "tests/test_worker_evidence.py::test_opt_in_advertises_only_harnesses_supporting_verified_isolation"
+dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+
+[[test]]
+test = "tests/test_worker_evidence.py::test_codex_context_command_ignores_inherited_configuration_and_disables_execution_integrations"
+dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+
+[[test]]
+test = "tests/test_worker_evidence.py::test_claude_context_command_preserves_auth_but_disables_tools_and_customizations"
+dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+
+[[test]]
+test = "tests/test_worker_evidence.py::test_missing_cli_controls_or_extra_args_fail_closed_without_model"
+dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+
+[[test]]
+test = "tests/test_worker_evidence.py::test_unexpected_codex_tool_event_is_rejected_and_cancellation_requested"
+dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+
+[[test]]
+test = "tests/test_worker_evidence.py::test_claude_nonempty_tool_inventory_is_rejected"
+dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+
+[[test]]
+test = "tests/test_worker_evidence.py::test_unenrolled_historical_source_can_only_lease_hashed_context_answer"
+scenarios = ["a-historical-source-leases-only-a-hashed-context-answer"]
+
+[[test]]
+test = "tests/test_worker_evidence.py::test_removed_project_and_completed_lease_retry_keep_evidence_scope"
+scenarios = ["an-answer-retry-after-a-lost-lease-keeps-its-evidence-scope"]
+
+[[test]]
+test = "tests/test_worker_evidence.py::test_context_receipt_mismatch_is_rejected"
+scenarios = ["a-context-receipt-that-does-not-match-its-lease-is-rejected"]
+
+[[test]]
+test = "tests/test_worker_evidence.py::test_owner_allowlist_and_worker_opt_in_both_required"
+scenarios = ["a-worker-that-did-not-opt-in-cannot-claim-an-allowed-answer", "an-owner-allowlist-with-no-such-worker-blocks-the-answer"]
+
+[[test]]
+test = "tests/test_worker_evidence.py::test_legacy_queued_question_migrates_without_creating_another_question"
+dropped = "Starts from queue state written by an earlier release before source cleanup, which only a direct store write can produce."
+
+[[test]]
+test = "tests/test_worker_evidence.py::test_revoked_or_disabled_node_and_stage_pins_still_apply"
+scenarios = ["a-disabled-node-is-not-offered-an-answer-until-it-is-enabled", "a-stage-pin-to-another-node-keeps-the-answer-from-this-one"]
+
+[[test]]
+test = "tests/test_context_capability.py::test_false_withholds_capability_before_binary_or_help_probe"
+dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+
+[[test]]
+test = "tests/test_context_capability.py::test_invalid_flag_values_fail_closed_without_probing"
+dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+
+[[test]]
+test = "tests/test_context_capability.py::test_default_and_true_still_require_existing_isolation_probe"
+dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+
+[[test]]
+test = "tests/test_context_capability.py::test_opt_out_does_not_change_other_harness_capability"
+dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+
+[[test]]
+test = "tests/test_context_capability.py::test_normal_coding_stages_keep_identical_commands"
+dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+
+[[test]]
+test = "tests/test_context_capability.py::test_disabled_context_command_is_rejected_without_relaxing_isolation"
+dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+
+[[test]]
+test = "tests/test_review_evidence.py::test_new_receipts_survive_old_verbose_results_and_metadata_is_canonical"
+scenarios = ["a-review-step-receives-the-trusted-commands-and-the-implementation-artifacts"]
+
+[[test]]
+test = "tests/test_review_evidence.py::test_only_exact_head_evidence_downloads_with_safe_filenames_and_bound_hash"
+scenarios = ["recorded-review-artifacts-reach-the-reviewer-for-the-exact-tested-head"]
+
+[[test]]
+test = "tests/test_review_evidence.py::test_cross_run_project_job_suffix_and_tampering_fail_closed"
+dropped = "The controller cannot be made to serve a tampered or foreign artifact through its API; the verification is worker-side."
+
+[[test]]
+test = "tests/test_review_evidence.py::test_repeated_named_evidence_uses_the_newer_committed_test_capture"
+dropped = "Needs two captures of one name from an implementation and a test step; the worker-side choice has no surface beyond the reviewer's prompt."
+
+[[test]]
+test = "tests/test_review_evidence.py::test_json_is_bounded_validated_and_no_old_or_failed_inputs_are_fetched"
+dropped = "Worker-side validation of downloaded bytes; the controller serves what was uploaded."
+
+[[test]]
+test = "tests/test_review_evidence.py::test_output_directory_symlink_rejected"
+dropped = "Worker-side filesystem check with no controller surface."
+
+[[test]]
+test = "tests/test_review_evidence.py::test_only_temporary_fetch_errors_are_transport_failures"
+dropped = "Needs the controller to fail an artifact download; only a double of the transport can."
+
+[[test]]
+test = "tests/test_review_evidence.py::test_invalid_success_response_never_becomes_transport_retry"
+dropped = "Needs the controller to answer an artifact download with an invalid body; only a double can."
+
+[[test]]
+test = "tests/test_review_evidence_flow.py::test_download_transport_failure_never_invokes_reviewer_or_queues_code_repair"
+scenarios = ["unavailable-review-evidence-blocks-the-task-without-a-code-repair"]
+
+[[test]]
+test = "tests/test_review_evidence_flow.py::test_deep_json_parse_failure_is_an_evidence_failure_not_a_code_finding"
+scenarios = ["unavailable-review-evidence-blocks-the-task-without-a-code-repair"]
+
+[[test]]
+test = "tests/test_question_evidence.py::test_pending_linked_merge_and_source_destination_are_in_readonly_question_prompt"
+scenarios = ["a-question-prompt-carries-bounded-controller-facts-and-no-private-fields"]
+
+[[test]]
+test = "tests/test_question_evidence.py::test_actual_child_merge_proof_is_refreshed_before_questions_and_fast_summary"
+dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+
+[[test]]
+test = "tests/test_question_evidence.py::test_details_omit_old_plan_dumps_and_show_current_checks_with_historical_counts"
+scenarios = ["status-and-details-questions-are-answered-from-recorded-receipts"]
+
+[[test]]
+test = "tests/test_question_evidence.py::test_fact_whitelist_excludes_private_context_headers_and_unknown_metadata"
+scenarios = ["a-question-prompt-carries-bounded-controller-facts-and-no-private-fields"]
+
+[[test]]
+test = "tests/test_question_evidence.py::test_requeued_publication_has_attempts_pinned_pr_and_validated_checks"
+dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+
+[[test]]
+test = "tests/test_question_evidence.py::test_unvalidated_or_failed_checks_do_not_gain_approved_claims"
+dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+
+[[test]]
+test = "tests/test_question_evidence.py::test_latest_blocked_destination_failure_is_bounded_and_available"
+dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+
+[[test]]
+test = "tests/test_question_evidence.py::test_duplicate_links_compact_metadata_without_private_fields_or_unbounded_facts"
+dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+
+[[test]]
+test = "tests/test_question_evidence.py::test_ci_progress_is_first_bounded_and_does_not_repeat_old_helper_failures"
+dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+
+[[test]]
+test = "tests/test_question_evidence.py::test_ci_fields_reject_invalid_types_and_redact_the_allowed_summary"
+dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+
+[[test]]
+test = "tests/test_question_evidence.py::test_many_linked_ci_descriptions_remain_inside_the_fact_budget"
+dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+
+[[test]]
+test = "tests/test_question_evidence.py::test_exact_child_publication_is_separate_from_immutable_original_checks"
+dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+
+[[test]]
+test = "tests/test_question_evidence.py::test_delegated_id_or_claimed_publication_without_private_lineage_never_claims_success"
+dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+
+[[test]]
+test = "tests/test_question_evidence.py::test_later_project_check_changes_do_not_erase_a_confirmed_historical_publication"
+dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+
+[[test]]
+test = "tests/test_question_evidence.py::test_tampered_child_evidence_fails_closed_and_private_fields_do_not_enter_questions"
+dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+
+[[test]]
+test = "tests/test_answer_retry.py::test_retry_keeps_question_reply_identity_and_completed_summary"
+scenarios = ["a-failed-context-answer-is-retried-as-the-same-step-and-reply"]
+
+[[test]]
+test = "tests/test_answer_retry.py::test_retry_refreshes_same_source_with_approved_directory_only"
+dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+
+[[test]]
+test = "tests/test_answer_retry.py::test_retried_question_receipt_survives_restart_and_conflicting_key_rejected"
+scenarios = ["a-failed-context-answer-is-retried-as-the-same-step-and-reply"]
+
+[[test]]
+test = "tests/test_answer_retry.py::test_read_only_answer_can_retry_after_publication_but_cannot_replay_it"
+scenarios = ["a-failed-context-answer-is-retried-as-the-same-step-and-reply"]
+
+[[test]]
+test = "tests/test_answer_retry.py::test_attempt_limit_and_active_job_reject_without_duplicate_question"
+scenarios = ["a-failed-context-answer-is-retried-as-the-same-step-and-reply"]

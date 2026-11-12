@@ -1,0 +1,51 @@
+name = "progress-questions-are-answered-at-once-from-the-live-feed"
+area = "live"
+description = """
+A progress question about a running task is answered by the controller itself, without an agent step, from the latest
+transcript entry and the machine the agent runs on; the workspace-wide question counts the agents working."""
+guarantees = []
+covers = ["tests/test_live_api.py::test_progress_question_answers_instantly_with_live_activity"]
+
+[fixture.controller]
+evidence_answer_workers = ["alpha"]
+
+[fixture.projects.demo]
+authorization = "Implement the local test fixture"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+test_commands = [["python3", "-m", "unittest"]]
+max_parallel = 2
+max_attempts = 1
+
+[[fixture.workers]]
+id = "alpha"
+machine = "mac"
+projects = ["demo"]
+extra = { evidence_answers = true, evidence_harnesses = ["codex", "claude"], interactive_lane = true }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export\nKeep filters", idempotency_key = "one" }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/workers/alpha/claim"
+as = "worker:alpha"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+
+[[step]]
+path = "/api/v1/workers/alpha/transcript"
+as = "worker:alpha"
+body = { job_id = "${job}", lease_token = "${token}", entries = [{ id = "t1", kind = "tool", ts = 1000.0, tool = { name = "Read", title = "src/export.py" }, status = "running" }] }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "how is it going?" }
+expect = [{ pointer = "/message/source", equals = "controller_live" }, { pointer = "/job", exists = false }, { pointer = "/message/text", contains = "reading `src/export.py`" }, { pointer = "/message/text", contains = "on mac" }]
+
+[[step]]
+path = "/api/v1/ask"
+body = { text = "how is everything going" }
+expect = [{ pointer = "/answer", contains = "1 agent working" }, { pointer = "/source", equals = "controller_live" }]

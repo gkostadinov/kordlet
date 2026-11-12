@@ -1,0 +1,68 @@
+name = "session-start-links-the-running-session-and-the-live-view-lists-it"
+area = "live"
+description = """
+A session.started event from the worker gives the job the links to open the provider session. The live view lists the
+active job with its task title and the worker as online, shows the latest entry as the job's activity, is closed to
+worker credentials, and the workspace question answers from the live feed."""
+guarantees = [8]
+covers = ["tests/test_live_api.py::test_session_started_event_links_the_running_session", "tests/test_live_api.py::test_live_payload", "tests/test_live_api.py::test_stream_delivers_transcript_and_live_frames"]
+
+[fixture.controller]
+evidence_answer_workers = ["alpha"]
+
+[fixture.projects.demo]
+authorization = "Implement the local test fixture"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+test_commands = [["python3", "-m", "unittest"]]
+max_parallel = 2
+max_attempts = 1
+
+[[fixture.workers]]
+id = "alpha"
+machine = "mac"
+projects = ["demo"]
+extra = { evidence_answers = true, evidence_harnesses = ["codex", "claude"], interactive_lane = true }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export\nKeep filters", idempotency_key = "one" }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/workers/alpha/claim"
+as = "worker:alpha"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+
+[[step]]
+path = "/api/v1/workers/alpha/events"
+as = "worker:alpha"
+body = { job_id = "${job}", lease_token = "${token}", kind = "session.started", data = { harness = "codex", session_id = "01a1702a-c9e0-7652-ae39-fb17e73494c2" } }
+
+[[step]]
+path = "/api/v1/jobs/${job}/transcript"
+method = "GET"
+expect = [{ pointer = "/job/links/app_url", equals = "codex://threads/01a1702a-c9e0-7652-ae39-fb17e73494c2" }, { pointer = "/job/links/resume_command", equals = "codex resume 01a1702a-c9e0-7652-ae39-fb17e73494c2" }]
+
+[[step]]
+path = "/api/v1/workers/alpha/transcript"
+as = "worker:alpha"
+body = { job_id = "${job}", lease_token = "${token}", entries = [{ id = "m1", kind = "message", ts = 1000.0, text = "Planning the export" }] }
+
+[[step]]
+path = "/api/v1/live"
+method = "GET"
+expect = [{ pointer = "/active/*/id", equals = ["${job}"] }, { pointer = "/active/0/task_title", equals = "Add CSV export" }, { pointer = "/active/0/activity", equals = "Planning the export" }, { pointer = "/workers/0/jobs/0/id", equals = "${job}" }, { pointer = "/workers/0/online", equals = true }]
+
+[[step]]
+path = "/api/v1/live"
+method = "GET"
+as = "worker:alpha"
+status = 403
+
+[[step]]
+path = "/api/v1/ask"
+body = { text = "status?" }
+expect = [{ pointer = "/source", equals = "controller_live" }]

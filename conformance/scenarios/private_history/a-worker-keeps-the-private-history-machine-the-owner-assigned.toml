@@ -1,0 +1,76 @@
+name = "a-worker-keeps-the-private-history-machine-the-owner-assigned"
+area = "private_history"
+description = """
+A worker registers its private-history opt-in with the source machine it reads. The machine must match the owner's
+assignment for that worker, the opt-in and the machine name must be well formed, and a machine without an opt-in is
+refused."""
+guarantees = [8, 10]
+covers = ["tests/test_private_history.py::test_any_configured_machine_name_works_and_windows_paths_are_known_by_their_drive"]
+
+[fixture.controller]
+session_history = { answer_workers = ["reader"], worker_nodes = { reader = "node-a" } }
+history_worker_projects = { reader = ["demo"] }
+
+[fixture.projects.demo]
+authorization = "Private question fixture"
+history_only = true
+allowed_harnesses = ["codex"]
+github_repo = "owner/orbit"
+history_directories = [{ machine = "node-a", path = "/approved/Orbit", subtree = false }]
+
+[[fixture.workers]]
+id = "reader"
+machine = "operational-machine"
+harnesses = ["codex"]
+extra = { evidence_answers = true, evidence_harnesses = ["codex"], private_history = true, private_history_node = "node-a" }
+
+[[fixture.workers]]
+id = "other"
+machine = "other-machine"
+harnesses = ["codex"]
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:reader"
+body = { id = "reader", machine = "operational-machine", harnesses = ["codex"], projects = [], evidence_answers = true, evidence_harnesses = ["codex"], private_history = true, private_history_node = "node-b" }
+status = 403
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:reader"
+body = { id = "reader", machine = "operational-machine", harnesses = ["codex"], projects = [], evidence_answers = true, evidence_harnesses = ["codex"], private_history = "yes", private_history_node = "node-a" }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:reader"
+body = { id = "reader", machine = "operational-machine", harnesses = ["codex"], projects = [], evidence_answers = true, evidence_harnesses = ["codex"], private_history = false, private_history_node = "node-a" }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:reader"
+body = { id = "reader", machine = "operational-machine", harnesses = ["codex"], projects = [], evidence_answers = true, evidence_harnesses = ["codex"], private_history = true, private_history_node = "Studio PC" }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:reader"
+body = { id = "reader", machine = "operational-machine", harnesses = ["codex"], projects = [], evidence_answers = true, evidence_harnesses = ["codex"], private_history = true, private_history_node = "../node-a" }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:reader"
+body = { id = "reader", machine = "operational-machine", harnesses = ["codex"], projects = [], evidence_answers = true, evidence_harnesses = ["codex"], private_history = true, private_history_node = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:reader"
+body = { id = "reader", machine = "operational-machine", harnesses = ["codex"], projects = [], evidence_answers = true, evidence_harnesses = ["codex"], private_history = true, private_history_node = "node-a" }
+
+[[step]]
+path = "/api/v1/snapshot"
+method = "GET"
+expect = [{ pointer = "/workers/[id=reader]/0/id", equals = "reader" }]

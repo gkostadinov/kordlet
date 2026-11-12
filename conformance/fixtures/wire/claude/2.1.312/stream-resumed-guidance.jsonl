@@ -1,0 +1,3 @@
+{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}
+{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_r", "role": "assistant", "content": [{"type": "text", "text": "Applying your guidance."}]}}
+{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Guidance applied", "usage": {"input_tokens": 1, "output_tokens": 1}}

@@ -1,0 +1,64 @@
+name = "workspace-questions-go-to-a-context-only-answer-step"
+area = "live"
+description = """
+A question that is not about progress is answered by a context-only step on the project's workspace conversation, with
+the live agent activity in its prompt. The same idempotency key returns the same step, the workspace conversation
+stays out of the task list, and the interactive lane claims it."""
+guarantees = [9, 15]
+covers = ["tests/test_live_api.py::test_workspace_questions_go_to_a_context_only_brain"]
+
+[fixture.controller]
+evidence_answer_workers = ["alpha"]
+
+[fixture.projects.demo]
+authorization = "Implement the local test fixture"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+test_commands = [["python3", "-m", "unittest"]]
+max_parallel = 2
+max_attempts = 1
+
+[[fixture.workers]]
+id = "alpha"
+machine = "mac"
+projects = ["demo"]
+extra = { evidence_answers = true, evidence_harnesses = ["codex", "claude"], interactive_lane = true }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export\nKeep filters", idempotency_key = "one" }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/workers/alpha/claim"
+as = "worker:alpha"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+
+[[step]]
+path = "/api/v1/workers/alpha/transcript"
+as = "worker:alpha"
+body = { job_id = "${job}", lease_token = "${token}", entries = [{ id = "m", kind = "message", ts = 1000.0, text = "Wiring the CSV writer." }] }
+
+[[step]]
+path = "/api/v1/ask"
+body = { text = "Which task should I look at first and why?", idempotency_key = "w1" }
+save = { answer = "/job/id", workspace = "/run_id" }
+expect = [{ pointer = "/source", equals = "agent_pending" }, { pointer = "/job/evidence_only", equals = true }, { pointer = "/job/prompt", contains = "Wiring the CSV writer." }]
+
+[[step]]
+path = "/api/v1/ask"
+body = { text = "Which task should I look at first and why?", idempotency_key = "w1" }
+expect = [{ pointer = "/job/id", equals = "${answer}" }]
+
+[[step]]
+path = "/api/v1/snapshot"
+method = "GET"
+expect = [{ pointer = "/runs/*/id", not_contains = "${workspace}" }]
+
+[[step]]
+path = "/api/v1/workers/alpha/claim"
+as = "worker:alpha"
+body = { lane = "interactive" }
+expect = [{ pointer = "/job/id", equals = "${answer}" }]

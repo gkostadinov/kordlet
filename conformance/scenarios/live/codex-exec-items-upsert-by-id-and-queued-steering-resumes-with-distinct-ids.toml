@@ -1,0 +1,245 @@
+name = "codex-exec-items-upsert-by-id-and-queued-steering-resumes-with-distinct-ids"
+area = "live"
+description = """
+Codex `exec --json` items become transcript entries that a later event of the same item replaces: a command (running,
+then error with its exit code and output), file changes with their change kinds, the agent's todo list, an MCP call
+named server.tool with its result, a web search, reasoning and the answer. A steering message queued while the turn
+runs resumes the same Codex thread after the turn with every managed option kept on the parent command, the resumed
+turn's items get ids that do not collide with the first turn's, the steer is acknowledged on the owner's turn, and
+token usage is summed over both turns."""
+guarantees = [7]
+covers = ["tests/test_live_worker.py::test_codex_exec_json_items_upsert_by_item_id_and_resumed_turns_get_distinct_ids", "tests/test_live_worker.py::test_codex_queue_resumes_after_successful_turn_with_parent_exec_options"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["codex"]
+planner_harness = "codex"
+review_harness = "codex"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "import pathlib, sys\nprint('checking fixture')\nprint('all good')\nsys.exit(0 if pathlib.Path('alpha.txt').exists() else 1)\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex"]
+projects = ["demo"]
+extra = { harnesses = { codex = { binary = "${workdir}/bin/codex", transport = "exec", model = "gpt-5.5", reasoning_effort = "low" } } }
+
+[[provider_script]]
+cli = "codex"
+stage = "implement"
+when_argv = ["resume"]
+when_stdin = ["after your previous turn"]
+times = 1
+expect_argv = ["exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "--model", "gpt-5.5", "--skip-git-repo-check", "resume", "-"]
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "turn.started"}',
+  '{"type": "item.completed", "item": {"id": "item_9", "type": "agent_message", "text": "README updated"}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 50, "cached_input_tokens": 10, "output_tokens": 5}}',
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "item.completed", "item": {"id": "item_9", "type": "agent_message", "text": "{\"approved\": true, \"summary\": \"Looks right\"}"}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "implement"
+when_stdin = ["Create alpha.txt"]
+times = 1
+delay_ms = 12000
+expect_argv = ["exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "--model", "gpt-5.5", "--skip-git-repo-check"]
+write_files = { "alpha.txt" = "alpha" }
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "turn.started"}',
+  "{\"type\": \"item.started\", \"item\": {\"id\": \"item_0\", \"type\": \"command_execution\", \"command\": \"/bin/zsh -lc 'npm test'\", \"aggregated_output\": \"\", \"exit_code\": null, \"status\": \"in_progress\"}}",
+  "{\"type\": \"item.completed\", \"item\": {\"id\": \"item_0\", \"type\": \"command_execution\", \"command\": \"/bin/zsh -lc 'npm test'\", \"aggregated_output\": \"1 failing\\n\", \"exit_code\": 1, \"status\": \"failed\"}}",
+  '{"type": "item.completed", "item": {"id": "item_1", "type": "file_change", "status": "completed", "changes": [{"path": "${cwd}/src/a.ts", "kind": "update"}, {"path": "${cwd}/old.ts", "kind": "delete"}]}}',
+  '{"type": "item.updated", "item": {"id": "item_2", "type": "todo_list", "items": [{"text": "Fix test", "completed": true}, {"text": "Rerun", "completed": false}]}}',
+  '{"type": "item.completed", "item": {"id": "item_3", "type": "mcp_tool_call", "server": "docs", "tool": "search", "arguments": {"query": "live feed"}, "result": {"content": [{"type": "text", "text": "3 hits"}]}, "status": "completed"}}',
+  '{"type": "item.completed", "item": {"id": "item_4", "type": "web_search", "query": "codex resume flags"}}',
+  '{"type": "item.completed", "item": {"id": "item_5", "type": "reasoning", "text": "Thinking about it"}}',
+  '{"type": "item.completed", "item": {"id": "item_9", "type": "agent_message", "text": "turn one"}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 50, "cached_input_tokens": 10, "output_tokens": 5}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Create alpha.txt", idempotency_key = "live", base_commit = "${head.demo}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "a", title = "Write alpha", prompt = "Create alpha.txt", harness = "codex" }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { impl = "/jobs/[stage=implement]/0/id" }
+
+[[step]]
+wait = { get = "/api/v1/jobs/${impl}/transcript", timeout = "60s", until = [{ pointer = "/job/steerable", equals = true }] }
+
+[[step]]
+path = "/api/v1/jobs/${impl}/steer"
+body = { text = "Also update the README", mode = "queue" }
+save = { steer = "/steer/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+id = "done"
+
+[[step]]
+path = "/api/v1/jobs/${impl}/transcript"
+method = "GET"
+id = "feed"
+
+[[expect]]
+step = "done"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/summary"
+equals = "README updated"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/usage/input_tokens"
+equals = 100
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/usage/cached_input_tokens"
+equals = 20
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/usage/output_tokens"
+equals = 10
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/steering_turns"
+equals = 1
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=item_0]/0/status"
+equals = "error"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=item_0]/0/exit_code"
+equals = 1
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=item_0]/0/output"
+equals = "1 failing\n"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=item_0]/0/tool/name"
+equals = "shell"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=item_0]/0/tool/title"
+equals = "npm test"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=item_1]/0/tool/name"
+equals = "edit"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=item_1]/0/files"
+equals = [{ path = "src/a.ts", change = "update" }, { path = "old.ts", change = "delete" }]
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=item_2]/0/kind"
+equals = "todo"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=item_2]/0/items"
+equals = [{ text = "Fix test", done = true }, { text = "Rerun", done = false }]
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=item_3]/0/tool/name"
+equals = "docs.search"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=item_3]/0/tool/title"
+equals = "live feed"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=item_3]/0/output"
+equals = "3 hits"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=item_4]/0/tool/name"
+equals = "web_search"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=item_5]/0/kind"
+equals = "reasoning"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=item_9]/0/text"
+equals = "turn one"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=steer-${steer}]/0/kind"
+equals = "user"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=steer-${steer}]/0/status"
+equals = "applied"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=steer-${steer}]/0/turn"
+equals = 1
+
+[[expect]]
+step = "feed"
+pointer = "/entries/*/text"
+contains = "README updated"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[kind=result]"
+len = 2
+
+[[expect]]
+step = "feed"
+pointer = "/job/steering/*/status"
+equals = ["applied"]

@@ -1,0 +1,1 @@
+{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "done", "usage": {"input_tokens": 42}, "total_cost_usd": 0.02}

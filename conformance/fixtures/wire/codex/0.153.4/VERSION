@@ -1,0 +1,8 @@
+cli = codex
+version = codex-cli 0.153.4
+probed = codex --version; codex exec --help; codex exec resume --help; codex app-server --help
+shape = `codex exec --json` events and `codex app-server` JSON-RPC notifications; the event shapes are the ones v1 was recorded against (codex-cli 0.164) and were not re-recorded, the help probe only confirms that every flag v1 passes still exists
+help_lists = exec: --json, --ephemeral, --sandbox, --output-schema, --cd, --color, --model, --skip-git-repo-check, --ignore-user-config, --ignore-rules, --strict-config, --disable, --dangerously-bypass-approvals-and-sandbox; `exec resume [SESSION_ID] [PROMPT]`; `app-server [OPTIONS] [COMMAND]`; every flag v1's adapter passes or probes for
+recorded = no live session was available when these were refreshed; the lines are the recorded turns the conformance scenarios replay, with the session id and working directory written as ${session_id} and ${cwd}, which the fake CLI fills in
+contains = no private text; every credential-shaped value is a planted canary that the scenarios require to be redacted
+files = appserver-implement-with-helper-thread.jsonl, appserver-plan.jsonl, appserver-review-approved.jsonl, exec-implement-with-credentials.jsonl, exec-items-first-turn.jsonl, exec-resumed-turn.jsonl, exec-review-approved.jsonl, exec-turn-failed.jsonl
