@@ -233,10 +233,10 @@ async fn message(
     let mut body = body;
     body.remove(FOLLOWUP_READS_KEY);
     body.remove(LIVE_STATUS_KEY);
+    let asked = body.get("text").and_then(Value::as_str).map(str::to_string);
     if intent == "question"
-        && let Some(text) = body.get("text").and_then(Value::as_str)
-        && let Some(live) =
-            crate::api::live::live_slot(&state, Some(&run.to_v1()), run.project(), &text.to_string()).await
+        && let Some(text) = asked
+        && let Some(live) = crate::api::live::live_slot(&state, Some(&run.to_v1()), run.project(), &text).await
     {
         body.insert(LIVE_STATUS_KEY.to_string(), live);
     }
