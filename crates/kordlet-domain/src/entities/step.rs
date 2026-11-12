@@ -4,7 +4,7 @@ use kordlet_types::{EntityKind, IndexArg, IndexSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
-use crate::entities::run::{text_of, v1_entity};
+use crate::entities::run::{Field, text_of, v1_entity};
 
 /// The kind of document this file owns.
 pub const KIND: EntityKind = EntityKind::new("step");
@@ -67,7 +67,9 @@ v1_entity! {
     /// A `jobs.data` row (R:kordlet-core-state section 3; shape of `_job`, `controller.py:181-214`).
     ///
     /// `lease_token` is typed so the importer can move it out: the journal holds only its hash (`ARCHITECTURE.md`
-    /// 10.2) and the plaintext lives in the private token file.
+    /// 10.2), in `lease_token_sha256` (lower hex, a v2 key v1 never writes), and the plaintext lives in the private
+    /// token file. The grant writes the hash (P1-02); a check after the step left `running` (a cancelled
+    /// acknowledgement, an idempotent completion replay) reads it here, because the `lease_state` row is gone.
     pub struct Step [KIND] {
         id: String,
         run_id: String,
@@ -85,6 +87,7 @@ v1_entity! {
         worker_id: String,
         machine: String,
         lease_token: String,
+        lease_token_sha256: String,
         lease_until: Number,
         started_at: String,
         completed_at: String,
@@ -144,7 +147,117 @@ v1_entity! {
     }
 }
 
+/// The keys `_public_job` (`controller.py:308-313`) never shows: the lease token, the private context reference and
+/// its digest, the dispatch workspace and the publication lease context. `lease_token_sha256` is v2's and is not
+/// shown either.
+pub const PRIVATE_FIELDS: [&str; 6] = [
+    "lease_token",
+    "private_context_ref",
+    "private_context_ref_sha256",
+    "dispatch_workspace",
+    "publication_lease_context",
+    "lease_token_sha256",
+];
+
+/// v1 `_job`'s bounds (`controller.py:192, 197-198`): `max_attempts` is clamped to 1..=3 and `limits.timeout_s` to
+/// 30..=14,400 seconds.
+pub const MAX_ATTEMPTS_RANGE: (i64, i64) = (1, 3);
+/// See [`MAX_ATTEMPTS_RANGE`].
+pub const TIMEOUT_RANGE_S: (i64, i64) = (30, 14_400);
+
+/// The inputs of a new queued step, as v1's `_job` reads them from its arguments, the run and the project policy.
+/// Validation of the project policy values (v1's `int(...)`) is the caller's (`pipeline::queue_step`, P1-03).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NewStep {
+    pub id: String,
+    pub run_id: String,
+    pub project: String,
+    pub stage: String,
+    /// `None` shows the stage capitalised, as Python's `str.capitalize`.
+    pub title: Option<String>,
+    pub prompt: String,
+    /// `None` is written as `null`, as v1 does for a step no harness was chosen for yet.
+    pub harness: Option<String>,
+    pub depends_on: Vec<String>,
+    pub cycle: i64,
+    pub requirements: Map<String, Value>,
+    pub created_at: String,
+    /// The project's `max_attempts` (v1 default 2).
+    pub max_attempts: Option<i64>,
+    /// The project's `timeout_s` (v1 default 1,800).
+    pub timeout_s: Option<i64>,
+    /// The project's `implement_timeout_s` (v1 default `max(3600, timeout_s)`), read for `implement` steps only.
+    pub implement_timeout_s: Option<i64>,
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars.flat_map(char::to_lowercase)).collect(),
+        None => String::new(),
+    }
+}
+
 impl Step {
+    /// The document v1's `_job` writes (`controller.py:189-199`): queued, attempt 0, empty `depends_on`, `result`
+    /// and `requirements` unless given, `null` worker and lease, and the clamped `max_attempts` and
+    /// `limits.timeout_s`. The stage-specific keys v1 adds after (`source_context`, `evidence_only`,
+    /// `publication_title`, `ci_autofix`, `ci_source_repair_required`) are the caller's.
+    pub fn queued(new: NewStep) -> Step {
+        let (lo, hi) = MAX_ATTEMPTS_RANGE;
+        let max_attempts = new.max_attempts.unwrap_or(2).clamp(lo, hi);
+        let timeout = new.timeout_s.unwrap_or(1800);
+        let timeout = if new.stage == "implement" {
+            new.implement_timeout_s.unwrap_or(timeout.max(3600))
+        } else {
+            timeout
+        };
+        let (lo, hi) = TIMEOUT_RANGE_S;
+        let mut limits = Map::new();
+        limits.insert("timeout_s".to_string(), Value::from(timeout.clamp(lo, hi)));
+        Step {
+            id: new.id.into(),
+            run_id: new.run_id.into(),
+            project: new.project.into(),
+            title: new.title.unwrap_or_else(|| capitalize(&new.stage)).into(),
+            stage: new.stage.into(),
+            prompt: new.prompt.into(),
+            harness: Field::from(new.harness.clone()),
+            status: StepStatus::Queued.into(),
+            depends_on: new.depends_on.into(),
+            result: Map::new().into(),
+            attempt: 0.into(),
+            requested_harness: Field::from(new.harness),
+            max_attempts: max_attempts.into(),
+            worker_id: Field::Null,
+            lease_token: Field::Null,
+            lease_until: Field::Null,
+            created_at: new.created_at.into(),
+            cycle: new.cycle.into(),
+            requirements: new.requirements.into(),
+            limits: limits.into(),
+            ..Step::default()
+        }
+    }
+
+    /// v1 `_public_job` (`controller.py:308-313`): the document without [`PRIVATE_FIELDS`], plus `retry` (v1's
+    /// `retry_advice(run, job)`) and, for an `answer` step, `dispatch` (v1's `_answer_dispatch`). Both are computed
+    /// by their owners and passed in; `dispatch` is ignored for any other stage.
+    pub fn public_v1(&self, retry: Value, dispatch: Option<Value>) -> Value {
+        let mut public = match self.to_v1() {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
+        for key in PRIVATE_FIELDS {
+            public.remove(key);
+        }
+        public.insert("retry".to_string(), retry);
+        if self.stage() == "answer" {
+            public.insert("dispatch".to_string(), dispatch.unwrap_or(Value::Null));
+        }
+        Value::Object(public)
+    }
+
     /// The status, when it is one this binary knows.
     pub fn status(&self) -> Option<StepStatus> {
         self.status.get().copied()
@@ -255,6 +368,85 @@ mod tests {
         assert_eq!(specs[0].key(&doc), Some(vec![IndexArg::from("run-1")]));
         assert_eq!(specs[1].key(&doc), Some(vec![IndexArg::from("running")]));
         assert_eq!(specs[2].key(&doc), None);
+    }
+
+    #[test]
+    fn the_public_job_hides_every_private_field() {
+        let canary = "lease-canary-7f3a9c";
+        let mut row = json!({"id": "job-1", "run_id": "run-1", "stage": "implement", "status": "running"});
+        for key in PRIVATE_FIELDS {
+            row[key] = json!(format!("{canary}-{key}"));
+        }
+        row["dispatch_workspace"] = json!({"path": canary});
+        let step = Step::from_v1(&row).unwrap();
+        let public = step.public_v1(json!({"allowed": false}), Some(json!({"ignored": true})));
+        let text = public.to_string();
+        assert!(!text.contains(canary), "{text}");
+        for key in PRIVATE_FIELDS {
+            assert!(public.get(key).is_none(), "{key}");
+        }
+        assert_eq!(public["retry"], json!({"allowed": false}));
+        assert!(public.get("dispatch").is_none(), "only answer steps show dispatch");
+        assert_eq!(public["status"], json!("running"));
+        let answer = Step::from_v1(&json!({"id": "job-2", "stage": "answer", "lease_token": canary})).unwrap();
+        let public = answer.public_v1(Value::Null, Some(json!({"workers": []})));
+        assert_eq!(public["dispatch"], json!({"workers": []}));
+        assert!(!public.to_string().contains(canary));
+    }
+
+    #[test]
+    fn a_queued_step_has_v1_defaults_and_clamps() {
+        let base = NewStep {
+            id: "job-1".into(),
+            run_id: "run-1".into(),
+            project: "demo".into(),
+            stage: "plan".into(),
+            prompt: "p".into(),
+            harness: Some("codex".into()),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            ..NewStep::default()
+        };
+        let step = Step::queued(base.clone());
+        assert_eq!(
+            step.to_v1(),
+            json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "plan", "title": "Plan",
+                "prompt": "p", "harness": "codex", "status": "queued", "depends_on": [], "result": {}, "attempt": 0,
+                "requested_harness": "codex", "max_attempts": 2, "worker_id": null, "lease_token": null,
+                "lease_until": null, "created_at": "2026-01-01T00:00:00Z", "cycle": 0, "requirements": {},
+                "limits": {"timeout_s": 1800}})
+        );
+        let timeout = |stage: &str, timeout_s, implement_timeout_s| {
+            let step = Step::queued(NewStep {
+                stage: stage.into(),
+                timeout_s,
+                implement_timeout_s,
+                ..base.clone()
+            });
+            step.limits
+                .get()
+                .and_then(|l| l.get("timeout_s"))
+                .and_then(Value::as_i64)
+        };
+        assert_eq!(timeout("test", Some(5), None), Some(30));
+        assert_eq!(timeout("test", Some(99_999), None), Some(14_400));
+        assert_eq!(timeout("implement", None, None), Some(3600));
+        assert_eq!(timeout("implement", Some(7200), None), Some(7200));
+        assert_eq!(timeout("implement", Some(7200), Some(60)), Some(60));
+        assert_eq!(timeout("implement", None, Some(1)), Some(30));
+        for (given, want) in [(Some(0), 1), (Some(9), 3), (Some(3), 3), (None, 2)] {
+            let step = Step::queued(NewStep {
+                max_attempts: given,
+                ..base.clone()
+            });
+            assert_eq!(step.max_attempts.get().copied(), Some(want));
+        }
+        let unnamed = Step::queued(NewStep {
+            stage: "mERGE".into(),
+            harness: None,
+            ..base
+        });
+        assert_eq!(unnamed.title.as_deref(), Some("Merge"));
+        assert!(unnamed.harness.is_null() && unnamed.requested_harness.is_null());
     }
 
     proptest! {

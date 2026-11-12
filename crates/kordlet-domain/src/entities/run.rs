@@ -78,7 +78,8 @@ impl<T> Field<T> {
         *self = Field::Null;
     }
 
-    /// Removes the key.
+    /// Removes the typed value. A v1 value of another JSON type kept verbatim in `ext` under the same key is not
+    /// touched and is written back by `to_v1`; the entity's `unset(key)` removes both.
     pub fn remove(&mut self) {
         *self = Field::Absent;
     }
@@ -236,6 +237,12 @@ macro_rules! v1_entity {
                 let mut ext = object.clone();
                 $( let $field = $crate::entities::run::take_field(&mut ext, stringify!($field)); )*
                 Ok($name { $( $field, )* ext })
+            }
+
+            /// Removes a key: the typed field and any verbatim value `ext` keeps under it, as v1's `row.pop(key)`.
+            pub fn unset(&mut self, key: &str) {
+                $( if key == stringify!($field) { self.$field.remove(); } )*
+                self.ext.remove(key);
             }
 
             /// Writes the v1 row back: typed fields, then `ext` for every key no typed field holds.
@@ -567,6 +574,23 @@ mod tests {
 
     use super::testing::{assert_round_trip, v1_row};
     use super::*;
+
+    #[test]
+    fn unset_removes_a_shadowed_v1_value_too() {
+        let mut run = Run::from_v1(&json!({"id": "run-1", "status": "lost"})).unwrap();
+        run.status.remove();
+        assert_eq!(
+            run.to_v1(),
+            json!({"id": "run-1", "status": "lost"}),
+            "remove keeps the verbatim value"
+        );
+        run.unset("status");
+        assert_eq!(run.to_v1(), json!({"id": "run-1"}));
+        let mut typed = Run::from_v1(&json!({"id": "run-1", "status": "running", "extra": 1})).unwrap();
+        typed.unset("status");
+        typed.unset("extra");
+        assert_eq!(typed.to_v1(), json!({"id": "run-1"}));
+    }
 
     #[test]
     fn statuses_round_trip_and_terminal_set_matches_v1() {

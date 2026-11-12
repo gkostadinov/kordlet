@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 pub const LEASE_SECONDS: i64 = 90;
 /// v1 `FRESH_SECONDS` (`controller.py:21`): a worker is online while its last contact is younger than 45 s.
 pub const FRESH_SECONDS: i64 = 45;
-/// v1's clock thread period (`swarmhub/server.py:772`).
+/// v1's clock thread period (`swarmhub/server.py:769`).
 pub const TICK_SECONDS: i64 = 2;
 
 /// Configuration the deciders read.

@@ -1,6 +1,7 @@
 //! The reply of a decided command.
 
 use crate::command;
+use crate::engine::Rejection;
 
 /// What a command answers with. One variant per family, each defined in the family's file.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,6 +18,11 @@ pub enum Reply {
     ClaimPending {
         ticket: String,
     },
+    /// The decision's effects commit and the facade then answers this rejection. v1 does this where one route runs
+    /// several transactions and a later one raises after an earlier one committed: worker register and heartbeat
+    /// keep their registration or renewal when the enrollment or history report is refused (`server.py:383-385,
+    /// 396-398`).
+    RejectedAfterCommit(Rejection),
     Worker(command::worker::Reply),
     Run(command::run::Reply),
     Card(command::card::Reply),

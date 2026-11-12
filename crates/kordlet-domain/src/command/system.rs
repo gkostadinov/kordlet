@@ -3,6 +3,7 @@
 
 use kordlet_types::events::system::SystemEvent;
 use kordlet_types::{EntityDoc, Envelope, Event, Flags, IndexSpec, NewEvent, TsUs};
+use serde_json::{Map, Value};
 
 use crate::config::Config;
 use crate::engine::{Ctx, Decision, Rejection, Submission, on_top};
@@ -13,11 +14,17 @@ use crate::view::View;
 pub enum Cmd {
     /// One pass of v1's clock thread (`swarmhub/server.py:771-775`): `Controller.tick` (`_recover`, then
     /// `_rehome_unserved_harness`), then the board tick. Hub intake and history polling are I/O services.
+    ///
+    /// v1 commits `Controller.tick` and the board tick in separate transactions; here they are one decision, so
+    /// both commit or neither does. Nothing reads between the two in v1, so the outcome is the same.
     Tick,
     /// The controller started; `last_alive` is the previous run's last-alive time. Parity mode ignores it.
     Started { last_alive: Option<TsUs> },
     /// Appends events of the families with no domain fold (`eval`, `memory`, `release`) unchanged.
     Record { events: Vec<NewEvent> },
+    /// One parsed session from the history poller (`swarmhub/session_history.py:194-263`): the import's runs,
+    /// cards, messages and settings, decided by `session_history::import`.
+    ImportHistory { body: Map<String, Value> },
 }
 
 /// Replies of the `system` family.
@@ -52,6 +59,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             }
             Ok(Decision::events(events))
         }
+        Cmd::ImportHistory { body } => crate::session_history::import(ctx, &body),
     }
 }
 

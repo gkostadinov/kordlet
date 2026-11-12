@@ -7,6 +7,10 @@
 //! [`Overlay`] of the view, drops the lease row of every step the events took out of `running` (or onto another
 //! attempt), and asks the time ledger for its spans exactly once. Deciders never write spans and never need to
 //! remember to drop a lease: both follow from the state before and after.
+//!
+//! A dropped lease row does not end the token's authority over a finished step: the grant also writes the token's
+//! hash into the step document (`Step::lease_token_sha256`), and a check that admits a cancelled or finished step
+//! (v1's `_lease(allow_cancelled=True)`, the idempotent completion replay) compares against that hash.
 
 use kordlet_types::{EntityDoc, EntityKind, Entropy, Envelope, Event, Flags, IndexSpec, LeaseState, NewEvent, TsUs};
 
@@ -115,7 +119,9 @@ pub enum TimerOp {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outbound {
     /// Ask the external router to choose a worker for a step (v1 `controller.py:770-815`); the answer comes back as
-    /// `command::worker::Cmd::RouteAnswered` with the same ticket.
+    /// `command::worker::Cmd::RouteAnswered` with the same ticket. `request` (and the answer) are the serialized
+    /// typed contract of `swarmhub/routing.py:122-231` that P1-05 defines (`RouteRequest`, `RouteAnswer`); they stay
+    /// JSON here so this file does not depend on the scheduler module.
     RouteChoice {
         ticket: String,
         step_id: String,
@@ -223,6 +229,11 @@ impl Decision {
     }
 
     /// Runs the next decider on the view as this decision leaves it, and merges its work after this one's.
+    ///
+    /// The next decider sees this decision's events folded into the documents. It does not see this decision's
+    /// `leases`, `volatile` or `timers`: `View::lease`, `View::worker_seen`, `View::volatile` and `View::idem` still
+    /// answer from the state before the command. A decider that needs its own earlier lease or throttle write reads
+    /// it from the decision it is building.
     pub fn then(
         mut self,
         ctx: &mut Ctx<'_>,
@@ -314,7 +325,8 @@ fn fill_actor(events: &mut [NewEvent], actor: &str) {
     }
 }
 
-/// A lease row lives exactly while its step is `running` on that attempt: every other outcome drops it.
+/// A lease row lives exactly while its step is `running` on that attempt: every other outcome drops it. Checks on a
+/// step that left `running` use the step's `lease_token_sha256` instead (see the module documentation).
 fn derive_lease_drops(before: &dyn View, after: &Overlay<'_>, leases: &mut Vec<LeaseOp>) {
     for doc in after.touched().iter().filter(|d| d.kind == entities::step::KIND) {
         let Some(lease) = before.lease(&doc.id) else {
@@ -579,9 +591,12 @@ mod tests {
         .prop_map(|m| Value::Object(m.into_iter().collect()))
     }
 
+    // `FieldsSet` is a shallow set and unset of top-level keys, not an RFC 7396 merge patch: a set value replaces
+    // the key whole (sub-objects are not merged) and a set `null` is kept. On scalar and array values, which is all
+    // this property draws, the two agree; the next test pins where they differ.
     proptest! {
         #[test]
-        fn apply_of_a_field_change_is_a_json_merge_patch(
+        fn a_field_change_of_scalar_values_agrees_with_a_json_merge_patch(
             before in document(),
             set in prop::collection::btree_map("[a-g]", scalar(), 0..4),
             unset in prop::collection::btree_set("[a-g]", 0..3),
@@ -849,10 +864,11 @@ mod tests {
         assert_eq!(ids(view.query("gadget_owner", &[IndexArg::from("a")])), ["g-1", "g-3"]);
         let mut overlay = Overlay::new(&view);
         overlay.apply_events(&[fields_set(gadget.clone(), "g-1", obj(json!({"owner": "b"})), vec![])]);
-        // An index the engine does not declare is served by the base view as it is.
+        // An index the base view declares is folded too: g-1 left owner `a`.
+        assert_eq!(ids(overlay.query("gadget_owner", &[IndexArg::from("a")])), ["g-3"]);
         assert_eq!(
-            ids(overlay.query("gadget_owner", &[IndexArg::from("a")])),
-            ["g-1", "g-3"]
+            ids(overlay.query("gadget_owner", &[IndexArg::from("b")])),
+            ["g-1", "g-2"]
         );
         assert_eq!(
             overlay.entity(gadget, "g-1").and_then(|d| d.get("owner").cloned()),

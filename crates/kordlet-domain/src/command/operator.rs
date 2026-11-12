@@ -31,6 +31,8 @@ pub enum Cmd {
     SetExecutionDefaults { body: Map<String, Value> },
     /// `POST /api/v1/nodes/<id>/permissions`.
     SetNodeProfile { node_id: String, body: Map<String, Value> },
+    /// `POST /api/v1/jobs/<id>/steer` (`swarmhub/live.py:169-196`): a steering message to a running step.
+    Steer { job_id: String, body: Map<String, Value> },
 }
 
 /// Replies of the `operator` family.
@@ -58,6 +60,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         } => crate::environments::decide(ctx, &run_id, &approval_id, &body, &actor),
         Cmd::SetExecutionDefaults { body } => crate::exec_settings::set_defaults(ctx, &body),
         Cmd::SetNodeProfile { node_id, body } => crate::exec_settings::set_node_profile(ctx, &node_id, &body),
+        Cmd::Steer { job_id, body } => crate::lease::steer(ctx, &job_id, &body),
     }
 }
 

@@ -3,9 +3,11 @@
 //! The facade checks the worker credential and that the path id is the caller's own; the commands carry the v1
 //! request body verbatim so the deciders validate it with v1's exact rules and error texts.
 
+use kordlet_types::NewEvent;
 use serde_json::{Map, Value};
 
-use crate::engine::{Ctx, Decision, Rejection};
+use crate::engine::{Ctx, Decision, Rejection, on_top};
+use crate::reply::Reply as AnyReply;
 
 /// Commands of the `worker` family.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +45,12 @@ pub enum Cmd {
         worker_id: String,
         body: Map<String, Value>,
     },
+    /// `POST /api/v1/workers/<id>/transcript` (`swarmhub/live.py:108-137`, `live.record`): a transcript batch under
+    /// the worker's lease; settles steering and answers the steering still pending.
+    Transcript {
+        worker_id: String,
+        body: Map<String, Value>,
+    },
 }
 
 /// Replies of the `worker` family. v1's answers are `Reply::V1`, `Reply::Claim` and `Reply::ClaimPending`.
@@ -52,14 +60,19 @@ pub enum Reply {}
 /// Registration point: decides one command of this family.
 ///
 /// Register and heartbeat also record the worker's project enrollment and history paths, as the v1 route does after
-/// the controller call (`server.py:383-385, 396-398`); each later part reads the state the earlier part left.
+/// the controller call (`server.py:383-385, 396-398`); each later part reads the state the earlier part left. v1 runs
+/// the three parts in separate transactions, so a refused enrollment or history report still keeps the registration
+/// or renewal (and a refused history report keeps the enrollment): the decision then carries the committed parts
+/// and answers `Reply::RejectedAfterCommit`. A refusal of the first part refuses the whole command.
 pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection> {
     match cmd {
         Cmd::Register { worker_id, body } => {
-            crate::worker_reg::register(ctx, &worker_id, &body)?.then(ctx, |ctx| record_status(ctx, &worker_id, &body))
+            let first = crate::worker_reg::register(ctx, &worker_id, &body)?;
+            Ok(record_status(ctx, first, &worker_id, &body))
         }
         Cmd::Heartbeat { worker_id, body } => {
-            crate::lease::heartbeat(ctx, &worker_id, &body)?.then(ctx, |ctx| record_status(ctx, &worker_id, &body))
+            let first = crate::lease::heartbeat(ctx, &worker_id, &body)?;
+            Ok(record_status(ctx, first, &worker_id, &body))
         }
         Cmd::Claim {
             worker_id,
@@ -70,20 +83,152 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         Cmd::Complete { worker_id, body } => crate::complete::complete(ctx, &worker_id, &body),
         Cmd::Event { worker_id, body } => crate::lease::worker_event(ctx, &worker_id, &body),
         Cmd::UploadArtifactMeta { worker_id, body } => crate::complete::upload_artifact(ctx, &worker_id, &body),
+        Cmd::Transcript { worker_id, body } => crate::lease::transcript(ctx, &worker_id, &body),
     }
 }
 
-fn record_status(ctx: &mut Ctx<'_>, worker_id: &str, body: &Map<String, Value>) -> Result<Decision, Rejection> {
+/// The enrollment and history parts of register and heartbeat, after `first` (see [`handle`]).
+fn record_status(ctx: &mut Ctx<'_>, first: Decision, worker_id: &str, body: &Map<String, Value>) -> Decision {
+    record_status_with(
+        ctx,
+        first,
+        body,
+        |ctx, enrollment| crate::projects::record_worker_status(ctx, worker_id, enrollment),
+        |ctx, paths| crate::session_history::record_paths(ctx, worker_id, paths),
+    )
+}
+
+type Part<'p> = dyn FnOnce(&mut Ctx<'_>, &Value) -> Result<Vec<NewEvent>, Rejection> + 'p;
+
+fn record_status_with(
+    ctx: &mut Ctx<'_>,
+    mut decision: Decision,
+    body: &Map<String, Value>,
+    enrollment_part: impl FnOnce(&mut Ctx<'_>, &Value) -> Result<Vec<NewEvent>, Rejection>,
+    paths_part: impl FnOnce(&mut Ctx<'_>, &Value) -> Result<Vec<NewEvent>, Rejection>,
+) -> Decision {
+    // v1 passes `body.get(key, default)`: an explicit `null` reaches the part as `None` and is refused there.
     let enrollment = body
         .get("project_enrollment")
         .cloned()
         .unwrap_or(Value::Object(Map::new()));
     let paths = body.get("history_paths").cloned().unwrap_or(Value::Array(Vec::new()));
-    let events = crate::projects::record_worker_status(ctx, worker_id, &enrollment);
-    let more = crate::engine::on_top(ctx, &events, |ctx| {
-        crate::session_history::record_paths(ctx, worker_id, &paths)
-    });
-    let mut decision = Decision::events(events);
-    decision.events.extend(more);
-    Ok(decision)
+    let parts: [(&Value, Box<Part<'_>>); 2] =
+        [(&enrollment, Box::new(enrollment_part)), (&paths, Box::new(paths_part))];
+    for (input, part) in parts {
+        match on_top(ctx, &decision.events, |ctx| part(ctx, input)) {
+            Ok(events) => decision.events.extend(events),
+            Err(rejection) => {
+                decision.reply = AnyReply::RejectedAfterCommit(rejection);
+                return decision;
+            }
+        }
+    }
+    decision
+}
+
+#[cfg(test)]
+mod tests {
+    use kordlet_types::{Entropy, Flags, TsUs};
+    use serde_json::json;
+
+    use super::*;
+    use crate::config::Config;
+    use crate::entities::settings;
+    use crate::prompts::{PromptKey, PromptVars, Prompts, Rendered};
+    use crate::view::MemView;
+
+    struct NoKit;
+
+    impl Prompts for NoKit {
+        fn render(&self, key: PromptKey, _: &PromptVars) -> Rendered {
+            Rendered {
+                text: key.name().to_string(),
+                kit_hash: "none".into(),
+            }
+        }
+        fn data(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn data_paths(&self, _: &str) -> Vec<&str> {
+            Vec::new()
+        }
+    }
+
+    struct Zero;
+
+    impl Entropy for Zero {
+        fn fill(&mut self, buf: &mut [u8]) {
+            buf.fill(0);
+        }
+    }
+
+    fn run(
+        body: Value,
+        enrollment: Result<(), Rejection>,
+        paths: Result<(), Rejection>,
+    ) -> (Decision, Vec<Value>, Vec<Value>) {
+        let view = MemView::new();
+        let config = Config::default();
+        let flags = Flags::none();
+        let mut entropy = Zero;
+        let mut ctx = Ctx {
+            view: &view,
+            now: TsUs(0),
+            config: &config,
+            flags: &flags,
+            prompts: &NoKit,
+            entropy: &mut entropy,
+        };
+        let first = Decision {
+            reply: AnyReply::V1(json!({"ok": true})),
+            ..Decision::events(vec![settings::put("first", json!(1))])
+        };
+        let mut seen_enrollment = Vec::new();
+        let mut seen_paths = Vec::new();
+        let decision = record_status_with(
+            &mut ctx,
+            first,
+            body.as_object().unwrap_or(&Map::new()),
+            |ctx, input| {
+                // The later part reads what the earlier part wrote.
+                assert_eq!(ctx.view.setting("first"), Some(json!(1)));
+                seen_enrollment.push(input.clone());
+                enrollment.map(|()| vec![settings::put("enrollment", json!(2))])
+            },
+            |ctx, input| {
+                assert_eq!(ctx.view.setting("enrollment"), Some(json!(2)));
+                seen_paths.push(input.clone());
+                paths.map(|()| vec![settings::put("paths", json!(3))])
+            },
+        );
+        (decision, seen_enrollment, seen_paths)
+    }
+
+    #[test]
+    fn register_and_heartbeat_record_enrollment_then_paths() {
+        let (decision, enrollment, paths) = run(json!({}), Ok(()), Ok(()));
+        assert_eq!(decision.events.len(), 3);
+        assert_eq!(decision.reply, AnyReply::V1(json!({"ok": true})));
+        // v1's defaults: an empty enrollment object and an empty path list.
+        assert_eq!(enrollment, [json!({})]);
+        assert_eq!(paths, [json!([])]);
+        // An explicit null reaches the part, which refuses it as v1 does.
+        let (_, enrollment, _) = run(json!({"project_enrollment": null}), Ok(()), Ok(()));
+        assert_eq!(enrollment, [Value::Null]);
+    }
+
+    #[test]
+    fn a_refused_enrollment_keeps_the_first_part_and_answers_the_rejection() {
+        let bad = Rejection::BadRequest("Invalid managed project enrollment status".into());
+        let body = json!({"project_enrollment": {"demo": {"status": "broken"}}});
+        let (decision, _, paths) = run(body, Err(bad.clone()), Ok(()));
+        assert_eq!(decision.events.len(), 1, "the registration or renewal still commits");
+        assert_eq!(decision.reply, AnyReply::RejectedAfterCommit(bad));
+        assert!(paths.is_empty(), "v1 never reaches the history part");
+        let revoked = Rejection::Forbidden("Node is revoked".into());
+        let (decision, _, _) = run(json!({}), Ok(()), Err(revoked.clone()));
+        assert_eq!(decision.events.len(), 2, "the enrollment still commits");
+        assert_eq!(decision.reply, AnyReply::RejectedAfterCommit(revoked));
+    }
 }

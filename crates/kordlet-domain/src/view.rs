@@ -4,9 +4,17 @@
 //! Composition: v1's controller mutates rows in place and a later step of the same command reads what an earlier
 //! step wrote (`_recover` expires a lease and then retries the job in one pass). A pure decider gets the same
 //! behaviour by running the later step on an [`Overlay`]: the base view with the earlier step's events folded in by
-//! [`crate::engine::apply`], the one fold. `engine::on_top` and `Decision::then` wrap that.
+//! [`crate::engine::apply`], the one fold. `engine::on_top` and `Decision::then` wrap that. The overlay folds
+//! documents only: the non-journaled reads (`lease`, `worker_seen`, `volatile`) and idempotency receipts come from
+//! the base, so a later part does not see an earlier part's `LeaseOp`, `VolatileOp` or receipt (see
+//! `Decision::then`).
+//!
+//! Lists keep v1's table order (insertion order, SQLite's rowid) across the overlay: a document that enters a list
+//! because of a folded event takes its place by [`View::ordinal`], so a step requeued earlier in the same command is
+//! claimed in its original FIFO position. Documents the overlay creates come after every stored one, in the order
+//! they were created.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kordlet_types::events::fields::FieldsSet;
 use kordlet_types::events::v1::V1Event;
@@ -51,6 +59,18 @@ pub trait View {
     fn worker_seen(&self, worker_id: &str) -> Option<TsUs>;
     /// Not journaled: throttle stamps and poll counters.
     fn volatile(&self, kind: EntityKind, id: &str, key: &str) -> Option<serde_json::Value>;
+    /// The stored document's position in v1's table order (insertion order; the journal's `entities` rowid):
+    /// smaller was inserted first. `None` when it is not stored. A view over a table must answer it, or a document
+    /// that enters a list through a composed decision is listed last instead of in its table position.
+    fn ordinal(&self, kind: &EntityKind, id: &str) -> Option<u64> {
+        let _ = (kind, id);
+        None
+    }
+    /// The declaration of an index this view serves: `engine::indexes()` by default; a view that serves more
+    /// indexes answers those too, so an overlay folds them as well.
+    fn index_spec(&self, name: &str) -> Option<IndexSpec> {
+        spec_named(name)
+    }
 }
 
 /// The stream an entity's events go to: `<kind>:<id>`.
@@ -228,32 +248,42 @@ impl<'a> Overlay<'a> {
         }
     }
 
-    /// A base list with changed members replaced (or dropped when they no longer match) and new matches appended.
+    /// A base list with changed members replaced (or dropped when they no longer match) and new matches merged in
+    /// at their table position.
     fn list<T: V1Entity>(&self, base: Vec<T>, keep: impl Fn(&Value) -> bool) -> Vec<T> {
-        let mut seen = Vec::new();
-        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        // (stored position, overlay position): a document the overlay created sorts after every stored one.
+        let mut out: Vec<((u64, usize), T)> = Vec::new();
+        let mut last = 0;
         for item in base {
             let id = item.doc_id().unwrap_or_default();
+            // A base list is in table order; a view that cannot say where keeps that order.
+            let at = self.base.ordinal(&T::KIND, &id).unwrap_or(last);
+            last = at;
             match self.changed(&T::KIND, &id) {
                 Some(doc) => {
                     if keep(&doc.doc)
                         && let Some(entity) = typed(doc)
                     {
-                        out.push(entity);
+                        out.push(((at, 0), entity));
                     }
                 }
-                None => out.push(item),
+                None => out.push(((at, 0), item)),
             }
-            seen.push(id);
+            seen.insert(id);
         }
-        for doc in self.docs.iter().filter(|d| d.kind == T::KIND && !seen.contains(&d.id)) {
-            if keep(&doc.doc)
-                && let Some(entity) = typed(doc)
-            {
-                out.push(entity);
+        for (i, doc) in self.docs.iter().enumerate() {
+            if doc.kind != T::KIND || seen.contains(&doc.id) || !keep(&doc.doc) {
+                continue;
+            }
+            if let Some(entity) = typed(doc) {
+                let at = self.base.ordinal(&T::KIND, &doc.id).map_or((u64::MAX, i), |at| (at, 0));
+                out.push((at, entity));
             }
         }
-        out
+        // Stable: equal positions keep the base order.
+        out.sort_by_key(|(at, _)| *at);
+        out.into_iter().map(|(_, entity)| entity).collect()
     }
 }
 
@@ -311,30 +341,34 @@ impl View for Overlay<'_> {
     }
     fn query(&self, index: &str, args: &[IndexArg]) -> Vec<EntityDoc> {
         let base = self.base.query(index, args);
-        let Some(spec) = spec_named(index) else {
+        let Some(spec) = self.base.index_spec(index) else {
             return base;
         };
         let matches = |doc: &EntityDoc| spec.key(&doc.doc).as_deref() == Some(args);
-        let mut out = Vec::new();
-        let mut seen = Vec::new();
+        let mut out: Vec<((u64, usize), EntityDoc)> = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut last = 0;
         for doc in base {
+            let at = self.base.ordinal(&doc.kind, &doc.id).unwrap_or(last);
+            last = at;
             match self.changed(&doc.kind, &doc.id) {
-                Some(changed) if matches(changed) => out.push(changed.clone()),
+                Some(changed) if matches(changed) => out.push(((at, 0), changed.clone())),
                 Some(_) => {}
-                None => out.push(doc.clone()),
+                None => out.push(((at, 0), doc.clone())),
             }
-            seen.push(doc.id);
+            seen.insert(doc.id);
         }
-        for doc in self
-            .docs
-            .iter()
-            .filter(|d| d.kind == spec.kind && !seen.contains(&d.id))
-        {
-            if matches(doc) {
-                out.push(doc.clone());
+        for (i, doc) in self.docs.iter().enumerate() {
+            if doc.kind == spec.kind && !seen.contains(&doc.id) && matches(doc) {
+                let at = self
+                    .base
+                    .ordinal(&doc.kind, &doc.id)
+                    .map_or((u64::MAX, i), |at| (at, 0));
+                out.push((at, doc.clone()));
             }
         }
-        out
+        out.sort_by_key(|(at, _)| *at);
+        out.into_iter().map(|(_, doc)| doc).collect()
     }
     fn lease(&self, step_id: &str) -> Option<LeaseState> {
         self.base.lease(step_id)
@@ -344,6 +378,12 @@ impl View for Overlay<'_> {
     }
     fn volatile(&self, kind: EntityKind, id: &str, key: &str) -> Option<Value> {
         self.base.volatile(kind, id, key)
+    }
+    fn ordinal(&self, kind: &EntityKind, id: &str) -> Option<u64> {
+        self.base.ordinal(kind, id)
+    }
+    fn index_spec(&self, name: &str) -> Option<IndexSpec> {
+        self.base.index_spec(name)
     }
 }
 
@@ -488,11 +528,7 @@ impl View for MemView {
         self.get_doc(&kind, id).map(|d| d.doc.clone())
     }
     fn query(&self, index: &str, args: &[IndexArg]) -> Vec<EntityDoc> {
-        let spec = crate::engine::indexes()
-            .into_iter()
-            .chain(self.extra_indexes.iter().cloned())
-            .find(|s| s.name == index);
-        let Some(spec) = spec else {
+        let Some(spec) = self.index_spec(index) else {
             return Vec::new();
         };
         self.docs_of(&spec.kind)
@@ -510,6 +546,12 @@ impl View for MemView {
         self.volatile
             .get(&(kind.as_str().to_string(), id.to_string(), key.to_string()))
             .cloned()
+    }
+    fn ordinal(&self, kind: &EntityKind, id: &str) -> Option<u64> {
+        self.at.get(&key_of(kind, id)).map(|&i| i as u64)
+    }
+    fn index_spec(&self, name: &str) -> Option<IndexSpec> {
+        spec_named(name).or_else(|| self.extra_indexes.iter().find(|s| s.name == name).cloned())
     }
 }
 
@@ -576,8 +618,9 @@ mod tests {
         ]);
         let queued: Vec<_> = overlay.queued_steps().iter().map(|s| s.id().to_string()).collect();
         assert_eq!(queued, ["job-3", "job-4"]);
+        // v1's table order: job-1 was inserted before job-2.
         let running: Vec<_> = overlay.running_steps().iter().map(|s| s.id().to_string()).collect();
-        assert_eq!(running, ["job-2", "job-1"]);
+        assert_eq!(running, ["job-1", "job-2"]);
         assert_eq!(
             overlay
                 .step("job-1")
@@ -601,6 +644,54 @@ mod tests {
         // The base is unchanged.
         assert_eq!(view.queued_steps().len(), 2);
         assert_eq!(view.setting("paused"), Some(json!(false)));
+    }
+
+    #[test]
+    fn a_step_requeued_in_the_same_command_keeps_its_fifo_position() {
+        // job-1 runs, job-2 and job-3 wait; expiry requeues job-1 and then claim scans the queue.
+        let mut view = MemView::new();
+        view.put(&step("job-1", "run-1", "running"));
+        view.put(&step("job-2", "run-1", "queued"));
+        view.put(&step("job-3", "run-1", "queued"));
+        view.put(&Run::from_v1(&json!({"id": "run-1", "status": "running"})).unwrap());
+        let mut overlay = Overlay::new(&view);
+        overlay.apply_events(&[
+            fields_set(step::KIND, "job-1", obj(json!({"status": "queued"})), vec![]),
+            fields_set(
+                step::KIND,
+                "job-0",
+                obj(json!({"id": "job-0", "run_id": "run-1", "status": "queued"})),
+                vec![],
+            ),
+        ]);
+        let ids = |steps: Vec<Step>| steps.iter().map(|s| s.id().to_string()).collect::<Vec<_>>();
+        assert_eq!(ids(overlay.queued_steps()), ["job-1", "job-2", "job-3", "job-0"]);
+        assert_eq!(
+            overlay
+                .query("step_status", &[IndexArg::from("queued")])
+                .iter()
+                .map(|d| d.id.as_str())
+                .collect::<Vec<_>>(),
+            ["job-1", "job-2", "job-3", "job-0"]
+        );
+        // A second layer keeps the order too.
+        let mut again = Overlay::new(&overlay);
+        again.apply_events(&[fields_set(
+            step::KIND,
+            "job-2",
+            obj(json!({"status": "running"})),
+            vec![],
+        )]);
+        assert_eq!(ids(again.queued_steps()), ["job-1", "job-3", "job-0"]);
+        assert!(overlay.running_steps().is_empty());
+        let mut back = Overlay::new(&view);
+        back.apply_events(&[fields_set(
+            run::KIND,
+            "run-1",
+            obj(json!({"status": "completed"})),
+            vec![],
+        )]);
+        assert!(back.nonterminal_runs().is_empty());
     }
 
     #[test]

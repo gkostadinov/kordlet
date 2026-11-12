@@ -51,8 +51,13 @@ pub fn add_history_binding(
     todo!("P1-10: projects::add_history_binding")
 }
 
-/// `projects.record_worker_status`: the worker's project enrollment report, on register and heartbeat.
-pub fn record_worker_status(ctx: &mut Ctx<'_>, worker_id: &str, enrollment: &Value) -> Vec<NewEvent> {
+/// `projects.record_worker_status` (`swarmhub/projects.py:686-706`): the worker's project enrollment report, on
+/// register and heartbeat. Rejects as v1 raises: 400 for a malformed report, 403 for a revoked node.
+pub fn record_worker_status(
+    ctx: &mut Ctx<'_>,
+    worker_id: &str,
+    enrollment: &Value,
+) -> Result<Vec<NewEvent>, Rejection> {
     let _ = (ctx, worker_id, enrollment);
     todo!("P1-10: projects::record_worker_status")
 }
