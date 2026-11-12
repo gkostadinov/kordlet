@@ -1,0 +1,116 @@
+# Policy of `cargo xtask public-ready` (xtask/src/public_ready.rs): rule switches, allowlists and the line-hash allowlist.
+#
+# The scanner looks for what must not be published: home-directory paths, MAC addresses, IPv4 addresses, e-mail
+# addresses, domains, key material, provider tokens, UUIDs, private runtime artifacts and the entries of a private
+# denylist that lives outside the repository. This file loosens it, and only where the text is public already.
+#
+# Everything here is public text. A private value never goes in this file: a private name belongs in the denylist, and
+# a line that holds one is changed, not allowed. Unknown keys and rule names are errors, so a typo cannot switch a rule off.
+
+# Every rule is on. Set one to false to switch it off for the whole repository.
+[rules]
+home-path = true
+mac-address = true
+ipv4 = true
+email = true
+domain = true
+private-key = true
+provider-key = true
+url-credentials = true
+uuid = true
+private-artifact = true
+denylist = true
+
+# A rule can be switched off for paths: `*` matches within a segment, `**` across segments, `dir/` everything below it,
+# and a pattern without `/` matches the file name anywhere.
+[[off]]
+rule = "domain"
+paths = ["mobile/package-lock.json"]
+why = "A generated lock file: registry and funding links of public npm packages, not text anyone here wrote."
+
+# Documentation and well-known vendor domains. A domain matches itself and its subdomains. The reserved names
+# (example.*, *.test, *.example, *.invalid, localhost) are always allowed and need no entry.
+[domains]
+allow = [
+  "anthropic.com",
+  "apache.org",
+  "apple.com",
+  "chatgpt.com",
+  "claude.ai",
+  "claude.com",
+  "crates.io",
+  "culturedcode.com",
+  "duo-labs.github.io",
+  "eslint.org",
+  "expo.dev",
+  "freedesktop.org",
+  "git-scm.com",
+  "github.com",
+  "githubusercontent.com",
+  "linear.app",
+  "microsoft.com",
+  "modelcontextprotocol.io",
+  "npmjs.com",
+  "npmjs.org",
+  "openai.com",
+  "pypi.org",
+  "python.org",
+  "rust-lang.org",
+  "sil.org",
+  "typesafe.ai",
+  "unpkg.com",
+  "w3.org",
+]
+
+# Addresses that are not people: the scp-style Git remote of a code host and the no-reply addresses of the commit
+# trailers. An entry that starts with `@` allows every address of that domain and its subdomains.
+[emails]
+allow = [
+  "git@github.com",
+  "git@gitlab.com",
+  "noreply@anthropic.com",
+  "noreply@github.com",
+  "@users.noreply.github.com",
+]
+
+# UUIDs that stand for an identifier in test data of the v1 tree (`tests/`, `swarmhub/static/hub/mock.js`), which is
+# read-only. The documentation values of the RFCs are built into the scanner.
+[uuids]
+allow = [
+  "7f3c9a2e-41d8-4b9e-a3f1-2c6d8e0b5a17",
+  "019a3c5e-7b21-7d40-9c55-3f8e2a6b1d09",
+  "019a3c61-2e4f-7a18-b0c2-91d7f4e3a6c8",
+  "01a047b9-a011-7890-884c-8d1267581d3d",
+  "01a1702a-c9e0-7652-ae39-fb17e73494c2",
+  "0b9c4d7e-1111-2222-3333-444455556666",
+  "01a16fed-ea95-7a43-8fc4-ca413db9898c",
+  "01a17006-c0ef-7270-a43b-11e70c2ca6ab",
+  "12345678-1234-1234-1234-123456789abc",
+]
+
+# Lines that are acceptable as they stand, by the SHA-256 of the trimmed line (`--suggest-allow` prints entries). A
+# hash accepts that line wherever it moves and nothing else; `path` narrows an entry to a glob.
+
+[[allow]]
+rule = "domain"
+sha256 = "b116ef33ef1548e795ba703c8c9aa04b0423ba54b70ee4013ad879509743dbdd"
+path = "mobile/src/app/connect.tsx"
+why = "The placeholder of the controller address field."
+
+[[allow]]
+rule = "ipv4"
+sha256 = "db808f471ebe3f35aab1cbf6a22955df3f882d6a989a46aba622ab4ffa101fd5"
+path = "mobile/tests/security.test.mjs"
+why = "A private address that the controller URL check must refuse."
+
+[[allow]]
+rule = "domain"
+sha256 = "9215665798f9b0384ca4395829af9d7b3a09b20156d433da2ab7b610ae97652a"
+path = "tests/test_source_sync.py"
+why = "Look-alike hosts that the remote parser must refuse."
+
+[[allow]]
+rule = "domain"
+sha256 = "113819cc4d1975a234b26cefe73ce62fbe4e45913a8e745017481f44bee08bbd"
+path = "tests/test_source_sync.py"
+why = "Look-alike hosts that the remote parser must refuse."
