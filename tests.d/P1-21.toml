@@ -1,0 +1,9 @@
+# Rust tests added by work package P1-21, per crate. See docs/v2/README.md.
+package = "P1-21"
+
+[added]
+kordlet-domain = 15
+kordlet-api = 27
+kordlet-compat-v1 = 19
+kordlet-cli = 17
+kordlet-testkit = 10

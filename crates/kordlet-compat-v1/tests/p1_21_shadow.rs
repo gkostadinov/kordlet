@@ -40,25 +40,31 @@ fn seen(journal: &Journal, worker: &str, seconds: i64) {
 }
 
 fn queued(id: &str, stage: &str) -> Step {
-    Step::from_v1(&json!({"id": id, "run_id": "run-1", "project": "demo", "stage": stage, "title": stage,
+    Step::from_v1(
+        &json!({"id": id, "run_id": "run-1", "project": "demo", "stage": stage, "title": stage,
         "status": "queued", "attempt": 0, "max_attempts": 2, "depends_on": [], "result": {}, "harness": "codex",
         "requested_harness": "codex", "worker_id": null, "lease_token": null, "lease_until": null,
-        "limits": {"timeout_s": 1800}, "created_at": rfc3339(at(0)), "cycle": 0}))
+        "limits": {"timeout_s": 1800}, "created_at": rfc3339(at(0)), "cycle": 0}),
+    )
     .unwrap()
 }
 
 fn running(id: &str, worker: &str) -> Step {
-    Step::from_v1(&json!({"id": id, "run_id": "run-1", "project": "demo", "stage": "implement", "title": "implement",
+    Step::from_v1(
+        &json!({"id": id, "run_id": "run-1", "project": "demo", "stage": "implement", "title": "implement",
         "status": "running", "attempt": 1, "max_attempts": 2, "depends_on": [], "result": {}, "harness": "codex",
         "requested_harness": "codex", "worker_id": worker, "machine": "host-a", "lease_token": null,
         "lease_until": (T0 / 1_000_000 + 100) as f64, "limits": {"timeout_s": 1800},
-        "created_at": rfc3339(at(0)), "started_at": rfc3339(at(0)), "cycle": 0}))
+        "created_at": rfc3339(at(0)), "started_at": rfc3339(at(0)), "cycle": 0}),
+    )
     .unwrap()
 }
 
 fn worker(id: &str) -> Worker {
-    Worker::from_v1(&json!({"id": id, "machine": "host-a", "harnesses": ["codex"], "projects": ["demo"],
-        "capacity": 1, "registered_at": rfc3339(at(0))}))
+    Worker::from_v1(
+        &json!({"id": id, "machine": "host-a", "harnesses": ["codex"], "projects": ["demo"],
+        "capacity": 1, "registered_at": rfc3339(at(0))}),
+    )
     .unwrap()
 }
 
@@ -72,8 +78,10 @@ fn state(steps: &[Step]) -> (tempfile::TempDir, Journal) {
     let journal = journal(dir.path());
     put(
         &journal,
-        &Run::from_v1(&json!({"id": "run-1", "project": "demo", "idea": "Add CSV export", "status": "implementing",
-            "cycle": 0, "created_at": rfc3339(at(0)), "summary": ""}))
+        &Run::from_v1(
+            &json!({"id": "run-1", "project": "demo", "idea": "Add CSV export", "status": "implementing",
+            "cycle": 0, "created_at": rfc3339(at(0)), "summary": ""}),
+        )
         .unwrap(),
     );
     put(&journal, &worker("worker-1"));
@@ -261,10 +269,16 @@ fn two_claims_in_one_pass_each_see_what_the_one_before_did() {
     v1_claimed_row(&journal, 102, "job-2", "worker-2");
     let outcome = run(&mut shadow, &journal);
     let Some(records) = claims(&outcome, 2) else { return };
-    let labels: Vec<_> = records.iter().map(|r| (r.v1.as_str(), r.rust.as_str(), r.class)).collect();
+    let labels: Vec<_> = records
+        .iter()
+        .map(|r| (r.v1.as_str(), r.rust.as_str(), r.class))
+        .collect();
     assert_eq!(
         labels,
-        [("grant:job-1", "grant:job-1", None), ("grant:job-2", "grant:job-2", None)],
+        [
+            ("grant:job-1", "grant:job-1", None),
+            ("grant:job-2", "grant:job-2", None)
+        ],
         "{outcome:?}"
     );
 }
@@ -319,7 +333,10 @@ fn a_failure_routed_as_v1_routed_it_agrees() {
     v1_failure(
         &journal,
         150,
-        &[("job.failover_queued", json!({"job_id": "job-1", "previous": "worker-1", "next_harness": "codex"}))],
+        &[(
+            "job.failover_queued",
+            json!({"job_id": "job-1", "previous": "worker-1", "next_harness": "codex"}),
+        )],
     );
     let outcome = run(&mut shadow, &journal);
     assert_eq!(outcome.records.len(), 1, "{outcome:?}");
@@ -349,7 +366,10 @@ fn a_recovery_action_is_compared_by_its_name() {
     v1_failure(
         &journal,
         150,
-        &[("recovery.wait", json!({"job_id": "job-1", "reason": "quota", "failure_id": "f"}))],
+        &[(
+            "recovery.wait",
+            json!({"job_id": "job-1", "reason": "quota", "failure_id": "f"}),
+        )],
     );
     let outcome = run(&mut shadow, &journal);
     let record = &outcome.records[0];
@@ -380,10 +400,25 @@ fn a_failure_whose_result_v1_did_not_keep_is_skipped() {
 fn two_failures_of_one_run_in_one_pass_are_skipped() {
     let (_dir, journal) = state(&[running("job-1", "worker-1"), running("job-2", "worker-2")]);
     let mut shadow = shadow(&journal);
-    v1(&journal, 150, "job.failed", json!({"job_id": "job-1", "stage": "implement"}));
-    v1(&journal, 150, "job.failed", json!({"job_id": "job-2", "stage": "implement"}));
+    v1(
+        &journal,
+        150,
+        "job.failed",
+        json!({"job_id": "job-1", "stage": "implement"}),
+    );
+    v1(
+        &journal,
+        150,
+        "job.failed",
+        json!({"job_id": "job-2", "stage": "implement"}),
+    );
     let outcome = run(&mut shadow, &journal);
     assert!(outcome.records.is_empty());
     assert_eq!(outcome.skipped.len(), 2);
-    assert!(outcome.skipped.iter().all(|(_, why)| why == "concurrent_failures_in_run"));
+    assert!(
+        outcome
+            .skipped
+            .iter()
+            .all(|(_, why)| why == "concurrent_failures_in_run")
+    );
 }

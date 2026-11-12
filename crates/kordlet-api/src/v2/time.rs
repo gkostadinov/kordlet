@@ -252,7 +252,9 @@ pub fn week_answer(index: &LedgerIndex, cards: &[Value], week: Week, now: TsUs) 
             *totals.entry(span.kind).or_insert(0) += span.micros();
         }
         let wall: i64 = per_card.values().sum();
-        rows.push(json!({"card": card_json(doc, &ledger), "wall_clock_s": seconds(wall), "totals": totals_json(&per_card)}));
+        rows.push(
+            json!({"card": card_json(doc, &ledger), "wall_clock_s": seconds(wall), "totals": totals_json(&per_card)}),
+        );
     }
     rows.sort_by(|a, b| {
         b["wall_clock_s"]
@@ -352,7 +354,11 @@ mod tests {
         let events: Vec<(i64, &str, Value)> = vec![
             (10, "run.created", json!({})),
             (10, "job.queued", json!({"job_id": "a", "stage": "implement"})),
-            (40, "job.started", json!({"job_id": "a", "stage": "implement", "machine": "host-a"})),
+            (
+                40,
+                "job.started",
+                json!({"job_id": "a", "stage": "implement", "machine": "host-a"}),
+            ),
             (340, "job.succeeded", json!({"job_id": "a", "stage": "implement"})),
             (350, "run.completed", json!({})),
         ];
@@ -411,7 +417,15 @@ mod tests {
         let now = TsUs(monday + 3 * DAY_US);
         assert_eq!(parse_week("current", now), Some(week));
         assert_eq!(parse_week("last", now).map(|w| w.end), Some(week.start));
-        for bad in ["", "2026-W00", "2026-W54", "2026-13-01", "2026-02-30", "last week", "2026-W1x"] {
+        for bad in [
+            "",
+            "2026-W00",
+            "2026-W54",
+            "2026-13-01",
+            "2026-02-30",
+            "last week",
+            "2026-W1x",
+        ] {
             assert!(parse_week(bad, now).is_none(), "{bad}");
         }
         // 2020 has 53 ISO weeks, 2021 has 52.

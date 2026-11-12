@@ -7,7 +7,8 @@
 //! ledger). After each tail pass it runs the Rust deciders on what v1 decided and files the differences
 //! (`kordlet_compat_v1::shadow`), and it counts the journal's rows per day and kind, so the retention numbers rest on
 //! a measurement. The v1 database is opened read-only; no route of the sidecar writes; the controller it starts has no
-//! clock driver, no admin socket and none of the compatibility services.
+//! clock driver, no admin socket and none of the compatibility services, and its decider refuses every command, so
+//! the journal changes only by the importer (a test checks that no event in it has another origin).
 //!
 //! It first runs the disk preflight (`admin::preflight`) and refuses to start when it fails.
 //!
@@ -34,15 +35,18 @@ use kordlet_api::auth::identity::{Auth, AuthSettings, Identity, Tokens};
 use kordlet_api::errors::ApiError;
 use kordlet_api::state::{ApiConfig, AppState};
 use kordlet_compat_v1::manifest::{ImportError, ImportOpts, ImportReport};
-use kordlet_compat_v1::shadow::{NoPrompts, Shadow, ShadowConfig, ShadowReport, StepOutcome, redacted};
+use kordlet_compat_v1::shadow::{Shadow, ShadowConfig, ShadowReport, StepOutcome, redacted};
 use kordlet_compat_v1::tail::{TailOpts, Tailer};
+use kordlet_controller::startup::StartOptions;
 use kordlet_controller::{Extensions, Handle};
+use kordlet_domain::command::system::Cmd as SystemCmd;
 use kordlet_domain::config::Config as DomainConfig;
+use kordlet_domain::{Command, Ctx, Decision, Rejection, Submission, View};
 use kordlet_journal::db::Pragmas;
 use kordlet_journal::{Journal, JournalError, OpenOpts, ReadPool};
 use kordlet_net::{LiveGrant, NetPolicy};
 use kordlet_secrets::Secret;
-use kordlet_types::{Clock, Entropy, FailureCode, GateResult, rfc3339};
+use kordlet_types::{Clock, Entropy, Envelope, FailureCode, Flags, GateResult, TsUs, rfc3339};
 use serde_json::{Value, json};
 
 /// Where the sidecar listens when `--listen` is not given: loopback, any free port.
@@ -114,7 +118,10 @@ pub fn default_data_dir(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
 
 impl SidecarOpts {
     /// Reads the options of `kordlet controller --sidecar` and the environment.
-    pub fn from_matches(matches: &ArgMatches, env: &dyn Fn(&str) -> Option<String>) -> Result<SidecarOpts, SidecarError> {
+    pub fn from_matches(
+        matches: &ArgMatches,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<SidecarOpts, SidecarError> {
         let v1_db = matches
             .get_one::<String>("v1-db")
             .map(PathBuf::from)
@@ -123,9 +130,11 @@ impl SidecarOpts {
             .get_one::<String>("listen")
             .cloned()
             .unwrap_or_else(|| DEFAULT_LISTEN.to_string());
-        let listen: SocketAddr = listen_text
-            .parse()
-            .map_err(|_| SidecarError::Usage(format!("--listen wants an address like 127.0.0.1:8790, not `{listen_text}`")))?;
+        let listen: SocketAddr = listen_text.parse().map_err(|_| {
+            SidecarError::Usage(format!(
+                "--listen wants an address like 127.0.0.1:8790, not `{listen_text}`"
+            ))
+        })?;
         if !listen.ip().is_loopback() {
             return Err(SidecarError::Usage(
                 "the sidecar serves private work and listens on a loopback address only".to_string(),
@@ -168,7 +177,8 @@ impl Deps {
             preflight: Box::new(|data_dir, v1_db, flip| {
                 let data_dir = data_dir.to_path_buf();
                 let v1_db = v1_db.map(Path::to_path_buf);
-                let ran = std::panic::catch_unwind(move || crate::admin::preflight::run(&data_dir, v1_db.as_deref(), flip));
+                let ran =
+                    std::panic::catch_unwind(move || crate::admin::preflight::run(&data_dir, v1_db.as_deref(), flip));
                 match ran {
                     Ok(Ok(_)) => Ok(()),
                     Ok(Err(failure)) => Err(format!("{failure:?}")),
@@ -194,6 +204,27 @@ pub fn ensure_token(data_dir: &Path) -> std::io::Result<String> {
     let token = hex::encode(bytes);
     kordlet_proc::atomic_write(&path, token.as_bytes(), true)?;
     Ok(token)
+}
+
+/// The sidecar's controller decides nothing: `System::Started` (which would journal `controller.started` and
+/// rehydrate the project settings, a write v1 never made) is answered with no events, and every other command is
+/// refused. The journal is a copy of v1, changed only by the importer.
+fn read_only_decider(_ctx: &mut Ctx<'_>, sub: Submission) -> Result<Decision, Rejection> {
+    match sub.command {
+        Command::System(SystemCmd::Started { .. }) => Ok(Decision::empty()),
+        _ => Err(Rejection::Forbidden("The sidecar is read-only".to_string())),
+    }
+}
+
+/// Nothing reacts to anything in the sidecar.
+fn no_reaction(
+    _view: &dyn View,
+    _applied: &[Envelope],
+    _now: TsUs,
+    _flags: &Flags,
+    _config: &DomainConfig,
+) -> Vec<Submission> {
+    Vec::new()
 }
 
 /// The v1 result classifier in the shape the API takes (`AppState::v1_classify`).
@@ -238,7 +269,12 @@ impl RowCounts {
             self.last_seq = last.seq;
             for event in &batch {
                 let day: String = rfc3339(event.ts).chars().take(10).collect();
-                *self.by_day.entry(day).or_default().entry(event.kind.clone()).or_insert(0) += 1;
+                *self
+                    .by_day
+                    .entry(day)
+                    .or_default()
+                    .entry(event.kind.clone())
+                    .or_insert(0) += 1;
                 added += 1;
             }
             if batch.len() < 5000 {
@@ -314,7 +350,10 @@ impl Sidecar {
     /// the read surfaces. Tailing happens in [`Sidecar::pass`].
     pub async fn start(opts: SidecarOpts, deps: Deps) -> Result<Sidecar, SidecarError> {
         if !opts.v1_db.is_file() {
-            return Err(SidecarError::Usage(format!("no v1 database at {}", opts.v1_db.display())));
+            return Err(SidecarError::Usage(format!(
+                "no v1 database at {}",
+                opts.v1_db.display()
+            )));
         }
         if let Err(reason) = (deps.preflight)(&opts.data_dir, Some(&opts.v1_db), false) {
             return Err(SidecarError::Preflight(reason));
@@ -338,8 +377,12 @@ impl Sidecar {
         open.free_bytes = Some(kordlet_proc::sysfacts::free_disk);
         let journal = Journal::open(&opts.data_dir.join("journal"), open)?;
         let imported = {
-            let (v1_db, journal, pragmas, clock) =
-                (opts.v1_db.clone(), journal.clone(), opts.pragmas.clone(), deps.clock.clone());
+            let (v1_db, journal, pragmas, clock) = (
+                opts.v1_db.clone(),
+                journal.clone(),
+                opts.pragmas.clone(),
+                deps.clock.clone(),
+            );
             tokio::task::spawn_blocking(move || {
                 let import = ImportOpts {
                     pragmas,
@@ -356,20 +399,33 @@ impl Sidecar {
         let mut config = kordlet_controller::Config::new(domain.clone());
         config.limits.clock_driver = false;
         config.run_dir = None;
-        let handle = kordlet_controller::start(
+        let kit = Arc::new(kordlet_kit::Kit::load_embedded());
+        let handle = kordlet_controller::startup::try_start_with(
             config,
             journal.clone(),
             kordlet_kit::Kit::load_embedded(),
             deps.clock.clone(),
             LiveGrant::issue("sidecar"),
             Extensions::default(),
-        );
+            StartOptions {
+                decider: read_only_decider,
+                reactor: no_reaction,
+                ..StartOptions::default()
+            },
+        )
+        .map_err(|e| SidecarError::Io(std::io::Error::other(e.to_string())))?;
         let token = ensure_token(&opts.data_dir)?;
         let tokens = Tokens {
             admin: Some(Secret::from_string(token.clone())),
             ..Tokens::default()
         };
-        let auth = Auth::new(journal.clone(), deps.clock.clone(), AuthSettings::disabled(), tokens, Vec::new());
+        let auth = Auth::new(
+            journal.clone(),
+            deps.clock.clone(),
+            AuthSettings::disabled(),
+            tokens,
+            Vec::new(),
+        );
         let state = AppState {
             controller: handle.clone(),
             journal: journal.clone(),
@@ -387,7 +443,7 @@ impl Sidecar {
             stopped.notified().await;
         }));
         let readers = journal.readers();
-        let shadow = Shadow::new(domain, Arc::new(NoPrompts), &readers)?;
+        let shadow = Shadow::new(domain, kit, &readers)?;
         let mut rows = RowCounts::default();
         rows.update(&readers)?;
         let report: ShadowReport = read_json::<Value>(&opts.data_dir.join(SHADOW_REPORT_FILE))
@@ -457,7 +513,12 @@ impl Sidecar {
         Ok(summary)
     }
 
-    fn record(&mut self, outcome: &StepOutcome, appended: usize, paused: Option<String>) -> Result<PassSummary, SidecarError> {
+    fn record(
+        &mut self,
+        outcome: &StepOutcome,
+        appended: usize,
+        paused: Option<String>,
+    ) -> Result<PassSummary, SidecarError> {
         self.report.add(outcome);
         let differences: Vec<String> = outcome
             .differences()
@@ -508,11 +569,20 @@ where
     let poll = opts.poll;
     let mut sidecar = Sidecar::start(opts, deps).await?;
     println!("kordlet sidecar: read surfaces on {}", sidecar.url());
+    let rows = sidecar.rows().summary();
     println!(
-        "kordlet sidecar: imported {} v1 events and {} rows changed; journal rows per day: {}",
-        sidecar.imported.v1_events,
-        sidecar.imported.events_appended,
-        sidecar.rows().summary()["mean_rows_per_day"]
+        "kordlet sidecar: imported {} v1 events ({} journal events appended)",
+        sidecar.imported.v1_events, sidecar.imported.events_appended
+    );
+    println!(
+        "kordlet sidecar: journal rows: {} over {} day(s), {} a day on average, {} on the busiest day (kinds and days in {})",
+        rows["rows"],
+        rows["days"],
+        rows["mean_rows_per_day"]
+            .as_f64()
+            .map_or_else(|| "0".to_string(), |m| format!("{m:.0}")),
+        rows["max_rows_per_day"],
+        ROWS_FILE
     );
     tokio::pin!(shutdown);
     loop {
@@ -545,7 +615,12 @@ where
         report.days.len(),
         if verdict.passed { "passing" } else { "not passing" },
         verdict.counts.evaluated,
-        verdict.counts.differences.get(&kordlet_compat_v1::shadow::DiffClass::Unexplained).copied().unwrap_or(0)
+        verdict
+            .counts
+            .differences
+            .get(&kordlet_compat_v1::shadow::DiffClass::Unexplained)
+            .copied()
+            .unwrap_or(0)
     );
     sidecar.stop().await;
     Ok(())
@@ -597,23 +672,24 @@ mod tests {
     #[test]
     fn the_options_need_a_v1_database_and_a_loopback_address() {
         let env = env_of(&[("KORDLET_DATA_DIR", "/data/kordlet")]);
-        let opts = SidecarOpts::from_matches(&matches(&["--sidecar", "--v1-db", "/v1/controller.sqlite3"]), &env).unwrap();
+        let opts =
+            SidecarOpts::from_matches(&matches(&["--sidecar", "--v1-db", "/v1/controller.sqlite3"]), &env).unwrap();
         assert_eq!(opts.v1_db, PathBuf::from("/v1/controller.sqlite3"));
         assert_eq!(opts.listen, "127.0.0.1:0".parse().unwrap());
         assert_eq!(opts.data_dir, PathBuf::from("/data/kordlet"));
         assert_eq!(opts.poll, DEFAULT_POLL);
-        let given = SidecarOpts::from_matches(
-            &matches(&["--sidecar", "--v1-db", "x", "--listen", "[::1]:8790"]),
-            &env,
-        )
-        .unwrap();
+        let given = SidecarOpts::from_matches(&matches(&["--sidecar", "--v1-db", "x", "--listen", "[::1]:8790"]), &env)
+            .unwrap();
         assert_eq!(given.listen.port(), 8790);
         for (args, text) in [
             (vec!["--sidecar"], "--v1-db"),
             (vec!["--sidecar", "--v1-db", "x", "--listen", "0.0.0.0:80"], "loopback"),
             (vec!["--sidecar", "--v1-db", "x", "--listen", "nonsense"], "address"),
         ] {
-            let error = SidecarOpts::from_matches(&matches(&args), &env).err().unwrap().to_string();
+            let error = SidecarOpts::from_matches(&matches(&args), &env)
+                .err()
+                .unwrap()
+                .to_string();
             assert!(error.contains(text), "{error}");
         }
     }
@@ -626,16 +702,26 @@ mod tests {
             assert!(SidecarOpts::from_matches(&args, &env).is_err(), "{bad}");
         }
         let env = |key: &str| (key == "KORDLET_SIDECAR_POLL_SECS").then(|| "30".to_string());
-        assert_eq!(SidecarOpts::from_matches(&args, &env).unwrap().poll, Duration::from_secs(30));
+        assert_eq!(
+            SidecarOpts::from_matches(&args, &env).unwrap().poll,
+            Duration::from_secs(30)
+        );
     }
 
     #[test]
     fn the_data_directory_follows_the_environment_then_the_platform() {
         let set = env_of(&[("KORDLET_DATA_DIR", "/elsewhere")]);
         assert_eq!(default_data_dir(&set), PathBuf::from("/elsewhere"));
-        let home = env_of(&[("HOME", "/home/user"), ("XDG_DATA_HOME", "/xdg"), ("LOCALAPPDATA", "/local")]);
+        let home = env_of(&[
+            ("HOME", "/home/user"),
+            ("XDG_DATA_HOME", "/xdg"),
+            ("LOCALAPPDATA", "/local"),
+        ]);
         let dir = default_data_dir(&home);
-        assert!(dir.ends_with("kordlet/sidecar") || dir.ends_with("kordlet\\sidecar"), "{dir:?}");
+        assert!(
+            dir.ends_with("kordlet/sidecar") || dir.ends_with("kordlet\\sidecar"),
+            "{dir:?}"
+        );
         assert!(!dir.starts_with("/elsewhere"));
     }
 
@@ -648,7 +734,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.path().join(TOKEN_FILE)).unwrap().permissions().mode();
+            let mode = std::fs::metadata(dir.path().join(TOKEN_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
         // A short or empty file is not a token: a new one is made.
@@ -694,7 +783,10 @@ mod tests {
             clock: Arc::new(kordlet_proc::clock::SystemClock),
         };
         let error = Sidecar::start(opts, deps).await.err().expect("refused");
-        assert!(matches!(&error, SidecarError::Preflight(text) if text.contains("1 byte")), "{error}");
+        assert!(
+            matches!(&error, SidecarError::Preflight(text) if text.contains("1 byte")),
+            "{error}"
+        );
         assert!(!data.exists(), "a refused start must not create the data directory");
     }
 
@@ -733,7 +825,9 @@ mod tests {
     }
 
     fn history(args: &[&str]) -> Value {
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("p1_21_v1_history.py");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("p1_21_v1_history.py");
         let python = std::env::var("KORDLET_PYTHON").unwrap_or_else(|_| "python3".to_string());
         let out = std::process::Command::new(python)
             .arg(script)
@@ -799,7 +893,12 @@ mod tests {
         for stop in stops["stops"].as_array().unwrap() {
             assert!(stop["cause"].is_object() || stop["gate"].is_string(), "{stop}");
         }
-        let quota = stops["stops"].as_array().unwrap().iter().find(|s| s["run_id"] == "run-2").unwrap();
+        let quota = stops["stops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["run_id"] == "run-2")
+            .unwrap();
         assert_eq!(quota["cause"]["class"], "quota", "{quota}");
 
         // The T0 answer reads live state.
@@ -814,7 +913,12 @@ mod tests {
         // The time ledger sums to the card's wall-clock.
         let (status, time) = get(&format!("{url}/api/v2/time?card=card-1"), Some(&token)).await;
         assert_eq!(status, 200, "{time}");
-        let sum: f64 = time["spans"].as_array().unwrap().iter().map(|s| s["seconds"].as_f64().unwrap()).sum();
+        let sum: f64 = time["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["seconds"].as_f64().unwrap())
+            .sum();
         assert!((sum - time["wall_clock_s"].as_f64().unwrap()).abs() < 1e-6, "{time}");
         assert!(time["totals"]["queued"].as_f64().unwrap() > 0.0);
         assert!(time["totals"]["executing.agent"].as_f64().unwrap() >= 90.0, "{time}");
@@ -830,7 +934,10 @@ mod tests {
         let (stops_reply, ask_reply) = std::thread::spawn(move || {
             (
                 crate::owner::ask::fetch(&found, "/api/v2/stops"),
-                crate::owner::ask::fetch(&found, &format!("/api/v2/ask?q={}", crate::owner::ask::encode("what is stuck?"))),
+                crate::owner::ask::fetch(
+                    &found,
+                    &format!("/api/v2/ask?q={}", crate::owner::ask::encode("what is stuck?")),
+                ),
             )
         })
         .join()
@@ -867,7 +974,10 @@ mod tests {
         history(&["step", data.to_str().unwrap()]);
         let (sidecar, summary) = pass(sidecar).await;
         assert!(summary.appended > 0, "{summary:?}");
-        assert!(summary.compared + summary.skipped >= 1, "the claim was not looked at: {summary:?}");
+        assert!(
+            summary.compared + summary.skipped >= 1,
+            "the claim was not looked at: {summary:?}"
+        );
         let (_, stops) = get(&format!("{url}/api/v2/stops"), Some(&token)).await;
         assert_eq!(stops["count"], 4, "{stops}");
         let (_, card) = get(&format!("{url}/api/v2/ask?q=status"), Some(&token)).await;
@@ -877,6 +987,25 @@ mod tests {
         // A quiet pass appends nothing.
         let (sidecar, quiet) = pass(sidecar).await;
         assert_eq!(quiet.appended, 0, "{quiet:?}");
+        // The controller on the journal cannot write: it refuses commands, and starting it journaled nothing of its own.
+        let refused = sidecar
+            .handle
+            .submit(Submission::new(
+                Command::System(SystemCmd::Tick),
+                kordlet_domain::Actor::system(),
+            ))
+            .await;
+        assert!(refused.is_err(), "the sidecar's controller accepted a command");
+        let own: Vec<String> = sidecar
+            .journal
+            .readers()
+            .events_after(0, 100_000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.cause.as_deref() != Some("v1-import"))
+            .map(|e| e.kind)
+            .collect();
+        assert!(own.is_empty(), "the controller journaled events of its own: {own:?}");
         // The journal is a copy: the v1 database was only read.
         assert!(side.join("journal").join("journal.db").is_file());
         sidecar.stop().await;

@@ -13,12 +13,14 @@ use super::ask::{answer, endpoint, failure, fetch, with_endpoint_args};
 
 /// The `status` command.
 pub fn command() -> Command {
-    with_endpoint_args(Command::new("status").about("Show what the controller is doing").arg(
-        Arg::new("json")
-            .long("json")
-            .action(ArgAction::SetTrue)
-            .help("Print JSON instead of text"),
-    ))
+    with_endpoint_args(
+        Command::new("status").about("Show what the controller is doing").arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .help("Print JSON instead of text"),
+        ),
+    )
 }
 
 /// Runs the `status` command.
@@ -29,12 +31,14 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
 
 /// The `stops` command.
 pub fn stops_command() -> Command {
-    with_endpoint_args(Command::new("stops").about("List what is stopped, one cause each").arg(
-        Arg::new("json")
-            .long("json")
-            .action(ArgAction::SetTrue)
-            .help("Print JSON instead of text"),
-    ))
+    with_endpoint_args(
+        Command::new("stops").about("List what is stopped, one cause each").arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .help("Print JSON instead of text"),
+        ),
+    )
 }
 
 fn text<'v>(doc: &'v Value, key: &str) -> &'v str {
@@ -132,11 +136,12 @@ mod tests {
     fn both_commands_take_the_endpoint_flags_and_json() {
         for command in [command(), stops_command()] {
             command.clone().debug_assert();
-            let m = command.get_matches_from([
-                "x", "--url", "http://127.0.0.1:1", "--token-file", "/t", "--json",
-            ]);
+            let m = command.get_matches_from(["x", "--url", "http://127.0.0.1:1", "--token-file", "/t", "--json"]);
             assert!(m.get_flag("json"));
-            assert_eq!(m.get_one::<String>("url").map(String::as_str), Some("http://127.0.0.1:1"));
+            assert_eq!(
+                m.get_one::<String>("url").map(String::as_str),
+                Some("http://127.0.0.1:1")
+            );
         }
     }
 

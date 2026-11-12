@@ -205,10 +205,21 @@ enum Fact {
     RunOpened,
     RunEnded(String),
     RunReopened,
-    JobQueued { job: String, stage: String },
-    JobStarted { job: String, stage: String, machine: String },
-    JobEnded { job: String },
-    JobRequeued { job: String },
+    JobQueued {
+        job: String,
+        stage: String,
+    },
+    JobStarted {
+        job: String,
+        stage: String,
+        machine: String,
+    },
+    JobEnded {
+        job: String,
+    },
+    JobRequeued {
+        job: String,
+    },
     RecoveryOpened(String),
     ExternalWait(String),
     ExternalWaitOver,
@@ -301,7 +312,8 @@ impl LedgerIndex {
             }),
             "job.started" => job.zip(run).map(|(job, run)| {
                 let machine = text(data, "machine").unwrap_or_default().to_string();
-                self.started.insert(job.clone(), (ts, stage.clone().unwrap_or_default()));
+                self.started
+                    .insert(job.clone(), (ts, stage.clone().unwrap_or_default()));
                 (
                     run.to_string(),
                     Fact::JobStarted {
@@ -339,7 +351,9 @@ impl LedgerIndex {
                 }
                 None
             }
-            "job.failover_queued" => job.zip(run).map(|(job, run)| (run.to_string(), Fact::JobRequeued { job })),
+            "job.failover_queued" => job
+                .zip(run)
+                .map(|(job, run)| (run.to_string(), Fact::JobRequeued { job })),
             "publication.waiting" => in_run(Fact::ExternalWait("pr_checks".into())),
             "publication.wait_stopped" | "publication.reconciled" | "publication.reconciliation_required" => {
                 in_run(Fact::ExternalWaitOver)
@@ -712,7 +726,12 @@ mod tests {
     fn pipeline() -> Feed {
         let mut feed = Feed::new();
         feed.event(100, "run.created", Some("run-1"), json!({}));
-        feed.event(100, "job.queued", Some("run-1"), json!({"job_id": "j1", "stage": "plan"}));
+        feed.event(
+            100,
+            "job.queued",
+            Some("run-1"),
+            json!({"job_id": "j1", "stage": "plan"}),
+        );
         feed.event(
             110,
             "job.started",
@@ -852,7 +871,12 @@ mod tests {
             json!({"job_id": "a", "stage": "implement"}),
         );
         feed.event(50, "recovery.retry", Some("r"), json!({"job_id": "a"}));
-        feed.event(50, "job.queued", Some("r"), json!({"job_id": "b", "stage": "implement"}));
+        feed.event(
+            50,
+            "job.queued",
+            Some("r"),
+            json!({"job_id": "b", "stage": "implement"}),
+        );
         feed.event(
             80,
             "job.started",
@@ -882,10 +906,20 @@ mod tests {
             Some("r"),
             json!({"job_id": "a", "stage": "implement", "machine": "m"}),
         );
-        feed.event(10, "job.failed", Some("r"), json!({"job_id": "a", "stage": "implement"}));
+        feed.event(
+            10,
+            "job.failed",
+            Some("r"),
+            json!({"job_id": "a", "stage": "implement"}),
+        );
         feed.event(10, "run.blocked", Some("r"), json!({}));
         feed.event(4000, "run.retry_requested", Some("r"), json!({"job_id": "a"}));
-        feed.event(4000, "job.queued", Some("r"), json!({"job_id": "b", "stage": "implement"}));
+        feed.event(
+            4000,
+            "job.queued",
+            Some("r"),
+            json!({"job_id": "b", "stage": "implement"}),
+        );
         let ledger = feed.index.card(&facts(0, &["r"]), at(4100));
         assert_eq!(
             kinds(&ledger),
@@ -1032,7 +1066,12 @@ mod tests {
             Some("r"),
             json!({"job_id": "bad", "stage": "implement", "machine": "m"}),
         );
-        feed.event(9500, "job.failed", Some("r"), json!({"job_id": "bad", "stage": "implement"}));
+        feed.event(
+            9500,
+            "job.failed",
+            Some("r"),
+            json!({"job_id": "bad", "stage": "implement"}),
+        );
         let estimates = feed.index.estimates();
         let implement = &estimates["implement"];
         assert_eq!(implement.count, 3);

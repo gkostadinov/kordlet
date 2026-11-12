@@ -44,7 +44,9 @@ use kordlet_domain::entities::step;
 use kordlet_domain::view::{MemView, Overlay, fields_set};
 use kordlet_domain::{Actor, Command, Ctx, PromptKey, PromptVars, Prompts, Rendered, Reply, Submission, View};
 use kordlet_journal::{JournalError, ReadPool};
-use kordlet_types::{Entropy, EntityKind, Envelope, Event, Flags, IndexArg, IndexSpec, LeaseState, NewEvent, TsUs, rfc3339};
+use kordlet_types::{
+    EntityKind, Entropy, Envelope, Event, Flags, IndexArg, IndexSpec, LeaseState, NewEvent, TsUs, rfc3339,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -265,7 +267,13 @@ impl ShadowReport {
             }
         }
         for (ts, reason) in &outcome.skipped {
-            *self.days.entry(day_of(*ts)).or_default().skipped.entry(reason.clone()).or_insert(0) += 1;
+            *self
+                .days
+                .entry(day_of(*ts))
+                .or_default()
+                .skipped
+                .entry(reason.clone())
+                .or_insert(0) += 1;
         }
     }
 
@@ -283,9 +291,15 @@ impl ShadowReport {
     /// The gate: no `unexplained`, and every other class at or under its threshold.
     pub fn gate(&self, config: &ShadowConfig, now: TsUs) -> GateVerdict {
         let counts = self.window(now, config.window_days);
-        let first = day_of(TsUs(now.0 - (i64::from(config.window_days) - 1) * 86_400 * TsUs::SECOND));
+        let first = day_of(TsUs(
+            now.0 - (i64::from(config.window_days) - 1) * 86_400 * TsUs::SECOND,
+        ));
         let last = day_of(now);
-        let days_covered = self.days.range(first..=last).filter(|(_, c)| c.evaluated + c.skipped.values().sum::<u64>() > 0).count();
+        let days_covered = self
+            .days
+            .range(first..=last)
+            .filter(|(_, c)| c.evaluated + c.skipped.values().sum::<u64>() > 0)
+            .count();
         let mut over = Vec::new();
         for class in DiffClass::ALL {
             let n = counts.differences.get(&class).copied().unwrap_or(0);
@@ -315,7 +329,10 @@ struct SeqEntropy(u64);
 impl Entropy for SeqEntropy {
     fn fill(&mut self, buf: &mut [u8]) {
         for byte in buf {
-            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             *byte = (self.0 >> 33) as u8;
         }
     }
@@ -410,10 +427,16 @@ fn label_of(events: &[(String, Map<String, Value>)]) -> String {
     let mut requeue = None;
     for (kind, data) in events {
         if let Some(action) = kind.strip_prefix("recovery.") {
-            if matches!(action, "wait" | "retry" | "failover" | "repair" | "replan" | "stop" | "none") {
+            if matches!(
+                action,
+                "wait" | "retry" | "failover" | "repair" | "replan" | "stop" | "none"
+            ) {
                 return kind.clone();
             }
-        } else if matches!(kind.as_str(), "run.completed" | "run.failed" | "run.blocked" | "run.cancelled") {
+        } else if matches!(
+            kind.as_str(),
+            "run.completed" | "run.failed" | "run.blocked" | "run.cancelled"
+        ) {
             run_end.get_or_insert_with(|| kind.clone());
         } else if kind == "job.failover_queued" {
             requeue.get_or_insert_with(|| "requeue:same".to_string());
@@ -481,8 +504,15 @@ struct Found {
 
 fn data_of(e: &Envelope) -> (Option<String>, Map<String, Value>) {
     let object = e.payload.as_object();
-    let run = object.and_then(|o| o.get("run_id")).and_then(Value::as_str).map(str::to_string);
-    let data = object.and_then(|o| o.get("data")).and_then(Value::as_object).cloned().unwrap_or_default();
+    let run = object
+        .and_then(|o| o.get("run_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let data = object
+        .and_then(|o| o.get("data"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     (run, data)
 }
 
@@ -492,7 +522,12 @@ fn outcome_kind(kind: &str) -> bool {
         || kind.starts_with("run.")
         || matches!(
             kind,
-            "job.queued" | "job.failover_queued" | "repair.queued" | "job.harness_fallback" | "route.selected" | "job.dispatch_blocked"
+            "job.queued"
+                | "job.failover_queued"
+                | "repair.queued"
+                | "job.harness_fallback"
+                | "route.selected"
+                | "job.dispatch_blocked"
         )
 }
 
@@ -510,9 +545,12 @@ fn find_decisions(events: &[Envelope]) -> (Vec<Found>, Vec<(TsUs, String)>) {
         };
         match e.kind.as_str() {
             "job.started" => {
-                let Some(worker) = data.get("worker_id").and_then(Value::as_str) else { continue };
+                let Some(worker) = data.get("worker_id").and_then(Value::as_str) else {
+                    continue;
+                };
                 let routed = events.iter().any(|o| {
-                    o.kind == "route.selected" && data_of(o).1.get("job_id").and_then(Value::as_str) == Some(job.as_str())
+                    o.kind == "route.selected"
+                        && data_of(o).1.get("job_id").and_then(Value::as_str) == Some(job.as_str())
                 });
                 found.push(Found {
                     seq: e.seq,
@@ -563,7 +601,11 @@ fn find_decisions(events: &[Envelope]) -> (Vec<Found>, Vec<(TsUs, String)>) {
     for f in found.iter().filter(|f| f.kind != DecisionKind::ClaimGrant) {
         *failures.entry(f.run_id.as_str()).or_insert(0) += 1;
     }
-    let crowded: BTreeSet<String> = failures.into_iter().filter(|(_, n)| *n > 1).map(|(r, _)| r.to_string()).collect();
+    let crowded: BTreeSet<String> = failures
+        .into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(r, _)| r.to_string())
+        .collect();
     found.retain(|f| {
         let drop = f.kind != DecisionKind::ClaimGrant && crowded.contains(&f.run_id);
         if drop {
@@ -650,7 +692,11 @@ fn refresh_non_journaled(view: &mut MemView, readers: &ReadPool) -> Result<(), J
 impl Shadow {
     /// A follower that starts at the journal's head: decisions already in the journal are history and are not
     /// compared.
-    pub fn new(config: Config, prompts: Arc<dyn Prompts + Send + Sync>, readers: &ReadPool) -> Result<Shadow, JournalError> {
+    pub fn new(
+        config: Config,
+        prompts: Arc<dyn Prompts + Send + Sync>,
+        readers: &ReadPool,
+    ) -> Result<Shadow, JournalError> {
         let (mut before, last_seq) = load(readers)?;
         refresh_non_journaled(&mut before, readers)?;
         Ok(Shadow {
@@ -658,7 +704,7 @@ impl Shadow {
                 config: Arc::new(config),
                 prompts,
                 flags: Flags::default(),
-                entropy: SeqEntropy(0x6b6f_7264_6c65_74),
+                entropy: SeqEntropy(0x006b_6f72_646c_6574),
             },
             before,
             last_seq,
@@ -718,7 +764,11 @@ impl Shadow {
                 }
                 // The next decision of the pass starts from what v1 left, as the pass recorded it.
                 let mut patch = Vec::new();
-                if let Some(doc) = after.step(&decision.job_id).map(|s| s.to_v1()).and_then(|v| v.as_object().cloned()) {
+                if let Some(doc) = after
+                    .step(&decision.job_id)
+                    .map(|s| s.to_v1())
+                    .and_then(|v| v.as_object().cloned())
+                {
                     patch.push(fields_set(step::KIND, &decision.job_id, doc, Vec::new()));
                 }
                 scratch.apply_events(&patch);
@@ -814,7 +864,9 @@ impl Decider {
 
     /// The label of a claim, or `None` when the decider panicked.
     fn claim_label(&mut self, view: &dyn View, worker: &str, interactive: bool, now: TsUs) -> Option<String> {
-        self.rust_claim(view, worker, interactive, now).ok().map(|(label, _)| label)
+        self.rust_claim(view, worker, interactive, now)
+            .ok()
+            .map(|(label, _)| label)
     }
 
     fn evaluate(&mut self, scratch: &Overlay<'_>, after: &Overlay<'_>, d: &Found) -> Result<DiffRecord, &'static str> {
@@ -824,7 +876,12 @@ impl Decider {
         }
     }
 
-    fn evaluate_claim(&mut self, scratch: &Overlay<'_>, after: &Overlay<'_>, d: &Found) -> Result<DiffRecord, &'static str> {
+    fn evaluate_claim(
+        &mut self,
+        scratch: &Overlay<'_>,
+        after: &Overlay<'_>,
+        d: &Found,
+    ) -> Result<DiffRecord, &'static str> {
         let worker = d.worker_id.clone().unwrap_or_default();
         let before_job = scratch.step(&d.job_id).ok_or("step_not_known_before")?.to_v1();
         if text(&before_job, "status") != "queued" {
@@ -860,7 +917,10 @@ impl Decider {
         }
         // They disagree. The scorer chose, or heartbeats were not recorded, or the clock tied, or none of those.
         let (class, detail) = if d.routed {
-            (DiffClass::ExternalScorer, "the external router chose the worker".to_string())
+            (
+                DiffClass::ExternalScorer,
+                "the external router chose the worker".to_string(),
+            )
         } else {
             let everyone = Fresh {
                 base: scratch,
@@ -885,7 +945,10 @@ impl Decider {
                 .into_iter()
                 .any(|shift| agrees(self.claim_label(scratch, &worker, interactive, d.ts.add_us(shift))))
             {
-                (DiffClass::ClockTie, "agreed when the decision moved by two seconds".to_string())
+                (
+                    DiffClass::ClockTie,
+                    "agreed when the decision moved by two seconds".to_string(),
+                )
             } else {
                 (DiffClass::Unexplained, "no counterfactual explains it".to_string())
             }
@@ -953,13 +1016,7 @@ impl Decider {
     }
 
     /// The label of what the Rust deciders do with a failed step: recovery first, else v1's failure routing.
-    fn rust_failure(
-        &mut self,
-        view: &dyn View,
-        run_id: &str,
-        job_id: &str,
-        now: TsUs,
-    ) -> Result<String, &'static str> {
+    fn rust_failure(&mut self, view: &dyn View, run_id: &str, job_id: &str, now: TsUs) -> Result<String, &'static str> {
         let run = view.run(run_id).ok_or("run_or_step_missing")?;
         let step = view.step(job_id).ok_or("run_or_step_missing")?;
         let mut ctx = Ctx {
@@ -1068,10 +1125,16 @@ mod tests {
     #[test]
     fn labels_prefer_recovery_then_the_runs_end_then_a_requeue() {
         assert_eq!(label_of(&[]), "none");
-        assert_eq!(label_of(&[ev("job.queued", json!({"stage": "implement"}))]), "requeue:implement");
+        assert_eq!(
+            label_of(&[ev("job.queued", json!({"stage": "implement"}))]),
+            "requeue:implement"
+        );
         assert_eq!(label_of(&[ev("job.failover_queued", json!({}))]), "requeue:same");
         assert_eq!(
-            label_of(&[ev("job.queued", json!({"stage": "implement"})), ev("run.failed", json!({}))]),
+            label_of(&[
+                ev("job.queued", json!({"stage": "implement"})),
+                ev("run.failed", json!({}))
+            ]),
             "run.failed"
         );
         assert_eq!(
@@ -1105,7 +1168,8 @@ mod tests {
 
     #[test]
     fn configuration_is_strict() {
-        let config = ShadowConfig::from_toml("window_days = 3\n[thresholds]\nclock_tie = 5\nrandom_token = 9\n").unwrap();
+        let config =
+            ShadowConfig::from_toml("window_days = 3\n[thresholds]\nclock_tie = 5\nrandom_token = 9\n").unwrap();
         assert_eq!(config.window_days, 3);
         assert_eq!(config.thresholds[&DiffClass::ClockTie], 5);
         assert_eq!(config.thresholds[&DiffClass::RandomToken], 9);

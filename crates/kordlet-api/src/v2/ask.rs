@@ -14,8 +14,8 @@ use axum::extract::{Query, State};
 use axum::response::Response;
 use axum::routing::get;
 use http::StatusCode;
-use kordlet_domain::config::FRESH_SECONDS;
 use kordlet_domain::View;
+use kordlet_domain::config::FRESH_SECONDS;
 use kordlet_types::{IndexArg, TsUs, parse_rfc3339, rfc3339};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -45,19 +45,25 @@ pub(crate) fn text<'v>(doc: &'v Value, key: &str) -> &'v str {
 pub(crate) fn when(doc: &Value, key: &str) -> Option<TsUs> {
     match doc.get(key)? {
         Value::String(s) => parse_rfc3339(s),
-        Value::Number(n) => n.as_f64().map(|seconds| TsUs((seconds * TsUs::SECOND as f64).round() as i64)),
+        Value::Number(n) => n
+            .as_f64()
+            .map(|seconds| TsUs((seconds * TsUs::SECOND as f64).round() as i64)),
         _ => None,
     }
 }
 
 /// v1's `_headline`: the card's title, else the run's title or idea, first line, clipped.
 pub(crate) fn headline(run: &Value, card: Option<&Value>, limit: usize) -> String {
-    let title = [card.map(|c| text(c, "title")), Some(text(run, "title")), Some(text(run, "idea"))]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .find(|t| !t.is_empty())
-        .unwrap_or("Untitled task");
+    let title = [
+        card.map(|c| text(c, "title")),
+        Some(text(run, "title")),
+        Some(text(run, "idea")),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|t| !t.is_empty())
+    .unwrap_or("Untitled task");
     let first = title.lines().next().unwrap_or("Untitled task");
     if first.chars().count() <= limit {
         first.to_string()
@@ -156,7 +162,13 @@ fn enabled(view: &dyn View, id: &str) -> bool {
 
 /// Why a queued step is not running, as one code and one sentence (v1's `workspace_status_text` and
 /// `_answer_dispatch` reasons, kept to what live state can tell).
-fn waiting_reason(view: &dyn View, step: &Value, steps: &[Value], paused: bool, now: TsUs) -> (bool, &'static str, String) {
+fn waiting_reason(
+    view: &dyn View,
+    step: &Value,
+    steps: &[Value],
+    paused: bool,
+    now: TsUs,
+) -> (bool, &'static str, String) {
     let dependencies: Vec<&str> = step
         .get("depends_on")
         .and_then(Value::as_array)
@@ -176,7 +188,10 @@ fn waiting_reason(view: &dyn View, step: &Value, steps: &[Value], paused: bool, 
         return (
             false,
             "backoff",
-            format!("Held back for {}s by a recovery or publication wait", until.since(now) / TsUs::SECOND),
+            format!(
+                "Held back for {}s by a recovery or publication wait",
+                until.since(now) / TsUs::SECOND
+            ),
         );
     }
     if paused {
@@ -197,11 +212,19 @@ fn waiting_reason(view: &dyn View, step: &Value, steps: &[Value], paused: bool, 
         })
         .collect();
     if candidates.is_empty() {
-        return (true, "no_enrolled_worker", "No enabled worker is enrolled for this project and agent".to_string());
+        return (
+            true,
+            "no_enrolled_worker",
+            "No enabled worker is enrolled for this project and agent".to_string(),
+        );
     }
     let fresh: Vec<&&Value> = candidates.iter().filter(|w| online(view, text(w, "id"), now)).collect();
     if fresh.is_empty() {
-        return (true, "workers_offline", "Every worker that could take it is offline".to_string());
+        return (
+            true,
+            "workers_offline",
+            "Every worker that could take it is offline".to_string(),
+        );
     }
     let free = fresh.iter().any(|w| {
         let capacity = w.get("capacity").and_then(Value::as_i64).unwrap_or(1);
@@ -214,7 +237,11 @@ fn waiting_reason(view: &dyn View, step: &Value, steps: &[Value], paused: bool, 
     if free {
         (true, "ready", "Ready, waiting for the next dispatch pass".to_string())
     } else {
-        (true, "workers_busy", "Every worker that could take it is at capacity".to_string())
+        (
+            true,
+            "workers_busy",
+            "Every worker that could take it is at capacity".to_string(),
+        )
     }
 }
 
@@ -387,13 +414,21 @@ pub fn render(card: &Value, intent: Intent) -> String {
             out.push(String::new());
             out.push("Working right now:".to_string());
             for r in list {
-                let who = if text(&r, "harness").is_empty() { "trusted checks" } else { text(&r, "harness") };
+                let who = if text(&r, "harness").is_empty() {
+                    "trusted checks"
+                } else {
+                    text(&r, "harness")
+                };
                 let elapsed = r["elapsed_s"].as_i64().map(duration).unwrap_or_default();
                 out.push(format!(
                     "- **{}** · {} on {}, {}",
                     text(&r, "task"),
                     text(&r, "stage"),
-                    if text(&r, "machine").is_empty() { who.to_string() } else { format!("{who} at {}", text(&r, "machine")) },
+                    if text(&r, "machine").is_empty() {
+                        who.to_string()
+                    } else {
+                        format!("{who} at {}", text(&r, "machine"))
+                    },
                     elapsed
                 ));
             }
@@ -423,7 +458,12 @@ pub fn render(card: &Value, intent: Intent) -> String {
             out.push(String::new());
             out.push("Needs you:".to_string());
             for r in list {
-                out.push(format!("- **{}** ({}): {}", text(&r, "task"), text(&r, "status"), text(&r, "summary")));
+                out.push(format!(
+                    "- **{}** ({}): {}",
+                    text(&r, "task"),
+                    text(&r, "status"),
+                    text(&r, "summary")
+                ));
             }
         }
     };
@@ -433,7 +473,11 @@ pub fn render(card: &Value, intent: Intent) -> String {
             out.push(String::new());
             out.push("Machines:".to_string());
             for m in list {
-                let state = if m["online"] == Value::Bool(true) { "online" } else { "offline" };
+                let state = if m["online"] == Value::Bool(true) {
+                    "online"
+                } else {
+                    "offline"
+                };
                 out.push(format!(
                     "- {} ({}): {}, {} of {} slots busy",
                     text(&m, "machine"),
@@ -506,7 +550,9 @@ async fn get_ask(
     let question = query.q.unwrap_or_default();
     let length = question.trim().chars().count();
     if !(1..=4000).contains(&length) {
-        return Err(ApiError::BadRequest("Question must contain 1–4000 characters".to_string()));
+        return Err(ApiError::BadRequest(
+            "Question must contain 1–4000 characters".to_string(),
+        ));
     }
     let now = state.auth.now();
     let live = state.controller.live();
@@ -546,7 +592,6 @@ pub fn routes() -> Router<AppState> {
 
 #[cfg(test)]
 mod tests {
-    use kordlet_domain::entities::run::V1Entity;
     use kordlet_domain::entities::run::Run;
     use kordlet_domain::entities::step::Step;
     use kordlet_domain::entities::worker::Worker;
@@ -567,24 +612,34 @@ mod tests {
     fn view() -> MemView {
         let mut v = MemView::new();
         let run = |id: &str, status: &str, idea: &str, updated: i64| {
-            Run::from_v1(&json!({"id": id, "project": "demo", "idea": idea, "status": status, "created_at": at(7200),
-                "updated_at": at(updated), "summary": format!("{idea} summary")}))
+            Run::from_v1(
+                &json!({"id": id, "project": "demo", "idea": idea, "status": status, "created_at": at(7200),
+                "updated_at": at(updated), "summary": format!("{idea} summary")}),
+            )
             .unwrap()
         };
         v.put(&run("run-1", "implementing", "Add CSV export", 10));
         v.put(&run("run-2", "blocked", "Fix the login page", 600));
         v.put(&run("run-3", "completed", "Update docs", 3000));
         let step = |v: &Value| Step::from_v1(v).unwrap();
-        v.put(&step(&json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "implement", "title": "Do it",
+        v.put(&step(
+            &json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "implement", "title": "Do it",
             "harness": "claude", "status": "running", "worker_id": "worker-1", "machine": "host-a",
-            "started_at": at(125), "created_at": at(300)})));
-        v.put(&step(&json!({"id": "job-2", "run_id": "run-1", "project": "demo", "stage": "test", "status": "queued",
-            "depends_on": ["job-1"], "created_at": at(200)})));
-        v.put(&step(&json!({"id": "job-3", "run_id": "run-2", "project": "demo", "stage": "implement", "status": "queued",
-            "harness": "codex", "created_at": at(100)})));
+            "started_at": at(125), "created_at": at(300)}),
+        ));
+        v.put(&step(
+            &json!({"id": "job-2", "run_id": "run-1", "project": "demo", "stage": "test", "status": "queued",
+            "depends_on": ["job-1"], "created_at": at(200)}),
+        ));
+        v.put(&step(
+            &json!({"id": "job-3", "run_id": "run-2", "project": "demo", "stage": "implement", "status": "queued",
+            "harness": "codex", "created_at": at(100)}),
+        ));
         let worker = |id: &str, projects: &[&str]| {
-            Worker::from_v1(&json!({"id": id, "machine": format!("host-{id}"), "harnesses": ["claude", "codex"],
-                "projects": projects, "capacity": 1}))
+            Worker::from_v1(
+                &json!({"id": id, "machine": format!("host-{id}"), "harnesses": ["claude", "codex"],
+                "projects": projects, "capacity": 1}),
+            )
             .unwrap()
         };
         v.put(&worker("worker-1", &["demo"]));
@@ -655,14 +710,32 @@ mod tests {
     #[test]
     fn a_busy_worker_is_said_to_be_busy() {
         let mut v = MemView::new();
-        v.put(&Run::from_v1(&json!({"id": "run-1", "project": "demo", "idea": "x", "status": "implementing",
-            "updated_at": at(1)})).unwrap());
-        v.put(&Step::from_v1(&json!({"id": "a", "run_id": "run-1", "project": "demo", "stage": "implement",
-            "harness": "claude", "status": "running", "worker_id": "worker-1", "created_at": at(5)})).unwrap());
-        v.put(&Step::from_v1(&json!({"id": "b", "run_id": "run-1", "project": "demo", "stage": "implement",
-            "harness": "claude", "status": "queued", "created_at": at(4)})).unwrap());
-        v.put(&Worker::from_v1(&json!({"id": "worker-1", "machine": "m", "harnesses": ["claude"],
-            "projects": ["demo"], "capacity": 1})).unwrap());
+        v.put(
+            &Run::from_v1(
+                &json!({"id": "run-1", "project": "demo", "idea": "x", "status": "implementing",
+            "updated_at": at(1)}),
+            )
+            .unwrap(),
+        );
+        v.put(
+            &Step::from_v1(
+                &json!({"id": "a", "run_id": "run-1", "project": "demo", "stage": "implement",
+            "harness": "claude", "status": "running", "worker_id": "worker-1", "created_at": at(5)}),
+            )
+            .unwrap(),
+        );
+        v.put(
+            &Step::from_v1(
+                &json!({"id": "b", "run_id": "run-1", "project": "demo", "stage": "implement",
+            "harness": "claude", "status": "queued", "created_at": at(4)}),
+            )
+            .unwrap(),
+        );
+        v.put(
+            &Worker::from_v1(&json!({"id": "worker-1", "machine": "m", "harnesses": ["claude"],
+            "projects": ["demo"], "capacity": 1}))
+            .unwrap(),
+        );
         v.seen.insert("worker-1".into(), now());
         let card = self::card("status", &v);
         assert_eq!(card["waiting"][0]["reason"]["code"], "workers_busy");

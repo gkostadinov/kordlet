@@ -71,28 +71,36 @@ fn seeded(with_classifier: bool) -> (tempfile::TempDir, AppState, Router) {
     let iso = |s: i64| rfc3339(at(s));
     put(
         &journal,
-        &Card::from_v1(&json!({"id": "card-1", "project": "demo", "title": "Add CSV export", "lane": "implement",
-            "run_id": "run-1", "run_history": [], "created_at": iso(0), "updated_at": iso(500)}))
+        &Card::from_v1(
+            &json!({"id": "card-1", "project": "demo", "title": "Add CSV export", "lane": "implement",
+            "run_id": "run-1", "run_history": [], "created_at": iso(0), "updated_at": iso(500)}),
+        )
         .unwrap(),
     );
     put(
         &journal,
-        &Run::from_v1(&json!({"id": "run-1", "project": "demo", "idea": "Add CSV export", "status": "implementing",
-            "card_id": "card-1", "created_at": iso(100), "updated_at": iso(500), "summary": ""}))
+        &Run::from_v1(
+            &json!({"id": "run-1", "project": "demo", "idea": "Add CSV export", "status": "implementing",
+            "card_id": "card-1", "created_at": iso(100), "updated_at": iso(500), "summary": ""}),
+        )
         .unwrap(),
     );
     put(
         &journal,
-        &Run::from_v1(&json!({"id": "run-2", "project": "demo", "idea": "Fix the login page", "status": "blocked",
+        &Run::from_v1(
+            &json!({"id": "run-2", "project": "demo", "idea": "Fix the login page", "status": "blocked",
             "created_at": iso(50), "updated_at": rfc3339(TsUs(1_800_000_000 * TsUs::SECOND - 120 * TsUs::SECOND)),
-            "summary": "You hit your limit"}))
+            "summary": "You hit your limit"}),
+        )
         .unwrap(),
     );
     put(
         &journal,
-        &Step::from_v1(&json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "implement", "title": "Do it",
+        &Step::from_v1(
+            &json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "implement", "title": "Do it",
             "harness": "claude", "status": "running", "worker_id": "worker-1", "machine": "host-a",
-            "started_at": iso(200), "created_at": iso(100)}))
+            "started_at": iso(200), "created_at": iso(100)}),
+        )
         .unwrap(),
     );
     put(
@@ -141,7 +149,10 @@ fn seeded(with_classifier: bool) -> (tempfile::TempDir, AppState, Router) {
 }
 
 async fn call(router: &Router, path: &str, token: Option<&str>) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method("GET").uri(path).header("host", "localhost:8788");
+    let mut builder = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", "localhost:8788");
     if let Some(token) = token {
         builder = builder.header("authorization", format!("Bearer {token}"));
     }
@@ -172,8 +183,14 @@ async fn ask_answers_a_t0_card_from_live_state() {
 #[tokio::test]
 async fn ask_rejects_an_empty_or_oversized_question() {
     let (_dir, _state, router) = seeded(true);
-    assert_eq!(call(&router, "/api/v2/ask", Some(ADMIN)).await.0, StatusCode::BAD_REQUEST);
-    assert_eq!(call(&router, "/api/v2/ask?q=%20", Some(ADMIN)).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        call(&router, "/api/v2/ask", Some(ADMIN)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(&router, "/api/v2/ask?q=%20", Some(ADMIN)).await.0,
+        StatusCode::BAD_REQUEST
+    );
     let long = "a".repeat(4001);
     assert_eq!(
         call(&router, &format!("/api/v2/ask?q={long}"), Some(ADMIN)).await.0,
@@ -221,15 +238,23 @@ async fn time_sums_a_cards_spans_to_its_wall_clock() {
     assert_eq!(week["scope"], "week");
     // The card was created a week before "now", so it is open in this week and the last one.
     let (_, last) = call(&router, "/api/v2/time?week=last", Some(ADMIN)).await;
-    assert!(week["cards"].as_i64().unwrap() + last["cards"].as_i64().unwrap() >= 1, "{week} {last}");
+    assert!(
+        week["cards"].as_i64().unwrap() + last["cards"].as_i64().unwrap() >= 1,
+        "{week} {last}"
+    );
 }
 
 #[tokio::test]
 async fn time_refuses_what_it_cannot_answer() {
     let (_dir, _state, router) = seeded(true);
-    assert_eq!(call(&router, "/api/v2/time", Some(ADMIN)).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(
-        call(&router, "/api/v2/time?card=card-1&week=current", Some(ADMIN)).await.0,
+        call(&router, "/api/v2/time", Some(ADMIN)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(&router, "/api/v2/time?card=card-1&week=current", Some(ADMIN))
+            .await
+            .0,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(

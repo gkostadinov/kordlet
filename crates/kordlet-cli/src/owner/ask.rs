@@ -65,7 +65,8 @@ pub fn endpoint(matches: &ArgMatches, env: &dyn Fn(&str) -> Option<String>) -> R
         None => {
             let info = std::fs::read(data_dir.join(crate::sidecar::INFO_FILE))
                 .map_err(|_| "no controller address: pass --url, set KORDLET_URL, or start the sidecar".to_string())?;
-            let info: Value = serde_json::from_slice(&info).map_err(|_| "the sidecar's address file is not JSON".to_string())?;
+            let info: Value =
+                serde_json::from_slice(&info).map_err(|_| "the sidecar's address file is not JSON".to_string())?;
             info.get("url")
                 .and_then(Value::as_str)
                 .map(str::to_string)
@@ -127,7 +128,10 @@ pub fn fetch(endpoint: &Endpoint, path_and_query: &str) -> Result<(u16, Value), 
 
 /// The error text of a failed reply.
 pub fn failure(status: u16, body: &Value) -> String {
-    let text = body.get("error").and_then(Value::as_str).unwrap_or("the controller refused the request");
+    let text = body
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("the controller refused the request");
     format!("{status}: {text}")
 }
 
@@ -191,8 +195,18 @@ mod tests {
 
     #[test]
     fn the_command_takes_a_question_and_the_endpoint_flags() {
-        let m = parse(&["how is it going?", "--url", "http://127.0.0.1:1/", "--token-file", "/t", "--json"]);
-        assert_eq!(m.get_one::<String>("question").map(String::as_str), Some("how is it going?"));
+        let m = parse(&[
+            "how is it going?",
+            "--url",
+            "http://127.0.0.1:1/",
+            "--token-file",
+            "/t",
+            "--json",
+        ]);
+        assert_eq!(
+            m.get_one::<String>("question").map(String::as_str),
+            Some("how is it going?")
+        );
         assert!(m.get_flag("json"));
         command().debug_assert();
     }
@@ -262,9 +276,15 @@ mod tests {
     #[test]
     fn an_answer_prints_its_text_and_its_source() {
         let card = json!({"tier": "T0", "text": "**1 task in flight**"});
-        assert_eq!(render_answer(&card), "**1 task in flight**\n\nAnswered from live state (T0).");
+        assert_eq!(
+            render_answer(&card),
+            "**1 task in flight**\n\nAnswered from live state (T0)."
+        );
         assert_eq!(render_answer(&json!({})), "");
-        assert_eq!(failure(403, &json!({"error": "Workspace owner authentication required"})), "403: Workspace owner authentication required");
+        assert_eq!(
+            failure(403, &json!({"error": "Workspace owner authentication required"})),
+            "403: Workspace owner authentication required"
+        );
         assert_eq!(failure(500, &Value::Null), "500: the controller refused the request");
     }
 }

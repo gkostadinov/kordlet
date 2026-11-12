@@ -62,7 +62,8 @@ fn classify_run(classify: V1Classify, run: &Value, step: Option<&Value>) -> Caus
     let (failure, gate) = classify(&result, stage);
     match (failure, gate) {
         (Some(failure), gate) => {
-            let classified = !(failure.class == kordlet_types::FailureClass::Internal && failure.code == "unclassified");
+            let classified =
+                !(failure.class == kordlet_types::FailureClass::Internal && failure.code == "unclassified");
             Cause {
                 failure: Some(failure),
                 gate,
@@ -168,7 +169,6 @@ pub fn routes() -> Router<AppState> {
 
 #[cfg(test)]
 mod tests {
-    use kordlet_domain::entities::run::V1Entity;
     use kordlet_domain::entities::run::Run;
     use kordlet_domain::entities::step::Step;
     use kordlet_domain::view::MemView;
@@ -202,19 +202,31 @@ mod tests {
             ("run-3", "blocked", 7200),
             ("run-4", "implementing", 5),
         ] {
-            v.put(&Run::from_v1(&json!({"id": id, "project": "demo", "idea": format!("Task {id}"), "status": status,
-                "summary": "Stopped", "cycle": 0, "updated_at": ago(updated)}))
-            .unwrap());
+            v.put(
+                &Run::from_v1(
+                    &json!({"id": id, "project": "demo", "idea": format!("Task {id}"), "status": status,
+                "summary": "Stopped", "cycle": 0, "updated_at": ago(updated)}),
+                )
+                .unwrap(),
+            );
         }
         let step = |value: Value| Step::from_v1(&value).unwrap();
-        v.put(&step(json!({"id": "a1", "run_id": "run-1", "stage": "plan", "status": "succeeded", "cycle": 0,
-            "result": {"ok": true}})));
-        v.put(&step(json!({"id": "a2", "run_id": "run-1", "stage": "implement", "status": "blocked", "cycle": 0,
-            "attempt": 2, "result": {"ok": false, "error": "window_exhausted", "summary": "You hit your limit"}})));
-        v.put(&step(json!({"id": "b1", "run_id": "run-2", "stage": "review", "status": "failed", "cycle": 0,
-            "result": {"ok": false, "approved": false, "summary": "Handle the empty list"}})));
+        v.put(&step(
+            json!({"id": "a1", "run_id": "run-1", "stage": "plan", "status": "succeeded", "cycle": 0,
+            "result": {"ok": true}}),
+        ));
+        v.put(&step(
+            json!({"id": "a2", "run_id": "run-1", "stage": "implement", "status": "blocked", "cycle": 0,
+            "attempt": 2, "result": {"ok": false, "error": "window_exhausted", "summary": "You hit your limit"}}),
+        ));
+        v.put(&step(
+            json!({"id": "b1", "run_id": "run-2", "stage": "review", "status": "failed", "cycle": 0,
+            "result": {"ok": false, "approved": false, "summary": "Handle the empty list"}}),
+        ));
         // run-3 has no step at all; run-4 is not blocked.
-        v.put(&step(json!({"id": "d1", "run_id": "run-4", "stage": "implement", "status": "running", "cycle": 0})));
+        v.put(&step(
+            json!({"id": "d1", "run_id": "run-4", "stage": "implement", "status": "running", "cycle": 0}),
+        ));
         v
     }
 

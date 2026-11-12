@@ -97,7 +97,10 @@ impl RoutesFile {
         }
         for route in &file.routes {
             if !route.path.starts_with('/') || route.path.contains('#') || route.path.contains(char::is_whitespace) {
-                return Err(format!("route path `{}` must be an absolute path without spaces or a fragment", route.path));
+                return Err(format!(
+                    "route path `{}` must be an absolute path without spaces or a fragment",
+                    route.path
+                ));
             }
         }
         Ok(file)
@@ -113,7 +116,11 @@ pub fn path_matches(pattern: &str, path: &[String]) -> bool {
 fn shown(value: &Value) -> String {
     let text = serde_json::to_string(value).unwrap_or_default();
     let clipped: String = text.chars().take(80).collect();
-    let clipped = if text.chars().count() > 80 { format!("{clipped}…") } else { clipped };
+    let clipped = if text.chars().count() > 80 {
+        format!("{clipped}…")
+    } else {
+        clipped
+    };
     kordlet_secrets::redact(&clipped).into_owned()
 }
 
@@ -196,7 +203,10 @@ pub fn compare(v1: &Value, v2: &Value, sort: &[String]) -> Vec<Diff> {
 pub enum Outcome {
     Identical,
     /// Only differences the route explains (their reasons) or that the file ignores (zero count in `ignored`).
-    Explained { reasons: Vec<String>, ignored: usize },
+    Explained {
+        reasons: Vec<String>,
+        ignored: usize,
+    },
     Unexplained(Vec<Diff>),
     /// A request failed or answered an unexpected status.
     Error(String),
@@ -224,7 +234,11 @@ pub fn judge(diffs: Vec<Diff>, global_ignore: &[String], route: &RouteSpec) -> O
         } else {
             diff.path.split('.').map(str::to_string).collect()
         };
-        if global_ignore.iter().chain(&route.ignore).any(|p| path_matches(p, &path)) {
+        if global_ignore
+            .iter()
+            .chain(&route.ignore)
+            .any(|p| path_matches(p, &path))
+        {
             ignored += 1;
         } else if let Some(explain) = route.explain.iter().find(|e| path_matches(&e.path, &path)) {
             if !reasons.contains(&explain.reason) {
@@ -272,8 +286,14 @@ pub fn parse_args(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Resu
         v1: need("v1")?,
         v2: need("v2")?,
         routes: need("routes")?,
-        v1_token_file: values.get("v1-token-file").cloned().or_else(|| env("KORDLET_DIFF_V1_TOKEN_FILE")),
-        v2_token_file: values.get("v2-token-file").cloned().or_else(|| env("KORDLET_DIFF_V2_TOKEN_FILE")),
+        v1_token_file: values
+            .get("v1-token-file")
+            .cloned()
+            .or_else(|| env("KORDLET_DIFF_V1_TOKEN_FILE")),
+        v2_token_file: values
+            .get("v2-token-file")
+            .cloned()
+            .or_else(|| env("KORDLET_DIFF_V2_TOKEN_FILE")),
         json,
     })
 }
@@ -288,9 +308,17 @@ fn token(path: &Option<String>) -> Result<Option<String>, String> {
     }
 }
 
-async fn get(client: &Client, grant: &LiveGrant, base: &str, path: &str, token: &Option<String>) -> Result<(u16, Value), String> {
+async fn get(
+    client: &Client,
+    grant: &LiveGrant,
+    base: &str,
+    path: &str,
+    token: &Option<String>,
+) -> Result<(u16, Value), String> {
     let url = format!("{}{}", base.trim_end_matches('/'), path);
-    let mut request = Request::get(&url).map_err(|e| e.to_string())?.timeout(Duration::from_secs(30));
+    let mut request = Request::get(&url)
+        .map_err(|e| e.to_string())?
+        .timeout(Duration::from_secs(30));
     if let Some(token) = token {
         request = request.bearer(token).map_err(|e| e.to_string())?;
     }
@@ -299,11 +327,7 @@ async fn get(client: &Client, grant: &LiveGrant, base: &str, path: &str, token: 
 }
 
 /// Replays every route against both controllers and judges the answers.
-pub async fn run_routes(
-    file: &RoutesFile,
-    v1: (&str, Option<String>),
-    v2: (&str, Option<String>),
-) -> Vec<RouteResult> {
+pub async fn run_routes(file: &RoutesFile, v1: (&str, Option<String>), v2: (&str, Option<String>)) -> Vec<RouteResult> {
     let client = Client::new(NetPolicy::new());
     let grant = LiveGrant::issue("test diff");
     let mut results = Vec::new();
@@ -318,7 +342,9 @@ pub async fn run_routes(
             (Ok((s1, b1)), Ok((s2, b2))) => {
                 let expected = route.expect_status.unwrap_or(200);
                 if s1 != expected || s2 != expected {
-                    Outcome::Error(format!("expected status {expected}, v1 answered {s1} and v2 answered {s2}"))
+                    Outcome::Error(format!(
+                        "expected status {expected}, v1 answered {s1} and v2 answered {s2}"
+                    ))
                 } else {
                     judge(compare(&b1, &b2, &route.sort), &file.ignore, route)
                 }
@@ -356,7 +382,11 @@ pub fn render(results: &[RouteResult]) -> String {
                     "GET {}: explained ({} ignored){}",
                     r.path,
                     ignored,
-                    if reasons.is_empty() { String::new() } else { format!(": {}", reasons.join("; ")) }
+                    if reasons.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", reasons.join("; "))
+                    }
                 ));
             }
             Outcome::Unexplained(diffs) => {
@@ -368,7 +398,10 @@ pub fn render(results: &[RouteResult]) -> String {
                         DiffKind::MissingInV2 => format!("missing in v2 (v1 has {})", d.v1),
                         DiffKind::ExtraInV2 => format!("extra in v2 ({})", d.v2),
                     };
-                    out.push(format!("  {}: {what}", if d.path.is_empty() { "(body)" } else { &d.path }));
+                    out.push(format!(
+                        "  {}: {what}",
+                        if d.path.is_empty() { "(body)" } else { &d.path }
+                    ));
                 }
             }
             Outcome::Error(error) => {
@@ -420,14 +453,20 @@ pub fn main(args: Vec<String>) -> ExitCode {
         Ok(options) => options,
         Err(error) => {
             eprintln!("kordlet-testkit diff: {error}");
-            eprintln!("usage: kordlet-testkit diff --v1 <url> --v2 <url> --routes <file> [--v1-token-file P] [--v2-token-file P] [--json]");
+            eprintln!(
+                "usage: kordlet-testkit diff --v1 <url> --v2 <url> --routes <file> [--v1-token-file P] [--v2-token-file P] [--json]"
+            );
             return ExitCode::from(2);
         }
     };
     let prepared = (|| {
         let text = std::fs::read_to_string(Path::new(&options.routes))
             .map_err(|_| format!("cannot read the routes file {}", options.routes))?;
-        Ok::<_, String>((RoutesFile::parse(&text)?, token(&options.v1_token_file)?, token(&options.v2_token_file)?))
+        Ok::<_, String>((
+            RoutesFile::parse(&text)?,
+            token(&options.v1_token_file)?,
+            token(&options.v2_token_file)?,
+        ))
     })();
     let (file, t1, t2) = match prepared {
         Ok(p) => p,
@@ -445,11 +484,18 @@ pub fn main(args: Vec<String>) -> ExitCode {
     };
     let results = runtime.block_on(run_routes(&file, (&options.v1, t1), (&options.v2, t2)));
     if options.json {
-        println!("{}", serde_json::to_string_pretty(&to_json(&results)).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&to_json(&results)).unwrap_or_default()
+        );
     } else {
         println!("{}", render(&results));
     }
-    if passes(&results) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    if passes(&results) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 #[cfg(test)]
@@ -576,7 +622,11 @@ mod tests {
     fn the_command_line_needs_both_controllers_and_the_routes() {
         let none = |_: &str| None::<String>;
         let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let options = parse_args(&args(&["--v1", "http://a", "--v2", "http://b", "--routes", "r.toml", "--json"]), &none).unwrap();
+        let options = parse_args(
+            &args(&["--v1", "http://a", "--v2", "http://b", "--routes", "r.toml", "--json"]),
+            &none,
+        )
+        .unwrap();
         assert_eq!(options.v1, "http://a");
         assert!(options.json);
         for (list, needle) in [
@@ -648,13 +698,19 @@ mod tests {
         assert!(passes(&results), "{}", render(&results));
         assert!(matches!(results[0].outcome, Outcome::Explained { .. }));
         let text = render(&results);
-        assert!(text.contains("2 route(s): 0 identical, 2 explained, 0 unexplained, 0 error(s)"), "{text}");
+        assert!(
+            text.contains("2 route(s): 0 identical, 2 explained, 0 unexplained, 0 error(s)"),
+            "{text}"
+        );
 
         let results = run_routes(&file, (&u1, None), (&u3, None)).await;
         assert!(!passes(&results));
         let text = render(&results);
         assert!(text.contains("GET /api/v1/runs: 1 unexplained difference(s)"), "{text}");
-        assert!(text.contains("runs.0.status: changed (v1 \"blocked\", v2 \"failed\")"), "{text}");
+        assert!(
+            text.contains("runs.0.status: changed (v1 \"blocked\", v2 \"failed\")"),
+            "{text}"
+        );
         assert_eq!(to_json(&results)["passed"], false);
     }
 
@@ -665,7 +721,10 @@ mod tests {
         let file = RoutesFile::parse("[[route]]\npath = \"/api/v1/private\"\n").unwrap();
         // Without the token both answer 403, which is not the expected 200.
         let results = run_routes(&file, (&u1, None), (&u1, None)).await;
-        assert!(matches!(&results[0].outcome, Outcome::Error(e) if e.contains("403")), "{results:?}");
+        assert!(
+            matches!(&results[0].outcome, Outcome::Error(e) if e.contains("403")),
+            "{results:?}"
+        );
         // With it both answer and agree.
         let with = Some("t0ken".to_string());
         let results = run_routes(&file, (&u1, with.clone()), (&u1, with.clone())).await;
@@ -675,7 +734,10 @@ mod tests {
         assert!(passes(&run_routes(&expecting, (&u1, None), (&u1, None)).await));
         // A controller that is not there is an error, not a pass.
         let results = run_routes(&file, (&u1, with.clone()), (&dead, with)).await;
-        assert!(matches!(&results[0].outcome, Outcome::Error(e) if e.starts_with("v2:")), "{results:?}");
+        assert!(
+            matches!(&results[0].outcome, Outcome::Error(e) if e.starts_with("v2:")),
+            "{results:?}"
+        );
         assert!(!passes(&results));
     }
 
