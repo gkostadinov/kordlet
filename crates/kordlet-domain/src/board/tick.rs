@@ -76,6 +76,13 @@ fn a_worker_can_plan(view: &dyn View, config: &Config, now: TsUs, card: &Doc) ->
 /// v1 `BoardManager.tick` (`board.py:779-806`). Polling this hook is safe: every transition is decided again by
 /// `move_card`, and an unconfigured merge stays verified rather than becoming a fake Done. A refusal of one card
 /// (v1's `ValueError` or `KeyError`) leaves that card alone for this pass and touches no other.
+///
+/// DEVIATION from v1, intended and recorded for the orchestrator (a `Flag` of `kordlet-types`, off by default, would
+/// make it a flagged difference): v1 lists the board before it looks at any card, and `_public` raises "Project is
+/// not enrolled" for a card whose project left the configuration, so one such card stops autopilot for every
+/// project in that pass. Here a card whose project is not enrolled is not a candidate, and the others go on. The
+/// visiting order is v1's: newest first by `external_reported_at` or `created_at`, and cards that share a time keep
+/// the order of the listing, newest inserted first (v1's `ORDER BY rowid DESC` and a stable sort).
 pub fn tick(ctx: &mut Ctx<'_>) -> Decision {
     tick_with(&Live, ctx)
 }
@@ -87,7 +94,9 @@ pub(crate) fn tick_with(seams: &dyn Seams, ctx: &mut Ctx<'_>) -> Decision {
         _ => serde_json::Map::new(),
     };
     let enrolled = effective_projects(ctx.view, ctx.config);
-    // Newest first, as v1's board lists them.
+    // Newest first, as v1's board lists them. `all_cards` already puts the newest inserted first (v1's
+    // `ORDER BY rowid DESC`) and the sort below is stable, so cards with one time keep that order, as v1's
+    // `sort(reverse=True)` does.
     let mut candidates: Vec<Doc> = all_cards(ctx.view, ctx.config)
         .into_iter()
         .filter(|card| {
@@ -423,6 +432,46 @@ mod tests {
             (after["target_branch"].clone(), after["status"].clone()),
             (json!("main"), json!("merging"))
         );
+    }
+
+    #[test]
+    fn cards_that_share_a_creation_time_are_visited_newest_inserted_first() {
+        let mut w = World::new();
+        let older = todo(&mut w, json!({"description": "Inserted first"}));
+        let newer = todo(&mut w, json!({"description": "Inserted second"}));
+        assert_eq!(
+            w.card(&older)["created_at"],
+            w.card(&newer)["created_at"],
+            "the cards were made in one instant"
+        );
+        w.tick();
+        let planners: Vec<Option<String>> = w
+            .view
+            .queued_steps()
+            .into_iter()
+            .map(|step| step.to_v1()["run_id"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(
+            planners,
+            [run_of(&w, &newer), run_of(&w, &older)],
+            "the newest inserted card is planned first"
+        );
+        // A later creation time still comes before an earlier one, whatever the insertion order.
+        let mut w = World::new();
+        let early = todo(&mut w, json!({"description": "Early"}));
+        w.advance(5);
+        let late = todo(&mut w, json!({"description": "Late"}));
+        w.patch(
+            card_entity::KIND,
+            &early,
+            json!({"created_at": now_text(w.now.add_us(10 * TsUs::SECOND))}),
+        );
+        w.tick();
+        let first = w.view.queued_steps().into_iter().next().unwrap().to_v1()["run_id"]
+            .as_str()
+            .map(str::to_string);
+        assert_eq!(first, run_of(&w, &early), "the time decides before the insertion order");
+        assert_ne!(first, run_of(&w, &late));
     }
 
     #[test]

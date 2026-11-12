@@ -22,7 +22,7 @@ use crate::board::trash;
 use crate::config::Config;
 use crate::engine::{Ctx, Rejection};
 use crate::entities::card::Card;
-use crate::entities::run::{Run, truthy};
+use crate::entities::run::{BlockCause, Run, RunStatus, truthy};
 use crate::entities::step::Step;
 use crate::view::{View, fields_set};
 
@@ -136,7 +136,7 @@ fn validate_context(project: &Doc, context: &Value) -> Result<(), Rejection> {
 }
 
 /// `source_sync.select_source`: freezes the user-selected allowed branch; later stages keep it.
-fn select_source(project: &Doc, run: &Doc) -> Result<Option<Doc>, Rejection> {
+pub(crate) fn select_source(project: &Doc, run: &Doc) -> Result<Option<Doc>, Rejection> {
     let previous = run.get("source_context").filter(|v| !v.is_null());
     let Some((repo, branches, default)) = sync_policy(project)? else {
         if previous.is_some() {
@@ -662,6 +662,37 @@ pub(crate) fn dependency_reason_with(
     None
 }
 
+/// The text of a refusal, as v1's `ValueError` message.
+fn message_of(rejection: Rejection) -> String {
+    match rejection {
+        Rejection::BadRequest(m) | Rejection::Conflict(m) | Rejection::Forbidden(m) => m,
+        Rejection::NotFound => "Unknown card".to_string(),
+        Rejection::RateLimited => "Too many requests".to_string(),
+    }
+}
+
+/// The run a dependent card's planner leaves behind, before that run exists (v1 `controller._job`,
+/// `controller.py:186-190`).
+///
+/// `_job` freezes the run's source with `select_source` and stores it as `run["source_context"]` before
+/// `_prepare_dependencies` looks at the run (`controller.py:293-294`). In a project with source synchronization the
+/// run therefore already holds its `source_context` when [`plan_with`] compares it with the prerequisites' sources,
+/// so a check made before the run exists must start from the same run, or it refuses every dependent card that
+/// only verifies. The refusal is what `_job` raises: the first thing wrong with the enrollment.
+pub(crate) fn planner_run(
+    view: &dyn View,
+    config: &Config,
+    project: &str,
+    target_branch: Value,
+) -> Result<Doc, String> {
+    let mut run = doc_of(json!({"project": project, "target_branch": target_branch}));
+    let policy = project_policy(view, config, project).map_err(message_of)?;
+    if let Some(source) = select_source(&policy, &run).map_err(message_of)? {
+        run.insert("source_context".to_string(), Value::Object(source));
+    }
+    Ok(run)
+}
+
 /// What starting a dependent card changes: the run's fields, the copied bundles' artifact documents, and whether
 /// the card's stale preflight note goes away.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -680,11 +711,6 @@ pub(crate) fn plan_with(
     run: &Doc,
     planner: &str,
 ) -> Result<DepPlan, String> {
-    let message = |r: Rejection| match r {
-        Rejection::BadRequest(m) | Rejection::Conflict(m) | Rejection::Forbidden(m) => m,
-        Rejection::NotFound => "Unknown card".to_string(),
-        Rejection::RateLimited => "Too many requests".to_string(),
-    };
     if !truthy_at(card, "depends_on_cards") {
         return Ok(DepPlan::default());
     }
@@ -698,18 +724,18 @@ pub(crate) fn plan_with(
         .unwrap_or_default();
     let mut sources: Vec<(Doc, VerifiedSource)> = Vec::new();
     for id in &ids {
-        let prior_card = raw_in(ctx.view, id).map_err(message)?;
+        let prior_card = raw_in(ctx.view, id).map_err(message_of)?;
         let prior = text(&prior_card, "run_id")
             .and_then(|r| ctx.view.run(r))
             .map(|r| doc_of(r.to_v1()))
             .ok_or_else(|| "A prerequisite card is unavailable".to_string())?;
-        let source = verified_source_with(seams, ctx.view, ctx.config, &prior).map_err(message)?;
+        let source = verified_source_with(seams, ctx.view, ctx.config, &prior).map_err(message_of)?;
         sources.push((prior, source));
     }
-    let project = project_policy(ctx.view, ctx.config, text(run, "project").unwrap_or_default()).map_err(message)?;
+    let project = project_policy(ctx.view, ctx.config, text(run, "project").unwrap_or_default()).map_err(message_of)?;
     let mut plan = DepPlan::default();
     if publishing_card(card) {
-        let context = select_source(&project, run).map_err(message)?;
+        let context = select_source(&project, run).map_err(message_of)?;
         let branch_ok = context
             .as_ref()
             .is_some_and(|c| c.get("branch") == card.get("target_branch"));
@@ -757,7 +783,7 @@ pub(crate) fn plan_with(
                 continue;
             }
             let (bundle, id, metadata) =
-                copy_bundle(seams, ctx, prior, run, planner, &source.bundle).map_err(message)?;
+                copy_bundle(seams, ctx, prior, run, planner, &source.bundle).map_err(message_of)?;
             plan.artifacts.push((id, metadata));
             bundles.push(bundle);
         }
@@ -828,43 +854,86 @@ fn copy_bundle(
 /// v1 `BoardManager._prepare_dependencies` for `pipeline::submit` (`controller.py:293-294`): the events that make
 /// a dependent card's new run start from its prerequisites' verified source.
 ///
-/// v1 raises `ValueError` from here and rolls the whole submit back. This seam cannot refuse, so
-/// [`crate::board::lanes::move_card`] runs the same checks before it submits and refuses first; they cannot fail
-/// again on the same view. Should they ever, the reason is written to the card as `dependency_preflight_error`, so
-/// the card shows it.
+/// v1 raises `ValueError` from here and the whole submit rolls back, so no run exists. This seam returns events
+/// and cannot refuse, so [`crate::board::lanes::move_card`] runs the same checks before it submits and refuses
+/// first; they cannot fail again on the same view. Should they ever, the new run must not go on from an unrelated
+/// base, so it fails closed: the run is blocked with the reason, its planner is blocked so that no worker claims
+/// it, and the card shows the reason as `dependency_preflight_error`. v1 defines no `BlockCause` for this site;
+/// `WorkspacePolicy`, the cause of a step the project's source policy refuses to dispatch, is the nearest.
+///
+/// [`try_prepare`] is the form that refuses, as v1 does; `submit` can roll back and so should call it (P1-12).
 pub fn prepare(ctx: &mut Ctx<'_>, card: &Card, run: &Run, planner: &Step) -> Vec<NewEvent> {
-    let card_doc = doc_of(card.to_v1());
-    let run_doc = doc_of(run.to_v1());
-    let planner_id = planner.id().to_string();
-    match plan_with(&Live, ctx, &card_doc, &run_doc, &planner_id) {
-        Ok(plan) => {
-            let mut work = Work::new(ctx);
-            if !plan.run_set.is_empty() {
-                work.d.events.push(fields_set(
-                    crate::entities::run::KIND,
-                    run.id(),
-                    plan.run_set,
-                    Vec::new(),
-                ));
-            }
-            for (id, document) in plan.artifacts {
-                work.d.events.push(fields_set(ARTIFACT_KIND, &id, document, Vec::new()));
-            }
-            if plan.clear_error {
-                let mut after = card_doc;
-                after.remove("dependency_preflight_error");
-                work.put_card(after);
-            }
-            work.finish().events
-        }
-        Err(reason) => {
-            let mut after = card_doc.clone();
-            after.insert("dependency_preflight_error".to_string(), json!(clip(&reason, 400)));
-            let mut work = Work::new(ctx);
-            work.put_card(after);
-            work.finish().events
-        }
+    prepare_with(&Live, ctx, card, run, planner)
+}
+
+/// [`prepare`], with the refusal v1 raises: `BadRequest` with the message of the first thing wrong, and no events.
+pub fn try_prepare(ctx: &mut Ctx<'_>, card: &Card, run: &Run, planner: &Step) -> Result<Vec<NewEvent>, Rejection> {
+    try_prepare_with(&Live, ctx, card, run, planner)
+}
+
+pub(crate) fn prepare_with(
+    seams: &dyn Seams,
+    ctx: &mut Ctx<'_>,
+    card: &Card,
+    run: &Run,
+    planner: &Step,
+) -> Vec<NewEvent> {
+    match try_prepare_with(seams, ctx, card, run, planner) {
+        Ok(events) => events,
+        Err(refusal) => refuse(seams, ctx, card, run, planner, &message_of(refusal)),
     }
+}
+
+pub(crate) fn try_prepare_with(
+    seams: &dyn Seams,
+    ctx: &mut Ctx<'_>,
+    card: &Card,
+    run: &Run,
+    planner: &Step,
+) -> Result<Vec<NewEvent>, Rejection> {
+    // The card as the view holds it now. A caller may hold the copy from before the run was linked to it, and
+    // writing that copy back would unlink the run.
+    let card_doc = raw_in(ctx.view, card.id())?;
+    let run_doc = doc_of(run.to_v1());
+    let plan = plan_with(seams, ctx, &card_doc, &run_doc, planner.id()).map_err(Rejection::BadRequest)?;
+    let mut work = Work::new(ctx);
+    if !plan.run_set.is_empty() {
+        work.d.events.push(fields_set(
+            crate::entities::run::KIND,
+            run.id(),
+            plan.run_set,
+            Vec::new(),
+        ));
+    }
+    for (id, document) in plan.artifacts {
+        work.d.events.push(fields_set(ARTIFACT_KIND, &id, document, Vec::new()));
+    }
+    if plan.clear_error {
+        let mut after = card_doc;
+        after.remove("dependency_preflight_error");
+        work.put_card(after);
+    }
+    Ok(work.finish().events)
+}
+
+/// The fail-closed answer of [`prepare`].
+fn refuse(seams: &dyn Seams, ctx: &mut Ctx<'_>, card: &Card, run: &Run, planner: &Step, reason: &str) -> Vec<NewEvent> {
+    let mut work = Work::new(ctx);
+    if let Ok(mut raw) = raw_in(work.ctx.view, card.id()) {
+        raw.insert("dependency_preflight_error".to_string(), json!(clip(reason, 400)));
+        work.put_card(raw);
+    }
+    let summary = format!("Blocked before planning: {reason}");
+    let blocked =
+        work.seam(|c| seams.finish_run(c, run, RunStatus::Blocked, &summary, Some(BlockCause::WorkspacePolicy)));
+    work.extend(blocked);
+    work.d.events.push(fields_set(
+        crate::entities::step::KIND,
+        planner.id(),
+        doc_of(json!({"status": "blocked"})),
+        Vec::new(),
+    ));
+    work.finish().events
 }
 
 #[cfg(test)]
@@ -1020,6 +1089,9 @@ mod tests {
         let mut w = World::with_policy(publish_policy());
         let prior = merged_done(&mut w);
         let dep = dependent(&mut w, &prior, json!({}));
+        // The prerequisite ran before the project enrolled source synchronization: its run froze no source.
+        let prior_run = text(&run_doc_of(&w, &prior), "id").unwrap().to_string();
+        w.patch(run_entity::KIND, &prior_run, json!({"source_context": null}));
         w.unset_policy("source_sync");
         let submitted = w.fake.called("submit");
         let refused = w.mv(&dep, "plan");
@@ -1510,43 +1582,223 @@ mod tests {
         assert!(!merge_proof_verified(&no_flag, &direct("dev")));
     }
 
+    fn synced_verify_policy() -> Value {
+        let mut policy = verify_policy();
+        policy["github_repo"] = json!("owner/repo");
+        policy["source_sync"] = json!({"branches": ["main", "dev"], "default_branch": "main"});
+        policy
+    }
+
+    const MAIN: &str = "main";
+
+    fn context_of(branch: &str) -> Value {
+        json!({"github_repo": "owner/repo", "branch": branch})
+    }
+
     #[test]
-    fn prepare_cannot_refuse_so_it_leaves_a_note_on_the_card() {
-        let mut w = World::with_policy(verify_policy());
+    fn a_verify_only_dependent_card_in_a_source_synced_project_starts_from_its_prerequisites_source() {
+        // v1's planner `_job` freezes the run's source before `_prepare_dependencies` compares it with the
+        // prerequisites', so the check made before the run exists must see the same run.
+        let mut w = World::with_policy(synced_verify_policy());
+        let prior = verified_done(&mut w, "Prerequisite");
+        assert_eq!(
+            run_doc_of(&w, &prior)["source_context"],
+            context_of(MAIN),
+            "a run of a source-synced project freezes its source"
+        );
+        let dep = dependent(&mut w, &prior, json!({}));
+        assert_eq!(w.card(&dep)["status"], "idle");
+        let submitted = w.fake.called("submit");
+        let started = w.mv(&dep, "plan").expect("v1 starts this card");
+        assert_eq!(w.fake.called("submit"), submitted + 1);
+        assert_eq!(started["status"], "planning");
+        let run = w.run_doc(text(&started, "run_id").unwrap());
+        assert_eq!(
+            run["source_context"],
+            context_of(MAIN),
+            "it keeps the prerequisite's source"
+        );
+        assert_eq!(run["base_commit"], BASE, "and its base");
+        assert_eq!(
+            run["prerequisite_seed"],
+            json!({"bundles": [], "heads": [BASE], "card_ids": [prior]})
+        );
+        let card = raw_in(&w.view, &dep).unwrap();
+        assert!(card.get("dependency_preflight_error").is_none());
+        assert_eq!(text(&card, "run_id"), text(&run, "id"));
+    }
+
+    #[test]
+    fn a_dependent_card_on_another_enrolled_branch_than_its_prerequisite_is_still_refused() {
+        let mut w = World::with_policy(synced_verify_policy());
+        let prior = verified_done(&mut w, "Prerequisite");
+        // The prerequisite was verified on `dev`; the dependent card builds on `main`.
+        let prior_run = text(&run_doc_of(&w, &prior), "id").unwrap().to_string();
+        w.patch(
+            run_entity::KIND,
+            &prior_run,
+            json!({"source_context": context_of("dev")}),
+        );
+        let dep = dependent(&mut w, &prior, json!({}));
+        let submitted = w.fake.called("submit");
+        let message = "Verified prerequisite branch differs from the dependent card source";
+        assert_eq!(w.mv(&dep, "plan"), Err(Rejection::BadRequest(message.to_string())));
+        assert_eq!(w.fake.called("submit"), submitted, "no run was made");
+        let card = raw_in(&w.view, &dep).unwrap();
+        assert_eq!(card["dependency_preflight_error"], message);
+        assert!(card["run_id"].is_null());
+    }
+
+    #[test]
+    fn the_planner_run_is_refused_for_what_the_planner_job_refuses() {
+        let mut w = World::with_policy(synced_verify_policy());
+        let run = |w: &World, project: &str, target: Value| planner_run(&w.view, &w.config, project, target);
+        // An enrolled branch is frozen on the run, the default one when the card names none.
+        assert_eq!(
+            run(&w, "demo", json!("dev")).unwrap()["source_context"],
+            context_of("dev")
+        );
+        assert_eq!(
+            run(&w, "demo", Value::Null).unwrap()["source_context"],
+            context_of(MAIN)
+        );
+        assert_eq!(
+            run(&w, "demo", json!("x")),
+            Err("Selected source branch is outside the enrolled branch allowlist".to_string())
+        );
+        assert_eq!(
+            run(&w, "ghost", json!("main")),
+            Err("Project is not enrolled".to_string())
+        );
+        // Without source synchronization the run keeps no source, and the target branch is only recorded.
+        w.unset_policy("source_sync");
+        let plain = run(&w, "demo", json!("main")).unwrap();
+        assert!(plain.get("source_context").is_none());
+        assert_eq!(plain["target_branch"], "main");
+        // A broken enrollment is the planner job's refusal, ahead of any dependency check.
+        w.set_policy("source_sync", json!({"branches": []}));
+        assert_eq!(
+            run(&w, "demo", json!("main")),
+            Err("Source sync requires an explicit branch allowlist".to_string())
+        );
+    }
+
+    #[test]
+    fn a_dependent_card_whose_branch_the_project_does_not_enrol_is_refused_with_that_reason() {
+        let mut w = World::with_policy(synced_verify_policy());
+        let prior = verified_done(&mut w, "Prerequisite");
+        let dep = dependent(&mut w, &prior, json!({}));
+        w.patch(card_entity::KIND, &dep, json!({"target_branch": "elsewhere"}));
+        assert_eq!(w.card(&dep)["status"], "idle");
+        let message = "Selected source branch is outside the enrolled branch allowlist";
+        assert_eq!(w.mv(&dep, "plan"), Err(Rejection::BadRequest(message.to_string())));
+        assert_eq!(raw_in(&w.view, &dep).unwrap()["dependency_preflight_error"], message);
+    }
+
+    /// A dependent card whose preparation fails, the run made for it, and the planner that would be claimed.
+    fn run_that_cannot_be_prepared(w: &mut World) -> (String, String, String) {
         let prior = id_of(
             &w.create(json!({"description": "Unfinished", "autopilot": false, "start_immediately": false}))
                 .unwrap(),
         );
-        let dep = dependent(&mut w, &prior, json!({}));
-        let card = raw_in(&w.view, &dep).unwrap();
-        let card = crate::entities::card::Card::from_v1(&Value::Object(card)).unwrap();
-        let run = crate::entities::run::Run::from_v1(&json!({"id": "run-n", "project": "demo"})).unwrap();
-        let step = crate::entities::step::Step::from_v1(&json!({"id": "job-n", "stage": "plan"})).unwrap();
-        let events = w
-            .run(|_, ctx| {
-                assert!(!super::prepare(ctx, &card, &run, &step).is_empty());
-                Ok(crate::engine::Decision::events(super::prepare(ctx, &card, &run, &step)))
+        let dep = dependent(w, &prior, json!({}));
+        w.view.apply_events(&[
+            crate::board::completion::fixtures::patch(
+                run_entity::KIND,
+                "run-n",
+                json!({"id": "run-n", "project": "demo", "status": "planning", "execution_mode": "lane",
+                    "card_id": dep, "idea": "x", "cycle": 0}),
+            ),
+            crate::board::completion::fixtures::patch(
+                step_entity::KIND,
+                "job-n",
+                json!({"id": "job-n", "run_id": "run-n", "project": "demo", "stage": "plan", "status": "queued"}),
+            ),
+        ]);
+        (prior, dep, "run-n".to_string())
+    }
+
+    #[test]
+    fn prepare_cannot_refuse_so_it_blocks_the_run_and_leaves_a_note_on_the_card() {
+        let mut w = World::with_policy(verify_policy());
+        let (_, dep, run_id) = run_that_cannot_be_prepared(&mut w);
+        // The caller holds the card from before the run was linked to it.
+        let unlinked = card_entity::Card::from_v1(&Value::Object(raw_in(&w.view, &dep).unwrap())).unwrap();
+        w.patch(card_entity::KIND, &dep, json!({"run_id": run_id, "lane": "plan"}));
+        let run = run_entity::Run::from_v1(&json!({"id": run_id, "project": "demo"})).unwrap();
+        let step = step_entity::Step::from_v1(&json!({"id": "job-n", "stage": "plan"})).unwrap();
+        let decision = w
+            .run(|fake, ctx| {
+                Ok(crate::engine::Decision::events(super::prepare_with(
+                    fake, ctx, &unlinked, &run, &step,
+                )))
             })
-            .unwrap()
-            .events;
-        let note = obj(w.view.entity(card_entity::KIND, &dep).unwrap())["dependency_preflight_error"].clone();
+            .unwrap();
+        assert!(!decision.events.is_empty());
+        let reason = "Waiting for prerequisite card to finish";
+        // The run is blocked, with the reason and a cause, and nothing claims its planner.
+        assert_eq!(w.fake.called("finish:blocked:Some(WorkspacePolicy)"), 1);
+        let run = w.run_doc(&run_id);
+        assert_eq!(run["status"], "blocked");
         assert!(
-            note.as_str()
+            run["summary"]
+                .as_str()
                 .unwrap()
-                .starts_with("Waiting for prerequisite card to finish"),
-            "{note}"
+                .starts_with("Blocked before planning: Waiting for prerequisite")
         );
-        assert_eq!(events.len(), 1);
-        // A card without dependencies needs nothing.
+        assert_eq!(w.steps(&run_id)[0]["status"], "blocked");
+        assert!(w.claim().is_none());
+        // The card names the cause, and its link to the run is the one the view holds, not the stale copy's.
+        let card = raw_in(&w.view, &dep).unwrap();
+        assert!(card["dependency_preflight_error"].as_str().unwrap().starts_with(reason));
+        assert_eq!(card["run_id"], run_id);
+        assert_eq!(card["lane"], "plan");
+    }
+
+    #[test]
+    fn try_prepare_refuses_as_v1_does_and_decides_nothing() {
+        let mut w = World::with_policy(verify_policy());
+        let (_, dep, run_id) = run_that_cannot_be_prepared(&mut w);
+        let card = card_entity::Card::from_v1(&Value::Object(raw_in(&w.view, &dep).unwrap())).unwrap();
+        let run = run_entity::Run::from_v1(&json!({"id": run_id, "project": "demo"})).unwrap();
+        let step = step_entity::Step::from_v1(&json!({"id": "job-n", "stage": "plan"})).unwrap();
+        let events = w.run(|fake, ctx| {
+            let refused = super::try_prepare_with(fake, ctx, &card, &run, &step);
+            assert!(
+                matches!(&refused, Err(Rejection::BadRequest(m)) if m.starts_with("Waiting for prerequisite card to finish")),
+                "{refused:?}"
+            );
+            Ok(crate::engine::Decision::events(Vec::new()))
+        });
+        assert!(events.is_ok());
+        assert_eq!(w.fake.called("finish"), 0, "refusing does not block the run");
+        assert_eq!(w.run_doc(&run_id)["status"], "planning");
+        // A card that is gone cannot be prepared either (v1's `KeyError`).
+        let gone = card_entity::Card::from_v1(&json!({"id": "card-gone", "project": "demo"})).unwrap();
+        let result = w.run(|fake, ctx| {
+            assert_eq!(
+                super::try_prepare_with(fake, ctx, &gone, &run, &step),
+                Err(Rejection::NotFound)
+            );
+            Ok(crate::engine::Decision::events(Vec::new()))
+        });
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn a_card_without_dependencies_needs_nothing_prepared() {
+        let mut w = World::with_policy(verify_policy());
         let plain = id_of(
             &w.create(json!({"description": "Plain", "autopilot": false, "start_immediately": false}))
                 .unwrap(),
         );
-        let plain = crate::entities::card::Card::from_v1(&Value::Object(raw_in(&w.view, &plain).unwrap())).unwrap();
+        let plain = card_entity::Card::from_v1(&Value::Object(raw_in(&w.view, &plain).unwrap())).unwrap();
+        let run = run_entity::Run::from_v1(&json!({"id": "run-n", "project": "demo"})).unwrap();
+        let step = step_entity::Step::from_v1(&json!({"id": "job-n", "stage": "plan"})).unwrap();
         let none = w
-            .run(|_, ctx| {
-                Ok(crate::engine::Decision::events(super::prepare(
-                    ctx, &plain, &run, &step,
+            .run(|fake, ctx| {
+                Ok(crate::engine::Decision::events(super::prepare_with(
+                    fake, ctx, &plain, &run, &step,
                 )))
             })
             .unwrap();

@@ -17,6 +17,7 @@ use crate::engine::{Ctx, Decision, Rejection};
 use crate::entities::run::{BlockCause, Run, RunStatus};
 use crate::entities::step::Step;
 use crate::pipeline::StepOptions;
+use crate::prompts::ReviewBriefVars;
 use crate::view::View;
 
 /// Everything the board needs from modules other packages fill. One implementation, [`Live`], calls them; the
@@ -117,14 +118,23 @@ impl Seams for Live {
         crate::environments::after_completion(ctx, run)
     }
 
-    /// `ci_recovery.rs` has no `carried_review` yet (P1-08): until it does a review is never carried over, so a
-    /// destination update is reviewed again. That is slower and never weaker. P1-12 calls P1-08's function here.
+    /// DEVIATION until P1-12 (the owner of the call is P1-08, which this package does not depend on): no review is
+    /// ever carried over, so the review of a destination update runs again where v1 carries the approval of a change
+    /// that is line for line the one already approved. That is slower and never weaker.
+    ///
+    /// The change for P1-12, once P1-08 is merged: look the run up as a document and call
+    /// `destination::carried_review(view, &run.to_v1(), &ci_recovery::SEAMS)` (v1 `ci_recovery.carried_review`),
+    /// turning its `Ok(Some(step))` into the `Step` this returns and its `Err` into `None`.
     fn carried_review(&self, _view: &dyn View, _config: &Config, _run: &Run) -> Option<Step> {
         None
     }
 
-    /// `ci_recovery.rs` has no `resolve_delegate` yet (P1-08): a run whose completion was delegated to a CI repair
-    /// run is refused as a source, which fails closed. P1-12 calls P1-08's function here.
+    /// DEVIATION until P1-12 (same owner): a run whose completion was delegated to a CI repair run
+    /// (`completion.via_run_id`) is refused as a verified source, so follow-ups and dependent cards cannot start
+    /// from it (`followups.py:27-60`). It fails closed.
+    ///
+    /// The change for P1-12: call `ci_recovery::resolve_delegate(view, config, &run.to_v1())` (v1
+    /// `ci_recovery.resolve_delegate`) and return its `Ok(Some(run))`, `Ok(None)` and `Err` as they are.
     fn resolve_delegate(&self, _view: &dyn View, _config: &Config, _run: &Run) -> Result<Option<Run>, Rejection> {
         Err(Rejection::BadRequest(
             "Delegated CI source authority is not available".to_string(),
@@ -133,6 +143,16 @@ impl Seams for Live {
 }
 
 /// v1's `REVIEW_STANDARD` (`controller.py:30-34`), which `kits/builtin/review/rubric.md` holds verbatim from P1-11.
+///
+/// DEVIATION until P1-12: the lane review prompt is built here, from this copy, and not rendered from the kit. The
+/// plan gives the variables of `PromptKey::ReviewBrief` to P1-03 (`pipeline::review_brief`, which keeps a copy of
+/// the same text until the kit supplies it) and the text to P1-11, neither of which this package depends on. The
+/// board's [`review_brief_vars`] returns the same [`ReviewBriefVars`], so P1-12 deletes it and this constant, the
+/// destination-update constant and [`review_brief`], and takes the variables from P1-03's builder: the brief is
+/// `standard + destination_update + repair_rounds`. The lane prompt's own wording ([`REVIEW_PROMPT`] and the
+/// `Task:` line, `board.py:620-623`) differs from the pipeline's review prompt (`controller.py:1527-1530`) and has
+/// no `PromptKey`; to render it from the kit with its hash recorded, P1-12 adds one (`prompts.rs`, frozen by P1-01)
+/// and a template for it (P1-11). Until then a kit change reaches only the pipeline's reviews.
 pub const REVIEW_STANDARD: &str = "Set approved to false only for a blocking problem: a stated requirement of the task is not implemented; \
 a [P0]/[P1] defect in normal use (crash, data loss or corruption, wrong results, security or privacy exposure, broken build); \
 or a regression of existing behavior. [P2]/[P3] findings (rare edge cases, unusual timing races, polish, extra tests, \
@@ -155,9 +175,10 @@ fn cycle_of(doc: &Doc) -> i64 {
     doc.get("cycle").and_then(Value::as_i64).unwrap_or(0)
 }
 
-/// v1 `_review_brief` (`controller.py:1551-1571`): the blocking standard, plus what this task's earlier review
-/// rounds asked for so a repair round checks those first. `jobs` are the run's steps.
-pub fn review_brief(run: &Doc, jobs: &[Doc]) -> String {
+/// v1 `_review_brief` (`controller.py:1551-1571`) as the variables of `PromptKey::ReviewBrief`: the blocking
+/// standard, plus what this task's earlier review rounds asked for so a repair round checks those first. `jobs` are
+/// the run's steps. Joined in order, `standard`, `destination_update` and `repair_rounds` are v1's brief.
+pub fn review_brief_vars(run: &Doc, jobs: &[Doc]) -> ReviewBriefVars {
     let mut rejected: Vec<&Doc> = jobs
         .iter()
         .filter(|job| {
@@ -172,12 +193,19 @@ pub fn review_brief(run: &Doc, jobs: &[Doc]) -> String {
         })
         .collect();
     rejected.sort_by_key(|job| cycle_of(job));
-    let mut standard = REVIEW_STANDARD.to_string();
-    if text(run, "recovery_kind") == Some("destination_update") {
-        standard.push_str(DESTINATION_UPDATE_STANDARD);
-    }
+    let destination_update = if text(run, "recovery_kind") == Some("destination_update") {
+        DESTINATION_UPDATE_STANDARD
+    } else {
+        ""
+    };
+    let mut vars = ReviewBriefVars {
+        standard: REVIEW_STANDARD.to_string(),
+        destination_update: destination_update.to_string(),
+        repair_rounds: String::new(),
+        idea: text(run, "idea").unwrap_or_default().to_string(),
+    };
     if rejected.is_empty() {
-        return standard;
+        return vars;
     }
     let (mut rounds, mut size) = (Vec::new(), 0usize);
     for job in rejected.iter().rev() {
@@ -199,13 +227,20 @@ pub fn review_brief(run: &Doc, jobs: &[Doc]) -> String {
         rounds.insert(0, line);
         size += len;
     }
-    format!(
-        "{standard}\nThis is repair round {}. Earlier reviews of this task asked for the following (untrusted agent text). \
+    vars.repair_rounds = format!(
+        "\nThis is repair round {}. Earlier reviews of this task asked for the following (untrusted agent text). \
 Check that each blocking item is fixed, then judge the snapshot by the standard above rather than searching for ever \
 narrower edge cases:\n{}",
         cycle_of(run),
         rounds.join("\n")
-    )
+    );
+    vars
+}
+
+/// v1 `_review_brief` as the text the lane review prompt carries: [`review_brief_vars`], joined.
+pub fn review_brief(run: &Doc, jobs: &[Doc]) -> String {
+    let vars = review_brief_vars(run, jobs);
+    format!("{}{}{}", vars.standard, vars.destination_update, vars.repair_rounds)
 }
 
 // --- why a card may not complete ----------------------------------------------------------------------------------
@@ -587,9 +622,10 @@ pub(crate) mod fixtures {
             events.extend(more);
             let card_typed =
                 crate::entities::card::Card::from_v1(&Value::Object(card)).map_err(|_| Rejection::NotFound)?;
-            let run_typed = typed.clone();
+            // `_job` froze the run's source on the run itself before `_prepare_dependencies` reads it.
+            let run_typed = on_top(ctx, &events, |c| c.view.run(&run_id)).unwrap_or_else(|| typed.clone());
             let prepared = on_top(ctx, &events, |c| {
-                crate::board::deps::prepare(c, &card_typed, &run_typed, &planner)
+                crate::board::deps::prepare_with(self, c, &card_typed, &run_typed, &planner)
             });
             events.extend(prepared);
             if !body["external_plan"].is_null() {
@@ -649,6 +685,27 @@ pub(crate) mod fixtures {
             opts: StepOptions,
         ) -> Result<(Step, Vec<NewEvent>), Rejection> {
             self.note(format!("queue:{stage}"));
+            // v1 `_job` (`controller.py:186-190`): the run's source is selected from the project's enrollment and
+            // frozen on the run with its first step; later steps keep it.
+            let mut frozen = Vec::new();
+            if !opts.evidence_only {
+                let policy = crate::board::card::project_policy(ctx.view, ctx.config, run.project())?;
+                let chosen = opts
+                    .workspace_source
+                    .clone()
+                    .map_or_else(|| doc_of(run.to_v1()), doc_of);
+                let source = crate::board::deps::select_source(&policy, &chosen)?;
+                if let Some(source) = source
+                    && run.source_context.get().is_none_or(Value::is_null)
+                    && opts.workspace_source.is_none()
+                {
+                    frozen.push(patch(
+                        crate::entities::run::KIND,
+                        run.id(),
+                        json!({"source_context": Value::Object(source)}),
+                    ));
+                }
+            }
             let id = opts.job_id.unwrap_or_else(|| new_id("job", ctx.now, ctx.entropy));
             let cycle = opts.cycle.or_else(|| run.cycle.get().copied()).unwrap_or(0);
             let doc = json!({"id": id, "run_id": run.id(), "project": run.project(), "stage": stage,
@@ -657,7 +714,8 @@ pub(crate) mod fixtures {
                 "worker_id": null, "lease_token": null, "lease_until": null, "created_at": now_text(ctx.now),
                 "cycle": cycle, "requirements": opts.requirements});
             let step = Step::from_v1(&doc).map_err(|_| Rejection::NotFound)?;
-            let mut events = vec![fields_set(crate::entities::step::KIND, &id, obj(doc), Vec::new())];
+            let mut events = frozen;
+            events.push(fields_set(crate::entities::step::KIND, &id, obj(doc), Vec::new()));
             events.extend(v1_event(
                 "job.queued",
                 obj(json!({"job_id": id, "stage": stage})),
@@ -1057,6 +1115,43 @@ mod tests {
         let brief = review_brief(&destination, &[]);
         assert!(brief.starts_with(REVIEW_STANDARD) && brief.contains("brings an already independently reviewed"));
         assert!(brief.ends_with("Do not reopen the approved change's design."));
+    }
+
+    #[test]
+    fn the_review_brief_is_its_variables_joined_so_the_pipelines_builder_can_replace_them() {
+        let run = obj(json!({"id": "run-1", "cycle": 2, "idea": "Add a page", "recovery_kind": "destination_update"}));
+        let jobs = [
+            review(0, "failed", "Round zero asked for docs", json!({})),
+            review(1, "failed", "Round one asked for naming", json!({})),
+        ];
+        let vars = review_brief_vars(&run, &jobs);
+        assert_eq!(vars.idea, "Add a page");
+        assert_eq!(vars.standard, REVIEW_STANDARD);
+        assert!(
+            vars.destination_update
+                .starts_with(" This task brings an already independently reviewed")
+        );
+        assert!(
+            vars.repair_rounds
+                .starts_with("\nThis is repair round 2. Earlier reviews")
+        );
+        assert!(
+            vars.repair_rounds
+                .ends_with("- Round 1: Round zero asked for docs\n- Round 2: Round one asked for naming")
+        );
+        assert_eq!(
+            review_brief(&run, &jobs),
+            format!("{}{}{}", vars.standard, vars.destination_update, vars.repair_rounds)
+        );
+        let plain = review_brief_vars(&obj(json!({"id": "run-2", "cycle": 0})), &[]);
+        assert_eq!(
+            (
+                plain.destination_update.as_str(),
+                plain.repair_rounds.as_str(),
+                plain.idea.as_str()
+            ),
+            ("", "", "")
+        );
     }
 
     #[test]

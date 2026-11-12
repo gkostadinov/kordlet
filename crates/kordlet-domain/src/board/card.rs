@@ -421,6 +421,14 @@ impl<'a, 'b> Work<'a, 'b> {
 
 /// v1 `BoardManager._raw(card_id)` on a view: the card with its Trash state applied; `NotFound` for a card that does
 /// not exist (v1's `KeyError`).
+///
+/// Acknowledged cancellations. v1 derives `deletion` from the journal's `job.cancel_acknowledged` events, which a
+/// [`View`] does not carry. A decider (this function, [`card_put`] and [`public_pure_on`]) therefore derives it with
+/// none acknowledged: `deletion.status` is `cancellation_requested` with every active job id until the next write
+/// after the acknowledgements, where v1 would say `hidden` or `restored`. The reply of a decider and the stored
+/// derived keys (`deletion`, `deleted_at`, `restored_at`, `restore_paused`) are right in everything else, and the
+/// settings `task_lifecycle:<id>` stay the source of truth. A read that must show acknowledgements, the card API of
+/// P1-18 above all, calls [`public`] with [`PublicInputs::acked`] and re-derives the key (a test pins this).
 pub fn raw_in(view: &dyn View, card_id: &str) -> Result<Doc, Rejection> {
     identifier(card_id, "card id")?;
     let card = view.card(card_id).ok_or(Rejection::NotFound)?;
@@ -430,7 +438,8 @@ pub fn raw_in(view: &dyn View, card_id: &str) -> Result<Doc, Rejection> {
 }
 
 /// v1 `BoardManager._put(card)` on a view: the event that stores `after`, with its Trash state applied and `updated_at`
-/// now; `None` when nothing changed.
+/// now; `None` when nothing changed. The derived Trash keys are stored as of this write, with no cancellation
+/// acknowledged (see [`raw_in`]).
 pub fn card_put(view: &dyn View, now: TsUs, mut after: Doc) -> Option<NewEvent> {
     let id = text(&after, "id")?.to_string();
     trash::apply_lifecycle(view, &mut after, &BTreeSet::new());
@@ -562,8 +571,13 @@ pub(crate) fn create_with(
     };
     let autopilot = bool_of("autopilot", true, "autopilot must be boolean")?;
     let start_immediately = bool_of("start_immediately", true, "start_immediately must be boolean")?;
-    let ci_default = settings.get("ci_autofix").and_then(Value::as_bool).unwrap_or(true);
-    let ci_autofix = bool_of("ci_autofix", ci_default, "ci_autofix must be boolean")?;
+    // v1 `body.get("ci_autofix", settings.get("ci_autofix", True))`: the card's own value wins, then the project's,
+    // and whichever is there must be a boolean, a project's too.
+    let ci_autofix = match body.get("ci_autofix").or_else(|| settings.get("ci_autofix")) {
+        None => true,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return bad("ci_autofix must be boolean"),
+    };
     let external = body.get("external_plan").filter(|v| !v.is_null());
     if settings.get("history_only").is_some_and(truthy) && (autopilot || lane != "backlog" || external.is_some()) {
         return bad("Imported projects accept manual To do drafts until source and verification checks are connected");
@@ -959,7 +973,9 @@ pub struct RunAction {
 /// come from the journal's events, which a `View` does not carry.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PublicInputs {
-    /// The job ids of `job.cancel_acknowledged` events (Trash: which cancellations a worker confirmed).
+    /// The job ids of `job.cancel_acknowledged` events (Trash: which cancellations a worker confirmed). A decider's
+    /// reply and the stored card are derived with none (see [`raw_in`]); a caller that reads the journal passes the
+    /// ids here to get `deletion` as v1 shows it.
     pub acked: BTreeSet<String>,
     /// The first-action events of the card's run, in event order.
     pub actions: Vec<RunAction>,
@@ -979,8 +995,17 @@ pub(crate) fn public_pure_on(view: &dyn View, config: &Config, now: TsUs, card: 
 
 /// v1 `BoardManager._public` (`board.py:263-380`): the card as the API shows it.
 ///
-/// Not ported: `refresh_actions`, which v1 runs inside this read and which writes message and publication fields;
-/// its owner makes it a reaction.
+/// Not ported here: v1's `followups.refresh_actions(c, run["id"])` and `followups.actions(...)`
+/// (`followups.py:159-345`), which `_public` runs on every read of a card with a run (`board.py:296-300`). No work
+/// package's port list names those lines. The natural owner is P1-07 (`publication/followups.rs`), so the
+/// orchestrator should assign them there, or to P1-09 with the follow-up messages.
+/// - `refresh_actions` writes, so its owner makes it a reaction: when a follow-up run reaches a status, the parent's
+///   message `action.status` and the parent run's `publication` field follow it.
+/// - `actions` is what [`PublicInputs::followup_actions`] carries: the facade (P1-18) computes it with its owner's
+///   function and passes it in.
+///
+/// Until both are wired, a card read shows the message and publication fields as last written, and
+/// `followup_actions` is left out. P1-12's parity sweep must check both.
 pub fn public(
     view: &dyn View,
     config: &Config,
@@ -1995,6 +2020,34 @@ mod tests {
             ))
         );
         assert_eq!(w.view.docs_of(&card_entity::KIND).count(), 1);
+    }
+
+    #[test]
+    fn a_projects_ci_autofix_that_is_not_a_boolean_refuses_a_card_that_does_not_set_its_own() {
+        let mut w = World::new();
+        let refused = Err(Rejection::BadRequest("ci_autofix must be boolean".to_string()));
+        for odd in [json!("yes"), json!(null), json!(0)] {
+            w.set_policy("ci_autofix", odd.clone());
+            assert_eq!(
+                w.create(json!({"description": "x", "start_immediately": false})),
+                refused,
+                "{odd}: v1 reads the project's value as it is and refuses a value that is not a boolean"
+            );
+            // The card's own value is the one that counts, and when it is valid the project's is not read.
+            let own = w
+                .create(json!({"description": "x", "ci_autofix": false, "start_immediately": false}))
+                .unwrap();
+            assert_eq!(own["ci_autofix"], false);
+            assert_eq!(
+                w.create(json!({"description": "x", "ci_autofix": "no", "start_immediately": false})),
+                refused
+            );
+        }
+        w.set_policy("ci_autofix", json!(false));
+        let inherited = w
+            .create(json!({"description": "x", "start_immediately": false}))
+            .unwrap();
+        assert_eq!(inherited["ci_autofix"], false);
     }
 
     #[test]

@@ -517,6 +517,42 @@ mod tests {
         assert_eq!(shown["deletion"], json!({"status": "hidden", "active_job_ids": []}));
     }
 
+    #[test]
+    fn a_deciders_deletion_counts_every_cancellation_as_requested_and_a_read_with_acknowledgements_does_not() {
+        // The journal's `job.cancel_acknowledged` events are not in a `View`: the reply of a decider and the card
+        // it stores are derived with none, and a read that is given the acknowledged ids (the card API) derives
+        // the key again.
+        let mut w = World::new();
+        let card = manual(&mut w, "plan");
+        let id = id_of(&card);
+        let job_id = text(&w.claim().unwrap(), "id").unwrap().to_string();
+        let reply = delete(&mut w, &id, "delete-one").unwrap();
+        let requested = json!({"status": "cancellation_requested", "active_job_ids": [job_id]});
+        assert_eq!(reply["deletion"], requested);
+        let stored = doc_of(w.view.card(&id).unwrap().to_v1());
+        assert_eq!(
+            stored["deletion"], requested,
+            "the stored card keeps the write-time derivation"
+        );
+        assert!(stored["deleted_at"].is_string(), "the other derived keys are exact");
+        assert_eq!(stored["autopilot"], false);
+        assert_eq!(raw_in(&w.view, &id).unwrap()["deletion"], requested);
+        let acknowledged = PublicInputs {
+            acked: BTreeSet::from([job_id]),
+            ..PublicInputs::default()
+        };
+        for card in [stored, raw_in(&w.view, &id).unwrap()] {
+            let shown = public(&w.view, &w.config, w.now, card, &acknowledged).unwrap();
+            assert_eq!(shown["deletion"], json!({"status": "hidden", "active_job_ids": []}));
+        }
+        // The same holds after a restore: the reply still counts the cancellation as requested, a read given the
+        // acknowledgement says restored.
+        let restored = restore_card(&mut w, &id, "restore-one").unwrap();
+        assert_eq!(restored["deletion"]["status"], "cancellation_requested");
+        let shown = public(&w.view, &w.config, w.now, raw_in(&w.view, &id).unwrap(), &acknowledged).unwrap();
+        assert_eq!(shown["deletion"], json!({"status": "restored", "active_job_ids": []}));
+    }
+
     fn board_listing_ids(w: &World) -> Vec<String> {
         crate::board::card::board_listing(
             &w.view,

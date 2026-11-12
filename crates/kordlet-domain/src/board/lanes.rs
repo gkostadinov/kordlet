@@ -24,6 +24,12 @@ fn bad<T>(message: &str) -> Result<T, Rejection> {
     Err(Rejection::BadRequest(message.to_string()))
 }
 
+/// Python's `a == b` on two `dict.get` results: a missing key and an explicit `null` are both `None`, so they are
+/// equal.
+fn same(a: Option<&Value>, b: Option<&Value>) -> bool {
+    a.unwrap_or(&Value::Null) == b.unwrap_or(&Value::Null)
+}
+
 /// Runs one stage's work on a scratch copy of the decision: a refusal leaves the decision as it was before it.
 fn attempt(
     work: &mut Work<'_, '_>,
@@ -214,14 +220,18 @@ fn harness_of(card: &Doc) -> String {
 fn review(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -> Result<(), Rejection> {
     let project = completion::project_of(work, card)?;
     let default = if harness_of(card) == "codex" { "claude" } else { "codex" };
-    let mut harness = project
-        .get("review_harness")
-        .and_then(Value::as_str)
-        .unwrap_or(default)
-        .to_string();
-    if !board_card::allowed_harnesses(&Value::Object(project)).contains(&harness) {
-        harness = harness_of(card);
-    }
+    // v1 `project.get("review_harness", default)`: a value that is there is used as it is, and one that is not text
+    // is in no list of allowed agents, so the card's own agent reviews.
+    let wanted = match project.get("review_harness") {
+        None => Some(default.to_string()),
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => None,
+    };
+    let allowed = board_card::allowed_harnesses(&Value::Object(project));
+    let harness = match wanted {
+        Some(harness) if allowed.contains(&harness) => harness,
+        _ => harness_of(card),
+    };
     let run = work.run(run_id).ok_or(Rejection::NotFound)?;
     let brief = completion::review_brief(&run, &work.steps_of_run(run_id));
     let prompt = format!(
@@ -261,7 +271,7 @@ fn review(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) 
             Some(run_id),
         ));
         let fresh = work.run(run_id).ok_or(Rejection::NotFound)?;
-        advance(seams, work, &fresh, &job)?;
+        advance(seams, work, &fresh, &job, true)?;
         return Ok(());
     }
     let mut job = queue(seams, work, &run, "review", &prompt, opts)?;
@@ -546,14 +556,13 @@ fn to_plan(seams: &dyn Seams, work: &mut Work<'_, '_>, card_id: &str, before: Do
     let has_dependencies = truthy_at(&card, "depends_on_cards");
     let refusal = if has_dependencies {
         // The dependency checks of `_prepare_dependencies`, answered here before a run exists, so a refusal does not
-        // leave a half-made run (v1's whole submit rolls back).
-        let prospective = doc_of(json!({
-            "project": project,
-            "target_branch": card.get("target_branch").cloned().unwrap_or(Value::Null),
-        }));
-        work.seam(|c| deps::plan_with(seams, c, &card, &prospective, "planner"))
-            .err()
-            .map(Rejection::BadRequest)
+        // leave a half-made run (v1's whole submit rolls back). They run on the run as the planner's `_job` leaves it,
+        // with its source already frozen: in a project with source synchronization that is what the prerequisites'
+        // sources are compared with.
+        let target = card.get("target_branch").cloned().unwrap_or(Value::Null);
+        let preflight = deps::planner_run(&work.view(), work.ctx.config, &project, target)
+            .and_then(|prospective| work.seam(|c| deps::plan_with(seams, c, &card, &prospective, "planner")));
+        preflight.err().map(Rejection::BadRequest)
     } else {
         None
     };
@@ -637,37 +646,70 @@ fn to_stage(seams: &dyn Seams, work: &mut Work<'_, '_>, card_id: &str, lane: &st
 /// v1 `advance_lane` (`board.py:809-867`): `None` when the run is not a lane run or the stage is an answer, so the
 /// standard pipeline goes on (v1 returns `False`).
 ///
-/// v1 raises out of the completion when a stage it starts is refused (for example the trusted tests were un-enrolled
-/// in between), which rolls the completion back. A decider here cannot refuse, so the stage that was refused is
-/// left out and the card stays where the finished step put it: autopilot's tick tries the next lane again and says
-/// why when it cannot.
+/// v1 raises out of the completion when something it does is refused (the trusted tests were un-enrolled in
+/// between, the planner chose an agent the project does not allow, the reviewer's answer cannot be read), which
+/// rolls the whole completion back and leaves the step running. This seam returns events and cannot refuse, so it
+/// differs from v1 in one way: a refusal keeps what was decided before it and leaves the refused work out. The step
+/// still finishes, the card stays where the finished step put it, and autopilot's tick tries the next lane again and
+/// says why when it cannot. [`try_advance_lane`] is the form that refuses as v1 does, for a caller that can roll
+/// the completion back (P1-03's `try_advance`; P1-12 wires it).
 pub fn advance_lane(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Option<Vec<NewEvent>> {
     advance_lane_with(&Live, ctx, run, step)
 }
 
+/// [`advance_lane`], with the refusal v1 raises: nothing is decided, and the completion that called it is refused.
+pub fn try_advance_lane(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Option<Vec<NewEvent>>, Rejection> {
+    try_advance_lane_with(&Live, ctx, run, step)
+}
+
 pub(crate) fn advance_lane_with(seams: &dyn Seams, ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Option<Vec<NewEvent>> {
+    // The lenient form never refuses; the fallback only keeps the type honest.
+    lane_advance(seams, ctx, run, step, false).unwrap_or_else(|_| Some(Vec::new()))
+}
+
+pub(crate) fn try_advance_lane_with(
+    seams: &dyn Seams,
+    ctx: &mut Ctx<'_>,
+    run: &Run,
+    step: &Step,
+) -> Result<Option<Vec<NewEvent>>, Rejection> {
+    lane_advance(seams, ctx, run, step, true)
+}
+
+fn lane_advance(
+    seams: &dyn Seams,
+    ctx: &mut Ctx<'_>,
+    run: &Run,
+    step: &Step,
+    strict: bool,
+) -> Result<Option<Vec<NewEvent>>, Rejection> {
     let run = doc_of(run.to_v1());
     let job = doc_of(step.to_v1());
     if text(&run, "execution_mode") != Some("lane") {
-        return None;
+        return Ok(None);
     }
     // v1 looks at the card first: on a deleted or paused card even an answer is "handled" by doing nothing, and a
     // card that cannot be read stops the completion.
-    let card = text(&run, "card_id").map(|id| board_card::raw_in(ctx.view, id));
-    if !matches!(&card, Some(Ok(card)) if !truthy_at(card, "deleted_at") && !truthy_at(card, "restore_paused")) {
-        return Some(Vec::new());
+    match text(&run, "card_id").map(|id| board_card::raw_in(ctx.view, id)) {
+        Some(Ok(card)) if !truthy_at(&card, "deleted_at") && !truthy_at(&card, "restore_paused") => {}
+        Some(Err(refusal)) if strict => return Err(refusal),
+        None if strict => return Err(Rejection::NotFound),
+        _ => return Ok(Some(Vec::new())),
     }
     if text(&job, "stage") == Some("answer") {
-        return None;
+        return Ok(None);
     }
     let mut work = Work::new(ctx);
     // A refused stage leaves its own work out (`attempt` restores the decision), and what was decided before stays.
-    let _ = advance(seams, &mut work, &run, &job);
-    Some(work.finish().events)
+    let advanced = advance(seams, &mut work, &run, &job, strict);
+    if strict {
+        advanced?;
+    }
+    Ok(Some(work.finish().events))
 }
 
 /// The body of `advance_lane` for a lane run that was not deleted.
-fn advance(seams: &dyn Seams, work: &mut Work<'_, '_>, run: &Doc, job: &Doc) -> Result<(), Rejection> {
+fn advance(seams: &dyn Seams, work: &mut Work<'_, '_>, run: &Doc, job: &Doc, strict: bool) -> Result<(), Rejection> {
     let run_id = text(run, "id").unwrap_or_default().to_string();
     let card_id = text(run, "card_id").ok_or(Rejection::NotFound)?.to_string();
     let card = work.raw(&card_id)?;
@@ -774,11 +816,17 @@ fn advance(seams: &dyn Seams, work: &mut Work<'_, '_>, run: &Doc, job: &Doc) -> 
                 "review_job_id".to_string(),
                 job.get("id").cloned().unwrap_or(Value::Null),
             );
-            let said = seams
-                .structured(&result)
-                .ok()
-                .and_then(|s| s.get("summary").and_then(Value::as_str).map(str::to_string))
-                .unwrap_or_default();
+            // v1 reads the summary with `structured(...)`, which raises when the answer is not a JSON object. The
+            // completion has read the verdict already, so this fails only for a result no worker reported.
+            let said = match seams.structured(&result) {
+                Ok(read) => read
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_default(),
+                Err(refusal) if strict => return Err(refusal),
+                Err(_) => String::new(),
+            };
             state(
                 work,
                 &run_id,
@@ -800,8 +848,8 @@ fn advance(seams: &dyn Seams, work: &mut Work<'_, '_>, run: &Doc, job: &Doc) -> 
                 .unwrap_or_else(|| json!({}));
             let verified = work.run(&run_id).and_then(|r| r.get("verified_commit").cloned());
             let exact = proof.get("merged") == Some(&json!(true))
-                && proof.get("target_branch") == card.get("target_branch")
-                && proof.get("head") == verified.as_ref();
+                && same(proof.get("target_branch"), card.get("target_branch"))
+                && same(proof.get("head"), verified.as_ref());
             if !exact {
                 let fresh = work.run(&run_id).ok_or(Rejection::NotFound)?;
                 let typed = Run::from_v1(&Value::Object(fresh)).map_err(|_| Rejection::NotFound)?;
@@ -855,8 +903,8 @@ fn advance(seams: &dyn Seams, work: &mut Work<'_, '_>, run: &Doc, job: &Doc) -> 
             let healthy = card_action == "deploy"
                 && truthy_at(&card, "merge")
                 && health.get("ok") == Some(&json!(true))
-                && health.get("url") == project.get("health_url")
-                && health.get("revision") == fresh.get("verified_commit");
+                && same(health.get("url"), project.get("health_url"))
+                && same(health.get("revision"), fresh.get("verified_commit"));
             if !healthy {
                 let typed = Run::from_v1(&Value::Object(fresh)).map_err(|_| Rejection::NotFound)?;
                 let events = work.seam(|c| {
@@ -1570,5 +1618,191 @@ mod tests {
         let again = w.mv(&id, "plan").unwrap();
         assert_ne!(again["run_id"], json!(run));
         assert_eq!(again["revision"], 1);
+    }
+
+    /// Marks a claimed step as finished without letting the board advance it: the completion that has been written
+    /// but not yet read by `advance_lane`.
+    fn finished_unread(w: &mut World, job: &Doc, summary: &str) -> (Run, Step) {
+        let id = text(job, "id").unwrap().to_string();
+        w.patch(
+            crate::entities::step::KIND,
+            &id,
+            json!({"status": "succeeded", "result": {"ok": true, "summary": summary,
+                "data": {"git": {"base_commit": BASE, "head": BASE}}}}),
+        );
+        let step = w.view.step(&id).unwrap();
+        let run = w.view.run(text(job, "run_id").unwrap()).unwrap();
+        (run, step)
+    }
+
+    /// A manual card whose independent review is claimed: the step that a worker is about to finish.
+    fn card_in_review(w: &mut World) -> (String, String, Doc) {
+        let card = w
+            .create(json!({"description": "Reviewed", "autopilot": false, "lane": "plan",
+                "assignee": {"harness": "claude"}}))
+            .unwrap();
+        let id = id_of(&card);
+        w.plan("claude");
+        w.mv(&id, "implement").unwrap();
+        let job = w.claim().unwrap();
+        w.finish(&job, true, "Finished", json!({}));
+        w.mv(&id, "test").unwrap();
+        let tests = w.claim().unwrap();
+        w.finish(&tests, true, "Finished", json!({}));
+        w.mv(&id, "review").unwrap();
+        let review = w.claim().unwrap();
+        let run = run_of(w, &id);
+        (id, run, review)
+    }
+
+    #[test]
+    fn a_refused_next_stage_refuses_the_completion_only_where_the_caller_can_roll_it_back() {
+        // The plan chose an agent the project does not allow, so autopilot cannot start the implementation.
+        let mut w =
+            World::with_policy(json!({"authorization": "x", "allowed_harnesses": ["codex"], "test_commands": [["t"]]}));
+        let card = w.create(json!({"description": "Disallowed harness"})).unwrap();
+        let id = id_of(&card);
+        let run_id = run_of(&w, &id);
+        let job = w.claim().unwrap();
+        let (run, step) = finished_unread(&mut w, &job, &World::plan_json("claude"));
+        let refusal = Rejection::BadRequest("Planner chose a disallowed harness".to_string());
+        // As v1: the raise rolls the completion back, so nothing is decided.
+        let checked = w.run(|fake, ctx| {
+            try_advance_lane_with(fake, ctx, &run, &step).map(|events| Decision::events(events.unwrap_or_default()))
+        });
+        assert_eq!(checked.err(), Some(refusal));
+        assert_eq!(
+            w.card(&id)["status"],
+            "planning",
+            "the checked form left everything as it was"
+        );
+        // The seam form cannot refuse: it keeps what was decided before the refusal and leaves the stage out.
+        let kept = w.run(|fake, ctx| {
+            Ok(Decision::events(
+                advance_lane_with(fake, ctx, &run, &step).unwrap_or_default(),
+            ))
+        });
+        assert!(kept.is_ok_and(|d| !d.events.is_empty()));
+        assert_eq!(w.card(&id)["status"], "planned");
+        assert_eq!(w.stages(&run_id), ["plan"], "no half-queued stage");
+    }
+
+    #[test]
+    fn the_checked_form_answers_what_the_seam_form_answers_when_nothing_is_refused() {
+        let mut w = World::new();
+        let (_, _, review) = card_in_review(&mut w);
+        let (run, step) = finished_unread(&mut w, &review, "{\"approved\":true,\"summary\":\"Fine\"}");
+        let checked = w.run(|fake, ctx| {
+            Ok(Decision::events(
+                try_advance_lane_with(fake, ctx, &run, &step)
+                    .unwrap()
+                    .unwrap_or_default(),
+            ))
+        });
+        let before = w.view.run(run.id()).unwrap();
+        assert_eq!(before.status.get().map(|s| s.as_str()), Some("verified"));
+        assert!(checked.is_ok());
+        // Not a lane run, an answer, and a card that is gone: v1's `False`, `False` and `KeyError`.
+        let plain = Run::from_v1(&json!({"id": "run-x", "status": "planning"})).unwrap();
+        let answer = Step::from_v1(&json!({"id": "job-a", "stage": "answer", "status": "succeeded"})).unwrap();
+        let orphan = Run::from_v1(&json!({"id": "run-y", "execution_mode": "lane", "card_id": "card-gone"})).unwrap();
+        let seen = w.run(|fake, ctx| {
+            assert_eq!(try_advance_lane_with(fake, ctx, &plain, &step), Ok(None));
+            assert_eq!(try_advance_lane_with(fake, ctx, &run, &answer), Ok(None));
+            assert_eq!(
+                try_advance_lane_with(fake, ctx, &orphan, &step),
+                Err(Rejection::NotFound)
+            );
+            assert_eq!(
+                advance_lane_with(fake, ctx, &orphan, &step),
+                Some(Vec::new()),
+                "the seam form stops the completion's lane work and says nothing"
+            );
+            Ok(Decision::empty())
+        });
+        assert!(seen.is_ok());
+    }
+
+    #[test]
+    fn a_review_answer_that_cannot_be_read_refuses_the_checked_completion_and_not_the_seam() {
+        let mut w = World::new();
+        let (id, run_id, review) = card_in_review(&mut w);
+        let (run, step) = finished_unread(&mut w, &review, "no json in this answer");
+        let unreadable = Rejection::BadRequest("Expected a JSON object from the agent".to_string());
+        let checked = w.run(|fake, ctx| {
+            try_advance_lane_with(fake, ctx, &run, &step).map(|events| Decision::events(events.unwrap_or_default()))
+        });
+        assert_eq!(checked.err(), Some(unreadable), "v1's `structured` raises");
+        assert_eq!(w.card(&id)["status"], "reviewing");
+        // The completion has read the verdict before it calls the lane, so the seam form only misses the summary.
+        let kept = w.run(|fake, ctx| {
+            Ok(Decision::events(
+                advance_lane_with(fake, ctx, &run, &step).unwrap_or_default(),
+            ))
+        });
+        assert!(kept.is_ok());
+        assert_eq!(w.card(&id)["status"], "verified");
+        assert_eq!(w.run_doc(&run_id)["summary"], "Tests and independent review passed. ");
+    }
+
+    #[test]
+    fn the_reviewer_is_the_projects_choice_or_else_the_cards_own_agent() {
+        // v1 `project.get("review_harness", default)`: a value that is there is used as it is, and one that is
+        // not an allowed agent (whatever its type) sends the review to the card's own.
+        let reviewer = |configured: Option<Value>| -> String {
+            let mut policy = crate::board::completion::fixtures::demo_policy();
+            if let Some(value) = configured {
+                policy["review_harness"] = value;
+            }
+            let mut w = World::with_policy(policy);
+            let (_, run_id, _) = card_in_review(&mut w);
+            let review = w.steps(&run_id).into_iter().find(|s| s["stage"] == "review").unwrap();
+            review["harness"].as_str().unwrap().to_string()
+        };
+        assert_eq!(reviewer(None), "codex", "the other agent by default");
+        assert_eq!(reviewer(Some(json!("claude"))), "claude");
+        assert_eq!(reviewer(Some(json!("codex"))), "codex");
+        for odd in [json!("elsewhere"), json!(null), json!(5), json!(true), json!(["codex"])] {
+            assert_eq!(reviewer(Some(odd.clone())), "claude", "{odd} is not an allowed agent");
+        }
+    }
+
+    #[test]
+    fn a_missing_key_and_a_null_are_the_same_value_as_python_sees_them() {
+        assert!(same(None, None));
+        assert!(same(None, Some(&Value::Null)));
+        assert!(same(Some(&Value::Null), None));
+        assert!(same(Some(&json!("main")), Some(&json!("main"))));
+        assert!(!same(Some(&json!("main")), None));
+        assert!(!same(Some(&json!("main")), Some(&Value::Null)));
+    }
+
+    #[test]
+    fn a_merge_receipt_without_a_target_matches_a_card_without_one_as_in_v1() {
+        let finished = |proof: Value| {
+            let mut w = World::new();
+            let card = w.verified();
+            let id = id_of(&card);
+            w.observe_branches(&["main"]);
+            w.mv(&id, "done").unwrap();
+            // The card's target went away after the merge was queued.
+            w.patch(crate::entities::card::KIND, &id, json!({"target_branch": null}));
+            let job = w.claim().unwrap();
+            w.finish(&job, true, "Finished", json!({"merge": proof}));
+            (
+                w.card(&id)["lane"].clone(),
+                w.fake.called("finish:blocked:Some(MergeProofMissing)"),
+            )
+        };
+        // v1: `None == None`, so a proof that names no target is exact for a card that has none.
+        assert_eq!(finished(json!({"merged": true, "head": BASE})), (json!("done"), 0));
+        assert_eq!(
+            finished(json!({"merged": true, "target_branch": null, "head": BASE})),
+            (json!("done"), 0)
+        );
+        // A proof for some target is not.
+        let (lane, blocked) = finished(json!({"merged": true, "target_branch": "main", "head": BASE}));
+        assert_ne!(lane, json!("done"));
+        assert_eq!(blocked, 1);
     }
 }
