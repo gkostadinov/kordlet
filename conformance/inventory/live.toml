@@ -90,11 +90,11 @@ scenarios = ["a-failed-turn-rejects-the-queued-steer-instead-of-resuming"]
 
 [[test]]
 test = "tests/test_live_worker.py::test_resume_argv_validation_and_session_name_scope"
-dropped = "Builds argument vectors directly; the session name flag appears only when the CLI's help lists it, which the fake's help does not."
+dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): the session name flag is passed only when the CLI's help lists `-n, --name`, and the fake's help does not. To check: a resumed session names itself and validates its resume arguments (provider script `expect_argv`)."
 
 [[test]]
 test = "tests/test_live_worker.py::test_buffer_coalesces_by_id_and_drops_reasoning_first_when_full"
-dropped = "Worker-internal behaviour with no black-box surface; its end-to-end effect is exercised by the steering and transcript scenarios of area live."
+dropped = "HAND-OFF P2-01: Rust test of `transcript_buf.rs`. A unit test of the worker's transcript buffer (coalescing by entry id, and which kinds of entry are dropped first when it is full) with no controller-visible surface; the upsert-by-id half is checked end to end in `transcript-entries-upsert-by-id-are-redacted-and-counted`."
 
 [[test]]
 test = "tests/test_live_worker.py::test_batches_respect_entry_count_and_body_size"
@@ -102,11 +102,11 @@ scenarios = ["transcript-entries-upsert-by-id-are-redacted-and-counted"]
 
 [[test]]
 test = "tests/test_live_worker.py::test_steer_inbox_dedupes_and_validates"
-dropped = "Worker-internal behaviour with no black-box surface; its end-to-end effect is exercised by the steering and transcript scenarios of area live."
+dropped = "HAND-OFF P2-01: Rust test of `steer_inbox.rs`. A unit test of the worker's steering inbox (duplicate and invalid steers); the controller's own steering rules are in `steering-is-idempotent-delivered-on-heartbeat-and-settled` and `steering-is-refused-when-it-cannot-reach-an-agent`."
 
 [[test]]
 test = "tests/test_live_worker.py::test_command_feed_publishes_rolling_tail_at_most_once_per_second"
-dropped = "Worker-internal behaviour with no black-box surface; its end-to-end effect is exercised by the steering and transcript scenarios of area live. The one command entry with its exit code and output is checked in `claude-stream-maps-to-bounded-redacted-upsertable-transcript-entries`."
+dropped = "HAND-OFF P2-01: Rust test of the command feed in `transcript_buf.rs`. It checks a one-second publication interval with patched time; the one command entry with its exit code and output is checked in `claude-stream-maps-to-bounded-redacted-upsertable-transcript-entries`."
 
 [[test]]
 test = "tests/test_live_worker.py::test_trusted_test_stage_emits_command_entries"
@@ -114,7 +114,7 @@ scenarios = ["claude-stream-maps-to-bounded-redacted-upsertable-transcript-entri
 
 [[test]]
 test = "tests/test_live_worker.py::test_run_job_posts_coalesced_transcript_and_routes_steers_to_the_harness"
-dropped = "Worker-internal behaviour with no black-box surface; its end-to-end effect is exercised by the steering and transcript scenarios of area live."
+dropped = "A unit test of the worker's job wrapper with its harness and controller calls patched. Its end-to-end effect, coalesced transcript posts and steers reaching the harness, is exercised by `claude-stream-maps-to-bounded-redacted-upsertable-transcript-entries` and `queued-steering-resumes-the-claude-session-with-the-same-flags`; the wrapper itself is P2-01's `run_loop.rs`."
 
 [[test]]
 test = "tests/test_live_worker.py::test_missing_transcript_route_disables_posting_and_late_steers_are_rejected"
@@ -134,15 +134,15 @@ dropped = "The worker's lane threads are internal; the controller's lane rules a
 
 [[test]]
 test = "tests/test_live_worker.py::test_registration_advertises_lane_and_once_mode_never_polls_it"
-dropped = "Worker-internal behaviour with no black-box surface; its end-to-end effect is exercised by the steering and transcript scenarios of area live."
+dropped = "HAND-OFF P2-01: Rust test of `interactive.rs`. The registration field that advertises the interactive lane and the `once` mode that never polls it are worker configuration with no controller-visible effect in a running scenario."
 
 [[test]]
 test = "tests/test_live_worker.py::test_main_loop_runs_handed_off_job_and_interactive_thread_stops_cleanly"
-dropped = "Worker-internal behaviour with no black-box surface; its end-to-end effect is exercised by the steering and transcript scenarios of area live."
+dropped = "HAND-OFF P2-01: Rust test of `run_loop.rs` and `interactive.rs`. It checks that the main loop runs a job the interactive lane handed over and that the lane's thread stops cleanly, both thread lifecycle facts."
 
 [[test]]
 test = "tests/test_live_worker.py::test_concurrent_context_only_answer_leaves_main_job_state_alone"
-dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): the worker's interactive lane takes the context-only answer only when its CLI is isolation-capable. To check: an answer taken while a main job runs leaves that job's session, steering and transcript state alone."
 
 [[test]]
 test = "tests/test_live_end_to_end.py::test_transcript_streams_and_queued_steering_resumes_the_session"

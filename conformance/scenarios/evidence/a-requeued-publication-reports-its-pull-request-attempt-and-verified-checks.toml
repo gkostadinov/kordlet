@@ -1,0 +1,275 @@
+name = "a-requeued-publication-reports-its-pull-request-attempt-and-verified-checks"
+area = "evidence"
+description = """
+A merge step that is waiting for GitHub checks is queued again, not started afresh. A question about the task, and one
+about the linked merge task itself, are answered with the pull request the wait is pinned to, the attempt it is on and the
+time before which it is not polled; the linked step is reported as a queued merge that follows an earlier publication
+attempt; and the test and review receipts of the exact merged head are marked as validated by the controller, with the
+number of trusted commands and their exit codes and the independent approval. A status question says the same at once."""
+guarantees = [3, 6, 9]
+covers = [
+  "tests/test_question_evidence.py::test_requeued_publication_has_attempts_pinned_pr_and_validated_checks",
+]
+
+[fixture.controller]
+evidence_answer_workers = ["evidence-node"]
+
+[fixture.projects.demo]
+authorization = "Isolated publication fixture only"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+test_commands = [["@python", "check0.py"], ["@python", "check1.py"]]
+completion_action = "merge"
+merge_policy = "pull_request"
+merge_enabled = true
+auto_merge = true
+merge_commands = [["@adapter:github-merge"]]
+merge_worker = "worker"
+merge_branches = ["release"]
+default_target_branch = "release"
+github_repo = "owner/repo"
+github_cli = "${workdir}/bin/codex"
+max_repairs = 0
+source_sync = { remote = "origin", branches = ["main", "release"], default_branch = "main" }
+
+[fixture.projects.idle]
+authorization = "Idle project for the worker that hosts the scripted GitHub reader"
+allowed_harnesses = ["codex"]
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "idle"
+files = { "check.py" = "print('ok')\n" }
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+extra = { capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["release"], policy = "pull_request" }] }
+
+[[fixture.workers]]
+id = "idle"
+kind = "process"
+machine = "host-b"
+harnesses = ["codex"]
+projects = ["idle"]
+
+[[fixture.workers]]
+id = "evidence-node"
+machine = "answer-os"
+harnesses = ["codex"]
+projects = ["idle"]
+extra = { evidence_answers = true, evidence_harnesses = ["codex"] }
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo/branches/release"]
+expect_argv = ["api", "--hostname", "github.com", "repos/owner/repo/branches/release"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["{\"name\":\"release\",\"protected\":false,\"commit\":{\"sha\":\"cccccccccccccccccccccccccccccccccccccccc\"}}"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo/branches?per_page=100&page=1"]
+expect_argv = ["api", "--hostname", "github.com", "repos/owner/repo/branches?per_page=100&page=1"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["[{\"name\":\"release\",\"protected\":false},{\"name\":\"main\",\"protected\":true}]"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo"]
+expect_argv = ["api", "--hostname", "github.com", "repos/owner/repo"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["{\"default_branch\":\"main\"}"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "The original human request", idempotency_key = "parent", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] } }
+save = { parent = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "source.bundle", data = "Zml4dHVyZSBleGFjdCBpbW11dGFibGUgY2hlY2twb2ludCBieXRlcw==" }
+save = { art = "/id", sha = "/sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Implemented source", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${art}", sha256 = "${sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "source.bundle", data = "Zml4dHVyZSBleGFjdCBpbW11dGFibGUgY2hlY2twb2ludCBieXRlcw==" }
+save = { art = "/id", sha = "/sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Trusted checks passed", data = { commands = [{ argv = ["@python", "check0.py"], returncode = 0 }, { argv = ["@python", "check1.py"], returncode = 0 }], git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${art}", sha256 = "${sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "{\"approved\":true,\"summary\":\"Exact source independently reviewed\"}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } }
+
+[[step]]
+path = "/api/v1/runs/${parent}/messages"
+body = { kind = "auto", text = "merge results", idempotency_key = "merge-pipeline" }
+save = { child = "/message/action/run_id" }
+expect = [{ pointer = "/message/action/kind", equals = "merge" }, { pointer = "/message/action/status", equals = "queued" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/workspace/base_commit", equals = "cccccccccccccccccccccccccccccccccccccccc" }, { pointer = "/job/workspace/integration/head", equals = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "source.bundle", data = "Zml4dHVyZSBleGFjdCBpbW11dGFibGUgY2hlY2twb2ludCBieXRlcw==" }
+save = { art = "/id", sha = "/sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Verified delta integrated onto current target", data = { git = { base_commit = "cccccccccccccccccccccccccccccccccccccccc", head = "dddddddddddddddddddddddddddddddddddddddd", bundle = { id = "${art}", sha256 = "${sha}", base_commit = "cccccccccccccccccccccccccccccccccccccccc", head = "dddddddddddddddddddddddddddddddddddddddd" } } } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "source.bundle", data = "Zml4dHVyZSBleGFjdCBpbW11dGFibGUgY2hlY2twb2ludCBieXRlcw==" }
+save = { art = "/id", sha = "/sha256", test_art = "/id", test_sha = "/sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Fresh trusted checks passed", data = { commands = [{ argv = ["@python", "check0.py"], returncode = 0 }, { argv = ["@python", "check1.py"], returncode = 0 }], git = { base_commit = "cccccccccccccccccccccccccccccccccccccccc", head = "dddddddddddddddddddddddddddddddddddddddd", bundle = { id = "${art}", sha256 = "${sha}", base_commit = "cccccccccccccccccccccccccccccccccccccccc", head = "dddddddddddddddddddddddddddddddddddddddd" } } } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }, { pointer = "/job/workspace/expected_commit", equals = "dddddddddddddddddddddddddddddddddddddddd" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "{\"approved\":true,\"summary\":\"Fresh target integration reviewed\"}", data = { git = { base_commit = "cccccccccccccccccccccccccccccccccccccccc", head = "dddddddddddddddddddddddddddddddddddddddd" } } } }
+
+[[step]]
+tick = true
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { mjob = "/job/id", mtoken = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "merge" }, { pointer = "/job/target_branch", equals = "release" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${mjob}", lease_token = "${mtoken}", result = { ok = false, error = "publication_pending", summary = "GitHub checks are pending", data = { git = { base_commit = "cccccccccccccccccccccccccccccccccccccccc", head = "dddddddddddddddddddddddddddddddddddddddd" }, commands = [{ argv = ["@adapter:github-merge"], returncode = 0 }], publication_pending = { pending = true, pr_number = 17, pr_url = "https://github.com/owner/repo/pull/17", head = "dddddddddddddddddddddddddddddddddddddddd", target_branch = "release", phase = "waiting_checks" }, failure = { category = "publication", reason = "checks_pending" } } } }
+
+
+[[step]]
+advance_clock = "10m"
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { mjob2 = "/job/id", mtoken2 = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "merge" }, { pointer = "/job/target_branch", equals = "release" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${mjob2}", lease_token = "${mtoken2}", result = { ok = false, error = "publication_pending", summary = "GitHub checks are pending", data = { git = { base_commit = "cccccccccccccccccccccccccccccccccccccccc", head = "dddddddddddddddddddddddddddddddddddddddd" }, commands = [{ argv = ["@adapter:github-merge"], returncode = 0 }], publication_pending = { pending = true, pr_number = 17, pr_url = "https://github.com/owner/repo/pull/17", head = "dddddddddddddddddddddddddddddddddddddddd", target_branch = "release", phase = "waiting_checks" }, failure = { category = "publication", reason = "checks_pending" } } } }
+
+
+[[step]]
+path = "/api/v1/runs/${parent}/messages"
+body = { text = "Where is the merge now?", kind = "question" }
+expect = [
+  { pointer = "/job/stage", equals = "answer" },
+  { pointer = "/job/prompt", contains = "\"child_status\": \"merging\", \"child_summary\": \"Waiting for GitHub checks on the existing PR\"" },
+  { pointer = "/job/prompt", contains = "\"publication_wait\": {\"status\": \"waiting\", \"job_id\": \"" },
+  { pointer = "/job/prompt", contains = "\"pr_number\": 17, \"not_before\": " },
+  { pointer = "/job/prompt", contains = "\"attempt\": 2, \"limit\": 90" },
+  { pointer = "/job/prompt", contains = "\"stage\": \"merge\", \"status\": \"queued\", \"machine\": \"worker\", \"attempt\": 2" },
+  { pointer = "/job/prompt", contains = "\"publication_pending\": {\"pending\": true, \"pr_number\": 17, \"pr_url\": \"https://github.com/owner/repo/pull/17\", \"head\": \"dddddddddddddddddddddddddddddddddddddddd\", \"target_branch\": \"release\", \"phase\": \"waiting_checks\"}" },
+  { pointer = "/job/prompt", contains = "\"publication_polling\": {\"polls\": 2}" },
+  { pointer = "/job/prompt", contains = "waiting_for_github_checks_after_prior_publication_attempt" },
+  { pointer = "/job/prompt", contains = "\"commands\": {\"count\": 2, \"exit_codes\": [0, 0]}" },
+  { pointer = "/job/prompt", contains = "\"controller_validated\": true, \"approved\": true" },
+  { pointer = "/job/prompt", not_contains = "lease_token" },
+  { pointer = "/job/prompt", not_contains = "@adapter:github-merge" },
+]
+
+[[step]]
+path = "/api/v1/runs/${child}/messages"
+body = { text = "Which pull request is the merge waiting on?", kind = "question" }
+expect = [
+  { pointer = "/job/stage", equals = "answer" },
+  { pointer = "/job/prompt", contains = "\"publication_wait\": {\"status\": \"waiting\", \"job_id\": \"" },
+  { pointer = "/job/prompt", contains = "\"pr_number\": 17, \"not_before\": " },
+  { pointer = "/job/prompt", contains = "\"commands\": {\"count\": 2, \"exit_codes\": [0, 0]}" },
+  { pointer = "/job/prompt", contains = "\"controller_validated\": true, \"approved\": true" },
+  { pointer = "/job/prompt", contains = "\"current_stage\": {\"id\": \"" },
+  { pointer = "/job/prompt", contains = "\"linked_actions\": []" },
+]
+
+[[step]]
+path = "/api/v1/runs/${parent}/messages"
+body = { text = "status", kind = "question" }
+expect = [
+  { pointer = "/job", exists = false },
+  { pointer = "/message/text", starts_with = "Merge follow-up: running for release." },
+  { pointer = "/message/text", contains = "Current linked stage: merge — queued" },
+  { pointer = "/message/text", contains = "Waiting for GitHub checks on PR #17 after merge attempt 2." },
+  { pointer = "/message/text", contains = "Verified Test: 2 trusted commands passed; exits 0,0." },
+  { pointer = "/message/text", contains = "Verified Review: approved for exact source dddddddddddddddddddddddddddddddddddddddd." },
+  { pointer = "/message/text", contains = "Linked source branch: release" },
+  { pointer = "/message/text", contains = "No confirmed merge receipt is recorded for this source yet." },
+  { pointer = "/message/text", contains = "Original source branch: main" },
+]

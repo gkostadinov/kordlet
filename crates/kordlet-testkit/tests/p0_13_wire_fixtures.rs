@@ -100,6 +100,13 @@ fn wire_fixtures_are_versioned_json_lines() {
             if !field("version").is_some_and(|v| v.contains(&dir_name)) {
                 problems.push(format!("{}: VERSION `version` must name `{dir_name}`", dir.display()));
             }
+            // The directory is named for the CLI whose help was probed; the shapes may come from another version.
+            if !field("shapes_from").is_some_and(|v| !v.trim().is_empty()) {
+                problems.push(format!(
+                    "{}: VERSION must say where the shapes come from with `shapes_from`",
+                    dir.display()
+                ));
+            }
             let listed: BTreeSet<String> = field("files")
                 .unwrap_or_default()
                 .split(", ")
@@ -166,6 +173,31 @@ fn every_wire_fixture_is_the_recorded_turn_of_a_scenario() {
     );
 }
 
+/// Every `session_id`, `thread_id` (or camel-case) value in a JSON document, with its key.
+fn identifier_values(value: &serde_json::Value, out: &mut Vec<(String, String)>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, item) in map {
+                let lower = key.to_ascii_lowercase();
+                if matches!(lower.as_str(), "session_id" | "sessionid" | "thread_id" | "threadid")
+                    && let Some(text) = item.as_str()
+                {
+                    out.push((key.clone(), text.to_string()));
+                }
+                identifier_values(item, out);
+            }
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|item| identifier_values(item, out)),
+        _ => {}
+    }
+}
+
+/// A session or thread id in a fixture is the placeholder the fake CLI fills in, or the id of a helper thread that
+/// the scenario invents; anything else could be a real id.
+fn is_placeholder_id(id: &str) -> bool {
+    id == "${session_id}" || id.starts_with("helper-")
+}
+
 #[test]
 fn fixtures_hold_no_home_paths_or_real_session_ids() {
     let mut problems = Vec::new();
@@ -176,12 +208,37 @@ fn fixtures_hold_no_home_paths_or_real_session_ids() {
                 problems.push(format!("{}: contains `{marker}`", file.display()));
             }
         }
-        // Session ids and working directories are placeholders the fake CLI fills in.
-        if text.contains("session_id\": \"") && !text.contains("${session_id}") {
-            problems.push(format!("{}: names a literal session id", file.display()));
+        for (number, line) in text.lines().enumerate() {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let mut ids = Vec::new();
+            identifier_values(&value, &mut ids);
+            for (key, id) in ids {
+                if !is_placeholder_id(&id) {
+                    problems.push(format!(
+                        "{}: line {} has a literal `{key}` (a fixture may hold only `${{session_id}}`)",
+                        file.display(),
+                        number + 1
+                    ));
+                }
+            }
         }
     }
     assert!(problems.is_empty(), "wire fixtures:\n{}", problems.join("\n"));
+}
+
+#[test]
+fn a_literal_id_beside_a_placeholder_is_still_caught() {
+    let mixed: serde_json::Value = serde_json::json!({
+        "session_id": "${session_id}",
+        "nested": [{"threadId": "019abc-def-0123"}, {"thread_id": "helper-thread"}],
+    });
+    let mut ids = Vec::new();
+    identifier_values(&mixed, &mut ids);
+    let literal: Vec<_> = ids.iter().filter(|(_, id)| !is_placeholder_id(id)).collect();
+    assert_eq!(literal.len(), 1, "{ids:?}");
+    assert_eq!(literal[0].0, "threadId");
 }
 
 #[test]
@@ -200,7 +257,11 @@ fn inventories_account_for_every_test_function_of_the_ported_files() {
             .unwrap_or_else(|e| panic!("tests/{file}.py: {e}"));
         let names: Vec<&str> = text
             .lines()
-            .filter_map(|l| l.trim_start().strip_prefix("def test"))
+            .filter_map(|l| {
+                let line = l.trim_start();
+                line.strip_prefix("async def test")
+                    .or_else(|| line.strip_prefix("def test"))
+            })
             .filter_map(|rest| rest.split('(').next())
             .collect();
         assert!(!names.is_empty(), "tests/{file}.py has no test functions");

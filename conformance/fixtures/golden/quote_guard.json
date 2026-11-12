@@ -1,0 +1,153 @@
+{
+ "consumer": "P2-10",
+ "covers": [
+  "tests/test_worker_private_history.py::test_quote_guard_threshold_allows_short_facts_but_rejects_exact_240_characters"
+ ],
+ "groups": [
+  {
+   "cases": [
+    {
+     "args": [
+      "A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A releva",
+      "[{\"text\": \"A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. \"}]"
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "239 characters of the source are allowed"
+    },
+    {
+     "args": [
+      "A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevan",
+      "[{\"text\": \"A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. \"}]"
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "240 characters of the source are refused"
+    },
+    {
+     "args": [
+      "Paraphrase prefix ce. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A rel",
+      "[{\"text\": \"A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. \"}]"
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "a paraphrase prefix before 240 exact characters is refused"
+    },
+    {
+     "args": [
+      "A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. ",
+      "[{\"text\": \"A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. \"}]"
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "a different paraphrase is allowed"
+    },
+    {
+     "args": [
+      "A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. Entry 0 states fact 0. Entry 1 states fact 7. Entry 2 states fact 14. Entry 3 states fact 21. Entry 4 states fact 28. Entry 5 states fact 35. Entry 6 states fact 42. Entry 7 states fact 49. Entry 8 states fact 56. Entry 9 states fact 63. EA different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. ",
+      "[{\"text\": \"Entry 0 states fact 0. Entry 1 states fact 7. Entry 2 states fact 14. Entry 3 states fact 21. Entry 4 states fact 28. Entry 5 states fact 35. Entry 6 states fact 42. Entry 7 states fact 49. Entry 8 states fact 56. Entry 9 states fact 63. Entry 10 states fact 70. Entry 11 states fact 77. Entry 12 states fact 84. Entry 13 states fact 91. Entry 14 states fact 98. Entry 15 states fact 105. Entry 16 states fact 112. Entry 17 states fact 119. Entry 18 states fact 126. Entry 19 states fact 133. Entry 20 states fact 140. Entry 21 states fact 147. Entry 22 states fact 154. Entry 23 states fact 161. Entry 24 states fact 168. Entry 25 states fact 175. Entry 26 states fact 182. Entry 27 states fact 189. Entry 28 states fact 196. Entry 29 states fact 203. Entry 30 states fact 210. Entry 31 states fact 217. Entry 32 states fact 224. Entry 33 states fact 231. Entry 34 states fact 238. Entry 35 states fact 245. Entry 36 states fact 252. Entry 37 states fact 259. Entry 38 states fact 266. Entry 39 states fact 273.\"}]"
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "a quote of 239 characters inside a longer summary is allowed"
+    },
+    {
+     "args": [
+      "A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. Entry 0 states fact 0. Entry 1 states fact 7. Entry 2 states fact 14. Entry 3 states fact 21. Entry 4 states fact 28. Entry 5 states fact 35. Entry 6 states fact 42. Entry 7 states fact 49. Entry 8 states fact 56. Entry 9 states fact 63. EnA different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. A different paraphrased description. ",
+      "[{\"text\": \"Entry 0 states fact 0. Entry 1 states fact 7. Entry 2 states fact 14. Entry 3 states fact 21. Entry 4 states fact 28. Entry 5 states fact 35. Entry 6 states fact 42. Entry 7 states fact 49. Entry 8 states fact 56. Entry 9 states fact 63. Entry 10 states fact 70. Entry 11 states fact 77. Entry 12 states fact 84. Entry 13 states fact 91. Entry 14 states fact 98. Entry 15 states fact 105. Entry 16 states fact 112. Entry 17 states fact 119. Entry 18 states fact 126. Entry 19 states fact 133. Entry 20 states fact 140. Entry 21 states fact 147. Entry 22 states fact 154. Entry 23 states fact 161. Entry 24 states fact 168. Entry 25 states fact 175. Entry 26 states fact 182. Entry 27 states fact 189. Entry 28 states fact 196. Entry 29 states fact 203. Entry 30 states fact 210. Entry 31 states fact 217. Entry 32 states fact 224. Entry 33 states fact 231. Entry 34 states fact 238. Entry 35 states fact 245. Entry 36 states fact 252. Entry 37 states fact 259. Entry 38 states fact 266. Entry 39 states fact 273.\"}]"
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "a quote of 240 characters inside a longer summary is refused"
+    },
+    {
+     "args": [
+      "short",
+      "[{\"text\": \"A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. \"}]"
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "a summary shorter than the window is never an echo"
+    },
+    {
+     "args": [
+      "",
+      "[{\"text\": \"A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. \"}]"
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "an empty summary is never an echo"
+    },
+    {
+     "args": [
+      "A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevan",
+      "{\"text\": \"A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. \"}"
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "the context is compared as raw text when it is not a list"
+    },
+    {
+     "args": [
+      "A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevan",
+      "A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. A relevant sentence. "
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "the context is compared as raw text when it is not JSON"
+    },
+    {
+     "args": [
+      "Entry 0 states fact 0. Entry 1 states fact 7. Entry 2 states fact 14. Entry 3 states fact 21. Entry 4 states fact 28. Entry 5 states fact 35. Entry 6 states fact 42. Entry 7 states fact 49. Entry 8 states fact 56. Entry 9 states fact 63. En",
+      "[{\"text\": \"unrelated\"}, {\"text\": \"Entry 0 states fact 0. Entry 1 states fact 7. Entry 2 states fact 14. Entry 3 states fact 21. Entry 4 states fact 28. Entry 5 states fact 35. Entry 6 states fact 42. Entry 7 states fact 49. Entry 8 states fact 56. Entry 9 states fact 63. Entry 10 states fact 70. Entry 11 states fact 77. Entry 12 states fact 84. Entry 13 states fact 91. Entry 14 states fact 98. Entry 15 states fact 105. Entry 16 states fact 112. Entry 17 states fact 119. Entry 18 states fact 126. Entry 19 states fact 133. Entry 20 states fact 140. Entry 21 states fact 147. Entry 22 states fact 154. Entry 23 states fact 161. Entry 24 states fact 168. Entry 25 states fact 175. Entry 26 states fact 182. Entry 27 states fact 189. Entry 28 states fact 196. Entry 29 states fact 203. Entry 30 states fact 210. Entry 31 states fact 217. Entry 32 states fact 224. Entry 33 states fact 231. Entry 34 states fact 238. Entry 35 states fact 245. Entry 36 states fact 252. Entry 37 states fact 259. Entry 38 states fact 266. Entry 39 states fact 273.\"}]"
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "each message text of the list is a source of its own"
+    },
+    {
+     "args": [
+      "Entry 0 states fact 0. Entry 1 states fact 7. Entry 2 states fact 14. Entry 3 states fact 21. Entry 4 states fact 28. Entry 5 states fact 35. Entry 6 states fact 42. Entry 7 states fact 49. Entry 8 states fact 56. Entry 9 states fact 63. En",
+      "[{\"role\": \"user\"}, {\"text\": 7}, \"x\", {\"text\": \"Entry 0 states fact 0. Entry 1 states fact 7. Entry 2 states fact 14. Entry 3 states fact 21. Entry 4 states fact 28. Entry 5 states fact 35. Entry 6 states fact 42. Entry 7 states fact 49. Entry 8 states fact 56. Entry 9 states fact 63. Entry 10 states fact 70. Entry 11 states fact 77. Entry 12 states fact 84. Entry 13 states fact 91. Entry 14 states fact 98. Entry 15 states fact 105. Entry 16 states fact 112. Entry 17 states fact 119. Entry 18 states fact 126. Entry 19 states fact 133. Entry 20 states fact 140. Entry 21 states fact 147. Entry 22 states fact 154. Entry 23 states fact 161. Entry 24 states fact 168. Entry 25 states fact 175. Entry 26 states fact 182. Entry 27 states fact 189. Entry 28 states fact 196. Entry 29 states fact 203. Entry 30 states fact 210. Entry 31 states fact 217. Entry 32 states fact 224. Entry 33 states fact 231. Entry 34 states fact 238. Entry 35 states fact 245. Entry 36 states fact 252. Entry 37 states fact 259. Entry 38 states fact 266. Entry 39 states fact 273.\"}]"
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "entries without a text field do not stop the scan"
+    },
+    {
+     "args": [
+      "Entry 0 states fact 0. Entry 1 states fact 7. Entry 2 states fact 14. Entry 3 states fact 21. Entry 4 states fact 28. Entry 5 states fact 35. Entry 6 states fact 42. Entry 7 states fact 49. Entry 8 states fact 56. Entry 9 states fact 63. En",
+      "[{\"text\": \"Entry 0 states fact 0. Entry 1 states fact 7. Entry 2 states fact 14. Entry 3 states fact 21. Entry 4 states fact 28. Entry 5 states fact 35. Entry 6 states fact 42. Entry 7 states fact 49. Entry 8 states fact 56. Entry 9 states fact 63. E\"}]"
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "a source shorter than the window never matches"
+    },
+    {
+     "args": [
+      "Entry 0 states fact 0. Entry 1 states fact 7. Entry 2 states fact 14. Entry 3 states fact 21. Entry 4 states fact 28. Entry 5 states fact 35. Entry 6 states fact 42. Entry 7 states fact 49. Entry 8 states fact 56. Entry 9 states fact 63. En",
+      "prefix Entry 0 states fact 0. Entry 1 states fact 7. Entry 2 states fact 14. Entry 3 states fact 21. Entry 4 states fact 28. Entry 5 states fact 35. Entry 6 states fact 42. Entry 7 states fact 49. Entry 8 states fact 56. Entry 9 states fact 63. Entry 10 states fact 70. Entry 11 states fact 77. Entry 12 states fact 84. Entry 13 states fact 91. Entry 14 states fact 98. Entry 15 states fact 105. Entry 16 states fact 112. Entry 17 states fact 119. Entry 18 states fact 126. Entry 19 states fact 133. Entry 20 states fact 140. Entry 21 states fact 147. Entry 22 states fact 154. Entry 23 states fact 161. Entry 24 states fact 168. Entry 25 states fact 175. Entry 26 states fact 182. Entry 27 states fact 189. Entry 28 states fact 196. Entry 29 states fact 203. Entry 30 states fact 210. Entry 31 states fact 217. Entry 32 states fact 224. Entry 33 states fact 231. Entry 34 states fact 238. Entry 35 states fact 245. Entry 36 states fact 252. Entry 37 states fact 259. Entry 38 states fact 266. Entry 39 states fact 273. suffix"
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "the raw context text is a source too"
+    }
+   ],
+   "function": "swarmhub.worker._archive_quote_echo"
+  }
+ ]
+}

@@ -15,8 +15,8 @@ history_worker_projects = { reader = ["demo"] }
 authorization = "Private question fixture"
 history_only = true
 allowed_harnesses = ["codex"]
-github_repo = "owner/orbit"
-history_directories = [{ machine = "node-a", path = "/approved/Orbit", subtree = false }]
+github_repo = "owner/demo"
+history_directories = [{ machine = "node-a", path = "/approved/Demo", subtree = false }]
 
 [[fixture.workers]]
 id = "reader"

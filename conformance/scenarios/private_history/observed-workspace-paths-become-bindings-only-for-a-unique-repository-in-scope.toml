@@ -16,8 +16,8 @@ history_worker_projects = { reader = ["demo"] }
 authorization = "Private question fixture"
 history_only = true
 allowed_harnesses = ["codex"]
-github_repo = "owner/orbit"
-history_directories = [{ machine = "node-a", path = "/approved/Orbit", subtree = false }]
+github_repo = "owner/demo"
+history_directories = [{ machine = "node-a", path = "/approved/Demo", subtree = false }]
 
 [[fixture.workers]]
 id = "reader"
@@ -38,13 +38,13 @@ body = { id = "reader", machine = "operational-machine", harnesses = ["codex"], 
 [[step]]
 path = "/api/v1/workers/reader/heartbeat"
 as = "worker:reader"
-body = { history_paths = [{ path = "/work/Orbit-clone", github_repo = "Owner/Orbit" }] }
+body = { history_paths = [{ path = "/work/Demo-clone", github_repo = "Owner/Demo" }] }
 
 [[step]]
 path = "/api/v1/workers/reader/history-grants"
 method = "GET"
 as = "worker:reader"
-expect = [{ pointer = "/bindings/*/path", equals = ["/approved/Orbit", "/work/Orbit-clone"] }]
+expect = [{ pointer = "/bindings/*/path", equals = ["/approved/Demo", "/work/Demo-clone"] }]
 
 [[step]]
 path = "/api/v1/workers/reader/heartbeat"
@@ -55,18 +55,18 @@ body = { history_paths = [{ path = "/work/Elsewhere", github_repo = "owner/elsew
 path = "/api/v1/workers/reader/history-grants"
 method = "GET"
 as = "worker:reader"
-expect = [{ pointer = "/bindings/*/path", equals = ["/approved/Orbit", "/work/Orbit-clone"] }]
+expect = [{ pointer = "/bindings/*/path", equals = ["/approved/Demo", "/work/Demo-clone"] }]
 
 [[step]]
 path = "/api/v1/workers/reader/heartbeat"
 as = "worker:reader"
-body = { history_paths = [{ path = "/work/Credentialed", github_repo = "https://secret@github.com/owner/orbit.git" }] }
+body = { history_paths = [{ path = "/work/Credentialed", github_repo = "https://secret@github.com/owner/demo.git" }] }
 status = 400
 
 [[step]]
 path = "/api/v1/workers/reader/heartbeat"
 as = "worker:reader"
-body = { history_paths = [{ path = "/work/Extra", github_repo = "owner/orbit", token = "x" }] }
+body = { history_paths = [{ path = "/work/Extra", github_repo = "owner/demo", token = "x" }] }
 status = 400
 
 [[step]]
@@ -78,7 +78,7 @@ status = 400
 [[step]]
 path = "/api/v1/workers/reader/heartbeat"
 as = "worker:reader"
-body = { history_paths = [{ path = "relative/path", github_repo = "owner/orbit" }] }
+body = { history_paths = [{ path = "relative/path", github_repo = "owner/demo" }] }
 status = 400
 
 [[step]]
@@ -95,10 +95,10 @@ body = { history_paths = [{ path = "/work/many-0", github_repo = "owner/elsewher
 [[step]]
 path = "/api/v1/workers/other/heartbeat"
 as = "worker:other"
-body = { history_paths = [{ path = "/work/Other-clone", github_repo = "owner/orbit" }] }
+body = { history_paths = [{ path = "/work/Other-clone", github_repo = "owner/demo" }] }
 
 [[step]]
 path = "/api/v1/workers/reader/history-grants"
 method = "GET"
 as = "worker:reader"
-expect = [{ pointer = "/bindings/*/path", equals = ["/approved/Orbit", "/work/Orbit-clone"] }]
+expect = [{ pointer = "/bindings/*/path", equals = ["/approved/Demo", "/work/Demo-clone"] }]

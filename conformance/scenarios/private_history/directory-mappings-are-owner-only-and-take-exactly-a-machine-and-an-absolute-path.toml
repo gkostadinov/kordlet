@@ -15,7 +15,7 @@ history_worker_projects = { reader = ["demo"] }
 authorization = "Private question fixture"
 history_only = true
 allowed_harnesses = ["codex"]
-github_repo = "owner/orbit"
+github_repo = "owner/demo"
 history_directories = []
 
 [[fixture.workers]]
@@ -37,15 +37,15 @@ expect = [{ pointer = "/bindings", equals = [] }]
 
 [[step]]
 path = "/api/v1/projects/demo/directories"
-body = { machine = "node-a", path = "/approved/Orbit" }
+body = { machine = "node-a", path = "/approved/Demo" }
 
 [[step]]
 path = "/api/v1/projects/demo/directories"
-body = { machine = "node-a", path = "/approved/Orbit" }
+body = { machine = "node-a", path = "/approved/Demo" }
 
 [[step]]
 path = "/api/v1/projects/demo/directories"
-body = { machine = "windows-pc", path = "C:\\Users\\Person\\Orbit\\build\\qa" }
+body = { machine = "windows-pc", path = "C:\\Users\\Person\\Demo\\build\\qa" }
 
 [[step]]
 path = "/api/v1/projects/demo/directories"
@@ -56,7 +56,7 @@ expect = [{ pointer = "/bindings", len = 2 }]
 path = "/api/v1/workers/reader/history-grants"
 method = "GET"
 as = "worker:reader"
-expect = [{ pointer = "/bindings/*/path", equals = ["/approved/Orbit", "C:\\Users\\Person\\Orbit\\build\\qa"] }]
+expect = [{ pointer = "/bindings/*/path", equals = ["/approved/Demo", "C:\\Users\\Person\\Demo\\build\\qa"] }]
 
 [[step]]
 path = "/api/v1/projects/demo/directories"
@@ -80,16 +80,16 @@ status = 400
 
 [[step]]
 path = "/api/v1/projects/demo/directories"
-body = { machine = "Studio PC", path = "/approved/Orbit" }
+body = { machine = "Studio PC", path = "/approved/Demo" }
 status = 400
 
 [[step]]
 path = "/api/v1/projects/demo/directories"
-body = { machine = "node-a", path = "/approved/Orbit", subtree = true }
+body = { machine = "node-a", path = "/approved/Demo", subtree = true }
 status = 400
 
 [[step]]
 path = "/api/v1/projects/demo/directories"
 as = "worker:reader"
-body = { machine = "node-a", path = "/approved/Orbit" }
+body = { machine = "node-a", path = "/approved/Demo" }
 status = 403

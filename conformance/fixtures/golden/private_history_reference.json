@@ -1,0 +1,781 @@
+{
+ "consumer": "P1-20",
+ "covers": [
+  "tests/test_private_history.py::test_reference_digest_is_canonical_but_every_binding_field_changes_it",
+  "tests/test_private_history.py::test_grants_require_project_machine_exact_path_or_explicit_boundary_subtree"
+ ],
+ "groups": [
+  {
+   "cases": [
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "value": "4d6de2baefdc74272330c58bea0162099cb1056ffefd15f2315efe18a5bc5dbb"
+     },
+     "name": "the reference"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "value": "4d6de2baefdc74272330c58bea0162099cb1056ffefd15f2315efe18a5bc5dbb"
+     },
+     "name": "the same reference with its keys in reverse order"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00Z"
+      }
+     ],
+     "expect": {
+      "value": "9133aea8551075ebe38d56d43898445675cf449120f568dce4f3d9e0dfd70fa3"
+     },
+     "name": "a Z suffix is a different text and so a different digest"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "value": "aaab8a4bb6df5a8a723c0f47eaf4315a76aa8ccf58fc85f82bad0035cb4c6cc7"
+     },
+     "name": "changing `session_key` changes the digest and stays valid"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-b",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "value": "d287a6cb4e2986693dd9304ff6fcc9235175512a2f1e7777d903205e69668b5f"
+     },
+     "name": "changing `machine` changes the digest and stays valid"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "claude",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "value": "be4608d9e036796a9f4887aac4a8e82f1ac27a7f48e7c8dccec3c8ce0123cbbb"
+     },
+     "name": "changing `provider` changes the digest and stays valid"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "other-session",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "value": "a048db8f9e8117dcfa3fe6d6db3b98114b5288d8f87235d491800089eec6ba44"
+     },
+     "name": "changing `source_session_id` changes the digest and stays valid"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Other",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "value": "6db7be1327a362c4193bb159c712c271b68f8a9dfb37c951d3d65b3c7bc77bb7"
+     },
+     "name": "changing `project_path` changes the digest and stays valid"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:01+00:00"
+      }
+     ],
+     "expect": {
+      "value": "229e2af9349f13ede1b217e103e2f29f4997dd27a40b3c87fd3d7438c3e1476b"
+     },
+     "name": "changing `updated_at` changes the digest and stays valid"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id"
+      }
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "invalid: a missing field"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "title": "not a binding field",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "invalid: an extra field"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "invalid: a session key that is not 64 hexadecimal digits"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "invalid: a short session key"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "other",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "invalid: a provider that is not supported"
+    },
+    {
+     "args": [
+      {
+       "machine": "Host-A",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "invalid: a machine name with a capital letter"
+    },
+    {
+     "args": [
+      {
+       "machine": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "invalid: a machine name of 65 characters"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "invalid: a source session id of 513 characters"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "s\nid",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "invalid: a source session id with a control character"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "invalid: an empty source session id"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "invalid: a relative project path"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00"
+      }
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "invalid: a timestamp without a zone"
+    },
+    {
+     "args": [
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "yesterday"
+      }
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "invalid: a timestamp that is not a date"
+    },
+    {
+     "args": [
+      [
+       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ]
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "invalid: a reference that is not an object"
+    }
+   ],
+   "function": "swarmhub.private_history.context_ref_digest"
+  },
+  {
+   "cases": [
+    {
+     "args": [
+      "host-a",
+      "/approved/Demo/../Demo//app/"
+     ],
+     "expect": {
+      "value": "/approved/Demo/app"
+     },
+     "name": "a POSIX path is normalised"
+    },
+    {
+     "args": [
+      "host-a",
+      "C:/CODE/Demo\\child"
+     ],
+     "expect": {
+      "value": "c:\\code\\demo\\child"
+     },
+     "name": "a Windows path is lower-cased and slashes are unified"
+    },
+    {
+     "args": [
+      "host-a",
+      "C:\\Code\\.\\Demo"
+     ],
+     "expect": {
+      "value": "c:\\code\\demo"
+     },
+     "name": "a Windows path with a dot segment"
+    },
+    {
+     "args": [
+      "host-a",
+      "C:Demo"
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "a path with a drive but no root is not Windows-absolute"
+    },
+    {
+     "args": [
+      "host-a",
+      "approved/Demo"
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "a relative path is refused"
+    },
+    {
+     "args": [
+      "host-a",
+      "/approved/\nDemo"
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "a path with a control character is refused"
+    },
+    {
+     "args": [
+      "host-a",
+      "/ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+     ],
+     "expect": {
+      "value": "/ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+     },
+     "name": "a path of 4096 characters"
+    },
+    {
+     "args": [
+      "host-a",
+      "/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "a path of 4097 characters is refused"
+    },
+    {
+     "args": [
+      "Host A",
+      "/approved/Demo"
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "a machine name that is not a node name is refused"
+    },
+    {
+     "args": [
+      "host-a",
+      null
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "a path that is not text is refused"
+    }
+   ],
+   "function": "swarmhub.private_history.project_path"
+  },
+  {
+   "cases": [
+    {
+     "args": [
+      [
+       {
+        "machine": "host-a",
+        "path": "/approved/Demo",
+        "project": "repo-one"
+       }
+      ],
+      "repo-one",
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "an exact binding allows its path"
+    },
+    {
+     "args": [
+      [
+       {
+        "machine": "host-a",
+        "path": "/approved/Demo",
+        "project": "repo-one"
+       }
+      ],
+      "repo-other",
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "another project is refused"
+    },
+    {
+     "args": [
+      [
+       {
+        "machine": "host-b",
+        "path": "/approved/Demo",
+        "project": "repo-one"
+       }
+      ],
+      "repo-one",
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "another machine is refused"
+    },
+    {
+     "args": [
+      [
+       {
+        "machine": "host-a",
+        "path": "/approved/Demo",
+        "project": "repo-one"
+       }
+      ],
+      "repo-one",
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo/.claude/worktrees/one",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "a child path needs a subtree binding"
+    },
+    {
+     "args": [
+      [
+       {
+        "machine": "host-a",
+        "path": "/approved/Demo",
+        "project": "repo-one",
+        "subtree": true
+       }
+      ],
+      "repo-one",
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo/.claude/worktrees/one",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "a subtree binding allows a child path"
+    },
+    {
+     "args": [
+      [
+       {
+        "machine": "host-a",
+        "path": "/approved/Demo",
+        "project": "repo-one",
+        "subtree": true
+       }
+      ],
+      "repo-one",
+      {
+       "machine": "host-a",
+       "project_path": "/approved/DemoOther",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "a subtree binding stops at the path boundary"
+    },
+    {
+     "args": [
+      [
+       {
+        "machine": "host-a",
+        "path": "/approved/Demo",
+        "project": "repo-one",
+        "subtree": "yes"
+       }
+      ],
+      "repo-one",
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo/.claude/worktrees/one",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "a subtree flag that is not a boolean is ignored"
+    },
+    {
+     "args": [
+      [
+       {
+        "machine": "host-w",
+        "path": "c:/code/demo",
+        "project": "repo-one",
+        "subtree": true
+       }
+      ],
+      "repo-one",
+      {
+       "machine": "host-w",
+       "project_path": "C:\\CODE\\Demo\\child",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "a Windows subtree binding matches without case or slash style"
+    },
+    {
+     "args": [
+      [
+       {
+        "machine": "host-w",
+        "path": "c:/code/demo-other",
+        "project": "repo-one",
+        "subtree": true
+       }
+      ],
+      "repo-one",
+      {
+       "machine": "host-w",
+       "project_path": "C:\\CODE\\Demo\\child",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "a Windows subtree binding stops at the path boundary"
+    },
+    {
+     "args": [
+      [
+       {
+        "machine": "host-a",
+        "path": "relative",
+        "project": "repo-one"
+       },
+       {
+        "machine": "host-a",
+        "path": "/approved/Demo",
+        "project": "repo-one"
+       }
+      ],
+      "repo-one",
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "a binding with an invalid path is skipped"
+    },
+    {
+     "args": [
+      {
+       "project": "repo-one"
+      },
+      "repo-one",
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "codex",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "bindings that are not a list allow nothing"
+    },
+    {
+     "args": [
+      [
+       {
+        "machine": "host-a",
+        "path": "/approved/Demo",
+        "project": "repo-one"
+       }
+      ],
+      "repo-one",
+      {
+       "machine": "host-a",
+       "project_path": "/approved/Demo",
+       "provider": "other",
+       "session_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "source_session_id": "source-session-id",
+       "updated_at": "2026-10-24T10:00:00+00:00"
+      }
+     ],
+     "expect": {
+      "raises": "HistoryError"
+     },
+     "name": "an invalid reference is refused before any binding is read"
+    }
+   ],
+   "function": "swarmhub.private_history.grant_allows"
+  }
+ ]
+}

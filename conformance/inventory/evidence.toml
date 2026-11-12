@@ -6,43 +6,43 @@ area = "evidence"
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_context_only_worker_uses_empty_ephemeral_directory_without_git_or_commands"
-dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: the step runs in an empty, ephemeral directory with no Git and no commands, and its result carries only the answer, the context digest and the context-only tool policy. The controller side is in area evidence."
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_local_opt_in_lease_scope_checksum_and_no_extra_context_are_mandatory"
-dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: a lease with another stage, no allowed worker, an expired deadline, a wrong checksum, a checkout, project commands or extra context is refused before any model call. The controller side is in area evidence."
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_cleaned_project_still_rejects_every_normal_execution_stage"
-dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: a worker whose project was removed still refuses every normal execution stage. The controller side is in area evidence."
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_directory_modification_rejects_answer_and_is_cleaned"
-dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: a model that writes into the empty directory is rejected as `readonly_modified` and the directory is removed. The controller side is in area evidence."
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_opt_in_advertises_only_harnesses_supporting_verified_isolation"
-dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: the registration lists only the harnesses whose isolation was verified. The controller side is in area evidence."
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_codex_context_command_ignores_inherited_configuration_and_disables_execution_integrations"
-dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check, with the provider script's `expect_argv`: the Codex arguments ignore inherited configuration, disable every execution integration, use a read-only sandbox, no MCP servers and no web search, and read the prompt from standard input. The controller side is in area evidence."
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_claude_context_command_preserves_auth_but_disables_tools_and_customizations"
-dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check, with `expect_argv` and `forbid_argv`: the Claude arguments disable tools, MCP, Chrome, slash commands and session persistence, keep authentication, use plan mode and never name a bypass or danger flag. The controller side is in area evidence."
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_missing_cli_controls_or_extra_args_fail_closed_without_model"
-dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: a CLI whose help lacks the controls, or an enrollment with extra arguments, is never offered context-only work and no model is called (the negative case is only meaningful beside a positive one). The controller side is in area evidence."
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_unexpected_codex_tool_event_is_rejected_and_cancellation_requested"
-dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: a Codex tool event in a context-only turn fails the step with an isolation failure and cancels the process. The controller side is in area evidence."
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_claude_nonempty_tool_inventory_is_rejected"
-dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: a Claude init event that lists a tool fails the step. The controller side is in area evidence."
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_unenrolled_historical_source_can_only_lease_hashed_context_answer"
@@ -70,27 +70,27 @@ scenarios = ["a-disabled-node-is-not-offered-an-answer-until-it-is-enabled", "a-
 
 [[test]]
 test = "tests/test_context_capability.py::test_false_withholds_capability_before_binary_or_help_probe"
-dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: `context_only_enabled = false` withholds the capability, against a positive control that the default advertises it. That no binary or help probe runs first is a unit assertion for the Rust worker (P2-10)."
 
 [[test]]
 test = "tests/test_context_capability.py::test_invalid_flag_values_fail_closed_without_probing"
-dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: any value other than the boolean true fails closed, again against a positive control."
 
 [[test]]
 test = "tests/test_context_capability.py::test_default_and_true_still_require_existing_isolation_probe"
-dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: the default and `true` still need the isolation probe to pass: a CLI whose help lists everything advertises, one that lacks a flag does not."
 
 [[test]]
 test = "tests/test_context_capability.py::test_opt_out_does_not_change_other_harness_capability"
-dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: opting out of one harness leaves the other's capability in the registration."
 
 [[test]]
 test = "tests/test_context_capability.py::test_normal_coding_stages_keep_identical_commands"
-dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check, with `expect_argv` on a plan, an implementation and a review turn: the opt-out changes none of their commands."
 
 [[test]]
 test = "tests/test_context_capability.py::test_disabled_context_command_is_rejected_without_relaxing_isolation"
-dropped = "Needs fake provider CLIs whose --help lists the context-only isolation flags (and, for Codex, `features list`); without them the worker never advertises context-only answers. The controller side is in area evidence."
+dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: a disabled context-only command is refused rather than run with weaker isolation."
 
 [[test]]
 test = "tests/test_review_evidence.py::test_new_receipts_survive_old_verbose_results_and_metadata_is_canonical"
@@ -102,27 +102,27 @@ scenarios = ["recorded-review-artifacts-reach-the-reviewer-for-the-exact-tested-
 
 [[test]]
 test = "tests/test_review_evidence.py::test_cross_run_project_job_suffix_and_tampering_fail_closed"
-dropped = "The controller cannot be made to serve a tampered or foreign artifact through its API; the verification is worker-side."
+dropped = "The controller cannot be made to serve a tampered or foreign artifact through its API, so the verification is worker-side. HAND-OFF P2-07: its Tests list names this file."
 
 [[test]]
 test = "tests/test_review_evidence.py::test_repeated_named_evidence_uses_the_newer_committed_test_capture"
-dropped = "Needs two captures of one name from an implementation and a test step; the worker-side choice has no surface beyond the reviewer's prompt."
+dropped = "Needs two captures of one name from an implementation and a test step, and the worker-side choice has no surface beyond the reviewer's prompt. HAND-OFF P2-07: its Tests list names this file."
 
 [[test]]
 test = "tests/test_review_evidence.py::test_json_is_bounded_validated_and_no_old_or_failed_inputs_are_fetched"
-dropped = "Worker-side validation of downloaded bytes; the controller serves what was uploaded."
+dropped = "Worker-side validation of downloaded bytes; the controller serves what was uploaded. HAND-OFF P2-07: its Tests list names this file."
 
 [[test]]
 test = "tests/test_review_evidence.py::test_output_directory_symlink_rejected"
-dropped = "Worker-side filesystem check with no controller surface."
+dropped = "Worker-side filesystem check with no controller surface. HAND-OFF P2-07: its Tests list names this file."
 
 [[test]]
 test = "tests/test_review_evidence.py::test_only_temporary_fetch_errors_are_transport_failures"
-dropped = "Needs the controller to fail an artifact download; only a double of the transport can."
+dropped = "Needs the controller to fail an artifact download, which only a double of the transport can. HAND-OFF P2-07: its Tests list names this file."
 
 [[test]]
 test = "tests/test_review_evidence.py::test_invalid_success_response_never_becomes_transport_retry"
-dropped = "Needs the controller to answer an artifact download with an invalid body; only a double can."
+dropped = "Needs the controller to answer an artifact download with an invalid body, which only a double can. HAND-OFF P2-07: its Tests list names this file."
 
 [[test]]
 test = "tests/test_review_evidence_flow.py::test_download_transport_failure_never_invokes_reviewer_or_queues_code_repair"
@@ -134,11 +134,11 @@ scenarios = ["unavailable-review-evidence-blocks-the-task-without-a-code-repair"
 
 [[test]]
 test = "tests/test_question_evidence.py::test_pending_linked_merge_and_source_destination_are_in_readonly_question_prompt"
-scenarios = ["a-question-prompt-carries-bounded-controller-facts-and-no-private-fields"]
+scenarios = ["a-question-prompt-carries-bounded-controller-facts-and-no-private-fields", "a-running-linked-merge-is-reported-with-its-branches-and-current-stage"]
 
 [[test]]
 test = "tests/test_question_evidence.py::test_actual_child_merge_proof_is_refreshed_before_questions_and_fast_summary"
-dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+scenarios = ["a-merged-linked-merge-is-proven-by-its-receipt-before-a-question-and-a-summary"]
 
 [[test]]
 test = "tests/test_question_evidence.py::test_details_omit_old_plan_dumps_and_show_current_checks_with_historical_counts"
@@ -146,51 +146,51 @@ scenarios = ["status-and-details-questions-are-answered-from-recorded-receipts"]
 
 [[test]]
 test = "tests/test_question_evidence.py::test_fact_whitelist_excludes_private_context_headers_and_unknown_metadata"
-scenarios = ["a-question-prompt-carries-bounded-controller-facts-and-no-private-fields"]
+scenarios = ["a-question-prompt-carries-bounded-controller-facts-and-no-private-fields", "a-blocked-merge-failure-reaches-the-question-bounded-and-without-private-fields", "a-ci-repair-in-progress-is-reported-first-without-the-failure-diagnostics"]
 
 [[test]]
 test = "tests/test_question_evidence.py::test_requeued_publication_has_attempts_pinned_pr_and_validated_checks"
-dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+scenarios = ["a-requeued-publication-reports-its-pull-request-attempt-and-verified-checks"]
 
 [[test]]
 test = "tests/test_question_evidence.py::test_unvalidated_or_failed_checks_do_not_gain_approved_claims"
-dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+scenarios = ["a-review-that-did-not-approve-never-becomes-an-approved-claim", "a-failed-test-never-becomes-a-validated-claim-with-commands"]
 
 [[test]]
 test = "tests/test_question_evidence.py::test_latest_blocked_destination_failure_is_bounded_and_available"
-dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+scenarios = ["a-blocked-merge-failure-reaches-the-question-bounded-and-without-private-fields"]
 
 [[test]]
 test = "tests/test_question_evidence.py::test_duplicate_links_compact_metadata_without_private_fields_or_unbounded_facts"
-dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+dropped = "HAND-OFF P1-09: Rust test of evidence_q::run_facts and status_text. Twenty duplicate action messages for one child, and private fields inside a stored publication wait, pending receipt and polling record, can only be written into the store; every HTTP request that starts a follow-up creates a child of its own. The whole facts record is bounded to 8,000 characters, with its idea and summary halved first."
 
 [[test]]
 test = "tests/test_question_evidence.py::test_ci_progress_is_first_bounded_and_does_not_repeat_old_helper_failures"
-dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+scenarios = ["a-ci-repair-in-progress-is-reported-first-without-the-failure-diagnostics"]
 
 [[test]]
 test = "tests/test_question_evidence.py::test_ci_fields_reject_invalid_types_and_redact_the_allowed_summary"
-dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+dropped = "HAND-OFF P1-09: Rust test of evidence_q::run_facts and status_text. It passes a run whose `ci_recovery` holds a boolean attempt, an infinite limit, a string flag, a secret in the summary and an invented status, none of which the controller can write, so no HTTP step reaches it. Scenario `a-ci-repair-in-progress-is-reported-first-without-the-failure-diagnostics` covers the well-formed record."
 
 [[test]]
 test = "tests/test_question_evidence.py::test_many_linked_ci_descriptions_remain_inside_the_fact_budget"
-dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+scenarios = ["only-the-latest-four-linked-actions-are-carried-and-the-others-are-counted"]
 
 [[test]]
 test = "tests/test_question_evidence.py::test_exact_child_publication_is_separate_from_immutable_original_checks"
-dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+scenarios = ["a-published-ci-repair-is-reported-separately-from-the-original-checks"]
 
 [[test]]
 test = "tests/test_question_evidence.py::test_delegated_id_or_claimed_publication_without_private_lineage_never_claims_success"
-dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+dropped = "HAND-OFF P1-09: Rust test of evidence_q::run_facts and status_text. It rewrites the controller's private `ci_recovery:<run>` record to name another run, which no HTTP step can do; the delegation is then reported as unverified and no published source is claimed."
 
 [[test]]
 test = "tests/test_question_evidence.py::test_later_project_check_changes_do_not_erase_a_confirmed_historical_publication"
-dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+dropped = "HAND-OFF P1-09: Rust test of evidence_q::run_facts and status_text. It changes the project's configured test commands after the publication; a scenario's project configuration is fixed for its run. A completed publication keeps its receipts as a completed controller receipt."
 
 [[test]]
 test = "tests/test_question_evidence.py::test_tampered_child_evidence_fails_closed_and_private_fields_do_not_enter_questions"
-dropped = "Needs a linked merge, publication wait or CI repair in progress; converted with the publication and ci areas, which have the fake forge."
+dropped = "HAND-OFF P1-09: Rust test of evidence_q::run_facts and status_text. It rewrites stored job results and run fields and passes an altered run to the fact builder; no HTTP step can do either. Altered receipts must make the delegation unverified, drop the publication and keep private fields and overlong text out of the facts."
 
 [[test]]
 test = "tests/test_answer_retry.py::test_retry_keeps_question_reply_identity_and_completed_summary"
@@ -198,7 +198,7 @@ scenarios = ["a-failed-context-answer-is-retried-as-the-same-step-and-reply"]
 
 [[test]]
 test = "tests/test_answer_retry.py::test_retry_refreshes_same_source_with_approved_directory_only"
-dropped = "The private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. The controller side of the feature is in area private_history."
+dropped = "HAND-OFF P1-09 (answers) and P1-20 (reader): the private archive reader's address is fixed in v1 (a loopback port that a local reader may own), so no scenario can stand a fake reader in. A retry must refresh the same bound source, from the approved directory only; the Rust reader address is configurable, so the test runs against a fake reader. The controller side of the feature is in area private_history. See FOLLOW_UPS.md."
 
 [[test]]
 test = "tests/test_answer_retry.py::test_retried_question_receipt_survives_restart_and_conflicting_key_rejected"
