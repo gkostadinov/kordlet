@@ -90,6 +90,13 @@ pub fn try_retry_step(
 }
 
 /// `_retry` on a run and a step that are being changed.
+///
+/// Known parity gaps, pending seams outside this package: v1 `_retry` also calls `settle_transcript(job)`
+/// (`live.py:147`, which marks the previous attempt's unfinished tool calls as stopped) and, for
+/// `kind == "session_history"` runs, `session_history.refresh_question_reference(run, job)`
+/// (`session_history.py:360`). Neither has an `Outbound`, a command or a pure seam in the base, so this port
+/// does not perform them yet; the integration adds a transcript-settle outbound and a P1-10
+/// `session_history::refresh_question_reference` call here.
 pub fn retry_rows(
     ctx: &mut Ctx<'_>,
     out: &mut Vec<NewEvent>,
@@ -720,6 +727,10 @@ fn checkpoint_json(test_job_id: &Value, base: &Value, head: &Value, source: &Val
 
 /// Whether an artifact's metadata is the stored, checksum-verified test bundle of the checkpoint. v1 also re-hashes
 /// the file; here the bytes are in the content-addressed store under their hash, checked when they were stored.
+///
+/// Trust boundary: this pure check cannot read the file, so it trusts the artifact metadata's `size` and `sha256`
+/// as recorded at upload. Re-hashing the stored bytes (v1 `controller.py:2279-2295`) belongs to the artifact
+/// store's read path, which serves a bundle only under its verified hash.
 fn bundle_verified(view: &dyn View, run: &Row, checkpoint: &Map<String, Value>, bundle: &Value) -> bool {
     let Some(id) = bundle
         .get("id")
@@ -1639,13 +1650,21 @@ mod tests {
 
     /// A run whose test failed after a successful implementation, ready for an owner repair.
     fn failed_test(world: &mut World) -> (String, String, String) {
+        failed_test_with(world, "Add CSV export", "Tests failed: 2 errors")
+    }
+
+    /// [`failed_test`] with a chosen request and failure evidence.
+    fn failed_test_with(world: &mut World, idea: &str, evidence: &str) -> (String, String, String) {
         world.project_mut().insert("max_repairs".into(), json!(0));
-        let run_id = world.submit(json!({})).unwrap()["id"].as_str().unwrap().to_string();
+        let run_id = world.submit(json!({"idea": idea})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         world.plan(&run_id, one_task());
         let code = world.step_of(&run_id, "implement");
         world.finish(code.id(), json!({"ok": true, "summary": "done"}));
         let test = world.step_of(&run_id, "test");
-        world.finish(test.id(), json!({"ok": false, "summary": "Tests failed: 2 errors"}));
+        world.finish(test.id(), json!({"ok": false, "summary": evidence}));
         assert_eq!(world.run(&run_id).status(), Some(RunStatus::Failed));
         (run_id, code.id().to_string(), test.id().to_string())
     }
@@ -1878,6 +1897,162 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .ends_with("Failed review evidence:\nMissing edge case [P1]")
+        );
+    }
+
+    /// An owner repair of a failed test with this request, instructions and evidence: the new prompt, or the
+    /// refusal.
+    fn owner_repair_prompt(idea: &str, instructions: &str, evidence: &str) -> Result<String, Rejection> {
+        let mut world = World::new();
+        let (run_id, _, test_id) = failed_test_with(&mut world, idea, evidence);
+        let body = obj(json!({"job_id": test_id, "idempotency_key": "r1", "instructions": instructions}));
+        let decision = world.decide(Command::Operator(Cmd::Repair { run_id, body }))?;
+        let repair = world.view.step(reply(&decision)["job_id"].as_str().unwrap()).unwrap();
+        Ok(repair.prompt.as_deref().unwrap().to_string())
+    }
+
+    #[test]
+    fn the_owner_repair_prompt_clips_evidence_and_keeps_a_five_hundred_character_floor() {
+        // Short request: the evidence is clipped to 8,000 characters.
+        let prompt = owner_repair_prompt("Add CSV export", "Fix it", &"E".repeat(8_001)).unwrap();
+        assert!(prompt.ends_with(&format!("evidence:\n{}", "E".repeat(OWNER_REPAIR_EVIDENCE_LIMIT))));
+        let prefix = py::len(&prompt) - OWNER_REPAIR_EVIDENCE_LIMIT;
+        // Grow the request and instructions until exactly 500 characters of budget remain.
+        let grow = OWNER_REPAIR_PROMPT_BUDGET - 500 - prefix;
+        let idea_extra = grow.min(18_000);
+        let idea = format!("Add CSV export{}", "I".repeat(idea_extra));
+        let instructions = format!("Fix it{}", "x".repeat(grow - idea_extra));
+        let evidence = "E".repeat(8_001);
+        let prompt = owner_repair_prompt(&idea, &instructions, &evidence).unwrap();
+        assert_eq!(py::len(&prompt), OWNER_REPAIR_PROMPT_BUDGET);
+        assert!(prompt.ends_with(&format!("evidence:\n{}", "E".repeat(500))));
+        // One character more leaves 499 and is refused.
+        assert_eq!(
+            owner_repair_prompt(&idea, &format!("{instructions}x"), &evidence),
+            Err(bad(
+                "Original request and repair instructions are too long together; shorten repair instructions"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_retried_attempt_keeps_four_thousand_characters_of_its_summary() {
+        let mut world = World::new();
+        let run_id = world.submit(json!({})).unwrap()["id"].as_str().unwrap().to_string();
+        world.plan(&run_id, one_task());
+        let code = world.step_of(&run_id, "implement");
+        world.finish(code.id(), json!({"ok": false, "summary": "S".repeat(4_001)}));
+        let body = obj(json!({"job_id": code.id(), "idempotency_key": "retry-1"}));
+        world.decide(Command::Operator(Cmd::Retry { run_id, body })).unwrap();
+        let history = world
+            .view
+            .step(code.id())
+            .unwrap()
+            .attempt_history
+            .get()
+            .cloned()
+            .unwrap();
+        assert_eq!(history[0]["summary"], json!("S".repeat(4_000)));
+    }
+
+    /// Links the run to a lane card as v1's board would: the run in lane mode with the card's id and assignee, and
+    /// the card in `lane` pointing at the run.
+    fn link_lane_card(world: &mut World, run_id: &str, lane: &str, card: Value) {
+        let mut doc = json!({"id": "card-1", "project": "demo", "title": "Feature", "lane": lane,
+            "status": "failed", "run_id": run_id, "revision": 0, "autopilot": true});
+        if let (Some(d), Some(extra)) = (doc.as_object_mut(), card.as_object()) {
+            d.extend(extra.clone());
+        }
+        world.view.put(&Card::from_v1(&doc).unwrap());
+        let mut run = world.run(run_id).to_v1();
+        let map = run.as_object_mut().unwrap();
+        map.insert("execution_mode".into(), json!("lane"));
+        map.insert("card_id".into(), json!("card-1"));
+        map.insert("autopilot".into(), json!(true));
+        map.insert("assignee".into(), doc["assignee"].clone());
+        map.insert("requested_lane".into(), json!("review"));
+        world.view.put(&Run::from_v1(&run).unwrap());
+    }
+
+    fn card_v1(world: &World) -> Value {
+        world.view.card("card-1").unwrap().to_v1()
+    }
+
+    // v1 `test_retry.py::test_lane_retry_restores_current_stage_without_creating_a_new_run`.
+    #[test]
+    fn a_lane_retry_restores_the_current_stage_without_a_new_run() {
+        let mut world = World::new();
+        world.project_mut().insert("max_attempts".into(), json!(1));
+        let run_id = world.submit(json!({})).unwrap()["id"].as_str().unwrap().to_string();
+        let planner = world.step_of(&run_id, "plan");
+        world.finish(planner.id(), json!({"ok": false, "summary": "Startup failed"}));
+        assert_eq!(world.run(&run_id).status(), Some(RunStatus::Failed));
+        link_lane_card(&mut world, &run_id, "plan", json!({}));
+        let body = obj(json!({"job_id": planner.id(), "idempotency_key": "manual"}));
+        let decision = world
+            .decide(Command::Operator(Cmd::Retry {
+                run_id: run_id.clone(),
+                body,
+            }))
+            .unwrap();
+        assert_eq!(reply(&decision)["status"], json!("planning"));
+        let card = card_v1(&world);
+        assert_eq!(card["run_id"], json!(run_id));
+        assert_eq!(card["lane"], json!("plan"));
+        assert_eq!(card["requested_lane"], json!("plan"));
+        let run = world.run(&run_id).to_v1();
+        assert_eq!(run["status"], json!("planning"));
+        assert_eq!(run["requested_lane"], json!("plan"));
+        assert_eq!(world.steps(&run_id).iter().filter(|s| s.stage() == "plan").count(), 1);
+    }
+
+    // v1 `test_operator_repair.py::test_failed_test_repair_and_current_card_assignment_are_honored`.
+    #[test]
+    fn a_lane_repair_honours_the_cards_explicit_assignment() {
+        let mut world = World::new();
+        let (run_id, _, test_id) = failed_test(&mut world);
+        world.project_mut().insert("repair_harness".into(), json!("codex"));
+        link_lane_card(
+            &mut world,
+            &run_id,
+            "test",
+            json!({"assignment_explicit": true, "assignee": {"harness": "claude", "worker_id": "worker"}}),
+        );
+        let body = obj(json!({"job_id": test_id, "idempotency_key": "repair"}));
+        let decision = world
+            .decide(Command::Operator(Cmd::Repair {
+                run_id: run_id.clone(),
+                body,
+            }))
+            .unwrap();
+        let repair = world
+            .view
+            .step(reply(&decision)["job_id"].as_str().unwrap())
+            .unwrap()
+            .to_v1();
+        assert_eq!(repair["harness"], json!("claude"));
+        assert_eq!(repair["requirements"]["worker_id"], json!("worker"));
+        let card = card_v1(&world);
+        assert_eq!(
+            (&card["run_id"], &card["lane"], &card["autopilot"]),
+            (&json!(run_id), &json!("implement"), &json!(true))
+        );
+        let run = world.run(&run_id).to_v1();
+        assert_eq!(run["status"], json!("implementing"));
+        assert_eq!(run["requested_lane"], json!("implement"));
+        // A card linked to another run refuses the repair.
+        let mut world = World::new();
+        let (run_id, _, test_id) = failed_test(&mut world);
+        link_lane_card(&mut world, &run_id, "test", json!({}));
+        let mut card = card_v1(&world);
+        card["run_id"] = json!("run-other");
+        world.view.put(&Card::from_v1(&card).unwrap());
+        let body = obj(json!({"job_id": test_id, "idempotency_key": "repair"}));
+        assert_eq!(
+            world
+                .decide(Command::Operator(Cmd::Repair { run_id, body }))
+                .map(|_| ()),
+            Err(conflict("Repair requires the card's current linked workflow"))
         );
     }
 

@@ -190,12 +190,16 @@ pub fn try_on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<N
         let text = format!("Could not answer: {summary}");
         return Ok(crate::answers::answer_message(ctx, run, step, &text, "failed", "agent"));
     }
-    let max_repairs = pipeline::py_int(
-        project.get("max_repairs").unwrap_or(&json!(DEFAULT_MAX_REPAIRS)),
-        "max_repairs",
-    )?;
     let cycle = int_or(&run_row.cur, "cycle", 0);
-    if matches!(stage.as_str(), "test" | "review") && cycle < REPAIR_CYCLE_CEILING.min(max_repairs.max(0)) {
+    // v1's `and` short-circuits: `max_repairs` is parsed only for a test or review failure.
+    let repairable = matches!(stage.as_str(), "test" | "review") && {
+        let max_repairs = pipeline::py_int(
+            project.get("max_repairs").unwrap_or(&json!(DEFAULT_MAX_REPAIRS)),
+            "max_repairs",
+        )?;
+        cycle < REPAIR_CYCLE_CEILING.min(max_repairs.max(0))
+    };
+    if repairable {
         repair(ctx, &mut out, &mut run_row, &project, &stage, cycle, &summary)?;
     } else if matches!(stage.as_str(), "plan" | "implement") && attempts_left {
         retry_rows(ctx, &mut out, &mut run_row, &mut job, "worker_failure", false)?;
@@ -493,6 +497,36 @@ mod tests {
         world.apply(&events);
         assert_eq!(world.run("run-1").summary.as_deref(), Some("Test failed: 2 failures"));
         assert_eq!(world.run("run-1").status(), Some(RunStatus::Failed));
+    }
+
+    #[test]
+    fn max_repairs_is_read_only_for_a_test_or_review_failure() {
+        let mut world = World::new();
+        world.project_mut().insert("max_repairs".into(), json!("many"));
+        let run = Run::from_v1(&json!({"id": "run-1", "project": "demo", "status": "running", "cycle": 0})).unwrap();
+        world.view.put(&run);
+        let code = Step::from_v1(
+            &json!({"id": "job-1", "run_id": "run-1", "stage": "implement", "status": "failed",
+            "attempt": 1, "max_attempts": 1, "result": {"ok": false, "summary": "boom"}}),
+        )
+        .unwrap();
+        world.view.put(&code);
+        // An implement failure never parses `max_repairs`, as v1's `and` short-circuits.
+        let events = try_on_failure(&mut world.ctx(), &run, &code).unwrap();
+        world.apply(&events);
+        assert_eq!(world.run("run-1").summary.as_deref(), Some("Implement failed: boom"));
+        let run = Run::from_v1(&json!({"id": "run-2", "project": "demo", "status": "testing", "cycle": 0})).unwrap();
+        world.view.put(&run);
+        let test = Step::from_v1(
+            &json!({"id": "job-2", "run_id": "run-2", "stage": "test", "status": "failed",
+            "attempt": 1, "result": {"ok": false, "summary": "2 failures"}}),
+        )
+        .unwrap();
+        world.view.put(&test);
+        assert_eq!(
+            try_on_failure(&mut world.ctx(), &run, &test),
+            Err(Rejection::BadRequest("Invalid project max_repairs".into()))
+        );
     }
 
     #[test]

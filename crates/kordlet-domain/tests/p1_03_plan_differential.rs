@@ -3,7 +3,7 @@
 
 mod plan {
     use kordlet_domain::Rejection;
-    use kordlet_domain::plan::{single_step, structured, validate_plan};
+    use kordlet_domain::plan::{structured, try_single_step, validate_plan};
     use kordlet_testkit::pyfunc::differential;
     use proptest::prelude::*;
     use serde_json::{Map, Value, json};
@@ -52,6 +52,14 @@ mod plan {
             "prose {not json} more",
             "null",
             "3",
+            // Non-ASCII text, escapes and nesting (the serde_json limits on NaN, depth and huge integers are a
+            // documented divergence of `plan::structured` and are not generated).
+            "日本語のプラン",
+            "{\"summary\": \"caf\\u00e9 \\\"q\\\" \\n\", \"tasks\": []}",
+            "{\"approved\": true, \"summary\": \"ü ✓\"}",
+            "{\"a\": {\"b\": {\"c\": [[{\"d\": [1, 2.5, -3e2]}]]}}}",
+            "\\",
+            "\"",
         ])
     }
 
@@ -225,7 +233,7 @@ mod plan {
             (valid_plan(), project).prop_map(|(plan, project)| json!({"args": [plan, project], "kwargs": {}}));
         differential("controller.single_step", strategy, |request| {
             let plan = request["args"][0].as_object().cloned().unwrap_or_default();
-            decision(single_step(plan, &request["args"][1]).map(Value::Object))
+            decision(try_single_step(plan, &request["args"][1]).map(Value::Object))
         });
     }
 }

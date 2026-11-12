@@ -36,6 +36,11 @@ fn bad(message: &str) -> Rejection {
 ///
 /// A `summary` that is not text is v1's `AttributeError` on `.strip()`; it is refused here with
 /// [`py::NOT_TEXT`], which callers treat like any other invalid result.
+///
+/// Known divergence from v1's `json.loads`: parsing goes through serde_json, which rejects the `NaN`, `Infinity`
+/// and out-of-range (`1e400`) literals Python accepts, refuses nesting deeper than 128 levels (Python allows
+/// about 990), and turns integers beyond 64 bits into floats. Such an answer falls to "Expected a JSON object
+/// from the agent" here where v1 would accept it. No well-formed plan or review verdict uses these forms.
 pub fn structured(result: &Map<String, Value>) -> Result<Map<String, Value>, Rejection> {
     if let Some(Value::Object(data)) = result.get("data")
         && (data.contains_key("tasks") || data.contains_key("approved"))
@@ -223,9 +228,20 @@ pub fn allowed_harnesses(project: &Value) -> Vec<String> {
     }
 }
 
+/// v1 `single_step` (`controller.py:132-154`) with the shape P1-01 fixed: the folded plan, or the plan unchanged
+/// when it does not validate (as [`crate::pipeline::advance`] returns no events on error). Callers that must
+/// surface the refusal use [`try_single_step`].
+pub fn single_step(plan: Map<String, Value>, project: &Value) -> Map<String, Value> {
+    match try_single_step(plan.clone(), project) {
+        Ok(folded) => folded,
+        Err(_) => plan,
+    }
+}
+
 /// v1 `single_step` (`controller.py:132-154`): one task that implements the whole plan, unless the plan has one
-/// task, the project has `parallel_steps: true`, or the tasks need different machines.
-pub fn single_step(plan: Map<String, Value>, project: &Value) -> Result<Map<String, Value>, Rejection> {
+/// task, the project has `parallel_steps: true`, or the tasks need different machines. A plan that fails
+/// `validate_plan` is refused with v1's `ValueError` text.
+pub fn try_single_step(plan: Map<String, Value>, project: &Value) -> Result<Map<String, Value>, Rejection> {
     let tasks = validate_plan(&plan, &allowed_harnesses(project))?;
     let requirement_shapes: Vec<String> = {
         let mut shapes: Vec<String> = tasks
@@ -515,6 +531,8 @@ pub mod py {
 
     /// `json.dumps(value)` with Python's default separators `", "` and `": "` and `ensure_ascii=True`. Keys are
     /// written in the map's (sorted) order, which is `sort_keys=True`; `sort_keys` only documents the call site.
+    /// This holds only while no workspace crate enables serde_json's `preserve_order`; the test
+    /// `dumps_sorts_keys_and_map_iteration_stays_sorted` guards it.
     pub fn dumps(value: &Value, sort_keys: bool) -> String {
         let _ = sort_keys;
         let mut out = String::new();
@@ -755,12 +773,12 @@ mod tests {
         ]}));
         // Different requirements keep the parts separate.
         assert_eq!(
-            single_step(plan.clone(), &project).map(|p| p["tasks"].as_array().unwrap().len()),
+            try_single_step(plan.clone(), &project).map(|p| p["tasks"].as_array().unwrap().len()),
             Ok(2)
         );
         let mut same = plan.clone();
         same["tasks"][1].as_object_mut().unwrap().remove("requirements");
-        let folded = single_step(same, &project).unwrap();
+        let folded = try_single_step(same, &project).unwrap();
         let tasks = folded["tasks"].as_array().unwrap();
         assert_eq!(tasks.len(), 1);
         let one = &tasks[0];
@@ -778,21 +796,40 @@ mod tests {
         assert!(!prompt.contains(&"B".repeat(share as usize + 1)));
         assert_eq!(folded["summary"], json!("  CSV export\nmore"));
         // Parallel steps and one-task plans stay as they are; no summary takes the first part's title.
-        let parallel = single_step(plan.clone(), &json!({"parallel_steps": true})).unwrap();
+        let parallel = try_single_step(plan.clone(), &json!({"parallel_steps": true})).unwrap();
         assert_eq!(parallel, plan);
         let untitled = obj(json!({"tasks": [task("x", &[]), task("y", &["x"])]}));
         assert_eq!(
-            single_step(untitled, &project).unwrap()["tasks"][0]["title"],
+            try_single_step(untitled, &project).unwrap()["tasks"][0]["title"],
             json!("x")
         );
         // The project's allowed harnesses apply.
         assert_eq!(
-            single_step(
+            try_single_step(
                 obj(json!({"tasks": [task("x", &[])]})),
                 &json!({"allowed_harnesses": ["claude"]})
             ),
             Err(err("Planner chose a disallowed harness"))
         );
+        // The P1-01 shape: an invalid plan comes back unchanged instead of refused.
+        let refused = obj(json!({"tasks": [task("x", &[]), task("y", &["x"])]}));
+        assert_eq!(
+            single_step(refused.clone(), &json!({"allowed_harnesses": ["claude"]})),
+            refused
+        );
+        let folded = single_step(refused.clone(), &json!({}));
+        assert_eq!(folded["tasks"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn dumps_sorts_keys_and_map_iteration_stays_sorted() {
+        // `py::dumps` relies on serde_json's sorted Map: enabling `preserve_order` anywhere in the workspace
+        // would change the submit and receipt digests, so this fails loudly if feature unification turns it on.
+        assert_eq!(py::dumps(&json!({"b": 1, "a": 2}), true), "{\"a\": 2, \"b\": 1}");
+        let mut map = Map::new();
+        map.insert("b".to_string(), json!(1));
+        map.insert("a".to_string(), json!(2));
+        assert_eq!(map.keys().map(String::as_str).collect::<Vec<_>>(), vec!["a", "b"]);
     }
 
     #[test]

@@ -277,14 +277,18 @@ impl Row {
         Value::Object(self.cur.clone())
     }
 
-    /// The document as a typed run.
+    /// The document as a typed run. `from_v1` fails only on a non-object, and the row is always an object.
     pub fn run(&self) -> Run {
-        Run::from_v1(&self.value()).unwrap_or_default()
+        let typed = Run::from_v1(&self.value());
+        debug_assert!(typed.is_ok(), "a row is always a JSON object");
+        typed.unwrap_or_default()
     }
 
-    /// The document as a typed step.
+    /// The document as a typed step. `from_v1` fails only on a non-object, and the row is always an object.
     pub fn step(&self) -> Step {
-        Step::from_v1(&self.value()).unwrap_or_default()
+        let typed = Step::from_v1(&self.value());
+        debug_assert!(typed.is_ok(), "a row is always a JSON object");
+        typed.unwrap_or_default()
     }
 }
 
@@ -321,7 +325,8 @@ pub fn lifecycle(view: &dyn View, card_id: &str) -> Map<String, Value> {
 
 /// v1's `apply_lifecycle` on a card, except `deletion` (it needs the journal's cancel acknowledgements, which the
 /// view does not carry): the Trash state's `deleted_at`, `restored_at` and `restore_paused`, and `autopilot: false`
-/// while deleted or paused.
+/// while deleted or paused. Omitting `deletion` (v1 `task_management.py:30-36`) is a known parity gap recorded
+/// against P1-06, whose `board::trash::apply_lifecycle` is meant to become the one authoritative copy (P1-12).
 pub fn apply_lifecycle(view: &dyn View, mut card: Map<String, Value>) -> Map<String, Value> {
     let state = lifecycle(view, text(g(&card, "id")));
     if state.is_empty() {
@@ -780,15 +785,8 @@ pub fn job(
             .clamp(30, 14_400)
         )
     } else {
-        match p.get("timeout_s").unwrap_or(&json!(1800)) {
-            Value::Number(n) if n.is_i64() => json!(n.as_i64().unwrap_or(1800).clamp(30, 14_400)),
-            Value::Number(n) => n
-                .as_f64()
-                .and_then(|f| Number::from_f64(f.clamp(30.0, 14_400.0)))
-                .map_or(json!(1800), Value::Number),
-            Value::Bool(b) => json!(i64::from(*b).clamp(30, 14_400)),
-            _ => return Err(bad("Invalid project timeout_s")),
-        }
+        // v1 wraps both branches in `int(...)` (`controller.py:199-200`): truncated, numeric text accepted.
+        json!(py_int(p.get("timeout_s").unwrap_or(&json!(1800)), "timeout_s")?.clamp(30, 14_400))
     };
     let id = match opts.job_id {
         Some(id) => id,
@@ -1126,7 +1124,9 @@ pub fn on_top_mut<R>(
 ///
 /// `followup_actions` is v1's `followups.actions`, owned by the publication package; until that package exposes it
 /// to the pipeline the field carries v1's answer only where it does not need that package: the blocked form when
-/// the run's work is blocked, and `null` otherwise.
+/// the run's work is blocked, and `null` otherwise. This `null` is a known parity gap: v1 always returns the
+/// `{"task": {...}, "merge": {...}}` shape, which the UI and facade read as `run.followup_actions.task.available`.
+/// The integration adds a `publication::followups::actions` seam (P1-07) and calls it here.
 pub fn public_run(view: &dyn View, config: &Config, run: &Run, now: TsUs) -> Value {
     let doc = run.to_v1();
     let map = doc.as_object().cloned().unwrap_or_default();
@@ -1265,7 +1265,7 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
     let result = obj_at(&job_row.value(), &["result"]);
     match stage.as_str() {
         "plan" => {
-            let planned = plan::single_step(plan::structured(&result)?, &p)?;
+            let planned = plan::try_single_step(plan::structured(&result)?, &p)?;
             run_row.set("plan", Value::Object(planned.clone()));
             let tasks = plan::validate_plan(&planned, &allowed)?;
             let base = gv(
@@ -1583,12 +1583,18 @@ pub fn environment_settings(project: &Value, name: &str) -> Result<Map<String, V
 /// v1 `_check_evidence` (`controller.py:1061-1107`): a successful test, deploy or merge must carry exit-code
 /// evidence for exactly the enrolled commands, and its receipts. The error is v1's text, which the completion
 /// records as `Invalid worker evidence: <text>`.
+///
+/// `now` is the clock v1's `_publication_authority(..., require_available=True)` reads for publisher freshness
+/// (R7: time arrives as an argument). The base `publication::authority::authority` stub takes no clock yet; the
+/// P1-07 merge passes `now` as its seventh argument at the call below.
 pub fn check_evidence(
     view: &dyn View,
     config: &Config,
     step: &Step,
     result: &Map<String, Value>,
+    now: TsUs,
 ) -> Result<(), String> {
+    let _ = now;
     let job = step.to_v1().as_object().cloned().unwrap_or_default();
     let stage = text(g(&job, "stage"));
     if !matches!(stage, "test" | "deploy" | "merge") || g(result, "ok") != &Value::Bool(true) {
@@ -1705,7 +1711,9 @@ fn is_hex40(value: &Value) -> bool {
 }
 
 /// v1 `_validate_git` (`controller.py:1257-1303`): the source receipts of a result. The error is v1's text.
-pub fn validate_git(view: &dyn View, step: &Step, result: &Map<String, Value>) -> Result<(), String> {
+/// `config` is unused by v1's checks and is taken for symmetry with `check_evidence` and the completion seam.
+pub fn validate_git(view: &dyn View, config: &Config, step: &Step, result: &Map<String, Value>) -> Result<(), String> {
+    let _ = config;
     let job = step.to_v1().as_object().cloned().unwrap_or_default();
     let stage = text(g(&job, "stage"));
     let data = obj_at(&Value::Object(result.clone()), &["data"]);
@@ -2679,6 +2687,19 @@ mod tests {
         let (capped, _) = queue_step(&mut world.ctx(), &run, "review", "p", StepOptions::default()).unwrap();
         assert_eq!(capped.max_attempts.get(), Some(&1));
         assert_eq!(capped.limits.get().cloned().unwrap()["timeout_s"], json!(14_400));
+        // v1's `int(...)` truncates a float and reads numeric text on every stage.
+        world.project_mut().insert("timeout_s".into(), json!(1800.5));
+        let (float, _) = queue_step(&mut world.ctx(), &run, "review", "p", StepOptions::default()).unwrap();
+        assert_eq!(float.limits.get().cloned().unwrap()["timeout_s"], json!(1800));
+        world.project_mut().insert("timeout_s".into(), json!("900"));
+        let (textual, _) = queue_step(&mut world.ctx(), &run, "test", "p", StepOptions::default()).unwrap();
+        assert_eq!(textual.limits.get().cloned().unwrap()["timeout_s"], json!(900));
+        world.project_mut().insert("timeout_s".into(), json!("soon"));
+        assert_eq!(
+            queue_step(&mut world.ctx(), &run, "test", "p", StepOptions::default()).map(|_| ()),
+            Err(Rejection::BadRequest("Invalid project timeout_s".into()))
+        );
+        world.project_mut().insert("timeout_s".into(), json!(1800));
         let evidence = StepOptions {
             evidence_only: true,
             ..StepOptions::default()
@@ -2776,7 +2797,7 @@ mod tests {
             Step::from_v1(&json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "test"})).unwrap();
         let ok = |v: Value| v.as_object().cloned().unwrap();
         assert_eq!(
-            check_evidence(&world.view, &world.config, &test, &ok(tests_ok())),
+            check_evidence(&world.view, &world.config, &test, &ok(tests_ok()), world.now),
             Ok(())
         );
         let other_argv = json!({"ok": true, "summary": "s", "data": {"commands": [{"argv": ["sh", "-c", "true"], "returncode": 0}]}});
@@ -2784,7 +2805,7 @@ mod tests {
         let failed_cmd = json!({"ok": true, "summary": "s", "data": {"commands": [{"argv": ["python3", "-m", "unittest"], "returncode": 1}]}});
         for bad_result in [other_argv, fake, failed_cmd] {
             assert_eq!(
-                check_evidence(&world.view, &world.config, &test, &ok(bad_result)),
+                check_evidence(&world.view, &world.config, &test, &ok(bad_result), world.now),
                 Err("Successful commands require matching exit-code evidence".into())
             );
         }
@@ -2794,7 +2815,8 @@ mod tests {
                 &world.view,
                 &world.config,
                 &test,
-                &ok(json!({"ok": false, "summary": "x"}))
+                &ok(json!({"ok": false, "summary": "x"})),
+                world.now
             ),
             Ok(())
         );
@@ -2803,29 +2825,29 @@ mod tests {
         let healthy = json!({"ok": true, "summary": "s", "data": {"commands": [{"argv": ["python3", "deploy.py"], "returncode": 0}],
             "health": {"ok": true, "url": "http://127.0.0.1:9999/health"}}});
         assert_eq!(
-            check_evidence(&world.view, &world.config, &deploy, &ok(healthy.clone())),
+            check_evidence(&world.view, &world.config, &deploy, &ok(healthy.clone()), world.now),
             Ok(())
         );
         let mut wrong_url = healthy.clone();
         wrong_url["data"]["health"]["url"] = json!("http://example.com/");
         assert_eq!(
-            check_evidence(&world.view, &world.config, &deploy, &ok(wrong_url)),
+            check_evidence(&world.view, &world.config, &deploy, &ok(wrong_url), world.now),
             Err("Deployment requires configured health-check evidence".into())
         );
         world.project_mut().insert("health_commit_field".into(), json!("sha"));
         assert_eq!(
-            check_evidence(&world.view, &world.config, &deploy, &ok(healthy.clone())),
+            check_evidence(&world.view, &world.config, &deploy, &ok(healthy.clone()), world.now),
             Err("Deployed revision does not match tested source".into())
         );
         let mut revision = healthy;
         revision["data"]["health"]["revision"] = json!(B40);
         assert_eq!(
-            check_evidence(&world.view, &world.config, &deploy, &ok(revision)),
+            check_evidence(&world.view, &world.config, &deploy, &ok(revision), world.now),
             Ok(())
         );
         world.project_mut().remove("test_commands");
         assert_eq!(
-            check_evidence(&world.view, &world.config, &test, &ok(tests_ok())),
+            check_evidence(&world.view, &world.config, &test, &ok(tests_ok()), world.now),
             Err("Trusted project commands are not configured".into())
         );
     }
@@ -2851,7 +2873,12 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(
-            validate_git(&world.view, &implement, &res(json!({"base_commit": A40, "head": A40}))),
+            validate_git(
+                &world.view,
+                &world.config,
+                &implement,
+                &res(json!({"base_commit": A40, "head": A40}))
+            ),
             Ok(())
         );
         let cases = [
@@ -2883,23 +2910,31 @@ mod tests {
         ];
         for (git, text) in cases {
             assert_eq!(
-                validate_git(&world.view, &implement, &res(git.clone())),
+                validate_git(&world.view, &world.config, &implement, &res(git.clone())),
                 Err(text.to_string()),
                 "{git}"
             );
         }
         let bundled = json!({"base_commit": A40, "head": B40, "bundle": {"head": B40, "base_commit": A40, "id": "art-1", "sha256": "f".repeat(64)}});
-        assert_eq!(validate_git(&world.view, &implement, &res(bundled)), Ok(()));
+        assert_eq!(
+            validate_git(&world.view, &world.config, &implement, &res(bundled)),
+            Ok(())
+        );
         // A failed result with no receipt is fine; evidence-only answers may carry no receipts.
         let failed = json!({"ok": false, "summary": "x"}).as_object().cloned().unwrap();
-        assert_eq!(validate_git(&world.view, &implement, &failed), Ok(()));
+        assert_eq!(validate_git(&world.view, &world.config, &implement, &failed), Ok(()));
         let answer = Step::from_v1(
             &json!({"id": "job-2", "run_id": "run-1", "stage": "answer", "evidence_only": true,
             "evidence_context_sha256": "c"}),
         )
         .unwrap();
         assert_eq!(
-            validate_git(&world.view, &answer, &res(json!({"base_commit": A40, "head": A40}))),
+            validate_git(
+                &world.view,
+                &world.config,
+                &answer,
+                &res(json!({"base_commit": A40, "head": A40}))
+            ),
             Err("Context-only answers cannot supply source, command, or artifact receipts".into())
         );
         let receipt =
@@ -2908,7 +2943,7 @@ mod tests {
             .as_object()
             .cloned()
             .unwrap();
-        assert_eq!(validate_git(&world.view, &answer, &receipt), Ok(()));
+        assert_eq!(validate_git(&world.view, &world.config, &answer, &receipt), Ok(()));
         let review = Step::from_v1(&json!({"id": "job-3", "run_id": "run-1", "stage": "review"})).unwrap();
         world.view.put(
             &Step::from_v1(
@@ -2918,7 +2953,12 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(
-            validate_git(&world.view, &review, &res(json!({"base_commit": A40, "head": A40}))),
+            validate_git(
+                &world.view,
+                &world.config,
+                &review,
+                &res(json!({"base_commit": A40, "head": A40}))
+            ),
             Err("Review/deployment must use the exact tested commit".into())
         );
     }
@@ -3088,5 +3128,58 @@ mod tests {
             json!({"summary": "S", "tasks": [{"id": "a", "title": "A", "prompt": "P", "harness": "codex"}]})
         );
         assert_eq!(public["plan_source"], json!({"job_id": "job-1", "historical": true}));
+    }
+
+    #[test]
+    fn a_historical_plan_is_shown_up_to_sixty_thousand_characters() {
+        let shown = |size: usize| {
+            let mut world = World::new();
+            world
+                .view
+                .put(&Run::from_v1(&json!({"id": "run-1", "project": "demo", "status": "failed"})).unwrap());
+            let task = json!({"id": "a", "title": "A", "prompt": "P", "harness": "codex"});
+            let base = py::len(&py::dumps_unicode(&json!({"summary": "", "tasks": [task.clone()]})));
+            let plan = json!({"summary": "s".repeat(size - base), "tasks": [task]});
+            assert_eq!(py::len(&py::dumps_unicode(&plan)), size);
+            world.view.put(
+                &Step::from_v1(
+                    &json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "plan",
+                    "status": "succeeded", "result": {"ok": true, "summary": plan.to_string()}}),
+                )
+                .unwrap(),
+            );
+            let public = public_run(&world.view, &world.config, &world.run("run-1"), world.now);
+            public["plan"].is_object()
+        };
+        assert!(shown(PLAN_DISPLAY_LIMIT));
+        assert!(!shown(PLAN_DISPLAY_LIMIT + 1));
+    }
+
+    #[test]
+    fn a_publication_title_is_its_first_line_clipped_to_one_hundred_eighty_characters() {
+        let mut world = World::new();
+        let title = |world: &mut World, idea: String| {
+            let run = Run::from_v1(&json!({"id": "run-1", "project": "demo", "idea": idea})).unwrap();
+            let (merge, _) = queue_step(&mut world.ctx(), &run, "merge", "p", StepOptions::default()).unwrap();
+            merge.publication_title.as_deref().unwrap_or_default().to_string()
+        };
+        assert_eq!(title(&mut world, "t".repeat(180)), "t".repeat(180));
+        assert_eq!(
+            title(&mut world, format!("{}\nsecond", "t".repeat(181))),
+            "t".repeat(180)
+        );
+    }
+
+    #[test]
+    fn the_submission_source_is_clipped_to_one_hundred_sixty_characters() {
+        for (size, kept) in [(160, 160), (161, 160)] {
+            let mut world = World::new();
+            let id = world.submit(json!({"source": "s".repeat(size)})).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let run = world.run(&id).to_v1();
+            assert_eq!(run["source"].as_str().map(str::len), Some(kept));
+        }
     }
 }
