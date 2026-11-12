@@ -59,6 +59,13 @@ fn bin_dir() -> tempfile::TempDir {
 }
 
 fn options(bin: &Path, runner: Arc<dyn Runner>, config: ExecutorConfig) -> ClaudeOptions {
+    let mut config = config;
+    // Named explicitly: the lookup of the built-in spec would otherwise find an installed CLI.
+    config.binary = Some(
+        bin.join(if cfg!(windows) { "claude.exe" } else { "claude" })
+            .to_string_lossy()
+            .into_owned(),
+    );
     let mut opts = ClaudeOptions::system(config, SandboxLayer::None, None);
     opts.env = Env {
         path: OsString::from(bin),
@@ -443,7 +450,10 @@ cat >/dev/null
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut opts = ClaudeOptions::system(stream_config(), SandboxLayer::None, None);
+    let mut config = stream_config();
+    // The fake, by its path: the lookup of the built-in spec would otherwise find an installed CLI.
+    config.binary = Some(script.to_string_lossy().into_owned());
+    let mut opts = ClaudeOptions::system(config, SandboxLayer::None, None);
     opts.env = Env {
         path: OsString::from(dir.path()),
         home: None,

@@ -763,45 +763,18 @@ impl Core {
     /// The failure of a finished session, from what the stream said and how the process ended.
     fn failure(&self, run: &Result<RunResult, RunError>, map: &dyn FailureMap) -> FailureCode {
         let secrets = self.secrets_ref();
-        if self.owner_cancelled {
-            return kordlet_types::failure::from_v1_reason("cancelled");
-        }
-        if self.evidence_violation {
-            return code(FailureClass::Env, "runtime_error");
-        }
-        match run {
-            Ok(r) if r.timed_out => return map.map(&DriverSignal::Timeout, &secrets),
-            Ok(r) if r.stdout_truncated || r.stderr_truncated => return map.map(&DriverSignal::OutputLimit, &secrets),
-            Err(RunError::Spawn(e)) => {
-                let signal = if e.kind() == std::io::ErrorKind::NotFound {
-                    DriverSignal::ExecutableMissing
-                } else {
-                    DriverSignal::ProcessStart
-                };
-                return map.map(&signal, &secrets);
-            }
-            Err(RunError::Refused(_)) => return map.map(&DriverSignal::ProcessStart, &secrets),
-            Err(RunError::CleanupFailed { .. }) => {
-                return kordlet_types::failure::from_v1_reason("completed_cleanup_failed");
-            }
-            _ => {}
-        }
-        if let Some((text, source)) = self.diagnostic.as_ref().or(self.stderr_diagnostic.as_ref()) {
-            return map.map(
-                &DriverSignal::Message {
-                    text: text.clone(),
-                    source: source.clone(),
-                },
-                &secrets,
-            );
-        }
-        if self.failed {
-            map.map(&DriverSignal::NoFinalResult, &secrets)
-        } else if !self.finished {
-            map.map(&DriverSignal::IncompleteStream, &secrets)
-        } else {
-            map.map(&DriverSignal::NoFinalResult, &secrets)
-        }
+        failure_for(
+            &FailureFacts {
+                secrets: &secrets,
+                owner_cancelled: self.owner_cancelled,
+                evidence_violation: self.evidence_violation,
+                diagnostic: self.diagnostic.as_ref().or(self.stderr_diagnostic.as_ref()),
+                failed: self.failed,
+                finished: self.finished,
+            },
+            run,
+            map,
+        )
     }
 
     fn terminal(&mut self, run: &Result<RunResult, RunError>, map: &dyn FailureMap) -> (ExecEvent, Finished) {
@@ -847,6 +820,71 @@ impl Core {
             )
         }
     }
+}
+
+/// What a finished session knows about why it failed.
+pub(crate) struct FailureFacts<'a> {
+    pub(crate) secrets: &'a [&'a str],
+    pub(crate) owner_cancelled: bool,
+    pub(crate) evidence_violation: bool,
+    /// The raw error text of the stream or of stderr and where it came from; never published as it is.
+    pub(crate) diagnostic: Option<&'a (String, String)>,
+    pub(crate) failed: bool,
+    pub(crate) finished: bool,
+}
+
+/// The failure of a session that did not end in a usable answer: the owner's cancel, an isolation violation, how the
+/// process ended (time, output, start), what the provider said, and else how far the stream got.
+pub(crate) fn failure_for(
+    facts: &FailureFacts<'_>,
+    run: &Result<RunResult, RunError>,
+    map: &dyn FailureMap,
+) -> FailureCode {
+    let secrets = facts.secrets;
+    if facts.owner_cancelled {
+        return kordlet_types::failure::from_v1_reason("cancelled");
+    }
+    if facts.evidence_violation {
+        return code(FailureClass::Env, "runtime_error");
+    }
+    match run {
+        Ok(r) if r.timed_out => return map.map(&DriverSignal::Timeout, secrets),
+        Ok(r) if r.stdout_truncated || r.stderr_truncated => return map.map(&DriverSignal::OutputLimit, secrets),
+        Err(RunError::Spawn(e)) => {
+            let signal = if e.kind() == std::io::ErrorKind::NotFound {
+                DriverSignal::ExecutableMissing
+            } else {
+                DriverSignal::ProcessStart
+            };
+            return map.map(&signal, secrets);
+        }
+        Err(RunError::Refused(_)) => return map.map(&DriverSignal::ProcessStart, secrets),
+        Err(RunError::CleanupFailed { .. }) => {
+            return kordlet_types::failure::from_v1_reason("completed_cleanup_failed");
+        }
+        _ => {}
+    }
+    if let Some((text, source)) = facts.diagnostic {
+        return map.map(
+            &DriverSignal::Message {
+                text: text.clone(),
+                source: source.clone(),
+            },
+            secrets,
+        );
+    }
+    if !facts.failed && !facts.finished {
+        map.map(&DriverSignal::IncompleteStream, secrets)
+    } else {
+        map.map(&DriverSignal::NoFinalResult, secrets)
+    }
+}
+
+/// Whether the process ended the way a good turn ends: exit code 0, or stopped by the runner after the terminal
+/// result (`completed_cleanup`). The second value says which.
+pub(crate) fn exit_ok(run: &Result<RunResult, RunError>, terminal_reported: bool) -> (bool, bool) {
+    let cleanup = matches!(run, Ok(r) if r.exit_code.is_none() && terminal_reported && !r.timed_out);
+    (matches!(run, Ok(r) if r.exit_code == Some(0)) || cleanup, cleanup)
 }
 
 fn remote_url_ok(url: &str) -> bool {

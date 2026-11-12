@@ -1,1 +1,238 @@
-//! Argv. Not built yet.
+//! The argv of one Codex session (`swarmhub/adapters.py:250-321`).
+//!
+//! `codex exec` takes everything it needs as flags; every managed option stays on the parent `exec` command because
+//! `exec resume` rejects `--sandbox`, `-C` and `--color` after the subcommand. The app-server takes its sandbox,
+//! approvals, model and effort as thread and turn parameters, so its argv is only the subcommand.
+//!
+//! The sandbox layer decides who confines the tools: with `provider_tool` Codex's own sandbox does (`--sandbox`),
+//! with `kordlet_os` Kordlet's profile does and Codex's sandbox is switched off for this session
+//! (`--dangerously-bypass-approvals-and-sandbox`, which is safe only because the profile wraps the process).
+
+use std::path::Path;
+
+use kordlet_proc::sandbox::profile::SandboxLayer;
+
+use crate::claude::argv::{ArgvError, check_enrollment_args, effective_mode, read_only_stage};
+use crate::contract::SandboxMode;
+use crate::registry::CliSpec;
+
+/// What the exec argv is built from.
+#[derive(Debug, Clone)]
+pub struct ExecArgv<'a> {
+    pub cli: &'a CliSpec,
+    pub stage: &'a str,
+    pub sandbox: SandboxMode,
+    pub layer: SandboxLayer,
+    pub cwd: &'a Path,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    /// A provider session to continue (steerable stages only).
+    pub resume: Option<&'a str>,
+    /// The enrollment's extra arguments.
+    pub args: &'a [String],
+}
+
+/// The sandbox mode a session of `stage` really runs in (a read-only stage stays read-only).
+pub fn mode(stage: &str, requested: SandboxMode) -> SandboxMode {
+    effective_mode(stage, requested)
+}
+
+/// The flags that follow the program for the app-server transport.
+pub fn app_server() -> Vec<String> {
+    vec!["app-server".into()]
+}
+
+/// The flags that follow the program for one `codex exec` turn, in v1's order.
+pub fn exec(spec: &ExecArgv<'_>) -> Result<Vec<String>, ArgvError> {
+    let stage = spec.stage;
+    check_enrollment_args(spec.args)?;
+    if let Some(resume) = spec.resume
+        && (!crate::steer::STEERABLE_STAGES.contains(&stage) || !crate::session_links::valid_session_id(resume))
+    {
+        return Err(ArgvError(
+            "Only a provider session of a steerable stage can be resumed".into(),
+        ));
+    }
+    let evidence = stage == "evidence_answer";
+    let brainstorm = stage == "brainstorm";
+    if brainstorm && !spec.args.is_empty() {
+        return Err(ArgvError(
+            "Brainstorm isolation does not accept additional harness arguments".into(),
+        ));
+    }
+    let mode = mode(stage, spec.sandbox);
+    let mut argv: Vec<String> = ["exec", "--json", "--color", "never", "--skip-git-repo-check"]
+        .map(String::from)
+        .to_vec();
+    if mode == SandboxMode::Bypass || spec.layer == SandboxLayer::KordletOs {
+        argv.push("--dangerously-bypass-approvals-and-sandbox".into());
+    } else {
+        let sandbox = if mode == SandboxMode::ReadOnly {
+            "read-only"
+        } else {
+            "workspace-write"
+        };
+        argv.extend([
+            "--sandbox".into(),
+            sandbox.into(),
+            "-c".into(),
+            "approval_policy=\"never\"".into(),
+        ]);
+    }
+    argv.extend(["-C".into(), spec.cwd.to_string_lossy().into_owned()]);
+    if evidence || brainstorm {
+        if evidence {
+            argv.extend(
+                [
+                    "--ignore-user-config",
+                    "--ignore-rules",
+                    "--ephemeral",
+                    "--strict-config",
+                ]
+                .map(String::from),
+            );
+        } else {
+            argv.extend(["--ignore-user-config", "--strict-config"].map(String::from));
+        }
+        let features = if evidence {
+            &spec.cli.evidence_features
+        } else {
+            &spec.cli.brainstorm_features
+        };
+        for feature in features {
+            argv.extend(["--disable".into(), feature.clone()]);
+        }
+        argv.extend(
+            [
+                "-c",
+                "mcp_servers={}",
+                "-c",
+                "web_search=\"disabled\"",
+                "-c",
+                "skills.bundled.enabled=false",
+                "-c",
+                "skills.include_instructions=false",
+            ]
+            .map(String::from),
+        );
+    }
+    if let Some(model) = spec.model.filter(|m| !m.is_empty()) {
+        argv.extend(["--model".into(), model.to_string()]);
+    }
+    if let Some(effort) = spec.effort.filter(|e| !e.is_empty()) {
+        argv.extend([
+            "-c".into(),
+            format!(
+                "model_reasoning_effort={}",
+                serde_json::Value::String(effort.to_string())
+            ),
+        ]);
+    }
+    argv.extend(spec.args.iter().cloned());
+    match spec.resume {
+        Some(resume) => argv.extend(["resume".into(), resume.to_string(), "-".into()]),
+        None => argv.push("-".into()),
+    }
+    Ok(argv)
+}
+
+/// The sandbox policy name of an app-server `thread/start` for a session mode.
+pub fn app_server_sandbox(mode: SandboxMode, layer: SandboxLayer) -> &'static str {
+    if mode == SandboxMode::Bypass || layer == SandboxLayer::KordletOs {
+        "danger-full-access"
+    } else if mode == SandboxMode::ReadOnly {
+        "read-only"
+    } else {
+        "workspace-write"
+    }
+}
+
+/// Whether a stage's tools are limited to reading.
+pub fn read_only(stage: &str) -> bool {
+    read_only_stage(stage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::codex;
+
+    fn argv(stage: &str, f: impl FnOnce(&mut ExecArgv<'_>)) -> Vec<String> {
+        let spec = codex();
+        let cli = spec.cli.as_ref().unwrap();
+        let mut a = ExecArgv {
+            cli,
+            stage,
+            sandbox: SandboxMode::WorkspaceWrite,
+            layer: SandboxLayer::ProviderTool,
+            cwd: Path::new("/work"),
+            model: None,
+            effort: None,
+            resume: None,
+            args: &[],
+        };
+        f(&mut a);
+        exec(&a).unwrap()
+    }
+
+    #[test]
+    fn a_context_only_answer_disables_every_execution_integration() {
+        let a = argv("evidence_answer", |a| a.sandbox = SandboxMode::Bypass);
+        for flag in [
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--ephemeral",
+            "--strict-config",
+        ] {
+            assert!(a.contains(&flag.to_string()), "{flag}");
+        }
+        let spec = codex();
+        for feature in &spec.cli.as_ref().unwrap().evidence_features {
+            assert!(
+                a.windows(2).any(|w| w[0] == "--disable" && &w[1] == feature),
+                "{feature}"
+            );
+        }
+        assert!(
+            a.windows(2).any(|w| w == ["--sandbox", "read-only"]),
+            "a read-only stage ignores the bypass"
+        );
+        assert!(a.contains(&"mcp_servers={}".to_string()) && a.contains(&"web_search=\"disabled\"".to_string()));
+        assert_eq!(a.last().map(String::as_str), Some("-"));
+    }
+
+    #[test]
+    fn resume_keeps_every_managed_option_on_the_parent_command() {
+        let a = argv("implement", |a| {
+            a.resume = Some("thread-1");
+            a.model = Some("m");
+            a.effort = Some("high");
+        });
+        let pos = a.iter().position(|x| x == "resume").unwrap();
+        assert_eq!(&a[pos..], ["resume", "thread-1", "-"]);
+        assert!(a[..pos].windows(2).any(|w| w == ["--sandbox", "workspace-write"]));
+        assert!(a[..pos].windows(2).any(|w| w == ["-C", "/work"]));
+        assert!(
+            a[..pos]
+                .windows(2)
+                .any(|w| w == ["-c", "model_reasoning_effort=\"high\""])
+        );
+    }
+
+    #[test]
+    fn the_layer_decides_who_confines_the_tools() {
+        let provider = argv("implement", |_| {});
+        assert!(provider.contains(&"--sandbox".to_string()));
+        let os = argv("implement", |a| a.layer = SandboxLayer::KordletOs);
+        assert!(os.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+        assert!(!os.contains(&"--sandbox".to_string()));
+        assert_eq!(
+            app_server_sandbox(SandboxMode::WorkspaceWrite, SandboxLayer::ProviderTool),
+            "workspace-write"
+        );
+        assert_eq!(
+            app_server_sandbox(SandboxMode::ReadOnly, SandboxLayer::KordletOs),
+            "danger-full-access"
+        );
+    }
+}

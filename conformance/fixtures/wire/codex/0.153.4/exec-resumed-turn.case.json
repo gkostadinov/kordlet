@@ -1,0 +1,8 @@
+{
+  "name": "exec-resumed-turn",
+  "transcript": "exec-resumed-turn.jsonl",
+  "transport": "exec",
+  "expect": {
+    "result_text": "README updated"
+  }
+}

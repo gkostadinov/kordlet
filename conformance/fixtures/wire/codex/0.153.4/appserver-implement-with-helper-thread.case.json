@@ -1,0 +1,29 @@
+{
+  "name": "appserver-implement-with-helper-thread",
+  "transcript": "appserver-implement-with-helper-thread.jsonl",
+  "transport": "app-server",
+  "stage": "implement",
+  "expect": {
+    "result_text": "first answer",
+    "entries": [
+      {
+        "id": "init-0",
+        "kind": "system",
+        "status": "ok"
+      },
+      {
+        "id": "exec-1",
+        "kind": "tool",
+        "status": "ok"
+      },
+      {
+        "id": "plan-turn-1",
+        "kind": "todo"
+      },
+      {
+        "id": "msg-1",
+        "kind": "message"
+      }
+    ]
+  }
+}

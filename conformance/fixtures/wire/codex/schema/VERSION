@@ -1,0 +1,5 @@
+cli = codex
+version = codex-cli 0.153.4 method and notification set (the schema pin, not a transcript directory)
+shapes_from = the app-server notifications of the fixtures in ../0.153.4, read as the version v1's mappers were recorded against
+note = this directory holds the pinned JSON-RPC method set of the Codex app-server driver (kordlet-exec codex::schema); it has no transcripts
+files =

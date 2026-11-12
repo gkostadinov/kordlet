@@ -267,10 +267,7 @@ mod tests {
         s.effort = Some("high");
         let argv = build(&s).unwrap();
         assert_eq!(&argv[..3], ["-p", "--input-format", "stream-json"]);
-        assert!(
-            argv.windows(2)
-                .any(|w| w == ["--session-id", "sess-fixture-0001"])
-        );
+        assert!(argv.windows(2).any(|w| w == ["--session-id", "sess-fixture-0001"]));
         assert!(argv.contains(&"--replay-user-messages".to_string()));
         assert!(argv.windows(2).any(|w| w == ["--permission-mode", "bypassPermissions"]));
         assert!(argv.windows(2).any(|w| w == ["--effort", "high"]));
