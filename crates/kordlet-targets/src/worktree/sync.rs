@@ -527,7 +527,7 @@ mod tests {
     #[test]
     fn identities_drop_credentials_and_suffixes_and_refuse_odd_hosts() {
         for url in [
-            "https://user:pw@GitHub.com/Acme/Demo.git",
+            "https://user:token@GitHub.com/Acme/Demo.git",
             "git@github.com:acme/demo.git",
             "ssh://git@github.com:22/acme/demo",
         ] {
