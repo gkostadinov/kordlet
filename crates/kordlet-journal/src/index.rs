@@ -99,11 +99,20 @@ pub fn ensure(conn: &Connection, registry: &Registry) -> Result<(), JournalError
         rows.collect::<Result<_, _>>()?
     };
     for name in existing {
-        let declared = name.strip_prefix("ix_").and_then(|n| registry.get(n)).is_some();
-        if !declared {
-            tx.execute_batch(&format!("DROP TABLE IF EXISTS \"{name}\""))?;
-            meta_delete(&tx, &format!("{META_PREFIX}{}", name.trim_start_matches("ix_")))?;
+        let Some(short) = name.strip_prefix("ix_") else {
+            continue;
+        };
+        if registry.get(short).is_some() {
+            continue;
         }
+        // Only a table an index declaration created (it has its `index:<name>` meta entry) is dropped; its owner
+        // refills it at its next open. Any other table is left alone, as unknown tables are (`ARCHITECTURE.md` 3.6).
+        let key = format!("{META_PREFIX}{short}");
+        if meta_get(&tx, &key)?.is_none() {
+            continue;
+        }
+        tx.execute_batch(&format!("DROP TABLE IF EXISTS \"{name}\""))?;
+        meta_delete(&tx, &key)?;
     }
     for spec in registry.all() {
         let key = format!("{META_PREFIX}{}", spec.name);

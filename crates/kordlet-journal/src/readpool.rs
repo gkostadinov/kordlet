@@ -150,6 +150,11 @@ impl ReadPool {
         self.with(|c| Ok(crate::lease_state::seen(c, worker)?))
     }
 
+    /// The authority epoch of the newest commit (0 before any authority was taken).
+    pub fn epoch(&self) -> Result<i64, JournalError> {
+        self.with(|c| Ok(crate::tx::current_epoch(c)?))
+    }
+
     /// The controller's last-alive time.
     pub fn last_alive(&self) -> Result<Option<TsUs>, JournalError> {
         self.with(|c| Ok(crate::lease_state::last_alive(c)?))

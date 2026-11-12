@@ -706,6 +706,8 @@ fn upgrade_drill_a_newer_file_opens_and_serves() {
          INSERT INTO future_things VALUES ('a', '{{}}'); \
          ALTER TABLE entities ADD COLUMN future_col TEXT; \
          CREATE TABLE ix_future_index (id TEXT PRIMARY KEY, c_x ANY) STRICT; \
+         INSERT INTO meta (key, value) VALUES ('index:future_index', CAST('run|x' AS BLOB)); \
+         CREATE TABLE ix_not_an_index (id TEXT PRIMARY KEY) STRICT; \
          PRAGMA user_version = {};",
         SCHEMA_VERSION + 1
     ))
@@ -777,6 +779,14 @@ fn upgrade_drill_a_newer_file_opens_and_serves() {
         gone, 0,
         "an undeclared index table is dropped, to be rebuilt by its owner"
     );
+    let kept: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'ix_not_an_index'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 1, "a table no index declaration created is left alone");
 }
 
 #[test]
@@ -820,14 +830,160 @@ fn the_pre_commit_check_refuses_when_free_space_is_low() {
     let dir = tempfile::tempdir().unwrap();
     let mut o = opts(ManualClock::at(T0));
     o.free_bytes = Some(low_space);
+    o.min_free_bytes = 1024 * 1024 * 1024;
     let j = Journal::open(dir.path(), o).unwrap();
-    let r = j
-        .writer()
-        .submit(|tx| tx.append(vec![toy("s", json!({}))], TsUs(T0)))
-        .wait();
-    assert_eq!(r.unwrap_err(), TxError::DiskFull);
-    assert!(j.disk_full());
+    let w = j.writer();
+    let refused = w.submit(|tx| tx.append(vec![toy("s", json!({"new": "work"}))], TsUs(T0)));
+    let degraded =
+        w.submit_below_floor(|tx| tx.append(vec![toy("system", json!({"degraded": "disk_full"}))], TsUs(T0)));
+    assert_eq!(
+        refused.wait().unwrap_err(),
+        TxError::LowDisk {
+            free: 1024,
+            floor: 1024 * 1024 * 1024
+        },
+        "the refusal carries the numbers"
+    );
+    let degraded = degraded.wait().unwrap();
+    assert_eq!(degraded.events[0].payload["degraded"], "disk_full");
+    assert_eq!(j.verify_chain(None).unwrap().rows, 1);
+    assert!(!j.disk_full(), "below the floor is not a full disk");
+    assert!(j.reserve_present(), "only a real full disk releases the reserve");
+    let e: JournalError = TxError::LowDisk { free: 1, floor: 2 }.into();
+    assert!(e.to_string().contains("1 bytes") && e.to_string().contains("2 bytes"));
+}
+
+fn no_space_for_the_reserve(_: &mut std::fs::File, _: u64) -> std::io::Result<()> {
+    Err(std::io::Error::other("no space left on device"))
+}
+
+#[test]
+fn a_journal_opens_read_only_degraded_when_the_reserve_cannot_be_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = opts(ManualClock::at(T0));
+    o.reserve_fill = no_space_for_the_reserve;
+    let j = Journal::open(dir.path(), o).unwrap();
     assert!(!j.reserve_present());
+    assert!(
+        j.disk_full(),
+        "the controller starts in its degraded mode instead of crash-looping"
+    );
+    assert!(!dir.path().join("reserve").exists(), "no partial reserve is left");
+    assert!(j.restore_reserve().is_err(), "the disk is still full");
+    assert!(j.disk_full());
+    j.close();
+    // Space returned: the next open has its reserve again.
+    let j = open(dir.path());
+    assert!(j.reserve_present() && !j.disk_full());
+}
+
+#[test]
+fn authority_epochs_are_acquired_released_and_stamped_on_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let j = open(dir.path());
+    let before = commit(&j, vec![toy("s", json!({"n": 0}))]);
+    assert_eq!(before[0].epoch, 0);
+    assert_eq!(j.readers().epoch().unwrap(), 0);
+    let (epoch, events) = j
+        .writer()
+        .submit(|tx| {
+            assert_eq!(tx.current_epoch()?, 0);
+            let e = tx.authority_acquire("controller-a", TsUs(T0))?;
+            let ev = tx.append(vec![toy("system", json!({"authority": "acquired"}))], TsUs(T0))?;
+            Ok((e, ev))
+        })
+        .wait()
+        .unwrap()
+        .value;
+    assert_eq!(epoch, 1);
+    assert_eq!(
+        events[0].epoch, 1,
+        "events appended after the acquire carry the new epoch"
+    );
+    assert_eq!(commit(&j, vec![toy("s", json!({"n": 1}))])[0].epoch, 1);
+    assert_eq!(j.readers().epoch().unwrap(), 1);
+    let second = j
+        .writer()
+        .submit(|tx| tx.authority_acquire("controller-b", TsUs(T0 + 1)))
+        .wait()
+        .unwrap()
+        .value;
+    assert_eq!(second, 2);
+    let w = j.writer();
+    assert!(
+        matches!(
+            w.submit(|tx| tx.authority_release(1, "handback", TsUs(T0 + 2))).wait(),
+            Err(TxError::Conflict(_))
+        ),
+        "epoch 1 was superseded"
+    );
+    assert!(matches!(
+        w.submit(|tx| tx.authority_release(9, "handback", TsUs(T0 + 2))).wait(),
+        Err(TxError::NotFound(_))
+    ));
+    w.submit(|tx| tx.authority_release(2, "handback", TsUs(T0 + 2)))
+        .wait()
+        .unwrap();
+    assert!(matches!(
+        w.submit(|tx| tx.authority_acquire("", TsUs(T0))).wait(),
+        Err(TxError::Invalid(_))
+    ));
+    assert_eq!(commit(&j, vec![toy("s", json!({"n": 2}))])[0].epoch, 2);
+    j.verify_chain(None).unwrap();
+}
+
+#[test]
+fn expired_idempotency_receipts_are_purged_only_outside_the_compat_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let j = open(dir.path());
+    let w = j.writer();
+    w.submit(|tx| {
+        tx.put_idem("ingress", "old", b"d", "{}", Some(TsUs(T0 + 10)))?;
+        tx.put_idem("ingress", "new", b"d", "{}", Some(TsUs(T0 + 1000)))?;
+        tx.put_idem("publication", "forever", b"d", "{}", None)?;
+        tx.put_setting("compat_window_open", &json!(true))
+    })
+    .wait()
+    .unwrap();
+    let n = w
+        .submit(|tx| tx.purge_idempotency(TsUs(T0 + 500)))
+        .wait()
+        .unwrap()
+        .value;
+    assert_eq!(n, 0, "nothing is pruned while the compat window is open");
+    assert!(
+        j.readers().idem("ingress", "old").unwrap().is_some(),
+        "an unpurged receipt still replays"
+    );
+    w.submit(|tx| tx.put_setting("compat_window_open", &json!(false)))
+        .wait()
+        .unwrap();
+    let n = w
+        .submit(|tx| tx.purge_idempotency(TsUs(T0 + 500)))
+        .wait()
+        .unwrap()
+        .value;
+    assert_eq!(n, 1);
+    assert!(j.readers().idem("ingress", "old").unwrap().is_none());
+    assert!(j.readers().idem("ingress", "new").unwrap().is_some());
+    assert!(j.readers().idem("publication", "forever").unwrap().is_some());
+}
+
+#[test]
+fn a_journal_dropped_by_its_own_writer_job_does_not_deadlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let j = open(dir.path());
+    let w = j.writer();
+    let held = j.clone();
+    // The job holds the last clone of the journal and drops it on the writer thread.
+    let t = w.submit(move |_tx| {
+        drop(held);
+        Ok(())
+    });
+    j.close();
+    t.wait().unwrap();
+    let late = w.submit(|tx| tx.append(vec![toy("s", json!({}))], TsUs(T0))).wait();
+    assert_eq!(late.unwrap_err(), TxError::WriterGone);
 }
 
 #[test]
@@ -959,20 +1115,17 @@ fn the_writer_stamps_last_alive_when_idle() {
     let dir = tempfile::tempdir().unwrap();
     let clock = ManualClock::at(T0);
     let mut o = opts(clock.clone());
-    o.group.alive_interval = std::time::Duration::from_millis(5);
+    // The real idle timeout never fires in this test; the idle stamp is triggered by hand.
+    o.group.alive_interval = std::time::Duration::from_secs(3600);
     let j = Journal::open(dir.path(), o).unwrap();
+    assert_eq!(j.readers().last_alive().unwrap(), None);
     clock.advance(42);
-    // Wait (bounded) for the idle stamp; the clock value it writes is the manual one.
-    let mut seen = None;
-    for _ in 0..2000 {
-        seen = j.readers().last_alive().unwrap();
-        if seen == Some(TsUs(T0 + 42)) {
-            break;
-        }
-        std::thread::yield_now();
-        std::thread::park_timeout(std::time::Duration::from_millis(1));
-    }
-    assert_eq!(seen, Some(TsUs(T0 + 42)));
+    j.writer().stamp_alive().wait().unwrap();
+    assert_eq!(j.readers().last_alive().unwrap(), Some(TsUs(T0 + 42)));
+    clock.advance(8);
+    j.writer().stamp_alive().wait().unwrap();
+    assert_eq!(j.readers().last_alive().unwrap(), Some(TsUs(T0 + 50)));
+    assert_eq!(j.verify_chain(None).unwrap().rows, 0, "an idle stamp journals nothing");
 }
 
 #[test]
@@ -1170,6 +1323,32 @@ fn reopening_keeps_the_schema_and_the_data() {
         !dir.path().join("backups").exists(),
         "a fresh file needs no pre-migration backup"
     );
+}
+
+#[test]
+fn a_full_transcript_disk_tells_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let j = open(dir.path());
+    assert!(j.reserve_present());
+    let p = Pragmas {
+        fs_check: local,
+        max_page_count: Some(32),
+        ..Pragmas::transcript()
+    };
+    let ts = TranscriptStore::open_with_hook(dir.path(), p, Some(j.disk_full_hook())).unwrap();
+    let text = "x".repeat(4000);
+    let mut err = None;
+    for i in 0..200 {
+        if let Err(e) = ts.upsert("job-1", "run-1", vec![json!({"id": format!("e{i}"), "text": text})]) {
+            err = Some(e);
+            break;
+        }
+    }
+    assert!(matches!(err, Some(JournalError::DiskFull)), "{err:?}");
+    assert!(j.disk_full());
+    assert!(!j.reserve_present());
+    // The store keeps serving reads.
+    assert!(ts.entry("job-1", "e0").unwrap().is_some());
 }
 
 #[test]

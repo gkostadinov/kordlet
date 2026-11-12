@@ -7,7 +7,7 @@
 use std::cell::Cell;
 
 use kordlet_types::{EntityDoc, EntityKind, Envelope, IdemReceipt, IndexArg, LeaseState, NewEvent, TsUs};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::db::{JournalError, Shared};
 use crate::readpool::ReadPool;
@@ -37,6 +37,9 @@ pub enum TxError {
     /// The disk is full: the reserve was released and the caller should enter read-only mode.
     #[error("the disk is full")]
     DiskFull,
+    /// Free space on the data directory is below the floor; the job was not run and the reserve is still in place.
+    #[error("free space is {free} bytes, below the floor of {floor} bytes")]
+    LowDisk { free: u64, floor: u64 },
     /// The writer thread has stopped; the job did not run.
     #[error("the writer has stopped")]
     WriterGone,
@@ -93,15 +96,82 @@ impl<'c> Tx<'c> {
         if let Some(e) = self.epoch.get() {
             return Ok(e);
         }
-        let e: i64 = self
-            .conn
-            .query_row("SELECT COALESCE(MAX(epoch), 0) FROM authority", [], |r| r.get(0))?;
+        let e = current_epoch(self.conn)?;
         self.epoch.set(Some(e));
         Ok(e)
     }
 }
 
+/// The highest epoch in the `authority` table, or 0 before any authority was taken.
+pub(crate) fn current_epoch(conn: &Connection) -> Result<i64, TxError> {
+    Ok(conn.query_row("SELECT COALESCE(MAX(epoch), 0) FROM authority", [], |r| r.get(0))?)
+}
+
 impl Tx<'_> {
+    /// The authority epoch that events appended now carry (0 before any authority was taken).
+    pub fn current_epoch(&self) -> Result<i64, TxError> {
+        self.epoch()
+    }
+
+    /// Takes authority for `holder` (`ARCHITECTURE.md` 11.4 step 6): inserts the epoch one above the highest and
+    /// returns it. Any earlier epoch still open is closed at `now` with the note `superseded`. Every event appended
+    /// after this call, in this transaction and later ones, carries the new epoch; the caller journals
+    /// `authority.acquired` in the same transaction.
+    pub fn authority_acquire(&mut self, holder: &str, now: TsUs) -> Result<i64, TxError> {
+        if holder.is_empty() {
+            return Err(TxError::Invalid("an authority holder is empty".into()));
+        }
+        let next = current_epoch(self.conn)? + 1;
+        self.conn.execute(
+            "UPDATE authority SET released_us = ?1, note = COALESCE(note, 'superseded') WHERE released_us IS NULL",
+            rusqlite::params![now.0],
+        )?;
+        self.conn.execute(
+            "INSERT INTO authority (epoch, holder, acquired_us, released_us, note) VALUES (?1, ?2, ?3, NULL, NULL)",
+            rusqlite::params![next, holder, now.0],
+        )?;
+        self.epoch.set(Some(next));
+        Ok(next)
+    }
+
+    /// Releases an epoch (a handback): records `now` and the note. The epoch stays the highest, so later events keep
+    /// carrying it until another `authority_acquire`. `NotFound` for an unknown epoch, `Conflict` for one already
+    /// released.
+    pub fn authority_release(&mut self, epoch: i64, note: &str, now: TsUs) -> Result<(), TxError> {
+        let released: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT released_us FROM authority WHERE epoch = ?1",
+                rusqlite::params![epoch],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match released {
+            None => Err(TxError::NotFound(format!("authority epoch {epoch}"))),
+            Some(Some(_)) => Err(TxError::Conflict(format!(
+                "authority epoch {epoch} was already released"
+            ))),
+            Some(None) => {
+                self.conn.execute(
+                    "UPDATE authority SET released_us = ?1, note = ?2 WHERE epoch = ?3",
+                    rusqlite::params![now.0, note, epoch],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Removes idempotency receipts whose expiry is before `now`; returns how many. Nothing is removed (and 0 is
+    /// returned) while the `compat_window_open` setting is true. Receipts without expiry stay forever. A receipt
+    /// past its expiry but not yet purged still replays: expiry is a pruning horizon, so a late retry is answered
+    /// from the receipt instead of running twice.
+    pub fn purge_idempotency(&mut self, now: TsUs) -> Result<usize, TxError> {
+        if !crate::retention::may_prune(self.conn)? {
+            return Ok(0);
+        }
+        crate::idempotency::purge_expired(self.conn, now)
+    }
+
     pub fn entity(&self, kind: EntityKind, id: &str) -> Result<Option<EntityDoc>, TxError> {
         crate::entities::get(self.conn, &kind, id)
     }

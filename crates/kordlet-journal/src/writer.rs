@@ -6,7 +6,9 @@
 //! `catch_unwind`: an error rolls back that job alone; a panic rolls it back, answers `TxError::Internal`, records a
 //! `system.invariant_violation` event and leaves the writer running. Registered projections see each job's events
 //! inside the job's savepoint. Before committing, the writer stamps `meta.last_alive_us` and records the chain head;
-//! when idle it stamps at least every 5 s. A full disk releases the reserve and fails the batch with `DiskFull`.
+//! when idle it stamps at least every 5 s. Below the free-space floor a job is refused with `LowDisk` (unless it was
+//! submitted with `submit_below_floor`) and the reserve stays; a real `SQLITE_FULL` releases the reserve and fails
+//! the batch with `DiskFull`.
 //! Tickets complete only after the commit, so a caller never sees a value that could still roll back.
 
 use std::any::Any;
@@ -122,11 +124,15 @@ impl<R> Drop for Completer<R> {
 struct Job {
     run: RunFn,
     done: Box<dyn Complete>,
+    /// Runs even below the free-space floor (the job that journals the degraded mode).
+    below_floor: bool,
 }
 
 enum Msg {
     Job(Job),
     Projection(Box<dyn Projection>),
+    /// Stamp `meta.last_alive_us` now, as the idle timeout does, and answer when it committed.
+    Idle(Box<dyn Complete>),
     Stop,
 }
 
@@ -144,9 +150,28 @@ impl std::fmt::Debug for WriterHandle {
 
 impl WriterHandle {
     /// Runs a job on the writer thread, in a savepoint of the group transaction.
+    ///
+    /// Below the free-space floor the job is refused with `TxError::LowDisk { free, floor }`.
     pub fn submit<R: Send + 'static>(
         &self,
         job: impl FnOnce(&mut Tx<'_>) -> Result<R, TxError> + Send + 'static,
+    ) -> Ticket<R> {
+        self.submit_job(job, false)
+    }
+
+    /// Like `submit`, but the job runs even below the free-space floor. It is meant for the few jobs that must be
+    /// journaled on a nearly full disk, such as `system.degraded{disk_full}`; a real full disk still fails it.
+    pub fn submit_below_floor<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Tx<'_>) -> Result<R, TxError> + Send + 'static,
+    ) -> Ticket<R> {
+        self.submit_job(job, true)
+    }
+
+    fn submit_job<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Tx<'_>) -> Result<R, TxError> + Send + 'static,
+        below_floor: bool,
     ) -> Ticket<R> {
         let slot = Slot::new();
         let msg = Msg::Job(Job {
@@ -154,9 +179,20 @@ impl WriterHandle {
             done: Box::new(Completer {
                 slot: Some(slot.clone()),
             }),
+            below_floor,
         });
         // A failed send drops the job, whose completer answers WriterGone.
         let _ = self.tx.send(msg);
+        Ticket { slot }
+    }
+
+    /// Stamps `meta.last_alive_us` (and the chain head) in a commit of its own, as the writer does when it has been
+    /// idle for `GroupCommit::alive_interval`; the ticket completes after that commit.
+    pub fn stamp_alive(&self) -> Ticket<()> {
+        let slot = Slot::new();
+        let _ = self.tx.send(Msg::Idle(Box::new(Completer {
+            slot: Some(slot.clone()),
+        })));
         Ticket { slot }
     }
 
@@ -166,11 +202,15 @@ impl WriterHandle {
     }
 
     /// Asks the writer to stop after the jobs already queued.
-    pub(crate) fn stop(&self) {
+    /// When `block` is false and the queue is full the request is dropped; the writer then stops once every handle
+    /// is gone.
+    pub(crate) fn stop(&self, block: bool) {
         match self.tx.try_send(Msg::Stop) {
             Ok(()) | Err(TrySendError::Disconnected(_)) => {}
             Err(TrySendError::Full(m)) => {
-                let _ = self.tx.send(m);
+                if block {
+                    let _ = self.tx.send(m);
+                }
             }
         }
     }
@@ -255,13 +295,14 @@ impl Writer {
             let first = match rx.recv_timeout(self.group.alive_interval) {
                 Ok(m) => m,
                 Err(RecvTimeoutError::Timeout) => {
-                    self.commit_batch(Vec::new());
+                    let _ = self.commit_batch(Vec::new());
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             let mut jobs = Vec::new();
-            stopping = self.take(first, &mut jobs);
+            let mut acks = Vec::new();
+            stopping = self.take(first, &mut jobs, &mut acks);
             let deadline = Instant::now() + self.group.max_wait;
             while !stopping && jobs.len() < self.group.max_jobs.max(1) {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -276,10 +317,13 @@ impl Writer {
                         Err(_) => break,
                     }
                 };
-                stopping = self.take(next, &mut jobs);
+                stopping = self.take(next, &mut jobs, &mut acks);
             }
-            if !jobs.is_empty() {
-                self.commit_batch(jobs);
+            if !jobs.is_empty() || !acks.is_empty() {
+                let committed = self.commit_batch(jobs);
+                for a in acks {
+                    a.complete(committed.clone().map(|()| (Box::new(()) as Value, Vec::new())));
+                }
             }
         }
         // Answer anything still queued after a stop.
@@ -289,10 +333,14 @@ impl Writer {
     }
 
     /// Sorts one message; returns true for a stop.
-    fn take(&mut self, m: Msg, jobs: &mut Vec<Job>) -> bool {
+    fn take(&mut self, m: Msg, jobs: &mut Vec<Job>, acks: &mut Vec<Box<dyn Complete>>) -> bool {
         match m {
             Msg::Job(j) => {
                 jobs.push(j);
+                false
+            }
+            Msg::Idle(a) => {
+                acks.push(a);
                 false
             }
             Msg::Projection(p) => {
@@ -307,21 +355,26 @@ impl Writer {
         self.conn.execute_batch(sql).map_err(TxError::from)
     }
 
-    /// Runs one group: every job in its savepoint, then the stamps, then one commit.
-    fn commit_batch(&mut self, jobs: Vec<Job>) {
-        if let Some(Ok(free)) = crate::reserve::free_bytes(&self.shared.dir, self.shared.free_bytes)
-            && free < self.shared.min_free_bytes
-            && !jobs.is_empty()
+    /// Runs one group: every job in its savepoint, then the stamps, then one commit. Answers whether the group
+    /// transaction committed.
+    fn commit_batch(&mut self, jobs: Vec<Job>) -> Result<(), TxError> {
+        let mut jobs = jobs;
+        let floor = self.shared.min_free_bytes;
+        if !jobs.is_empty()
+            && let Some(Ok(free)) = crate::reserve::free_bytes(&self.shared.dir, self.shared.free_bytes)
+            && free < floor
         {
-            self.shared.on_disk_full();
-            for j in jobs {
-                j.done.complete(Err(TxError::DiskFull));
+            // Under the floor, not out of space: refuse new work with the numbers and keep the reserve.
+            tracing::warn!(free, floor, "free space is below the journal's floor; refusing jobs");
+            let (keep, refuse): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(|j| j.below_floor);
+            for j in refuse {
+                j.done.complete(Err(TxError::LowDisk { free, floor }));
             }
-            return;
+            jobs = keep;
         }
         if let Err(e) = self.exec("BEGIN IMMEDIATE") {
-            self.fail_all(jobs, e);
-            return;
+            self.fail_all(jobs, e.clone());
+            return Err(e);
         }
         let mut results: Vec<(Box<dyn Complete>, Outcome)> = Vec::with_capacity(jobs.len());
         let mut aborted: Option<TxError> = None;
@@ -346,6 +399,7 @@ impl Writer {
                 for (done, outcome) in results {
                     done.complete(outcome);
                 }
+                Ok(())
             }
             Err(e) => {
                 let _ = self.exec("ROLLBACK");
@@ -361,6 +415,7 @@ impl Writer {
                 for job in jobs {
                     job.done.complete(Err(e.clone()));
                 }
+                Err(e)
             }
         }
     }

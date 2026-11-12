@@ -3,7 +3,9 @@
 //! Ported from v1's artifact discipline (`swarmhub/controller.py:2933-2995`): a blob is written to a temporary file
 //! created exclusively with mode 0600, synced, renamed into place, and the directory synced; a blob is trusted only
 //! after its hash is verified again on read. `put_link` adds an existing file by hard link (or a copy across
-//! filesystems) and verifies the stored bytes' hash before answering.
+//! filesystems) and verifies the stored bytes' hash before answering; it takes regular files only, never a symlink,
+//! so the store owns the bytes it names. A stored blob whose bytes no longer match its name is replaced by the next
+//! `put` of the right bytes. Temporary files left by a crash are swept when the store opens.
 
 use std::fmt;
 use std::io::{Read, Write};
@@ -59,6 +61,20 @@ pub struct Cas {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// How many taken temporary names are skipped before giving up.
+const TMP_TRIES: u32 = 1000;
+
+/// Refuses anything but a regular file: a symlink would leave the store naming bytes it does not own.
+fn regular_file(path: &Path) -> Result<(), JournalError> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(JournalError::Invalid(
+            "only a regular file can be added to the store, not a symlink or a directory".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn hash_file(path: &Path) -> Result<(Sha256, u64), JournalError> {
     let mut f = std::fs::File::open(path)?;
     let mut hasher = sha2::Sha256::new();
@@ -83,12 +99,22 @@ fn too_big() -> JournalError {
 }
 
 impl Cas {
-    /// Opens (and creates) the store under `dir` (the data directory's `cas`).
+    /// Opens (and creates) the store under `dir` (the data directory's `cas`) and removes temporary files a crash
+    /// left behind. The journal opens it once per data directory, before any writer uses it.
     pub fn open(dir: &Path) -> Result<Self, JournalError> {
         let root = dir.join("sha256");
         private_dir(dir)?;
         private_dir(&root)?;
-        private_dir(&dir.join("tmp"))?;
+        let tmp = dir.join("tmp");
+        private_dir(&tmp)?;
+        for entry in std::fs::read_dir(&tmp)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "tmp")
+                && let Err(e) = std::fs::remove_file(&path)
+            {
+                tracing::warn!(error = %e, "could not remove a stale store temporary file");
+            }
+        }
         Ok(Cas { root })
     }
 
@@ -108,8 +134,9 @@ impl Cas {
         dir.join(format!("{}-{n}.tmp", std::process::id()))
     }
 
+    /// Creates a fresh temporary file. A name taken by a file another process with the same id left behind is
+    /// skipped, not reused.
     fn new_tmp(&self) -> Result<(PathBuf, std::fs::File), JournalError> {
-        let path = self.tmp_path();
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create_new(true);
         #[cfg(unix)]
@@ -117,8 +144,28 @@ impl Cas {
             use std::os::unix::fs::OpenOptionsExt;
             o.mode(0o600);
         }
-        let f = o.open(&path)?;
-        Ok((path, f))
+        let mut tries = 0;
+        loop {
+            let path = self.tmp_path();
+            match o.open(&path) {
+                Ok(f) => return Ok((path, f)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < TMP_TRIES => tries += 1,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Hard-links `src` to a fresh temporary name; `Ok(None)` when linking is impossible (another filesystem).
+    fn link_tmp(&self, src: &Path) -> Result<Option<PathBuf>, JournalError> {
+        let mut tries = 0;
+        loop {
+            let path = self.tmp_path();
+            match std::fs::hard_link(src, &path) {
+                Ok(()) => return Ok(Some(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < TMP_TRIES => tries += 1,
+                Err(_) => return Ok(None),
+            }
+        }
     }
 
     fn place(&self, tmp: &Path, digest: &Sha256) -> Result<(), JournalError> {
@@ -138,7 +185,7 @@ impl Cas {
             return Err(too_big());
         }
         let digest = Sha256::of(bytes);
-        if self.verified(&digest)? {
+        if self.intact(&digest)? {
             return Ok(digest);
         }
         let (tmp, mut f) = self.new_tmp()?;
@@ -157,12 +204,14 @@ impl Cas {
 
     /// Adds an existing file by hard link (a copy when linking is impossible) and verifies the stored bytes.
     pub fn put_link(&self, path: &Path) -> Result<Sha256, JournalError> {
+        regular_file(path)?;
         let (digest, _) = hash_file(path)?;
         self.link_verified(path, &digest)
     }
 
     /// Like `put_link`, but refuses a file whose hash is not `expected`.
     pub fn put_link_verified(&self, path: &Path, expected: &Sha256) -> Result<Sha256, JournalError> {
+        regular_file(path)?;
         let (digest, _) = hash_file(path)?;
         if digest != *expected {
             return Err(JournalError::Invalid(format!(
@@ -173,12 +222,23 @@ impl Cas {
     }
 
     fn link_verified(&self, path: &Path, digest: &Sha256) -> Result<Sha256, JournalError> {
-        if self.verified(digest)? {
+        if self.intact(digest)? {
             return Ok(*digest);
         }
-        let tmp = self.tmp_path();
-        if std::fs::hard_link(path, &tmp).is_err() {
-            std::fs::copy(path, &tmp)?;
+        let tmp = match self.link_tmp(path)? {
+            Some(t) => t,
+            None => {
+                let (t, f) = self.new_tmp()?;
+                drop(f);
+                regular_file(path)?;
+                std::fs::copy(path, &t)?;
+                t
+            }
+        };
+        // The path may have been swapped for a symlink since it was checked: the stored entry must be a file.
+        if let Err(e) = regular_file(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
         // The file may have changed between hashing and linking: hash what will be stored.
         match hash_file(&tmp) {
@@ -202,6 +262,17 @@ impl Cas {
     /// Whether a blob with this digest is stored and intact.
     pub fn contains(&self, digest: &Sha256) -> Result<bool, JournalError> {
         self.verified(digest)
+    }
+
+    /// Whether an intact blob is stored; a damaged one counts as absent, so the caller replaces it.
+    fn intact(&self, digest: &Sha256) -> Result<bool, JournalError> {
+        match self.verified(digest) {
+            Err(JournalError::Corrupt(_)) => {
+                tracing::warn!(blob = %digest, "a stored blob does not match its name; replacing it");
+                Ok(false)
+            }
+            other => other,
+        }
     }
 
     fn verified(&self, digest: &Sha256) -> Result<bool, JournalError> {
@@ -288,5 +359,61 @@ mod tests {
         let d = cas.put(b"hello").unwrap();
         std::fs::write(cas.path_of(&d), b"tampered").unwrap();
         assert!(matches!(cas.get(&d), Err(JournalError::Corrupt(_))));
+        assert!(matches!(cas.contains(&d), Err(JournalError::Corrupt(_))));
+        // Putting the right bytes again heals the store.
+        assert_eq!(cas.put(b"hello").unwrap(), d);
+        assert_eq!(cas.get(&d).unwrap().unwrap(), b"hello");
+    }
+
+    #[test]
+    fn a_damaged_blob_is_replaced_by_put_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = Cas::open(&dir.path().join("cas")).unwrap();
+        let src = dir.path().join("src.bin");
+        std::fs::write(&src, b"payload").unwrap();
+        let d = cas.put(b"payload").unwrap();
+        std::fs::write(cas.path_of(&d), b"tampered").unwrap();
+        assert_eq!(cas.put_link(&src).unwrap(), d);
+        assert_eq!(cas.get(&d).unwrap().unwrap(), b"payload");
+    }
+
+    #[test]
+    fn stale_temporary_files_are_swept_and_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cas");
+        let cas = Cas::open(&root).unwrap();
+        // A crashed process with this process's id left the next names behind.
+        let next = TEMP_COUNTER.load(Ordering::Relaxed);
+        for n in next..next + 8 {
+            std::fs::write(root.join("tmp").join(format!("{}-{n}.tmp", std::process::id())), b"x").unwrap();
+        }
+        let d = cas.put(b"after a crash").unwrap();
+        assert_eq!(cas.get(&d).unwrap().unwrap(), b"after a crash");
+        let _ = Cas::open(&root).unwrap();
+        assert_eq!(
+            std::fs::read_dir(root.join("tmp")).unwrap().count(),
+            0,
+            "stale files are swept at open"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_link_refuses_symlinks_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = Cas::open(&dir.path().join("cas")).unwrap();
+        let target = dir.path().join("real.bin");
+        std::fs::write(&target, b"bytes").unwrap();
+        let link = dir.path().join("link.bin");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(cas.put_link(&link), Err(JournalError::Invalid(_))));
+        assert!(matches!(
+            cas.put_link_verified(&link, &Sha256::of(b"bytes")),
+            Err(JournalError::Invalid(_))
+        ));
+        assert!(matches!(cas.put_link(dir.path()), Err(JournalError::Invalid(_))));
+        let d = cas.put_link(&target).unwrap();
+        let stored = std::fs::symlink_metadata(cas.path_of(&d)).unwrap();
+        assert!(stored.file_type().is_file());
     }
 }

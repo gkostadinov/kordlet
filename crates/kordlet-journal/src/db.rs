@@ -53,9 +53,15 @@ pub enum JournalError {
     /// SQLite reported a full disk; the reserve file was released and the caller should enter read-only mode.
     #[error("the disk is full; the reserve was released and the journal should be read-only")]
     DiskFull,
+    /// Free space is below the writer's floor; nothing was written and the reserve is still in place.
+    #[error("free space is {free} bytes, below the floor of {floor} bytes")]
+    LowDisk { free: u64, floor: u64 },
     /// The writer thread has stopped.
     #[error("the writer has stopped")]
     WriterGone,
+    /// A write panicked; it was rolled back and the writer kept running.
+    #[error("internal error")]
+    Internal,
     /// A stored value has the wrong shape.
     #[error("corrupt: {0}")]
     Corrupt(String),
@@ -78,6 +84,7 @@ impl From<TxError> for JournalError {
     fn from(e: TxError) -> Self {
         match e {
             TxError::DiskFull => JournalError::DiskFull,
+            TxError::LowDisk { free, floor } => JournalError::LowDisk { free, floor },
             TxError::WriterGone => JournalError::WriterGone,
             TxError::Sqlite(m) => JournalError::Sqlite(m),
             TxError::Corrupt(m) => JournalError::Corrupt(m),
@@ -97,6 +104,9 @@ pub type FsCheck = fn(&Path) -> std::io::Result<FsKind>;
 
 /// Free bytes on the filesystem that holds a path, for the writer's pre-commit check.
 pub type FreeBytes = fn(&Path) -> std::io::Result<u64>;
+
+/// Called when a database of the data directory reports a full disk.
+pub type DiskFullHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Whether a connection may write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +257,12 @@ pub fn open(path: &Path, mode: Mode, pragmas: Pragmas) -> Result<Connection, Jou
         Synchronous::Normal => "NORMAL",
     };
     conn.execute_batch(&format!("PRAGMA synchronous={sync}; PRAGMA foreign_keys=ON;"))?;
+    // On macOS `fsync` does not flush the drive's cache; `F_FULLFSYNC` does. Without it `synchronous=FULL` is not
+    // durable across a power loss there.
+    #[cfg(target_os = "macos")]
+    if mode == Mode::ReadWrite && pragmas.synchronous == Synchronous::Full {
+        conn.execute_batch("PRAGMA fullfsync=ON; PRAGMA checkpoint_fullfsync=ON;")?;
+    }
     if let Some(pages) = pragmas.max_page_count {
         let _: i64 = conn.query_row(&format!("PRAGMA max_page_count={pages}"), [], |r| r.get(0))?;
     }
@@ -292,9 +308,14 @@ pub struct OpenOpts {
     pub pragmas: Pragmas,
     /// Size of the reserve file released on a full disk (64 MiB by default).
     pub reserve_bytes: u64,
-    /// Free bytes below which the writer refuses to commit and releases the reserve; checked only with `free_bytes`.
+    /// Writes the reserve file's bytes; tests inject a failing one to simulate a disk that is still full at open.
+    pub reserve_fill: crate::reserve::ReserveFill,
+    /// The free-space floor (`ARCHITECTURE.md` 4.9, 1 GiB by default). Below it the writer refuses jobs with
+    /// `TxError::LowDisk { free, floor }`, except jobs submitted with `WriterHandle::submit_below_floor`; the reserve
+    /// stays in place, since only a real `SQLITE_FULL` releases it. Checked only when `free_bytes` is set.
     pub min_free_bytes: u64,
-    /// Answers free bytes for the pre-commit check; `None` skips the check.
+    /// Answers free bytes for the pre-commit check; `None` skips the check. The crate ships no probe of its own: the
+    /// controller passes one (the `kordlet-proc` free-space fact) at open.
     pub free_bytes: Option<FreeBytes>,
     /// Group commit limits and the idle stamp interval.
     pub group: GroupCommit,
@@ -311,7 +332,8 @@ impl OpenOpts {
             indexes: Vec::new(),
             pragmas: Pragmas::default(),
             reserve_bytes: crate::reserve::RESERVE_BYTES,
-            min_free_bytes: crate::reserve::RESERVE_BYTES,
+            reserve_fill: crate::reserve::write_zeros,
+            min_free_bytes: crate::reserve::MIN_FREE_BYTES,
             free_bytes: None,
             group: GroupCommit::default(),
             readers: 4,
@@ -371,12 +393,22 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        self.writer.stop();
-        if let Ok(mut t) = self.thread.lock()
-            && let Some(handle) = t.take()
-        {
-            let _ = handle.join();
+        let Ok(mut t) = self.thread.lock() else {
+            self.writer.stop(true);
+            return;
+        };
+        let Some(handle) = t.take() else {
+            self.writer.stop(true);
+            return;
+        };
+        if handle.thread().id() == std::thread::current().id() {
+            // The last clone was dropped by a job on the writer thread itself: joining would wait for ourselves.
+            // Ask it to stop without blocking and let it finish on its own.
+            self.writer.stop(false);
+            return;
         }
+        self.writer.stop(true);
+        let _ = handle.join();
     }
 }
 
@@ -406,14 +438,23 @@ impl Journal {
         crate::migrate::migrate(&mut conn, dir, opts.clock.now(), opts.pragmas.clone())?;
         let registry = Arc::new(Registry::new(opts.indexes.clone())?);
         crate::index::ensure(&conn, &registry)?;
-        let reserve = Reserve::create(dir, opts.reserve_bytes)?;
+        // A failed reserve does not stop the journal: after a full disk the space may still be short at restart, and
+        // the controller must come up in its read-only degraded mode rather than crash-loop (`ARCHITECTURE.md` 4.9).
+        // `disk_full()` then answers true until `restore_reserve()` succeeds.
+        let (reserve, short) = match Reserve::create_with(dir, opts.reserve_bytes, opts.reserve_fill) {
+            Ok(r) => (r, false),
+            Err(e) => {
+                tracing::error!(error = %e, "could not create the reserve file; opening without it");
+                (Reserve::absent(dir, opts.reserve_bytes, opts.reserve_fill), true)
+            }
+        };
         let shared = Arc::new(Shared {
             dir: dir.to_path_buf(),
             clock: opts.clock.clone(),
             head_key: opts.head_key.clone(),
             registry: registry.clone(),
             reserve: Mutex::new(reserve),
-            disk_full: AtomicBool::new(false),
+            disk_full: AtomicBool::new(short),
             min_free_bytes: opts.min_free_bytes,
             free_bytes: opts.free_bytes,
             pragmas: opts.pragmas.clone(),
@@ -465,9 +506,23 @@ impl Journal {
         crate::backup::backup(self, dest)
     }
 
-    /// True after SQLite reported a full disk: the reserve was released and the caller should be read-only.
+    /// True after SQLite reported a full disk (here or through [`Journal::report_disk_full`]), or when the reserve
+    /// could not be created at open: the reserve is not in place and the caller should be read-only.
     pub fn disk_full(&self) -> bool {
         self.inner.shared.disk_full.load(Ordering::SeqCst)
+    }
+
+    /// Records a full disk that another database of this directory saw (`transcript.db`): releases the reserve and
+    /// sets [`Journal::disk_full`].
+    pub fn report_disk_full(&self) {
+        self.inner.shared.on_disk_full();
+    }
+
+    /// A hook that does [`Journal::report_disk_full`], for the transcript store. It holds the journal's shared
+    /// state, not the journal, so it does not keep the writer running.
+    pub fn disk_full_hook(&self) -> DiskFullHook {
+        let shared = self.inner.shared.clone();
+        Arc::new(move || shared.on_disk_full())
     }
 
     /// Recreates the reserve file after space was freed and clears the full-disk state.
@@ -498,7 +553,9 @@ impl Journal {
         self.inner.shared.clock.clone()
     }
 
-    /// Stops the writer after the jobs already queued and waits for it.
+    /// Drops this handle. `Journal` is `Clone`: the writer stops (after the jobs already queued) and is waited for
+    /// only when the last clone is dropped, so `close` on one clone while others live leaves the writer running.
+    /// After the stop, a job submitted through a `WriterHandle` that outlived the journal answers `WriterGone`.
     pub fn close(self) {
         drop(self);
     }

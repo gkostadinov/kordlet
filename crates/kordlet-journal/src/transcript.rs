@@ -4,8 +4,11 @@
 //! it and moves it to the newest position, as v1's upsert does. Each row has `seq`, the v2 cursor, and `v1_seq`, the
 //! cursor v1 clients hold: imported rows keep their v1 sequence and new rows continue after the highest one, so a
 //! `transcript_after` cursor held by a v1 client stays valid. Writes from many callers share a transaction (group
-//! commit); reads use their own read-only connections.
+//! commit); reads use their own read-only connections. A write that panics is rolled back alone and answers
+//! `Internal`; the writer keeps running. A full disk answers `DiskFull` and calls the hook given at open, which the
+//! controller wires to `Journal::disk_full_hook` so the shared reserve is released and the journal is told.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -15,7 +18,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
-use crate::db::{JournalError, Mode, Pragmas, check_local, private_dir};
+use crate::db::{DiskFullHook, JournalError, Mode, Pragmas, check_local, private_dir};
 use crate::index::Registry;
 use crate::readpool::ReadPool;
 
@@ -131,8 +134,18 @@ fn page(limit: usize) -> i64 {
 }
 
 impl TranscriptStore {
-    /// Opens (and creates) `transcript.db` in the data directory and starts its writer thread.
+    /// Opens (and creates) `transcript.db` in the data directory and starts its writer thread, with no full-disk
+    /// hook.
     pub fn open(dir: &Path, pragmas: Pragmas) -> Result<Self, JournalError> {
+        Self::open_with_hook(dir, pragmas, None)
+    }
+
+    /// Like `open`; `on_disk_full` is called whenever SQLite reports a full disk on `transcript.db`.
+    pub fn open_with_hook(
+        dir: &Path,
+        pragmas: Pragmas,
+        on_disk_full: Option<DiskFullHook>,
+    ) -> Result<Self, JournalError> {
         check_local(dir, pragmas.fs_check)?;
         private_dir(dir)?;
         let path: PathBuf = dir.join(TRANSCRIPT_FILE);
@@ -145,7 +158,7 @@ impl TranscriptStore {
         let (tx, rx) = sync_channel(1024);
         let thread = std::thread::Builder::new()
             .name("kordlet-transcript-writer".into())
-            .spawn(move || writer(conn, rx))?;
+            .spawn(move || writer(conn, rx, on_disk_full))?;
         let readers = ReadPool::new(path, pragmas, Arc::new(Registry::default()), 2);
         Ok(TranscriptStore {
             inner: Arc::new(Inner {
@@ -272,7 +285,14 @@ impl TranscriptStore {
     }
 }
 
-fn writer(conn: Connection, rx: Receiver<(Write, Reply)>) {
+fn writer(conn: Connection, rx: Receiver<(Write, Reply)>, on_disk_full: Option<DiskFullHook>) {
+    let full = |r: &Result<Vec<TranscriptRow>, JournalError>| {
+        if matches!(r, Err(JournalError::DiskFull))
+            && let Some(h) = &on_disk_full
+        {
+            h();
+        }
+    };
     while let Ok(first) = rx.recv() {
         let mut batch = vec![first];
         let deadline = Instant::now() + Duration::from_millis(3);
@@ -284,6 +304,7 @@ fn writer(conn: Connection, rx: Receiver<(Write, Reply)>) {
             }
         }
         if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE") {
+            full(&Err(err_of(&e)));
             for (_, reply) in batch {
                 let _ = reply.send(Err(err_of(&e)));
             }
@@ -293,18 +314,37 @@ fn writer(conn: Connection, rx: Receiver<(Write, Reply)>) {
         for (w, reply) in batch {
             let r = (|| {
                 conn.execute_batch("SAVEPOINT w")?;
-                match apply(&conn, w) {
+                let applied = catch_unwind(AssertUnwindSafe(|| apply(&conn, w))).unwrap_or_else(|_| {
+                    tracing::error!("a transcript write panicked; it was rolled back");
+                    Err(JournalError::Internal)
+                });
+                match applied {
                     Ok(rows) => {
                         conn.execute_batch("RELEASE w")?;
                         Ok(rows)
                     }
                     Err(e) => {
-                        conn.execute_batch("ROLLBACK TO w; RELEASE w")?;
+                        if !conn.is_autocommit() {
+                            conn.execute_batch("ROLLBACK TO w; RELEASE w")?;
+                        }
                         Err(e)
                     }
                 }
             })();
+            full(&r);
             results.push((reply, r));
+        }
+        if conn.is_autocommit() {
+            // SQLite rolled the whole transaction back (a full disk does): nothing of this batch is stored.
+            let was_full = results.iter().any(|(_, r)| matches!(r, Err(JournalError::DiskFull)));
+            for (reply, r) in results {
+                let _ = reply.send(match r {
+                    Ok(_) if was_full => Err(JournalError::DiskFull),
+                    Ok(_) => Err(JournalError::Sqlite("the transaction was rolled back".into())),
+                    Err(e) => Err(e),
+                });
+            }
+            continue;
         }
         match conn.execute_batch("COMMIT") {
             Ok(()) => {
@@ -314,6 +354,7 @@ fn writer(conn: Connection, rx: Receiver<(Write, Reply)>) {
             }
             Err(e) => {
                 let _ = conn.execute_batch("ROLLBACK");
+                full(&Err(err_of(&e)));
                 for (reply, _) in results {
                     let _ = reply.send(Err(err_of(&e)));
                 }
