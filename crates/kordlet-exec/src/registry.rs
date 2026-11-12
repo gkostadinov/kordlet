@@ -1,9 +1,672 @@
-//! The provider registry: providers are data.
+//! The provider registry: providers are data (`ARCHITECTURE.md` 5.1).
+//!
+//! A [`ProviderSpec`] says what a provider is and what it can do; a driver implements the transport. The registry is
+//! built from the built-in specs of `claude-code` and `codex` and the `[[provider]]` tables of a configuration file.
+//! A new provider of an existing driver is a new table, not a code change. Provider literals live here and under
+//! `claude/` and `codex/`, nowhere else in the crate: the flags a capability probe looks for, the way a session is
+//! resumed and where a CLI may be installed are data of the spec ([`CliSpec`]).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::contract::SandboxMode;
+
+/// What kind of provider this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    AgentCli,
+    ApiMessages,
+    ApiChat,
+    ApiResponses,
+}
+
+/// How a provider takes a message while it works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerCap {
+    /// Into the running turn.
+    Native,
+    /// As the next turn.
+    NextTurn,
+    None,
+}
+
+/// How a provider returns structured output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StructuredOutput {
+    /// The provider validates against a schema.
+    Schema,
+    /// Kordlet parses and validates the final text.
+    PostHoc,
+}
+
+/// Who runs the tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolsKind {
+    Native,
+    KordletLoop,
+}
+
+/// Where usage numbers come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageSource {
+    Stream,
+    Rpc,
+    Headers,
+    Endpoint,
+    Command,
+    None,
+}
+
+/// How the provider is paid for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostBasis {
+    Subscription,
+    Metered,
+    Local,
+}
+
+/// How the provider is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    Https,
+    LoopbackHttp,
+    /// Plain HTTP: only with `allow_plain_http` set explicitly.
+    Http,
+}
+
+/// A role a provider may hold (`ARCHITECTURE.md` 5.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Reader,
+    Architect,
+    Senior,
+    Implementer,
+    Reviewer,
+    Concierge,
+    Router,
+    Consolidator,
+    Judge,
+    Improver,
+}
+
+impl Role {
+    /// Every role.
+    pub const ALL: [Role; 10] = [
+        Role::Reader,
+        Role::Architect,
+        Role::Senior,
+        Role::Implementer,
+        Role::Reviewer,
+        Role::Concierge,
+        Role::Router,
+        Role::Consolidator,
+        Role::Judge,
+        Role::Improver,
+    ];
+}
+
+/// What a provider can do.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Caps {
+    pub steer: SteerCap,
+    pub deltas: bool,
+    pub resume: bool,
+    pub subagents: bool,
+    pub per_turn_permission: bool,
+    pub structured_output: StructuredOutput,
+    pub sandbox: Vec<SandboxMode>,
+    pub tools: ToolsKind,
+    pub vision: bool,
+    /// Tokens, when the provider has one fixed number.
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    /// The reasoning efforts the provider accepts; empty when it takes none.
+    #[serde(default)]
+    pub efforts: Vec<String>,
+}
+
+/// How to decide that a CLI offers its native session transport.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NativeProbe {
+    /// `<binary> <args> --help` names every flag.
+    AllFlags { args: Vec<String>, flags: Vec<String> },
+    /// `<binary> <subcommand> --help` starts a line `Usage: <name> <subcommand>`.
+    UsageLine { subcommand: String },
+}
+
+/// A place a CLI may be installed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnownPath {
+    /// `macos`, `linux` or `windows`; empty for every system.
+    #[serde(default)]
+    pub os: String,
+    /// Relative to the home directory when set.
+    #[serde(default)]
+    pub home_relative: bool,
+    pub path: String,
+}
+
+/// Everything specific to an agent CLI that a capability probe, a resume link or a transport choice needs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CliSpec {
+    /// v1's name of the CLI, as enrollments and recorded sessions carry it.
+    pub harness: String,
+    /// The binary name searched on `PATH`.
+    pub binary: String,
+    /// Tried before `PATH` when the enrollment names no binary.
+    #[serde(default)]
+    pub preferred_paths: Vec<KnownPath>,
+    /// Tried after `PATH` when a configured binary has moved.
+    #[serde(default)]
+    pub fallback_paths: Vec<KnownPath>,
+    /// The flag whose argument says "do not keep this session" (`--ephemeral`).
+    pub persistence_off_flag: String,
+    /// The resume command; `{id}` is the session id.
+    pub resume_argv: Vec<String>,
+    /// Said to the owner next to the resume command; `{machine}` is the worker's machine.
+    pub resume_hint: String,
+    #[serde(default)]
+    pub documentation_url: Option<String>,
+    /// Subcommand arguments before `--help` for the isolation probes (`["exec"]`).
+    #[serde(default)]
+    pub isolation_help_args: Vec<String>,
+    /// Flags a context-only answer needs.
+    pub evidence_flags: Vec<String>,
+    /// Flags read-only brainstorming needs.
+    pub brainstorm_flags: Vec<String>,
+    /// The command whose output lists the features the CLI can disable, if it has one.
+    #[serde(default)]
+    pub features_args: Vec<String>,
+    /// Features that must be present for a context-only answer.
+    #[serde(default)]
+    pub evidence_features: Vec<String>,
+    /// Features that must be present for brainstorming.
+    #[serde(default)]
+    pub brainstorm_features: Vec<String>,
+    /// The name of the native session transport (`stream-json`, `app-server`).
+    #[serde(default)]
+    pub native_transport: Option<String>,
+    #[serde(default)]
+    pub native_probe: Option<NativeProbe>,
+}
 
 /// The description of a provider and its capabilities.
-#[derive(Debug, Clone)]
-pub struct ProviderSpec;
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderSpec {
+    pub id: String,
+    pub kind: ProviderKind,
+    /// `claude-cli`, `codex-appserver`, `codex-exec` or `api-loop`.
+    pub driver: String,
+    pub caps: Caps,
+    pub usage_source: UsageSource,
+    pub cost_basis: CostBasis,
+    pub transport: Transport,
+    #[serde(default)]
+    pub allow_plain_http: bool,
+    pub roles_allowed: Vec<Role>,
+    /// Present for an agent CLI.
+    #[serde(default)]
+    pub cli: Option<CliSpec>,
+}
 
-/// The configuration of one executor.
+impl ProviderSpec {
+    /// Whether the provider may hold `role`.
+    pub fn allows(&self, role: Role) -> bool {
+        self.roles_allowed.contains(&role)
+    }
+
+    /// Whether the provider can run `mode`.
+    pub fn supports_sandbox(&self, mode: SandboxMode) -> bool {
+        self.caps.sandbox.contains(&mode)
+    }
+}
+
+/// The configuration of one executor (an enrollment's harness settings).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecutorConfig {
+    pub provider: String,
+    #[serde(default)]
+    pub binary: Option<String>,
+    /// Extra argv of the enrollment; empty keeps the exact isolation of every phase.
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// `auto`, `exec`, or the CLI's native transport name.
+    #[serde(default = "auto")]
+    pub transport: String,
+    /// The private opt-out of context-only answers; only an explicit `true` allows them.
+    #[serde(default = "yes")]
+    pub context_only_enabled: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn auto() -> String {
+    "auto".to_string()
+}
+
+impl ExecutorConfig {
+    /// A configuration for `provider` with the defaults.
+    pub fn new(provider: &str) -> Self {
+        ExecutorConfig {
+            provider: provider.to_string(),
+            binary: None,
+            args: Vec::new(),
+            enabled: true,
+            transport: auto(),
+            context_only_enabled: true,
+            model: None,
+            effort: None,
+        }
+    }
+}
+
+/// Why a registry or a configuration was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RegistryError {
+    #[error("provider id `{0}` is not valid")]
+    BadId(String),
+    #[error("provider `{0}` is defined twice")]
+    Duplicate(String),
+    #[error("provider `{id}`: {why}")]
+    Invalid { id: String, why: String },
+    #[error("cannot read the provider table: {0}")]
+    Parse(String),
+}
+
+const DRIVERS: [&str; 4] = ["claude-cli", "codex-appserver", "codex-exec", "api-loop"];
+
+/// Checks one spec: a well-formed id, a known driver that fits the kind, plain HTTP only when allowed, an agent CLI
+/// with its [`CliSpec`], at least one role, no repeated effort.
+pub fn validate_spec(spec: &ProviderSpec) -> Result<(), RegistryError> {
+    let bad = |why: &str| RegistryError::Invalid {
+        id: spec.id.clone(),
+        why: why.to_string(),
+    };
+    let id_ok = {
+        let mut chars = spec.id.chars();
+        spec.id.len() <= 64
+            && chars
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+    };
+    if !id_ok {
+        return Err(RegistryError::BadId(spec.id.clone()));
+    }
+    if !DRIVERS.contains(&spec.driver.as_str()) {
+        return Err(bad("unknown driver"));
+    }
+    let api = spec.driver == "api-loop";
+    if api == (spec.kind == ProviderKind::AgentCli) {
+        return Err(bad("the driver does not fit the kind"));
+    }
+    if (spec.kind == ProviderKind::AgentCli) != spec.cli.is_some() {
+        return Err(bad("an agent CLI needs its `cli` table and an API provider has none"));
+    }
+    if spec.transport == Transport::Http && !spec.allow_plain_http {
+        return Err(bad("plain HTTP needs `allow_plain_http = true`"));
+    }
+    if spec.roles_allowed.is_empty() {
+        return Err(bad("no role is allowed"));
+    }
+    let mut efforts = spec.caps.efforts.clone();
+    efforts.sort();
+    efforts.dedup();
+    if efforts.len() != spec.caps.efforts.len() {
+        return Err(bad("an effort is listed twice"));
+    }
+    if let Some(cli) = &spec.cli {
+        if cli.harness.is_empty() || cli.binary.is_empty() || cli.resume_argv.is_empty() {
+            return Err(bad("the `cli` table needs a harness, a binary and a resume command"));
+        }
+        if !cli.resume_argv.iter().any(|a| a.contains("{id}")) {
+            return Err(bad("the resume command has no `{id}`"));
+        }
+    }
+    Ok(())
+}
+
+/// The built-in spec of the Claude Code CLI.
+pub fn claude_code() -> ProviderSpec {
+    ProviderSpec {
+        id: "claude-code".into(),
+        kind: ProviderKind::AgentCli,
+        driver: "claude-cli".into(),
+        caps: Caps {
+            steer: SteerCap::Native,
+            deltas: true,
+            resume: true,
+            subagents: true,
+            per_turn_permission: true,
+            structured_output: StructuredOutput::Schema,
+            sandbox: vec![SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite, SandboxMode::Bypass],
+            tools: ToolsKind::Native,
+            vision: true,
+            context_window: None,
+            efforts: strings(&["low", "medium", "high", "xhigh", "max"]),
+        },
+        usage_source: UsageSource::Stream,
+        cost_basis: CostBasis::Subscription,
+        transport: Transport::Https,
+        allow_plain_http: false,
+        roles_allowed: Role::ALL.into_iter().filter(|r| !matches!(r, Role::Router)).collect(),
+        cli: Some(CliSpec {
+            harness: "claude".into(),
+            binary: "claude".into(),
+            preferred_paths: Vec::new(),
+            fallback_paths: vec![
+                home_path("", ".local/bin/claude"),
+                home_path("", ".local/bin/claude.exe"),
+                home_path("", ".claude/local/claude"),
+            ],
+            persistence_off_flag: "--no-session-persistence".into(),
+            resume_argv: strings(&["claude", "--resume", "{id}"]),
+            resume_hint: "Resume on {machine} as the same local user. Claude CLI and Desktop keep separate lists; a supported local Desktop can import the saved CLI session with /resume.".into(),
+            documentation_url: Some("https://code.claude.com/docs/en/desktop#coming-from-the-cli".into()),
+            isolation_help_args: Vec::new(),
+            evidence_flags: strings(&[
+                "--tools",
+                "--strict-mcp-config",
+                "--mcp-config",
+                "--safe-mode",
+                "--restricted",
+                "--no-chrome",
+                "--disable-slash-commands",
+                "--no-session-persistence",
+            ]),
+            brainstorm_flags: strings(&[
+                "--tools",
+                "--allowedTools",
+                "--strict-mcp-config",
+                "--mcp-config",
+                "--safe-mode",
+                "--restricted",
+                "--no-chrome",
+                "--disable-slash-commands",
+                "--json-schema",
+            ]),
+            features_args: Vec::new(),
+            evidence_features: Vec::new(),
+            brainstorm_features: Vec::new(),
+            native_transport: Some("stream-json".into()),
+            native_probe: Some(NativeProbe::AllFlags {
+                args: Vec::new(),
+                flags: strings(&["--input-format", "--replay-user-messages", "--session-id"]),
+            }),
+        }),
+    }
+}
+
+/// Features of the Codex CLI that a context-only answer switches off (`adapters.EVIDENCE_CODEX_FEATURES`).
+const CODEX_EVIDENCE_FEATURES: [&str; 18] = [
+    "shell_tool",
+    "unified_exec",
+    "apps",
+    "plugins",
+    "hooks",
+    "multi_agent",
+    "browser_use",
+    "computer_use",
+    "in_app_browser",
+    "image_generation",
+    "memories",
+    "workspace_dependencies",
+    "code_mode_host",
+    "code_mode",
+    "goals",
+    "request_permissions_tool",
+    "tool_suggest",
+    "enable_mcp_apps",
+];
+
+/// The built-in spec of the Codex CLI. Both of its drivers (`codex-appserver`, with `codex-exec` as the fallback
+/// before the first turn) serve this one provider.
+pub fn codex() -> ProviderSpec {
+    // Source inspection keeps the read-only shell and the mandatory code-mode host (`BRAINSTORM_CODEX_FEATURES`).
+    let brainstorm: Vec<String> = CODEX_EVIDENCE_FEATURES
+        .iter()
+        .filter(|f| !matches!(**f, "shell_tool" | "unified_exec" | "code_mode_host" | "code_mode"))
+        .map(|f| (*f).to_string())
+        .collect();
+    ProviderSpec {
+        id: "codex".into(),
+        kind: ProviderKind::AgentCli,
+        driver: "codex-appserver".into(),
+        caps: Caps {
+            steer: SteerCap::Native,
+            deltas: true,
+            resume: true,
+            subagents: false,
+            per_turn_permission: false,
+            structured_output: StructuredOutput::PostHoc,
+            sandbox: vec![SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite, SandboxMode::Bypass],
+            tools: ToolsKind::Native,
+            vision: true,
+            context_window: None,
+            efforts: strings(&["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]),
+        },
+        usage_source: UsageSource::Rpc,
+        cost_basis: CostBasis::Subscription,
+        transport: Transport::Https,
+        allow_plain_http: false,
+        roles_allowed: Role::ALL.into_iter().filter(|r| !matches!(r, Role::Router)).collect(),
+        cli: Some(CliSpec {
+            harness: "codex".into(),
+            binary: "codex".into(),
+            preferred_paths: vec![home_path_abs("macos", "/Applications/Codex.app/Contents/Resources/codex")],
+            fallback_paths: vec![home_path_abs("macos", "/Applications/Codex.app/Contents/Resources/codex")],
+            persistence_off_flag: "--ephemeral".into(),
+            resume_argv: strings(&["codex", "resume", "{id}"]),
+            resume_hint: "Resume this saved session on {machine} using the same local user and Codex history. Its worktree belongs to that machine; it is not automatically a chat on another device.".into(),
+            documentation_url: Some("https://learn.chatgpt.com/docs/developer-commands?surface=cli".into()),
+            isolation_help_args: strings(&["exec"]),
+            evidence_flags: strings(&["--ignore-user-config", "--ignore-rules", "--ephemeral", "--strict-config", "--disable"]),
+            brainstorm_flags: strings(&["--ignore-user-config", "--strict-config", "--disable"]),
+            features_args: strings(&["features", "list"]),
+            evidence_features: strings(&CODEX_EVIDENCE_FEATURES),
+            brainstorm_features: brainstorm,
+            native_transport: Some("app-server".into()),
+            native_probe: Some(NativeProbe::UsageLine { subcommand: "app-server".into() }),
+        }),
+    }
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn home_path(os: &str, path: &str) -> KnownPath {
+    KnownPath {
+        os: os.into(),
+        home_relative: true,
+        path: path.into(),
+    }
+}
+
+fn home_path_abs(os: &str, path: &str) -> KnownPath {
+    KnownPath {
+        os: os.into(),
+        home_relative: false,
+        path: path.into(),
+    }
+}
+
+/// The providers of a deployment, by id.
 #[derive(Debug, Clone)]
-pub struct ExecutorConfig;
+pub struct Registry {
+    specs: BTreeMap<String, ProviderSpec>,
+}
+
+#[derive(Deserialize)]
+struct Table {
+    #[serde(default)]
+    provider: Vec<ProviderSpec>,
+}
+
+impl Registry {
+    /// The built-in providers.
+    pub fn builtin() -> Registry {
+        let mut specs = BTreeMap::new();
+        for spec in [claude_code(), codex()] {
+            specs.insert(spec.id.clone(), spec);
+        }
+        Registry { specs }
+    }
+
+    /// The built-in providers and the `[[provider]]` tables of `text`. Each added spec is validated; an id that is
+    /// built in or defined twice is refused, so a configuration cannot quietly redefine what a driver is.
+    pub fn from_toml(text: &str) -> Result<Registry, RegistryError> {
+        let table: Table = toml::from_str(text).map_err(|e| RegistryError::Parse(e.message().to_string()))?;
+        let mut registry = Registry::builtin();
+        for spec in table.provider {
+            validate_spec(&spec)?;
+            if registry.specs.contains_key(&spec.id) {
+                return Err(RegistryError::Duplicate(spec.id));
+            }
+            registry.specs.insert(spec.id.clone(), spec);
+        }
+        Ok(registry)
+    }
+
+    /// The spec of `id`.
+    pub fn get(&self, id: &str) -> Option<&ProviderSpec> {
+        self.specs.get(id)
+    }
+
+    /// The spec whose CLI is called `harness` in v1.
+    pub fn by_harness(&self, harness: &str) -> Option<&ProviderSpec> {
+        self.specs
+            .values()
+            .find(|s| s.cli.as_ref().is_some_and(|c| c.harness == harness))
+    }
+
+    /// Every spec, by id.
+    pub fn all(&self) -> impl Iterator<Item = &ProviderSpec> {
+        self.specs.values()
+    }
+
+    /// Checks an enrollment's configuration against the provider it names: the provider exists, the effort is one
+    /// it accepts, and the argv has no empty or NUL-carrying argument.
+    pub fn check_config(&self, cfg: &ExecutorConfig) -> Result<&ProviderSpec, crate::contract::Refusal> {
+        let refuse = |reason: String| crate::contract::Refusal { reason };
+        let spec = self
+            .get(&cfg.provider)
+            .ok_or_else(|| refuse(format!("unknown provider `{}`", cfg.provider)))?;
+        if let Some(effort) = &cfg.effort
+            && !spec.caps.efforts.contains(effort)
+        {
+            return Err(refuse(format!("`{effort}` is not a reasoning effort of {}", spec.id)));
+        }
+        if cfg.args.iter().any(|a| a.is_empty() || a.contains('\0')) {
+            return Err(refuse("Harness args must be an argv list".into()));
+        }
+        Ok(spec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_built_in_specs_are_valid_and_found_by_harness() {
+        let r = Registry::builtin();
+        for spec in r.all() {
+            validate_spec(spec).unwrap();
+        }
+        assert_eq!(r.by_harness("claude").map(|s| s.id.as_str()), Some("claude-code"));
+        assert_eq!(r.by_harness("codex").map(|s| s.id.as_str()), Some("codex"));
+        assert!(r.by_harness("other").is_none());
+    }
+
+    #[test]
+    fn a_provider_is_a_table() {
+        let text = r#"
+            [[provider]]
+            id = "local-model"
+            kind = "api_chat"
+            driver = "api-loop"
+            usage_source = "none"
+            cost_basis = "local"
+            transport = "loopback_http"
+            roles_allowed = ["concierge", "judge"]
+            [provider.caps]
+            steer = "none"
+            deltas = true
+            resume = false
+            subagents = false
+            per_turn_permission = false
+            structured_output = "post_hoc"
+            sandbox = []
+            tools = "kordlet_loop"
+            vision = false
+        "#;
+        let r = Registry::from_toml(text).unwrap();
+        assert!(
+            r.get("local-model")
+                .is_some_and(|s| s.allows(Role::Judge) && !s.allows(Role::Implementer))
+        );
+        assert!(r.get("codex").is_some());
+    }
+
+    #[test]
+    fn a_configuration_cannot_redefine_a_driver_or_allow_plain_http_quietly() {
+        let mut spec = codex();
+        spec.id = "x".into();
+        spec.driver = "api-loop".into();
+        assert!(validate_spec(&spec).is_err());
+        let mut api = codex();
+        api.id = "y".into();
+        api.kind = ProviderKind::ApiChat;
+        api.driver = "api-loop".into();
+        api.cli = None;
+        api.transport = Transport::Http;
+        assert!(validate_spec(&api).is_err());
+        api.allow_plain_http = true;
+        assert!(validate_spec(&api).is_ok());
+        let text = toml::to_string(&Table2 {
+            provider: vec![codex()],
+        })
+        .unwrap();
+        assert_eq!(
+            Registry::from_toml(&text).unwrap_err(),
+            RegistryError::Duplicate("codex".into())
+        );
+    }
+
+    #[derive(Serialize)]
+    struct Table2 {
+        provider: Vec<ProviderSpec>,
+    }
+
+    #[test]
+    fn config_checks_name_the_reason() {
+        let r = Registry::builtin();
+        let mut cfg = ExecutorConfig::new("claude-code");
+        assert!(r.check_config(&cfg).is_ok());
+        cfg.effort = Some("turbo".into());
+        assert!(r.check_config(&cfg).unwrap_err().reason.contains("turbo"));
+        cfg.effort = None;
+        cfg.args = vec!["".into()];
+        assert!(r.check_config(&cfg).is_err());
+        assert!(r.check_config(&ExecutorConfig::new("nope")).is_err());
+    }
+}
