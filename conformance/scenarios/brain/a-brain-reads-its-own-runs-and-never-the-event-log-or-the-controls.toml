@@ -1,0 +1,78 @@
+name = "a-brain-reads-its-own-runs-and-never-the-event-log-or-the-controls"
+area = "brain"
+description = """
+A brain with the read scope can read a run of its own project, but not a run of another project, not the global
+event log, and not the owner's controls; the run it created carries its own name as the source."""
+guarantees = [8, 15]
+covers = ["swarmhub/server.py::Handler._brain_scope"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+authorization = "Local conformance fixture only"
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:read", "runs:create", "runs:message", "cards:merge", "runs:deploy", "nodes:manage", "usage:read"]
+projects = ["demo"]
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Inside", idempotency_key = "inside" }
+save = { mine = "/id" }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "other", idea = "Outside", idempotency_key = "outside" }
+save = { theirs = "/id" }
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/runs/${mine}"
+expect = [
+  { pointer = "/id", equals = "${mine}" },
+  { pointer = "/source", equals = "brain:brain" },
+  { pointer = "/jobs/*/lease_token", equals = [] },
+]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/runs/${theirs}"
+status = 403
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/events?after=0"
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/control"
+body = { paused = true }
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs/${mine}/cancel"
+body = {}
+status = 403
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/runs/run-unknown"
+status = 404
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [
+  { pointer = "/runs/*/id", equals = ["${mine}"] },
+  { pointer = "/paused", equals = false },
+]

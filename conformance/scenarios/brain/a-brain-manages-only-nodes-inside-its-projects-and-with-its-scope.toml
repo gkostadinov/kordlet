@@ -1,0 +1,158 @@
+name = "a-brain-manages-only-nodes-inside-its-projects-and-with-its-scope"
+area = "brain"
+description = """
+A brain with the node scope sees and changes only nodes whose every project is one of its own: it can enroll a
+node for its projects, drain it and revoke it while idle, and is refused on a node of another project or one shared
+with another project. A brain without the scope cannot even list nodes."""
+guarantees = [8, 15]
+covers = ["tests/test_brain_mcp.py::test_brain_can_revoke_an_idle_node_through_fixed_delete_route"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+authorization = "Local conformance fixture only"
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:read", "runs:create", "runs:message", "cards:merge", "runs:deploy", "nodes:manage", "usage:read"]
+projects = ["demo"]
+
+[[fixture.brains]]
+name = "reader"
+scopes = ["runs:read", "usage:read"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/nodes"
+body = { id = "demo-node", machine = "box-a", projects = ["demo"] }
+expect = [
+  { pointer = "/node/id", equals = "demo-node" },
+  { pointer = "/node/enabled", equals = true },
+  { pointer = "/node/revoked", equals = false },
+  { pointer = "/node/created_by", equals = "operator" },
+  { pointer = "/credential_path", exists = true },
+]
+
+[[step]]
+path = "/api/v1/nodes"
+body = { id = "demo-node", machine = "box-a", projects = ["demo"] }
+status = 409
+
+[[step]]
+path = "/api/v1/nodes"
+body = { id = "bad-project-node", machine = "box-a", projects = ["nowhere"] }
+status = 400
+
+[[step]]
+path = "/api/v1/nodes"
+body = { id = "../bad", machine = "box-a", projects = ["demo"] }
+status = 400
+
+[[step]]
+path = "/api/v1/nodes"
+body = { id = "other-node", machine = "box-b", projects = ["other"] }
+
+[[step]]
+path = "/api/v1/nodes"
+body = { id = "shared-node", machine = "box-c", projects = ["demo", "other"] }
+
+[[step]]
+method = "GET"
+path = "/api/v1/nodes"
+expect = [{ pointer = "/nodes/*/id", equals = ["demo-node", "other-node", "shared-node"] }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/nodes"
+expect = [{ pointer = "/nodes/*/id", equals = ["demo-node"] }]
+
+[[step]]
+as = "brain:reader"
+method = "GET"
+path = "/api/v1/nodes"
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/nodes/other-node"
+body = { enabled = false }
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/nodes/shared-node"
+body = { enabled = false }
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/nodes/nowhere"
+body = { enabled = false }
+status = 404
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/nodes/demo-node"
+body = { enabled = false }
+expect = [{ pointer = "/enabled", equals = false }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/nodes"
+expect = [
+  { pointer = "/nodes/0/enabled", equals = false },
+  { pointer = "/nodes/0/status", equals = "disabled" },
+]
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/nodes"
+body = { id = "denied-node", machine = "box-d", projects = ["other"] }
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/nodes"
+body = { id = "mine-node", machine = "box-e", projects = ["demo"] }
+expect = [{ pointer = "/node/id", equals = "mine-node" }]
+
+[[step]]
+as = "brain:brain"
+method = "DELETE"
+path = "/api/v1/nodes/other-node"
+status = 403
+
+[[step]]
+as = "brain:reader"
+method = "DELETE"
+path = "/api/v1/nodes/reader-cannot"
+status = 403
+
+[[step]]
+as = "brain:brain"
+method = "DELETE"
+path = "/api/v1/nodes/demo-node"
+expect = [{ pointer = "/revoked", equals = true }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/nodes"
+expect = [
+  { pointer = "/nodes/*/id", equals = ["demo-node", "mine-node"] },
+  { pointer = "/nodes/[id=demo-node]/0/status", equals = "revoked" },
+  { pointer = "/nodes/[id=demo-node]/0/enabled", equals = false },
+]
+
+[[step]]
+path = "/api/v1/nodes/demo-node"
+body = { enabled = true }
+status = 400
+
+[[step]]
+method = "GET"
+path = "/api/v1/nodes"
+expect = [{ pointer = "/nodes/*/id", contains = "other-node" }]

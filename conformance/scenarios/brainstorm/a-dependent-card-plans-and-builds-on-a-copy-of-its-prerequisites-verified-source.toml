@@ -1,0 +1,188 @@
+name = "a-dependent-card-plans-and-builds-on-a-copy-of-its-prerequisites-verified-source"
+area = "brainstorm"
+description = """
+When the prerequisite of a committed card is Done, the dependent card's run gets its own copy of the prerequisite's verified
+source bundle, with the same content and a new identity belonging to the new run. Its planning step is pinned to the
+verified revision and carries that copy, and so does every implementation step the plan creates, so the work continues from the
+prerequisite's change and not from the repository's base. The checkout the worker builds from the bundle is the worker's
+own behaviour and is covered by the `worker` area."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm_dependencies.py::test_verified_bundle_is_copied_to_child_and_used_by_plan_and_every_implementation"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Structured response", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "Plan is ready", questions = [], plan = { summary = "Two dependent feature cards", tasks = [{ id = "first", title = "First feature", prompt = "Implement the first feature", depends_on = [], acceptance_criteria = ["The first behavior works"] }, { id = "second", title = "Second feature", prompt = "Extend the first feature", depends_on = ["first"] }] } } }, session_id = "session-round" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev = "/revision" }
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/commit"
+body = { revision = "${rev}", idempotency_key = "commit" }
+save = { first = "/created_cards/0/id", second = "/created_cards/1/id" }
+
+[[step]]
+path = "/api/v1/cards/${first}/move"
+body = { lane = "plan" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Implementation plan", "tasks": [{"id": "feature", "title": "First feature", "prompt": "Implement", "harness": "codex"}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/cards/${first}/move"
+body = { lane = "implement" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "source.bundle", data = "VmVyaWZpZWQgcHJlcmVxdWlzaXRlIGNoZWNrcG9pbnQgYnl0ZXM=" }
+save = { art_implement = "/id", sha_implement = "/sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Passed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${art_implement}", sha256 = "${sha_implement}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } } }
+
+[[step]]
+path = "/api/v1/cards/${first}/move"
+body = { lane = "test" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "test" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "source.bundle", data = "VmVyaWZpZWQgcHJlcmVxdWlzaXRlIGNoZWNrcG9pbnQgYnl0ZXM=" }
+save = { art_test = "/id", sha_test = "/sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Passed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${art_test}", sha256 = "${sha_test}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }, commands = [{ argv = ["@python", "check.py"], returncode = 0 }] } } }
+
+[[step]]
+path = "/api/v1/cards/${first}/move"
+body = { lane = "review" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "review" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"approved": true, "summary": "Approved"}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } }
+
+[[step]]
+path = "/api/v1/cards/${first}/move"
+body = { lane = "done" }
+expect = [{ pointer = "/lane", equals = "done" }]
+
+[[step]]
+path = "/api/v1/cards/${second}/move"
+body = { lane = "plan" }
+save = { child = "/run_id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "plan" },
+  { pointer = "/job/run_id", equals = "${child}" },
+  { pointer = "/job/workspace/expected_commit", equals = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+  { pointer = "/job/workspace/bundles", len = 1 },
+  { pointer = "/job/workspace/bundles/0/sha256", equals = "${sha_test}" },
+  { pointer = "/job/workspace/bundles/0/id", not_equals = "${art_test}" },
+]
+save = { job = "/job/id", token = "/job/lease_token", seed = "/job/workspace/bundles/0/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Preserve prerequisite", "tasks": [{"id": "a", "title": "Second A", "prompt": "Extend A", "harness": "codex"}, {"id": "b", "title": "Second B", "prompt": "Extend B", "harness": "claude"}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } }
+
+[[step]]
+path = "/api/v1/cards/${second}/move"
+body = { lane = "implement" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "implement" },
+  { pointer = "/job/run_id", equals = "${child}" },
+  { pointer = "/job/workspace/bundles/0/id", equals = "${seed}" },
+  { pointer = "/job/workspace/bundles/0/sha256", equals = "${sha_test}" },
+]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Passed", data = { git = { base_commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "implement" },
+  { pointer = "/job/run_id", equals = "${child}" },
+  { pointer = "/job/workspace/bundles/0/id", equals = "${seed}" },
+  { pointer = "/job/workspace/bundles/0/sha256", equals = "${sha_test}" },
+]

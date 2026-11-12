@@ -1,0 +1,106 @@
+name = "an-expired-lease-is-fenced-and-the-round-is-retried-by-the-selected-lead"
+area = "brainstorm"
+description = """
+If the worker of a round disappears, its lease expires and the round is queued again for the same agent. The first
+worker's late result is refused, leaves the draft unchanged, and the retry's result is the one that counts. The expiry
+is on record."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm_recovery.py::test_lease_expiry_fences_old_completion_and_retries_selected_brain"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+max_attempts = 3
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[fixture.workers]]
+id = "worker-two"
+projects = ["demo"]
+harnesses = ["claude"]
+machine = "peer"
+
+[[fixture.workers]]
+id = "codex-only"
+projects = ["demo"]
+harnesses = ["codex"]
+machine = "other"
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft", brain_harness = "claude" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { first = "/job/id", first_token = "/job/lease_token" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { brain_run = "/brain_run_id" }
+
+[[step]]
+kill_worker = "worker"
+
+[[step]]
+advance_clock = "95s"
+keep_fresh = ["worker-two"]
+
+[[step]]
+tick = true
+
+[[step]]
+advance_clock = "20s"
+
+[[step]]
+as = "worker:worker-two"
+path = "/api/v1/workers/worker-two/heartbeat"
+body = {}
+
+[[step]]
+as = "worker:worker-two"
+path = "/api/v1/workers/worker-two/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "brainstorm" },
+  { pointer = "/job/id", equals = "${first}" },
+]
+save = { job2 = "/job/id", token2 = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${first}", lease_token = "${first_token}", result = { ok = true, summary = "Late result", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "Plan is ready", questions = [], plan = { summary = "Two dependent feature cards", tasks = [{ id = "first", title = "First feature", prompt = "Implement the first feature", depends_on = [], acceptance_criteria = ["The first behavior works"] }, { id = "second", title = "Second feature", prompt = "Extend the first feature", depends_on = ["first"] }] } } } } }
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [{ pointer = "/revision", equals = 0 }]
+
+[[step]]
+as = "worker:worker-two"
+path = "/api/v1/workers/worker-two/complete"
+body = { job_id = "${job2}", lease_token = "${token2}", result = { ok = true, summary = "Retry result", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "Plan is ready", questions = [], plan = { summary = "Two dependent feature cards", tasks = [{ id = "first", title = "First feature", prompt = "Implement the first feature", depends_on = [], acceptance_criteria = ["The first behavior works"] }, { id = "second", title = "Second feature", prompt = "Extend the first feature", depends_on = ["first"] }] } } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [{ pointer = "/status", equals = "ready" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/events?after=0&run_id=${brain_run}"
+expect = [{ pointer = "/events/*/kind", contains = "job.lease_expired" }]

@@ -1,0 +1,112 @@
+name = "an-external-plan-replaces-the-planner-and-needs-the-enrolled-base-commit"
+area = "brain"
+description = """
+A brain that has already planned submits its plan with the base commit it was made against. The planning step is
+recorded as done, the implementation steps follow with the harnesses the plan names, and the run remembers who
+submitted it. A plan without a base commit, or with a malformed one, is refused and creates nothing. On a board
+card the plan is kept, and no run starts until the card is moved."""
+guarantees = [8, 15]
+covers = [
+  "tests/test_brain_mcp.py::test_submit_plan_preserves_explicit_dag_and_external_brain",
+  "tests/test_brain_mcp.py::test_external_brain_can_create_a_board_card_without_another_planner",
+]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+authorization = "Local conformance fixture only"
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:read", "runs:create", "runs:message", "cards:merge", "runs:deploy", "nodes:manage", "usage:read"]
+projects = ["demo"]
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Feature", brain_harness = "codex", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Two harnesses", tasks = [{ id = "feature", title = "Feature", prompt = "Implement the feature", harness = "claude", depends_on = [] }] }, idempotency_key = "plan-one" }
+expect = [{ pointer = "/status", equals = "running" }]
+save = { run = "/id" }
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/source", equals = "brain:brain" },
+  { pointer = "/brain_harness", equals = "codex" },
+  { pointer = "/jobs/*/stage", equals = ["plan", "implement"] },
+  { pointer = "/jobs/*/status", equals = ["succeeded", "queued"] },
+  { pointer = "/jobs/*/harness", equals = ["codex", "claude"] },
+]
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Feature", brain_harness = "codex", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Two harnesses", tasks = [{ id = "feature", title = "Feature", prompt = "Implement the feature", harness = "claude", depends_on = [] }] }, idempotency_key = "plan-one" }
+expect = [{ pointer = "/id", equals = "${run}" }]
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs"
+body = { project = "demo", idea = "No base", brain_harness = "codex", external_plan = { summary = "Two harnesses", tasks = [{ id = "feature", title = "Feature", prompt = "Implement the feature", harness = "claude", depends_on = [] }] }, idempotency_key = "plan-two" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Bad base", brain_harness = "codex", base_commit = "INVALIDINVALIDINVALIDINVALIDINVALIDINVALID", external_plan = { summary = "Two harnesses", tasks = [{ id = "feature", title = "Feature", prompt = "Implement the feature", harness = "claude", depends_on = [] }] }, idempotency_key = "plan-three" }
+status = 400
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Short base", brain_harness = "codex", base_commit = "abc123", external_plan = { summary = "Two harnesses", tasks = [{ id = "feature", title = "Feature", prompt = "Implement the feature", harness = "claude", depends_on = [] }] }, idempotency_key = "plan-four" }
+status = 400
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/runs", len = 1 }]
+
+[[step]]
+id = "card"
+as = "brain:brain"
+path = "/api/v1/cards"
+body = { project = "demo", description = "Build the feature", idempotency_key = "ext-card", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Two harnesses", tasks = [{ id = "feature", title = "Feature", prompt = "Implement the feature", harness = "claude", depends_on = [] }] }, autopilot = false }
+expect = [
+  { pointer = "/created_by", equals = "brain:brain" },
+  { pointer = "/lane", equals = "backlog" },
+  { pointer = "/run_id", exists = false },
+  { pointer = "/external_plan/tasks/0/harness", equals = "claude" },
+  { pointer = "/external_plan/tasks/0/id", equals = "feature" },
+]
+save = { card = "/id" }
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/external_plan/summary", equals = "Two harnesses" },
+  { pointer = "/run_id", exists = false },
+]
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/cards"
+body = { project = "demo", description = "Build the feature", idempotency_key = "ext-card", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Two harnesses", tasks = [{ id = "feature", title = "Feature", prompt = "Implement the feature", harness = "claude", depends_on = [] }] }, autopilot = false }
+expect = [{ pointer = "/id", equals = "${card}" }]
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/cards"
+body = { project = "demo", description = "A different request", idempotency_key = "ext-card", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Two harnesses", tasks = [{ id = "feature", title = "Feature", prompt = "Implement the feature", harness = "claude", depends_on = [] }] }, autopilot = false }
+status = 409
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/runs", len = 1 }]

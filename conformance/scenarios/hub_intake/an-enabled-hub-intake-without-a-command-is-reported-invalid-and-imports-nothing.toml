@@ -1,0 +1,31 @@
+name = "an-enabled-hub-intake-without-a-command-is-reported-invalid-and-imports-nothing"
+area = "hub_intake"
+description = """
+An intake that is switched on but names no command to read with is an invalid configuration: the controller reports it in a
+word, as unavailable with the reason `invalid_configuration`, there is nothing it could read, and the board stays empty."""
+guarantees = [9, 15]
+covers = ["tests/test_hub_intake.py::test_disabled_or_invalid_intake_does_not_start_a_read"]
+
+[fixture.projects.approved]
+managed = true
+completion_action = "verify"
+authorization = "Observe approved existing external work"
+
+[fixture.projects.fixture]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+hub_intake = { enabled = true }
+
+[[step]]
+wait = { get = "/api/v1/events?after=0", timeout = "60s", until = [{ pointer = "/events/*/kind", contains = "hub_intake.unavailable" }] }
+
+[[step]]
+method = "GET"
+path = "/api/v1/events?after=0"
+expect = [{ pointer = "/events/[kind=hub_intake.unavailable]/0/data/reason", equals = "invalid_configuration" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/cards", len = 0 }]

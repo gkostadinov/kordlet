@@ -1,0 +1,104 @@
+name = "an-owner-retry-is-a-new-job-with-the-saved-prompt-and-adds-no-human-message"
+area = "brainstorm"
+description = """
+After a round fails for good, the owner's retry creates a new job for the same agent with the same prompt and a fresh
+attempt count, adds no message that the owner did not write, replays exactly under its key also after a restart, and
+a second retry under another key is a 409. The old job is left as it was."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm_response.py::test_owner_retry_after_deadline_and_cap_is_new_job_without_fake_human_message"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+max_attempts = 3
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft", brain_harness = "claude" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token", prompt1 = "/job/prompt" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Unknown planning failure", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [{ pointer = "/status", equals = "blocked" }]
+save = { rev = "/revision", brain_run = "/brain_run_id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { last = "/messages/-1/text" }
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/retry"
+body = { revision = "${rev}", idempotency_key = "owner-retry" }
+expect = [
+  { pointer = "/active_job_id", not_equals = "${job}" },
+  { pointer = "/messages/-1/text", equals = "${last}" },
+]
+save = { new_job = "/active_job_id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "brainstorm" },
+  { pointer = "/job/id", equals = "${new_job}" },
+  { pointer = "/job/prompt", equals = "${prompt1}" },
+  { pointer = "/job/harness", equals = "claude" },
+  { pointer = "/job/attempt", equals = 1 },
+]
+save = { job2 = "/job/id", token2 = "/job/lease_token" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${brain_run}"
+expect = [
+  { pointer = "/jobs", len = 2 },
+  { pointer = "/jobs/[id=${job}]/0/status", equals = "failed" },
+]
+
+[[step]]
+restart_controller = true
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/retry"
+body = { revision = "${rev}", idempotency_key = "owner-retry" }
+expect = [{ pointer = "/active_job_id", equals = "${new_job}" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${brain_run}"
+expect = [{ pointer = "/jobs", len = 2 }]
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/retry"
+body = { revision = "${rev}", idempotency_key = "duplicate-new" }
+status = 409
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/cards", equals = [] }]

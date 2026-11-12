@@ -1,0 +1,108 @@
+name = "an-explicit-question-is-read-only-even-when-it-says-merge"
+area = "answers"
+description = """
+A message of kind question is always answered read-only, whatever it says, and creates no run; only an explicit
+action, or the canonical bare request to merge, can start a publication."""
+guarantees = [6, 15]
+covers = ["tests/test_followups.py::test_canonical_merge_is_deterministic_but_explicit_question_is_always_readonly"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+completion_action = "verify"
+merge_policy = "never"
+max_repairs = 0
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[fixture.brains]]
+name = "agent"
+scopes = ["runs:read", "runs:message", "runs:create"]
+projects = ["demo"]
+
+[[fixture.brains]]
+name = "talker"
+scopes = ["runs:read", "runs:message"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "The original human request", idempotency_key = "parent", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "source.bundle", data = "Zml4dHVyZSBleGFjdCBpbW11dGFibGUgR2l0IGNoZWNrcG9pbnQgYnl0ZXM=" }
+save = { art_implement = "/id", sha_implement = "/sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Implemented source", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${art_implement}", sha256 = "${sha_implement}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "test" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "source.bundle", data = "Zml4dHVyZSBleGFjdCBpbW11dGFibGUgR2l0IGNoZWNrcG9pbnQgYnl0ZXM=" }
+save = { art_test = "/id", sha_test = "/sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Trusted checks passed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${art_test}", sha256 = "${sha_test}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }, commands = [{ argv = ["@python", "check.py"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "review" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"approved":true,"summary":"Exact source independently reviewed"}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+save = { status0 = "/status" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/runs", len = 1 }]
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { kind = "question", text = "merge results", idempotency_key = "q" }
+expect = [
+  { pointer = "/job/stage", equals = "answer" },
+  { pointer = "/message/action", exists = false },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/runs", len = 1 }]

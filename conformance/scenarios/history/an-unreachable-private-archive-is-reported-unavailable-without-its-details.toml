@@ -1,0 +1,31 @@
+name = "an-unreachable-private-archive-is-reported-unavailable-without-its-details"
+area = "history"
+description = """
+When the history importer is enabled but its reader credential cannot be used, the overview reports the archive as
+unavailable with a fixed reason, shows none of the failure's details, and the board keeps working."""
+guarantees = [9, 15]
+covers = ["tests/test_session_history.py::test_reader_outage_preserves_imported_records"]
+forbidden_strings = ["reader-credential-path-sentinel"]
+
+[fixture.projects.demo]
+history_only = true
+authorization = "History questions only"
+
+[fixture.controller]
+session_history = { enabled = true, token_file = "/nonexistent/reader-credential-path-sentinel.key" }
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/history/availability", equals = "unavailable" }] }
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/history/reason", equals = "private_archive_unavailable" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [
+  { pointer = "/cards", equals = [] },
+  { pointer = "/lanes", len = 6 },
+]

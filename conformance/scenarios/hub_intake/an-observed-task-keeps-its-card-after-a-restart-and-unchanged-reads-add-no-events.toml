@@ -1,0 +1,52 @@
+name = "an-observed-task-keeps-its-card-after-a-restart-and-unchanged-reads-add-no-events"
+area = "hub_intake"
+description = """
+A restart does not import a task twice: the card keeps its identity, and a read in which nothing changed adds no event;
+the card of a task that is new in that read shows the read happened."""
+guarantees = [9, 15]
+covers = ["tests/test_hub_intake.py::test_origin_dedup_survives_restart_and_unchanged_polls_do_not_add_events"]
+
+[fixture.projects.approved]
+managed = true
+completion_action = "verify"
+authorization = "Observe approved existing external work"
+
+[fixture.projects.fixture]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+hub_intake = { enabled = true, command = ["${python}", "${repo.hub}/read_only_hub.py", "${origin.hub}"], project_map = { "/original/source" = "approved" }, since = "2026-01-01T00:00:00+00:00", interval_s = 15, timeout_s = 5 }
+
+[[fixture.repos]]
+name = "hub"
+files = { "read_only_hub.py" = "import json, subprocess, sys\nfrom pathlib import Path\nif sys.argv[2:] not in ([\"tasks\"], [\"agents\"]):\n    raise SystemExit(92)\nraw = subprocess.run([\"git\", \"--git-dir\", sys.argv[1], \"show\", \"main:fixture.json\"], capture_output=True, text=True, check=True).stdout\nrows = json.loads(raw)\nif rows.get(\"unavailable\"):\n    print(\"Bearer fixture-private-diagnostic\", file=sys.stderr)\n    raise SystemExit(3)\nprint(json.dumps(rows[sys.argv[2]]))\n", "fixture.json" = "{\"tasks\": [{\"id\": \"task-approved-1\", \"title\": \"approved-1\", \"description\": \"Human-authorized existing work\", \"project\": \"/original/source\", \"created_by\": \"direct-codex\", \"owner\": \"direct-codex\", \"created_at\": \"2026-06-01T00:00:00+00:00\", \"updated_at\": \"2026-06-01T00:00:01+00:00\", \"status\": \"active\", \"note\": \"Stage: plan\\nInspecting the approved source\", \"claim\": {\"machine\": \"original-machine\"}}], \"agents\": [{\"id\": \"direct-codex\", \"machine\": \"original-machine\", \"tool\": \"codex\", \"thread\": \"original-chat-123\", \"heartbeat_at\": \"2026-06-01T00:00:01+00:00\"}]}" }
+
+[[step]]
+wait = { get = "/api/v1/board", timeout = "60s", until = [{ pointer = "/cards", len = 1 }] }
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+save = { card = "/cards/0/id" }
+
+[[step]]
+restart_controller = true
+
+[[step]]
+move_destination = { repo = "hub", files = { "fixture.json" = "{\"tasks\": [{\"id\": \"task-approved-1\", \"title\": \"approved-1\", \"description\": \"Human-authorized existing work\", \"project\": \"/original/source\", \"created_by\": \"direct-codex\", \"owner\": \"direct-codex\", \"created_at\": \"2026-06-01T00:00:00+00:00\", \"updated_at\": \"2026-06-01T00:00:01+00:00\", \"status\": \"active\", \"note\": \"Stage: plan\\nInspecting the approved source\", \"claim\": {\"machine\": \"original-machine\"}}, {\"id\": \"task-second-one\", \"title\": \"second-one\", \"description\": \"Human-authorized existing work\", \"project\": \"/original/source\", \"created_by\": \"direct-codex\", \"owner\": \"direct-codex\", \"created_at\": \"2026-06-01T00:00:00+00:00\", \"updated_at\": \"2026-06-01T00:00:02+00:00\", \"status\": \"active\", \"note\": \"Stage: plan\\nInspecting the approved source\", \"claim\": {\"machine\": \"original-machine\"}}], \"agents\": [{\"id\": \"direct-codex\", \"machine\": \"original-machine\", \"tool\": \"codex\", \"thread\": \"original-chat-123\", \"heartbeat_at\": \"2026-06-01T00:00:01+00:00\"}]}" }, message = "Update the hub" }
+
+[[step]]
+wait = { get = "/api/v1/board", timeout = "60s", until = [{ pointer = "/cards", len = 2 }] }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [{ pointer = "/lane", equals = "plan" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/events?after=0"
+expect = [
+  { pointer = "/events/[kind=card.external_imported]", len = 2 },
+  { pointer = "/events/[kind=card.external_updated]", len = 0 },
+]

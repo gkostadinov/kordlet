@@ -1,0 +1,193 @@
+name = "repository-previews-report-real-metadata-and-never-invent-it"
+area = "projects"
+description = """
+A preview reports the repository's current name, default branch, branches with their protection and the
+verification command its manifest suggests, all read through the owner's existing login. A repository that moved, one
+whose branch metadata is malformed or has no default branch, and a failed read are all unavailable with a reason, never
+a made-up branch, and a failed read leaks none of the tool's error output."""
+guarantees = [15]
+covers = [
+  "tests/test_projects.py::test_real_git_metadata_and_manifest_suggestion_without_execution",
+  "tests/test_projects.py::test_failure_is_actionable_without_private_stderr_or_synthetic_branch",
+  "tests/test_projects.py::test_moved_repo_or_invalid_protection_never_becomes_enrollment",
+  "tests/test_projects.py::test_preview_failure_prevents_durable_unverified_project",
+]
+forbidden_strings = ["NEVER_PUBLISH credential"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+project_management = { github_cli = "${workdir}/bin/claude" }
+
+[[fixture.workers]]
+id = "ghstub"
+kind = "process"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n" }
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "branches"]
+lines = ['[{"name": "main", "protected": true}, {"name": "preview", "protected": false}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "contents/package.json"]
+lines = ['{"encoding": "base64", "content": "eyJzY3JpcHRzIjogeyJ0ZXN0IjogInZpdGVzdCBydW4ifX0="}']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "contents"]
+lines = ['[{"name": "package.json", "type": "file"}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo"]
+lines = ['{"full_name": "owner/repo", "name": "repo", "default_branch": "main"}']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/moved", "branches"]
+lines = ['[{"name": "main", "protected": true}, {"name": "preview", "protected": false}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/moved", "contents"]
+lines = ["[]"]
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/moved"]
+lines = ['{"full_name": "other/moved", "name": "moved", "default_branch": "main"}']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/badprotect", "branches"]
+lines = ['[{"name": "main", "protected": "false"}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/badprotect", "contents"]
+lines = ["[]"]
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/badprotect"]
+lines = ['{"full_name": "owner/badprotect", "name": "badprotect", "default_branch": "main"}']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/emptybranches", "branches"]
+lines = ["[]"]
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/emptybranches", "contents"]
+lines = ["[]"]
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/emptybranches"]
+lines = ['{"full_name": "owner/emptybranches", "name": "emptybranches", "default_branch": "main"}']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/fail"]
+stderr = ["NEVER_PUBLISH credential"]
+exit_code = 1
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/*/id", contains = "ghstub" }] }
+
+[[step]]
+path = "/api/v1/projects/preview"
+body = { github_repo = "https://github.com/owner/repo" }
+expect = [
+  { pointer = "/available", equals = true },
+  { pointer = "/github_repo", equals = "owner/repo" },
+  { pointer = "/name", equals = "repo" },
+  { pointer = "/default_branch", equals = "main" },
+  { pointer = "/branches", equals = [{ name = "main", protected = true }, { name = "preview", protected = false }] },
+  { pointer = "/suggested_test_command", equals = "npm test" },
+  { pointer = "/source", equals = "github_cli" },
+  { pointer = "/truncated", equals = false },
+]
+
+[[step]]
+path = "/api/v1/projects/preview"
+body = { github_repo = "owner/moved" }
+expect = [
+  { pointer = "/available", equals = false },
+  { pointer = "/branches", equals = [] },
+  { pointer = "/default_branch", exists = false },
+  { pointer = "/reason", exists = true },
+]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/moved", idempotency_key = "refused-moved" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/preview"
+body = { github_repo = "owner/badprotect" }
+expect = [
+  { pointer = "/available", equals = false },
+  { pointer = "/branches", equals = [] },
+  { pointer = "/default_branch", exists = false },
+  { pointer = "/reason", exists = true },
+]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/badprotect", idempotency_key = "refused-badprotect" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/preview"
+body = { github_repo = "owner/emptybranches" }
+expect = [
+  { pointer = "/available", equals = false },
+  { pointer = "/branches", equals = [] },
+  { pointer = "/default_branch", exists = false },
+  { pointer = "/reason", exists = true },
+]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/emptybranches", idempotency_key = "refused-emptybranches" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/preview"
+body = { github_repo = "owner/fail" }
+expect = [
+  { pointer = "/available", equals = false },
+  { pointer = "/branches", equals = [] },
+  { pointer = "/default_branch", exists = false },
+  { pointer = "/reason", exists = true },
+]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/fail", idempotency_key = "refused-fail" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/preview"
+body = { github_repo = "owner/fail" }
+expect = [{ pointer = "/reason", contains = "gh login" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects/*/id", equals = ["demo"] }]

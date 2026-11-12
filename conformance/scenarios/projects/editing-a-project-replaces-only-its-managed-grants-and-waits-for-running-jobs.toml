@@ -1,0 +1,138 @@
+name = "editing-a-project-replaces-only-its-managed-grants-and-waits-for-running-jobs"
+area = "projects"
+description = """
+Selecting other workers moves the project's grant from the old workers to the new ones and leaves their own
+static grants alone; the same edit under the same key is a replay. While a job of the project runs, edits to its
+setup are a 409, and the repository's identity is immutable."""
+guarantees = [15]
+covers = ["tests/test_projects.py::test_edit_replaces_only_managed_grants_and_is_gated_during_jobs"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+project_management = { github_cli = "${workdir}/bin/claude" }
+
+[[fixture.workers]]
+id = "ghstub"
+kind = "process"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "beta"
+projects = ["demo"]
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n" }
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "branches"]
+lines = ['[{"name": "main", "protected": true}, {"name": "preview", "protected": false}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "contents"]
+lines = ["[]"]
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo"]
+lines = ['{"full_name": "owner/repo", "name": "repo", "default_branch": "main"}']
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/*/id", contains = "ghstub" }] }
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "create", worker_ids = ["alpha"], test_command = "npm test" }
+save = { pid = "/project/id" }
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [{ pointer = "/projects/*/id", equals = ["${pid}"] }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { worker_ids = ["beta"], name = "Edited", idempotency_key = "edit-1" }
+expect = [
+  { pointer = "/project/name", equals = "Edited" },
+  { pointer = "/project/selected_workers", equals = ["beta"] },
+]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { worker_ids = ["beta"], name = "Edited", idempotency_key = "edit-1" }
+expect = [{ pointer = "/project/name", equals = "Edited" }]
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [{ pointer = "/projects", equals = [] }]
+
+[[step]]
+as = "worker:beta"
+method = "GET"
+path = "/api/v1/workers/beta/projects"
+expect = [{ pointer = "/projects/*/id", equals = ["${pid}"] }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/register"
+body = { id = "alpha", machine = "alpha", harnesses = ["codex", "claude"], projects = ["demo"] }
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/register"
+body = { id = "beta", machine = "beta", harnesses = ["codex", "claude"], projects = ["demo", "${pid}"] }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/register"
+body = { id = "alpha", machine = "alpha", harnesses = ["codex", "claude"], projects = ["demo", "${pid}"] }
+status = 403
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "${pid}", idea = "Do the work", idempotency_key = "work" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "cargo test" }
+status = 409
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { name = "Renamed while running" }
+status = 409
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { github_repo = "another/repo" }
+status = 400
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [
+  { pointer = "/projects/[id=${pid}]/0/name", equals = "Edited" },
+  { pointer = "/projects/[id=${pid}]/0/test_command", equals = "npm test" },
+]

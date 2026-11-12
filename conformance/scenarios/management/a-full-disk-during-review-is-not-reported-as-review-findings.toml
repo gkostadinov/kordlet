@@ -1,0 +1,91 @@
+name = "a-full-disk-during-review-is-not-reported-as-review-findings"
+area = "management"
+description = """
+When review stops because the machine ran out of disk space, the card names the machine and the disk, does not
+say the reviewer asked for changes, offers no repair round, offers a way to open the machines, and puts retry first."""
+guarantees = [6, 15]
+covers = ["tests/test_attention.py::test_full_disk_during_review_is_not_reported_as_review_findings"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["true"]]
+max_repairs = 0
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+allowed_harnesses = ["codex"]
+test_commands = [["true"]]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "w"
+projects = ["demo", "other"]
+machine = "win"
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Add CSV export", autopilot = true, start_immediately = true }
+save = { card = "/id", run = "/run_id" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Plan ready", "tasks": [{"id": "a", "title": "CSV", "prompt": "Implement", "harness": "codex", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Implemented", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "test" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "passed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["true"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "review" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "This machine is out of disk space: fatal: cannot create directory at 'x': No space left on device", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, failure = { category = "runtime", reason = "disk_full" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/attention/title", equals = "win ran out of disk space" },
+  { pointer = "/attention/explanation", not_contains = "asked for changes" },
+  { pointer = "/attention/actions/*/id", not_contains = "repair" },
+  { pointer = "/attention/actions/*/id", contains = "open-machines" },
+  { pointer = "/attention/actions/0/id", equals = "retry" },
+]

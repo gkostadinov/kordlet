@@ -1,0 +1,44 @@
+# Every test of tests/test_server_portable.py and tests/test_router_eval.py. The archive commands and the router evaluation are
+# offline tools; what the running controller promises about moving its data and serving evidence is pinned by the scenarios.
+
+area = "portability"
+
+[[test]]
+test = "tests/test_server_portable.py::test_private_api_and_worker_scope"
+scenarios = ["the-private-api-is-owner-scoped-and-a-worker-credential-cannot-start-work"]
+
+[[test]]
+test = "tests/test_server_portable.py::test_json_evidence_roundtrips_without_overwriting_its_metadata"
+scenarios = ["json-evidence-round-trips-byte-for-byte-with-its-metadata"]
+
+[[test]]
+test = "tests/test_server_portable.py::test_migration_preserves_ids_history_and_credentials"
+scenarios = ["a-controller-restarted-on-its-data-keeps-ids-history-credentials-and-state"]
+
+[[test]]
+test = "tests/test_server_portable.py::test_migration_keeps_private_project_credentials_and_worker_tls"
+dropped = "an offline command of the command line (`backup` and `restore` of the state directory), not an HTTP behaviour; ported with the Rust backup of P1-23. The part a running controller guarantees, that its data survives a restart, is pinned by `a-controller-restarted-on-its-data...`"
+
+[[test]]
+test = "tests/test_server_portable.py::test_backup_refuses_active_work"
+dropped = "an offline command of the command line (`backup` and `restore` of the state directory), not an HTTP behaviour; ported with the Rust backup of P1-23. The part a running controller guarantees, that its data survives a restart, is pinned by `a-controller-restarted-on-its-data...`"
+
+[[test]]
+test = "tests/test_router_eval.py::test_offline_comparison_never_uses_network"
+dropped = "an offline evaluation tool of the command line (`router-eval`) and the router's own configuration object, neither an HTTP behaviour of the controller; ported with the Rust scheduler tests in P1-05 and the evaluation tooling. The controller's use of an external router is pinned by the `scheduler` area"
+
+[[test]]
+test = "tests/test_router_eval.py::test_accepted_accuracy_is_separate_from_fallback_accuracy"
+dropped = "an offline evaluation tool of the command line (`router-eval`) and the router's own configuration object, neither an HTTP behaviour of the controller; ported with the Rust scheduler tests in P1-05 and the evaluation tooling. The controller's use of an external router is pinned by the `scheduler` area"
+
+[[test]]
+test = "tests/test_router_eval.py::test_live_requires_explicit_profiles"
+dropped = "an offline evaluation tool of the command line (`router-eval`) and the router's own configuration object, neither an HTTP behaviour of the controller; ported with the Rust scheduler tests in P1-05 and the evaluation tooling. The controller's use of an external router is pinned by the `scheduler` area"
+
+[[test]]
+test = "tests/test_router_eval.py::test_endpoint_options_make_endpoint_the_only_switch"
+dropped = "an offline evaluation tool of the command line (`router-eval`) and the router's own configuration object, neither an HTTP behaviour of the controller; ported with the Rust scheduler tests in P1-05 and the evaluation tooling. The controller's use of an external router is pinned by the `scheduler` area"
+
+[[test]]
+test = "tests/test_router_eval.py::test_jsonl_fixture_reader"
+dropped = "an offline evaluation tool of the command line (`router-eval`) and the router's own configuration object, neither an HTTP behaviour of the controller; ported with the Rust scheduler tests in P1-05 and the evaluation tooling. The controller's use of an external router is pinned by the `scheduler` area"

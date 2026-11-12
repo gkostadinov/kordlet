@@ -1,0 +1,78 @@
+name = "a-worker-cannot-forge-the-controllers-format-retry"
+area = "brainstorm"
+description = """
+A result that merely claims to be a validated format failure, or that carries an artifact it was never given, does
+not earn the controller's automatic retry: the draft is blocked and nothing is requeued."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm_response.py::test_worker_cannot_forge_controller_format_retry_after_failed_or_foreign_evidence"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+max_attempts = 3
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft", brain_harness = "claude" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Malformed reply", error = "brainstorm_response_format", data = { brainstorm_format_validated = true } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [{ pointer = "/status", equals = "blocked" }]
+save = { rev = "/revision" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/retry"
+body = { revision = "${rev}", idempotency_key = "new-round" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Malformed reply", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } }, artifacts = [{ id = "foreign-artifact", sha256 = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" }] } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [{ pointer = "/status", equals = "blocked" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]

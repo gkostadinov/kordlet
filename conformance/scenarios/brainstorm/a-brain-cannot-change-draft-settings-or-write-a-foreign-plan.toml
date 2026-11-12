@@ -1,0 +1,131 @@
+name = "a-brain-cannot-change-draft-settings-or-write-a-foreign-plan"
+area = "brainstorm"
+description = """
+A brain holding every scope cannot turn on autopilot, change CI repair, the title or the target branch of a draft,
+and no brain, empty-scope brain or worker can write a plan into a draft of a project it does not own. The draft keeps
+its revision, and a brain with no project sees no draft on the board."""
+guarantees = [8, 15]
+covers = ["tests/test_brainstorm_api_security.py::test_draft_settings_and_foreign_plans_cannot_be_written_with_all_brain_scopes"]
+
+[fixture.projects.allowed]
+allowed_harnesses = ["codex"]
+test_commands = [["python3", "-m", "unittest"]]
+authorization = "Local conformance fixture only"
+
+[fixture.projects.private]
+allowed_harnesses = ["codex"]
+test_commands = [["python3", "-m", "unittest"]]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "fixture-worker"
+projects = ["allowed", "private"]
+harnesses = ["codex"]
+machine = "fixture"
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:read", "runs:create", "runs:message", "cards:merge", "runs:deploy", "nodes:manage", "usage:read"]
+projects = ["allowed"]
+
+[[fixture.brains]]
+name = "empty"
+scopes = ["runs:read", "runs:create", "runs:message", "cards:merge", "runs:deploy", "nodes:manage", "usage:read"]
+projects = []
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "allowed", idea = "Discuss an isolated feature", idempotency_key = "draft-allowed" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:fixture-worker"
+path = "/api/v1/workers/fixture-worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:fixture-worker"
+path = "/api/v1/workers/fixture-worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Deterministic test response", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "Ready for owner approval", questions = [], plan = { summary = "One feature", tasks = [{ id = "feature", title = "Implement the feature", prompt = "Make the approved change", depends_on = [] }] } } }, session_id = "test-round-one" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev_draft = "/revision" }
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "private", idea = "Discuss an isolated feature", idempotency_key = "draft-private" }
+save = { private = "/id" }
+
+[[step]]
+as = "worker:fixture-worker"
+path = "/api/v1/workers/fixture-worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:fixture-worker"
+path = "/api/v1/workers/fixture-worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Deterministic test response", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "Ready for owner approval", questions = [], plan = { summary = "One feature", tasks = [{ id = "feature", title = "Implement the feature", prompt = "Make the approved change", depends_on = [] }] } } }, session_id = "test-round-one" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${private}"
+save = { rev_private = "/revision" }
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/brainstorms/${draft}"
+body = { autopilot = true, revision = "${rev_draft}", idempotency_key = "denied-autopilot" }
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/brainstorms/${draft}"
+body = { ci_autofix = false, revision = "${rev_draft}", idempotency_key = "denied-ci_autofix" }
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/brainstorms/${draft}"
+body = { title = "Changed", revision = "${rev_draft}", idempotency_key = "denied-title" }
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/brainstorms/${draft}"
+body = { target_branch = "another", revision = "${rev_draft}", idempotency_key = "denied-target_branch" }
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [{ pointer = "/revision", equals = "${rev_draft}" }]
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/brainstorms/${private}"
+body = { plan = { summary = "Two dependent feature cards", tasks = [{ id = "first", title = "First feature", prompt = "Implement the first feature", depends_on = [], acceptance_criteria = ["The first behavior works"] }, { id = "second", title = "Second feature", prompt = "Extend the first feature", depends_on = ["first"] }] }, revision = "${rev_private}", idempotency_key = "foreign-brainbra" }
+status = 403
+
+[[step]]
+as = "brain:empty"
+path = "/api/v1/brainstorms/${private}"
+body = { plan = { summary = "Two dependent feature cards", tasks = [{ id = "first", title = "First feature", prompt = "Implement the first feature", depends_on = [], acceptance_criteria = ["The first behavior works"] }, { id = "second", title = "Second feature", prompt = "Extend the first feature", depends_on = ["first"] }] }, revision = "${rev_private}", idempotency_key = "foreign-brainemp" }
+status = 403
+
+[[step]]
+as = "worker:fixture-worker"
+path = "/api/v1/brainstorms/${private}"
+body = { plan = { summary = "Two dependent feature cards", tasks = [{ id = "first", title = "First feature", prompt = "Implement the first feature", depends_on = [], acceptance_criteria = ["The first behavior works"] }, { id = "second", title = "Second feature", prompt = "Extend the first feature", depends_on = ["first"] }] }, revision = "${rev_private}", idempotency_key = "foreign-workerfix" }
+status = 403
+
+[[step]]
+as = "brain:empty"
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/brainstorms", equals = [] }]

@@ -1,0 +1,106 @@
+name = "an-agent-answer-is-context-only-and-cannot-replace-the-approved-plan"
+area = "brainstorm"
+description = """
+When an agent that may answer from context alone is available, the question is queued as an answer step with no
+checkout; while it is pending the group offers no second question (409), and when the agent answers the answer is added
+as a message while the plan and the cards stay exactly as approved."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm_followups.py::test_agent_answer_is_context_only_and_cannot_replace_approved_plan"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+evidence_answer_workers = ["worker"]
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+extra = { evidence_answers = true, evidence_harnesses = ["codex"] }
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Structured response", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "Plan is ready", questions = [], plan = { summary = "Two dependent feature cards", tasks = [{ id = "first", title = "First feature", prompt = "Implement the first feature", depends_on = [], acceptance_criteria = ["The first behavior works"] }, { id = "second", title = "Second feature", prompt = "Extend the first feature", depends_on = ["first"] }] } } }, session_id = "session-round" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev = "/revision" }
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/commit"
+body = { revision = "${rev}", idempotency_key = "approve" }
+save = { card1 = "/created_cards/0/id", card2 = "/created_cards/1/id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev = "/revision" }
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/messages"
+body = { text = "Explain which task is waiting and why", revision = "${rev}", idempotency_key = "ask" }
+expect = [
+  { pointer = "/active_job_id", exists = true },
+  { pointer = "/committed_followup/available", equals = false },
+]
+save = { answer_job = "/active_job_id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev = "/revision" }
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/messages"
+body = { text = "Duplicate", revision = "${rev}", idempotency_key = "another" }
+status = 409
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "answer" },
+  { pointer = "/job/id", equals = "${answer_job}" },
+  { pointer = "/job/prompt", contains = "No repository checkout" },
+  { pointer = "/job/evidence_only", equals = true },
+]
+save = { leased = "/job/id", leased_token = "/job/lease_token", ctx = "/job/evidence_context_sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${leased}", lease_token = "${leased_token}", result = { ok = true, summary = "The second card waits for its prerequisite.", data = { answer = { source = "agent_evidence", checkout = false, tool_policy = "context_only", context_sha256 = "${ctx}" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/active_job_id", exists = false },
+  { pointer = "/status", equals = "committed" },
+  { pointer = "/messages/-1/text", equals = "The second card waits for its prerequisite." },
+  { pointer = "/messages/-1/harness", equals = "codex" },
+  { pointer = "/plan/tasks", len = 2 },
+  { pointer = "/created_cards", len = 2 },
+]

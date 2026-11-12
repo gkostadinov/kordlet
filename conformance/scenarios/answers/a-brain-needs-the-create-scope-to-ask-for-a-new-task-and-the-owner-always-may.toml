@@ -1,0 +1,112 @@
+name = "a-brain-needs-the-create-scope-to-ask-for-a-new-task-and-the-owner-always-may"
+area = "answers"
+description = """
+A new task follow-up needs the right to create work: a brain that may only read and message is refused with a 403
+and nothing is created, a brain that may create can ask for it, and the owner may."""
+guarantees = [6, 15]
+covers = ["tests/test_followups.py::test_no_context_history_and_mismatched_source_never_create_executable_continuations"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+completion_action = "verify"
+merge_policy = "never"
+max_repairs = 0
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[fixture.brains]]
+name = "agent"
+scopes = ["runs:read", "runs:message", "runs:create"]
+projects = ["demo"]
+
+[[fixture.brains]]
+name = "talker"
+scopes = ["runs:read", "runs:message"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "The original human request", idempotency_key = "parent", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "source.bundle", data = "Zml4dHVyZSBleGFjdCBpbW11dGFibGUgR2l0IGNoZWNrcG9pbnQgYnl0ZXM=" }
+save = { art_implement = "/id", sha_implement = "/sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Implemented source", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${art_implement}", sha256 = "${sha_implement}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "test" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "source.bundle", data = "Zml4dHVyZSBleGFjdCBpbW11dGFibGUgR2l0IGNoZWNrcG9pbnQgYnl0ZXM=" }
+save = { art_test = "/id", sha_test = "/sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Trusted checks passed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${art_test}", sha256 = "${sha_test}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }, commands = [{ argv = ["@python", "check.py"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "review" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"approved":true,"summary":"Exact source independently reviewed"}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+save = { status0 = "/status" }
+
+[[step]]
+as = "brain:talker"
+path = "/api/v1/runs/${run}/messages"
+body = { kind = "task", text = "Do work", idempotency_key = "no-context" }
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/runs", len = 1 }]
+
+[[step]]
+as = "brain:agent"
+path = "/api/v1/runs/${run}/messages"
+body = { kind = "task", text = "Do work", idempotency_key = "with-context" }
+expect = [{ pointer = "/message/action/kind", equals = "task" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/runs", len = 2 }]

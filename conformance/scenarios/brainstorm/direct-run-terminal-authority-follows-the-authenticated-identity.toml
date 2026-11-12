@@ -1,0 +1,54 @@
+name = "direct-run-terminal-authority-follows-the-authenticated-identity"
+area = "brainstorm"
+description = """
+What a run may publish at the end is decided by who asked, never by what the request says: the owner's runs may merge
+and deploy, and a brain's runs may not, whatever it puts in the request body."""
+guarantees = [8, 15]
+covers = ["tests/test_brainstorm_api_security.py::test_direct_run_terminal_authority_is_derived_from_authenticated_identity"]
+
+[fixture.projects.allowed]
+allowed_harnesses = ["codex"]
+test_commands = [["python3", "-m", "unittest"]]
+authorization = "Local conformance fixture only"
+
+[fixture.projects.private]
+allowed_harnesses = ["codex"]
+test_commands = [["python3", "-m", "unittest"]]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "fixture-worker"
+projects = ["allowed", "private"]
+harnesses = ["codex"]
+machine = "fixture"
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:read", "runs:create"]
+projects = ["allowed"]
+
+[[fixture.brains]]
+name = "empty"
+scopes = ["runs:read", "runs:create", "runs:message", "cards:merge", "runs:deploy", "nodes:manage", "usage:read"]
+projects = []
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "allowed", idea = "Authority fixture owner", idempotency_key = "run-owner", _terminal_permissions = { merge = false, deploy = false } }
+save = { owner_run = "/id" }
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs"
+body = { project = "allowed", idea = "Authority fixture brain", idempotency_key = "run-brain", _terminal_permissions = { merge = true, deploy = true } }
+save = { brain_run = "/id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${owner_run}"
+expect = [{ pointer = "/terminal_permissions", equals = { merge = true, deploy = true } }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${brain_run}"
+expect = [{ pointer = "/terminal_permissions", equals = { merge = false, deploy = false } }]

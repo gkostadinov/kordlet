@@ -1,0 +1,102 @@
+name = "a-workers-observed-branch-list-is-used-only-for-its-repository-and-only-while-fresh"
+area = "board"
+description = """
+When the controller holds no repository credential, the branch list of a project comes from what an enrolled worker last
+observed, and the controller never reads the repository itself while that observation is usable. The observation is refused
+when it names another repository or a project outside the worker's scope, and it stops being used once it is more than five
+minutes old: the list is then unavailable and empty, and no branch names are made up. The observation's time is taken from
+a time the controller itself stamped, which the scenario saves from the worker's registration, so no clock value is written
+into the file. The repository command line, which the controller would fall back to, is replaced by a stand-in that always
+fails. The controller keeps each answer for thirty seconds of real time, so it is restarted once, on the same data, between
+the answer that shows no refused observation was kept and the one that uses the accepted observation."""
+guarantees = [6, 7]
+covers = ["tests/test_board.py::test_worker_github_cache_is_real_fresh_and_repo_scoped"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+github_repo = "owner/repo"
+github_cli = "${workdir}/bin/claude"
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[fixture.projects.standin]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "ghstub"
+kind = "process"
+harnesses = ["claude"]
+projects = ["standin"]
+
+[[fixture.repos]]
+name = "standin"
+files = { "README.md" = "fixture\n" }
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo"]
+times = 0
+stderr = ["repository unavailable"]
+exit_code = 1
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/*/id", contains = "ghstub" }] }
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+save = { stamp = "/workers/[id=alpha]/0/registered_at" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = { github = { demo = { repo = "other/repo", default_branch = "main", branches = [{ name = "main", protected = true }], observed_at = "${stamp}" } } }
+status = 403
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = { github = { standin = { repo = "owner/repo", default_branch = "main", branches = [{ name = "main", protected = true }], observed_at = "${stamp}" } } }
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects/demo/branches"
+expect = [
+  { pointer = "/available", equals = false },
+  { pointer = "/branches", equals = [] },
+]
+
+[[step]]
+restart_controller = true
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = { github = { demo = { repo = "owner/repo", default_branch = "main", branches = [{ name = "main", protected = true }, { name = "release", protected = false }], observed_at = "${stamp}" } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects/demo/branches"
+expect = [
+  { pointer = "/available", equals = true },
+  { pointer = "/source", equals = "worker_github_api" },
+  { pointer = "/default_branch", equals = "main" },
+  { pointer = "/branches", equals = [{ name = "main", protected = true }, { name = "release", protected = false }] },
+]
+
+[[step]]
+advance_clock = "6m"
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects/demo/branches"
+expect = [
+  { pointer = "/available", equals = false },
+  { pointer = "/branches", equals = [] },
+]

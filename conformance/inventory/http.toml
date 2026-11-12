@@ -1,0 +1,6 @@
+# The HTTP surface itself: authentication of the transport, request bodies, routing, status classes, the overview
+# and the event log. No v1 test file is dedicated to it; these scenarios pin behaviour of `swarmhub/server.py` that
+# every client relies on. Tests of other files that exercise HTTP are inventoried by their own areas.
+
+area = "http"
+test = []

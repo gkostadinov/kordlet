@@ -1,0 +1,178 @@
+# Every test of test_projects.py, test_project_catalog.py, test_project_commands.py and test_project_enrollment_api.py.
+# The repository lookups go through the GitHub command line, which the controller runs from its configuration. The
+# scenarios that need a lookup to succeed point that configuration at the fake CLI of a process worker, which answers
+# the `gh api` calls from its script, so no scenario reaches the network.
+
+area = "projects"
+
+[[test]]
+test = "tests/test_projects.py::test_repo_normalization_rejects_credentials_or_arbitrary_hosts"
+scenarios = ["project-creation-accepts-only-its-schema-and-credential-free-repository-names"]
+
+[[test]]
+test = "tests/test_projects.py::test_create_is_verify_only_and_requires_real_checks"
+scenarios = ["connecting-a-repository-creates-a-verify-only-project-from-real-metadata"]
+
+[[test]]
+test = "tests/test_projects.py::test_create_idempotency_survives_restart_and_network_unavailability"
+scenarios = ["project-creation-is-idempotent-and-everything-survives-a-restart"]
+
+[[test]]
+test = "tests/test_projects.py::test_client_cannot_enroll_source_paths_credentials_or_publication"
+scenarios = ["project-creation-accepts-only-its-schema-and-credential-free-repository-names"]
+
+[[test]]
+test = "tests/test_projects.py::test_malformed_worker_or_harness_values_are_validation_errors"
+scenarios = ["connecting-a-repository-creates-a-verify-only-project-from-real-metadata"]
+
+[[test]]
+test = "tests/test_projects.py::test_missing_workers_and_quoted_command_do_not_fake_readiness"
+scenarios = ["connecting-a-repository-creates-a-verify-only-project-from-real-metadata"]
+
+[[test]]
+test = "tests/test_projects.py::test_source_allowlist_is_bounded_with_actual_default_first"
+scenarios = ["a-repository-with-many-branches-enrols-at-most-one-hundred-with-the-default-first"]
+
+[[test]]
+test = "tests/test_projects.py::test_selected_worker_manifest_is_bounded_and_no_server_credentials"
+scenarios = ["worker-manifests-are-scoped-to-the-selected-worker-and-end-with-its-enrolment"]
+
+[[test]]
+test = "tests/test_projects.py::test_edit_replaces_only_managed_grants_and_is_gated_during_jobs"
+scenarios = ["editing-a-project-replaces-only-its-managed-grants-and-waits-for-running-jobs"]
+
+[[test]]
+test = "tests/test_projects.py::test_readiness_requires_real_advertised_fresh_worker_and_safe_status"
+scenarios = ["readiness-needs-a-fresh-selected-worker-that-advertises-the-project"]
+
+[[test]]
+test = "tests/test_projects.py::test_fixture_is_identified_and_not_owner_editable"
+scenarios = ["project-discovery-needs-the-read-scope-and-shows-only-the-brains-projects"]
+
+[[test]]
+test = "tests/test_projects.py::test_preview_failure_prevents_durable_unverified_project"
+scenarios = ["repository-previews-report-real-metadata-and-never-invent-it"]
+
+[[test]]
+test = "tests/test_projects.py::test_real_git_metadata_and_manifest_suggestion_without_execution"
+scenarios = ["repository-previews-report-real-metadata-and-never-invent-it"]
+
+[[test]]
+test = "tests/test_projects.py::test_failure_is_actionable_without_private_stderr_or_synthetic_branch"
+scenarios = ["repository-previews-report-real-metadata-and-never-invent-it"]
+
+[[test]]
+test = "tests/test_projects.py::test_moved_repo_or_invalid_protection_never_becomes_enrollment"
+scenarios = ["repository-previews-report-real-metadata-and-never-invent-it"]
+
+[[test]]
+test = "tests/test_project_catalog.py::test_import_is_history_only_without_jobs_network_or_source_provisioning"
+scenarios = ["a-catalog-import-adds-history-only-projects-without-work"]
+
+[[test]]
+test = "tests/test_project_catalog.py::test_mixed_local_then_repository_batch_handles_nullable_remotes"
+scenarios = ["a-catalog-import-replays-by-key-and-by-source-and-survives-a-restart"]
+
+[[test]]
+test = "tests/test_project_catalog.py::test_restart_dedup_and_idempotency_preserve_exact_directory"
+scenarios = ["a-catalog-import-replays-by-key-and-by-source-and-survives-a-restart"]
+
+[[test]]
+test = "tests/test_project_catalog.py::test_only_explicit_existing_nonrevoked_history_workers_receive_grants"
+scenarios = ["history-grants-go-only-to-named-existing-and-unrevoked-workers"]
+
+[[test]]
+test = "tests/test_project_catalog.py::test_managed_orbit_reused_by_repo_and_name_ipad_remains_distinct"
+scenarios = ["a-catalog-entry-for-a-managed-repository-reuses-the-managed-project"]
+
+[[test]]
+test = "tests/test_project_catalog.py::test_directory_alias_and_source_name_updates_preserve_project_identity"
+scenarios = ["history-directories-are-absolute-portable-and-deduplicated"]
+
+[[test]]
+test = "tests/test_project_catalog.py::test_windows_bindings_are_portable_absolute_and_case_insensitive_for_dedup"
+scenarios = ["history-directories-are-absolute-portable-and-deduplicated"]
+
+[[test]]
+test = "tests/test_project_catalog.py::test_rejects_relative_uri_device_credentials_and_traversal_paths"
+scenarios = ["catalog-entries-are-strictly-validated-and-only-the-owner-imports"]
+
+[[test]]
+test = "tests/test_project_catalog.py::test_strict_schema_rejects_escalation_and_catalog_edit_endpoint"
+scenarios = ["catalog-entries-are-strictly-validated-and-only-the-owner-imports"]
+
+[[test]]
+test = "tests/test_project_catalog.py::test_source_repo_cannot_silently_change_and_batch_rolls_back_memory_and_db"
+scenarios = ["a-catalog-batch-is-atomic-and-its-source-repository-cannot-silently-change"]
+
+[[test]]
+test = "tests/test_project_catalog.py::test_binding_operator_project_survives_restart_without_policy_changes"
+scenarios = ["history-directories-are-absolute-portable-and-deduplicated"]
+
+[[test]]
+test = "tests/test_project_commands.py::test_old_single_command_and_portable_python_keep_their_contract"
+scenarios = ["verification-commands-become-independent-argument-arrays"]
+
+[[test]]
+test = "tests/test_project_commands.py::test_crlf_and_blank_lines_produce_canonical_text_and_independent_arguments"
+scenarios = ["verification-commands-become-independent-argument-arrays"]
+
+[[test]]
+test = "tests/test_project_commands.py::test_limits_include_each_line_and_total_input"
+scenarios = ["verification-commands-become-independent-argument-arrays"]
+
+[[test]]
+test = "tests/test_project_commands.py::test_invalid_line_controls_and_shell_operators_are_rejected"
+scenarios = ["verification-commands-become-independent-argument-arrays"]
+
+[[test]]
+test = "tests/test_project_commands.py::test_create_restart_manifest_and_readiness_preserve_three_checks"
+scenarios = ["verification-commands-become-independent-argument-arrays"]
+
+[[test]]
+test = "tests/test_project_commands.py::test_update_from_one_to_three_checks_is_durable_and_replayable"
+scenarios = ["verification-commands-become-independent-argument-arrays"]
+
+[[test]]
+test = "tests/test_project_commands.py::test_invalid_create_does_not_persist_a_partial_project_or_request"
+scenarios = ["verification-commands-become-independent-argument-arrays"]
+
+[[test]]
+test = "tests/test_project_commands.py::test_invalid_update_leaves_all_settings_and_grants_unchanged"
+scenarios = ["verification-commands-become-independent-argument-arrays"]
+
+[[test]]
+test = "tests/test_project_commands.py::test_legacy_managed_evidence_default_is_migrated_durably"
+dropped = "internal controller state, which a black-box scenario cannot set; the importer of P1-13 covers a legacy record"
+
+[[test]]
+test = "tests/test_project_enrollment_api.py::test_explicit_managed_opt_in_boots_without_static_project_or_evidence_access"
+dropped = "a unit test of the v1 worker's own code (its constructor, heartbeat body or managed-project cache), not of the controller; it belongs to the `worker` area and the Rust worker package P2-01"
+
+[[test]]
+test = "tests/test_project_enrollment_api.py::test_managed_source_requires_hub_only_when_worker_has_enrolled_bridge"
+dropped = "a unit test of the v1 worker's own code (its constructor, heartbeat body or managed-project cache), not of the controller; it belongs to the `worker` area and the Rust worker package P2-01"
+
+[[test]]
+test = "tests/test_project_enrollment_api.py::test_heartbeat_omits_removed_project_metadata_and_bounds_observations"
+dropped = "a unit test of the v1 worker's own code (its constructor, heartbeat body or managed-project cache), not of the controller; it belongs to the `worker` area and the Rust worker package P2-01"
+
+[[test]]
+test = "tests/test_project_enrollment_api.py::test_project_discovery_requires_read_scope_and_filters_projects"
+scenarios = ["project-discovery-needs-the-read-scope-and-shows-only-the-brains-projects"]
+
+[[test]]
+test = "tests/test_project_enrollment_api.py::test_manifest_scope_and_node_revocation_remain_strict"
+scenarios = ["worker-manifests-are-scoped-to-the-selected-worker-and-end-with-its-enrolment"]
+
+[[test]]
+test = "tests/test_project_enrollment_api.py::test_controller_restart_restores_project_and_selected_worker_grant"
+scenarios = ["project-creation-is-idempotent-and-everything-survives-a-restart"]
+
+[[test]]
+test = "tests/test_project_enrollment_api.py::test_deselection_does_not_make_inflight_stale_status_fatal"
+scenarios = ["readiness-needs-a-fresh-selected-worker-that-advertises-the-project"]
+
+[[test]]
+test = "tests/test_project_enrollment_api.py::test_restart_reconciles_removed_project_before_advertising_old_cache"
+dropped = "a unit test of the v1 worker's own code (its constructor, heartbeat body or managed-project cache), not of the controller; it belongs to the `worker` area and the Rust worker package P2-01"

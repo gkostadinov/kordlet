@@ -1,0 +1,72 @@
+name = "a-project-scoped-brain-cannot-touch-nodes-outside-its-projects"
+area = "management"
+description = """
+A brain scoped to one project cannot drain or revoke a node of another project or a node shared with one, and node
+discovery never lists a node that serves a project outside its scope."""
+guarantees = [8]
+covers = [
+  "tests/test_management.py::test_project_scoped_brain_cannot_toggle_an_unrelated_or_shared_node",
+  "tests/test_management.py::test_project_scoped_brain_cannot_revoke_unrelated_node",
+  "tests/test_management.py::test_project_scoped_node_discovery_does_not_reveal_unrelated_projects",
+]
+
+[fixture.projects.alpha]
+authorization = "Local conformance fixture only"
+
+[fixture.projects.beta]
+authorization = "Local conformance fixture only"
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:create", "runs:read", "runs:message", "nodes:manage", "usage:read"]
+projects = ["alpha"]
+
+[[step]]
+path = "/api/v1/nodes"
+body = { id = "alpha-node", machine = "alpha-node", projects = ["alpha"] }
+
+[[step]]
+path = "/api/v1/nodes"
+body = { id = "beta-node", machine = "beta-node", projects = ["beta"] }
+
+[[step]]
+path = "/api/v1/nodes"
+body = { id = "shared-node", machine = "shared-node", projects = ["alpha", "beta"] }
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/nodes/beta-node"
+body = { enabled = false }
+status = 403
+
+[[step]]
+as = "brain:brain"
+method = "DELETE"
+path = "/api/v1/nodes/beta-node"
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/nodes/shared-node"
+body = { enabled = false }
+status = 403
+
+[[step]]
+as = "brain:brain"
+method = "DELETE"
+path = "/api/v1/nodes/shared-node"
+status = 403
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/nodes"
+expect = [{ pointer = "/nodes/*/id", equals = ["alpha-node"] }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/nodes"
+expect = [
+  { pointer = "/nodes/*/id", equals = ["alpha-node", "beta-node", "shared-node"] },
+  { pointer = "/nodes/*/enabled", equals = [true, true, true] },
+]

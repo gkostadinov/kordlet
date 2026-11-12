@@ -1,0 +1,162 @@
+name = "an-authentication-failure-is-retried-on-the-other-agent-and-exhaustion-is-reported"
+area = "answers"
+description = """
+If the agent asked fails to sign in, the question is retried once on an enrolled agent of the other kind with a
+second attempt; when that fails too, the finished run keeps its completion and summary, the failure is reported once as a
+message, and it names the last cause."""
+guarantees = [6, 15]
+covers = ["tests/test_followup.py::test_auth_failure_retry_keeps_terminal_run_summary_and_persists_exhaustion"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "claude"
+max_attempts = 2
+max_parallel = 2
+test_commands = [["true"]]
+completion_action = "verify"
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "old-node"
+projects = ["demo"]
+machine = "old-machine"
+
+[[fixture.workers]]
+id = "claude-node"
+harnesses = ["claude"]
+projects = ["demo"]
+register = false
+machine = "claude-node"
+
+[[fixture.workers]]
+id = "codex-node"
+harnesses = ["codex"]
+projects = ["demo"]
+register = false
+machine = "codex-node"
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement a local feature", idempotency_key = "history" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Plan ready", "tasks": [{"id": "a", "title": "A", "prompt": "Implement a local feature", "harness": "claude", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Historical source was verified", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "test" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Tests pass", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["true"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "review" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"approved": true, "summary": "Reviewed"}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/status", equals = "completed" }]
+save = { summary = "/summary" }
+
+[[step]]
+method = "DELETE"
+path = "/api/v1/nodes/old-node"
+
+[[step]]
+as = "worker:claude-node"
+path = "/api/v1/workers/register"
+body = { id = "claude-node", machine = "claude-node", harnesses = ["claude"], projects = ["demo"], capacity = 1 }
+
+[[step]]
+as = "worker:codex-node"
+path = "/api/v1/workers/register"
+body = { id = "codex-node", machine = "codex-node", harnesses = ["codex"], projects = ["demo"], capacity = 1 }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Which machine performed the work?" }
+
+[[step]]
+as = "worker:claude-node"
+path = "/api/v1/workers/claude-node/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "answer" }]
+save = { first = "/job/id", first_token = "/job/lease_token" }
+
+[[step]]
+as = "worker:claude-node"
+path = "/api/v1/workers/claude-node/complete"
+body = { job_id = "${first}", lease_token = "${first_token}", result = { ok = false, summary = "Claude login expired", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, failure = { category = "authentication" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/status", equals = "completed" },
+  { pointer = "/summary", equals = "${summary}" },
+]
+
+[[step]]
+as = "worker:codex-node"
+path = "/api/v1/workers/codex-node/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "answer" },
+  { pointer = "/job/attempt", equals = 2 },
+  { pointer = "/job/harness", equals = "codex" },
+]
+save = { retry = "/job/id", retry_token = "/job/lease_token" }
+
+[[step]]
+as = "worker:codex-node"
+path = "/api/v1/workers/codex-node/complete"
+body = { job_id = "${retry}", lease_token = "${retry_token}", result = { ok = false, summary = "Service unavailable", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, failure = { category = "network" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/summary", equals = "${summary}" },
+  { pointer = "/messages/-1/status", equals = "failed" },
+  { pointer = "/messages/-1/text", contains = "Service unavailable" },
+  { pointer = "/messages/[job_id=${first}]", len = 1 },
+]

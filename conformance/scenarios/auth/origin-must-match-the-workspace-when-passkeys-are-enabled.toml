@@ -1,0 +1,90 @@
+name = "origin-must-match-the-workspace-when-passkeys-are-enabled"
+area = "auth"
+description = """
+A browser request carries an Origin. With passkeys enabled it must equal the configured workspace origin exactly
+and agree with the Host header; another origin, another scheme, or a Host that disagrees is a 403, even with the
+owner's credential. A request without an Origin, as every non-browser client sends, is judged by its credential."""
+guarantees = [8, 15]
+covers = ["swarmhub/server.py::Handler._origin"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+auth = { rp_id = "example.com", origin = "https://app.example.com" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "app.example.com", Origin = "https://app.example.com" }
+expect = [{ pointer = "/runs", len = 0 }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "app.example.com" }
+expect = [{ pointer = "/runs", len = 0 }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "app.example.com", Origin = "https://other.example.com" }
+status = 403
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "app.example.com", Origin = "http://app.example.com" }
+status = 403
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "other.example.com", Origin = "https://app.example.com" }
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "app.example.com", Origin = "https://app.example.com:8443" }
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "app.example.com", Origin = "null" }
+status = 403
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Cross-origin write", idempotency_key = "x" }
+headers = { Host = "app.example.com", Origin = "https://other.example.com" }
+status = 403
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "app.example.com", Origin = "https://other.example.com" }
+status = 403
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/api/v1/auth/status"
+headers = { Host = "app.example.com", Origin = "https://other.example.com" }
+status = 403
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/health"
+headers = { Host = "app.example.com", Origin = "https://other.example.com" }
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/runs", len = 0 }]

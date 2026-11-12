@@ -1,0 +1,63 @@
+name = "recovery-can-be-switched-off-and-a-single-attempt-limit-is-honoured"
+area = "brainstorm"
+description = """
+With recovery disabled, or a project limited to one attempt, a transient failure blocks the draft at once instead of
+queueing a retry."""
+guarantees = [6, 15]
+covers = [
+  "tests/test_brainstorm_recovery.py::test_disabled_recovery_schema_unknown_integrity_and_authority_do_not_retry",
+  "tests/test_brainstorm_recovery.py::test_project_single_attempt_limit_remains_stricter_than_the_global_cap",
+]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+max_attempts = 3
+recovery = { enabled = false }
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+
+[[fixture.workers]]
+id = "worker-two"
+projects = ["demo"]
+harnesses = ["claude"]
+machine = "peer"
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft", brain_harness = "claude" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Temporary provider connection failure", error = "network", data = { failure = { category = "network", reason = "transport_unavailable" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/status", equals = "blocked" },
+  { pointer = "/active_job_id", exists = false },
+]
+
+[[step]]
+as = "worker:worker-two"
+path = "/api/v1/workers/worker-two/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]

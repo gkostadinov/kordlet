@@ -1,0 +1,114 @@
+name = "switching-failover-off-blocks-the-question-instead-of-using-another-agent"
+area = "answers"
+description = """
+A project that allows no failover agents never has its question given to the other kind of agent: the question is
+blocked with the reason that the preferred agent is unavailable, and no worker is offered it."""
+guarantees = [6, 15]
+covers = ["tests/test_followup.py::test_failover_opt_out_is_visible_and_never_dispatches_codex"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "claude"
+max_attempts = 2
+max_parallel = 2
+test_commands = [["true"]]
+completion_action = "verify"
+failover_harnesses = []
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "old-node"
+projects = ["demo"]
+machine = "old-machine"
+
+[[fixture.workers]]
+id = "codex-node"
+harnesses = ["codex"]
+projects = ["demo"]
+register = false
+machine = "codex-node"
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement a local feature", idempotency_key = "history" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Plan ready", "tasks": [{"id": "a", "title": "A", "prompt": "Implement a local feature", "harness": "claude", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Historical source was verified", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "test" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Tests pass", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["true"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "review" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"approved": true, "summary": "Reviewed"}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/status", equals = "completed" }]
+save = { summary = "/summary" }
+
+[[step]]
+method = "DELETE"
+path = "/api/v1/nodes/old-node"
+
+[[step]]
+as = "worker:codex-node"
+path = "/api/v1/workers/register"
+body = { id = "codex-node", machine = "codex-node", harnesses = ["codex"], projects = ["demo"], capacity = 1 }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Which machine performed the work?" }
+expect = [
+  { pointer = "/job/status", equals = "blocked" },
+  { pointer = "/job/dispatch/reason", equals = "harness_unavailable" },
+]
+
+[[step]]
+as = "worker:codex-node"
+path = "/api/v1/workers/codex-node/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]

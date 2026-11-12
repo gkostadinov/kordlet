@@ -1,0 +1,52 @@
+name = "a-card-assignment-pins-the-agent-and-the-machine-until-it-runs"
+area = "board"
+description = """
+A card assigned to an agent and a machine shows the assignment as explicit and its first step can be claimed only
+by that machine, with that agent. Another machine is offered nothing, and an agent the project does not allow is
+refused."""
+guarantees = [6, 7]
+covers = ["tests/test_board.py::test_assignment_is_pinned_without_confusing_runtime_worker_owner"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "beta"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/cards"
+body = { description = "Small task", assignee = { harness = "claude", worker_id = "beta" } }
+expect = [
+  { pointer = "/assignee", equals = { harness = "claude", worker_id = "beta" } },
+  { pointer = "/assignment_explicit", equals = true },
+]
+
+[[step]]
+path = "/api/v1/cards"
+body = { description = "Unknown agent", assignee = { harness = "gemini" } }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "plan" },
+  { pointer = "/job/harness", equals = "claude" },
+]
+save = { job = "/job/id", token = "/job/lease_token" }

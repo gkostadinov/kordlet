@@ -1,0 +1,49 @@
+name = "a-brain-cannot-submit-read-or-control-outside-its-projects"
+area = "management"
+description = """
+A brain may not start a run in a project outside its scope, may not read such a run, and may not use the owner's
+controls such as pausing the controller."""
+guarantees = [8]
+covers = ["tests/test_management.py::test_brain_run_scope_and_operator_control_are_enforced"]
+
+[fixture.projects.alpha]
+authorization = "Local conformance fixture only"
+
+[fixture.projects.beta]
+authorization = "Local conformance fixture only"
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:create", "runs:read", "runs:message", "nodes:manage", "usage:read"]
+projects = ["alpha"]
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs"
+body = { project = "beta", idea = "No", idempotency_key = "out" }
+status = 403
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "beta", idea = "Private beta", idempotency_key = "beta" }
+save = { beta = "/id" }
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/runs/${beta}"
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/control"
+body = { paused = true }
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [
+  { pointer = "/paused", equals = false },
+  { pointer = "/runs", len = 1 },
+]

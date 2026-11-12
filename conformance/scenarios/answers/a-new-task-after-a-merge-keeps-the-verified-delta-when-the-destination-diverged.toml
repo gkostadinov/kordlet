@@ -1,0 +1,270 @@
+name = "a-new-task-after-a-merge-keeps-the-verified-delta-when-the-destination-diverged"
+area = "answers"
+description = """
+A follow-up task on a run whose verified result was merged still carries the exact verified delta when the repository reports\nthe destination's current head as diverged from the merged revision, whatever the parent's recorded publication says: its\nimplementation step starts from the current head and integrates the verified change from the parent's source bundle.\nThe destination's head and the comparison are read through the repository tool, which this scenario replaces with a stand-in."""
+guarantees = [6, 15]
+covers = ["tests/test_followups.py::test_diverged_target_retains_exact_verified_delta_despite_parent_publication_receipt"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+completion_action = "merge"
+merge_policy = "pull_request"
+merge_enabled = true
+auto_merge = true
+merge_commands = [["@adapter:github-merge"]]
+merge_worker = "worker"
+merge_branches = ["release"]
+default_target_branch = "release"
+github_repo = "owner/repo"
+github_cli = "${workdir}/bin/claude"
+source_sync = { remote = "origin", branches = ["main", "release"], default_branch = "main" }
+max_repairs = 0
+authorization = "Local conformance fixture only"
+
+[fixture.projects.standin]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+extra = { capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["release"], policy = "pull_request" }] }
+
+[[fixture.workers]]
+id = "ghstub"
+kind = "process"
+harnesses = ["claude"]
+projects = ["standin"]
+
+[[fixture.repos]]
+name = "standin"
+files = { "README.md" = "fixture\n" }
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "branches/release"]
+times = 1
+lines = ['{"name": "release", "protected": false, "commit": {"sha": "cccccccccccccccccccccccccccccccccccccccc"}}']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "branches/release"]
+times = 0
+lines = ['{"name": "release", "protected": false, "commit": {"sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "compare/dddddddddddddddddddddddddddddddddddddddd...eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"]
+times = 0
+lines = ['{"status": "diverged", "merge_base_commit": {"sha": "ffffffffffffffffffffffffffffffffffffffff"}}']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "branches"]
+times = 0
+lines = ['[{"name": "release", "protected": false}, {"name": "main", "protected": true}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo"]
+times = 0
+lines = ['{"full_name": "owner/repo", "name": "repo", "default_branch": "main"}']
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "The original human request", idempotency_key = "parent", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "source.bundle", data = "Zml4dHVyZSBleGFjdCBpbW11dGFibGUgR2l0IGNoZWNrcG9pbnQgYnl0ZXM=" }
+save = { art_implement = "/id", sha_implement = "/sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Implemented source", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${art_implement}", sha256 = "${sha_implement}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "test" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "source.bundle", data = "Zml4dHVyZSBleGFjdCBpbW11dGFibGUgR2l0IGNoZWNrcG9pbnQgYnl0ZXM=" }
+save = { art_test = "/id", sha_test = "/sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Trusted checks passed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${art_test}", sha256 = "${sha_test}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }, commands = [{ argv = ["@python", "check.py"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "review" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"approved":true,"summary":"Exact source independently reviewed"}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { kind = "auto", text = "merge results", idempotency_key = "merge-pipeline" }
+expect = [
+  { pointer = "/message/action/kind", equals = "merge" },
+  { pointer = "/message/action/status", equals = "queued" },
+]
+save = { child = "/message/action/run_id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${child}"
+expect = [
+  { pointer = "/base_commit", equals = "cccccccccccccccccccccccccccccccccccccccc" },
+  { pointer = "/source_context", equals = { github_repo = "owner/repo", branch = "release" } },
+  { pointer = "/continuation/source_run_id", equals = "${run}" },
+  { pointer = "/jobs/[stage=implement]", len = 1 },
+]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "implement" },
+  { pointer = "/job/run_id", equals = "${child}" },
+  { pointer = "/job/workspace/base_commit", equals = "cccccccccccccccccccccccccccccccccccccccc" },
+  { pointer = "/job/workspace/bundles", len = 0 },
+  { pointer = "/job/workspace/integration/base_commit", equals = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+  { pointer = "/job/workspace/integration/head", equals = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+  { pointer = "/job/workspace/integration/bundle/sha256", equals = "${sha_test}" },
+  { pointer = "/job/workspace/integration/bundle/id", not_equals = "${art_test}" },
+]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "source.bundle", data = "SW50ZWdyYXRlZCBkZWx0YSBvbiB0aGUgY3VycmVudCBkZXN0aW5hdGlvbg==" }
+save = { art_child_implement = "/id", sha_child_implement = "/sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Verified delta integrated onto current target", data = { git = { base_commit = "cccccccccccccccccccccccccccccccccccccccc", head = "dddddddddddddddddddddddddddddddddddddddd", bundle = { id = "${art_child_implement}", sha256 = "${sha_child_implement}", base_commit = "cccccccccccccccccccccccccccccccccccccccc", head = "dddddddddddddddddddddddddddddddddddddddd" } } } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "test" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "source.bundle", data = "SW50ZWdyYXRlZCBkZWx0YSBvbiB0aGUgY3VycmVudCBkZXN0aW5hdGlvbg==" }
+save = { art_child_test = "/id", sha_child_test = "/sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Fresh trusted checks passed", data = { git = { base_commit = "cccccccccccccccccccccccccccccccccccccccc", head = "dddddddddddddddddddddddddddddddddddddddd", bundle = { id = "${art_child_test}", sha256 = "${sha_child_test}", base_commit = "cccccccccccccccccccccccccccccccccccccccc", head = "dddddddddddddddddddddddddddddddddddddddd" } }, commands = [{ argv = ["@python", "check.py"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "review" },
+  { pointer = "/job/workspace/expected_commit", equals = "dddddddddddddddddddddddddddddddddddddddd" },
+]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"approved":true,"summary":"Fresh target integration reviewed"}', data = { git = { base_commit = "cccccccccccccccccccccccccccccccccccccccc", head = "dddddddddddddddddddddddddddddddddddddddd" } } } }
+
+[[step]]
+tick = true
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "merge" },
+  { pointer = "/job/target_branch", equals = "release" },
+]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "GitHub confirmed the exact PR merge", data = { git = { base_commit = "cccccccccccccccccccccccccccccccccccccccc", head = "dddddddddddddddddddddddddddddddddddddddd" }, commands = [{ argv = ["@adapter:github-merge"], returncode = 0 }], merge = { merged = true, head = "dddddddddddddddddddddddddddddddddddddddd", target_branch = "release", pr_number = 1, pr_url = "https://github.com/owner/repo/pull/1", verified_via = "github_api" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/publication/source_head", equals = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+  { pointer = "/publication/integrated_head", equals = "dddddddddddddddddddddddddddddddddddddddd" },
+  { pointer = "/publication/target_branch", equals = "release" },
+  { pointer = "/messages/-1/action/status", equals = "completed" },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${child}"
+expect = [{ pointer = "/completion/action", equals = "merge" }]
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { kind = "task", text = "Add a new feature to the diverged branch", idempotency_key = "after-diverged" }
+expect = [
+  { pointer = "/message/action/kind", equals = "task" },
+  { pointer = "/message/action/status", equals = "queued" },
+]
+save = { task_run = "/message/action/run_id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${task_run}"
+expect = [
+  { pointer = "/continuation/already_integrated", equals = false },
+  { pointer = "/idea", equals = "Add a new feature to the diverged branch" },
+]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "implement" },
+  { pointer = "/job/run_id", equals = "${task_run}" },
+  { pointer = "/job/workspace/base_commit", equals = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" },
+  { pointer = "/job/workspace/integration/base_commit", equals = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+  { pointer = "/job/workspace/integration/head", equals = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+  { pointer = "/job/workspace/integration/bundle/sha256", equals = "${sha_test}" },
+  { pointer = "/job/prompt", contains = "Add a new feature to the diverged branch" },
+]

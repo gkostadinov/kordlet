@@ -1,0 +1,105 @@
+name = "account-observations-keep-their-genuine-source"
+area = "management"
+description = """
+A worker reports what it observed about each provider account. A genuine observation survives a later report that only
+says the reader is unavailable, the reports of two providers are kept side by side, and an observation with an unknown
+source, a freshness beyond fifteen minutes or no quota windows is refused and changes nothing."""
+guarantees = [15]
+covers = ["tests/test_management.py::test_genuine_account_source_survives_partial_completion_and_unavailable_poll"]
+
+[fixture.projects.alpha]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "static"
+projects = ["alpha"]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "codex", availability = "available", source = "supported_reader", limits = [{ name = "week", used_percent = 12 }] }] }
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "claude", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 82 }] }] }
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "claude", availability = "unavailable", reason = "no_reader" }] }
+
+[[step]]
+method = "GET"
+path = "/api/v1/usage"
+expect = [
+  { pointer = "/accounts/*/provider", equals = ["codex", "claude"] },
+  { pointer = "/accounts/[provider=claude]/0/source", equals = "harness_stream" },
+  { pointer = "/accounts/[provider=claude]/0/availability", equals = "available" },
+  { pointer = "/accounts/[provider=claude]/0/limits/0/used_percent", equals = 82 },
+  { pointer = "/accounts/[provider=claude]/0/fresh_until", exists = true },
+  { pointer = "/accounts/[provider=codex]/0/limits/0/name", equals = "week" },
+  { pointer = "/accounts/*/worker_id", equals = ["static", "static"] },
+]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "claude", availability = "available", source = "private-auth-body", limits = [{ name = "five_hour", used_percent = 82 }] }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "claude", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 82 }], fresh_until = "2999-01-01T00:00:00+00:00" }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "claude", availability = "available", source = "harness_stream", limits = {} }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "claude", availability = "available", source = "harness_stream", limits = [] }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "gemini", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 82 }] }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "claude", availability = "maybe", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 82 }] }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = "all" }
+status = 400
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "claude", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 82 }] }, { provider = "claude", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 82 }] }, { provider = "claude", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 82 }] }, { provider = "claude", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 82 }] }, { provider = "claude", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 82 }] }, { provider = "claude", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 82 }] }, { provider = "claude", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 82 }] }, { provider = "claude", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 82 }] }, { provider = "claude", availability = "available", source = "harness_stream", limits = [{ name = "five_hour", used_percent = 82 }] }] }
+status = 400
+
+[[step]]
+method = "GET"
+path = "/api/v1/usage"
+expect = [
+  { pointer = "/accounts/[provider=claude]/0/source", equals = "harness_stream" },
+  { pointer = "/accounts", len = 2 },
+]

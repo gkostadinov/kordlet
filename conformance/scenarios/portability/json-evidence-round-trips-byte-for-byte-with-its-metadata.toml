@@ -1,0 +1,57 @@
+name = "json-evidence-round-trips-byte-for-byte-with-its-metadata"
+area = "portability"
+description = """
+A JSON file uploaded as evidence by the worker of a job is stored as it was sent: its metadata names the job and its
+project, the owner reads it back with its bytes unchanged, and the file route returns the bytes themselves."""
+guarantees = [9, 15]
+covers = ["tests/test_server_portable.py::test_json_evidence_roundtrips_without_overwriting_its_metadata"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker-local"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "JSON evidence", idempotency_key = "json-evidence" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:worker-local"
+path = "/api/v1/workers/worker-local/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker-local"
+path = "/api/v1/workers/worker-local/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "receipt.json", data = "eyJzb3VyY2UiOiJ2ZXJpZmllZC1maXh0dXJlIiwib2siOnRydWV9" }
+expect = [
+  { pointer = "/name", equals = "receipt.json" },
+  { pointer = "/sha256", exists = true },
+]
+save = { artifact = "/id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/artifacts/${artifact}"
+expect = [
+  { pointer = "/id", equals = "${artifact}" },
+  { pointer = "/data", equals = "eyJzb3VyY2UiOiJ2ZXJpZmllZC1maXh0dXJlIiwib2siOnRydWV9" },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/artifacts/${artifact}/file"
+expect = [
+  { pointer = "/source", equals = "verified-fixture" },
+  { pointer = "/ok", equals = true },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/artifacts/artifact-unknown"
+status = 404

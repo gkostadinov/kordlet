@@ -1,0 +1,119 @@
+name = "project-creation-is-idempotent-and-everything-survives-a-restart"
+area = "projects"
+description = """
+Creating the same project again under the same key returns it as already created; the same key with other
+settings is a 409, and so is the same repository under a new key. After a restart the project, its selected worker
+grant, its verification command and its replay are all still there."""
+guarantees = [15]
+covers = [
+  "tests/test_projects.py::test_create_idempotency_survives_restart_and_network_unavailability",
+  "tests/test_project_enrollment_api.py::test_controller_restart_restores_project_and_selected_worker_grant",
+]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+project_management = { github_cli = "${workdir}/bin/claude" }
+
+[[fixture.workers]]
+id = "ghstub"
+kind = "process"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "beta"
+projects = ["demo"]
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n" }
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "branches"]
+lines = ['[{"name": "main", "protected": true}, {"name": "preview", "protected": false}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "contents/package.json"]
+lines = ['{"encoding": "base64", "content": "eyJzY3JpcHRzIjogeyJ0ZXN0IjogInZpdGVzdCBydW4ifX0="}']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "contents"]
+lines = ['[{"name": "package.json", "type": "file"}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo"]
+lines = ['{"full_name": "owner/repo", "name": "repo", "default_branch": "main"}']
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/*/id", contains = "ghstub" }] }
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "create-1", worker_ids = ["alpha"], test_command = "python3 -m unittest discover -s tests -v" }
+expect = [{ pointer = "/created", equals = true }]
+save = { pid = "/project/id" }
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "create-1", worker_ids = ["alpha"], test_command = "python3 -m unittest discover -s tests -v" }
+expect = [
+  { pointer = "/created", equals = false },
+  { pointer = "/project/id", equals = "${pid}" },
+]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "create-1", worker_ids = ["alpha"], test_command = "python3 -m unittest discover -s tests -v", name = "Changed" }
+status = 409
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "create-2", worker_ids = ["alpha"], test_command = "python3 -m unittest discover -s tests -v" }
+status = 409
+
+[[step]]
+restart_controller = true
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "create-1", worker_ids = ["alpha"], test_command = "python3 -m unittest discover -s tests -v" }
+expect = [
+  { pointer = "/created", equals = false },
+  { pointer = "/project/id", equals = "${pid}" },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [
+  { pointer = "/projects/[id=${pid}]/0/managed", equals = true },
+  { pointer = "/projects/[id=${pid}]/0/selected_workers", equals = ["alpha"] },
+  { pointer = "/projects/[id=${pid}]/0/completion_action", equals = "verify" },
+  { pointer = "/projects/[id=${pid}]/0/test_command", equals = "python3 -m unittest discover -s tests -v" },
+]
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [
+  { pointer = "/projects/*/id", equals = ["${pid}"] },
+  { pointer = "/projects/0/test_commands", equals = [["@python", "-m", "unittest", "discover", "-s", "tests", "-v"]] },
+]
+
+[[step]]
+as = "worker:beta"
+method = "GET"
+path = "/api/v1/workers/beta/projects"
+expect = [{ pointer = "/projects", equals = [] }]

@@ -1,0 +1,63 @@
+name = "a-catalog-import-adds-history-only-projects-without-work"
+area = "projects"
+description = """
+Importing a project catalog adds projects that can show history and nothing more: they are marked as catalog and
+history-only, publication stays verify-only, no repository is read, no run or job is created, the worker manifest
+stays empty and the reviewed directory is never repeated in the project's public record."""
+guarantees = [15]
+covers = ["tests/test_project_catalog.py::test_import_is_history_only_without_jobs_network_or_source_provisioning"]
+
+[fixture.projects.fixture]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+project_management = { github_cli = "/nonexistent/gh" }
+session_history = { answer_workers = ["answer"] }
+
+[[fixture.workers]]
+id = "answer"
+projects = ["fixture"]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }] }
+expect = [
+  { pointer = "/imported", equals = 1 },
+  { pointer = "/reused", equals = 0 },
+  { pointer = "/updated", equals = 0 },
+  { pointer = "/projects/0/catalog", equals = true },
+  { pointer = "/projects/0/history_only", equals = true },
+  { pointer = "/projects/0/managed", equals = false },
+  { pointer = "/projects/0/kind", equals = "catalog" },
+  { pointer = "/projects/0/name", equals = "Research" },
+  { pointer = "/projects/0/id", starts_with = "catalog-" },
+  { pointer = "/projects/0/completion_action", equals = "verify" },
+  { pointer = "/projects/0/auto_deploy", equals = false },
+  { pointer = "/projects/0/publication", equals = { mode = "verify", status = "ready" } },
+  { pointer = "/projects/0/readiness/status", equals = "needs_source" },
+  { pointer = "/projects/0/readiness/message", contains = "History ready" },
+  { pointer = "/projects/0/path", exists = false },
+  { pointer = "/projects/0/history_directories", exists = false },
+  { pointer = "/projects/0/selected_workers", equals = [] },
+]
+save = { pid = "/projects/0/id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [
+  { pointer = "/runs", len = 0 },
+  { pointer = "/queue", equals = { queued = 0, running = 0, blocked = 0 } },
+  { pointer = "/projects/[id=${pid}]/0/kind", equals = "catalog" },
+]
+
+[[step]]
+as = "worker:answer"
+method = "GET"
+path = "/api/v1/workers/answer/projects"
+expect = [{ pointer = "/projects", equals = [] }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects/${pid}/directories"
+expect = [{ pointer = "/bindings", equals = [{ machine = "host-a", path = "/home/user/Development/Research", subtree = false }] }]

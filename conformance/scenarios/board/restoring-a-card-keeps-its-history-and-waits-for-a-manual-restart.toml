@@ -1,0 +1,89 @@
+name = "restoring-a-card-keeps-its-history-and-waits-for-a-manual-restart"
+area = "board"
+description = """
+Restoring a card from Trash returns the same run and its history but pauses the card: it is off autopilot,
+cannot be put back on it, offers only a restart from Plan, and nothing is dispatched until the owner restarts it. A
+restart is a new run, and the old delete request, replayed, is a replay and never a second deletion."""
+guarantees = [6, 7, 9]
+covers = ["tests/test_task_management.py::test_restore_preserves_history_and_requires_explicit_manual_restart"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/cards"
+body = { description = "Retain evidence and source", autopilot = false, lane = "plan" }
+save = { card = "/id", original = "/run_id" }
+
+[[step]]
+path = "/api/v1/cards/${card}/delete"
+body = { idempotency_key = "delete" }
+
+[[step]]
+path = "/api/v1/cards/${card}/restore"
+body = { idempotency_key = "restore" }
+expect = [
+  { pointer = "/deleted_at", exists = false },
+  { pointer = "/autopilot", equals = false },
+  { pointer = "/status", equals = "restored_paused" },
+  { pointer = "/run_id", equals = "${original}" },
+  { pointer = "/available_transitions", equals = ["plan"] },
+]
+
+[[step]]
+path = "/api/v1/cards/${card}"
+body = { autopilot = true }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+tick = true
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/trash"
+expect = [{ pointer = "/cards", equals = [] }]
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "plan" }
+expect = [{ pointer = "/autopilot", equals = false }]
+save = { restarted = "/run_id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/run_id", not_equals = "${original}" },
+  { pointer = "/status", equals = "planning" },
+]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token", claimed_run = "/job/run_id" }
+
+[[step]]
+path = "/api/v1/cards/${card}/delete"
+body = { idempotency_key = "delete" }
+expect = [{ pointer = "/deleted_at", exists = false }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/cards/0/id", equals = "${card}" }]

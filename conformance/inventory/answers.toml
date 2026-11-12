@@ -1,0 +1,144 @@
+# Every test of test_followup.py (questions about finished runs) and test_followups.py (action follow-ups bound to verified
+# source). The finished run of the first file is made by the oracle itself, through its whole pipeline, by a worker whose node
+# is then revoked; the verified run of the second file includes real source-bundle uploads. The merge follow-ups read the
+# destination branch through the repository command line, which the scenarios replace with the same kind of stand-in the
+# `projects` area uses (a process worker only provides its binary directory), so the oracle itself answers what v1's tests
+# answered by patching the reader. A test is listed as dropped only when it has to write controller state directly.
+
+area = "answers"
+
+[[test]]
+test = "tests/test_followup.py::test_cleaned_historical_project_returns_durable_truth_without_checkout"
+scenarios = ["a-question-about-an-unenrolled-project-is-answered-from-recorded-evidence"]
+
+[[test]]
+test = "tests/test_followup.py::test_existing_queued_question_settles_once_after_restart"
+dropped = "internal controller state, which a black-box scenario cannot set (it removes a field a previous release wrote)"
+
+[[test]]
+test = "tests/test_followup.py::test_removed_project_or_source_policy_only_yields_evidence"
+dropped = "it removes the project from the controller's configuration while it runs"
+
+[[test]]
+test = "tests/test_followup.py::test_removed_source_sync_does_not_silently_grant_new_checkout"
+dropped = "internal controller state, which a black-box scenario cannot set"
+
+[[test]]
+test = "tests/test_followup.py::test_unavailable_claude_falls_back_to_enrolled_codex_then_saves_linked_answer"
+scenarios = ["an-unavailable-claude-falls-back-to-an-enrolled-codex-and-saves-a-linked-answer"]
+
+[[test]]
+test = "tests/test_followup.py::test_failover_cannot_relax_explicit_stage_machine_or_capability_scope"
+scenarios = ["a-pinned-answer-worker-is-never-bypassed-by-failover"]
+
+[[test]]
+test = "tests/test_followup.py::test_failover_opt_out_is_visible_and_never_dispatches_codex"
+scenarios = ["switching-failover-off-blocks-the-question-instead-of-using-another-agent"]
+
+[[test]]
+test = "tests/test_followup.py::test_auth_failure_retry_keeps_terminal_run_summary_and_persists_exhaustion"
+scenarios = ["an-authentication-failure-is-retried-on-the-other-agent-and-exhaustion-is-reported"]
+
+[[test]]
+test = "tests/test_followup.py::test_completed_run_lease_expiry_retries_then_reports_exhaustion_and_fences_old_owner"
+scenarios = ["an-answer-step-whose-lease-expires-is-retried-then-reported-and-the-old-owner-is-fenced"]
+
+[[test]]
+test = "tests/test_followup.py::test_retry_harness_uses_only_allowed_matching_scope"
+scenarios = ["a-retry-uses-only-the-agent-of-the-pinned-worker-that-the-project-allows"]
+
+[[test]]
+test = "tests/test_followup.py::test_offline_wait_is_visible_then_bounded_but_busy_queue_is_not_failed"
+scenarios = ["an-offline-wait-is-visible-then-bounded"]
+
+[[test]]
+test = "tests/test_followup.py::test_busy_authorized_worker_keeps_question_queued_with_visible_wait"
+scenarios = ["a-busy-authorized-worker-keeps-the-question-queued-with-a-visible-wait"]
+
+[[test]]
+test = "tests/test_followup.py::test_previously_silent_terminal_failure_gets_one_durable_error"
+dropped = "internal controller state, which a black-box scenario cannot set"
+
+[[test]]
+test = "tests/test_followup.py::test_paused_dispatch_is_visible_without_model_or_silent_timeout"
+scenarios = ["a-paused-controller-queues-the-question-and-says-so"]
+
+[[test]]
+test = "tests/test_followup.py::test_question_idempotency_survives_restart_and_returns_current_reply"
+scenarios = ["a-question-key-replays-the-current-reply-after-a-restart"]
+
+[[test]]
+test = "tests/test_followup.py::test_immediate_summary_is_linked_and_idempotent_without_worker"
+scenarios = ["a-summary-question-is-answered-at-once-and-idempotently"]
+
+[[test]]
+test = "tests/test_followups.py::test_canonical_merge_is_deterministic_but_explicit_question_is_always_readonly"
+scenarios = ["an-explicit-question-is-read-only-even-when-it-says-merge"]
+
+[[test]]
+test = "tests/test_followups.py::test_unenrolled_merge_is_durable_blocked_action_not_an_answer"
+scenarios = ["an-unenrolled-merge-is-a-durable-blocked-action-not-an-answer"]
+
+[[test]]
+test = "tests/test_followups.py::test_task_copies_only_own_verified_source_into_child_namespace_and_preserves_parent"
+scenarios = ["a-task-follow-up-starts-a-child-run-from-the-verified-source-and-keeps-the-parent"]
+
+[[test]]
+test = "tests/test_followups.py::test_action_idempotency_survives_restart_and_binds_kind_as_well_as_text"
+scenarios = ["a-follow-up-key-binds-its-kind-and-text-and-survives-a-restart"]
+
+[[test]]
+test = "tests/test_followups.py::test_no_context_history_and_mismatched_source_never_create_executable_continuations"
+scenarios = ["a-brain-needs-the-create-scope-to-ask-for-a-new-task-and-the-owner-always-may"]
+
+[[test]]
+test = "tests/test_followups.py::test_task_inherits_current_project_publication_policy_capped_by_current_actor"
+dropped = "it changes the project's publication policy in the running controller, which a black-box scenario cannot do; the cap by the actor is pinned by `a-brain-needs-the-create-scope...` and the policy rules are ported as a table test of the follow-up rules in P1-06, which lists test_followups.py, against `publication::followups` (P1-07)"
+
+[[test]]
+test = "tests/test_followups.py::test_poll_refresh_tracks_child_status_without_mutating_original_completion"
+dropped = "internal controller state, which a black-box scenario cannot set (it completes the child run directly)"
+
+[[test]]
+test = "tests/test_followups.py::test_followup_planner_cannot_replace_the_pinned_source_head"
+scenarios = ["a-follow-up-planner-cannot-replace-the-pinned-source-head"]
+
+[[test]]
+test = "tests/test_followups.py::test_publication_overlay_requires_actual_matching_merge_proof"
+dropped = "internal controller state, which a black-box scenario cannot set (it writes a merge proof into a stored run); ported as a table test of the follow-up rules in P1-06, which lists test_followups.py, against `publication::followups` (P1-07)"
+
+[[test]]
+test = "tests/test_followups.py::test_merge_action_integrates_current_target_then_tests_reviews_and_records_real_merge_proof"
+scenarios = ["a-merge-follow-up-integrates-the-current-target-and-records-the-real-merge-proof"]
+
+[[test]]
+test = "tests/test_followups.py::test_automatic_new_task_uses_current_target_and_distinct_texts_never_dedup_as_merge"
+# The scenario reads each task's prompt and idea from the run; the integration seed the same test reads from the worker
+# workspace is checked by the merge follow-up scenario.
+scenarios = ["follow-up-tasks-use-the-current-target-and-distinct-texts-never-merge-into-one-run"]
+
+[[test]]
+test = "tests/test_followups.py::test_own_actual_merge_same_source_and_target_is_not_offered_or_prepared_again"
+# The scenario cannot observe that the repository is not queried a second time; it checks that nothing is offered, that
+# the request is blocked and that no run is created.
+scenarios = ["a-merge-follow-up-integrates-the-current-target-and-records-the-real-merge-proof"]
+
+[[test]]
+test = "tests/test_followups.py::test_verified_only_source_still_offers_merge"
+scenarios = ["a-verified-run-offers-merge-while-its-enrolled-publisher-is-fresh"]
+
+[[test]]
+test = "tests/test_followups.py::test_previously_merged_source_can_target_a_different_enrolled_branch"
+dropped = "it moves the merged run to another destination branch and enrols that branch in the running controller, which a black-box scenario cannot do (a controller restart keeps its configuration). Ported as a table test of the follow-up rules in P1-06, which lists test_followups.py, against `publication::followups` (P1-07)"
+
+[[test]]
+test = "tests/test_followups.py::test_tampered_actual_merge_receipt_fails_closed_without_already_merged_claim"
+dropped = "internal controller state, which a black-box scenario cannot set (it rewrites a stored merge receipt); ported as a table test of the follow-up rules in P1-06, which lists test_followups.py, against `publication::followups` (P1-07)"
+
+[[test]]
+test = "tests/test_followups.py::test_new_task_from_merged_parent_skips_delta_only_after_current_target_ancestry_confirmation"
+scenarios = ["a-new-task-after-a-merge-skips-the-delta-only-when-the-destination-still-contains-it"]
+
+[[test]]
+test = "tests/test_followups.py::test_diverged_target_retains_exact_verified_delta_despite_parent_publication_receipt"
+scenarios = ["a-new-task-after-a-merge-keeps-the-verified-delta-when-the-destination-diverged"]

@@ -1,0 +1,31 @@
+name = "a-relative-codex-home-leaves-the-catalog-unavailable"
+area = "management"
+description = """
+A configured Codex home that is not an absolute path is never read: the catalog is unavailable and the defaults still work."""
+guarantees = [15]
+covers = ["tests/test_execution_settings.py::test_local_catalog_missing_invalid_oversize_and_relative_home_are_unavailable"]
+forbidden_strings = ["PRIVATE_SENTINEL"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+execution_settings = { codex_home = "relative/home" }
+
+[[fixture.repos]]
+name = "codex-home"
+files = { "README.md" = "no cache here\n" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/execution/defaults"
+expect = [
+  { pointer = "/model_catalog/available", equals = false },
+  { pointer = "/options/codex/models", equals = [] },
+  { pointer = "/defaults/codex/permission_mode", equals = "full_access" },
+  { pointer = "/defaults/codex/model", exists = false },
+  { pointer = "/defaults/codex/reasoning_effort", exists = false },
+  { pointer = "/defaults/claude/permission_mode", equals = "bypass_permissions" },
+  { pointer = "/defaults/claude/model", exists = false },
+  { pointer = "/defaults/claude/reasoning_effort", exists = false },
+]

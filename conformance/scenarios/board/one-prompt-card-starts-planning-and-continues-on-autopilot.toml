@@ -1,0 +1,74 @@
+name = "one-prompt-card-starts-planning-and-continues-on-autopilot"
+area = "board"
+description = """
+One sentence on the board is enough: with a single enrolled project the card needs no project, takes its title
+from the first line, starts in Plan with a run, and on autopilot moves itself to the next lane when each stage
+finishes. The board names its six lanes."""
+guarantees = [6, 7]
+covers = ["tests/test_board.py::test_one_prompt_defaults_to_autopilot_and_immediate_plan"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/cards"
+body = { description = "Add CSV export\nKeep filtering intact" }
+expect = [
+  { pointer = "/project", equals = "demo" },
+  { pointer = "/title", equals = "Add CSV export" },
+  { pointer = "/autopilot", equals = true },
+  { pointer = "/lane", equals = "plan" },
+  { pointer = "/status", equals = "planning" },
+  { pointer = "/run_id", exists = true },
+  { pointer = "/ci_autofix", equals = true },
+  { pointer = "/created_by", equals = "operator" },
+  { pointer = "/available_transitions", equals = [] },
+]
+save = { card = "/id", run = "/run_id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [
+  { pointer = "/lanes", equals = ["backlog", "plan", "implement", "test", "review", "done"] },
+  { pointer = "/cards/0/id", equals = "${card}" },
+  { pointer = "/cards/0/lane", equals = "plan" },
+]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Plan ready", "tasks": [{"id": "feature", "title": "Feature", "prompt": "Implement the requested feature", "harness": "claude", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/lane", equals = "implement" },
+  { pointer = "/status", equals = "implementing" },
+  { pointer = "/run_id", equals = "${run}" },
+]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "implement" },
+  { pointer = "/job/harness", equals = "claude" },
+]
+save = { job = "/job/id", token = "/job/lease_token" }

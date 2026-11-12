@@ -1,0 +1,104 @@
+name = "a-ready-plan-offers-the-commit-and-brainstorms-can-be-deleted-and-restored"
+area = "management"
+description = """
+A draft with a ready plan offers adding its tasks to To do, naming how many, and carrying the revision it is for.
+Only the owner can delete or restore a draft: a deleted draft leaves the list and the board and appears among the
+deleted drafts, and restoring brings it back."""
+guarantees = [6, 15]
+covers = ["tests/test_attention.py::test_plan_ready_offers_commit_and_brainstorms_delete_and_restore"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["true"]]
+max_repairs = 0
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+allowed_harnesses = ["codex"]
+test_commands = [["true"]]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "w"
+projects = ["demo", "other"]
+machine = "win"
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:read", "runs:create", "runs:message"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Ready plan", idempotency_key = "r" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Done", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "R", questions = [], plan = { summary = "One", tasks = [{ id = "x", title = "X", prompt = "Do X", depends_on = [] }] } } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev = "/revision" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [
+  { pointer = "/attention/actions/0/label", equals = "Add 1 task to To do" },
+  { pointer = "/attention/actions/0/path", equals = "/api/v1/brainstorms/${draft}/commit" },
+  { pointer = "/attention/actions/0/body", equals = { revision = "${rev}" } },
+]
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/brainstorms/${draft}/delete"
+body = {}
+status = 403
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/delete"
+body = {}
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms"
+expect = [{ pointer = "/drafts", equals = [] }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms?deleted=1"
+expect = [{ pointer = "/drafts/*/id", equals = ["${draft}"] }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/brainstorms", equals = [] }]
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/brainstorms/${draft}/restore"
+body = {}
+status = 403
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/restore"
+body = {}
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms"
+expect = [{ pointer = "/drafts/*/id", equals = ["${draft}"] }]

@@ -1,0 +1,107 @@
+name = "a-failed-round-is-retried-only-by-the-owner-and-the-retry-commits-nothing"
+area = "brainstorm"
+description = """
+Only the owner can retry a failed planning round: a brain, a brain with no project and a worker are refused, a brain
+sees the retry as unavailable on the draft and the board, and the owner's retry replays under its key, makes one new job in
+the same run and adds no card."""
+guarantees = [8, 15]
+covers = ["tests/test_brainstorm_response.py::test_owner_only_retry_is_idempotent_and_never_commits"]
+
+[fixture.projects.allowed]
+allowed_harnesses = ["codex"]
+test_commands = [["python3", "-m", "unittest"]]
+authorization = "Local conformance fixture only"
+
+[fixture.projects.private]
+allowed_harnesses = ["codex"]
+test_commands = [["python3", "-m", "unittest"]]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "fixture-worker"
+projects = ["allowed", "private"]
+harnesses = ["codex"]
+machine = "fixture"
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:read", "runs:create", "runs:message", "cards:merge", "runs:deploy", "nodes:manage", "usage:read"]
+projects = ["allowed"]
+
+[[fixture.brains]]
+name = "empty"
+scopes = ["runs:read", "runs:create", "runs:message", "cards:merge", "runs:deploy", "nodes:manage", "usage:read"]
+projects = []
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "allowed", idea = "Plan only", idempotency_key = "failed" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:fixture-worker"
+path = "/api/v1/workers/fixture-worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:fixture-worker"
+path = "/api/v1/workers/fixture-worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Round failed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev = "/revision", brain_run = "/brain_run_id" }
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/brainstorms/${draft}/retry"
+body = { revision = "${rev}", idempotency_key = "retry" }
+status = 403
+
+[[step]]
+as = "brain:empty"
+path = "/api/v1/brainstorms/${draft}/retry"
+body = { revision = "${rev}", idempotency_key = "retry" }
+status = 403
+
+[[step]]
+as = "worker:fixture-worker"
+path = "/api/v1/brainstorms/${draft}/retry"
+body = { revision = "${rev}", idempotency_key = "retry" }
+status = 403
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [{ pointer = "/retry/available", equals = false }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/brainstorms/0/retry/available", equals = false }]
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/retry"
+body = { revision = "${rev}", idempotency_key = "retry" }
+expect = [{ pointer = "/active_job_id", not_equals = "${job}" }]
+save = { new_job = "/active_job_id" }
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/retry"
+body = { revision = "${rev}", idempotency_key = "retry" }
+expect = [{ pointer = "/active_job_id", equals = "${new_job}" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${brain_run}"
+expect = [{ pointer = "/jobs", len = 2 }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/cards", equals = [] }]

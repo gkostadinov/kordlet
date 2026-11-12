@@ -1,0 +1,29 @@
+name = "an-unconfigured-repository-offers-no-branches"
+area = "board"
+description = """
+A project with no repository never gets invented branch names: the branch list is unavailable and empty."""
+guarantees = [6, 7]
+covers = ["tests/test_board.py::test_unconfigured_github_never_invents_branch_names"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects/demo/branches"
+expect = [
+  { pointer = "/available", equals = false },
+  { pointer = "/branches", equals = [] },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects/nowhere/branches"
+status = 400

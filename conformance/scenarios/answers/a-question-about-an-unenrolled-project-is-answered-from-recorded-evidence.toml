@@ -1,0 +1,155 @@
+name = "a-question-about-an-unenrolled-project-is-answered-from-recorded-evidence"
+area = "answers"
+description = """
+When no enrolled worker may serve the project any more, a question about a finished run is answered by the
+controller from its records: the answer is blocked, says that no agent was started and no checkout was opened, names the
+machine, agent and revision that did the work, leaves the run exactly as it was, creates no attempt, and is not repeated by
+later ticks."""
+guarantees = [6, 15]
+covers = ["tests/test_followup.py::test_cleaned_historical_project_returns_durable_truth_without_checkout"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "claude"
+max_attempts = 2
+max_parallel = 2
+test_commands = [["true"]]
+completion_action = "verify"
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "old-node"
+projects = ["demo"]
+machine = "old-machine"
+
+[[fixture.workers]]
+id = "codex-node"
+harnesses = ["codex"]
+projects = ["other"]
+register = false
+machine = "codex-node"
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement a local feature", idempotency_key = "history" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Plan ready", "tasks": [{"id": "a", "title": "A", "prompt": "Implement a local feature", "harness": "claude", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Historical source was verified", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "test" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Tests pass", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["true"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "review" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"approved": true, "summary": "Reviewed"}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/status", equals = "completed" }]
+save = { summary = "/summary" }
+
+[[step]]
+method = "DELETE"
+path = "/api/v1/nodes/old-node"
+
+[[step]]
+as = "worker:codex-node"
+path = "/api/v1/workers/register"
+body = { id = "codex-node", machine = "codex-node", harnesses = ["codex"], projects = ["other"], capacity = 1 }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Which machine performed the work?" }
+expect = [
+  { pointer = "/job/status", equals = "blocked" },
+  { pointer = "/job/evidence_only", equals = true },
+  { pointer = "/job/attempt", equals = 0 },
+  { pointer = "/job/dispatch/reason", equals = "no_enrolled_worker" },
+  { pointer = "/message/source", equals = "controller_evidence" },
+  { pointer = "/message/status", equals = "blocked" },
+  { pointer = "/message/text", contains = "No agent was started" },
+  { pointer = "/message/text", contains = "No repository checkout was opened" },
+  { pointer = "/message/text", contains = "Source-cleanup and execution-enrollment restrictions remain in place" },
+  { pointer = "/message/text", contains = "old-machine" },
+  { pointer = "/message/text", contains = "claude" },
+  { pointer = "/message/text", contains = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+]
+save = { msg = "/message/text", msg_id = "/message/id", job_id = "/job/id", reply_to = "/message/in_reply_to" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/status", equals = "completed" },
+  { pointer = "/summary", equals = "${summary}" },
+  { pointer = "/messages/-1/text", equals = "${msg}" },
+]
+save = { before = "/messages/[role=user]/-1/id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/messages/-1/in_reply_to", equals = "${before}" }]
+
+[[step]]
+as = "worker:codex-node"
+path = "/api/v1/workers/codex-node/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+tick = true
+
+[[step]]
+tick = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/messages/[job_id=${job_id}]", len = 1 },
+  { pointer = "/summary", equals = "${summary}" },
+]

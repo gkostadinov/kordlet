@@ -1,0 +1,209 @@
+name = "a-card-that-depends-on-a-published-prerequisite-must-contain-its-merged-head"
+area = "brainstorm"
+description = """
+When the prerequisite of a committed card was merged into the card's destination branch, the dependent card's planning step
+does not carry a copy of the prerequisite's source bundle. It is told instead which merged revision the destination's
+checkout has to contain; it names no base commit of its own, so the worker takes the destination's current head and refuses a
+checkout that lacks the prerequisite. Fetching that head and refusing the checkout are the worker's behaviour and are covered
+by the `worker` area. The destination branch list is read through the repository tool, which this scenario replaces with a
+stand-in."""
+guarantees = [6, 15]
+covers = ["tests/test_brainstorm_dependencies.py::test_publishing_dependency_uses_fresh_target_and_requires_actual_merged_ancestor"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "merge"
+test_commands = [["@python", "check.py"]]
+max_repairs = 0
+merge_enabled = true
+merge_policy = "pull_request"
+merge_commands = [["@adapter:github-merge"]]
+merge_worker = "worker"
+merge_branches = ["release"]
+default_target_branch = "release"
+github_repo = "owner/repo"
+github_cli = "${workdir}/bin/claude"
+source_sync = { remote = "origin", branches = ["release"], default_branch = "release" }
+authorization = "Local conformance fixture only"
+
+[fixture.projects.standin]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+extra = { capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["release"], policy = "pull_request" }] }
+
+[[fixture.workers]]
+id = "ghstub"
+kind = "process"
+harnesses = ["claude"]
+projects = ["standin"]
+
+[[fixture.repos]]
+name = "standin"
+files = { "README.md" = "fixture\n" }
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "branches/release"]
+times = 0
+lines = ['{"name": "release", "protected": false, "commit": {"sha": "cccccccccccccccccccccccccccccccccccccccc"}}']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "branches"]
+times = 0
+lines = ['[{"name": "release", "protected": false}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo"]
+times = 0
+lines = ['{"full_name": "owner/repo", "name": "repo", "default_branch": "release"}']
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Build a small feature and its follow-up", idempotency_key = "draft", target_branch = "release" }
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Structured response", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "Plan is ready", questions = [], plan = { summary = "Two dependent feature cards", tasks = [{ id = "first", title = "First feature", prompt = "Implement the first feature", depends_on = [], acceptance_criteria = ["The first behavior works"] }, { id = "second", title = "Second feature", prompt = "Extend the first feature", depends_on = ["first"] }] } } }, session_id = "session-round" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+save = { rev = "/revision" }
+
+[[step]]
+path = "/api/v1/brainstorms/${draft}/commit"
+body = { revision = "${rev}", idempotency_key = "commit" }
+save = { first = "/created_cards/0/id", second = "/created_cards/1/id" }
+
+[[step]]
+path = "/api/v1/cards/${first}/move"
+body = { lane = "plan" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Implementation plan", "tasks": [{"id": "feature", "title": "First feature", "prompt": "Implement", "harness": "codex"}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/cards/${first}/move"
+body = { lane = "implement" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "source.bundle", data = "VmVyaWZpZWQgcHJlcmVxdWlzaXRlIGNoZWNrcG9pbnQgYnl0ZXM=" }
+save = { art_implement = "/id", sha_implement = "/sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Passed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${art_implement}", sha256 = "${sha_implement}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } } }
+
+[[step]]
+path = "/api/v1/cards/${first}/move"
+body = { lane = "test" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "test" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "source.bundle", data = "VmVyaWZpZWQgcHJlcmVxdWlzaXRlIGNoZWNrcG9pbnQgYnl0ZXM=" }
+save = { art_test = "/id", sha_test = "/sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Passed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${art_test}", sha256 = "${sha_test}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }, commands = [{ argv = ["@python", "check.py"], returncode = 0 }] } } }
+
+[[step]]
+path = "/api/v1/cards/${first}/move"
+body = { lane = "review" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "review" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"approved": true, "summary": "Approved"}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } }
+
+[[step]]
+path = "/api/v1/cards/${first}/move"
+body = { lane = "done" }
+expect = [{ pointer = "/status", equals = "merging" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "merge" },
+  { pointer = "/job/target_branch", equals = "release" },
+]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "GitHub confirmed the exact PR merge", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }, commands = [{ argv = ["@adapter:github-merge"], returncode = 0 }], merge = { merged = true, head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", target_branch = "release", pr_number = 1, pr_url = "https://github.com/owner/repo/pull/1", verified_via = "github_api", merge_commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${first}"
+expect = [{ pointer = "/lane", equals = "done" }]
+
+[[step]]
+path = "/api/v1/cards/${second}/move"
+body = { lane = "plan" }
+save = { child = "/run_id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "plan" },
+  { pointer = "/job/run_id", equals = "${child}" },
+  { pointer = "/job/workspace/required_ancestor_commits", equals = ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"] },
+  { pointer = "/job/workspace/bundles", len = 0 },]

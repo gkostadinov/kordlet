@@ -1,0 +1,380 @@
+name = "verification-commands-become-independent-argument-arrays"
+area = "projects"
+description = """
+The owner types verification commands, one per line, and the controller stores each as its own argument array
+without a shell: quotes group words, blank lines and carriage returns are dropped, a Python launcher becomes the
+worker's portable interpreter, and a line with an operator, an environment prefix, a control character or an option
+in command position is refused. At most thirty lines of two thousand characters are accepted. The worker's manifest
+carries exactly what was stored, an edit is durable and replayable, and a refused edit changes nothing."""
+guarantees = [15]
+covers = [
+  "tests/test_project_commands.py::test_old_single_command_and_portable_python_keep_their_contract",
+  "tests/test_project_commands.py::test_crlf_and_blank_lines_produce_canonical_text_and_independent_arguments",
+  "tests/test_project_commands.py::test_limits_include_each_line_and_total_input",
+  "tests/test_project_commands.py::test_invalid_line_controls_and_shell_operators_are_rejected",
+  "tests/test_project_commands.py::test_create_restart_manifest_and_readiness_preserve_three_checks",
+  "tests/test_project_commands.py::test_update_from_one_to_three_checks_is_durable_and_replayable",
+  "tests/test_project_commands.py::test_invalid_create_does_not_persist_a_partial_project_or_request",
+  "tests/test_project_commands.py::test_invalid_update_leaves_all_settings_and_grants_unchanged",
+]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+project_management = { github_cli = "${workdir}/bin/claude" }
+
+[[fixture.workers]]
+id = "ghstub"
+kind = "process"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n" }
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "branches"]
+lines = ['[{"name": "main", "protected": true}, {"name": "preview", "protected": false}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "contents"]
+lines = ["[]"]
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo"]
+lines = ['{"full_name": "owner/repo", "name": "repo", "default_branch": "main"}']
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/*/id", contains = "ghstub" }] }
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "refused", worker_ids = ["alpha"], test_command = "npm test\nnode check && node other" }
+status = 400
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects/*/id", equals = ["demo"] }]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "create-checks", worker_ids = ["alpha"], test_command = "npm run check\r\nnpm exec -- vitest run \"tests/with spaces.test.ts\"\r\nnpm run test:css-compat" }
+expect = [
+  { pointer = "/project/test_command", equals = "npm run check\nnpm exec -- vitest run \"tests/with spaces.test.ts\"\nnpm run test:css-compat" },
+  { pointer = "/project/evidence_globs", equals = ["*.png", "*.json"] },
+]
+save = { pid = "/project/id" }
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [
+  { pointer = "/projects/0/test_commands", equals = [["npm", "run", "check"], ["npm", "exec", "--", "vitest", "run", "tests/with spaces.test.ts"], ["npm", "run", "test:css-compat"]] },
+  { pointer = "/projects/0/evidence_globs", equals = ["*.png", "*.json"] },
+  { pointer = "/version", exists = true },
+]
+
+[[step]]
+restart_controller = true
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [{ pointer = "/projects/0/test_commands", equals = [["npm", "run", "check"], ["npm", "exec", "--", "vitest", "run", "tests/with spaces.test.ts"], ["npm", "run", "test:css-compat"]] }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects/[id=${pid}]/0/test_command", equals = "npm run check\nnpm exec -- vitest run \"tests/with spaces.test.ts\"\nnpm run test:css-compat" }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = ' npm test -- "with spaces" ' }
+expect = [{ pointer = "/project/id", equals = "${pid}" }]
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [{ pointer = "/projects/0/test_commands", equals = [["npm", "test", "--", "with spaces"]] }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "python3 -m pytest" }
+expect = [{ pointer = "/project/id", equals = "${pid}" }]
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [{ pointer = "/projects/0/test_commands", equals = [["@python", "-m", "pytest"]] }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "printf '$HOME'\nprintf '*.txt'" }
+expect = [{ pointer = "/project/id", equals = "${pid}" }]
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [{ pointer = "/projects/0/test_commands", equals = [["printf", "$HOME"], ["printf", "*.txt"]] }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test" }
+expect = [{ pointer = "/project/id", equals = "${pid}" }]
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [{ pointer = "/projects/0/test_commands", equals = [["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"], ["npm", "test"]] }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "node xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }
+expect = [{ pointer = "/project/id", equals = "${pid}" }]
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [{ pointer = "/projects/0/test_commands", equals = [["node", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"]] }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "  \r\n\r\n  " }
+expect = [{ pointer = "/project/id", equals = "${pid}" }]
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [{ pointer = "/projects/0/test_commands", equals = [] }]
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [{ pointer = "/projects/0/test_commands", equals = [] }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm run check\nnpm exec -- vitest run \"tests/with spaces.test.ts\"\nnpm run test:css-compat", idempotency_key = "update-checks" }
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [{ pointer = "/projects/0/test_commands", equals = [["npm", "run", "check"], ["npm", "exec", "--", "vitest", "run", "tests/with spaces.test.ts"], ["npm", "run", "test:css-compat"]] }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test", idempotency_key = "update-other" }
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm run check\nnpm exec -- vitest run \"tests/with spaces.test.ts\"\nnpm run test:css-compat", idempotency_key = "update-checks" }
+expect = [{ pointer = "/project/id", equals = "${pid}" }]
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [{ pointer = "/projects/0/test_commands", equals = [["npm", "test"]] }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test\nnode other", idempotency_key = "update-checks" }
+status = 409
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test\n'broken quote" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test\rnext" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm\ttest" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test\u0000" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test\u007f" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test\u0085" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = 3 }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = {} }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = [] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test\nnpm test" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "node xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "node x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test\nENV=value npm test" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test\n--invalid argument" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test\nnode test ; other" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test\nnode test && other" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test\nnode test || other" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test\nnode test | other" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test\nnode test > other" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test\nnode test >> other" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test\nnode test < other" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm test\nnode test & other" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [{ pointer = "/projects/0/test_commands", equals = [["npm", "test"]] }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { name = "Must not persist", worker_ids = [], test_command = "npm test\n'broken", idempotency_key = "atomic-update" }
+status = 400
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [
+  { pointer = "/projects/[id=${pid}]/0/name", equals = "repo" },
+  { pointer = "/projects/[id=${pid}]/0/selected_workers", equals = ["alpha"] },
+  { pointer = "/projects/[id=${pid}]/0/test_command", equals = "npm test" },
+]
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [{ pointer = "/projects/0/test_commands", equals = [["npm", "test"]] }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "npm run check\nnpm exec -- vitest run \"tests/with spaces.test.ts\"\nnpm run test:css-compat", idempotency_key = "atomic-update" }
+expect = [{ pointer = "/project/test_command", equals = "npm run check\nnpm exec -- vitest run \"tests/with spaces.test.ts\"\nnpm run test:css-compat" }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { evidence_globs = ["/private/*.json"] }
+status = 400
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { github_repo = "another/repo" }
+status = 400
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = {}
+status = 400

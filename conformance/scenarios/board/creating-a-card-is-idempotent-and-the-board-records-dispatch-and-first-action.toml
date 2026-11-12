@@ -1,0 +1,103 @@
+name = "creating-a-card-is-idempotent-and-the-board-records-dispatch-and-first-action"
+area = "board"
+description = """
+A card request with the same idempotency key returns the same card, another request under that key is a 409,
+and the board shows one card. The card reports when its stage was handed to a worker and when the agent first
+acted, and neither is claimed before it is true. The live labels name the current stage only and never expose a
+lease token or a prompt."""
+guarantees = [6, 7, 15]
+covers = [
+  "tests/test_board.py::test_create_idempotency_and_started_receipt_have_real_evidence",
+  "tests/test_card_signals.py::test_current_stage_waits_for_real_lease_and_action",
+]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/cards"
+body = { description = "One logical request", idempotency_key = "logical-card" }
+expect = [
+  { pointer = "/dispatch_at", exists = false },
+  { pointer = "/first_action_at", exists = false },
+]
+save = { card = "/id" }
+
+[[step]]
+path = "/api/v1/cards"
+body = { description = "One logical request", idempotency_key = "logical-card" }
+expect = [{ pointer = "/id", equals = "${card}" }]
+
+[[step]]
+path = "/api/v1/cards"
+body = { description = "A different request", idempotency_key = "logical-card" }
+status = 409
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/cards", len = 1 }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/current_stage_dispatched_at", exists = false },
+  { pointer = "/current_stage_started_at", exists = false },
+  { pointer = "/active_jobs/0/status", equals = "queued" },
+]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/dispatch_at", exists = true },
+  { pointer = "/first_action_at", exists = false },
+  { pointer = "/current_stage_dispatched_at", exists = true },
+  { pointer = "/current_stage_started_at", exists = false },
+  { pointer = "/active_jobs/0/status", equals = "running" },
+]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/events"
+body = { job_id = "${job}", lease_token = "${token}", kind = "session.started", data = { session_id = "provider-fixture-session" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/first_action_at", exists = true },
+  { pointer = "/current_stage_started_at", exists = true },
+  { pointer = "/active_jobs/0/lease_token", exists = false },
+  { pointer = "/active_jobs/0/prompt", exists = false },
+]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Plan ready", "tasks": [{"id": "feature", "title": "Feature", "prompt": "Implement the requested feature", "harness": "claude", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/first_action_at", exists = true },
+  { pointer = "/current_stage_started_at", exists = false },
+  { pointer = "/current_stage_dispatched_at", exists = false },
+  { pointer = "/active_jobs/0/stage", equals = "implement" },
+]

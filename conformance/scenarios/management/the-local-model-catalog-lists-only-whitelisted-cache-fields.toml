@@ -1,0 +1,31 @@
+name = "the-local-model-catalog-lists-only-whitelisted-cache-fields"
+area = "management"
+description = """
+The model options come from the Codex model cache on the controller's machine and show only an id, a label, the
+visibility and the supported and default efforts, with unknown efforts, duplicates, flag-like slugs and case-variant
+duplicates dropped. Identity, entity tags, descriptions, instructions and every other field of the cache never reach
+the owner's view."""
+guarantees = [15]
+covers = ["tests/test_execution_settings.py::test_local_catalog_whitelists_cached_metadata_and_never_identity_or_instructions"]
+forbidden_strings = ["PRIVATE_IDENTITY_SENTINEL", "PRIVATE_ETAG_SENTINEL", "PRIVATE_DESCRIPTION_SENTINEL", "PRIVATE_INSTRUCTIONS_SENTINEL", "PRIVATE_OTHER_SENTINEL"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+execution_settings = { codex_home = "${repo.codex-home}" }
+
+[[fixture.repos]]
+name = "codex-home"
+files = { "models_cache.json" = '{"fetched_at": "2026-10-24T10:00:00Z", "identity": "PRIVATE_IDENTITY_SENTINEL", "etag": "PRIVATE_ETAG_SENTINEL", "models": [{"slug": "gpt-fixture", "display_name": "Fixture model", "visibility": "list", "default_reasoning_level": "high", "supported_reasoning_levels": [{"effort": "low", "description": "PRIVATE_DESCRIPTION_SENTINEL"}, {"effort": "high"}, {"effort": "unknown-effort"}, {"effort": "high"}], "base_instructions": "PRIVATE_INSTRUCTIONS_SENTINEL", "other_field": "PRIVATE_OTHER_SENTINEL"}, {"slug": "--override"}, {"slug": "GPT-FIXTURE"}]}' }
+
+[[step]]
+method = "GET"
+path = "/api/v1/execution/defaults"
+expect = [
+  { pointer = "/model_catalog/available", equals = true },
+  { pointer = "/model_catalog/cached", equals = true },
+  { pointer = "/model_catalog/fetched_at", equals = "2026-10-24T10:00:00Z" },
+  { pointer = "/model_catalog/models", equals = [{ id = "gpt-fixture", label = "Fixture model", visibility = "list", reasoning_efforts = ["low", "high"], default_reasoning_effort = "high" }] },
+  { pointer = "/options/codex/models", equals = [{ id = "gpt-fixture", label = "Fixture model", visibility = "list", reasoning_efforts = ["low", "high"], default_reasoning_effort = "high" }] },
+]

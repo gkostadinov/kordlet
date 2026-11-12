@@ -1,0 +1,243 @@
+name = "board-queries-are-bounded-and-the-page-reports-its-totals"
+area = "brain"
+description = """
+A brain reads the board through a bounded query: only the known keys, each once, a history cursor and a page
+size within range, a history switch of 0 or 1 and a search text of at most 200 printable characters. Anything else
+is a 400. A page always carries the active cards, its totals and the cursor of the next page, and search narrows
+the cards to those that match."""
+guarantees = [8, 15]
+covers = ["tests/test_brain_mcp.py::test_list_cards_pagination_is_optional_and_preserves_server_cursor_and_active_cards"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+authorization = "Local conformance fixture only"
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:read", "runs:create", "runs:message", "cards:merge", "runs:deploy", "nodes:manage", "usage:read"]
+projects = ["demo"]
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/cards"
+body = { project = "demo", description = "Card 0", autopilot = false, start_immediately = false, idempotency_key = "card-0" }
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/cards"
+body = { project = "demo", description = "Card 1", autopilot = false, start_immediately = false, idempotency_key = "card-1" }
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/cards"
+body = { project = "demo", description = "Card 2", autopilot = false, start_immediately = false, idempotency_key = "card-2" }
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/cards"
+body = { project = "demo", description = "Card 3", autopilot = false, start_immediately = false, idempotency_key = "card-3" }
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/cards"
+body = { project = "demo", description = "Card 4", autopilot = false, start_immediately = false, idempotency_key = "card-4" }
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "other", description = "Hidden card", autopilot = false, start_immediately = false }
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board"
+expect = [
+  { pointer = "/cards", len = 5 },
+  { pointer = "/total", equals = 5 },
+  { pointer = "/history_total", equals = 0 },
+  { pointer = "/next_cursor", exists = false },
+  { pointer = "/lanes", len = 6 },
+  { pointer = "/cards/*/project", equals = ["demo", "demo", "demo", "demo", "demo"] },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [
+  { pointer = "/cards", len = 6 },
+  { pointer = "/total", equals = 6 },
+]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?project=demo&limit=2&cursor=0"
+expect = [
+  { pointer = "/cards", len = 5 },
+  { pointer = "/total", equals = 5 },
+]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?project=demo&history=0"
+expect = [{ pointer = "/cards", len = 5 }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?q=Card+3"
+expect = [
+  { pointer = "/cards", len = 1 },
+  { pointer = "/cards/0/title", equals = "Card 3" },
+]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?q=card+3&history=0"
+expect = [{ pointer = "/cards", len = 1 }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?q=no+such+text"
+expect = [{ pointer = "/cards", len = 0 }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?cursor=-1"
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?cursor=abc"
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?cursor=1000001"
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?limit=0"
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?limit=101"
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?limit=true"
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?limit=1.5"
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?limit=1&limit=2"
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?cursor=0&cursor=1"
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?project=demo&project=other"
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?token=private"
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?archive=1"
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?history=2"
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?history=true"
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?history=0&history=1"
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?q=one&q=two"
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?q=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?project=other"
+status = 403
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?project=nowhere"
+status = 403
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/board?limit=100&cursor=0"
+expect = [{ pointer = "/cards", len = 5 }]

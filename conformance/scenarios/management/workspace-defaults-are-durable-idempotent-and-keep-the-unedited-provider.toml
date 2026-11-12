@@ -1,0 +1,71 @@
+name = "workspace-defaults-are-durable-idempotent-and-keep-the-unedited-provider"
+area = "management"
+description = """
+The owner's workspace defaults are saved per provider, replay under their key, leave the provider that was not
+edited as it was, survive a restart, are what a node without an override uses, and cannot be changed under a used key."""
+guarantees = [15]
+covers = ["tests/test_execution_settings.py::test_workspace_patch_is_durable_idempotent_and_keeps_unedited_provider"]
+
+[fixture.projects.demo]
+planner_harness = "codex"
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+planner_harness = "codex"
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+execution_settings = { codex_home = "${workdir}/empty-codex-home" }
+worker_projects = { one = ["demo"], two = ["other"] }
+
+[[fixture.workers]]
+id = "one"
+projects = ["demo"]
+harnesses = ["codex"]
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:create", "runs:read", "runs:message", "nodes:manage", "usage:read", "cards:merge", "runs:deploy"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { permission_mode = "workspace_write", model = "owner/model-v2", reasoning_effort = "high" } }, idempotency_key = "defaults" }
+expect = [
+  { pointer = "/defaults/codex", equals = { permission_mode = "workspace_write", model = "owner/model-v2", reasoning_effort = "high" } },
+  { pointer = "/defaults/claude/model", exists = false },
+]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { permission_mode = "workspace_write", model = "owner/model-v2", reasoning_effort = "high" } }, idempotency_key = "defaults" }
+expect = [{ pointer = "/defaults/codex/model", equals = "owner/model-v2" }]
+
+[[step]]
+restart_controller = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/execution/defaults"
+expect = [
+  { pointer = "/defaults/codex", equals = { permission_mode = "workspace_write", model = "owner/model-v2", reasoning_effort = "high" } },
+  { pointer = "/defaults/claude/permission_mode", equals = "bypass_permissions" },
+  { pointer = "/defaults/claude/model", exists = false },
+  { pointer = "/defaults/claude/reasoning_effort", exists = false },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/nodes"
+expect = [{ pointer = "/nodes/[id=one]/0/effective_profiles/codex", equals = { permission_mode = "workspace_write", model = "owner/model-v2", reasoning_effort = "high" } }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "different-model" } }, idempotency_key = "defaults" }
+status = 409
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/execution/defaults"
+expect = [{ pointer = "/defaults/codex/model", equals = "owner/model-v2" }]

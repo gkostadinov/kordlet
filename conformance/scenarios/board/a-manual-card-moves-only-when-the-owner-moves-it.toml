@@ -1,0 +1,114 @@
+name = "a-manual-card-moves-only-when-the-owner-moves-it"
+area = "board"
+description = """
+A card that is not on autopilot stops after each stage. Moving it to the lane it is already in changes nothing,
+moving it to a lane it is not ready for is a 409 and to an unknown lane a 400, and the next stage starts only
+when the owner asks for it, with the harness the plan chose."""
+guarantees = [6, 7]
+covers = [
+  "tests/test_board.py::test_manual_lane_context_stops_until_requested_transition",
+  "tests/test_board.py::test_repeated_move_does_not_duplicate_the_active_stage",
+]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/cards"
+body = { description = "Add CSV export", autopilot = false, lane = "plan" }
+expect = [{ pointer = "/autopilot", equals = false }]
+save = { card = "/id", run = "/run_id" }
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "plan" }
+expect = [{ pointer = "/run_id", equals = "${run}" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/jobs", len = 1 }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Plan ready", "tasks": [{"id": "feature", "title": "Feature", "prompt": "Implement the requested feature", "harness": "claude", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/lane", equals = "plan" },
+  { pointer = "/status", equals = "planned" },
+  { pointer = "/available_transitions", equals = ["backlog", "plan", "implement"] },
+]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "review" }
+status = 409
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "nowhere" }
+status = 400
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = {}
+status = 400
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "implement" }
+expect = [{ pointer = "/lane", equals = "implement" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "implement" },
+  { pointer = "/job/harness", equals = "claude" },
+]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Done", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/lane", equals = "implement" },
+  { pointer = "/status", equals = "implemented" },
+]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]

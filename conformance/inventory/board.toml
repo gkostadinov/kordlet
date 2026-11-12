@@ -1,0 +1,118 @@
+# Every test of tests/test_board.py, tests/test_card_signals.py and tests/test_task_management.py. A test that has to
+# write controller storage directly to set up its case, or needs the current time written into a fixture, is listed with
+# that reason; the behaviour it protects is covered by the Rust domain tests of the package that owns it. The branch list
+# of a repository is read through the repository command line, which a scenario replaces with a stand-in (see the `projects`
+# area).
+
+area = "board"
+
+[[test]]
+test = "tests/test_board.py::test_one_prompt_defaults_to_autopilot_and_immediate_plan"
+scenarios = ["one-prompt-card-starts-planning-and-continues-on-autopilot"]
+
+[[test]]
+test = "tests/test_board.py::test_recovery_status_is_shared_by_card_and_run_without_mutating_storage"
+dropped = "internal controller state, which a black-box scenario cannot set (it writes a recovery record into the run); the shared recovery view is pinned in `recovery`"
+
+[[test]]
+test = "tests/test_board.py::test_manual_lane_context_stops_until_requested_transition"
+scenarios = ["a-manual-card-moves-only-when-the-owner-moves-it"]
+
+[[test]]
+test = "tests/test_board.py::test_done_waits_for_real_merge_evidence_and_exact_target"
+scenarios = ["done-waits-for-a-merge-the-worker-proves-for-the-exact-target-branch"]
+
+[[test]]
+test = "tests/test_board.py::test_never_merge_project_policy_overrides_done_and_autopilot"
+scenarios = ["a-verified-card-cannot-be-moved-to-done-under-a-never-merge-policy", "a-verified-card-cannot-be-moved-to-done-without-merge-enrolment"]
+
+[[test]]
+test = "tests/test_board.py::test_assignment_is_pinned_without_confusing_runtime_worker_owner"
+scenarios = ["a-card-assignment-pins-the-agent-and-the-machine-until-it-runs"]
+
+[[test]]
+test = "tests/test_board.py::test_worker_github_cache_is_real_fresh_and_repo_scoped"
+# The scenario takes the observation's time from a registration time the controller stamped, which a step can save and send
+# back, so no clock value is written into the file. v1's test also stores a foreign repository directly; through the
+# worker's heartbeat that observation is refused when it arrives, which the scenario checks instead.
+scenarios = ["a-workers-observed-branch-list-is-used-only-for-its-repository-and-only-while-fresh"]
+
+[[test]]
+test = "tests/test_board.py::test_unconfigured_github_never_invents_branch_names"
+scenarios = ["an-unconfigured-repository-offers-no-branches"]
+
+[[test]]
+test = "tests/test_board.py::test_auto_todo_is_picked_but_manual_todo_waits"
+scenarios = ["an-automatic-todo-card-is-picked-up-and-a-manual-one-waits"]
+
+[[test]]
+test = "tests/test_board.py::test_mode_toggle_during_current_stage_applies_only_to_next_stage"
+scenarios = ["a-mode-change-during-a-stage-applies-from-the-next-stage"]
+
+[[test]]
+test = "tests/test_board.py::test_manual_test_failure_does_not_start_unrequested_implementation"
+scenarios = ["a-failed-manual-stage-does-not-start-the-next-one"]
+
+[[test]]
+test = "tests/test_board.py::test_auto_repair_returns_card_to_implementation_context"
+scenarios = ["an-autopilot-card-whose-tests-fail-returns-to-implementation"]
+
+[[test]]
+test = "tests/test_board.py::test_create_idempotency_and_started_receipt_have_real_evidence"
+scenarios = ["creating-a-card-is-idempotent-and-the-board-records-dispatch-and-first-action"]
+
+[[test]]
+test = "tests/test_board.py::test_repeated_move_does_not_duplicate_the_active_stage"
+scenarios = ["a-manual-card-moves-only-when-the-owner-moves-it"]
+
+[[test]]
+test = "tests/test_card_signals.py::test_current_stage_waits_for_real_lease_and_action"
+scenarios = ["creating-a-card-is-idempotent-and-the-board-records-dispatch-and-first-action"]
+
+[[test]]
+test = "tests/test_card_signals.py::test_stale_attempt_action_does_not_look_like_new_agent_start"
+scenarios = ["a-stage-that-lost-its-lease-does-not-look-like-a-new-agent-start"]
+
+[[test]]
+test = "tests/test_task_management.py::test_delete_active_requests_cancellation_without_claiming_the_process_stopped"
+scenarios = ["deleting-a-running-card-requests-cancellation-and-hides-it"]
+
+[[test]]
+test = "tests/test_task_management.py::test_restore_preserves_history_and_requires_explicit_manual_restart"
+scenarios = ["restoring-a-card-keeps-its-history-and-waits-for-a-manual-restart"]
+
+[[test]]
+test = "tests/test_task_management.py::test_hidden_import_cannot_resurrect_on_intake_replacement"
+dropped = "internal controller state, which a black-box scenario cannot set (it rewrites the stored card)"
+
+[[test]]
+test = "tests/test_task_management.py::test_deleted_prerequisite_cancels_and_blocks_dependent_work"
+dropped = "internal controller state, which a black-box scenario cannot set (it links cards by a draft origin)"
+
+[[test]]
+test = "tests/test_task_management.py::test_a_chain_under_a_trashed_task_says_so_and_offers_the_fix"
+dropped = "internal controller state, which a black-box scenario cannot set (it links cards by a draft origin)"
+
+[[test]]
+test = "tests/test_task_management.py::test_restart_durable_tombstone_and_action_identity_conflicts"
+scenarios = ["deletion-identities-survive-a-restart-and-conflict-across-actions"]
+
+[[test]]
+test = "tests/test_task_management.py::test_interrupted_cancel_replay_retains_original_running_identity"
+dropped = "it injects a controller crash in the middle of a call; ported as a crash test of the Rust journal in P1-06"
+
+[[test]]
+test = "tests/test_task_management.py::test_ci_autofix_default_owner_override_and_immutable_request_digest"
+scenarios = ["the-ci-autofix-default-is-the-projects-and-the-owner-may-override-it"]
+
+[[test]]
+test = "tests/test_task_management.py::test_ci_lineage_follows_exact_same_project_root_and_trash_scope_counts"
+dropped = "internal controller state, which a black-box scenario cannot set (it writes CI lineage into a run)"
+
+[[test]]
+test = "tests/test_task_management.py::test_legacy_card_missing_completion_action_can_be_restored_and_restarted"
+dropped = "internal controller state, which a black-box scenario cannot set (it removes a field from a stored card); an importer case in P1-13"
+
+[[test]]
+test = "tests/test_task_management.py::test_card_carries_recorded_ci_status_without_mutating_the_run"
+dropped = "internal controller state, which a black-box scenario cannot set (it writes a CI record into a run); the CI view is pinned in `ci`"

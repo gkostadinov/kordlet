@@ -1,0 +1,118 @@
+# Every test of tests/test_brain_mcp.py, which tests the stdio MCP bridge (swarmhub/brain_mcp.py) against a mocked
+# controller client. The conformance runner drives HTTP only and has no step that speaks MCP, so those tests are
+# listed with their reason; the controller behaviour the bridge's tools lead to is pinned by the scenarios of this
+# area. tests/test_brain_scope.py, the other brain test file, belongs to the `core` inventory: its scenarios are among
+# the first forty.
+#
+# HAND-OFF to P10-07. No oracle pins the dropped tests until the bridge is rebuilt in Rust. Until then the bridge is
+# unmodified v1 code, still the one brains run through the controller flip, and v1's own test file keeps pinning it. Several
+# dropped tests hold security rules of the bridge: tools map only to fixed controller routes, invalid arguments cannot
+# build a path or a shell command, secret-shaped strings are redacted, and oversized input stops before later text is
+# executed. P10-07 rebuilds the bridge and has to port every dropped test below by name, not only the file; this list is
+# that handover, and the work package's test list has to name the same functions.
+
+area = "brain"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_protocol_negotiation_and_notifications"
+dropped = "a unit test of the stdio MCP bridge with a mocked controller client; there is no HTTP behaviour to pin. Ported as a Rust unit test of the MCP server in P10-07"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_calls_before_handshake_are_rejected"
+dropped = "a unit test of the stdio MCP bridge with a mocked controller client; there is no HTTP behaviour to pin. Ported as a Rust unit test of the MCP server in P10-07"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_only_bounded_named_tools_are_exposed"
+dropped = "a unit test of the stdio MCP bridge with a mocked controller client; there is no HTTP behaviour to pin. Ported as a Rust unit test of the MCP server in P10-07"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_brainstorm_tools_keep_execution_commit_and_deletion_with_the_owner"
+dropped = "a unit test of the stdio MCP bridge with a mocked controller client; there is no HTTP behaviour to pin. Ported as a Rust unit test of the MCP server in P10-07; the owner-only commit and deletion are pinned by the `brainstorm` and `board` areas"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_live_tools_read_and_steer_through_scoped_endpoints"
+dropped = "a unit test of the stdio MCP bridge with a mocked controller client; there is no HTTP behaviour to pin. Ported as a Rust unit test of the MCP server in P10-07; the scoped live routes are pinned by the `live` area"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_brainstorm_answers_are_bounded_unique_and_preserve_revision_and_key"
+dropped = "a unit test of the stdio MCP bridge with a mocked controller client; there is no HTTP behaviour to pin. Ported as a Rust unit test of the MCP server in P10-07; the brainstorm message route is pinned by the `brainstorm` area"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_edited_brainstorm_plan_is_saved_without_executable_harness_or_commit"
+dropped = "a unit test of the stdio MCP bridge with a mocked controller client; there is no HTTP behaviour to pin. Ported as a Rust unit test of the MCP server in P10-07; the draft update route is pinned by the `brainstorm` area"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_submit_includes_idempotency_and_external_source"
+dropped = "a unit test of the stdio MCP bridge with a mocked controller client; there is no HTTP behaviour to pin. Ported as a Rust unit test of the MCP server in P10-07; the server names the source `brain:<name>` itself, pinned here"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_all_tools_map_only_to_their_fixed_controller_routes"
+dropped = "a unit test of the stdio MCP bridge with a mocked controller client; there is no HTTP behaviour to pin. Ported as a Rust unit test of the MCP server in P10-07"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_list_cards_pagination_is_optional_and_preserves_server_cursor_and_active_cards"
+scenarios = ["board-queries-are-bounded-and-the-page-reports-its-totals"]
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_list_cards_rejects_unbounded_or_noncanonical_query_values"
+scenarios = ["board-queries-are-bounded-and-the-page-reports-its-totals"]
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_list_cards_can_hide_history_and_search_only_via_board_query"
+scenarios = ["board-queries-are-bounded-and-the-page-reports-its-totals"]
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_list_cards_search_and_history_arguments_remain_typed_and_bounded"
+scenarios = ["board-queries-are-bounded-and-the-page-reports-its-totals"]
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_brain_can_revoke_an_idle_node_through_fixed_delete_route"
+scenarios = ["a-brain-manages-only-nodes-inside-its-projects-and-with-its-scope"]
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_external_brain_can_create_a_board_card_without_another_planner"
+scenarios = ["an-external-plan-replaces-the-planner-and-needs-the-enrolled-base-commit"]
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_numeric_token_evidence_is_preserved_while_secret_strings_are_redacted"
+dropped = "a unit test of the stdio MCP bridge with a mocked controller client; there is no HTTP behaviour to pin. Ported as a Rust unit test of the MCP server in P10-07"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_bridge_event_bound_keeps_latest_job_receipts_and_sets_truncation"
+dropped = "a unit test of the stdio MCP bridge with a mocked controller client; there is no HTTP behaviour to pin. Ported as a Rust unit test of the MCP server in P10-07"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_client_preserves_server_truncation_and_double_sanitizing_keeps_latest_events"
+dropped = "a unit test of the bridge's own HTTP client with a mocked transport; the server-side rule it mirrors is pinned by the `board` queries of this area. Ported as a Rust unit test in P10-07"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_submit_plan_preserves_explicit_dag_and_external_brain"
+scenarios = ["an-external-plan-replaces-the-planner-and-needs-the-enrolled-base-commit"]
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_invalid_arguments_cannot_construct_paths_or_shell_commands"
+dropped = "a unit test of the stdio MCP bridge with a mocked controller client; there is no HTTP behaviour to pin. Ported as a Rust unit test of the MCP server in P10-07"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_controller_rejection_is_a_tool_error"
+dropped = "a unit test of the stdio MCP bridge with a mocked controller client; there is no HTTP behaviour to pin. Ported as a Rust unit test of the MCP server in P10-07"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_stdout_is_newline_json_only_and_notifications_have_no_response"
+dropped = "a unit test of the stdio MCP bridge with a mocked controller client; there is no HTTP behaviour to pin. Ported as a Rust unit test of the MCP server in P10-07"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_oversized_input_stops_without_executing_later_text"
+dropped = "a unit test of the stdio MCP bridge with a mocked controller client; there is no HTTP behaviour to pin. Ported as a Rust unit test of the MCP server in P10-07"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_client_redacts_raw_secrets_and_limits_remote_transport"
+dropped = "a unit test of the bridge's own HTTP client with a mocked transport; the server-side rule it mirrors is pinned by the `board` queries of this area. Ported as a Rust unit test in P10-07"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_client_allows_only_strict_board_get_query_and_reencodes_fields"
+dropped = "a unit test of the bridge's own HTTP client with a mocked transport; the server-side rule it mirrors is pinned by the `board` queries of this area. Ported as a Rust unit test in P10-07"
+
+[[test]]
+test = "tests/test_brain_mcp.py::test_client_history_and_search_queries_never_expand_to_private_api"
+dropped = "a unit test of the bridge's own HTTP client with a mocked transport; the server-side rule it mirrors is pinned by the `board` queries of this area. Ported as a Rust unit test in P10-07"

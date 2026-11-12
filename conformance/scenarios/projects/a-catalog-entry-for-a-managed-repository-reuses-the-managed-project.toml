@@ -1,0 +1,112 @@
+name = "a-catalog-entry-for-a-managed-repository-reuses-the-managed-project"
+area = "projects"
+description = """
+A catalog entry whose repository and name match a managed project is that project: it is reused, never duplicated,
+its checks and publication stay as they were, and its history directory is added for the history worker without
+widening the workers that may run code. The same repository under another name is a separate history-only project."""
+guarantees = [15]
+covers = ["tests/test_project_catalog.py::test_managed_orbit_reused_by_repo_and_name_ipad_remains_distinct"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+project_management = { github_cli = "${workdir}/bin/claude" }
+session_history = { answer_workers = ["answer"] }
+
+[[fixture.workers]]
+id = "ghstub"
+kind = "process"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "answer"
+projects = ["demo"]
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n" }
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/harbor", "branches"]
+lines = ['[{"name": "main", "protected": true}, {"name": "preview", "protected": false}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/harbor", "contents"]
+lines = ["[]"]
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/harbor"]
+lines = ['{"full_name": "owner/harbor", "name": "harbor", "default_branch": "main"}']
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/*/id", contains = "ghstub" }] }
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/harbor", name = "Harbor", test_command = "npm test", worker_ids = ["answer"], idempotency_key = "managed" }
+save = { managed = "/project/id" }
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Harbor", machine = "host-a", path = "/home/user/Development/Research", github_repo = "owner/harbor" }, { source_id = "codex-mobile", name = "Harbor Mobile", machine = "host-a", path = "/home/user/Development/Harbor-Mobile", github_repo = "owner/harbor" }] }
+expect = [
+  { pointer = "/reused", equals = 1 },
+  { pointer = "/imported", equals = 1 },
+  { pointer = "/projects/0/id", equals = "${managed}" },
+  { pointer = "/projects/1/id", not_equals = "${managed}" },
+  { pointer = "/projects/1/history_only", equals = true },
+  { pointer = "/projects/0/managed", equals = true },
+]
+save = { mobile = "/projects/1/id" }
+
+[[step]]
+as = "worker:answer"
+method = "GET"
+path = "/api/v1/workers/answer/projects"
+expect = [
+  { pointer = "/projects/*/id", equals = ["${managed}"] },
+  { pointer = "/projects/0/test_commands", equals = [["npm", "test"]] },
+]
+
+[[step]]
+as = "worker:answer"
+method = "GET"
+path = "/api/v1/workers/answer/history-grants"
+expect = [
+  { pointer = "/bindings/[project=${managed}]", len = 1 },
+  { pointer = "/bindings/[project=${mobile}]", len = 1 },
+]
+
+[[step]]
+path = "/api/v1/projects/${managed}"
+body = { test_command = "cargo test" }
+
+[[step]]
+path = "/api/v1/projects/${managed}/directories"
+body = { machine = "host-b", path = "/home/user/Harbor" }
+expect = [{ pointer = "/bindings", len = 2 }]
+
+[[step]]
+restart_controller = true
+
+[[step]]
+as = "worker:answer"
+method = "GET"
+path = "/api/v1/workers/answer/projects"
+expect = [{ pointer = "/projects/0/test_commands", equals = [["cargo", "test"]] }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects/${managed}/directories"
+expect = [{ pointer = "/bindings", len = 2 }]
+
+[[step]]
+as = "worker:answer"
+method = "GET"
+path = "/api/v1/workers/answer/history-grants"
+expect = [{ pointer = "/bindings/[project=${managed}]", len = 2 }]

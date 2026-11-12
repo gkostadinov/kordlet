@@ -1,0 +1,102 @@
+name = "unknown-or-revoked-nodes-and-unsupported-profile-fields-are-refused"
+area = "management"
+description = """
+A profile can name only a model, a reasoning effort and a permission mode: no arguments, binaries, other
+providers, shell text or out-of-range effort. A node that is unknown is a 404 and one that is revoked a 403. Every
+refusal leaves the saved defaults as they were."""
+guarantees = [15]
+covers = ["tests/test_execution_settings.py::test_unknown_revoked_nodes_and_unsupported_profile_fields_are_rejected"]
+
+[fixture.projects.demo]
+planner_harness = "codex"
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+planner_harness = "codex"
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+execution_settings = { codex_home = "${workdir}/empty-codex-home" }
+worker_projects = { one = ["demo"], two = ["other"] }
+
+[[fixture.workers]]
+id = "one"
+projects = ["demo"]
+harnesses = ["codex"]
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:create", "runs:read", "runs:message", "nodes:manage", "usage:read", "cards:merge", "runs:deploy"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/nodes/unknown/permissions"
+body = { modes = { codex = "read_only" } }
+status = 404
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { args = ["--danger"] } } }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { other = {} } }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { claude = { reasoning_effort = "ultra" } } }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { binary = "/private/executable" } } }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { permission_mode = "everything" } } }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/nodes/one/permissions"
+body = { profiles = { codex = { permission_mode = "full_access" } } }
+status = 400
+
+[[step]]
+path = "/api/v1/nodes/one/permissions"
+body = { modes = { other = "read_only" } }
+status = 400
+
+[[step]]
+path = "/api/v1/nodes/one/permissions"
+body = { shell = "run" }
+status = 400
+
+[[step]]
+method = "GET"
+path = "/api/v1/execution/defaults"
+expect = [
+  { pointer = "/defaults/codex/permission_mode", equals = "full_access" },
+  { pointer = "/defaults/codex/model", exists = false },
+  { pointer = "/defaults/codex/reasoning_effort", exists = false },
+  { pointer = "/defaults/claude/permission_mode", equals = "bypass_permissions" },
+  { pointer = "/defaults/claude/model", exists = false },
+  { pointer = "/defaults/claude/reasoning_effort", exists = false },
+]
+
+[[step]]
+method = "DELETE"
+path = "/api/v1/nodes/one"
+expect = [{ pointer = "/revoked", equals = true }]
+
+[[step]]
+path = "/api/v1/nodes/one/permissions"
+body = { profiles = { codex = { model = "model" } } }
+status = 403

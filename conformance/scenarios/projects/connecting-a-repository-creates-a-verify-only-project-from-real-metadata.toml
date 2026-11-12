@@ -1,0 +1,170 @@
+name = "connecting-a-repository-creates-a-verify-only-project-from-real-metadata"
+area = "projects"
+description = """
+A connected repository becomes a project that implements and verifies and never publishes: completion is verify,
+merge policy never, no automatic deploy, the planner and reviewer are the chosen lead, the allowed agents are both
+and the evidence patterns are the defaults. It is ready for work only once checks and workers exist; the default is
+every connected worker, the creation validates its inputs before it stores anything, and a refusal leaves no project."""
+guarantees = [15]
+covers = [
+  "tests/test_projects.py::test_create_is_verify_only_and_requires_real_checks",
+  "tests/test_projects.py::test_malformed_worker_or_harness_values_are_validation_errors",
+  "tests/test_projects.py::test_missing_workers_and_quoted_command_do_not_fake_readiness",
+]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+project_management = { github_cli = "${workdir}/bin/claude" }
+
+[[fixture.workers]]
+id = "ghstub"
+kind = "process"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n" }
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "branches"]
+lines = ['[{"name": "main", "protected": true}, {"name": "preview", "protected": false}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "contents/package.json"]
+lines = ['{"encoding": "base64", "content": "eyJzY3JpcHRzIjogeyJ0ZXN0IjogInZpdGVzdCBydW4ifX0="}']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "contents"]
+lines = ['[{"name": "package.json", "type": "file"}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo"]
+lines = ['{"full_name": "owner/repo", "name": "repo", "default_branch": "main"}']
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/*/id", contains = "ghstub" }] }
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "bad", worker_ids = [{}] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "bad", worker_ids = ["unregistered"] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "bad", worker_ids = "alpha" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "bad", worker_ids = ["alpha", "alpha"] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "bad", planner_harness = [] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "bad", planner_harness = "gemini" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "bad", auto_install_dependencies = "yes" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "bad", name = "" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "bad", name = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects/*/id", equals = ["demo"] }]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "create-1", worker_ids = ["alpha"] }
+expect = [
+  { pointer = "/created", equals = true },
+  { pointer = "/project/managed", equals = true },
+  { pointer = "/project/kind", equals = "managed" },
+  { pointer = "/project/name", equals = "repo" },
+  { pointer = "/project/github_repo", equals = "owner/repo" },
+  { pointer = "/project/default_branch", equals = "main" },
+  { pointer = "/project/completion_action", equals = "verify" },
+  { pointer = "/project/auto_deploy", equals = false },
+  { pointer = "/project/publication", equals = { mode = "verify", status = "ready" } },
+  { pointer = "/project/planner_harness", equals = "codex" },
+  { pointer = "/project/allowed_harnesses", equals = ["codex", "claude"] },
+  { pointer = "/project/selected_workers", equals = ["alpha"] },
+  { pointer = "/project/test_command", equals = "" },
+  { pointer = "/project/auto_install_dependencies", equals = true },
+  { pointer = "/project/evidence_globs", equals = ["*.png", "*.json"] },
+  { pointer = "/project/readiness/status", equals = "needs_checks" },
+  { pointer = "/project/readiness/workers/0/id", equals = "alpha" },
+  { pointer = "/project/readiness/workers/0/ready", equals = false },
+  { pointer = "/project/id", starts_with = "repo-owner-repo-" },
+]
+save = { pid = "/project/id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [
+  { pointer = "/projects/*/id", contains = "${pid}" },
+  { pointer = "/projects/[id=${pid}]/0/managed", equals = true },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/projects/*/id", contains = "${pid}" }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { worker_ids = [] }
+expect = [
+  { pointer = "/project/readiness/status", equals = "needs_workers" },
+  { pointer = "/project/selected_workers", equals = [] },
+]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { worker_ids = ["alpha"], test_command = 'npm test -- "with spaces"' }
+expect = [
+  { pointer = "/project/test_command", equals = 'npm test -- "with spaces"' },
+  { pointer = "/project/readiness/status", equals = "connecting" },
+]

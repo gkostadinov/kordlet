@@ -1,0 +1,90 @@
+name = "failures-map-to-400-403-404-and-409"
+area = "http"
+description = """
+The status of a failure names its class: invalid input is a 400, a credential without the right is a 403, an
+unknown record is a 404 and a clash with an earlier request is a 409. Every failure body is an object with an
+`error` field, and no failure leaves a record behind."""
+guarantees = [15]
+covers = ["swarmhub/server.py::Handler._handle"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[fixture.brains]]
+name = "reader"
+scopes = ["runs:read"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "nowhere", idea = "Unknown project", idempotency_key = "a" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Fine", idempotency_key = "b" }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Changed", idempotency_key = "b" }
+status = 409
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "brain:reader"
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Reader cannot create", idempotency_key = "c" }
+status = 403
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/run-unknown"
+status = 404
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/runs/run-unknown/messages"
+body = { text = "Where is it?" }
+status = 404
+
+[[step]]
+path = "/api/v1/runs/run-unknown/cancel"
+body = {}
+status = 404
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/card-unknown"
+status = 404
+
+[[step]]
+method = "GET"
+path = "/api/v1/events?after=abc"
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/control"
+body = { paused = "yes" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/control"
+body = {}
+status = 400
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [
+  { pointer = "/runs", len = 1 },
+  { pointer = "/paused", equals = false },
+]

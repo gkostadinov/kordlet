@@ -1,0 +1,165 @@
+name = "readiness-needs-a-fresh-selected-worker-that-advertises-the-project"
+area = "projects"
+description = """
+A project is ready only when a selected worker is online, advertises the project and has an agent. A worker's
+own report of an error or readiness is bounded to a status and a short code, informs the display only, and goes
+stale with the worker: a minute of silence makes the project wait again. A report from a worker that was not
+selected, or about a project it was deselected from, changes nothing and is not an error."""
+guarantees = [15]
+covers = [
+  "tests/test_projects.py::test_readiness_requires_real_advertised_fresh_worker_and_safe_status",
+  "tests/test_project_enrollment_api.py::test_deselection_does_not_make_inflight_stale_status_fatal",
+]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+project_management = { github_cli = "${workdir}/bin/claude" }
+
+[[fixture.workers]]
+id = "ghstub"
+kind = "process"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "beta"
+projects = ["demo"]
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n" }
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "branches"]
+lines = ['[{"name": "main", "protected": true}, {"name": "preview", "protected": false}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "contents"]
+lines = ["[]"]
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo"]
+lines = ['{"full_name": "owner/repo", "name": "repo", "default_branch": "main"}']
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/*/id", contains = "ghstub" }] }
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "create", worker_ids = ["alpha"], test_command = "npm test" }
+save = { pid = "/project/id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [
+  { pointer = "/projects/[id=${pid}]/0/readiness/status", equals = "connecting" },
+  { pointer = "/projects/[id=${pid}]/0/readiness/workers/0/status", equals = "connecting" },
+]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = { project_enrollment = { "${pid}" = { status = "error", reason = "github_access" } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [
+  { pointer = "/projects/[id=${pid}]/0/readiness/status", equals = "connecting" },
+  { pointer = "/projects/[id=${pid}]/0/readiness/workers/0/status", equals = "error" },
+  { pointer = "/projects/[id=${pid}]/0/readiness/workers/0/reason", equals = "github_access" },
+  { pointer = "/projects/[id=${pid}]/0/readiness/workers/0/ready", equals = false },
+]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = { project_enrollment = { "${pid}" = { status = "error", reason = "private error token=secret" } } }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = { project_enrollment = { "${pid}" = { status = "broken" } } }
+status = 400
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = { project_enrollment = { "${pid}" = { status = "ready", note = "x" } } }
+status = 400
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/heartbeat"
+body = { project_enrollment = { "${pid}" = { status = "ready" } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [
+  { pointer = "/projects/[id=${pid}]/0/readiness/status", equals = "connecting" },
+  { pointer = "/projects/[id=${pid}]/0/readiness/workers/*/id", equals = ["alpha"] },
+]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/register"
+body = { id = "alpha", machine = "alpha", harnesses = ["codex", "claude"], projects = ["demo", "${pid}"] }
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [
+  { pointer = "/projects/[id=${pid}]/0/readiness/status", equals = "ready" },
+  { pointer = "/projects/[id=${pid}]/0/readiness/workers/0/ready", equals = true },
+  { pointer = "/projects/[id=${pid}]/0/readiness/workers/0/status", equals = "ready" },
+]
+
+[[step]]
+advance_clock = "1m"
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [
+  { pointer = "/projects/[id=${pid}]/0/readiness/status", equals = "connecting" },
+  { pointer = "/projects/[id=${pid}]/0/readiness/workers/0/online", equals = false },
+]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = {}
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects/[id=${pid}]/0/readiness/status", equals = "ready" }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { worker_ids = [] }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = { project_enrollment = { "${pid}" = { status = "ready", reason = "" } } }
+expect = [{ pointer = "/ok", equals = true }]
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [{ pointer = "/projects", equals = [] }]

@@ -1,0 +1,53 @@
+name = "fresh-execution-defaults-name-their-options-and-an-unavailable-catalog"
+area = "management"
+description = """
+Before the owner sets anything, each provider has its permissive default mode and no model or effort. The
+options list the reasoning efforts each provider offers, the model catalog says plainly that it is unavailable, and a
+node that has no override reports exactly the provider default."""
+guarantees = [15]
+covers = ["tests/test_execution_settings.py::test_fresh_defaults_options_and_unavailable_catalog_are_truthful"]
+
+[fixture.projects.demo]
+planner_harness = "codex"
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+planner_harness = "codex"
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+execution_settings = { codex_home = "${workdir}/empty-codex-home" }
+worker_projects = { one = ["demo"], two = ["other"] }
+
+[[fixture.workers]]
+id = "one"
+projects = ["demo"]
+harnesses = ["codex"]
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:create", "runs:read", "runs:message", "nodes:manage", "usage:read", "cards:merge", "runs:deploy"]
+projects = ["demo"]
+
+[[step]]
+method = "GET"
+path = "/api/v1/execution/defaults"
+expect = [
+  { pointer = "/defaults/codex/permission_mode", equals = "full_access" },
+  { pointer = "/defaults/codex/model", exists = false },
+  { pointer = "/defaults/codex/reasoning_effort", exists = false },
+  { pointer = "/defaults/claude/permission_mode", equals = "bypass_permissions" },
+  { pointer = "/defaults/claude/model", exists = false },
+  { pointer = "/defaults/claude/reasoning_effort", exists = false },
+  { pointer = "/options/codex/reasoning_efforts", contains = "high" },
+  { pointer = "/options/claude/reasoning_efforts", contains = "xhigh" },
+  { pointer = "/model_catalog/available", equals = false },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/nodes"
+expect = [
+  { pointer = "/nodes/[id=one]/0/effective_profiles/codex", equals = { permission_mode = "full_access" } },
+  { pointer = "/nodes/[id=one]/0/execution_profiles", equals = {} },
+]
