@@ -10,6 +10,10 @@ token_file = "keys/worker-1.key"
 state_dir = "worker-state"
 poll_s = 3
 capacity = 1
+# What an enrollment that names no `sandbox` gets. "sandboxed" (the default) confines each agent with Kordlet's OS
+# profile. "bypass" runs agents unconfined, as a v1 worker does, for machines you trust; provider keys and other
+# secrets are still kept out of the agent's environment either way.
+sandbox_default = "sandboxed"
 
 [harnesses.codex]
 binary = "/home/user/.local/bin/codex"

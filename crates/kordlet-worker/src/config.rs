@@ -77,6 +77,10 @@ pub struct WorkerConfig {
     /// The worker's own runtime preflight settings: a bool or an object (`enabled`, search paths, pins).
     #[serde(default)]
     pub runtime_preflight: Value,
+    /// What an enrollment that names no `sandbox` gets: `"bypass"` (no OS profile, secrets still stripped) or
+    /// `"sandboxed"` (Kordlet's OS profile; the default).
+    #[serde(default)]
+    pub sandbox_default: Option<String>,
 }
 
 fn default_retention() -> Value {
@@ -140,6 +144,12 @@ impl WorkerConfig {
         self.controller_url()?;
         if !self.evidence_answers.is_boolean() {
             return err("evidence_answers must be an explicit boolean");
+        }
+        if let Some(mode) = &self.sandbox_default
+            && mode != "bypass"
+            && mode != "sandboxed"
+        {
+            return err("sandbox_default must be \"bypass\" or \"sandboxed\"");
         }
         if let Some(dir) = &self.worktree_dir {
             match dir.as_str() {
@@ -416,5 +426,15 @@ mod tests {
         assert_eq!(std::fs::metadata(&state).unwrap().permissions().mode() & 0o777, 0o700);
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(cfg.prepare_state_dir().unwrap_err().0.contains("must be private"));
+    }
+
+    #[test]
+    fn sandbox_default_is_bypass_or_sandboxed() {
+        assert_eq!(parse(base()).unwrap().sandbox_default, None);
+        for (value, ok) in [("bypass", true), ("sandboxed", true), ("off", false)] {
+            let mut m = base();
+            m.insert("sandbox_default".into(), Value::from(value));
+            assert_eq!(parse(m).is_ok(), ok, "{value}");
+        }
     }
 }

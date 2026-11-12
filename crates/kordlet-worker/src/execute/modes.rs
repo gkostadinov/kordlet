@@ -235,6 +235,9 @@ pub struct NodeSandbox {
     pub provider_tool_attested: bool,
     /// The node can apply Kordlet's OS profile.
     pub kordlet_os_supported: bool,
+    /// The worker's `sandbox_default = "bypass"`: an enrollment that names no `sandbox` runs like an imported one
+    /// (no OS profile, the stripped environment). The owner's own machines use it; the public example does not.
+    pub default_bypass: bool,
 }
 
 /// How one session is confined.
@@ -276,7 +279,9 @@ pub fn session_sandbox(
         EnvSpec::InheritStrippedWith { pass }
     };
     let declared = local.get("sandbox").and_then(Value::as_str);
-    let bypass = declared == Some("bypass") || (imported && declared.is_none()) || mode == SandboxMode::Bypass;
+    let bypass = declared == Some("bypass")
+        || ((imported || node.default_bypass) && declared.is_none())
+        || mode == SandboxMode::Bypass;
     // An imported enrollment keeps v1's isolation for evidence-only work: the CLI's own isolation flags, no profile.
     let read_denial = stage == "evidence_answer" && !imported;
     let Some(layer) = SandboxLayer::choose(
@@ -425,6 +430,7 @@ mod tests {
             NodeSandbox {
                 provider_tool_attested: false,
                 kordlet_os_supported: true,
+                default_bypass: false,
             },
         )
         .unwrap();
@@ -432,5 +438,53 @@ mod tests {
         assert!(os.profile.is_some());
         assert_eq!(os.label, "kordlet_os:read_only");
         assert!(matches!(os.env, EnvSpec::InheritStrippedWith { .. }));
+    }
+
+    #[test]
+    fn a_bypass_default_lets_an_undeclared_native_enrollment_run_unconfined() {
+        let ws = Path::new("/tmp/kordlet-demo-ws");
+        let node = NodeSandbox {
+            default_bypass: true,
+            ..NodeSandbox::default()
+        };
+        let s = session_sandbox(
+            &serde_json::json!({}),
+            false,
+            "implement",
+            SandboxMode::WorkspaceWrite,
+            ws,
+            vec![],
+            node,
+        )
+        .expect("bypass by default");
+        assert_eq!(s.layer, SandboxLayer::None);
+        assert!(matches!(s.env, EnvSpec::InheritStripped));
+        // An enrollment that names a sandbox keeps it, and an unconfinable one is still refused.
+        let declared = serde_json::json!({"sandbox": "kordlet_os"});
+        assert!(
+            session_sandbox(
+                &declared,
+                false,
+                "implement",
+                SandboxMode::WorkspaceWrite,
+                ws,
+                vec![],
+                node
+            )
+            .is_err()
+        );
+        // Without the default, the undeclared native enrollment on an unattested node is refused, as before.
+        assert!(
+            session_sandbox(
+                &serde_json::json!({}),
+                false,
+                "implement",
+                SandboxMode::WorkspaceWrite,
+                ws,
+                vec![],
+                NodeSandbox::default()
+            )
+            .is_err()
+        );
     }
 }
