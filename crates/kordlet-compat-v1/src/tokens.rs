@@ -201,13 +201,13 @@ mod tests {
         assert_eq!(version, VAULT_SCHEMA);
         drop(v);
         assert_eq!(vault(dir.path()).get("job-1", 1).unwrap().as_deref(), Some("tok-a"));
-        let conn = rusqlite::Connection::open(TokenVault::default_path(dir.path())).unwrap();
-        conn.execute_batch("PRAGMA user_version = 99;").unwrap();
-        drop(conn);
         let pragmas = Pragmas {
             fs_check: local,
             ..Pragmas::default()
         };
+        let conn = db::open(&TokenVault::default_path(dir.path()), Mode::ReadWrite, pragmas.clone()).unwrap();
+        conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+        drop(conn);
         assert!(matches!(
             TokenVault::open(&TokenVault::default_path(dir.path()), pragmas),
             Err(JournalError::TooNew { min_reader: 99, .. })
