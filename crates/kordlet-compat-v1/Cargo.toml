@@ -1,0 +1,42 @@
+[package]
+name = "kordlet-compat-v1"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "v1 importer, tailer, result classifier, the /api/v1 facade, the v1 mirror, handback and flip."
+
+[lints]
+workspace = true
+
+[dependencies]
+kordlet-types = { workspace = true }
+kordlet-domain = { workspace = true }
+kordlet-journal = { workspace = true }
+kordlet-proc = { workspace = true }
+kordlet-net = { workspace = true }
+kordlet-secrets = { workspace = true }
+kordlet-controller = { workspace = true }
+kordlet-api = { workspace = true }
+rusqlite = { workspace = true }
+tokio = { workspace = true }
+futures-util = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+tar = { workspace = true }
+flate2 = { workspace = true }
+base64 = { workspace = true }
+jiff = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+kordlet-testkit = { workspace = true }
+tempfile = { workspace = true }
+proptest = { workspace = true }

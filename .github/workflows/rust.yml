@@ -1,0 +1,45 @@
+name: Rust workspace
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  # One job per hosted operating system. Code behind cfg(windows) and cfg(target_os = "linux") is compiled and
+  # tested here before any real machine runs it. The macOS job also runs the trusted command.
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The frozen-surface check and the history check compare with origin/main.
+          fetch-depth: 0
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        shell: bash
+        run: rustup toolchain install --profile minimal
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: rust-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: rust-${{ runner.os }}-
+      - run: cargo test --workspace --locked
+      - name: Install the tools that the trusted command uses
+        if: matrix.os == 'macos-latest'
+        run: |
+          brew install zig
+          cargo install --locked cargo-zigbuild cargo-deny
+      - name: Trusted command (the tests above already ran)
+        if: matrix.os == 'macos-latest'
+        run: cargo xtask ci --skip test

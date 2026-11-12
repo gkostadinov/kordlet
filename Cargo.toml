@@ -1,0 +1,108 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+# The platform spike has its own manifest and may contain the unsafe FFI it needs.
+exclude = ["packaging/spike"]
+
+[workspace.package]
+version = "0.2.0-dev"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+
+[workspace.dependencies]
+# Workspace crates.
+kordlet-types = { path = "crates/kordlet-types", version = "0.2.0-dev" }
+kordlet-domain = { path = "crates/kordlet-domain", version = "0.2.0-dev" }
+kordlet-journal = { path = "crates/kordlet-journal", version = "0.2.0-dev" }
+kordlet-proc = { path = "crates/kordlet-proc", version = "0.2.0-dev" }
+kordlet-net = { path = "crates/kordlet-net", version = "0.2.0-dev" }
+kordlet-secrets = { path = "crates/kordlet-secrets", version = "0.2.0-dev" }
+kordlet-kit = { path = "crates/kordlet-kit", version = "0.2.0-dev" }
+kordlet-exec = { path = "crates/kordlet-exec", version = "0.2.0-dev" }
+kordlet-targets = { path = "crates/kordlet-targets", version = "0.2.0-dev" }
+kordlet-worker = { path = "crates/kordlet-worker", version = "0.2.0-dev" }
+kordlet-controller = { path = "crates/kordlet-controller", version = "0.2.0-dev" }
+kordlet-api = { path = "crates/kordlet-api", version = "0.2.0-dev" }
+kordlet-compat-v1 = { path = "crates/kordlet-compat-v1", version = "0.2.0-dev" }
+kordlet-hub = { path = "crates/kordlet-hub", version = "0.2.0-dev" }
+kordlet-memory = { path = "crates/kordlet-memory", version = "0.2.0-dev" }
+kordlet-eval = { path = "crates/kordlet-eval", version = "0.2.0-dev" }
+kordlet-sim = { path = "crates/kordlet-sim", version = "0.2.0-dev" }
+kordlet-testkit = { path = "crates/kordlet-testkit", version = "0.2.0-dev" }
+
+# Runtime and HTTP.
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "signal", "io-util", "net", "fs", "process"] }
+tokio-stream = { version = "=0.1.19", default-features = false }
+tokio-util = { version = "=0.7.20", default-features = false }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "original-uri", "matched-path"] }
+axum-server = { version = "=0.8.0", default-features = false, features = ["tls-rustls-no-provider"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "stream", "json"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+http = "=1.5.0"
+http-body-util = "=0.1.5"
+tower = { version = "=0.5.3", default-features = false, features = ["util"] }
+bytes = "=1.12.1"
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+url = "=2.5.8"
+
+# Storage.
+rusqlite = { version = "=0.41.1", features = ["bundled", "backup"] }
+
+# Serialisation and schemas.
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+toml = "=1.2.1"
+schemars = "=1.2.3"
+utoipa = "=6.0.0"
+utoipa-axum = "=0.3.0"
+ciborium = "=0.2.2"
+
+# Cryptography.
+ring = "=0.17.14"
+sha2 = "=0.10.9"
+hmac = "=0.12.1"
+subtle = "=2.6.1"
+getrandom = "=0.3.4"
+ed25519-dalek = "=2.2.0"
+p256 = "=0.14.0"
+hkdf = "=0.12.4"
+aes-gcm = "=0.10.3"
+zeroize = "=1.9.1"
+hex = "=0.4.3"
+base64 = "=0.22.1"
+
+# Time, command line, logs and errors.
+jiff = { version = "=0.2.41", default-features = false, features = ["std"] }
+clap = "=4.6.7"
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["env-filter", "fmt", "ansi", "std"] }
+thiserror = "=2.0.21"
+
+# Archives.
+tar = { version = "=0.4.46", default-features = false }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+
+# Operating system calls.
+libc = "=0.2.191"
+windows-sys = "=0.61.2"
+security-framework = "=3.7.0"
+sysinfo = { version = "=0.37.2", default-features = false, features = ["system", "disk"] }
+
+# Tests.
+proptest = "=1.12.0"
+insta = "=1.49.0"
+tempfile = "=3.27.0"
+rcgen = "=0.13.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

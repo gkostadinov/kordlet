@@ -1,0 +1,33 @@
+[package]
+name = "kordlet-journal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "SQLite discipline, the single writer, the hash-chained event journal, entity documents, projections, idempotency, timers, migrations, backup and the content-addressed store."
+
+[[bench]]
+name = "append"
+harness = false
+
+[lints]
+workspace = true
+
+[dependencies]
+kordlet-types = { workspace = true }
+kordlet-proc = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+hmac = { workspace = true }
+subtle = { workspace = true }
+hex = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+kordlet-testkit = { workspace = true }
+tempfile = { workspace = true }
+proptest = { workspace = true }

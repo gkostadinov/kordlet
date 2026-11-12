@@ -1,0 +1,56 @@
+[package]
+name = "kordlet-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Kordlet command line."
+
+[[bin]]
+name = "kordlet"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+test-clock = ["kordlet-controller/test-clock"]
+
+[dependencies]
+kordlet-types = { workspace = true }
+kordlet-domain = { workspace = true }
+kordlet-proc = { workspace = true }
+kordlet-journal = { workspace = true }
+kordlet-net = { workspace = true }
+kordlet-hub = { workspace = true }
+kordlet-secrets = { workspace = true }
+kordlet-kit = { workspace = true }
+kordlet-exec = { workspace = true }
+kordlet-targets = { workspace = true }
+kordlet-sim = { workspace = true }
+kordlet-memory = { workspace = true }
+kordlet-eval = { workspace = true }
+kordlet-controller = { workspace = true }
+kordlet-worker = { workspace = true }
+kordlet-api = { workspace = true }
+kordlet-compat-v1 = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+jiff = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+kordlet-secrets = { workspace = true, features = ["keychain"] }
+
+[dev-dependencies]
+kordlet-testkit = { workspace = true }
+tempfile = { workspace = true }

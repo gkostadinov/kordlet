@@ -1,0 +1,16 @@
+//! Control. Not built yet.
+
+/// Registration point: the projections this module contributes.
+pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
+    Vec::new()
+}
+
+/// Registration point: the projections with their own database this module contributes.
+pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
+    Vec::new()
+}
+
+/// Registration point: the routes this module serves.
+pub fn routes() -> axum::Router<kordlet_api::state::AppState> {
+    axum::Router::new()
+}
