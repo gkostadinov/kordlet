@@ -1,0 +1,5 @@
+# Rust tests added by work package P1-04, per crate. See docs/v2/README.md.
+package = "P1-04"
+
+[added]
+kordlet-domain = 69

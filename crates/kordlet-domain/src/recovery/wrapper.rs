@@ -1,19 +1,2332 @@
-//! The controller side of recovery. Not built yet: P1-04 fills the bodies.
+//! The controller side of recovery: v1's `_recovery_enabled`, `_recover_failure`, `_refresh_recovery_queue` and
+//! `_recovery_succeeded` (`controller.py:1542-1549, 1707-2031`), as pure deciders over the view.
+//!
+//! v1 mutates its rows in place and stores them as it goes; here every write is an event, and a later part of the
+//! same decision reads the documents with the earlier events folded in (an [`Overlay`]), exactly as v1's next
+//! statement reads the row its previous statement stored. The functions other packages own (retry a step, queue a
+//! step, finish a run, post an answer, eligibility, the dispatch workspace, the work-block reason, artifact
+//! metadata) are reached through [`Seams`], so the recovery logic is testable on its own and the composition stays
+//! in one place.
 
-use kordlet_types::NewEvent;
+use kordlet_types::{EntityKind, IndexArg, IndexSpec, LeaseState, NewEvent, TsUs};
+use serde_json::{Map, Value, json};
 
-use crate::engine::Ctx;
-use crate::entities::run::Run;
-use crate::entities::step::Step;
+use super::budget::{default_policy, observed_cost, project_policy};
+use super::candidates::{Fleet, recovery_candidates};
+use super::checkpoint::{ARTIFACT_KIND, recovery_points, verify_bundle};
+use super::classify::classify_failure;
+use super::classify::py::{PyError, PyErrorClass, PyNum, eq_opt, identity, is_hex, truthy};
+use super::decide::decide_recovery;
+use super::state::{RecoveryLedger, ledger_key};
+use crate::config::{Config, effective_project, effective_projects};
+use crate::engine::{Ctx, Rejection, on_top};
+use crate::entities::card::Card;
+use crate::entities::message::Message;
+use crate::entities::node::Node;
+use crate::entities::project::Project;
+use crate::entities::run::{BlockCause, Run, RunStatus, V1Entity};
+use crate::entities::settings;
+use crate::entities::step::{self, Step};
+use crate::entities::worker::Worker;
+use crate::pipeline::StepOptions;
+use crate::prompts::{CombineParallelVars, PromptKey, PromptVars, RepairPrefixVars};
+use crate::sched::eligible::Eligibility;
+use crate::sched::workspace::WorkspaceDecision;
+use crate::view::{self, Overlay, View};
 
-/// v1 `_recover_failure` (`controller.py:1782-2007`): `None` when recovery does not handle this failure.
-pub fn recover_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Option<Vec<NewEvent>> {
-    let _ = (ctx, run, step);
-    todo!("P1-04: recovery::wrapper::recover_failure")
+/// The prompt clip of a repaired task (`controller.py:1873`): a repair prefix longer than this stops recovery.
+pub const REPAIR_PREFIX_LIMIT: usize = 29_000;
+/// The prompt clip of every recovery step (`controller.py:1939, 1953, 1967`).
+pub const PROMPT_LIMIT: usize = 29_500;
+
+/// v1 `_job(run, stage, prompt, ...)`: the queued step and its events.
+pub type QueueStep = fn(&mut Ctx<'_>, &Run, &str, &str, StepOptions) -> Result<(Step, Vec<NewEvent>), Rejection>;
+
+/// The functions of other packages that recovery calls. [`Seams::DEFAULT`] wires the real ones.
+#[derive(Clone, Copy)]
+pub struct Seams {
+    /// v1 `_work_block_reason(run)`: why the run's work may not proceed, if it may not.
+    pub block_reason: fn(&dyn View, &Config, &Run, TsUs) -> Option<String>,
+    /// v1 `_eligible(step, run, workers, jobs)`: the eligible workers, preferred ones first-only as v1; with
+    /// `count_running` false, as v1's call with no jobs (capacity and parallel caps ignored).
+    pub eligible: fn(&dyn View, &Config, &Step, bool, TsUs) -> Vec<Worker>,
+    /// v1 `_workspace(step, run)`; `Err` is its `ValueError` text.
+    pub workspace: fn(&dyn View, &Step) -> Result<Value, String>,
+    /// v1 `_artifact_meta(id)`: an artifact's metadata document.
+    pub artifact: fn(&dyn View, &str) -> Option<Value>,
+    /// v1 `_retry(run, step, reason)`.
+    pub retry_step: fn(&mut Ctx<'_>, &Run, &Step, &str) -> Vec<NewEvent>,
+    /// v1 `_job(run, stage, prompt, ...)`.
+    pub queue_step: QueueStep,
+    /// v1 `_finish_run(run, status, summary)`.
+    pub finish_run: fn(&mut Ctx<'_>, &Run, RunStatus, &str, Option<BlockCause>) -> Vec<NewEvent>,
+    /// v1 `_answer_message(run, step, text, status, source)`.
+    pub answer_message: fn(&mut Ctx<'_>, &Run, &Step, &str, &str, &str) -> Vec<NewEvent>,
 }
 
-/// v1 `_refresh_recovery_queue` (`controller.py:1707-1780`).
+impl Seams {
+    /// The real seams.
+    pub const DEFAULT: Seams = Seams {
+        block_reason: no_block_reason,
+        eligible: eligible_workers,
+        workspace: dispatch_workspace,
+        artifact: artifact_metadata,
+        retry_step: crate::operator::retry_step,
+        queue_step: crate::pipeline::queue_step,
+        finish_run: crate::pipeline::finish_run,
+        answer_message: crate::answers::answer_message,
+    };
+}
+
+/// The work-block reason. No package exposes v1's `run_block_reason` (`swarmhub/ci_recovery.py:162-182` with
+/// `task_management.run_block_reason`) as a domain seam yet; until one does, recovery sees no block here and the
+/// failure routing and the eligibility seam, which v1 also guards with it, carry the check.
+fn no_block_reason(_: &dyn View, _: &Config, _: &Run, _: TsUs) -> Option<String> {
+    None
+}
+
+/// Artifact metadata documents are entities of kind `artifact`, one per v1 `artifacts/<id>.json`.
+fn artifact_metadata(view: &dyn View, id: &str) -> Option<Value> {
+    view.entity(ARTIFACT_KIND, id)
+}
+
+/// v1's `_workspace` does not depend on a worker; the seam takes one, so recovery passes an empty worker.
+fn dispatch_workspace(view: &dyn View, step: &Step) -> Result<Value, String> {
+    match crate::sched::workspace::workspace(view, step, &Worker::default()) {
+        WorkspaceDecision::Ready(value) => Ok(value),
+        WorkspaceDecision::Refused(text) => Err(text),
+    }
+}
+
+/// v1 `_eligible` over every worker through the per-worker seam: the eligible workers that did not fail this step
+/// before, or every eligible worker when all did (`controller.py:548-549`).
+fn eligible_workers(view: &dyn View, config: &Config, step: &Step, count_running: bool, now: TsUs) -> Vec<Worker> {
+    let idle = IdleView(view);
+    let view: &dyn View = if count_running { view } else { &idle };
+    let mut preferred = Vec::new();
+    let mut fallback = Vec::new();
+    for worker in view.workers() {
+        match crate::sched::eligible::eligible(view, step, &worker, config, now) {
+            Eligibility::Eligible { preferred: true } => preferred.push(worker),
+            Eligibility::Eligible { preferred: false } => fallback.push(worker),
+            Eligibility::Ineligible { .. } => {}
+        }
+    }
+    if preferred.is_empty() { fallback } else { preferred }
+}
+
+/// A view in which no step is running: v1's `_eligible(..., jobs=[])`, which counts no capacity.
+struct IdleView<'a>(&'a dyn View);
+
+fn running(doc: &Value) -> bool {
+    doc.get("status").and_then(Value::as_str) == Some("running")
+}
+
+impl View for IdleView<'_> {
+    fn run(&self, id: &str) -> Option<Run> {
+        self.0.run(id)
+    }
+    fn step(&self, id: &str) -> Option<Step> {
+        self.0.step(id)
+    }
+    fn steps_of_run(&self, run_id: &str) -> Vec<Step> {
+        let mut steps = self.0.steps_of_run(run_id);
+        steps.retain(|s| s.status() != Some(step::StepStatus::Running));
+        steps
+    }
+    fn card(&self, id: &str) -> Option<Card> {
+        self.0.card(id)
+    }
+    fn worker(&self, id: &str) -> Option<Worker> {
+        self.0.worker(id)
+    }
+    fn workers(&self) -> Vec<Worker> {
+        self.0.workers()
+    }
+    fn node(&self, id: &str) -> Option<Node> {
+        self.0.node(id)
+    }
+    fn project(&self, id: &str) -> Option<Project> {
+        self.0.project(id)
+    }
+    fn setting(&self, key: &str) -> Option<Value> {
+        self.0.setting(key)
+    }
+    fn queued_steps(&self) -> Vec<Step> {
+        self.0.queued_steps()
+    }
+    fn running_steps(&self) -> Vec<Step> {
+        Vec::new()
+    }
+    fn nonterminal_runs(&self) -> Vec<Run> {
+        self.0.nonterminal_runs()
+    }
+    fn messages_of_run(&self, run_id: &str) -> Vec<Message> {
+        self.0.messages_of_run(run_id)
+    }
+    fn idem(&self, scope: &str, key: &str) -> Option<kordlet_types::IdemReceipt> {
+        self.0.idem(scope, key)
+    }
+    fn entity(&self, kind: EntityKind, id: &str) -> Option<Value> {
+        self.0.entity(kind, id)
+    }
+    fn query(&self, index: &str, args: &[IndexArg]) -> Vec<kordlet_types::EntityDoc> {
+        let mut docs = self.0.query(index, args);
+        docs.retain(|d| d.kind != step::KIND || !running(&d.doc));
+        docs
+    }
+    fn lease(&self, step_id: &str) -> Option<LeaseState> {
+        self.0.lease(step_id)
+    }
+    fn worker_seen(&self, worker_id: &str) -> Option<TsUs> {
+        self.0.worker_seen(worker_id)
+    }
+    fn volatile(&self, kind: EntityKind, id: &str, key: &str) -> Option<Value> {
+        self.0.volatile(kind, id, key)
+    }
+    fn ordinal(&self, kind: &EntityKind, id: &str) -> Option<u64> {
+        self.0.ordinal(kind, id)
+    }
+    fn index_spec(&self, name: &str) -> Option<IndexSpec> {
+        self.0.index_spec(name)
+    }
+}
+
+/// `time.time()`: epoch seconds as a float.
+fn secs(now: TsUs) -> f64 {
+    now.0 as f64 / 1_000_000.0
+}
+
+fn float(f: f64) -> Value {
+    serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)
+}
+
+/// v1 `now()`: `datetime.now(timezone.utc).isoformat()`.
+pub fn v1_now(now: TsUs) -> String {
+    let text = kordlet_types::rfc3339(now);
+    let text = text.strip_suffix('Z').unwrap_or(&text).to_string();
+    let text = text.strip_suffix(".000000").map(str::to_string).unwrap_or(text);
+    format!("{text}+00:00")
+}
+
+/// Python's `str.capitalize`.
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars.flat_map(char::to_lowercase)).collect(),
+        None => String::new(),
+    }
+}
+
+/// Python's `text[:n]`.
+fn clip(text: &str, n: usize) -> String {
+    text.chars().take(n).collect()
+}
+
+/// Python's `text[-n:]`.
+fn tail(text: &str, n: usize) -> String {
+    let count = text.chars().count();
+    text.chars().skip(count.saturating_sub(n)).collect()
+}
+
+fn text_of<'v>(v: &'v Value, key: &str) -> &'v str {
+    v.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// The decision's events so far, and reads of the documents with them folded in.
+struct Tx {
+    events: Vec<NewEvent>,
+}
+
+impl Tx {
+    fn overlay<'v>(&self, base: &'v dyn View) -> Overlay<'v> {
+        let mut overlay = Overlay::new(base);
+        overlay.apply_events(&self.events);
+        overlay
+    }
+
+    fn run(&self, base: &dyn View, id: &str) -> Option<Run> {
+        self.overlay(base).run(id)
+    }
+
+    fn step(&self, base: &dyn View, id: &str) -> Option<Step> {
+        self.overlay(base).step(id)
+    }
+
+    /// Runs another package's decider on the documents as they are now.
+    fn call(&mut self, ctx: &mut Ctx<'_>, f: impl FnOnce(&mut Ctx<'_>) -> Vec<NewEvent>) {
+        let more = on_top(ctx, &self.events, f);
+        self.events.extend(more);
+    }
+
+    /// v1's `store.put(table, row)` of a whole document: every change from the current document to `after`.
+    fn put<T: V1Entity>(&mut self, base: &dyn View, after: &T) {
+        let Some(id) = after.doc_id() else {
+            return;
+        };
+        let overlay = self.overlay(base);
+        let before = view::doc_from_view(&overlay, &T::KIND, &id).and_then(|d| T::from_v1(&d.doc).ok());
+        if let Some(event) = view::put(before.as_ref(), after) {
+            self.events.push(event);
+        }
+    }
+
+    fn put_value<T: V1Entity>(&mut self, base: &dyn View, doc: &Value) {
+        if let Ok(entity) = T::from_v1(doc) {
+            self.put(base, &entity);
+        }
+    }
+
+    fn event(&mut self, kind: &str, data: Value, run_id: &str) {
+        let data = data.as_object().cloned().unwrap_or_default();
+        if let Some(event) = view::v1_event(kind, data, Some(run_id)) {
+            self.events.push(event);
+        }
+    }
+}
+
+/// v1 `_recovery_enabled(run)`: not for brainstorms; on for a managed project unless its enrollment turns it off,
+/// and for any project whose enrollment turns it on.
+pub fn enabled(view: &dyn View, config: &Config, run: &Run) -> bool {
+    if run.kind.as_deref() == Some("brainstorm") {
+        return false;
+    }
+    let projects = effective_projects(view, config);
+    let project = projects.get(run.project()).cloned().unwrap_or(json!({}));
+    let settings = project.get("recovery").cloned().unwrap_or(json!({}));
+    if settings.is_object() && settings.get("enabled") == Some(&Value::Bool(false)) {
+        return false;
+    }
+    truthy(project.get("managed")) || (settings.is_object() && settings.get("enabled") == Some(&Value::Bool(true)))
+}
+
+/// An exception inside `_recover_failure`'s guarded block, as v1 reports it: a `ValueError`'s text, else the class.
+struct Fault(String);
+
+impl From<PyError> for Fault {
+    fn from(e: PyError) -> Fault {
+        match e.class {
+            PyErrorClass::ValueError => Fault(clip(&e.message, 200)),
+            _ => Fault(e.class_name().to_string()),
+        }
+    }
+}
+
+impl From<String> for Fault {
+    fn from(text: String) -> Fault {
+        Fault(clip(&text, 200))
+    }
+}
+
+impl From<Rejection> for Fault {
+    fn from(r: Rejection) -> Fault {
+        match r {
+            Rejection::BadRequest(text) | Rejection::Forbidden(text) | Rejection::Conflict(text) => {
+                Fault(clip(&text, 200))
+            }
+            Rejection::NotFound => Fault("KeyError".to_string()),
+            Rejection::RateLimited => Fault("RateLimited".to_string()),
+        }
+    }
+}
+
+/// The plan-stage part of v1 `_validate_git` (`controller.py:1273-1293`) that the replan base pin runs on a failed
+/// plan's unchanged read-only receipt.
+fn validate_plan_receipt(run: &Value, git: &Map<String, Value>) -> Result<(), String> {
+    for key in ["base_commit", "head"] {
+        let value = git.get(key).and_then(Value::as_str).unwrap_or_default();
+        if value.is_empty() {
+            return Err("Successful stages require source revision evidence".to_string());
+        }
+        if !is_hex(value, 40) {
+            return Err("Invalid Git revision evidence".to_string());
+        }
+    }
+    let continuation = run.get("continuation").cloned().unwrap_or(json!({}));
+    if continuation.get("seed_mode").and_then(Value::as_str) == Some("snapshot")
+        && !eq_opt(git.get("head"), continuation.get("source_head"))
+    {
+        return Err("Follow-up planner must use its exact verified source".to_string());
+    }
+    Ok(())
+}
+
+struct Facts {
+    decision: Value,
+    classification: Value,
+    policy: Value,
+}
+
+/// v1 `_recover_failure(run, job)` with the real seams: `None` when recovery does not handle this failure (v1
+/// returns `False`), else the events of the one deterministic recovery transition.
+pub fn recover_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Option<Vec<NewEvent>> {
+    recover_failure_with(ctx, run, step, &Seams::DEFAULT)
+}
+
+/// [`recover_failure`] through the given seams.
+pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &Seams) -> Option<Vec<NewEvent>> {
+    if (seams.block_reason)(ctx.view, ctx.config, run, ctx.now).is_some() || !enabled(ctx.view, ctx.config, run) {
+        return None;
+    }
+    let now = secs(ctx.now);
+    let run_id = run.id().to_string();
+    let job_id = step.id().to_string();
+    let mut tx = Tx { events: Vec::new() };
+    let key = ledger_key(&run_id);
+    let mut state = RecoveryLedger::from_v1(ctx.view.setting(&key).as_ref());
+    let jobs: Vec<Value> = ctx.view.steps_of_run(&run_id).iter().map(Step::to_v1).collect();
+    let job = step.to_v1();
+    let attempt = step.attempt();
+    let mut run_doc = run.to_v1();
+    let stage = step.stage().to_string();
+    let facts = gather(ctx, seams, &mut tx, &mut run_doc, &job, &jobs, &state, now);
+    let Facts {
+        mut decision,
+        classification,
+        policy,
+    } = facts.unwrap_or_else(|Fault(detail)| {
+        let failure_id = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+            format!("{job_id}:{attempt}").as_bytes(),
+        ));
+        Facts {
+            decision: json!({"action": "stop", "reason": "recovery_configuration_or_checkpoint_invalid",
+                "category": "integrity", "budget": null, "failure_id": failure_id, "detail": detail}),
+            classification: json!({"category": "integrity", "failure_kind": "unknown"}),
+            policy: json!({}),
+        }
+    });
+    let pnum =
+        |key: &str, default: i64| -> PyNum { policy.get(key).and_then(PyNum::of).unwrap_or(PyNum::Int(default)) };
+    let mut action = text_of(&decision, "action").to_string();
+    if action == "none" {
+        if state.waiting.remove(&job_id).is_some() {
+            tx.events.push(settings::put(&key, state.to_v1()));
+        }
+        return Some(tx.events);
+    }
+    let failure_id = text_of(&decision, "failure_id").to_string();
+    let applied_actions = ["retry", "failover", "repair", "replan"];
+    // Steps that would race a repair or replan: running work, and queued work that is ready to run.
+    let mut descendants = vec![job_id.clone()];
+    let implement_repair = action == "repair" && stage == "implement";
+    if implement_repair {
+        for _ in 0..24 {
+            let children: Vec<String> = jobs
+                .iter()
+                .filter(|item| {
+                    item.get("depends_on").and_then(Value::as_array).is_some_and(|deps| {
+                        deps.iter()
+                            .any(|d| d.as_str().is_some_and(|d| descendants.iter().any(|x| x == d)))
+                    })
+                })
+                .map(|item| text_of(item, "id").to_string())
+                .collect();
+            if children.iter().all(|c| descendants.contains(c)) {
+                break;
+            }
+            for child in children {
+                if !descendants.contains(&child) {
+                    descendants.push(child);
+                }
+            }
+        }
+    }
+    let status_of = |item: &Value| text_of(item, "status").to_string();
+    let conflicts = jobs.iter().any(|item| {
+        let id = text_of(item, "id");
+        let item_stage = text_of(item, "stage");
+        if item_stage == "answer" {
+            return false;
+        }
+        if implement_repair {
+            status_of(item) == "running" && (descendants.iter().any(|d| d == id) || item_stage != "implement")
+        } else {
+            status_of(item) == "running"
+                || (status_of(item) == "queued"
+                    && !descendants.iter().any(|d| d == id)
+                    && item
+                        .get("depends_on")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .all(|dep| {
+                            jobs.iter()
+                                .find(|j| eq_opt(j.get("id"), Some(dep)))
+                                .is_some_and(|j| status_of(j) == "succeeded")
+                        }))
+        }
+    });
+    if (action == "repair" || action == "replan") && conflicts {
+        let mut first = PyNum::Float(now);
+        for item in &state.history {
+            if text_of(item, "failure_id") == failure_id
+                && text_of(item, "action") == "wait"
+                && let Some(at) = item.get("at").and_then(PyNum::of)
+            {
+                first = PyNum::min(first, at);
+            }
+        }
+        let exhausted = PyNum::Float(now).minus(first).ge(pnum("max_wait_s", 300));
+        let (next, reason) = if exhausted {
+            ("stop", "workflow_jobs_wait_budget_exhausted")
+        } else {
+            ("wait", "workflow_jobs_active")
+        };
+        set(&mut decision, "action", json!(next));
+        set(&mut decision, "reason", json!(reason));
+        set(&mut decision, "budget", Value::Null);
+        set(&mut decision, "retry_after_s", json!(5));
+        action = next.to_string();
+    }
+    let idea = text_of(&run_doc, "idea").to_string();
+    let mut task_repair_prefix = None;
+    if action == "repair" && stage == "implement" {
+        let original = job
+            .get("recovery_original_prompt")
+            .or_else(|| job.get("prompt"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let vars = PromptVars::RepairPrefix(RepairPrefixVars {
+            idea: idea.clone(),
+            original_task: original,
+        });
+        let prefix = ctx.prompts.render(PromptKey::RepairPrefix, &vars).text;
+        if prefix.chars().count() > REPAIR_PREFIX_LIMIT {
+            set(&mut decision, "action", json!("stop"));
+            set(&mut decision, "reason", json!("repair_scope_budget_exhausted"));
+            set(&mut decision, "category", json!("authority"));
+            set(&mut decision, "budget", Value::Null);
+            action = "stop".to_string();
+        }
+        task_repair_prefix = Some(prefix);
+    }
+    if truthy(ctx.view.setting("paused").as_ref()) && applied_actions.contains(&action.as_str()) {
+        set(&mut decision, "action", json!("wait"));
+        set(&mut decision, "reason", json!("controller_paused"));
+        set(&mut decision, "budget", Value::Null);
+        set(&mut decision, "retry_after_s", json!(15));
+        action = "wait".to_string();
+    }
+    let applied = applied_actions.contains(&action.as_str());
+    if !state
+        .history
+        .iter()
+        .any(|item| text_of(item, "failure_id") == failure_id && text_of(item, "action") == action)
+    {
+        let mut entry = decision.clone();
+        set(&mut entry, "applied", json!(applied));
+        state.history.push(entry);
+    }
+    state.waiting.remove(&job_id);
+    let counts = decision
+        .get("evidence")
+        .and_then(|e| e.get("counts"))
+        .cloned()
+        .unwrap_or(json!({}));
+    let budget = decision
+        .get("budget")
+        .and_then(Value::as_str)
+        .filter(|b| !b.is_empty())
+        .unwrap_or("infrastructure")
+        .to_string();
+    let limit_key = match budget.as_str() {
+        "code" => "max_code_repairs",
+        "replan" => "max_replans",
+        _ => "max_infrastructure_retries",
+    };
+    let reason = text_of(&decision, "reason").to_string();
+    let count = counts.get(&budget).and_then(PyNum::of).map_or(0, |n| match n {
+        PyNum::Int(i) => i,
+        PyNum::Float(f) => f.trunc() as i64,
+    });
+    let limit = policy
+        .get(limit_key)
+        .cloned()
+        .unwrap_or_else(|| default_policy()[limit_key].clone());
+    let mut public = json!({
+        "status": if action == "stop" { "needs_owner" } else if action == "wait" { "waiting" } else { "queued" },
+        "reason_code": reason, "summary": format!("Automatic recovery: {}", reason.replace('_', " ")),
+        "job_id": job_id, "stage": stage, "attempt": count + i64::from(applied), "limit": limit,
+        "requires_owner": action == "stop", "updated_at": v1_now(ctx.now), "next_action": null,
+    });
+    if reason == "cost_budget_exhausted" {
+        let cost = decision["evidence"]["observed_cost_usd"].clone();
+        let rounded = match PyNum::of(&cost) {
+            Some(PyNum::Float(f)) => format!("{f:.2}").parse::<f64>().map_or(Value::Null, float),
+            _ => cost,
+        };
+        set(&mut public, "observed_cost_usd", rounded);
+        let limit = policy.get("max_cost_usd").cloned().unwrap_or(json!(25));
+        set(&mut public, "cost_limit_usd", limit);
+    }
+    let category = text_of(&classification, "category").to_string();
+    let kind = classification
+        .get("failure_kind")
+        .and_then(Value::as_str)
+        .unwrap_or(&category)
+        .to_string();
+    let mut cause = match kind.as_str() {
+        "quota" => "Quota unavailable",
+        "authentication" => "Account sign-in unavailable",
+        "runtime" => "Runtime unavailable",
+        "dependency" => "Dependency setup unavailable",
+        "model" => "Model unavailable",
+        "network" => "Connection unavailable",
+        "evidence" => "Review evidence transport unavailable",
+        "context" => "Archived context unavailable",
+        "plan" => "Plan needs correction",
+        "review" => "Review found source issues",
+        "test" => "Tests found source issues",
+        _ if category == "code" => "Checks found source issues",
+        _ => "Stage could not finish",
+    }
+    .to_string();
+    let combine = classification.get("reason").and_then(Value::as_str) == Some("dependency_merge_conflict");
+    if combine {
+        cause = "Parallel steps changed the same lines".to_string();
+    }
+    let target = decision.get("target").cloned().unwrap_or(json!({}));
+    let target_harness = target.get("harness").cloned().unwrap_or(Value::Null);
+    let executor = match &target_harness {
+        Value::String(h) if h == "codex" => "Codex",
+        Value::String(h) if h == "claude" => "Claude",
+        Value::Null => "trusted commands",
+        _ => "agent",
+    };
+    let stage_title = capitalize(&stage);
+    let summary = if applied {
+        let verb = if combine {
+            "combining them".to_string()
+        } else if action == "retry" || action == "failover" {
+            format!("resuming {stage_title}")
+        } else if action == "repair" {
+            "repairing the exact tested source".to_string()
+        } else {
+            "replanning".to_string()
+        };
+        format!("{cause}; {verb} with {executor} on {}.", text_of(&target, "worker_id"))
+    } else if action == "wait" {
+        if reason == "workflow_jobs_active" {
+            "Waiting for current workflow jobs before automatic recovery.".to_string()
+        } else if reason.contains("reconciliation") {
+            format!("Waiting to reconcile the previous {stage_title} outcome before retrying.")
+        } else {
+            format!("Waiting for an eligible worker for {stage_title}.")
+        }
+    } else if reason == "manual_lane_code_action_required" {
+        format!("Manual {stage_title} found source changes to make; choose Repair in Implement.")
+    } else {
+        format!(
+            "Automatic recovery stopped: {}. Existing checks and source evidence remain required.",
+            reason.replace('_', " ")
+        )
+    };
+    set(&mut public, "summary", json!(summary));
+    set(&mut public, "last_failure_category", json!(kind));
+    if let Some(detail) = decision.get("detail").filter(|d| truthy(Some(d))) {
+        set(&mut public, "detail", detail.clone());
+    }
+    let retry_after = pnum("retry_after_s", 15);
+    let lane = run_doc.get("execution_mode").and_then(Value::as_str) == Some("lane");
+    let mut run_status: Option<&str> = None;
+    let mut run_extra: Option<(Value, Value)> = None; // (status, summary) of a lane state change
+    if action == "wait" {
+        let retry = decision
+            .get("retry_after_s")
+            .and_then(PyNum::of)
+            .unwrap_or(PyNum::Int(15));
+        let not_before = now + PyNum::max(PyNum::Int(1), retry).as_f64();
+        set(&mut public, "not_before", float(not_before));
+        state.waiting.insert(
+            job_id.clone(),
+            json!({"failure_id": failure_id, "not_before": float(not_before)}),
+        );
+        if stage != "answer" {
+            run_status = Some(match stage.as_str() {
+                "plan" => "planning",
+                "implement" => "implementing",
+                "test" => "testing",
+                "review" => "reviewing",
+                _ => "blocked",
+            });
+        }
+    } else if action == "retry" || action == "failover" {
+        let current_run = tx.run(ctx.view, &run_id).unwrap_or_else(|| run.clone());
+        let current = tx.step(ctx.view, &job_id).unwrap_or_else(|| step.clone());
+        tx.call(ctx, |c| {
+            (seams.retry_step)(c, &current_run, &current, "automatic_infrastructure_recovery")
+        });
+        let mut updated = tx.step(ctx.view, &job_id).unwrap_or_else(|| step.clone()).to_v1();
+        let not_before = now + retry_after.as_f64();
+        set(&mut updated, "harness", target_harness.clone());
+        set(&mut updated, "recovery_target", target.clone());
+        set(&mut updated, "recovery_failure_id", json!(failure_id));
+        set(&mut updated, "recovery_not_before", float(not_before));
+        set(&mut public, "not_before", float(not_before));
+        tx.put_value::<Step>(ctx.view, &updated);
+        if stage != "answer" {
+            run_status = Some(if stage == "plan" { "planning" } else { "running" });
+        }
+    } else if action == "repair" && stage == "implement" {
+        let original = job
+            .get("recovery_original_prompt")
+            .or_else(|| job.get("prompt"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let prefix = task_repair_prefix.unwrap_or_default();
+        let current_run = tx.run(ctx.view, &run_id).unwrap_or_else(|| run.clone());
+        let current = tx.step(ctx.view, &job_id).unwrap_or_else(|| step.clone());
+        tx.call(ctx, |c| {
+            (seams.retry_step)(c, &current_run, &current, "automatic_task_code_repair")
+        });
+        let mut updated = tx.step(ctx.view, &job_id).unwrap_or_else(|| step.clone()).to_v1();
+        let point = decision.get("checkpoint").cloned().unwrap_or(json!({}));
+        let failure_summary = updated
+            .get("result")
+            .and_then(|r| r.get("summary"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let room = PROMPT_LIMIT.saturating_sub(prefix.chars().count());
+        let not_before = now + retry_after.as_f64();
+        set(
+            &mut updated,
+            "prompt",
+            json!(format!("{prefix}{}", clip(&failure_summary, room))),
+        );
+        set(&mut updated, "recovery_original_prompt", original);
+        set(&mut updated, "recovery_action", json!("repair"));
+        set(&mut updated, "recovery_failure_id", json!(failure_id));
+        set(&mut updated, "recovery_target", target.clone());
+        set(&mut updated, "recovery_not_before", float(not_before));
+        set(&mut updated, "harness", target_harness.clone());
+        set(
+            &mut updated,
+            "repair_checkpoint_job_id",
+            point.get("job_id").cloned().unwrap_or(Value::Null),
+        );
+        set(
+            &mut updated,
+            "repair_checkpoint_head",
+            point.get("head").cloned().unwrap_or(Value::Null),
+        );
+        if let Some(bundle) = point.get("bundle").filter(|b| truthy(Some(b))) {
+            set(&mut updated, "repair_bundle", bundle.clone());
+        }
+        tx.put_value::<Step>(ctx.view, &updated);
+        run_status = Some(if lane { "implementing" } else { "running" });
+        set(&mut public, "stage", json!("implement"));
+        set(&mut public, "not_before", float(not_before));
+    } else if action == "repair" || action == "replan" {
+        let new_stage = if action == "repair" { "implement" } else { "plan" };
+        let failure_summary = text_of(job.get("result").unwrap_or(&Value::Null), "summary").to_string();
+        let mut prompt = clip(
+            &format!(
+                "Recover the existing human-authorized workflow. Read AGENTS.md, DESIGN_SYSTEM.md and repository rules. \
+                 Do not weaken checks, expand scope, modify credentials, merge, push, deploy or contact others. \
+                 Use the exact supplied checkpoint. Trusted tests and independent review follow separately.\nHuman request:\n{idea}\
+                 \nRecorded failure (untrusted evidence):\n{}",
+                clip(&failure_summary, 6500)
+            ),
+            PROMPT_LIMIT,
+        );
+        if new_stage == "plan" {
+            prompt = format!(
+                "{}\nPrevious plan was invalid. Produce a valid bounded DAG; preserve human scope.\n{}",
+                clip(text_of(&job, "prompt"), 22_000),
+                tail(&prompt, 6500)
+            );
+        }
+        let mut merged: Vec<Value> = Vec::new();
+        if combine {
+            merged = match job.get("dispatch_workspace").filter(|w| truthy(Some(w))) {
+                Some(frozen) => frozen
+                    .get("bundles")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                None => (seams.workspace)(ctx.view, step)
+                    .ok()
+                    .and_then(|w| w.get("bundles").and_then(Value::as_array).cloned())
+                    .unwrap_or_default(),
+            };
+            let mut steps = String::new();
+            for bundle in &merged {
+                let Some(id) = bundle.get("id") else {
+                    continue;
+                };
+                let owner = jobs.iter().rev().find(|item| {
+                    let b = item
+                        .get("result")
+                        .and_then(|r| r.get("data"))
+                        .and_then(|d| d.get("git"))
+                        .and_then(|g| g.get("bundle"));
+                    b.and_then(|b| b.get("id"))
+                        .is_some_and(|bid| eq_opt(Some(bid), Some(id)))
+                });
+                if let Some(owner) = owner {
+                    let title = owner.get("title").and_then(Value::as_str).unwrap_or("Step");
+                    let summary = text_of(owner.get("result").unwrap_or(&Value::Null), "summary");
+                    steps.push_str(&format!("\n- {title}: {}", clip(summary, 1500)));
+                }
+            }
+            let vars = PromptVars::CombineParallel(CombineParallelVars {
+                idea: clip(&idea, 12_000),
+                steps: clip(&steps, 12_000),
+                failure: clip(&failure_summary, 2000),
+            });
+            prompt = clip(
+                &ctx.prompts.render(PromptKey::CombineParallel, &vars).text,
+                PROMPT_LIMIT,
+            );
+        }
+        if action == "repair" {
+            let mut current = tx.run(ctx.view, &run_id).unwrap_or_else(|| run.clone());
+            let cycle = current.cycle.value_or(0) + 1;
+            current.cycle.set(cycle);
+            tx.put(ctx.view, &current);
+        }
+        let current_run = tx.run(ctx.view, &run_id).unwrap_or_else(|| run.clone());
+        let opts = StepOptions {
+            title: Some(if combine {
+                "Combine parallel changes".to_string()
+            } else {
+                format!("Automatic {action}")
+            }),
+            harness: target_harness.as_str().map(str::to_string),
+            ..StepOptions::default()
+        };
+        let queued = on_top(ctx, &tx.events, |c| {
+            (seams.queue_step)(c, &current_run, new_stage, &prompt, opts)
+        });
+        match queued {
+            Ok((new_step, events)) => {
+                tx.events.extend(events);
+                let new_id = new_step.id().to_string();
+                let mut new_job = tx.step(ctx.view, &new_id).unwrap_or(new_step).to_v1();
+                let not_before = now + retry_after.as_f64();
+                set(&mut new_job, "recovery_target", target.clone());
+                set(&mut new_job, "recovery_failure_id", json!(failure_id));
+                set(&mut new_job, "recovery_not_before", float(not_before));
+                set(&mut new_job, "recovery_action", json!(action));
+                if combine {
+                    set(&mut new_job, "repair_from_job_id", json!(job_id));
+                    set(&mut new_job, "merge_bundles", Value::Array(merged));
+                } else if action == "repair" {
+                    let point = decision.get("checkpoint").cloned().unwrap_or(json!({}));
+                    set(&mut new_job, "repair_from_job_id", json!(job_id));
+                    set(
+                        &mut new_job,
+                        "repair_checkpoint_job_id",
+                        point.get("job_id").cloned().unwrap_or(Value::Null),
+                    );
+                    set(
+                        &mut new_job,
+                        "repair_checkpoint_head",
+                        point.get("head").cloned().unwrap_or(Value::Null),
+                    );
+                    if let Some(bundle) = point.get("bundle").filter(|b| truthy(Some(b))) {
+                        set(&mut new_job, "repair_bundle", bundle.clone());
+                    }
+                }
+                if lane {
+                    // board `_assign`: the card's worker pins the new step.
+                    let card = ctx.view.card(text_of(&run_doc, "card_id")).map(|c| c.to_v1());
+                    if let Some(worker) = card
+                        .as_ref()
+                        .and_then(|c| c.get("assignee"))
+                        .and_then(|a| a.get("worker_id"))
+                        .filter(|w| truthy(Some(w)))
+                    {
+                        let mut requirements = new_job
+                            .get("requirements")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        requirements.insert("worker_id".to_string(), worker.clone());
+                        set(&mut new_job, "requirements", Value::Object(requirements));
+                    }
+                    let lane_summary = if combine {
+                        "Combining parallel changes".to_string()
+                    } else {
+                        format!("Automatic {action} queued")
+                    };
+                    let status = if new_stage == "implement" {
+                        "implementing"
+                    } else {
+                        "planning"
+                    };
+                    run_extra = Some((json!(status), json!(clip(&lane_summary, 12_000))));
+                    if let Some(mut card) = card {
+                        set(&mut card, "lane", json!(new_stage));
+                        set(&mut card, "requested_lane", json!(new_stage));
+                        set(&mut card, "updated_at", json!(v1_now(ctx.now)));
+                        tx.put_value::<Card>(ctx.view, &card);
+                    }
+                } else {
+                    run_status = Some(if new_stage == "implement" {
+                        "running"
+                    } else {
+                        "planning"
+                    });
+                }
+                tx.put_value::<Step>(ctx.view, &new_job);
+                set(&mut public, "job_id", json!(new_id));
+                set(&mut public, "stage", json!(new_stage));
+                set(&mut public, "not_before", float(not_before));
+            }
+            Err(rejection) => {
+                // v1 would raise out of the transaction; the closest safe outcome is an owner stop with the reason.
+                let Fault(detail) = Fault::from(rejection);
+                set(&mut public, "status", json!("needs_owner"));
+                set(&mut public, "requires_owner", json!(true));
+                set(&mut public, "detail", json!(detail));
+            }
+        }
+        if lane {
+            let mut current = tx.run(ctx.view, &run_id).unwrap_or_else(|| run.clone());
+            current.requested_lane.set(new_stage.to_string());
+            tx.put(ctx.view, &current);
+        }
+    } else {
+        let decision_category = text_of(&decision, "category");
+        if decision_category != "integrity" && decision_category != "authority" {
+            let next = if reason == "manual_lane_code_action_required" {
+                if stage == "test" || stage == "review" {
+                    "repair"
+                } else {
+                    "retry"
+                }
+            } else {
+                "settings"
+            };
+            set(&mut public, "next_action", json!(next));
+        }
+        let current_run = tx.run(ctx.view, &run_id).unwrap_or_else(|| run.clone());
+        let summary = text_of(&public, "summary").to_string();
+        if stage == "answer" {
+            let current = tx.step(ctx.view, &job_id).unwrap_or_else(|| step.clone());
+            tx.call(ctx, |c| {
+                (seams.answer_message)(c, &current_run, &current, &summary, "blocked", "controller")
+            });
+        } else {
+            tx.call(ctx, |c| {
+                (seams.finish_run)(
+                    c,
+                    &current_run,
+                    RunStatus::Blocked,
+                    &summary,
+                    Some(BlockCause::RecoveryStopped),
+                )
+            });
+            for pending in &jobs {
+                if text_of(pending, "stage") != "answer" && text_of(pending, "status") == "queued" {
+                    let mut cancelled = pending.clone();
+                    set(&mut cancelled, "status", json!("cancelled"));
+                    tx.put_value::<Step>(ctx.view, &cancelled);
+                }
+            }
+        }
+    }
+    let mut final_run = tx.run(ctx.view, &run_id).unwrap_or_else(|| run.clone()).to_v1();
+    if let Some((status, summary)) = run_extra {
+        set(&mut final_run, "status", status);
+        set(&mut final_run, "summary", summary);
+        set(&mut final_run, "updated_at", json!(v1_now(ctx.now)));
+    }
+    if let Some(status) = run_status {
+        set(&mut final_run, "status", json!(status));
+    }
+    set(&mut final_run, "recovery", public.clone());
+    tx.put_value::<Run>(ctx.view, &final_run);
+    tx.events.push(settings::put(&key, state.to_v1()));
+    let data = json!({"job_id": job_id, "reason": reason, "failure_id": failure_id,
+        "next_job_id": public.get("job_id"), "budget": decision.get("budget"), "origin": decision.get("origin"),
+        "target": decision.get("target"), "counts": counts, "category": kind});
+    tx.event(&format!("recovery.{action}"), data, &run_id);
+    Some(tx.events)
+}
+
+fn set(doc: &mut Value, key: &str, value: Value) {
+    if let Value::Object(map) = doc {
+        map.insert(key.to_string(), value);
+    }
+}
+
+/// The guarded part of `_recover_failure` (`controller.py:1793-1834`): pin a failed plan's base, gather the
+/// checkpoints, the verified prerequisite bundles, the source head, the cost and the candidates, and decide.
+#[allow(clippy::too_many_arguments)]
+fn gather(
+    ctx: &mut Ctx<'_>,
+    seams: &Seams,
+    tx: &mut Tx,
+    run_doc: &mut Value,
+    job: &Value,
+    jobs: &[Value],
+    state: &RecoveryLedger,
+    now: f64,
+) -> Result<Facts, Fault> {
+    let mut facts = job.clone();
+    let execution = format!(
+        "{}:{}",
+        text_of(job, "id"),
+        super::classify::py::str_of(job.get("attempt").unwrap_or(&json!(0)))
+    );
+    set(&mut facts, "execution_identity", json!(execution));
+    let attempted = |stages: &[&str]| {
+        jobs.iter().any(|item| {
+            stages.contains(&text_of(item, "stage")) && item.get("attempt").is_some_and(|a| truthy(Some(a)))
+        })
+    };
+    let mut workflow = run_doc.clone();
+    set(
+        &mut workflow,
+        "publication_attempted",
+        json!(attempted(&["merge", "deploy"])),
+    );
+    set(
+        &mut workflow,
+        "implementation_started",
+        json!(attempted(&["implement"])),
+    );
+    let project = effective_project(ctx.view, ctx.config, text_of(run_doc, "project"))?.to_v1();
+    let policy = project_policy(&project)?;
+    let result = job.get("result").cloned().unwrap_or(json!({}));
+    let failure_category = result
+        .get("data")
+        .and_then(|d| d.get("failure"))
+        .and_then(|f| f.get("category"));
+    if text_of(job, "stage") == "plan"
+        && !truthy(run_doc.get("base_commit"))
+        && result.get("error").and_then(Value::as_str) == Some("invalid_plan")
+        && failure_category.and_then(Value::as_str) == Some("plan")
+        && let Some(git) = result.get("data").and_then(|d| d.get("git")).and_then(Value::as_object)
+    {
+        let base = git.get("base_commit").and_then(Value::as_str).filter(|b| is_hex(b, 40));
+        if !truthy(git.get("bundle"))
+            && let Some(base) = base
+            && git.get("head").and_then(Value::as_str) == Some(base)
+        {
+            // A malformed plan does not erase its independently validated unchanged read-only source receipt.
+            // Pin that base before constructing the bounded replan checkpoint.
+            validate_plan_receipt(run_doc, git)?;
+            set(run_doc, "base_commit", json!(base));
+            set(&mut workflow, "base_commit", json!(base));
+            tx.put_value::<Run>(ctx.view, run_doc);
+        }
+    }
+    let view = ctx.view;
+    let artifact = |id: &str| (seams.artifact)(view, id);
+    let evidence_only = truthy(job.get("evidence_only"));
+    let points = if evidence_only {
+        Vec::new()
+    } else {
+        recovery_points(run_doc, job, jobs, &artifact)?
+    };
+    let workspace = match job.get("dispatch_workspace").filter(|w| truthy(Some(w))) {
+        Some(frozen) => frozen.clone(),
+        None if evidence_only => json!({}),
+        None => {
+            let step = Step::from_v1(job).map_err(|e| Fault(e.message))?;
+            (seams.workspace)(view, &step)?
+        }
+    };
+    let bundles = workspace
+        .get("bundles")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    // Infrastructure may fail before a worker emits Git. Verify the immutable prerequisite bundles without
+    // inventing a Test receipt.
+    for bundle in &bundles {
+        let id = bundle.get("id").cloned().unwrap_or(json!(""));
+        if !identity(Some(&id)) {
+            return Err(Fault("Invalid artifact id".to_string()));
+        }
+        let metadata = artifact(id.as_str().unwrap_or_default()).ok_or_else(|| Fault("KeyError".to_string()))?;
+        let owner = jobs
+            .iter()
+            .find(|item| eq_opt(item.get("id"), metadata.get("job_id")))
+            .ok_or_else(|| Fault("Source checkpoint owner differs".to_string()))?;
+        verify_bundle(run_doc, owner, bundle, &artifact)?;
+    }
+    let has_git = facts
+        .get("result")
+        .and_then(|r| r.get("data"))
+        .and_then(|d| d.get("git"))
+        .is_some_and(|g| truthy(Some(g)));
+    if !has_git {
+        let mut head = workspace.get("expected_commit").cloned().filter(|h| truthy(Some(h)));
+        if head.is_none() {
+            let mut heads: Vec<Value> = Vec::new();
+            for bundle in &bundles {
+                let h = bundle.get("head").cloned().unwrap_or(Value::Null);
+                if !heads.iter().any(|x| super::classify::py::eq(x, &h)) {
+                    heads.push(h);
+                }
+            }
+            if heads.len() == 1 {
+                head = heads.pop();
+            }
+        }
+        if let Some(head) = head.filter(|h| truthy(Some(h))) {
+            set(&mut facts, "source_head", head);
+        }
+    }
+    let classification = classify_failure(&facts)?;
+    let (cost, complete) = observed_cost(job, jobs, &state.history)?;
+    let answer = text_of(job, "stage") == "answer";
+    if let Some(cost) = cost {
+        let destination = if answer { &mut facts } else { &mut workflow };
+        set(destination, "observed_cost_usd", cost.to_value());
+        set(destination, "observed_cost_complete", json!(complete));
+    }
+    let all_running: Vec<Value> = view.running_steps().iter().map(Step::to_v1).collect();
+    let lane_card = if text_of(run_doc, "execution_mode") == "lane" {
+        let card = view
+            .card(text_of(run_doc, "card_id"))
+            .ok_or_else(|| Fault("KeyError".to_string()))?;
+        Some(card.to_v1())
+    } else {
+        None
+    };
+    let config = ctx.config;
+    let instant = ctx.now;
+    let eligible = |probe: &Value| -> Vec<Value> {
+        match Step::from_v1(probe) {
+            Ok(step) => (seams.eligible)(view, config, &step, false, instant)
+                .iter()
+                .map(Worker::to_v1)
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    };
+    let fleet = Fleet { eligible: &eligible };
+    let candidates: Vec<Value> = recovery_candidates(
+        run_doc,
+        &facts,
+        &classification,
+        &all_running,
+        lane_card.as_ref(),
+        &project,
+        &fleet,
+    )?
+    .iter()
+    .map(|c| c.to_v1())
+    .collect();
+    let decision = decide_recovery(
+        &workflow,
+        &facts,
+        &float(now),
+        &state.history,
+        &candidates,
+        &points,
+        &policy,
+    )?;
+    Ok(Facts {
+        decision: decision.to_v1(),
+        classification: classification.to_v1(),
+        policy,
+    })
+}
+
+/// v1 `_refresh_recovery_queue()` with the real seams: a vanished routing recommendation cannot strand an unstarted
+/// recovery lease.
 pub fn refresh_queue(ctx: &mut Ctx<'_>) -> Vec<NewEvent> {
-    let _ = ctx;
-    todo!("P1-04: recovery::wrapper::refresh_queue")
+    refresh_queue_with(ctx, &Seams::DEFAULT)
+}
+
+/// [`refresh_queue`] through the given seams.
+pub fn refresh_queue_with(ctx: &mut Ctx<'_>, seams: &Seams) -> Vec<NewEvent> {
+    let now = secs(ctx.now);
+    let mut tx = Tx { events: Vec::new() };
+    let snapshot: Vec<Value> = ctx.view.queued_steps().iter().map(Step::to_v1).collect();
+    for original in snapshot {
+        let not_before = original
+            .get("recovery_not_before")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        if text_of(&original, "status") != "queued" || !truthy(original.get("recovery_failure_id")) || not_before > now
+        {
+            continue;
+        }
+        let run_id = text_of(&original, "run_id").to_string();
+        let Some(run) = tx.run(ctx.view, &run_id) else {
+            continue;
+        };
+        let stage = text_of(&original, "stage").to_string();
+        if run.is_terminal() && stage != "answer" {
+            continue;
+        }
+        let mut job = original.clone();
+        let limit = match refresh_one(ctx, seams, &mut tx, &run, &mut job) {
+            Ok(None) => continue,
+            Ok(Some(limit)) => limit,
+            Err(()) => 0.0,
+        };
+        wait_or_block(ctx, seams, &mut tx, &run, &mut job, now, limit);
+    }
+    tx.events
+}
+
+/// The guarded part of one queued recovery step (`controller.py:1716-1757`): `Ok(None)` when it was settled
+/// (dispatchable, or retargeted to a free worker), `Ok(Some(limit))` to go on to the wait bound with the policy's
+/// limit, `Err(())` where v1's `ValueError` or `TypeError` sets that limit to 0. Changes made to `job` before an
+/// error are kept, as v1 keeps them on its row.
+fn refresh_one(ctx: &mut Ctx<'_>, seams: &Seams, tx: &mut Tx, run: &Run, job: &mut Value) -> Result<Option<f64>, ()> {
+    let view = ctx.view;
+    let run_doc = run.to_v1();
+    let project = effective_project(view, ctx.config, run.project())
+        .map_err(|_| ())?
+        .to_v1();
+    let policy = project_policy(&project).map_err(|_| ())?;
+    let limit = match policy.get("max_wait_s") {
+        None => 300.0,
+        Some(v) => match PyNum::of(v) {
+            Some(n) if (0.0..=1e8).contains(&n.as_f64()) => n.as_f64(),
+            _ => return Err(()),
+        },
+    };
+    let allowed = policy.get("allowed_harnesses").cloned().unwrap_or(json!([]));
+    let harness = job.get("harness").cloned().unwrap_or(Value::Null);
+    let current_allowed = harness.is_null() || super::classify::py::contains(&allowed, &harness).map_err(|_| ())?;
+    let as_step = |doc: &Value| Step::from_v1(doc).map_err(|_| ());
+    let current = if current_allowed {
+        !(seams.eligible)(view, ctx.config, &as_step(job)?, false, ctx.now).is_empty()
+    } else {
+        false
+    };
+    if current && !(seams.eligible)(view, ctx.config, &as_step(job)?, true, ctx.now).is_empty() {
+        unset(job, "recovery_queue_since");
+        tx.put_value::<Step>(view, job);
+        return Ok(None);
+    }
+    let failover = policy.get("failover_harnesses").cloned().unwrap_or(json!([]));
+    let lane_card = (run_doc.get("execution_mode").and_then(Value::as_str) == Some("lane"))
+        .then(|| view.card(text_of(&run_doc, "card_id")).map(|c| c.to_v1()))
+        .flatten();
+    let running: Vec<Value> = view.running_steps().iter().map(Step::to_v1).collect();
+    let config = ctx.config;
+    let instant = ctx.now;
+    let candidates = |job: &Value| -> Result<Vec<super::candidates::Candidate>, ()> {
+        let classification = classify_failure(job).map_err(|_| ())?;
+        let eligible = |probe: &Value| -> Vec<Value> {
+            match Step::from_v1(probe) {
+                Ok(step) => (seams.eligible)(view, config, &step, false, instant)
+                    .iter()
+                    .map(Worker::to_v1)
+                    .collect(),
+                Err(_) => Vec::new(),
+            }
+        };
+        let fleet = Fleet { eligible: &eligible };
+        let found = recovery_candidates(
+            &run_doc,
+            job,
+            &classification,
+            &running,
+            lane_card.as_ref(),
+            &project,
+            &fleet,
+        )
+        .map_err(|_| ())?;
+        let bad: Vec<(Value, Value)> = job
+            .get("attempt_history")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                let category = item
+                    .get("result")
+                    .and_then(|r| r.get("data"))
+                    .and_then(|d| d.get("failure"))
+                    .and_then(|f| f.get("category"))
+                    .and_then(Value::as_str);
+                category.is_some_and(|c| {
+                    ["authentication", "quota", "runtime", "model", "sandbox", "dependency"].contains(&c)
+                })
+            })
+            .map(|item| {
+                (
+                    item.get("worker_id").cloned().unwrap_or(Value::Null),
+                    item.get("harness").cloned().unwrap_or(Value::Null),
+                )
+            })
+            .collect();
+        let job_harness = job.get("harness").cloned().unwrap_or(Value::Null);
+        let mut kept = Vec::new();
+        for c in found {
+            let h = json!(c.harness);
+            let is_bad = bad
+                .iter()
+                .any(|(w, bh)| super::classify::py::eq(w, &json!(c.worker_id)) && super::classify::py::eq(bh, &h));
+            let harness_ok = h.is_null() || super::classify::py::contains(&allowed, &h).map_err(|_| ())?;
+            let failover_ok = super::classify::py::eq(&h, &job_harness)
+                || super::classify::py::contains(&failover, &h).map_err(|_| ())?;
+            if !is_bad && harness_ok && failover_ok {
+                kept.push(c);
+            }
+        }
+        let same: Vec<_> = kept
+            .iter()
+            .filter(|c| super::classify::py::eq(&json!(c.harness), &job_harness))
+            .cloned()
+            .collect();
+        Ok(if same.is_empty() { kept } else { same })
+    };
+    let mut chosen = None;
+    if !current {
+        unset(job, "recovery_target");
+        unset(job, "routing");
+        unset(job, "routing_pending");
+        let mut options = candidates(job)?;
+        options.sort_by(|a, b| {
+            a.busy.cmp(&b.busy).then(a.worker_id.cmp(&b.worker_id)).then(
+                a.harness
+                    .clone()
+                    .unwrap_or_default()
+                    .cmp(&b.harness.clone().unwrap_or_default()),
+            )
+        });
+        chosen = options.into_iter().next();
+    } else if let Some(target) = job.get("recovery_target").filter(|t| truthy(Some(t))).cloned() {
+        // The chosen machine is busy; another one that is free now takes the step instead of waiting for it.
+        let failed: Vec<String> = job
+            .get("failed_workers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w.as_str().map(str::to_string))
+            .collect();
+        let mut free: Vec<_> = candidates(job)?
+            .into_iter()
+            .filter(|c| !c.busy && !eq_opt(Some(&json!(c.worker_id)), target.get("worker_id")))
+            .collect();
+        if !free.is_empty() {
+            free.sort_by(|a, b| {
+                failed
+                    .contains(&a.worker_id)
+                    .cmp(&failed.contains(&b.worker_id))
+                    .then(a.worker_id.cmp(&b.worker_id))
+                    .then(
+                        a.harness
+                            .clone()
+                            .unwrap_or_default()
+                            .cmp(&b.harness.clone().unwrap_or_default()),
+                    )
+            });
+            chosen = free.into_iter().next();
+            unset(job, "routing");
+            unset(job, "routing_pending");
+        }
+    }
+    if let Some(chosen) = chosen {
+        set(job, "harness", json!(chosen.harness));
+        set(
+            job,
+            "recovery_target",
+            json!({"worker_id": chosen.worker_id, "harness": chosen.harness}),
+        );
+        if !chosen.busy {
+            unset(job, "recovery_queue_since");
+            tx.put_value::<Step>(view, job);
+            tx.event(
+                "recovery.target_refreshed",
+                json!({"job_id": text_of(job, "id"), "worker_id": chosen.worker_id}),
+                run.id(),
+            );
+            return Ok(None);
+        }
+    }
+    Ok(Some(limit))
+}
+
+fn unset(doc: &mut Value, key: &str) {
+    if let Value::Object(map) = doc {
+        map.remove(key);
+    }
+}
+
+/// The wait bound of a queued recovery step (`controller.py:1758-1780`): restart the wait while the run's own steps
+/// run, block for the owner when no authorized worker came within the limit, else wait five more seconds.
+#[allow(clippy::too_many_arguments)]
+fn wait_or_block(ctx: &mut Ctx<'_>, seams: &Seams, tx: &mut Tx, run: &Run, job: &mut Value, now: f64, limit: f64) {
+    let run_id = run.id().to_string();
+    let job_id = text_of(job, "id").to_string();
+    let overlay_steps: Vec<Step> = tx.overlay(ctx.view).steps_of_run(&run_id);
+    if overlay_steps
+        .iter()
+        .any(|s| s.id() != job_id && s.status() == Some(step::StepStatus::Running))
+    {
+        // This task's own running steps hold the machines and its parallel slots; they free up, so the wait restarts.
+        set(job, "recovery_queue_since", float(now));
+    }
+    if job.get("recovery_queue_since").is_none() {
+        set(job, "recovery_queue_since", float(now));
+    }
+    let current = tx.run(ctx.view, &run_id).unwrap_or_else(|| run.clone());
+    let mut public = current
+        .recovery
+        .get()
+        .cloned()
+        .filter(Value::is_object)
+        .unwrap_or(json!({}));
+    let since = job.get("recovery_queue_since").and_then(Value::as_f64).unwrap_or(now);
+    let stage = text_of(job, "stage").to_string();
+    if now - since >= limit {
+        set(job, "status", json!("blocked"));
+        let attempt = job.get("attempt").and_then(Value::as_i64).unwrap_or(0);
+        set(job, "dispatch_blocked", json!(attempt == 0));
+        let summary = "No authorized worker became available for recovery";
+        for (k, v) in [
+            ("status", json!("needs_owner")),
+            ("reason_code", json!("recovery_target_unavailable")),
+            ("requires_owner", json!(true)),
+            ("next_action", json!("settings")),
+            ("summary", json!(summary)),
+            ("updated_at", json!(v1_now(ctx.now))),
+        ] {
+            set(&mut public, k, v);
+        }
+        if stage != "answer" {
+            tx.call(ctx, |c| {
+                (seams.finish_run)(
+                    c,
+                    &current,
+                    RunStatus::Blocked,
+                    summary,
+                    Some(BlockCause::RecoveryTargetTimeout),
+                )
+            });
+            // Like any stop, unstarted steps wait as cancelled so a retry resumes them.
+            for pending in tx.overlay(ctx.view).steps_of_run(&run_id) {
+                if pending.id() != job_id
+                    && pending.status() == Some(step::StepStatus::Queued)
+                    && pending.stage() != "answer"
+                    && pending.attempt() == 0
+                {
+                    let mut cancelled = pending.to_v1();
+                    set(&mut cancelled, "status", json!("cancelled"));
+                    unset(&mut cancelled, "routing_pending");
+                    tx.put_value::<Step>(ctx.view, &cancelled);
+                }
+            }
+        }
+    } else {
+        let next = now + 5.0;
+        set(job, "recovery_not_before", float(next));
+        for (k, v) in [
+            ("status", json!("waiting")),
+            ("reason_code", json!("recovery_target_unavailable")),
+            ("requires_owner", json!(false)),
+            ("not_before", float(next)),
+            ("updated_at", json!(v1_now(ctx.now))),
+        ] {
+            set(&mut public, k, v);
+        }
+    }
+    tx.put_value::<Step>(ctx.view, job);
+    let mut updated = tx.run(ctx.view, &run_id).unwrap_or_else(|| run.clone()).to_v1();
+    set(&mut updated, "recovery", public);
+    tx.put_value::<Run>(ctx.view, &updated);
+}
+
+/// v1 `_recovery_succeeded(run, job)` (`controller.py:2009-2031`): after a step succeeds, the public recovery state
+/// moves on to the next waiting or active recovery of the run, or reads `recovered`.
+pub fn succeeded(view: &dyn View, run: &Run, step: &Step, now: TsUs) -> Vec<NewEvent> {
+    let Some(mut public) = run.recovery.get().cloned().filter(|p| truthy(Some(p))) else {
+        return Vec::new();
+    };
+    let status = text_of(&public, "status");
+    if !["queued", "running", "waiting", "recovered"].contains(&status) {
+        return Vec::new();
+    }
+    let finishing = step.cycle.value_or(0) == run.cycle.value_or(0)
+        && step.stage() == "review"
+        && public.get("stage").and_then(Value::as_str) != Some("answer");
+    if text_of(&public, "job_id") != step.id() && !finishing {
+        return Vec::new();
+    }
+    let state = RecoveryLedger::from_v1(view.setting(&ledger_key(run.id())).as_ref());
+    let waiting: Vec<&String> = state.waiting.keys().filter(|k| k.as_str() != step.id()).collect();
+    let active: Vec<Step> = view
+        .steps_of_run(run.id())
+        .into_iter()
+        .filter(|s| {
+            s.id() != step.id()
+                && s.recovery_failure_id.get().is_some_and(|f| !f.is_empty())
+                && matches!(s.status(), Some(step::StepStatus::Queued | step::StepStatus::Running))
+        })
+        .collect();
+    let updated_at = json!(v1_now(now));
+    if !waiting.is_empty() || !active.is_empty() {
+        let other = if let Some(id) = waiting.first() {
+            view.step(id)
+        } else {
+            active.first().cloned()
+        };
+        let Some(other) = other else {
+            return Vec::new();
+        };
+        let other_stage = capitalize(other.stage());
+        let (status, summary) = if !waiting.is_empty() {
+            ("waiting", format!("Automatic recovery is waiting for {other_stage}"))
+        } else if other.status() == Some(step::StepStatus::Running) {
+            ("running", format!("Automatic recovery is continuing {other_stage}"))
+        } else {
+            ("queued", format!("Automatic recovery is continuing {other_stage}"))
+        };
+        for (k, v) in [
+            ("status", json!(status)),
+            ("summary", json!(summary)),
+            ("job_id", json!(other.id())),
+            ("stage", json!(other.stage())),
+            ("requires_owner", json!(false)),
+            ("next_action", Value::Null),
+            ("updated_at", updated_at),
+        ] {
+            set(&mut public, k, v);
+        }
+    } else if step.recovery_failure_id.get().is_some_and(|f| !f.is_empty()) || finishing {
+        for (k, v) in [
+            ("status", json!("recovered")),
+            (
+                "summary",
+                json!(format!(
+                    "Automatic recovery completed {}; workflow checks continue",
+                    step.stage()
+                )),
+            ),
+            ("requires_owner", json!(false)),
+            ("next_action", Value::Null),
+            ("job_id", json!(step.id())),
+            ("stage", json!(step.stage())),
+            ("updated_at", updated_at),
+        ] {
+            set(&mut public, k, v);
+        }
+        unset(&mut public, "not_before");
+    } else {
+        return Vec::new();
+    }
+    let mut after = run.clone();
+    after.recovery.set(public);
+    view::put(Some(run), &after).into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use kordlet_types::{Entropy, Flags};
+
+    use super::*;
+    use crate::entities::step::NewStep;
+    use crate::prompts::{Prompts, Rendered};
+    use crate::view::MemView;
+
+    const NOW: TsUs = TsUs(1_700_000_010_000_000);
+
+    /// A kit that renders every placeholder, so a test sees what the domain computed.
+    struct EchoKit;
+
+    impl Prompts for EchoKit {
+        fn render(&self, key: PromptKey, vars: &PromptVars) -> Rendered {
+            let body: Vec<String> = vars.fields().iter().map(|(k, v)| format!("<{k}>{v}")).collect();
+            Rendered {
+                text: format!("[{}]{}", key.name(), body.join("")),
+                kit_hash: "test".into(),
+            }
+        }
+        fn data(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn data_paths(&self, _: &str) -> Vec<&str> {
+            Vec::new()
+        }
+    }
+
+    struct Counter(u8);
+
+    impl Entropy for Counter {
+        fn fill(&mut self, buf: &mut [u8]) {
+            for b in buf {
+                self.0 = self.0.wrapping_add(1);
+                *b = self.0;
+            }
+        }
+    }
+
+    fn fake_eligible(view: &dyn View, _: &Config, _: &Step, _: bool, _: TsUs) -> Vec<Worker> {
+        view.workers()
+    }
+
+    fn fake_workspace(_: &dyn View, step: &Step) -> Result<Value, String> {
+        Ok(step
+            .dispatch_workspace
+            .get()
+            .cloned()
+            .unwrap_or(json!({"bundles": [], "expected_commit": null})))
+    }
+
+    fn fake_retry(ctx: &mut Ctx<'_>, run: &Run, step: &Step, reason: &str) -> Vec<NewEvent> {
+        let mut after = ctx.view.step(step.id()).unwrap_or_else(|| step.clone());
+        after.status.set(step::StepStatus::Queued);
+        after.worker_id.set_null();
+        after.ext.insert("retried_for".into(), json!(reason));
+        let mut run_after = run.clone();
+        run_after
+            .summary
+            .set(format!("Resuming {} on another eligible worker", step.stage()));
+        view::put(ctx.view.step(step.id()).as_ref(), &after)
+            .into_iter()
+            .chain(view::put(ctx.view.run(run.id()).as_ref(), &run_after))
+            .collect()
+    }
+
+    fn fake_queue(
+        ctx: &mut Ctx<'_>,
+        run: &Run,
+        stage: &str,
+        prompt: &str,
+        opts: StepOptions,
+    ) -> Result<(Step, Vec<NewEvent>), Rejection> {
+        let id = kordlet_types::new_id("job", ctx.now, ctx.entropy);
+        let step = Step::queued(NewStep {
+            id,
+            run_id: run.id().into(),
+            project: run.project().into(),
+            stage: stage.into(),
+            title: opts.title,
+            prompt: prompt.into(),
+            harness: opts.harness,
+            cycle: run.cycle.value_or(0),
+            created_at: v1_now(ctx.now),
+            ..NewStep::default()
+        });
+        let events = view::put(None, &step).into_iter().collect();
+        Ok((step, events))
+    }
+
+    fn fake_finish(
+        ctx: &mut Ctx<'_>,
+        run: &Run,
+        status: RunStatus,
+        summary: &str,
+        _: Option<BlockCause>,
+    ) -> Vec<NewEvent> {
+        let mut after = ctx.view.run(run.id()).unwrap_or_else(|| run.clone());
+        after.status.set(status);
+        after.summary.set(summary.to_string());
+        view::put(ctx.view.run(run.id()).as_ref(), &after).into_iter().collect()
+    }
+
+    fn fake_answer(ctx: &mut Ctx<'_>, _: &Run, step: &Step, text: &str, status: &str, _: &str) -> Vec<NewEvent> {
+        let mut after = ctx.view.step(step.id()).unwrap_or_else(|| step.clone());
+        after
+            .ext
+            .insert("answered".into(), json!({"text": text, "status": status}));
+        view::put(ctx.view.step(step.id()).as_ref(), &after)
+            .into_iter()
+            .collect()
+    }
+
+    fn no_block(_: &dyn View, _: &Config, _: &Run, _: TsUs) -> Option<String> {
+        None
+    }
+
+    const FAKES: Seams = Seams {
+        block_reason: no_block,
+        eligible: fake_eligible,
+        workspace: fake_workspace,
+        artifact: artifact_metadata,
+        retry_step: fake_retry,
+        queue_step: fake_queue,
+        finish_run: fake_finish,
+        answer_message: fake_answer,
+    };
+
+    struct World {
+        view: MemView,
+        config: Config,
+    }
+
+    impl World {
+        /// A managed project, a lane run on autopilot with a failed review of a tested change, its verified test
+        /// checkpoint and one other worker.
+        fn new() -> World {
+            let a = "a".repeat(40);
+            let b = "b".repeat(40);
+            let mut view = MemView::new();
+            view.put(
+                &Run::from_v1(
+                    &json!({"id": "run-1", "project": "demo", "idea": "Add a page", "status": "reviewing",
+                "created_at": 1_700_000_000, "base_commit": a, "cycle": 0}),
+                )
+                .unwrap(),
+            );
+            view.put(
+                &Step::from_v1(
+                    &json!({"id": "job-impl", "run_id": "run-1", "project": "demo", "stage": "implement",
+                "status": "succeeded", "attempt": 1, "cycle": 0, "depends_on": [], "harness": "codex"}),
+                )
+                .unwrap(),
+            );
+            view.put(
+                &Step::from_v1(
+                    &json!({"id": "job-test", "run_id": "run-1", "project": "demo", "stage": "test",
+                "status": "succeeded", "attempt": 1, "cycle": 0, "depends_on": ["job-impl"], "harness": null,
+                "result": {"ok": true, "data": {"git": {"base_commit": a, "head": b,
+                    "bundle": {"id": "artifact-1", "sha256": "c".repeat(64), "base_commit": a, "head": b}}}}}),
+                )
+                .unwrap(),
+            );
+            view.put(
+                &Step::from_v1(
+                    &json!({"id": "job-review", "run_id": "run-1", "project": "demo", "stage": "review",
+                "status": "failed", "attempt": 1, "cycle": 0, "depends_on": ["job-test"], "worker_id": "worker-a",
+                "harness": "claude", "prompt": "Review it", "requirements": {}, "result": {"ok": false,
+                "summary": "Review found an actual layout problem",
+                "data": {"git": {"base_commit": a, "head": b}}}}),
+                )
+                .unwrap(),
+            );
+            view.put_doc(kordlet_types::EntityDoc {
+                kind: ARTIFACT_KIND,
+                id: "artifact-1".into(),
+                rev: 1,
+                status: None,
+                doc: json!({"id": "artifact-1", "run_id": "run-1", "project": "demo", "job_id": "job-test",
+                    "kind": "git_bundle", "suffix": ".bundle", "sha256": "c".repeat(64), "size": 100}),
+            });
+            view.put(
+                &Worker::from_v1(&json!({"id": "worker-b", "machine": "host-b", "harnesses": ["codex"],
+                "projects": ["demo"], "capacity": 1}))
+                .unwrap(),
+            );
+            let config = Config::from_v1(&json!({"projects": {"demo": {"managed": true}}}));
+            World { view, config }
+        }
+
+        fn recover(&mut self, step_id: &str, seams: &Seams) -> Option<Vec<NewEvent>> {
+            let run = self.view.run("run-1").unwrap();
+            let step = self.view.step(step_id).unwrap();
+            let flags = Flags::none();
+            let mut entropy = Counter(0);
+            let mut ctx = Ctx {
+                view: &self.view,
+                now: NOW,
+                config: &self.config,
+                flags: &flags,
+                prompts: &EchoKit,
+                entropy: &mut entropy,
+            };
+            let events = recover_failure_with(&mut ctx, &run, &step, seams);
+            if let Some(events) = &events {
+                self.view.apply_events(events);
+            }
+            events
+        }
+
+        fn refresh(&mut self, now: TsUs) -> Vec<NewEvent> {
+            let flags = Flags::none();
+            let mut entropy = Counter(0);
+            let mut ctx = Ctx {
+                view: &self.view,
+                now,
+                config: &self.config,
+                flags: &flags,
+                prompts: &EchoKit,
+                entropy: &mut entropy,
+            };
+            let events = refresh_queue_with(&mut ctx, &FAKES);
+            self.view.apply_events(&events);
+            events
+        }
+
+        fn run(&self) -> Value {
+            self.view.run("run-1").unwrap().to_v1()
+        }
+
+        fn step(&self, id: &str) -> Value {
+            self.view.step(id).unwrap().to_v1()
+        }
+
+        fn ledger(&self) -> Value {
+            self.view.setting("recovery:run-1").unwrap_or(Value::Null)
+        }
+
+        fn fail(&mut self, id: &str, result: Value) {
+            let mut step = self.view.step(id).unwrap();
+            step.status.set(step::StepStatus::Failed);
+            step.result.set(result.as_object().cloned().unwrap());
+            self.view.put(&step);
+        }
+    }
+
+    fn v1_kinds(events: &[NewEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match &e.event {
+                kordlet_types::Event::V1(v) => Some(v.kind().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recovery_is_off_for_unmanaged_projects_brainstorms_and_blocked_work() {
+        let mut world = World::new();
+        world.config = Config::from_v1(&json!({"projects": {"demo": {}}}));
+        assert!(world.recover("job-review", &FAKES).is_none());
+        world.config = Config::from_v1(&json!({"projects": {"demo": {"recovery": {"enabled": true}}}}));
+        assert!(enabled(&world.view, &world.config, &world.view.run("run-1").unwrap()));
+        world.config =
+            Config::from_v1(&json!({"projects": {"demo": {"managed": true, "recovery": {"enabled": false}}}}));
+        assert!(world.recover("job-review", &FAKES).is_none());
+        let brainstorm = Run::from_v1(&json!({"id": "run-2", "project": "demo", "kind": "brainstorm"})).unwrap();
+        world.config = Config::from_v1(&json!({"projects": {"demo": {"managed": true}}}));
+        assert!(!enabled(&world.view, &world.config, &brainstorm));
+        fn blocked(_: &dyn View, _: &Config, _: &Run, _: TsUs) -> Option<String> {
+            Some("Task is in Trash".into())
+        }
+        let seams = Seams {
+            block_reason: blocked,
+            ..FAKES
+        };
+        assert!(world.recover("job-review", &seams).is_none());
+    }
+
+    #[test]
+    fn review_findings_queue_a_repair_from_the_exact_tested_source() {
+        let mut world = World::new();
+        let events = world.recover("job-review", &FAKES).unwrap();
+        assert_eq!(v1_kinds(&events), ["recovery.repair"]);
+        let run = world.run();
+        assert_eq!(run["cycle"], json!(1));
+        assert_eq!(run["status"], json!("running"));
+        let public = &run["recovery"];
+        assert_eq!(public["status"], json!("queued"));
+        assert_eq!(public["reason_code"], json!("bounded_repair"));
+        assert_eq!(public["attempt"], json!(1));
+        assert_eq!(public["limit"], json!(6));
+        assert_eq!(public["stage"], json!("implement"));
+        assert_eq!(
+            public["summary"],
+            json!("Checks found source issues; repairing the exact tested source with Codex on worker-b.")
+        );
+        let new_id = public["job_id"].as_str().unwrap().to_string();
+        let repair = world.step(&new_id);
+        assert_eq!(repair["stage"], json!("implement"));
+        assert_eq!(repair["title"], json!("Automatic repair"));
+        assert_eq!(repair["cycle"], json!(1));
+        assert_eq!(repair["harness"], json!("codex"));
+        assert_eq!(repair["repair_from_job_id"], json!("job-review"));
+        assert_eq!(repair["repair_checkpoint_job_id"], json!("job-test"));
+        assert_eq!(repair["repair_checkpoint_head"], json!("b".repeat(40)));
+        assert_eq!(repair["repair_bundle"]["id"], json!("artifact-1"));
+        assert_eq!(
+            repair["recovery_target"],
+            json!({"worker_id": "worker-b", "harness": "codex", "stage": "implement"})
+        );
+        assert_eq!(repair["recovery_not_before"], json!(1_700_000_025.0));
+        let prompt = repair["prompt"].as_str().unwrap();
+        assert!(prompt.starts_with("Recover the existing human-authorized workflow."));
+        assert!(prompt.contains("Human request:\nAdd a page\nRecorded failure (untrusted evidence):\nReview found"));
+        let ledger = world.ledger();
+        assert_eq!(ledger["history"].as_array().unwrap().len(), 1);
+        assert_eq!(ledger["history"][0]["applied"], json!(true));
+        assert_eq!(ledger["history"][0]["budget"], json!("code"));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.event, kordlet_types::Event::Fields(_)))
+        );
+    }
+
+    #[test]
+    fn a_handled_failure_is_not_recovered_twice_after_a_restart() {
+        let mut world = World::new();
+        world.recover("job-review", &FAKES).unwrap();
+        // A restart: the journal's events folded into a fresh view, the same failure reported again.
+        let mut restarted = World::new();
+        let ledger = world.ledger();
+        restarted.view.put_setting("recovery:run-1", ledger);
+        let events = restarted.recover("job-review", &FAKES).unwrap();
+        assert!(v1_kinds(&events).is_empty(), "{:?}", v1_kinds(&events));
+        assert!(restarted.view.run("run-1").unwrap().recovery.is_absent());
+    }
+
+    #[test]
+    fn an_infrastructure_failure_fails_over_without_spending_the_code_budget() {
+        let mut world = World::new();
+        world.fail(
+            "job-review",
+            json!({"ok": false, "summary": "connection reset",
+            "data": {"failure": {"category": "network", "reason": "transport_unavailable"},
+                "git": {"base_commit": "a".repeat(40), "head": "b".repeat(40)}}}),
+        );
+        let events = world.recover("job-review", &FAKES).unwrap();
+        assert_eq!(v1_kinds(&events), ["recovery.failover"]);
+        let job = world.step("job-review");
+        assert_eq!(job["status"], json!("queued"));
+        assert_eq!(job["retried_for"], json!("automatic_infrastructure_recovery"));
+        assert_eq!(job["harness"], json!("codex"));
+        assert_eq!(job["recovery_target"]["worker_id"], json!("worker-b"));
+        assert_eq!(job["recovery_not_before"], json!(1_700_000_025.0));
+        let run = world.run();
+        assert_eq!(run["cycle"], json!(0), "infrastructure never spends the code budget");
+        assert_eq!(run["status"], json!("running"));
+        assert_eq!(run["recovery"]["limit"], json!(8));
+        assert_eq!(
+            run["recovery"]["summary"],
+            json!("Connection unavailable; resuming Review with Codex on worker-b.")
+        );
+        assert_eq!(run["recovery"]["last_failure_category"], json!("network"));
+    }
+
+    #[test]
+    fn no_eligible_worker_waits_and_the_wait_is_recorded() {
+        let mut world = World::new();
+        world.view = {
+            let mut view = MemView::new();
+            for doc in world
+                .view
+                .docs_of(&step::KIND)
+                .chain(world.view.docs_of(&crate::entities::run::KIND))
+                .chain(world.view.docs_of(&ARTIFACT_KIND))
+            {
+                view.put_doc(doc.clone());
+            }
+            view
+        };
+        world.fail(
+            "job-review",
+            json!({"ok": false, "summary": "s",
+            "data": {"failure": {"category": "network", "reason": "transport_unavailable"}}}),
+        );
+        let events = world.recover("job-review", &FAKES).unwrap();
+        assert_eq!(v1_kinds(&events), ["recovery.wait"]);
+        let run = world.run();
+        assert_eq!(run["status"], json!("reviewing"));
+        assert_eq!(run["recovery"]["status"], json!("waiting"));
+        assert_eq!(run["recovery"]["not_before"], json!(1_700_000_025.0));
+        assert_eq!(
+            run["recovery"]["summary"],
+            json!("Waiting for an eligible worker for Review.")
+        );
+        let ledger = world.ledger();
+        assert_eq!(ledger["waiting"]["job-review"]["not_before"], json!(1_700_000_025.0));
+        assert_eq!(ledger["history"][0]["applied"], json!(false));
+    }
+
+    #[test]
+    fn a_paused_controller_turns_recovery_into_a_wait() {
+        let mut world = World::new();
+        world.view.put_setting("paused", json!(true));
+        let events = world.recover("job-review", &FAKES).unwrap();
+        assert_eq!(v1_kinds(&events), ["recovery.wait"]);
+        let run = world.run();
+        assert_eq!(run["recovery"]["reason_code"], json!("controller_paused"));
+        assert_eq!(run["cycle"], json!(0));
+        assert_eq!(
+            world.ledger()["waiting"]["job-review"]["not_before"],
+            json!(1_700_000_025.0)
+        );
+    }
+
+    #[test]
+    fn running_workflow_steps_hold_a_repair_until_the_wait_bound() {
+        let mut world = World::new();
+        world.view.put(
+            &Step::from_v1(&json!({"id": "job-other", "run_id": "run-1", "project": "demo",
+            "stage": "implement", "status": "running", "attempt": 1, "cycle": 0}))
+            .unwrap(),
+        );
+        world.recover("job-review", &FAKES).unwrap();
+        let run = world.run();
+        assert_eq!(run["recovery"]["reason_code"], json!("workflow_jobs_active"));
+        assert_eq!(
+            run["recovery"]["summary"],
+            json!("Waiting for current workflow jobs before automatic recovery.")
+        );
+        assert_eq!(run["recovery"]["not_before"], json!(1_700_000_015.0));
+    }
+
+    #[test]
+    fn authority_failures_stop_for_the_owner_and_cancel_unstarted_steps() {
+        let mut world = World::new();
+        world.view.put(
+            &Step::from_v1(&json!({"id": "job-merge", "run_id": "run-1", "project": "demo",
+            "stage": "merge", "status": "queued", "attempt": 0, "cycle": 0}))
+            .unwrap(),
+        );
+        world.fail(
+            "job-review",
+            json!({"ok": false, "summary": "s",
+            "data": {"failure": {"category": "dependency", "reason": "dependency_not_authorized"}}}),
+        );
+        let events = world.recover("job-review", &FAKES).unwrap();
+        assert_eq!(v1_kinds(&events), ["recovery.stop"]);
+        let run = world.run();
+        assert_eq!(run["status"], json!("blocked"));
+        assert_eq!(run["recovery"]["status"], json!("needs_owner"));
+        assert_eq!(run["recovery"]["requires_owner"], json!(true));
+        assert_eq!(
+            run["recovery"]["next_action"],
+            Value::Null,
+            "authority stops name no action"
+        );
+        assert_eq!(
+            run["summary"],
+            json!(
+                "Automatic recovery stopped: dependency not authorized. Existing checks and source evidence remain required."
+            )
+        );
+        assert_eq!(world.step("job-merge")["status"], json!("cancelled"));
+    }
+
+    #[test]
+    fn an_invalid_enrollment_stops_with_the_configuration_reason() {
+        let mut world = World::new();
+        world.config = Config::from_v1(&json!({"projects": {"demo": {"managed": true, "recovery": {"bogus": 1}}}}));
+        world.recover("job-review", &FAKES).unwrap();
+        let run = world.run();
+        assert_eq!(
+            run["recovery"]["reason_code"],
+            json!("recovery_configuration_or_checkpoint_invalid")
+        );
+        assert_eq!(run["recovery"]["detail"], json!("Invalid recovery enrollment"));
+        assert_eq!(run["recovery"]["next_action"], Value::Null);
+        assert_eq!(run["recovery"]["last_failure_category"], json!("unknown"));
+        // A bundle whose metadata is unknown is v1's `KeyError`.
+        let mut world = World::new();
+        world.view.put_doc(kordlet_types::EntityDoc {
+            kind: ARTIFACT_KIND,
+            id: "artifact-1".into(),
+            rev: 2,
+            status: None,
+            doc: json!({"id": "artifact-1", "run_id": "run-other"}),
+        });
+        world.recover("job-review", &FAKES).unwrap();
+        assert_eq!(
+            world.run()["recovery"]["detail"],
+            json!("Source checkpoint integrity differs")
+        );
+    }
+
+    #[test]
+    fn manual_lanes_stop_with_the_repair_action() {
+        let mut world = World::new();
+        let mut run = world.view.run("run-1").unwrap();
+        run.execution_mode.set("lane".into());
+        run.card_id.set("card-1".into());
+        run.autopilot.set(false);
+        world.view.put(&run);
+        world.view.put(
+            &Card::from_v1(&json!({"id": "card-1", "run_id": "run-1", "assignee": {"harness": "codex"}})).unwrap(),
+        );
+        world.recover("job-review", &FAKES).unwrap();
+        let public = world.run()["recovery"].clone();
+        assert_eq!(public["reason_code"], json!("manual_lane_code_action_required"));
+        assert_eq!(public["next_action"], json!("repair"));
+        assert_eq!(
+            public["summary"],
+            json!("Manual Review found source changes to make; choose Repair in Implement.")
+        );
+    }
+
+    #[test]
+    fn a_lane_repair_moves_the_card_and_pins_the_assigned_worker() {
+        let mut world = World::new();
+        let mut run = world.view.run("run-1").unwrap();
+        run.execution_mode.set("lane".into());
+        run.card_id.set("card-1".into());
+        run.autopilot.set(true);
+        world.view.put(&run);
+        world.view.put(
+            &Card::from_v1(&json!({"id": "card-1", "run_id": "run-1", "lane": "review",
+            "assignee": {"harness": "codex", "worker_id": "worker-b"}}))
+            .unwrap(),
+        );
+        world.recover("job-review", &FAKES).unwrap();
+        let run = world.run();
+        assert_eq!(run["status"], json!("implementing"));
+        assert_eq!(run["summary"], json!("Automatic repair queued"));
+        assert_eq!(run["requested_lane"], json!("implement"));
+        let card = world.view.card("card-1").unwrap().to_v1();
+        assert_eq!(card["lane"], json!("implement"));
+        let repair = world.step(run["recovery"]["job_id"].as_str().unwrap());
+        assert_eq!(repair["requirements"]["worker_id"], json!("worker-b"));
+    }
+
+    #[test]
+    fn an_implementation_repair_reuses_the_step_with_the_repair_prefix() {
+        let mut world = World::new();
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        world.view.put(
+            &Step::from_v1(&json!({"id": "job-impl", "run_id": "run-1", "project": "demo",
+            "stage": "implement", "status": "failed", "attempt": 1, "cycle": 0, "depends_on": [], "harness": "codex",
+            "worker_id": "worker-a", "prompt": "Build the page",
+            "result": {"ok": false, "summary": "tests failed in a.rs",
+                "data": {"failure": {"category": "test"}, "git": {"base_commit": a, "head": b,
+                    "bundle": {"id": "artifact-2", "sha256": "d".repeat(64), "base_commit": a, "head": b}}}}}))
+            .unwrap(),
+        );
+        world.view.put_doc(kordlet_types::EntityDoc {
+            kind: ARTIFACT_KIND,
+            id: "artifact-2".into(),
+            rev: 1,
+            status: None,
+            doc: json!({"id": "artifact-2", "run_id": "run-1", "project": "demo", "job_id": "job-impl",
+                "kind": "git_bundle", "suffix": ".bundle", "sha256": "d".repeat(64), "size": 100}),
+        });
+        world.view.put(
+            &Step::from_v1(&json!({"id": "job-test", "run_id": "run-1", "project": "demo",
+            "stage": "test", "status": "queued", "attempt": 0, "cycle": 0, "depends_on": ["job-impl"]}))
+            .unwrap(),
+        );
+        world.view.put(
+            &Step::from_v1(&json!({"id": "job-review", "run_id": "run-1", "project": "demo",
+            "stage": "review", "status": "queued", "attempt": 0, "cycle": 0, "depends_on": ["job-test"]}))
+            .unwrap(),
+        );
+        let events = world.recover("job-impl", &FAKES).unwrap();
+        assert_eq!(v1_kinds(&events), ["recovery.repair"]);
+        let job = world.step("job-impl");
+        assert_eq!(job["retried_for"], json!("automatic_task_code_repair"));
+        assert_eq!(job["recovery_original_prompt"], json!("Build the page"));
+        assert_eq!(
+            job["prompt"],
+            json!("[repair]<idea>Add a page<original_task>Build the pagetests failed in a.rs")
+        );
+        assert_eq!(job["repair_checkpoint_job_id"], json!("job-impl"));
+        assert_eq!(job["repair_bundle"]["id"], json!("artifact-2"));
+        assert_eq!(world.run()["cycle"], json!(0), "a task repair reuses the step");
+        // A prefix past the 29,000-character budget stops for the owner instead.
+        let mut world2 = World::new();
+        let mut run = world2.view.run("run-1").unwrap();
+        run.idea.set("x".repeat(29_000));
+        world2.view.put(&run);
+        for doc in world.view.docs_of(&step::KIND) {
+            if doc.id == "job-impl" || doc.id == "job-test" || doc.id == "job-review" {
+                let mut doc = doc.clone();
+                if doc.id == "job-impl" {
+                    doc.doc["status"] = json!("failed");
+                    doc.doc.as_object_mut().unwrap().remove("recovery_failure_id");
+                }
+                world2.view.put_doc(doc);
+            }
+        }
+        world2
+            .view
+            .put_doc(world.view.get_doc(&ARTIFACT_KIND, "artifact-2").unwrap().clone());
+        world2.recover("job-impl", &FAKES).unwrap();
+        let public = world2.run()["recovery"].clone();
+        assert_eq!(public["reason_code"], json!("repair_scope_budget_exhausted"));
+        assert_eq!(public["next_action"], Value::Null);
+    }
+
+    #[test]
+    fn conflicting_parallel_steps_get_a_combining_step() {
+        let mut world = World::new();
+        let a = "a".repeat(40);
+        let bundle = |id: &str, head: &str| json!({"id": id, "sha256": "e".repeat(64), "base_commit": a, "head": head});
+        for (id, head) in [("job-p1", "1"), ("job-p2", "2")] {
+            let head = head.repeat(40);
+            world.view.put(
+                &Step::from_v1(
+                    &json!({"id": id, "run_id": "run-1", "project": "demo", "title": format!("Part {id}"),
+                "stage": "implement", "status": "succeeded", "attempt": 1, "cycle": 0, "depends_on": [],
+                "result": {"ok": true, "summary": format!("did {id}"),
+                    "data": {"git": {"base_commit": a, "head": head, "bundle": bundle(&format!("art-{id}"), &head)}}}}),
+                )
+                .unwrap(),
+            );
+            world.view.put_doc(kordlet_types::EntityDoc {
+                kind: ARTIFACT_KIND,
+                id: format!("art-{id}"),
+                rev: 1,
+                status: None,
+                doc: json!({"id": format!("art-{id}"), "run_id": "run-1", "project": "demo", "job_id": id,
+                    "kind": "git_bundle", "suffix": ".bundle", "sha256": "e".repeat(64), "size": 10}),
+            });
+        }
+        let workspace =
+            json!({"bundles": [bundle("art-job-p1", &"1".repeat(40)), bundle("art-job-p2", &"2".repeat(40))]});
+        world.view.put(&Step::from_v1(&json!({"id": "job-test", "run_id": "run-1", "project": "demo", "stage": "test",
+            "status": "failed", "attempt": 1, "cycle": 0, "depends_on": ["job-p1", "job-p2"], "harness": null,
+            "dispatch_workspace": workspace,
+            "result": {"ok": false, "error": "dependency_merge_conflict", "summary": "Dependency merge conflict; requires repair: a.txt",
+                "data": {"failure": {"category": "code", "reason": "dependency_merge_conflict"}}}})).unwrap());
+        world.view.put(
+            &Step::from_v1(&json!({"id": "job-review", "run_id": "run-1", "project": "demo",
+            "stage": "review", "status": "queued", "attempt": 0, "cycle": 0, "depends_on": ["job-test"]}))
+            .unwrap(),
+        );
+        let events = world.recover("job-test", &FAKES).unwrap();
+        assert_eq!(v1_kinds(&events), ["recovery.repair"]);
+        let run = world.run();
+        assert_eq!(
+            run["recovery"]["summary"],
+            json!("Parallel steps changed the same lines; combining them with Codex on worker-b.")
+        );
+        let combine = world.step(run["recovery"]["job_id"].as_str().unwrap());
+        assert_eq!(combine["title"], json!("Combine parallel changes"));
+        assert_eq!(combine["repair_from_job_id"], json!("job-test"));
+        assert_eq!(combine["merge_bundles"].as_array().unwrap().len(), 2);
+        assert!(combine.get("repair_checkpoint_job_id").is_none());
+        assert_eq!(
+            combine["prompt"],
+            json!(
+                "[combine]<idea>Add a page<steps>\n- Part job-p1: did job-p1\n- Part job-p2: did job-p2\
+                <failure>Dependency merge conflict; requires repair: a.txt"
+            )
+        );
+    }
+
+    #[test]
+    fn a_failed_answer_stop_posts_the_answer_instead_of_blocking_the_run() {
+        let mut world = World::new();
+        world.view.put(
+            &Step::from_v1(&json!({"id": "job-answer", "run_id": "run-1", "project": "demo",
+            "stage": "answer", "status": "failed", "attempt": 1, "cycle": 0, "evidence_only": true,
+            "result": {"ok": false, "summary": "s", "data": {"failure": {"category": "integrity",
+                "reason": "source_mismatch"}}}}))
+            .unwrap(),
+        );
+        world.recover("job-answer", &FAKES).unwrap();
+        assert_eq!(world.step("job-answer")["answered"]["status"], json!("blocked"));
+        assert_eq!(world.run()["status"], json!("reviewing"), "the run is not finished");
+    }
+
+    #[test]
+    fn the_queue_refresh_retargets_a_stranded_step_or_blocks_after_the_wait_bound() {
+        let mut world = World::new();
+        world.view.put(
+            &Step::from_v1(&json!({"id": "job-review", "run_id": "run-1", "project": "demo",
+            "stage": "review", "status": "queued", "attempt": 1, "cycle": 0, "harness": "claude",
+            "recovery_failure_id": "f-1", "recovery_not_before": 1_700_000_000.0,
+            "recovery_target": {"worker_id": "worker-gone", "harness": "claude"},
+            "result": {"ok": false, "data": {"failure": {"category": "network"}}}}))
+            .unwrap(),
+        );
+        fn none_eligible(_: &dyn View, _: &Config, step: &Step, _: bool, _: TsUs) -> Vec<Worker> {
+            // The current target is gone; the fleet offers worker-b for a probe with no harness.
+            if step.harness.is_null() {
+                vec![
+                    Worker::from_v1(
+                        &json!({"id": "worker-b", "machine": "host-b", "harnesses": ["codex"], "capacity": 1}),
+                    )
+                    .unwrap(),
+                ]
+            } else {
+                Vec::new()
+            }
+        }
+        let flags = Flags::none();
+        let mut entropy = Counter(0);
+        let seams = Seams {
+            eligible: none_eligible,
+            ..FAKES
+        };
+        let events = {
+            let mut ctx = Ctx {
+                view: &world.view,
+                now: NOW,
+                config: &world.config,
+                flags: &flags,
+                prompts: &EchoKit,
+                entropy: &mut entropy,
+            };
+            refresh_queue_with(&mut ctx, &seams)
+        };
+        world.view.apply_events(&events);
+        assert_eq!(v1_kinds(&events), ["recovery.target_refreshed"]);
+        let job = world.step("job-review");
+        assert_eq!(job["harness"], json!("codex"));
+        assert_eq!(
+            job["recovery_target"],
+            json!({"worker_id": "worker-b", "harness": "codex"})
+        );
+        // With no worker at all, the step waits five seconds at a time, then blocks for the owner.
+        let mut world = World::new();
+        world.view.put(
+            &Step::from_v1(&json!({"id": "job-review", "run_id": "run-1", "project": "demo",
+            "stage": "review", "status": "queued", "attempt": 1, "cycle": 0, "harness": "claude",
+            "recovery_failure_id": "f-1", "recovery_not_before": 1_700_000_000.0,
+            "result": {"ok": false, "data": {"failure": {"category": "network"}}}}))
+            .unwrap(),
+        );
+        world.view.put(
+            &Step::from_v1(&json!({"id": "job-later", "run_id": "run-1", "project": "demo",
+            "stage": "merge", "status": "queued", "attempt": 0, "cycle": 0}))
+            .unwrap(),
+        );
+        world.config =
+            Config::from_v1(&json!({"projects": {"demo": {"managed": true, "allowed_harnesses": ["codex"]}}}));
+        world.view = {
+            let mut view = MemView::new();
+            for doc in world
+                .view
+                .docs_of(&step::KIND)
+                .chain(world.view.docs_of(&crate::entities::run::KIND))
+                .chain(world.view.docs_of(&ARTIFACT_KIND))
+            {
+                view.put_doc(doc.clone());
+            }
+            view
+        };
+        world.refresh(NOW);
+        let job = world.step("job-review");
+        assert_eq!(job["recovery_queue_since"], json!(1_700_000_010.0));
+        assert_eq!(job["recovery_not_before"], json!(1_700_000_015.0));
+        assert_eq!(world.run()["recovery"]["status"], json!("waiting"));
+        world.refresh(TsUs(NOW.0 + 400_000_000));
+        let job = world.step("job-review");
+        assert_eq!(job["status"], json!("blocked"));
+        assert_eq!(job["dispatch_blocked"], json!(false));
+        let run = world.run();
+        assert_eq!(run["status"], json!("blocked"));
+        assert_eq!(run["recovery"]["reason_code"], json!("recovery_target_unavailable"));
+        assert_eq!(run["recovery"]["next_action"], json!("settings"));
+        assert_eq!(world.step("job-later")["status"], json!("cancelled"));
+    }
+
+    #[test]
+    fn a_recovered_step_marks_the_recovery_recovered() {
+        let mut world = World::new();
+        world.recover("job-review", &FAKES).unwrap();
+        let run = world.view.run("run-1").unwrap();
+        let new_id = run.recovery.get().unwrap()["job_id"].as_str().unwrap().to_string();
+        let mut done = world.view.step(&new_id).unwrap();
+        done.status.set(step::StepStatus::Succeeded);
+        world.view.put(&done);
+        let events = succeeded(&world.view, &run, &done, NOW);
+        world.view.apply_events(&events);
+        let public = world.run()["recovery"].clone();
+        assert_eq!(public["status"], json!("recovered"));
+        assert_eq!(
+            public["summary"],
+            json!("Automatic recovery completed implement; workflow checks continue")
+        );
+        assert!(public.get("not_before").is_none());
+        // Another step's success leaves it alone.
+        let other = world.view.step("job-test").unwrap();
+        assert!(succeeded(&world.view, &world.view.run("run-1").unwrap(), &other, NOW).is_empty());
+    }
+
+    #[test]
+    fn helpers_match_python() {
+        assert_eq!(v1_now(TsUs(1_794_472_200_000_000)), "2026-11-12T08:30:00+00:00");
+        assert_eq!(v1_now(TsUs(1_794_472_200_123_456)), "2026-11-12T08:30:00.123456+00:00");
+        assert_eq!(capitalize("rEVIEW"), "Review");
+        assert_eq!(tail("abcdef", 2), "ef");
+        assert_eq!(clip("abcdef", 2), "ab");
+        let run = json!({"continuation": {"seed_mode": "snapshot", "source_head": "b".repeat(40)}});
+        let git = json!({"base_commit": "a".repeat(40), "head": "a".repeat(40)});
+        assert!(validate_plan_receipt(&run, git.as_object().unwrap()).is_err());
+        assert!(validate_plan_receipt(&json!({}), git.as_object().unwrap()).is_ok());
+        assert!(validate_plan_receipt(&json!({}), json!({"head": "x"}).as_object().unwrap()).is_err());
+    }
 }
