@@ -1,0 +1,1 @@
+//! Receipt. Not built yet.

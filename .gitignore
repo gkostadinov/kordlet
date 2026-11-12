@@ -3,6 +3,8 @@ __pycache__/
 .venv/
 *.egg-info/
 build/
+# The platform targets of the Rust workspace live in packaging/build.
+!/packaging/build/
 dist/
 .env*
 *.key
@@ -35,3 +37,4 @@ secrets/
 /runtime/
 /config/
 *.db
+/target

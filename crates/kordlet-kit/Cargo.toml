@@ -1,0 +1,28 @@
+[package]
+name = "kordlet-kit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Kit format, layers, deterministic overlay, validators, hash, render and the narrow-only policy check."
+
+[lints]
+workspace = true
+
+[dependencies]
+kordlet-types = { workspace = true }
+kordlet-domain = { workspace = true }
+kordlet-journal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+kordlet-testkit = { workspace = true }
+tempfile = { workspace = true }
+proptest = { workspace = true }
+insta = { workspace = true }

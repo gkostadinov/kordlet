@@ -1,0 +1,53 @@
+# Dependency policy, checked by `cargo deny --locked check` (part of `cargo xtask ci`).
+
+[graph]
+# The five release targets plus the Windows MSVC development host.
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-pc-windows-gnu",
+    "x86_64-pc-windows-msvc",
+]
+
+[advisories]
+version = 2
+yanked = "deny"
+# No exceptions. In particular the `rsa` crate is not a dependency (see [bans]), so RUSTSEC-2023-0071 never applies:
+# RS256 passkey signatures are verified through `ring::signature`.
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace members depend on each other by path.
+allow-wildcard-paths = true
+deny = [
+    { crate = "openssl-sys", reason = "no OpenSSL anywhere: it breaks the zig cross builds" },
+    { crate = "openssl", reason = "no OpenSSL anywhere: it breaks the zig cross builds" },
+    { crate = "aws-lc-sys", reason = "the aws-lc provider breaks the zig cross builds; rustls uses ring" },
+    { crate = "aws-lc-rs", reason = "the aws-lc provider breaks the zig cross builds; rustls uses ring" },
+    { crate = "rsa", reason = "RS256 is verified through ring::signature; the crate has an open advisory" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
