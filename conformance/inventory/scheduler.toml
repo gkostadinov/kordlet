@@ -90,3 +90,7 @@ dropped = "A controller that refuses to start on an invalid endpoint cannot be e
 [[test]]
 test = "tests/test_routing.py::test_rounding_tolerance_is_allowed_but_invalid_totals_are_not"
 dropped = "The fake router always answers a distribution that sums to one. Needs a bad-distribution answer kind in the fake router."
+
+[[test]]
+test = "tests/test_routing.py::test_uncertainty_escalates_with_deterministic_fallback"
+scenarios = ["a-low-confidence-or-late-router-answer-leaves-the-choice-to-the-deterministic-rule"]
