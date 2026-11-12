@@ -1,4 +1,156 @@
-//! Stops. Not built yet.
+//! `GET /api/v2/stops`: one typed cause for every blocked run (`ARCHITECTURE.md` 4.10, 11.2).
+//!
+//! In v1 a run stops as `blocked` at thirteen different places and the owner reads a free-text summary to learn why.
+//! Here each blocked run is classified: the step that stopped it is found, its result is read through the v1
+//! classifier the binary passes in (`AppState::v1_classify`, because this crate cannot depend on the compatibility
+//! crate), and the answer carries the failure code (class, code, parameters, phase, fingerprint) beside v1's plain
+//! words for it (`attention::cause`). A run whose result says nothing is `internal.unclassified`, counted rather than
+//! hidden, so the share of unclassified stops stays a number the owner can watch.
+//!
+//! The route answers 503 when no classifier was passed in.
+
+use axum::Router;
+use axum::extract::State;
+use axum::response::Response;
+use axum::routing::get;
+use http::StatusCode;
+use kordlet_domain::{View, attention};
+use kordlet_types::{FailureCode, GateResult, IndexArg, TsUs, rfc3339};
+use serde_json::{Map, Value, json};
+
+use super::ask::{card_of, headline, require_owner, text, when};
+use crate::auth::identity::Identity;
+use crate::errors::{ApiError, json_reply};
+use crate::state::{AppState, V1Classify};
+
+/// The statuses of a step that stopped a run, most telling first.
+const STOPPED: [&str; 3] = ["blocked", "failed", "lost"];
+
+/// The step that stopped a run: the last step, in table order, that is blocked, failed or lost and belongs to the
+/// run's current cycle when any does; else the last step that neither succeeded nor was cancelled.
+fn blocking_step(steps: &[Value], run: &Value) -> Option<Value> {
+    let cycle = run.get("cycle").and_then(Value::as_i64);
+    let live: Vec<&Value> = steps.iter().filter(|s| text(s, "stage") != "answer").collect();
+    let stopped = |s: &&Value| STOPPED.contains(&text(s, "status"));
+    let same_cycle = |s: &&Value| s.get("cycle").and_then(Value::as_i64) == cycle;
+    live.iter()
+        .rev()
+        .find(|s| stopped(s) && same_cycle(s))
+        .or_else(|| live.iter().rev().find(|s| stopped(s)))
+        .or_else(|| {
+            live.iter()
+                .rev()
+                .find(|s| !matches!(text(s, "status"), "succeeded" | "cancelled"))
+        })
+        .map(|s| (*s).clone())
+}
+
+/// What the classifier said about one run.
+struct Cause {
+    failure: Option<FailureCode>,
+    gate: Option<GateResult>,
+    classified: bool,
+}
+
+fn classify_run(classify: V1Classify, run: &Value, step: Option<&Value>) -> Cause {
+    let stage = step.map_or("", |s| text(s, "stage"));
+    let result = step
+        .and_then(|s| s.get("result"))
+        .filter(|r| r.as_object().is_some_and(|m| !m.is_empty()))
+        .cloned()
+        .unwrap_or_else(|| json!({"ok": false, "summary": text(run, "summary")}));
+    let (failure, gate) = classify(&result, stage);
+    match (failure, gate) {
+        (Some(failure), gate) => {
+            let classified =
+                !(failure.class == kordlet_types::FailureClass::Internal && failure.code == "unclassified");
+            Cause {
+                failure: Some(failure),
+                gate,
+                classified,
+            }
+        }
+        (None, Some(gate)) => Cause {
+            failure: None,
+            gate: Some(gate),
+            classified: true,
+        },
+        (None, None) => Cause {
+            failure: Some(FailureCode::unclassified()),
+            gate: None,
+            classified: false,
+        },
+    }
+}
+
+fn gate_name(gate: GateResult) -> &'static str {
+    match gate {
+        GateResult::Pass => "pass",
+        GateResult::Findings => "findings",
+        GateResult::Error => "error",
+    }
+}
+
+/// Every blocked run with its typed cause, newest first. Pure: the same documents give the same answer.
+pub fn build(view: &dyn View, classify: V1Classify, now: TsUs) -> Value {
+    let mut stops: Vec<(Option<TsUs>, Value)> = Vec::new();
+    for doc in view.query("run_status", &[IndexArg::from("blocked")]) {
+        let run = doc.doc;
+        let steps: Vec<Value> = view.steps_of_run(text(&run, "id")).iter().map(|s| s.to_v1()).collect();
+        let step = blocking_step(&steps, &run);
+        let cause = classify_run(classify, &run, step.as_ref());
+        let typed_step = step.as_ref().and_then(|s| view.step(text(s, "id")));
+        let words = attention::cause(typed_step.as_ref());
+        let card = card_of(view, &run);
+        let since = when(&run, "updated_at");
+        let summary: String = text(&run, "summary").chars().take(400).collect();
+        let failure = cause
+            .failure
+            .as_ref()
+            .and_then(|f| serde_json::to_value(f).ok())
+            .unwrap_or(Value::Null);
+        stops.push((
+            since,
+            json!({
+                "run_id": text(&run, "id"), "card_id": text(&run, "card_id"), "project": text(&run, "project"),
+                "task": headline(&run, card.as_ref(), 120), "status": "blocked",
+                "since": since.map(rfc3339), "blocked_for_s": since.map(|t| (now.since(t) / TsUs::SECOND).max(0)),
+                "stage": step.as_ref().map_or("", |s| text(s, "stage")),
+                "job_id": step.as_ref().map_or("", |s| text(s, "id")),
+                "attempt": step.as_ref().and_then(|s| s.get("attempt").cloned()).unwrap_or(Value::Null),
+                "cause": failure, "gate": cause.gate.map(gate_name), "classified": cause.classified,
+                "kind": words.kind, "headline": words.title, "because": words.text, "summary": summary,
+            }),
+        ));
+    }
+    stops.sort_by_key(|(since, _)| std::cmp::Reverse(*since));
+    let stops: Vec<Value> = stops.into_iter().map(|(_, v)| v).collect();
+    let unclassified = stops.iter().filter(|s| s["classified"] == Value::Bool(false)).count();
+    let mut by_class: Map<String, Value> = Map::new();
+    for stop in &stops {
+        let class = stop["cause"]["class"].as_str().unwrap_or("gate").to_string();
+        let n = by_class.get(&class).and_then(Value::as_i64).unwrap_or(0);
+        by_class.insert(class, json!(n + 1));
+    }
+    json!({"generated_at": rfc3339(now), "count": stops.len(), "classified": stops.len() - unclassified,
+        "unclassified": unclassified, "by_class": Value::Object(by_class), "stops": stops, "source": "v1_state"})
+}
+
+async fn get_stops(State(state): State<AppState>, caller: Identity) -> Result<Response, ApiError> {
+    require_owner(&caller)?;
+    let Some(classify) = state.v1_classify else {
+        return Ok(json_reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({"error": "No v1 result classifier is attached to this controller"}),
+        ));
+    };
+    let now = state.auth.now();
+    let live = state.controller.live();
+    let body = tokio::task::spawn_blocking(move || build(&*live, classify, now))
+        .await
+        .map_err(|_| ApiError::Internal)?;
+    Ok(json_reply(StatusCode::OK, &body))
+}
 
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
@@ -11,6 +163,146 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 }
 
 /// Registration point: the routes this module serves.
-pub fn routes() -> axum::Router<crate::state::AppState> {
-    axum::Router::new()
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/api/v2/stops", get(get_stops))
+}
+
+#[cfg(test)]
+mod tests {
+    use kordlet_domain::entities::run::Run;
+    use kordlet_domain::entities::step::Step;
+    use kordlet_domain::view::MemView;
+    use kordlet_types::FailureClass;
+
+    use super::*;
+
+    /// A stand-in for the v1 classifier: the result's `error` names the code.
+    fn classify(result: &Value, stage: &str) -> (Option<FailureCode>, Option<GateResult>) {
+        let error = result.get("error").and_then(Value::as_str).unwrap_or_default();
+        match error {
+            "" if result.get("approved") == Some(&Value::Bool(false)) => (None, Some(GateResult::Findings)),
+            "" => (None, None),
+            "window_exhausted" => (
+                FailureCode::new(FailureClass::Quota, "window_exhausted")
+                    .ok()
+                    .map(|f| f.with_phase(stage)),
+                None,
+            ),
+            _ => (Some(FailureCode::unclassified()), None),
+        }
+    }
+
+    fn history() -> MemView {
+        let mut v = MemView::new();
+        let now = TsUs(1_800_000_000 * TsUs::SECOND);
+        let ago = |s: i64| rfc3339(TsUs(now.0 - s * TsUs::SECOND));
+        for (id, status, updated) in [
+            ("run-1", "blocked", 600),
+            ("run-2", "blocked", 60),
+            ("run-3", "blocked", 7200),
+            ("run-4", "implementing", 5),
+        ] {
+            v.put(
+                &Run::from_v1(
+                    &json!({"id": id, "project": "demo", "idea": format!("Task {id}"), "status": status,
+                "summary": "Stopped", "cycle": 0, "updated_at": ago(updated)}),
+                )
+                .unwrap(),
+            );
+        }
+        let step = |value: Value| Step::from_v1(&value).unwrap();
+        v.put(&step(
+            json!({"id": "a1", "run_id": "run-1", "stage": "plan", "status": "succeeded", "cycle": 0,
+            "result": {"ok": true}}),
+        ));
+        v.put(&step(
+            json!({"id": "a2", "run_id": "run-1", "stage": "implement", "status": "blocked", "cycle": 0,
+            "attempt": 2, "result": {"ok": false, "error": "window_exhausted", "summary": "You hit your limit"}}),
+        ));
+        v.put(&step(
+            json!({"id": "b1", "run_id": "run-2", "stage": "review", "status": "failed", "cycle": 0,
+            "result": {"ok": false, "approved": false, "summary": "Handle the empty list"}}),
+        ));
+        // run-3 has no step at all; run-4 is not blocked.
+        v.put(&step(
+            json!({"id": "d1", "run_id": "run-4", "stage": "implement", "status": "running", "cycle": 0}),
+        ));
+        v
+    }
+
+    #[test]
+    fn every_blocked_run_gets_a_typed_cause() {
+        let now = TsUs(1_800_000_000 * TsUs::SECOND);
+        let answer = build(&history(), classify, now);
+        assert_eq!(answer["count"], 3);
+        let stops = answer["stops"].as_array().unwrap();
+        // Newest first.
+        let ids: Vec<&str> = stops.iter().map(|s| text(s, "run_id")).collect();
+        assert_eq!(ids, ["run-2", "run-1", "run-3"]);
+        for stop in stops {
+            assert!(
+                stop["cause"].is_object() || stop["gate"].is_string(),
+                "run {} has no typed cause",
+                stop["run_id"]
+            );
+        }
+        let run1 = &stops[1];
+        assert_eq!(run1["cause"]["class"], "quota");
+        assert_eq!(run1["cause"]["code"], "window_exhausted");
+        assert_eq!(run1["job_id"], "a2");
+        assert_eq!(run1["stage"], "implement");
+        assert_eq!(run1["classified"], true);
+        assert_eq!(run1["blocked_for_s"], 600);
+        assert!(!text(run1, "because").is_empty());
+    }
+
+    #[test]
+    fn a_rejected_review_is_a_gate_not_a_failure() {
+        let now = TsUs(1_800_000_000 * TsUs::SECOND);
+        let answer = build(&history(), classify, now);
+        let run2 = &answer["stops"][0];
+        assert_eq!(run2["gate"], "findings");
+        assert!(run2["cause"].is_null());
+        assert_eq!(run2["classified"], true);
+    }
+
+    #[test]
+    fn a_run_with_nothing_to_read_is_counted_as_unclassified() {
+        let now = TsUs(1_800_000_000 * TsUs::SECOND);
+        let answer = build(&history(), classify, now);
+        let run3 = &answer["stops"][2];
+        assert_eq!(run3["cause"]["class"], "internal");
+        assert_eq!(run3["cause"]["code"], "unclassified");
+        assert_eq!(run3["classified"], false);
+        assert_eq!(run3["stage"], "");
+        assert_eq!(answer["unclassified"], 1);
+        assert_eq!(answer["classified"], 2);
+        assert_eq!(answer["by_class"]["quota"], 1);
+        assert_eq!(answer["by_class"]["internal"], 1);
+        assert_eq!(answer["by_class"]["gate"], 1);
+    }
+
+    #[test]
+    fn no_blocked_runs_is_an_empty_list() {
+        let answer = build(&MemView::new(), classify, TsUs(0));
+        assert_eq!(answer["count"], 0);
+        assert_eq!(answer["stops"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn the_blocking_step_is_the_last_stopped_one_of_the_current_cycle() {
+        let steps = vec![
+            json!({"id": "a", "stage": "implement", "status": "failed", "cycle": 0}),
+            json!({"id": "b", "stage": "implement", "status": "failed", "cycle": 1}),
+            json!({"id": "c", "stage": "test", "status": "succeeded", "cycle": 1}),
+            json!({"id": "d", "stage": "answer", "status": "blocked", "cycle": 1}),
+        ];
+        let run = json!({"cycle": 1});
+        assert_eq!(blocking_step(&steps, &run).unwrap()["id"], "b");
+        // With no step of the cycle, an older stopped step still explains the run.
+        assert_eq!(blocking_step(&steps, &json!({"cycle": 5})).unwrap()["id"], "b");
+        assert!(blocking_step(&[], &run).is_none());
+        let only_ok = vec![json!({"id": "x", "stage": "plan", "status": "succeeded"})];
+        assert!(blocking_step(&only_ok, &run).is_none());
+    }
 }
