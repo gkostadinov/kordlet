@@ -1,11 +1,784 @@
-//! Harness fallback and rehoming. Not built yet: P1-05 fills the body.
+//! Harness fallback and rehoming: when a queued step's harness changes, and when it never does.
+//!
+//! - [`fallback_unavailable_harness`], v1 `_fallback_unavailable_harness` (`controller.py:551-589`): under the
+//!   claim, a queued step whose requested harness no matching worker offers at all moves to a failover harness one
+//!   does offer. Busy is not absent: capacity is not counted.
+//! - [`take_free_harness`], v1 `_take_free_harness` (`controller.py:1006-1024`): under the claim, an `Auto`
+//!   implementation step whose planned harness has no free machine goes to the caller's other allowed harness.
+//! - [`rehome_unserved`], v1 `_rehome_unserved_harness` (`controller.py:1026-1059`): every tick, a queued step whose
+//!   harness no online worker offers for 600 s moves to an offered failover harness.
+//!
+//! The owner's provider rule (`ARCHITECTURE.md` 4.3) holds in all three: a harness the owner chose on a card
+//! ([`owner_chose_harness`]) is never switched. v1 checks it in the claim paths only; `rehome_unserved` checks it
+//! too, so a pinned step waits for its harness instead of moving after ten minutes.
 
-use kordlet_types::NewEvent;
+use kordlet_types::{NewEvent, TsUs, rfc3339};
+use serde_json::{Map, Value, json};
 
+use crate::config::{Config, effective_projects};
 use crate::engine::Ctx;
+use crate::entities::run::{Run, V1Entity, is_terminal_text, truthy};
+use crate::entities::step::Step;
+use crate::entities::worker::Worker;
+use crate::sched::eligible::py::{field, is_false, is_true, map_of, py_str, strs};
+use crate::sched::eligible::{eligible_docs, is_identifier, last_seen};
+use crate::view::{View, put, v1_event};
 
-/// v1 `_rehome_unserved_harness` (`controller.py:1026-1059`, 600 s), run by every tick.
+/// v1's `_rehome_unserved_harness(wait_s=600)`: how long no online worker may offer a step's harness before it moves.
+pub const REHOME_WAIT_S: f64 = 600.0;
+/// The harnesses v1's fallback may move a step between (`controller.py:563, 579`).
+pub const FALLBACK_HARNESSES: [&str; 2] = ["codex", "claude"];
+/// v1's default `allowed_harnesses`.
+pub const DEFAULT_ALLOWED_HARNESSES: [&str; 2] = ["codex", "claude"];
+/// The reason `_fallback_unavailable_harness` records.
+pub const UNAVAILABLE_REASON: &str = "requested_harness_unavailable_on_matching_fleet";
+
+/// A harness change made under the claim: the step as v1 holds it in memory afterwards, and the events v1 writes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HarnessChange {
+    pub step: Step,
+    pub events: Vec<NewEvent>,
+}
+
+/// v1's `store.now()`: `datetime.now(timezone.utc).isoformat()`, which leaves out a zero fraction.
+pub fn v1_now(now: TsUs) -> String {
+    let text = rfc3339(now);
+    let text = text.strip_suffix('Z').unwrap_or(&text);
+    let text = text.strip_suffix(".000000").unwrap_or(text);
+    format!("{text}+00:00")
+}
+
+fn seconds(now: TsUs) -> f64 {
+    now.0 as f64 / 1e6
+}
+
+fn allowed_of(project: &Value) -> Value {
+    project
+        .get("allowed_harnesses")
+        .cloned()
+        .unwrap_or_else(|| json!(DEFAULT_ALLOWED_HARNESSES))
+}
+
+fn has(list: &Value, item: &str) -> bool {
+    strs(list).contains(&item)
+}
+
+/// The card document of a lane run, `None` for an unknown card or an id v1 refuses.
+fn card_of(view: &dyn View, run: &Value) -> Option<Value> {
+    let id = field(run, "card_id").as_str()?;
+    if !is_identifier(id) {
+        return None;
+    }
+    view.card(id).map(|c| c.to_v1())
+}
+
+/// v1 `_owner_chose_harness(run, job)` (`controller.py:996-1004`): the owner picked this card's agent, so its steps
+/// other than review, answer and test never switch harness. `Auto` lets the plan's choice flex.
+pub fn owner_chose_harness(view: &dyn View, run: &Run, step: &Step) -> bool {
+    owner_chose(view, &run.to_v1(), &step.to_v1())
+}
+
+fn owner_chose(view: &dyn View, run: &Value, job: &Value) -> bool {
+    if field(run, "execution_mode").as_str() != Some("lane")
+        || !truthy(field(run, "card_id"))
+        || matches!(field(job, "stage").as_str(), Some("review" | "answer" | "test"))
+    {
+        return false;
+    }
+    card_of(view, run).is_some_and(|card| truthy(field(&card, "assignment_explicit")))
+}
+
+/// The project policy v1 reads: `config["projects"].get(id, {})` for evidence steps, `self.project(id)` otherwise
+/// (`None` where v1 raises, which makes v1's claim fail; here the step keeps its harness).
+fn policy_of(view: &dyn View, config: &Config, run: &Value, evidence: bool) -> Option<Value> {
+    let id = field(run, "project").as_str().unwrap_or_default();
+    match effective_projects(view, config).remove(id) {
+        Some(policy) => Some(policy),
+        None if evidence => Some(Value::Object(Map::new())),
+        None => None,
+    }
+}
+
+fn docs<T: V1Entity>(items: &[T]) -> Vec<Value> {
+    items.iter().map(V1Entity::to_v1).collect()
+}
+
+/// The step after v1 mutated its dict, and the field change that writes it.
+fn changed(before: &Step, after: Value, event: Option<NewEvent>) -> Option<HarnessChange> {
+    let step = Step::from_v1(&after).ok()?;
+    let mut events: Vec<NewEvent> = put(Some(before), &step).into_iter().collect();
+    events.extend(event);
+    Some(HarnessChange { step, events })
+}
+
+/// v1 `_fallback_unavailable_harness(job, run, workers)` (`controller.py:551-589`).
+///
+/// `workers` is every worker, as the claim passes them. Returns `None` when the step keeps its harness.
+pub fn fallback_unavailable_harness(
+    view: &dyn View,
+    config: &Config,
+    now: TsUs,
+    step: &Step,
+    run: &Run,
+    workers: &[Worker],
+) -> Option<HarnessChange> {
+    let job = step.to_v1();
+    let run_doc = run.to_v1();
+    let stage = field(&job, "stage").as_str().unwrap_or_default();
+    if stage == "brainstorm" {
+        return None;
+    }
+    let requested = field(&job, "harness")
+        .as_str()
+        .filter(|h| FALLBACK_HARNESSES.contains(h))?;
+    if field(&job, "status").as_str() != Some("queued") {
+        return None;
+    }
+    if field(&run_doc, "execution_mode").as_str() == Some("lane") && !matches!(stage, "review" | "answer") {
+        // v1 reads the card with `_raw`, which raises for an unknown card; the claim then fails and nothing moves.
+        let card = card_of(view, &run_doc)?;
+        if truthy(field(&card, "assignment_explicit")) {
+            return None;
+        }
+    }
+    let evidence = is_true(field(&job, "evidence_only"));
+    let project = policy_of(view, config, &run_doc, evidence)?;
+    let allowed = allowed_of(&project);
+    let failover = project
+        .get("failover_harnesses")
+        .cloned()
+        .unwrap_or_else(|| allowed.clone());
+    let failover = failover.as_array().filter(|f| !f.is_empty())?.clone();
+    let mut probe = job.clone();
+    if let Value::Object(map) = &mut probe {
+        map.insert("harness".to_string(), Value::Null);
+        map.insert("failed_workers".to_string(), json!([]));
+    }
+    let matching = eligible_docs(view, config, now, &probe, &run_doc, &docs(workers), &[]).ok()?;
+    let available = |worker: &Value| -> Vec<String> {
+        let key = if evidence { "evidence_harnesses" } else { "harnesses" };
+        strs(field(worker, key)).into_iter().map(str::to_string).collect()
+    };
+    if matching.iter().any(|w| available(w).iter().any(|h| h == requested)) {
+        return None;
+    }
+    let selected = failover.iter().filter_map(Value::as_str).find(|harness| {
+        *harness != requested
+            && has(&allowed, harness)
+            && FALLBACK_HARNESSES.contains(harness)
+            && matching.iter().any(|w| available(w).iter().any(|h| h == harness))
+    })?;
+    let mut after = job.clone();
+    let map = after.as_object_mut()?;
+    if !map.contains_key("requested_harness") {
+        map.insert("requested_harness".to_string(), json!(requested));
+    }
+    let reason = json!({"previous_harness": requested, "next_harness": selected,
+        "reason": UNAVAILABLE_REASON, "at": v1_now(now)});
+    map.insert("harness".to_string(), json!(selected));
+    map.insert("routing".to_string(), json!({}));
+    map.insert("harness_fallback".to_string(), reason.clone());
+    map.remove("routing_pending");
+    let mut data = Map::new();
+    data.insert("job_id".to_string(), field(&job, "id").clone());
+    data.insert("stage".to_string(), field(&job, "stage").clone());
+    data.insert("requested_harness".to_string(), map["requested_harness"].clone());
+    if let Value::Object(reason) = reason {
+        data.extend(reason);
+    }
+    let event = v1_event("job.harness_fallback", data, Some(run.id()));
+    changed(step, after, event)
+}
+
+/// v1 `_take_free_harness(job, run, caller, workers, jobs)` (`controller.py:1006-1024`).
+///
+/// `workers` and `jobs` are every worker and job (or the running ones), as the claim passes them.
+#[allow(clippy::too_many_arguments)]
+pub fn take_free_harness(
+    view: &dyn View,
+    config: &Config,
+    now: TsUs,
+    step: &Step,
+    run: &Run,
+    caller: &Worker,
+    workers: &[Worker],
+    jobs: &[Step],
+) -> Option<HarnessChange> {
+    let job = step.to_v1();
+    let run_doc = run.to_v1();
+    let caller_doc = caller.to_v1();
+    let caller_harnesses = field(&caller_doc, "harnesses");
+    let harness = field(&job, "harness");
+    if field(&job, "stage").as_str() != Some("implement")
+        || truthy(field(&job, "evidence_only"))
+        || truthy(field(&job, "recovery_target"))
+        || truthy(field(map_of(field(&job, "requirements")), "worker_id"))
+        || !truthy(harness)
+        || crate::sched::eligible::py::contains(caller_harnesses, harness)
+        || owner_chose(view, &run_doc, &job)
+    {
+        return None;
+    }
+    let workers = docs(workers);
+    let jobs = docs(jobs);
+    if !eligible_docs(view, config, now, &job, &run_doc, &workers, &jobs)
+        .ok()?
+        .is_empty()
+    {
+        return None; // a machine with the planned harness is free; it takes the step
+    }
+    let project = policy_of(view, config, &run_doc, false)?;
+    let allowed = allowed_of(&project);
+    let failover = project
+        .get("failover_harnesses")
+        .cloned()
+        .unwrap_or_else(|| allowed.clone());
+    let previous = harness.as_str().unwrap_or_default().to_string();
+    for candidate in failover.as_array().into_iter().flatten() {
+        let Some(name) = candidate.as_str() else { continue };
+        if !(has(&allowed, name) && name != previous && has(caller_harnesses, name)) {
+            continue;
+        }
+        let mut probe = job.clone();
+        if let Value::Object(map) = &mut probe {
+            map.insert("harness".to_string(), json!(name));
+        }
+        let fits = eligible_docs(view, config, now, &probe, &run_doc, &workers, &jobs)
+            .ok()?
+            .iter()
+            .any(|w| field(w, "id").as_str() == Some(caller.id()));
+        if fits {
+            let mut data = Map::new();
+            data.insert("job_id".to_string(), field(&job, "id").clone());
+            data.insert("stage".to_string(), field(&job, "stage").clone());
+            data.insert("from".to_string(), json!(previous));
+            data.insert("to".to_string(), json!(name));
+            data.insert(
+                "reason".to_string(),
+                json!(format!("no free machine offers {previous}")),
+            );
+            let event = v1_event("job.harness_fallback", data, Some(run.id()));
+            return changed(step, probe, event);
+        }
+    }
+    None
+}
+
+/// v1 `_rehome_unserved_harness(wait_s=600)` (`controller.py:1026-1059`), run by every tick: a queued step whose
+/// harness no online worker offers for 600 s moves to a failover harness that one offers. Busy workers that offer the
+/// harness are waited for; this only ends waits nobody can serve. A step whose card's harness the owner chose is
+/// never moved (module documentation).
 pub fn rehome_unserved(ctx: &mut Ctx<'_>) -> Vec<NewEvent> {
-    let _ = ctx;
-    todo!("P1-05: sched::fallback::rehome_unserved")
+    rehome_unserved_after(ctx.view, ctx.config, ctx.now, REHOME_WAIT_S)
+}
+
+/// [`rehome_unserved`] with v1's `wait_s` argument.
+pub fn rehome_unserved_after(view: &dyn View, config: &Config, now: TsUs, wait_s: f64) -> Vec<NewEvent> {
+    let now_s = seconds(now);
+    let online: Vec<Value> = view
+        .workers()
+        .iter()
+        .map(V1Entity::to_v1)
+        .filter(|w| now_s - last_seen(view, w).unwrap_or(0.0) <= config.fresh_seconds as f64)
+        .filter(|w| !is_false(field(w, "enabled")))
+        .collect();
+    let mut events = Vec::new();
+    for step in view.queued_steps() {
+        let job = step.to_v1();
+        if field(&job, "status").as_str() != Some("queued")
+            || !matches!(field(&job, "stage").as_str(), Some("plan" | "implement" | "review"))
+            || truthy(field(&job, "recovery_target"))
+            || truthy(field(map_of(field(&job, "requirements")), "worker_id"))
+            || truthy(field(&job, "evidence_only"))
+        {
+            continue;
+        }
+        let run = view.run(step.run_id()).map(|r| r.to_v1());
+        if run.as_ref().is_some_and(|run| owner_chose(view, run, &job)) {
+            // Deliberate difference from v1 (ARCHITECTURE 4.3): an owner-pinned harness is never moved, so a pinned
+            // step keeps no unserved marker; one left from before the pin is cleared, as v1 clears a served one.
+            if !field(&job, "harness_unserved_since").is_null() {
+                let mut after = job.clone();
+                if let Value::Object(map) = &mut after {
+                    map.remove("harness_unserved_since");
+                }
+                events.extend(changed(&step, after, None).map(|c| c.events).unwrap_or_default());
+            }
+            continue;
+        }
+        let project = run.as_ref().map(|r| field(r, "project").clone()).unwrap_or(Value::Null);
+        let serving: Vec<&Value> = online
+            .iter()
+            .filter(|w| run.is_some() && crate::sched::eligible::py::contains(field(w, "projects"), &project))
+            .collect();
+        let harness = field(&job, "harness");
+        let served = serving
+            .iter()
+            .any(|w| crate::sched::eligible::py::contains(field(w, "harnesses"), harness));
+        let terminal = run
+            .as_ref()
+            .is_none_or(|r| is_terminal_text(field(r, "status").as_str()));
+        if terminal || serving.is_empty() || served {
+            if !field(&job, "harness_unserved_since").is_null() {
+                let mut after = job.clone();
+                if let Value::Object(map) = &mut after {
+                    map.remove("harness_unserved_since");
+                }
+                events.extend(changed(&step, after, None).map(|c| c.events).unwrap_or_default());
+            }
+            continue;
+        }
+        let mut after = job.clone();
+        let since = match job.get("harness_unserved_since") {
+            Some(v) => v.as_f64().unwrap_or(now_s),
+            None => {
+                if let Value::Object(map) = &mut after {
+                    map.insert("harness_unserved_since".to_string(), json!(now_s));
+                }
+                now_s
+            }
+        };
+        let Some(run) = run else { continue };
+        let policy = if now_s - since < wait_s {
+            None
+        } else {
+            policy_of(view, config, &run, false)
+        };
+        let Some(policy) = policy else {
+            if after != job {
+                events.extend(changed(&step, after, None).map(|c| c.events).unwrap_or_default());
+            }
+            continue;
+        };
+        let allowed = allowed_of(&policy);
+        let failover = policy
+            .get("failover_harnesses")
+            .cloned()
+            .unwrap_or_else(|| allowed.clone());
+        let offered = failover.as_array().into_iter().flatten().find(|h| {
+            h.as_str().is_some_and(|name| has(&allowed, name))
+                && *h != harness
+                && serving
+                    .iter()
+                    .any(|w| crate::sched::eligible::py::contains(field(w, "harnesses"), h))
+        });
+        let Some(offered) = offered.cloned() else {
+            if after != job {
+                events.extend(changed(&step, after, None).map(|c| c.events).unwrap_or_default());
+            }
+            continue;
+        };
+        if let Value::Object(map) = &mut after {
+            map.insert("harness".to_string(), offered.clone());
+            map.remove("harness_unserved_since");
+        }
+        let mut data = Map::new();
+        data.insert("job_id".to_string(), field(&job, "id").clone());
+        data.insert("stage".to_string(), field(&job, "stage").clone());
+        data.insert("from".to_string(), harness.clone());
+        data.insert("to".to_string(), offered);
+        data.insert(
+            "reason".to_string(),
+            json!(format!("no online worker offers {}", py_str(harness))),
+        );
+        let event = v1_event("job.harness_fallback", data, field(&run, "id").as_str());
+        events.extend(changed(&step, after, event).map(|c| c.events).unwrap_or_default());
+    }
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use kordlet_types::{Event, TsUs};
+    use proptest::prelude::*;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::sched::eligible::eligible_workers;
+    use crate::sched::eligible::fixture::{self, NOW, job, run, worker};
+    use crate::view::MemView;
+
+    fn project() -> Value {
+        json!({"demo": {"allowed_harnesses": ["codex", "claude"], "planner_harness": "claude", "max_parallel": 2},
+            "other": {}})
+    }
+
+    fn v1_events(events: &[NewEvent]) -> Vec<(String, Map<String, Value>)> {
+        events
+            .iter()
+            .filter_map(|e| match &e.event {
+                Event::V1(v1) => Some((v1.kind().to_string(), v1.data().clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn fallback(view: &MemView, config: &Config, job_id: &str) -> Option<HarnessChange> {
+        let step = view.step(job_id).unwrap();
+        let run = view.run(step.run_id()).unwrap();
+        fallback_unavailable_harness(view, config, fixture::now(), &step, &run, &view.workers())
+    }
+
+    fn harness(change: &HarnessChange) -> Value {
+        change.step.to_v1()["harness"].clone()
+    }
+
+    #[test]
+    fn an_unavailable_harness_falls_back_with_the_original_request_and_reason() {
+        let s = json!({"runs": [run()], "jobs": [job("job-1", "plan", Some("claude"))],
+            "workers": [worker("codex-node", &["codex"])]});
+        let view = fixture::view(&s);
+        let change = fallback(&view, &fixture::config(project()), "job-1").unwrap();
+        let doc = change.step.to_v1();
+        assert_eq!(doc["harness"], json!("codex"));
+        // `_job` already wrote `requested_harness`; a step without it gets the original request.
+        assert!(doc.get("requested_harness").is_none() || doc["requested_harness"] == json!("claude"));
+        assert_eq!(doc["routing"], json!({}));
+        assert_eq!(doc["harness_fallback"]["reason"], json!(UNAVAILABLE_REASON));
+        assert_eq!(doc["harness_fallback"]["at"], json!("2027-01-15T08:00:00+00:00"));
+        let events = v1_events(&change.events);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "job.harness_fallback");
+        assert_eq!(events[0].1["requested_harness"], json!("claude"));
+        assert_eq!(events[0].1["previous_harness"], json!("claude"));
+        assert_eq!(events[0].1["next_harness"], json!("codex"));
+        assert_eq!(events[0].1["reason"], json!(UNAVAILABLE_REASON));
+        // The original request survives when the step already recorded one.
+        let mut requested = job("job-1", "plan", Some("claude"));
+        requested["requested_harness"] = json!("claude");
+        requested["routing_pending"] = json!({"id": "t", "until": NOW + 60});
+        let s = json!({"runs": [run()], "jobs": [requested], "workers": [worker("codex-node", &["codex"])]});
+        let change = fallback(&fixture::view(&s), &fixture::config(project()), "job-1").unwrap();
+        assert_eq!(change.step.to_v1()["requested_harness"], json!("claude"));
+        assert!(change.step.to_v1().get("routing_pending").is_none());
+    }
+
+    #[test]
+    fn a_busy_requested_harness_keeps_its_queue_assignment() {
+        let busy = json!({"id": "job-0", "run_id": "run-1", "stage": "plan", "status": "running", "harness": "claude",
+            "worker_id": "claude-node", "depends_on": []});
+        let s = json!({"runs": [run()], "jobs": [busy, job("job-1", "plan", Some("claude"))],
+            "workers": [worker("claude-node", &["claude"]), worker("codex-node", &["codex"])]});
+        assert!(fallback(&fixture::view(&s), &fixture::config(project()), "job-1").is_none());
+    }
+
+    #[test]
+    fn a_fallback_keeps_worker_machine_capability_and_stage_constraints() {
+        let mut pinned = worker("pinned", &["codex"]);
+        pinned["machine"] = json!("gpu-host");
+        pinned["capabilities"] = json!(["gpu"]);
+        let mut elsewhere = worker("elsewhere", &["claude"]);
+        elsewhere["machine"] = json!("other-host");
+        let mut j = job("job-1", "plan", Some("claude"));
+        j["requirements"] = json!({"worker_id": "pinned", "machines": ["gpu-host"], "capabilities": ["gpu"]});
+        let mut config = project();
+        config["demo"]["stage_workers"] = json!({"plan": "pinned"});
+        let s = json!({"runs": [run()], "jobs": [j.clone()], "workers": [pinned, elsewhere]});
+        let change = fallback(&fixture::view(&s), &fixture::config(config), "job-1").unwrap();
+        assert_eq!(harness(&change), json!("codex"));
+        assert_eq!(change.step.to_v1()["requirements"], j["requirements"]);
+    }
+
+    #[test]
+    fn a_global_alternative_cannot_relax_missing_pinned_node_requirements() {
+        let mut elsewhere = worker("elsewhere", &["codex"]);
+        elsewhere["machine"] = json!("other-host");
+        for requirements in [
+            json!({"worker_id": "missing"}),
+            json!({"machines": ["missing-host"]}),
+            json!({"capabilities": ["gpu"]}),
+        ] {
+            let mut j = job("job-1", "plan", Some("claude"));
+            j["requirements"] = requirements;
+            let s = json!({"runs": [run()], "jobs": [j], "workers": [elsewhere.clone()]});
+            assert!(fallback(&fixture::view(&s), &fixture::config(project()), "job-1").is_none());
+        }
+        let mut config = project();
+        config["demo"]["stage_workers"] = json!({"plan": "missing"});
+        let s = json!({"runs": [run()], "jobs": [job("job-1", "plan", Some("claude"))], "workers": [elsewhere]});
+        assert!(fallback(&fixture::view(&s), &fixture::config(config), "job-1").is_none());
+    }
+
+    #[test]
+    fn an_explicit_failover_list_can_opt_out_or_exclude_the_alternative() {
+        for failover in [json!([]), json!(["claude"])] {
+            let mut config = project();
+            config["demo"]["failover_harnesses"] = failover;
+            let s = json!({"runs": [run()], "jobs": [job("job-1", "plan", Some("claude"))],
+                "workers": [worker("codex-node", &["codex"])]});
+            assert!(fallback(&fixture::view(&s), &fixture::config(config), "job-1").is_none());
+        }
+    }
+
+    #[test]
+    fn stale_disabled_and_wrong_project_workers_do_not_block_the_fallback() {
+        let mut stale = worker("stale", &["claude"]);
+        stale["last_seen"] = json!(0);
+        let mut other = worker("other-project", &["claude"]);
+        other["projects"] = json!(["other"]);
+        let s = json!({"runs": [run()], "jobs": [job("job-1", "plan", Some("claude"))],
+            "workers": [worker("codex-node", &["codex"]), stale, worker("disabled", &["claude"]), other],
+            "nodes": [{"id": "disabled", "enabled": false, "projects": ["demo"]}]});
+        let change = fallback(&fixture::view(&s), &fixture::config(project()), "job-1").unwrap();
+        assert_eq!(harness(&change), json!("codex"));
+    }
+
+    fn lane(explicit: bool) -> Value {
+        json!({"runs": [{"id": "run-1", "project": "demo", "status": "implementing", "execution_mode": "lane", "card_id": "card-1"}],
+            "cards": [{"id": "card-1", "assignment_explicit": explicit, "assignee": {"harness": "claude"}}]})
+    }
+
+    #[test]
+    fn a_harness_the_owner_chose_on_the_card_never_falls_back() {
+        for (explicit, moves) in [(true, false), (false, true)] {
+            let mut s = lane(explicit);
+            s["jobs"] = json!([job("job-1", "implement", Some("claude"))]);
+            s["workers"] = json!([worker("codex-node", &["codex"])]);
+            let view = fixture::view(&s);
+            assert_eq!(fallback(&view, &fixture::config(project()), "job-1").is_some(), moves);
+            let step = view.step("job-1").unwrap();
+            assert_eq!(owner_chose_harness(&view, &view.run("run-1").unwrap(), &step), explicit);
+        }
+        // Review, answer and test steps are not the owner's choice.
+        let mut s = lane(true);
+        s["jobs"] = json!([job("job-1", "review", Some("claude"))]);
+        let view = fixture::view(&s);
+        let step = view.step("job-1").unwrap();
+        assert!(!owner_chose_harness(&view, &view.run("run-1").unwrap(), &step));
+    }
+
+    fn take(view: &MemView, config: &Config, caller: &str) -> Option<HarnessChange> {
+        let step = view.step("job-1").unwrap();
+        let run = view.run("run-1").unwrap();
+        let caller = view.worker(caller).unwrap();
+        take_free_harness(
+            view,
+            config,
+            fixture::now(),
+            &step,
+            &run,
+            &caller,
+            &view.workers(),
+            &view.running_steps(),
+        )
+    }
+
+    #[test]
+    fn an_auto_step_takes_the_callers_free_harness_when_its_own_has_no_free_machine() {
+        let busy = json!({"id": "job-0", "run_id": "run-2", "stage": "implement", "status": "running", "harness": "codex",
+            "worker_id": "codex-node", "depends_on": []});
+        let s = json!({"runs": [run()], "jobs": [busy, job("job-1", "implement", Some("codex"))],
+            "workers": [worker("codex-node", &["codex"]), worker("claude-node", &["claude"])]});
+        let view = fixture::view(&s);
+        let change = take(&view, &fixture::config(project()), "claude-node").unwrap();
+        assert_eq!(harness(&change), json!("claude"));
+        let events = v1_events(&change.events);
+        assert_eq!(events[0].1["from"], json!("codex"));
+        assert_eq!(events[0].1["to"], json!("claude"));
+        assert_eq!(events[0].1["reason"], json!("no free machine offers codex"));
+        // A free machine with the planned harness takes the step instead.
+        let s = json!({"runs": [run()], "jobs": [job("job-1", "implement", Some("codex"))],
+            "workers": [worker("codex-node", &["codex"]), worker("claude-node", &["claude"])]});
+        assert!(take(&fixture::view(&s), &fixture::config(project()), "claude-node").is_none());
+        // Only implementation steps, and never a step the owner pinned or a step bound to a worker.
+        let mut pinned = lane(true);
+        pinned["jobs"] = json!([job("job-1", "implement", Some("codex"))]);
+        pinned["workers"] = json!([worker("claude-node", &["claude"])]);
+        assert!(take(&fixture::view(&pinned), &fixture::config(project()), "claude-node").is_none());
+        let mut bound = job("job-1", "implement", Some("codex"));
+        bound["requirements"] = json!({"worker_id": "codex-node"});
+        let s = json!({"runs": [run()], "jobs": [bound], "workers": [worker("claude-node", &["claude"])]});
+        assert!(take(&fixture::view(&s), &fixture::config(project()), "claude-node").is_none());
+        let s = json!({"runs": [run()], "jobs": [job("job-1", "review", Some("codex"))],
+            "workers": [worker("claude-node", &["claude"])]});
+        assert!(take(&fixture::view(&s), &fixture::config(project()), "claude-node").is_none());
+    }
+
+    fn tick(view: &mut MemView, config: &Config, at: i64) -> Vec<NewEvent> {
+        let events = rehome_unserved_after(view, config, TsUs::from_secs(at), REHOME_WAIT_S);
+        view.apply_events(&events);
+        events
+    }
+
+    #[test]
+    fn an_unserved_harness_moves_after_ten_minutes_and_a_served_one_waits() {
+        let config = fixture::config(project());
+        let mut codex = worker("codex-node", &["codex"]);
+        let s =
+            json!({"runs": [run()], "jobs": [job("job-1", "implement", Some("claude"))], "workers": [codex.clone()]});
+        let mut view = fixture::view(&s);
+        assert!(v1_events(&tick(&mut view, &config, NOW)).is_empty());
+        assert_eq!(
+            view.step("job-1").unwrap().to_v1()["harness_unserved_since"],
+            json!(NOW as f64)
+        );
+        codex["last_seen"] = json!(NOW + 599);
+        view.put(&Worker::from_v1(&codex).unwrap());
+        assert!(tick(&mut view, &config, NOW + 599).is_empty());
+        codex["last_seen"] = json!(NOW + 600);
+        view.put(&Worker::from_v1(&codex).unwrap());
+        let events = v1_events(&tick(&mut view, &config, NOW + 600));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].1["from"], json!("claude"));
+        assert_eq!(events[0].1["to"], json!("codex"));
+        assert_eq!(events[0].1["reason"], json!("no online worker offers claude"));
+        let doc = view.step("job-1").unwrap().to_v1();
+        assert_eq!(doc["harness"], json!("codex"));
+        assert!(doc.get("harness_unserved_since").is_none());
+    }
+
+    #[test]
+    fn a_harness_that_comes_back_clears_the_wait_and_a_pinned_step_never_moves() {
+        let config = fixture::config(project());
+        let s = json!({"runs": [run()], "jobs": [job("job-1", "implement", Some("claude"))],
+            "workers": [worker("codex-node", &["codex"])]});
+        let mut view = fixture::view(&s);
+        tick(&mut view, &config, NOW);
+        view.put(&Worker::from_v1(&worker("claude-node", &["claude"])).unwrap());
+        tick(&mut view, &config, NOW);
+        assert!(
+            view.step("job-1")
+                .unwrap()
+                .to_v1()
+                .get("harness_unserved_since")
+                .is_none()
+        );
+        // With nobody serving the project at all, there is nothing to wait for and nothing moves.
+        let s = json!({"runs": [run()], "jobs": [job("job-1", "implement", Some("claude"))], "workers": []});
+        let mut view = fixture::view(&s);
+        assert!(tick(&mut view, &config, NOW).is_empty());
+        // The owner's pin: the step waits for its harness however long it takes.
+        let mut s = lane(true);
+        s["jobs"] = json!([job("job-1", "implement", Some("claude"))]);
+        let mut codex = worker("codex-node", &["codex"]);
+        s["workers"] = json!([codex.clone()]);
+        let mut view = fixture::view(&s);
+        for at in [NOW, NOW + 600, NOW + 7200] {
+            codex["last_seen"] = json!(at);
+            view.put(&Worker::from_v1(&codex).unwrap());
+            assert!(tick(&mut view, &config, at).is_empty());
+        }
+        assert_eq!(view.step("job-1").unwrap().to_v1()["harness"], json!("claude"));
+        // A marker left from before the pin is cleared rather than kept forever.
+        let mut marked = job("job-1", "implement", Some("claude"));
+        marked["harness_unserved_since"] = json!(NOW as f64);
+        s["jobs"] = json!([marked]);
+        let mut view = fixture::view(&s);
+        assert_eq!(tick(&mut view, &config, NOW + 7200).len(), 1);
+        let doc = view.step("job-1").unwrap().to_v1();
+        assert!(doc.get("harness_unserved_since").is_none());
+        assert_eq!(doc["harness"], json!("claude"));
+    }
+
+    #[test]
+    fn v1_timestamps_leave_out_a_zero_fraction() {
+        assert_eq!(v1_now(TsUs::from_secs(NOW)), "2027-01-15T08:00:00+00:00");
+        assert_eq!(v1_now(TsUs(NOW * 1_000_000 + 1500)), "2027-01-15T08:00:00.001500+00:00");
+    }
+
+    #[derive(Debug, Clone)]
+    enum Action {
+        Arrive { harnesses: u8, capacity: u8 },
+        Leave(u8),
+        Fail(u8),
+        Busy(u8),
+        Advance(u16),
+        Tick,
+        Claim(u8),
+    }
+
+    fn action() -> impl Strategy<Value = Action> {
+        prop_oneof![
+            (0u8..4, 1u8..3).prop_map(|(harnesses, capacity)| Action::Arrive { harnesses, capacity }),
+            any::<u8>().prop_map(Action::Leave),
+            any::<u8>().prop_map(Action::Fail),
+            any::<u8>().prop_map(Action::Busy),
+            (1u16..900).prop_map(Action::Advance),
+            Just(Action::Tick),
+            any::<u8>().prop_map(Action::Claim),
+        ]
+    }
+
+    proptest! {
+        /// A step whose card has an owner-pinned provider is never assigned another provider, whatever workers
+        /// arrive, leave, fill up or fail and however much time passes (`ARCHITECTURE.md` 4.3).
+        #[test]
+        fn an_owner_pinned_provider_is_never_switched(actions in prop::collection::vec(action(), 1..40)) {
+            let config = fixture::config(project());
+            let mut s = lane(true);
+            s["jobs"] = json!([job("job-1", "implement", Some("claude")), job("job-2", "plan", Some("claude"))]);
+            let mut view = fixture::view(&s);
+            let mut now = NOW;
+            let mut workers: Vec<Value> = Vec::new();
+            for action in actions {
+                match action {
+                    Action::Arrive { harnesses, capacity } => {
+                        let offered: Vec<&str> = match harnesses { 0 => vec!["codex"], 1 => vec!["claude"], 2 => vec!["codex", "claude"], _ => vec![] };
+                        let mut w = worker(&format!("worker-{}", workers.len()), &offered);
+                        w["capacity"] = json!(capacity);
+                        w["last_seen"] = json!(now);
+                        view.put(&Worker::from_v1(&w).unwrap());
+                        workers.push(w);
+                    }
+                    Action::Leave(i) if !workers.is_empty() => {
+                        let n = workers.len();
+                        let w = &mut workers[i as usize % n];
+                        w["last_seen"] = json!(0);
+                        view.put(&Worker::from_v1(w).unwrap());
+                    }
+                    Action::Fail(i) if !workers.is_empty() => {
+                        let id = workers[i as usize % workers.len()]["id"].clone();
+                        for job_id in ["job-1", "job-2"] {
+                            let mut doc = view.step(job_id).unwrap().to_v1();
+                            doc["failed_workers"] = json!([id]);
+                            view.put(&Step::from_v1(&doc).unwrap());
+                        }
+                    }
+                    Action::Busy(i) if !workers.is_empty() => {
+                        let id = workers[i as usize % workers.len()]["id"].clone();
+                        let busy = json!({"id": format!("busy-{now}-{i}"), "run_id": "run-2", "stage": "implement",
+                            "status": "running", "harness": "codex", "worker_id": id, "depends_on": []});
+                        view.put(&Step::from_v1(&busy).unwrap());
+                    }
+                    Action::Advance(seconds) => {
+                        now += i64::from(seconds);
+                        for w in &mut workers {
+                            if w["last_seen"] != json!(0) {
+                                w["last_seen"] = json!(now);
+                                view.put(&Worker::from_v1(w).unwrap());
+                            }
+                        }
+                    }
+                    Action::Tick => {
+                        let events = rehome_unserved_after(&view, &config, TsUs::from_secs(now), REHOME_WAIT_S);
+                        view.apply_events(&events);
+                    }
+                    Action::Claim(i) if !workers.is_empty() => {
+                        let at = TsUs::from_secs(now);
+                        let caller = view.worker(workers[i as usize % workers.len()]["id"].as_str().unwrap()).unwrap();
+                        let run = view.run("run-1").unwrap();
+                        for job_id in ["job-1", "job-2"] {
+                            let step = view.step(job_id).unwrap();
+                            if let Some(change) = fallback_unavailable_harness(&view, &config, at, &step, &run, &view.workers()) {
+                                view.apply_events(&change.events);
+                            }
+                            let step = view.step(job_id).unwrap();
+                            if let Some(change) = take_free_harness(&view, &config, at, &step, &run, &caller,
+                                &view.workers(), &view.running_steps()) {
+                                view.apply_events(&change.events);
+                            }
+                            let step = view.step(job_id).unwrap();
+                            for w in eligible_workers(&view, &step, &config, at).unwrap() {
+                                prop_assert!(w.to_v1()["harnesses"].as_array().unwrap().contains(&json!("claude")));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                for job_id in ["job-1", "job-2"] {
+                    prop_assert_eq!(view.step(job_id).unwrap().to_v1()["harness"].clone(), json!("claude"));
+                }
+            }
+        }
+    }
 }
