@@ -1,0 +1,85 @@
+name = "invalid-plans-are-refused"
+area = "core"
+description = """
+A planner answer that is not a bounded task graph (here: a cycle, then a harness the project does not allow) is
+refused and creates no implementation step; a cyclic external plan is refused before any run exists."""
+guarantees = [7]
+covers = [
+  "tests/test_controller.py::test_cycles_unknowns_duplicate_ids_and_harness_rejected",
+  "tests/test_failover.py::test_cyclic_external_plan_is_rejected_before_run_creation",
+]
+
+[fixture.projects.demo]
+authorization = "Local fixture only"
+allowed_harnesses = ["codex"]
+planner_harness = "codex"
+max_attempts = 1
+max_repairs = 0
+
+[[fixture.workers]]
+id = "alpha"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Invalid", idempotency_key = "external", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Invalid", tasks = [{ id = "feature", title = "Implement", prompt = "No", harness = "codex", depends_on = ["feature"] }] } }
+status = 400
+
+[[step]]
+path = "/api/v1/snapshot"
+method = "GET"
+expect = [{ pointer = "/runs", len = 0 }]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Plan something", idempotency_key = "one" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "x", "tasks": [{"id": "a", "title": "A", "prompt": "Task", "harness": "codex", "depends_on": ["b"]}, {"id": "b", "title": "B", "prompt": "Task", "harness": "codex", "depends_on": ["a"]}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Plan something else", idempotency_key = "two" }
+save = { run2 = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/run_id", equals = "${run2}" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "x", "tasks": [{"id": "a", "title": "A", "prompt": "Task", "harness": "claude", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=plan]/0/result/error"
+equals = "invalid_plan"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]"
+len = 0
+
+[[expect]]
+get = "/api/v1/runs/${run2}"
+pointer = "/jobs/[stage=plan]/0/result/error"
+equals = "invalid_plan"
+
+[[expect]]
+get = "/api/v1/runs/${run2}"
+pointer = "/jobs/[stage=implement]"
+len = 0

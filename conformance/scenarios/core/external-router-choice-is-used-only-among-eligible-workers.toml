@@ -1,0 +1,57 @@
+name = "external-router-choice-is-used-only-among-eligible-workers"
+area = "core"
+description = """
+With an external router enabled, a confident typed choice among the eligible workers decides who gets the step:
+the worker the router did not choose gets nothing, the chosen worker gets the step, and the decision is recorded
+with the router as its source."""
+guarantees = [8]
+covers = ["tests/test_routing.py::test_typeds_choice_can_only_select_an_eligible_worker"]
+
+[fixture.controller]
+router = { enabled = true, endpoint = "${router_url}", name = "fixture-router", timeout_s = 2 }
+
+[fixture.projects.demo]
+authorization = "Local routing fixture only"
+allowed_harnesses = ["codex"]
+
+[[fixture.workers]]
+id = "alpha"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "beta"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[router_script]]
+answer = "choice"
+choice = 1
+probability = 0.95
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement feature", idempotency_key = "route", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Change", tasks = [{ id = "code", title = "Code", prompt = "Implement", harness = "codex", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/worker_id", equals = "beta" }]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/source"
+equals = "fixture-router"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/worker_id"
+equals = "beta"

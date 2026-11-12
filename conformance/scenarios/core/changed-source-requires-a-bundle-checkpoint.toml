@@ -1,0 +1,44 @@
+name = "changed-source-requires-a-bundle-checkpoint"
+area = "core"
+description = """
+An implementation that reports a new head without a verified bundle checkpoint is invalid evidence: the step
+fails and no test step is created from it."""
+guarantees = [3]
+covers = ["swarmhub/controller.py::Controller._validate_git"]
+
+[fixture.projects.demo]
+authorization = "Local fixture only"
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+max_repairs = 0
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement feature", idempotency_key = "request", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Change", tasks = [{ id = "code", title = "Code", prompt = "Implement", harness = "codex", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Changed files", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/result/summary"
+contains = "requires a verified bundle checkpoint"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]"
+len = 0

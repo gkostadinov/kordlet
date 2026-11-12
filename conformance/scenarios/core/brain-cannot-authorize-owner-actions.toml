@@ -1,0 +1,60 @@
+name = "brain-cannot-authorize-owner-actions"
+area = "core"
+description = """
+Recovery, publication reconciliation, cancellation and the controller pause are owner actions: a brain credential
+is refused for each of them, whatever its scopes."""
+guarantees = [8]
+covers = ["tests/test_brain_scope.py::test_scoped_brain_cannot_authorize_operator_recovery"]
+
+[fixture.projects.allowed]
+authorization = "Isolated scope fixture"
+
+[[fixture.brains]]
+name = "brain"
+projects = ["allowed"]
+scopes = ["runs:create", "runs:read", "runs:message", "cards:merge", "runs:deploy"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "allowed", idea = "Owner work", idempotency_key = "owner" }
+save = { run = "/id" }
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "job-fixture", idempotency_key = "brain-retry" }
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs/${run}/repair"
+body = { idempotency_key = "brain-repair" }
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs/${run}/reconcile-publication"
+body = { job_id = "job-fixture", pr_number = 7, idempotency_key = "brain-reconcile" }
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs/${run}/cancel"
+body = {}
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/control"
+body = { paused = true }
+status = 403
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "planning"
+
+[[expect]]
+get = "/api/v1/snapshot"
+pointer = "/paused"
+equals = false

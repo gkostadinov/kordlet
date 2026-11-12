@@ -1,0 +1,57 @@
+name = "cancel-reaches-the-running-worker"
+area = "core"
+description = """
+After the owner cancels a run, the worker's heartbeat says the step is cancelled, its completion is acknowledged
+as cancelled without changing the run, and no other worker receives work from the run."""
+guarantees = [1, 2]
+covers = ["tests/test_controller.py::test_cancel_pause_and_idempotent_completion"]
+
+[fixture.projects.demo]
+authorization = "Implement the local test fixture"
+allowed_harnesses = ["codex", "claude"]
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "beta"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export", idempotency_key = "one" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+path = "/api/v1/runs/${run}/cancel"
+body = {}
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = { job_id = "${job}", lease_token = "${token}" }
+expect = [{ pointer = "/cancelled", equals = true }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Stopped" } }
+expect = [{ pointer = "/cancelled", equals = true }]
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "cancelled"

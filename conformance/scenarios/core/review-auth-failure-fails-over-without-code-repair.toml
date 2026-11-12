@@ -1,0 +1,92 @@
+name = "review-auth-failure-fails-over-without-code-repair"
+area = "core"
+description = """
+A review that fails because its provider needs a login is an infrastructure failure: it spends no code repair, the
+implementation is not repeated, and the review is retried on another worker with the other harness."""
+guarantees = [5]
+covers = ["tests/test_controller.py::test_review_authentication_failure_fails_over_without_code_repair"]
+
+[fixture.projects.demo]
+authorization = "Implement and deploy the local test fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+deploy_commands = [["python3", "deploy.py"]]
+health_url = "http://127.0.0.1:9999/health"
+auto_deploy = true
+max_repairs = 1
+max_attempts = 2
+max_parallel = 2
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "beta"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export", idempotency_key = "one" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "CSV", "tasks": [{"id": "code", "title": "CSV", "prompt": "Implement CSV", "harness": "codex", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Implemented", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Tests passed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["python3", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Login required", data = { failure = { category = "authentication" } } } }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [{ pointer = "/cycle", equals = 0 }, { pointer = "/jobs/[stage=implement]", len = 1 }]
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "review" },
+  { pointer = "/job/harness", equals = "codex" },
+  { pointer = "/job/attempt", equals = 2 },
+]

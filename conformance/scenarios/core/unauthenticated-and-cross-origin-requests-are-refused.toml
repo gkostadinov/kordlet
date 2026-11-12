@@ -1,0 +1,43 @@
+name = "unauthenticated-and-cross-origin-requests-are-refused"
+area = "core"
+description = """
+Without a valid credential the API refuses every route except the health check; an owner request from another
+origin is refused even with the owner's credential."""
+guarantees = [8]
+covers = ["swarmhub/server.py::Handler._identity"]
+
+[fixture.projects.demo]
+authorization = "Implement the local test fixture"
+
+[[step]]
+as = "none"
+path = "/api/v1/snapshot"
+status = 403
+expect = [{ pointer = "/error", equals = "Authentication required" }]
+
+[[step]]
+as = "bearer:not-a-real-credential-for-this-controller"
+path = "/api/v1/snapshot"
+status = 403
+
+[[step]]
+as = "none"
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Anonymous work", idempotency_key = "anon" }
+status = 403
+
+[[step]]
+path = "/api/v1/snapshot"
+headers = { Origin = "http://attacker.example.com" }
+status = 403
+expect = [{ pointer = "/error", equals = "Cross-origin access denied" }]
+
+[[step]]
+as = "none"
+path = "/health"
+expect = [{ pointer = "/ok", equals = true }]
+
+[[expect]]
+get = "/api/v1/snapshot"
+pointer = "/runs"
+len = 0

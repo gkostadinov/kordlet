@@ -1,0 +1,52 @@
+name = "owner-drains-and-revokes-a-worker"
+area = "core"
+description = """
+A worker the owner drains receives no new work; once the owner revokes it, its configured credential is refused
+everywhere and it can no longer be re-enabled under the same id."""
+guarantees = [8]
+covers = ["swarmhub/management.py::Management.deregister_node"]
+
+[fixture.projects.demo]
+authorization = "Implement the local test fixture"
+allowed_harnesses = ["codex", "claude"]
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export", idempotency_key = "one" }
+
+[[step]]
+path = "/api/v1/nodes/alpha"
+body = { enabled = false }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+path = "/api/v1/nodes/alpha"
+method = "DELETE"
+expect = [{ pointer = "/revoked", equals = true }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = {}
+status = 403
+expect = [{ pointer = "/error", equals = "Node credential revoked" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+status = 403
+
+[[step]]
+path = "/api/v1/nodes/alpha"
+body = { enabled = true }
+status = 400

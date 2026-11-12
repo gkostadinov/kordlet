@@ -1,0 +1,123 @@
+name = "full-pipeline-completes-after-tests-review-and-healthy-deploy"
+area = "core"
+description = """
+A run completes only after its plan, implementation, trusted tests with exit-code evidence, an approving review
+and a deploy with health evidence, in that order. No read of the run ever shows a lease token, and a follow-up
+question becomes an answer step on the finished run."""
+guarantees = [4, 6]
+covers = ["tests/test_controller.py::test_full_pipeline_and_history_question"]
+
+[fixture.projects.demo]
+authorization = "Implement and deploy the local test fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+deploy_commands = [["python3", "deploy.py"]]
+health_url = "http://127.0.0.1:9999/health"
+auto_deploy = true
+max_repairs = 1
+max_attempts = 1
+max_parallel = 2
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "beta"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export", idempotency_key = "one", brain_harness = "claude" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }, { pointer = "/job/harness", equals = "claude" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "CSV", "tasks": [{"id": "code", "title": "CSV", "prompt": "Implement CSV", "harness": "codex", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "CSV implemented", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Tests pass", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["python3", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"approved":true,"summary":"Looks complete"}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [{ pointer = "/status", not_equals = "completed" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "deploy" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Deployment healthy", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["python3", "deploy.py"], returncode = 0 }], health = { ok = true, url = "http://127.0.0.1:9999/health" } } } }
+
+[[step]]
+id = "finished"
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [
+  { pointer = "/status", equals = "completed" },
+  { pointer = "/jobs/*/stage", equals = ["plan", "implement", "test", "review", "deploy"] },
+  { pointer = "/jobs/*/lease_token", equals = [] },
+]
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Which files were changed?" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "answer" }, { pointer = "/job/harness", equals = "claude" }]
+
+[[expect]]
+step = "finished"
+pointer = "/summary"
+contains = "Deployment healthy"

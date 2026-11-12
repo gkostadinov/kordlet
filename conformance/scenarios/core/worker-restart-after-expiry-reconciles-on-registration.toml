@@ -1,0 +1,93 @@
+name = "worker-restart-after-expiry-reconciles-on-registration"
+area = "core"
+description = """
+An implementation fenced by lease expiry stays unreconciled until its worker registers again; the registration
+reconciles it and, after the retry backoff, the same step is leased again."""
+guarantees = [1, 2, 5]
+covers = ["tests/test_restart_reconciliation.py::test_restart_after_lease_expiry_reconciles_on_registration"]
+
+[fixture.projects.demo]
+authorization = "fixture"
+allowed_harnesses = ["codex"]
+test_commands = [["true"]]
+recovery = { enabled = true }
+
+[[fixture.workers]]
+id = "alpha"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export", idempotency_key = "restart" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "CSV", "tasks": [{"id": "code", "title": "CSV", "prompt": "Implement CSV", "harness": "codex", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { impl = "/job/id" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+kill_worker = "alpha"
+
+[[step]]
+advance_clock = "91s"
+
+[[step]]
+tick = true
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [{ pointer = "/jobs/[stage=implement]/0/outcome_reconciled", exists = false }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/register"
+body = { id = "alpha", machine = "alpha", harnesses = ["codex"], projects = ["demo"] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [{ pointer = "/jobs/[stage=implement]/0/outcome_reconciled", equals = true }]
+
+# The recovery wait ends, then the bounded retry backoff it schedules.
+[[step]]
+advance_clock = "30m"
+keep_fresh = ["alpha"]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = {}
+
+[[step]]
+tick = true
+
+[[step]]
+advance_clock = "10m"
+keep_fresh = ["alpha"]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = {}
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job/id", equals = "${impl}" }]

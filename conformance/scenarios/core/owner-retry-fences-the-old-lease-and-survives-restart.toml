@@ -1,0 +1,121 @@
+name = "owner-retry-fences-the-old-lease-and-survives-restart"
+area = "core"
+description = """
+An owner retry of a failed test keeps the failure and its source, is idempotent by its key across a controller
+restart, refuses the same key for another step, fences the old lease, and leases the same step again as attempt 2
+on the same base commit."""
+guarantees = [1, 5, 15]
+covers = [
+  "tests/test_retry.py::test_retry_preserves_failure_and_source_then_fences_old_lease",
+  "tests/test_retry.py::test_retry_receipt_survives_controller_restart",
+]
+
+[fixture.projects.demo]
+authorization = "Local retry fixture only"
+parallel_steps = true
+allowed_harnesses = ["codex"]
+max_attempts = 2
+max_repairs = 0
+test_commands = [["python3", "-m", "unittest"]]
+
+[[fixture.workers]]
+id = "worker"
+machine = "local"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Verify existing behavior", idempotency_key = "idea", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Inspect", tasks = [{ id = "inspect", title = "Inspect", prompt = "Inspect approved behavior", harness = "codex" }] } }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Behavior exists", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { test = "/job/id", old_token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${test}", lease_token = "${old_token}", result = { ok = false, summary = "Incorrect discovery configuration", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [{ pointer = "/status", equals = "failed" }]
+
+[[step]]
+id = "retry"
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${test}", idempotency_key = "explicit-retry" }
+save = { retry_response = "" }
+expect = [{ pointer = "/next_attempt", equals = 2 }]
+
+[[step]]
+restart_controller = true
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${test}", idempotency_key = "explicit-retry" }
+expect = [{ pointer = "", equals = "${retry_response}" }]
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "different-job", idempotency_key = "explicit-retry" }
+status = 409
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [
+  { pointer = "/jobs/[stage=test]/0/status", equals = "queued" },
+  { pointer = "/jobs/[stage=test]/0/result/summary", equals = "Incorrect discovery configuration" },
+  { pointer = "/jobs/[stage=test]/0/attempt_history/-1/result/data/git/head", equals = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+  { pointer = "/events/[kind=run.retry_requested]", len = 1 },
+]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${test}", lease_token = "${old_token}", result = { ok = false, summary = "Late response" } }
+status = 403
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/heartbeat"
+body = {}
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/id", equals = "${test}" },
+  { pointer = "/job/attempt", equals = 2 },
+  { pointer = "/job/workspace/base_commit", equals = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+  { pointer = "/job/lease_token", not_equals = "${old_token}" },
+]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${test}", lease_token = "${token}", result = { ok = true, summary = "Tests passed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["python3", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "review" }]

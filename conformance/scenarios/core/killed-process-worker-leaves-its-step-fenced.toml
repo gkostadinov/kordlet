@@ -1,0 +1,96 @@
+name = "killed-process-worker-leaves-its-step-fenced"
+area = "core"
+description = """
+A real worker process plans with a fake Codex CLI (recorded exec --json turns) and is killed while its
+implementation turn is still running. Once the lease runs out, the controller fences the step as an uncertain
+outcome, does not reconcile it without a worker restart, and does not complete the run."""
+guarantees = [1, 2]
+covers = [
+  "tests/test_failover.py::test_read_only_expiry_moves_to_another_worker_and_fences_old_lease",
+  "tests/test_native_sessions.py::test_codex_app_server_failure_before_first_turn_falls_back_to_exec",
+]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["codex"]
+planner_harness = "codex"
+review_harness = "codex"
+test_commands = [["@python", "check.py"]]
+recovery = { enabled = true }
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "print('ok')\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[provider_script]]
+cli = "codex"
+stage = "plan"
+when_stdin = ["Plan this human request"]
+expect_argv = ["exec", "--json", "--sandbox", "read-only", "-"]
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "{\"summary\": \"One change\", \"tasks\": [{\"id\": \"a\", \"title\": \"Write alpha\", \"prompt\": \"Create alpha.txt slowly\", \"harness\": \"codex\", \"depends_on\": []}]}"}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "implement"
+when_stdin = ["Create alpha.txt slowly"]
+expect_argv = ["exec", "--json", "-"]
+delay_ms = 20000
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "Writing alpha"}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Create alpha.txt", idempotency_key = "kill" }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "60s", until = [{ pointer = "/jobs/[stage=implement]/0/status", equals = "running" }] }
+
+[[step]]
+kill_worker = "worker-1"
+
+[[step]]
+advance_clock = "91s"
+
+[[step]]
+tick = true
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=plan]/0/status"
+equals = "succeeded"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/status"
+equals = "blocked"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/lease_fenced"
+equals = true
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/outcome_reconciled"
+exists = false
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+not_equals = "completed"

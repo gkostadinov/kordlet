@@ -1,0 +1,79 @@
+name = "another-worker-cannot-use-a-lease"
+area = "core"
+description = """
+A lease belongs to the worker it was granted to: another worker cannot complete the step with it. When the holder
+disappears and no attempt is left, the uncertain step blocks the run, no other worker receives it, and the old
+holder cannot renew the lease afterwards."""
+guarantees = [1, 2]
+covers = ["tests/test_controller.py::test_owner_lease_and_expiry_never_replay_uncertain_work"]
+
+[fixture.projects.demo]
+authorization = "Implement and deploy the local test fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_repairs = 1
+max_attempts = 1
+max_parallel = 2
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "beta"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export", idempotency_key = "one" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "stolen", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+status = 403
+
+[[step]]
+kill_worker = "alpha"
+
+[[step]]
+advance_clock = "91s"
+keep_fresh = ["beta"]
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/heartbeat"
+body = {}
+
+[[step]]
+tick = true
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = { job_id = "${job}", lease_token = "${token}" }
+status = 409
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "blocked"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=plan]/0/attempt"
+equals = 1

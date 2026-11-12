@@ -1,0 +1,65 @@
+name = "restart-keeps-the-fence-and-attempt-history"
+area = "core"
+description = """
+A controller restart between lease expiry and recovery keeps the fence: the step goes to another worker as
+attempt 2, the first attempt stays in its history, and the old token cannot heartbeat."""
+guarantees = [1, 5]
+covers = ["tests/test_failover.py::test_controller_restart_keeps_recovery_fence_and_attempt_history"]
+
+[fixture.projects.demo]
+authorization = "Local recovery fixture only"
+allowed_harnesses = ["codex", "claude"]
+max_attempts = 2
+max_parallel = 2
+
+[[fixture.workers]]
+id = "worker-a"
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "worker-b"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement feature", idempotency_key = "request" }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/claim"
+body = {}
+save = { old_job = "/job/id", old_token = "/job/lease_token" }
+
+[[step]]
+kill_worker = "worker-a"
+
+[[step]]
+advance_clock = "91s"
+keep_fresh = ["worker-b"]
+
+[[step]]
+restart_controller = true
+
+[[step]]
+as = "worker:worker-b"
+path = "/api/v1/workers/worker-b/heartbeat"
+body = {}
+
+[[step]]
+tick = true
+
+[[step]]
+as = "worker:worker-b"
+path = "/api/v1/workers/worker-b/claim"
+body = {}
+expect = [
+  { pointer = "/job/id", equals = "${old_job}" },
+  { pointer = "/job/attempt", equals = 2 },
+  { pointer = "/job/attempt_history/0/worker_id", equals = "worker-a" },
+]
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/heartbeat"
+body = { job_id = "${old_job}", lease_token = "${old_token}" }
+status = 403
