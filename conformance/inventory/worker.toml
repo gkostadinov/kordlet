@@ -1,6 +1,10 @@
 # Worker execution: the v1 tests of the worker's job execution, runtime failures, command paths, owner profiles and permission modes.
 # Every v1 test function of the files this area draws from is listed, with the scenarios that cover its behaviour
-# or the reason it has none here. A reason that names a runner gap is a capability the P0-05 runner lacks.
+# or the reason it has none here. A reason that names a runner gap is a capability the P0-05 runner lacks; the closed
+# list of gaps, with the exact runner extension each one needs, is `GAPS` in
+# crates/kordlet-testkit/tests/p0_12_worker_areas.rs. A reason that starts with `handoff P0-nn:` names a test of a
+# P0-12 file whose behaviour belongs to a flow that package builds, and says what to assert there. A test that a
+# scenario covers only in part is listed as dropped, and its reason names the scenario and what stays open.
 
 area = "worker"
 
@@ -10,7 +14,7 @@ scenarios = ["a-disabled-harness-is-not-advertised"]
 
 [[test]]
 test = "tests/test_worker.py::test_account_cache_preserves_stream_reading_during_unavailable_poll"
-dropped = "unit test of the worker's account-observation cache; the heartbeat body that carries it is not exposed by a v1 route, and the usage readings are the subject of area `adapters` (test_usage)"
+dropped = "no black-box surface: unit test of the worker's account-observation cache; no v1 route exposes the heartbeat body that carries it, and the usage readings themselves are the subject of area `adapters` (test_usage). The Rust port owns it as a unit test of the worker core (P2-01, heartbeat body)"
 
 [[test]]
 test = "tests/test_worker.py::test_parallel_changes_transfer_between_clones_and_tested_snapshot_is_exact"
@@ -18,7 +22,7 @@ scenarios = ["parallel-changes-combine-into-one-exact-tested-snapshot"]
 
 [[test]]
 test = "tests/test_worker.py::test_bundle_digest_and_run_scope_checked_before_import"
-dropped = "runner gap (hostile controller): the real controller never serves this, and the runner has no controller double that hands a real worker chosen jobs, bundles or responses; a tampered or foreign bundle has to be served to the worker"
+dropped = "runner gap (hostile controller): the real controller never serves this, and the runner has no controller double that hands a real worker chosen jobs, bundles or responses; a tampered or foreign bundle has to be served to the worker; area `core` lists this test as covered by `bundle-from-another-run-is-refused`; that scenario drives scripted workers and asserts only the controller's refusal of a foreign or altered bundle, not that a worker verifies the bundle it downloads, so the worker half stays open here"
 
 [[test]]
 test = "tests/test_worker.py::test_dependency_conflict_is_explicit_and_not_silently_resolved"
@@ -34,15 +38,15 @@ scenarios = ["a-combining-step-resolves-conflicting-inputs-and-keeps-every-step"
 
 [[test]]
 test = "tests/test_worker.py::test_a_change_that_still_applies_to_a_moved_destination_needs_no_agent"
-dropped = "the worker half of a destination update: v1 only creates that job through the update-destination flow, which reads the forge (merged pull requests, branch heads) and so needs the fake forge of area `destination` (P0-11); the mechanical integration result is asserted there"
+dropped = "handoff P0-11: the worker half of a destination update. v1 creates this job only through the update-destination flow, which reads the forge (merged pull requests, branch heads), so the scenario needs the fake forge that P0-11 builds in `fake_endpoint.rs` (empty when this package was written). Neither P0-11's port list nor its inventories name this test. To assert: a change that still applies to the moved destination needs no agent run, the result says `integration.identical`, its head's parent is the moved destination head and holds both files"
 
 [[test]]
 test = "tests/test_worker.py::test_a_destination_that_already_has_part_of_the_change_is_not_called_identical"
-dropped = "the worker half of a destination update, see test_a_change_that_still_applies_to_a_moved_destination_needs_no_agent; asserted with the fake forge of area `destination` (P0-11)"
+dropped = "handoff P0-11: the worker half of a destination update, see test_a_change_that_still_applies_to_a_moved_destination_needs_no_agent. To assert: when the moved destination already holds part of the change, the mechanical result succeeds without an agent run and `integration.identical` is false"
 
 [[test]]
 test = "tests/test_worker.py::test_a_change_that_conflicts_with_the_moved_destination_gets_an_agent"
-dropped = "the worker half of a destination update, see test_a_change_that_still_applies_to_a_moved_destination_needs_no_agent; asserted with the fake forge of area `destination` (P0-11)"
+dropped = "handoff P0-11: the worker half of a destination update, see test_a_change_that_still_applies_to_a_moved_destination_needs_no_agent. To assert: a change that conflicts with the moved destination gets exactly one agent run, whose checkout holds the conflict markers, and the result carries no `integration` record"
 
 [[test]]
 test = "tests/test_worker.py::test_a_step_that_runs_out_of_time_keeps_its_work_for_the_retry"
@@ -126,7 +130,7 @@ dropped = "converted in area `runtime`"
 
 [[test]]
 test = "tests/test_worker_runtime.py::test_internal_runtime_path_cannot_expand_existing_four_key_job_env_whitelist"
-dropped = "unit test of the adapter's job-environment filter; the whitelist is covered by area `adapters` (test_adapter_job_env)"
+dropped = "runner gap (provider environment): the job environment is visible only to the agent process, and the fake CLIs record arguments and standard input, not their environment; the whitelist of job variables is also the subject of area `adapters` (test_adapter_job_env), which meets the same gap"
 
 [[test]]
 test = "tests/test_worker_runtime.py::test_tampered_bundle_is_only_rechecked_and_default_worker_error_needs_authority"
@@ -134,7 +138,7 @@ dropped = "runner gap (hostile controller): the real controller never serves thi
 
 [[test]]
 test = "tests/test_worker_runtime.py::test_review_transport_reason_is_preserved_and_invalid_evidence_stays_integrity"
-dropped = "needs the review evidence download to fail in two ways; that flow belongs to area `evidence` (test_review_evidence_flow)"
+dropped = "handoff P0-13: the review evidence download has to fail in two ways, a flow of area `evidence` (test_review_evidence_flow is on P0-13's port list, this test is not). To assert: a transport failure keeps its reason, and invalid review evidence stays an integrity failure"
 
 [[test]]
 test = "tests/test_worker_runtime.py::test_controller_transport_and_invalid_json_are_distinct_and_http_errors_closed"
@@ -178,11 +182,11 @@ dropped = "runner gap (provider environment): the fake CLIs record arguments and
 
 [[test]]
 test = "tests/test_worker_profiles.py::test_reviewer_receives_validated_images_for_exact_source_without_checkout_changes"
-dropped = "review evidence inputs are the subject of area `evidence` (test_review_evidence_flow)"
+dropped = "handoff P0-13: review evidence inputs belong to the flow of area `evidence` (test_review_evidence_flow is on P0-13's port list, this test is not). To assert: the reviewer receives validated images for the exact source and the checkout does not change"
 
 [[test]]
 test = "tests/test_worker_profiles.py::test_evidence_answer_uses_owner_model_and_effort_with_same_strict_stage"
-dropped = "context-only answers are the subject of area `evidence` (test_worker_evidence)"
+dropped = "handoff P0-13: context-only answers belong to area `evidence` (test_worker_evidence is on P0-13's port list, this test is not). To assert: an evidence answer runs with the owner's model and effort and with the same strict tool-free arguments"
 
 [[test]]
 test = "tests/test_worker_profiles.py::test_profile_cannot_change_binary_args_or_environment_and_registration_is_metadata_only"
@@ -206,7 +210,7 @@ scenarios = ["claude-stages-keep-their-permission-policy", "codex-stages-keep-th
 
 [[test]]
 test = "tests/test_worker_modes.py::test_evidence_ignores_normal_mode_even_invalid_but_keeps_strict_tool_free_flags"
-dropped = "tool-free private answers are the subject of area `evidence` (test_worker_evidence, test_context_capability); the stage policy of the other stages is asserted here"
+dropped = "handoff P0-13: tool-free private answers belong to area `evidence` (test_worker_evidence and test_context_capability are on P0-13's port list, this test is not). To assert: an evidence answer ignores the owner's normal permission mode, even an invalid one, and keeps the strict arguments (read-only sandbox and ephemeral session for Codex; plan mode, no tools, no session persistence for Claude); the stage policy of the other stages is asserted in this area"
 
 [[test]]
 test = "tests/test_worker_modes.py::test_permission_flags_in_enrollment_args_fail_before_process_without_stacking"

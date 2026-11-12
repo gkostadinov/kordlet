@@ -4,8 +4,10 @@ description = """
 Source synchronization fetches only from a remote that is the enrolled GitHub repository. Two projects ask for it. In
 one the worker's origin is a local path and not that repository, in the other the worker never enrolled a
 synchronization policy although the controller asks for one. Both planning steps fail with a message that names the
-reason and run no agent, so no source from an unverified remote is ever planned on."""
+reason and run no agent, so no source from an unverified remote is ever planned on. The worker's private GitHub token
+file for the first project is a planted path that no failure message and no API response may carry."""
 guarantees = [3, 7]
+forbidden_strings = ["CANARY-SYNC-TOKEN-FILE-5b1e90"]
 covers = [
   "tests/test_source_sync.py::test_unrelated_commit_and_unenrolled_remote_fail_closed_before_worktree",
   "tests/test_source_sync.py::test_controller_cannot_add_sync_to_an_unenrolled_local_project",
@@ -57,7 +59,7 @@ kind = "process"
 machine = "host-a"
 harnesses = ["claude"]
 projects = ["synced", "unsynced"]
-extra = { projects = { synced = { root = "${repo.synced}", github_repo = "owner/repository", source_sync = { remote = "origin", branches = ["main"], default_branch = "main" }, test_commands = [["@python", "check.py"]] }, unsynced = { root = "${repo.unsynced}", test_commands = [["@python", "check.py"]] } } }
+extra = { projects = { synced = { root = "${repo.synced}", github_repo = "owner/repository", github_token_file = "${workdir}/private/CANARY-SYNC-TOKEN-FILE-5b1e90", source_sync = { remote = "origin", branches = ["main"], default_branch = "main" }, test_commands = [["@python", "check.py"]] }, unsynced = { root = "${repo.unsynced}", test_commands = [["@python", "check.py"]] } } }
 
 [[step]]
 path = "/api/v1/runs"

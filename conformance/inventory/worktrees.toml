@@ -1,6 +1,10 @@
 # Worktrees and source: retention of job checkouts, history folders, source synchronization, managed and app projects.
 # Every v1 test function of the files this area draws from is listed, with the scenarios that cover its behaviour
-# or the reason it has none here. A reason that names a runner gap is a capability the P0-05 runner lacks.
+# or the reason it has none here. A reason that names a runner gap is a capability the P0-05 runner lacks; the closed
+# list of gaps, with the exact runner extension each one needs, is `GAPS` in
+# crates/kordlet-testkit/tests/p0_12_worker_areas.rs. A reason that starts with `handoff P0-nn:` names a test of a
+# P0-12 file whose behaviour belongs to a flow that package builds, and says what to assert there. A test that a
+# scenario covers only in part is listed as dropped, and its reason names the scenario and what stays open.
 
 area = "worktrees"
 
@@ -94,39 +98,39 @@ scenarios = ["source-sync-fails-closed-before-any-worktree-exists"]
 
 [[test]]
 test = "tests/test_managed_worker_projects.py::test_no_enrollment_without_operator_opt_in"
-dropped = "runner gap (controller request log): the test asserts that the worker makes no request to the controller, which no read route shows"
+dropped = "runner gap (controller request log): the test asserts that the worker makes no request to the controller, which no read route shows. Partly covered by `a-worker-without-the-local-opt-in-never-enrolls-a-managed-project`: a worker without the opt-in never clones, advertises or reports on a managed project that the controller lists for it"
 
 [[test]]
 test = "tests/test_managed_worker_projects.py::test_manifest_cannot_redirect_local_source_or_enable_publication"
-dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; the manifest is served by the controller to the worker"
+dropped = "runner gap (hostile controller): a manifest that carries a root path, a token file, auto deploy, a merge action or another default branch is served only by a controller double; the real controller's own manifest is asserted by `controller-publication-needs-the-workers-own-matching-repository-branch-and-policy`. The Rust unit port is P2-03's"
 
 [[test]]
 test = "tests/test_managed_worker_projects.py::test_controller_publication_needs_matching_private_repository_branch_and_policy"
-dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; publication policy and the private adapter registry are part of the manifest"
+dropped = "runner gap (hostile controller): partly covered by `controller-publication-needs-the-workers-own-matching-repository-branch-and-policy` (the owner can enable merge only where a fresh worker enrolled this repository, branch and policy; the manifest carries the fixed adapter and never the publisher command). What stays open are the worker's own checks of a hostile manifest: an untrusted merge command, auto deploy and a mismatching policy reaching the worker unchecked"
 
 [[test]]
 test = "tests/test_managed_worker_projects.py::test_refuses_unowned_existing_directory"
-dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; the worker clones the repository with gh into its managed source directory"
+dropped = "runner gap (worker state): the managed source path must already hold personal data when the worker first syncs, and the worker's private directories cannot be prepared before it starts. The Rust unit port is P2-03's"
 
 [[test]]
 test = "tests/test_managed_worker_projects.py::test_private_evidence_default_survives_enrollment_and_rejects_custom_paths"
-dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; evidence patterns travel in the manifest"
+dropped = "runner gap (hostile controller): custom evidence patterns arrive only in a manifest the real controller never serves, and the default surviving enrollment needs a managed source that exists (runner gap (fixture remote)). The controller's default patterns are in every manifest of the dependency policy scenarios of area `deps`"
 
 [[test]]
 test = "tests/test_managed_worker_projects.py::test_clone_pins_github_and_does_not_checkout_personal_branch"
-dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; the clone command line is the subject"
+dropped = "runner gap (fixture remote): partly covered by `a-managed-clone-that-fails-reports-a-status-code-and-never-advertises-the-project`, whose fake `gh` accepts the clone only with the pinned github.com URL and `--no-checkout`. The origin check and the owner marker need a real clone, and the clone's environment (no terminal prompt) needs runner gap (provider environment)"
 
 [[test]]
 test = "tests/test_managed_worker_projects.py::test_failure_status_does_not_expose_provider_output"
-dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; the failing step is the managed clone"
+dropped = "runner gap (fault injection): partly covered by `a-managed-clone-that-fails-reports-a-status-code-and-never-advertises-the-project` (a refused clone is reported as the code repository_access_required, with none of the program's output or planted credential in any response, and nothing is advertised). The generic code for an unclassified error is reached only by a failure inside the worker, such as a timeout or a full disk"
 
 [[test]]
 test = "tests/test_managed_worker_projects.py::test_revocation_removes_advertisement_without_deleting_owned_source"
-dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; revocation is a change of the manifest"
+dropped = "runner gap (worker state): needs an owned managed source (a directory with the owner marker) on the worker's disk before its sync, then a revocation by the owner; the advertisement is visible through the controller, the kept source is not"
 
 [[test]]
 test = "tests/test_managed_worker_projects.py::test_failed_existing_enrollment_withdraws_advertisement_without_deleting_source"
-dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; the enrollment is a managed one"
+dropped = "runner gap (worker state): needs an owned managed source on the worker's disk before its sync, and a clone that then fails with a source conflict"
 
 [[test]]
 test = "tests/test_managed_worker_projects.py::test_symlinked_git_directory_cannot_satisfy_owned_source_marker"
@@ -138,7 +142,7 @@ dropped = "runner gap (fixture executables): fixture files are plain files, so i
 
 [[test]]
 test = "tests/test_app_projects.py::test_remote_urls_normalize_to_host_owner_repo"
-dropped = "pure function (`repo_identity`) with a table of inputs; the differential harness is the place for it, not a scenario"
+dropped = "pure function (`repo_identity`, swarmhub/worker.py) over a table of remote URLs; there is no `--pure identity` policy (build plan 3.8 lists recovery, publication, eligibility and destination), so the Rust port owns it as a table test in P2-03 (project and checkout identity), and the deviation list asks the orchestrator for the differential policy"
 
 [[test]]
 test = "tests/test_app_projects.py::test_candidates_come_from_codex_and_claude_desktop_state"
@@ -162,4 +166,4 @@ dropped = "runner gap (fixture remote): fixture repositories only have a local o
 
 [[test]]
 test = "tests/test_app_projects.py::test_codex_app_server_thread_joins_the_existing_project"
-dropped = "needs the Codex app-server protocol of area `adapters` (test_native_sessions) with a project list and an owner checkout; runner gap (fixture remote): fixture repositories only have a local origin, while this needs a remote that identifies as a canonical GitHub repository and still fetches offline"
+dropped = "handoff P0-13: needs the Codex app-server protocol of area `adapters` (test_native_sessions is on P0-13's port list, this test is not) with a project list and an owner checkout; it also meets runner gap (fixture remote): fixture repositories only have a local origin, while this needs a remote that identifies as a canonical GitHub repository and still fetches offline"

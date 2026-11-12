@@ -1,6 +1,10 @@
 # Runtime preflight: the selection of installed Node and Python runtimes for a job.
 # Every v1 test function of the files this area draws from is listed, with the scenarios that cover its behaviour
-# or the reason it has none here. A reason that names a runner gap is a capability the P0-05 runner lacks.
+# or the reason it has none here. A reason that names a runner gap is a capability the P0-05 runner lacks; the closed
+# list of gaps, with the exact runner extension each one needs, is `GAPS` in
+# crates/kordlet-testkit/tests/p0_12_worker_areas.rs. A reason that starts with `handoff P0-nn:` names a test of a
+# P0-12 file whose behaviour belongs to a flow that package builds, and says what to assert there. A test that a
+# scenario covers only in part is listed as dropped, and its reason names the scenario and what stays open.
 
 area = "runtime"
 
@@ -10,11 +14,11 @@ dropped = "runner gap (fixture executables): fixture files are plain files, so i
 
 [[test]]
 test = "tests/test_runtime_preflight.py::test_direct_locked_tool_engines_enforced_but_irrelevant_optional_lock_entry_ignored"
-dropped = "unit test of the requirement reader over a package manifest and lockfile; it needs no runtime but returns a value rather than a job result, so it belongs to the Rust port's table tests"
+dropped = "unit test of the requirement reader over a package manifest and lockfile; it returns a value rather than a job result, so the Rust port owns it as a table test in P2-07 (runtime preflight), and the deviation list asks the orchestrator for a `--pure runtime` differential policy"
 
 [[test]]
 test = "tests/test_runtime_preflight.py::test_explicit_project_pins_are_not_silently_dropped"
-dropped = "unit test of the requirement reader over version pins in several files; a returned value, see the table tests of the Rust port"
+dropped = "unit test of the requirement reader over version pins in several files; a returned value, owned by the Rust port as a table test in P2-07, see the `--pure runtime` policy in the deviation list"
 
 [[test]]
 test = "tests/test_runtime_preflight.py::test_semver_proven_contradiction_is_configuration_not_node_or_code_failure"
@@ -66,7 +70,7 @@ dropped = "runner gap (fixture executables): fixture files are plain files, so i
 
 [[test]]
 test = "tests/test_runtime_preflight.py::test_python_constraints_and_source_pins_are_bounded_and_fail_closed"
-dropped = "unit test of the Python constraint evaluator (`python_satisfies`) over a table of specifiers; a pure function for the differential harness, with the contradictory and the unsatisfiable cases asserted end to end by `an-unsatisfiable-runtime-stops-the-step-before-any-agent-with-a-normalized-receipt`"
+dropped = "unit test of the Python constraint evaluator (`python_satisfies`) over a table of specifiers; a pure function that no `--pure` policy of the build plan covers, so it is a table test of the Rust port in P2-07 (and the deviation list asks for a `--pure runtime` policy). The contradictory and the unsatisfiable cases are asserted end to end by `an-unsatisfiable-runtime-stops-the-step-before-any-agent-with-a-normalized-receipt`"
 
 [[test]]
 test = "tests/test_runtime_preflight.py::test_pyproject_requires_python_does_not_execute_project_code"
@@ -106,7 +110,7 @@ dropped = "runner gap (fixture executables): fixture files are plain files, so i
 
 [[test]]
 test = "tests/test_runtime_preflight.py::test_actual_installed_semver_respects_or_ranges_pins_and_contradictions"
-dropped = "skips unless an installed npm brings its own semver module; its range cases are a table for the Rust port, not a scenario"
+dropped = "skips unless an installed npm brings its own semver module; its range cases are a table for the Rust port in P2-07 (which also runs a proptest over semver ranges), not a scenario"
 
 [[test]]
 test = "tests/test_runtime_preflight.py::test_actual_node_probe_does_not_execute_project_node_options_preload"

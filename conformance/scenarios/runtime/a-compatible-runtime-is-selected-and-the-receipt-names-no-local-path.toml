@@ -5,8 +5,10 @@ The project requires a Python version that the worker's configured interpreter s
 command is a local adapter that expands to a command using the portable interpreter marker. The worker reads the
 requirement from the expanded command, selects the interpreter, runs the check and reports the receipt with the
 interpreter's version and tool names, ready, with the logical adapter name as the command and no path of the worker's
-machine anywhere in it."""
+machine anywhere in it. The worker is also configured with search paths for runtimes that do not exist; those
+paths are planted markers and appear in no receipt and no other API response."""
 guarantees = [14, 6]
+forbidden_strings = ["CANARY-RUNTIME-PATH-2c8d41"]
 covers = [
   "tests/test_worker_runtime.py::test_local_adapter_is_expanded_before_runtime_requirement_read",
   "tests/test_runtime_preflight.py::test_pyproject_requires_python_does_not_execute_project_code",
@@ -41,7 +43,7 @@ kind = "process"
 machine = "host-a"
 harnesses = ["claude"]
 projects = ["demo"]
-extra = { runtime_preflight = { enabled = true }, projects = { demo = { root = "${repo.demo}", test_commands = [["@adapter:check"]], command_adapters = { check = ["@python", "check.py"] } } } }
+extra = { runtime_preflight = { enabled = true, node_paths = ["${workdir}/private/CANARY-RUNTIME-PATH-2c8d41/node"], python_paths = ["${workdir}/private/CANARY-RUNTIME-PATH-2c8d41/python"] }, projects = { demo = { root = "${repo.demo}", test_commands = [["@adapter:check"]], command_adapters = { check = ["@python", "check.py"] } } } }
 
 [[provider_script]]
 cli = "claude"

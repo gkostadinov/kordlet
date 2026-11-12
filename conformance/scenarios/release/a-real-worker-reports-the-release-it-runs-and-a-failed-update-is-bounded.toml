@@ -4,11 +4,14 @@ description = """
 A worker process registers the version of the code it runs, and the controller shows exactly the version it publishes,
 so every host running the same code reports the same version. A scripted worker that reports a failed self-update in
 its heartbeat has the report stored in bounded fields only: status, version, reason and time, and nothing else it
-sent."""
+sent. A planted marker in one of the unlisted fields appears in no response and no state of the controller. The worker's
+own side of a failed update (one attempt per release, the opt-out, the cleared flag) needs a second code version and is
+not asserted here."""
 guarantees = [16]
+forbidden_strings = ["CANARY-UPDATE-PRIVATE-4e72a9"]
 covers = [
   "tests/test_release.py::test_heartbeat_advertises_and_workers_download_the_release",
-  "tests/test_release.py::test_same_version_opt_out_and_failures_do_not_loop",
+  "swarmhub/controller.py::heartbeat",
 ]
 
 [fixture.projects.demo]
@@ -47,7 +50,7 @@ wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/worke
 [[step]]
 as = "worker:worker-script"
 path = "/api/v1/workers/worker-script/heartbeat"
-body = { update = { status = "failed", version = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", reason = "Release bundle failed its import check", at = "2026-11-12T00:00:00Z", private = "must not be stored" } }
+body = { update = { status = "failed", version = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", reason = "Release bundle failed its import check", at = "2026-11-12T00:00:00Z", private = "CANARY-UPDATE-PRIVATE-4e72a9" } }
 
 [[expect]]
 get = "/api/v1/snapshot"

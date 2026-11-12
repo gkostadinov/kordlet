@@ -5,8 +5,11 @@ Three projects enable the worker's runtime preflight and each declares something
 Python requirement above every installed version, requirements that contradict each other, and a trusted command whose
 program does not exist. Each implementation step stops before any agent starts, with one normalized reason
 (runtime_incompatible, config_conflict, runtime_missing), no request for a code repair and a public receipt that says
-whether the runtime was ready. No provider turn is scripted, so any agent run fails the scenario."""
+whether the runtime was ready. The worker is also configured with search paths for runtimes that do not exist; those
+paths are planted markers and appear in no receipt, failure message or other API response. No provider turn is
+scripted, so any agent run fails the scenario."""
 guarantees = [14, 12]
+forbidden_strings = ["CANARY-RUNTIME-PATH-9e07b3"]
 covers = [
   "tests/test_worker_runtime.py::test_missing_runtime_stops_before_dependency_install_or_provider_with_normalized_receipt",
   "tests/test_runtime_preflight.py::test_semver_proven_contradiction_is_configuration_not_node_or_code_failure",
@@ -80,7 +83,7 @@ kind = "process"
 machine = "host-a"
 harnesses = ["claude"]
 projects = ["toonew", "contradiction", "noprogram"]
-extra = { runtime_preflight = { enabled = true } }
+extra = { runtime_preflight = { enabled = true, node_paths = ["${workdir}/private/CANARY-RUNTIME-PATH-9e07b3/node"], python_paths = ["${workdir}/private/CANARY-RUNTIME-PATH-9e07b3/python"] } }
 
 [[step]]
 path = "/api/v1/runs"

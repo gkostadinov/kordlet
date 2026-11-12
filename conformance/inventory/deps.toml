@@ -1,6 +1,10 @@
 # Dependencies: automatic dependency setup, its policy and its failure handling.
 # Every v1 test function of the files this area draws from is listed, with the scenarios that cover its behaviour
-# or the reason it has none here. A reason that names a runner gap is a capability the P0-05 runner lacks.
+# or the reason it has none here. A reason that names a runner gap is a capability the P0-05 runner lacks; the closed
+# list of gaps, with the exact runner extension each one needs, is `GAPS` in
+# crates/kordlet-testkit/tests/p0_12_worker_areas.rs. A reason that starts with `handoff P0-nn:` names a test of a
+# P0-12 file whose behaviour belongs to a flow that package builds, and says what to assert there. A test that a
+# scenario covers only in part is listed as dropped, and its reason names the scenario and what stays open.
 
 area = "deps"
 
@@ -46,7 +50,7 @@ dropped = "runner gap (fixture executables): fixture files are plain files, so i
 
 [[test]]
 test = "tests/test_dependencies.py::test_cancelled_or_failed_installs_have_bounded_redacted_diagnostics"
-dropped = "needs an install that fails with a secret in its output, or a cancellation at the install; npm cannot be made to fail without network access, and the runner cannot cancel one step of a worker"
+dropped = "runner gap (fixture executables): needs an install program that fails with a credential in its output, and a cancellation at the install; npm cannot be made to fail without network access, so the diagnostics of a failed install are asserted only by the typed reasons of `declared-dependencies-that-break-the-install-policy-fail-before-anything-runs`, whose planted registry credentials never reach any response"
 
 [[test]]
 test = "tests/test_dependencies.py::test_pinned_corepack_manager_is_selected_and_unpinned_manager_rejected"
@@ -62,19 +66,19 @@ scenarios = ["declared-dependencies-that-break-the-install-policy-fail-before-an
 
 [[test]]
 test = "tests/test_dependency_policy_integration.py::test_default_enabled_policy_survives_create_restart_manifest_and_actual_claim"
-dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; the dependency flag of configured projects is asserted by the scenarios of this area through the job's project_config"
+scenarios = ["the-dependency-policy-of-a-managed-project-defaults-on-and-survives-restarts"]
 
 [[test]]
 test = "tests/test_dependency_policy_integration.py::test_explicit_disabled_and_later_edits_survive_restart_and_claim"
-dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; the dependency flag of configured projects is asserted by the scenarios of this area through the job's project_config"
+scenarios = ["an-explicit-dependency-opt-out-and-later-edits-survive-restarts-and-the-claim"]
 
 [[test]]
 test = "tests/test_dependency_policy_integration.py::test_legacy_managed_project_migrates_missing_policy_to_enabled_durably"
-dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; the migration is of a stored managed-project definition"
+dropped = "runner gap (controller state): the stored project definition has to lose its dependency policy key in the controller's database before a restart, and the runner can reach the controller only over HTTP. Managed projects themselves are created in the scenarios of this area through a fake `gh` program"
 
 [[test]]
 test = "tests/test_dependency_policy_integration.py::test_nonboolean_owner_policy_is_rejected_without_overwriting_saved_value"
-dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; the policy is edited through the project update of a managed project"
+scenarios = ["a-non-boolean-dependency-policy-is-refused-and-the-saved-value-stays"]
 
 [[test]]
 test = "tests/test_dependency_policy_integration.py::test_dependency_test_failure_retries_infrastructure_without_code_repair"

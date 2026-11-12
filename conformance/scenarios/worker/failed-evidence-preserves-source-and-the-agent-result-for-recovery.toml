@@ -4,8 +4,10 @@ description = """
 The worker's own enrollment lists a trusted evidence command, and it fails after the agent finished. The step fails
 with the error evidence_command_failed; its summary carries the command's output and the agent's own result, and the
 result still holds the source checkpoint as a verified bundle. The retry starts from that checkpoint: it makes no
-change of its own, passes the evidence command and ends on exactly the checkpoint's head."""
-guarantees = [3]
+change of its own, passes the evidence command and ends on exactly the checkpoint's head. The failing command also prints
+a planted credential, which is redacted before the output reaches any response or state of the controller."""
+guarantees = [3, 6]
+forbidden_strings = ["CANARYEVIDENCETOKEN0123456789"]
 covers = ["tests/test_worker.py::test_failed_evidence_preserves_source_and_agent_result_for_recovery"]
 
 [fixture.projects.demo]
@@ -33,7 +35,7 @@ marker = pathlib.Path(sys.argv[1])
 if marker.exists():
     sys.exit(0)
 marker.write_text("the first run fails")
-print("capture failed")
+print("capture failed: Authorization: Bearer CANARYEVIDENCETOKEN0123456789")
 sys.exit(2)
 '''
 

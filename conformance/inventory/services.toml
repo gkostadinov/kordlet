@@ -1,68 +1,72 @@
 # Services: service definitions, the worker startup lock and Windows console behaviour.
 # Every v1 test function of the files this area draws from is listed, with the scenarios that cover its behaviour
-# or the reason it has none here. A reason that names a runner gap is a capability the P0-05 runner lacks.
+# or the reason it has none here. A reason that names a runner gap is a capability the P0-05 runner lacks; the closed
+# list of gaps, with the exact runner extension each one needs, is `GAPS` in
+# crates/kordlet-testkit/tests/p0_12_worker_areas.rs. A reason that starts with `handoff P0-nn:` names a test of a
+# P0-12 file whose behaviour belongs to a flow that package builds, and says what to assert there. A test that a
+# scenario covers only in part is listed as dropped, and its reason names the scenario and what stays open.
 
 area = "services"
 
 [[test]]
 test = "tests/test_service_install.py::test_macos_plist_preserves_arguments_and_restarts_without_shell"
-dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; the service definition is the output of the install script's dry run"
+dropped = "runner gap (cli step): the behaviour is reachable only through a command line or a library call of the system under test, and the runner makes HTTP requests only; port as: the generated launchd property list has ProgramArguments `[python, -u, runner]` with spaces kept, the source as WorkingDirectory, RunAtLoad and KeepAlive true, Umask 0o077, StandardOutPath equal to the log path and no shell entry"
 
 [[test]]
 test = "tests/test_service_install.py::test_systemd_escapes_specifiers_dollar_and_quotes"
-dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; the service definition is the output of the install script's dry run"
+dropped = "runner gap (cli step): the behaviour is reachable only through a command line or a library call of the system under test, and the runner makes HTTP requests only; port as: the generated systemd unit quotes every argument and escapes `%`, `$` and `\"` (`\"/path with \\\"quotes\\\"/100%%/$$literal\"`), has `Restart=always`, `KillMode=control-group` and `UMask=0077`, and the first install command is `systemctl --user daemon-reload`"
 
 [[test]]
 test = "tests/test_service_install.py::test_windows_task_uses_interactive_least_privilege_and_quoted_argv"
-dropped = "needs-real-windows: runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; the Windows task definition is the output of the install script's dry run; P3-09 compares it with the real Task Scheduler"
+dropped = "needs-real-windows: runner gap (cli step): the behaviour is reachable only through a command line or a library call of the system under test, and the runner makes HTTP requests only; port as: the task XML runs `%SystemRoot%\\System32\\conhost.exe --headless` with the quoted interpreter (a windowless interpreter replaced by the console one), logon type InteractiveToken, run level LeastPrivilege, MultipleInstancesPolicy IgnoreNew and a restart-on-failure policy, with no stored password and no forced overwrite; P3-09 compares the definition with the real Task Scheduler"
 
 [[test]]
 test = "tests/test_service_install.py::test_windows_identity_uses_actual_sid_instead_of_ssh_workgroup_environment"
-dropped = "needs-real-windows: reads the account SID of the machine the script runs on"
+dropped = "needs-real-windows: reads the account SID of the machine the script runs on (`whoami /user`) and refuses output that is no SID; there is no black-box surface off Windows"
 
 [[test]]
 test = "tests/test_service_install.py::test_dry_run_does_not_read_configs_or_mutate_service_manager"
-dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; a dry run is a command-line flag of the install script"
+dropped = "runner gap (cli step): the behaviour is reachable only through a command line or a library call of the system under test, and the runner makes HTTP requests only; port as: a dry run of the installer for a missing source and a missing private configuration prints a plan without content, exits 0, calls no service manager and writes nothing"
 
 [[test]]
 test = "tests/test_service_install.py::test_install_remove_private_files_and_refuse_changed_definition"
-dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; install and remove act on files and the service manager of the machine"
+dropped = "runner gap (cli step): the behaviour is reachable only through a command line or a library call of the system under test, and the runner makes HTTP requests only; port as: install writes a receipt marked activated, a runner readable only by its owner that never contains the private configuration, runs three service-manager commands; a definition changed by a human is refused; removal deletes the definition and keeps the log"
 
 [[test]]
 test = "tests/test_service_install.py::test_new_macos_install_does_not_bootout_an_unowned_label"
-dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; install drives launchctl, which the test replaces by a recorder"
+dropped = "runner gap (cli step): the behaviour is reachable only through a command line or a library call of the system under test, and the runner makes HTTP requests only; port as: a first macOS install runs `enable` then `bootstrap` and never `bootout`; reinstalling an owned label starts with `bootout`"
 
 [[test]]
 test = "tests/test_service_install.py::test_failed_macos_activation_never_grants_ownership_of_loaded_label"
-dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; install drives launchctl, which the test replaces by a recorder"
+dropped = "runner gap (cli step): the behaviour is reachable only through a command line or a library call of the system under test, and the runner makes HTTP requests only; port as: when `bootstrap` fails the install leaves no ownership, and a later removal is refused without calling the service manager"
 
 [[test]]
 test = "tests/test_service_install.py::test_generated_runner_compiles_with_quoted_paths_and_controller_lock"
-dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; the generated runner program is the output of the install script"
+dropped = "runner gap (cli step): the behaviour is reachable only through a command line or a library call of the system under test, and the runner makes HTTP requests only; port as: the generated controller runner is valid for a source path with quotes and a dollar sign and takes an exclusive non-blocking lock on every platform"
 
 [[test]]
 test = "tests/test_service_install.py::test_runner_keeps_log_descriptor_and_replaces_missing_windows_streams"
-dropped = "needs-real-windows: runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; runs the generated runner with its standard streams closed"
+dropped = "needs-real-windows: runner gap (cli step): the behaviour is reachable only through a command line or a library call of the system under test, and the runner makes HTTP requests only; port as: the generated runner keeps its log descriptor open and replaces missing standard streams (log for output and error, the null device for input); P3-09 runs it with its streams closed on Windows"
 
 [[test]]
 test = "tests/test_service_install.py::test_runner_logs_with_all_inherited_standard_descriptors_closed"
-dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; runs the generated runner with its standard streams closed"
+dropped = "runner gap (cli step): the behaviour is reachable only through a command line or a library call of the system under test, and the runner makes HTTP requests only; port as: started with standard input, output and error all closed, the generated runner exits 0 and its log holds both the output and the error text"
 
 [[test]]
 test = "tests/test_service_install.py::test_linux_runner_owns_cwd_and_keeps_venv_interpreter_path"
-dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; the generated runner program is the output of the install script"
+dropped = "runner gap (cli step): the behaviour is reachable only through a command line or a library call of the system under test, and the runner makes HTTP requests only; port as: the unit's ExecStart keeps the virtual environment's interpreter path unresolved, has no WorkingDirectory, and the runner changes into the source directory itself"
 
 [[test]]
 test = "tests/test_service_install.py::test_tunnel_uses_loopback_and_verified_noninteractive_ssh"
-dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; the tunnel command line is the output of the install script"
+dropped = "runner gap (cli step): the behaviour is reachable only through a command line or a library call of the system under test, and the runner makes HTTP requests only; port as: the tunnel command forwards loopback to loopback with strict host key checking, exit on forward failure and batch mode, and refuses a target that starts with a dash, a host with a space and a boolean port"
 
 [[test]]
 test = "tests/test_service_install.py::test_controls_and_relative_paths_are_rejected"
-dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; the install script refuses its arguments before doing anything"
+dropped = "runner gap (cli step): the behaviour is reachable only through a command line or a library call of the system under test, and the runner makes HTTP requests only; port as: a service name with a control character or a relative source path is refused"
 
 [[test]]
 test = "tests/test_service_install.py::test_worker_runner_reloads_new_code_after_exit_75"
-dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; runs the generated runner around a worker that exits with the restart code"
+dropped = "runner gap (cli step): the behaviour is reachable only through a command line or a library call of the system under test, and the runner makes HTTP requests only; port as: a worker child that exits 75 is started again from the code it replaced on disk, with the same arguments, and the runner then exits 0"
 
 [[test]]
 test = "tests/test_windows_console.py::test_every_process_spawn_hides_its_console"
