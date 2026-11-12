@@ -1,0 +1,87 @@
+name = "snapshot-reports-queue-workers-projects-and-pause-state"
+area = "http"
+description = """
+The snapshot is the owner's overview: queue counts by state, every worker with its enablement, freshness and
+active jobs, every enrolled project with its policy summary, and the pause switch. The counts follow a claim and
+the switch follows the owner's control request."""
+guarantees = [15]
+covers = ["swarmhub/controller.py::Controller.snapshot"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex"]
+planner_harness = "codex"
+health_url = "http://127.0.0.1:9999/health"
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+completion_action = "verify"
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+harnesses = ["codex"]
+capacity = 2
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Count me", idempotency_key = "one" }
+save = { run = "/id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [
+  { pointer = "/queue", equals = { queued = 1, running = 0, blocked = 0 } },
+  { pointer = "/paused", equals = false },
+  { pointer = "/runs/0/id", equals = "${run}" },
+  { pointer = "/runs/0/status", equals = "planning" },
+  { pointer = "/workers/0/id", equals = "alpha" },
+  { pointer = "/workers/0/status", equals = "enabled" },
+  { pointer = "/workers/0/enabled", equals = true },
+  { pointer = "/workers/0/online", equals = true },
+  { pointer = "/workers/0/active_jobs", equals = 0 },
+  { pointer = "/workers/0/capacity", equals = 2 },
+  { pointer = "/workers/0/harnesses", equals = ["codex"] },
+  { pointer = "/projects/[id=demo]/0/allowed_harnesses", equals = ["codex"] },
+  { pointer = "/projects/[id=demo]/0/planner_harness", equals = "codex" },
+  { pointer = "/projects/[id=demo]/0/kind", equals = "fixture" },
+  { pointer = "/projects/[id=demo]/0/managed", equals = false },
+  { pointer = "/projects/[id=demo]/0/auto_deploy", equals = false },
+  { pointer = "/projects/[id=other]/0/completion_action", equals = "verify" },
+]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [
+  { pointer = "/queue", equals = { queued = 0, running = 1, blocked = 0 } },
+  { pointer = "/workers/0/active_jobs", equals = 1 },
+]
+
+[[step]]
+path = "/api/v1/control"
+body = { paused = true }
+expect = [{ pointer = "/paused", equals = true }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/paused", equals = true }]
+
+[[step]]
+path = "/api/v1/control"
+body = { paused = false }
+expect = [{ pointer = "/paused", equals = false }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/paused", equals = false }]

@@ -1,0 +1,82 @@
+name = "request-bodies-must-be-typed-json-objects"
+area = "http"
+description = """
+A write is refused with a 400 and a short error when its body is not JSON, is JSON that is not an object, carries a
+non-finite number, is empty where a field is required, or is sent with another content type, and nothing it asked
+for is created."""
+guarantees = [15]
+covers = ["swarmhub/server.py::Handler._body"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[[step]]
+method = "POST"
+path = "/api/v1/runs"
+raw_body = "{bad"
+headers = { Content-Type = "application/json" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+method = "POST"
+path = "/api/v1/runs"
+raw_body = "[1, 2]"
+headers = { Content-Type = "application/json" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+method = "POST"
+path = "/api/v1/runs"
+raw_body = '"text"'
+headers = { Content-Type = "application/json" }
+status = 400
+
+[[step]]
+method = "POST"
+path = "/api/v1/runs"
+raw_body = '{"project": NaN}'
+headers = { Content-Type = "application/json" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+method = "POST"
+path = "/api/v1/runs"
+raw_body = '{"project": Infinity}'
+headers = { Content-Type = "application/json" }
+status = 400
+
+[[step]]
+method = "POST"
+path = "/api/v1/runs"
+raw_body = '{"project": "demo", "idea": "Plain text body"}'
+headers = { Content-Type = "text/plain" }
+status = 400
+
+[[step]]
+method = "POST"
+path = "/api/v1/runs"
+raw_body = '{"project": "demo", "idea": "No content type"}'
+status = 400
+
+[[step]]
+method = "POST"
+path = "/api/v1/runs"
+raw_body = ""
+headers = { Content-Type = "application/json" }
+status = 400
+
+[[step]]
+path = "/api/v1/runs"
+body = {}
+status = 400
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [
+  { pointer = "/runs", len = 0 },
+  { pointer = "/queue/queued", equals = 0 },
+]

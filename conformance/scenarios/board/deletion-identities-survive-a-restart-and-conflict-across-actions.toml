@@ -1,0 +1,90 @@
+name = "deletion-identities-survive-a-restart-and-conflict-across-actions"
+area = "board"
+description = """
+An idempotency key belongs to one action on one card: using it for the other action, or for another card, is a
+409. A deleted card is still in Trash and off the board after the controller restarts, and a delete request that
+names no key, an unknown field or a key that is not text is a 400."""
+guarantees = [6, 7, 9]
+covers = ["tests/test_task_management.py::test_restart_durable_tombstone_and_action_identity_conflicts"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/cards"
+body = { description = "First card", autopilot = false, start_immediately = false }
+save = { card = "/id" }
+
+[[step]]
+path = "/api/v1/cards"
+body = { description = "Second card", autopilot = false, start_immediately = false }
+save = { other = "/id" }
+
+[[step]]
+path = "/api/v1/cards/${card}/delete"
+body = { idempotency_key = "same" }
+
+[[step]]
+path = "/api/v1/cards/${card}/restore"
+body = { idempotency_key = "same" }
+status = 409
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/cards/${other}/delete"
+body = { idempotency_key = "same" }
+status = 409
+
+[[step]]
+restart_controller = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/cards/*/id", equals = ["${other}"] }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/trash"
+expect = [{ pointer = "/cards/*/id", equals = ["${card}"] }]
+
+[[step]]
+path = "/api/v1/cards/${card}/delete"
+body = {}
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/cards/${card}/delete"
+body = { idempotency_key = "x", purge = true }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/cards/${card}/delete"
+body = { idempotency_key = [] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/cards/${card}/delete"
+body = { idempotency_key = "" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/cards/card-unknown/delete"
+body = { idempotency_key = "unknown" }
+status = 404
+
+[[step]]
+path = "/api/v1/cards/${card}/restore"
+body = { idempotency_key = "restore" }
+expect = [{ pointer = "/deleted_at", exists = false }]

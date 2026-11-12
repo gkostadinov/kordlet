@@ -1,0 +1,55 @@
+name = "an-automatic-todo-card-is-picked-up-and-a-manual-one-waits"
+area = "board"
+description = """
+A card put in To do on autopilot is queued for automatic start and receives its run on the next board tick; a
+manual card in To do never does."""
+guarantees = [6, 7]
+covers = ["tests/test_board.py::test_auto_todo_is_picked_but_manual_todo_waits"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/cards"
+body = { description = "Queued automatic task", start_immediately = false }
+expect = [
+  { pointer = "/lane", equals = "backlog" },
+  { pointer = "/queued_for_auto", equals = true },
+  { pointer = "/run_id", exists = false },
+]
+save = { auto = "/id" }
+
+[[step]]
+path = "/api/v1/cards"
+body = { description = "Manual task", autopilot = false, start_immediately = false }
+expect = [
+  { pointer = "/run_id", exists = false },
+  { pointer = "/queued_for_auto", equals = false },
+]
+save = { manual = "/id" }
+
+[[step]]
+tick = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${auto}"
+expect = [
+  { pointer = "/run_id", exists = true },
+  { pointer = "/lane", equals = "plan" },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${manual}"
+expect = [
+  { pointer = "/run_id", exists = false },
+  { pointer = "/lane", equals = "backlog" },
+]

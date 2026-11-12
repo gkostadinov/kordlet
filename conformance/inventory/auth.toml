@@ -1,0 +1,54 @@
+# Every test of tests/test_auth.py. Passkey ceremonies need a WebAuthn authenticator, which a TOML step cannot be: the
+# response must be signed over a challenge the controller chose a moment ago. Those tests are run by
+# crates/kordlet-testkit/tests/p0_14_passkeys.rs against the same oracle, with the software authenticator of
+# crates/kordlet-testkit/src/soft_passkey.rs, and listed here with the reason.
+
+area = "auth"
+
+[[test]]
+test = "tests/test_auth.py::test_disabled_import_is_optional_and_not_authenticated"
+scenarios = ["passkeys-are-off-until-configured"]
+
+[[test]]
+test = "tests/test_auth.py::test_remote_http_and_mismatched_rp_domain_are_rejected"
+dropped = "the controller refuses to start with such a configuration; a scenario cannot observe a start failure. Ported as a Rust unit test of the auth configuration in P1-15"
+
+[[test]]
+test = "tests/test_auth.py::test_sessions_are_hashed_persistent_expiring_and_revocable"
+dropped = "needs a signed-in session, hence an authenticator; run as `sessions_last_thirty_days_and_end_with_their_passkey` in crates/kordlet-testkit/tests/p0_14_passkeys.rs. Hashing of the stored token is a storage detail covered by P1-15"
+
+[[test]]
+test = "tests/test_auth.py::test_expired_and_malformed_cookie_never_authenticate"
+scenarios = ["session-cookies-that-are-malformed-or-unknown-never-authenticate"]
+
+[[test]]
+test = "tests/test_auth.py::test_challenge_is_consumed_on_invalid_response_and_expiry"
+dropped = "needs an enrolled passkey; run as `a_challenge_is_single_use_expires_and_belongs_to_one_ceremony` in crates/kordlet-testkit/tests/p0_14_passkeys.rs"
+
+[[test]]
+test = "tests/test_auth.py::test_rate_limit_is_bounded_per_ip_and_action"
+scenarios = ["authentication-attempts-are-limited-per-address-and-action"]
+
+[[test]]
+test = "tests/test_auth.py::test_real_registration_login_logout_and_key_revocation"
+dropped = "needs an authenticator; run as `every_algorithm_registers_and_signs_in` and `sessions_last_thirty_days_and_end_with_their_passkey` in crates/kordlet-testkit/tests/p0_14_passkeys.rs"
+
+[[test]]
+test = "tests/test_auth.py::test_real_signature_origin_rp_and_user_verification_fail_closed"
+dropped = "needs an authenticator; run as `a_damaged_signature_a_foreign_origin_or_site_and_odd_client_data_fail_closed` and `user_verification_and_presence_are_required_on_both_ceremonies` in crates/kordlet-testkit/tests/p0_14_passkeys.rs"
+
+[[test]]
+test = "tests/test_auth.py::test_registration_requires_expected_origin_and_user_verification"
+dropped = "needs an authenticator; run as `registration_refuses_a_foreign_origin_a_foreign_site_and_a_repeated_credential` in crates/kordlet-testkit/tests/p0_14_passkeys.rs"
+
+[[test]]
+test = "tests/test_auth.py::test_replayed_counter_and_wrong_user_handle_are_rejected"
+dropped = "needs an authenticator; run as `the_sign_counter_may_stay_at_zero_but_never_go_back` and `the_user_handle_must_be_the_owner_and_the_credential_must_be_enrolled` in crates/kordlet-testkit/tests/p0_14_passkeys.rs"
+
+[[test]]
+test = "tests/test_auth.py::test_login_requires_administrator_enrollment"
+scenarios = ["login-needs-an-enrolled-passkey", "status-reports-enablement-without-a-credential"]
+
+[[test]]
+test = "tests/test_auth.py::test_http_bootstrap_requires_admin_and_cookie_secret_stays_out_of_json"
+scenarios = ["enrolment-and-device-management-are-owner-only"]

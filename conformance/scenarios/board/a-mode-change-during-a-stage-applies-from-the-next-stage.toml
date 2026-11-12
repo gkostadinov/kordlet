@@ -1,0 +1,59 @@
+name = "a-mode-change-during-a-stage-applies-from-the-next-stage"
+area = "board"
+description = """
+Turning autopilot off while a stage runs does not interrupt it. The stage completes, the card stops in the
+planned state and nothing more is offered to a worker. A non-boolean mode is a 400."""
+guarantees = [6, 7]
+covers = ["tests/test_board.py::test_mode_toggle_during_current_stage_applies_only_to_next_stage"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/cards"
+body = { description = "Toggle during planning" }
+save = { card = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+path = "/api/v1/cards/${card}"
+body = { autopilot = "no" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/cards/${card}"
+body = { autopilot = false }
+expect = [{ pointer = "/autopilot", equals = false }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Plan ready", "tasks": [{"id": "feature", "title": "Feature", "prompt": "Implement", "harness": "codex", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/status", equals = "planned" },
+  { pointer = "/autopilot", equals = false },
+]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]

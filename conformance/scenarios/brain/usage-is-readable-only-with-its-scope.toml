@@ -1,0 +1,60 @@
+name = "usage-is-readable-only-with-its-scope"
+area = "brain"
+description = """
+Token usage is observation, not a limit: it is readable by the owner and by a brain holding the usage scope, with
+totals per harness, and refused to any other brain, to a worker and to an anonymous caller."""
+guarantees = [8, 15]
+covers = ["swarmhub/server.py::Handler._handle"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:read", "runs:create", "runs:message", "cards:merge", "runs:deploy", "nodes:manage", "usage:read"]
+projects = ["demo"]
+
+[[fixture.brains]]
+name = "reader"
+scopes = ["runs:read"]
+projects = ["demo"]
+
+[[step]]
+method = "GET"
+path = "/api/v1/usage"
+expect = [
+  { pointer = "/totals/*/harness", equals = ["codex", "claude"] },
+  { pointer = "/note", exists = true },
+]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/usage"
+expect = [
+  { pointer = "/totals/*/harness", equals = ["codex", "claude"] },
+  { pointer = "/totals/0/jobs", equals = 0 },
+]
+
+[[step]]
+as = "brain:reader"
+method = "GET"
+path = "/api/v1/usage"
+status = 403
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/usage"
+status = 403
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/api/v1/usage"
+status = 403

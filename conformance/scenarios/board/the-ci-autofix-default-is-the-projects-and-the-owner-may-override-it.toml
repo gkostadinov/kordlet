@@ -1,0 +1,72 @@
+name = "the-ci-autofix-default-is-the-projects-and-the-owner-may-override-it"
+area = "board"
+description = """
+A card takes the project's CI repair default and the owner may override it per card, before or after the card
+runs. The override must be a real boolean, and the default can never change what an earlier request with the same
+key meant."""
+guarantees = [6, 7]
+covers = ["tests/test_task_management.py::test_ci_autofix_default_owner_override_and_immutable_request_digest"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[fixture.projects.quiet]
+ci_autofix = false
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo", "quiet"]
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Default on", autopilot = false, idempotency_key = "flag" }
+expect = [{ pointer = "/ci_autofix", equals = true }]
+save = { on = "/id" }
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Default on", autopilot = false, idempotency_key = "flag", ci_autofix = false }
+status = 409
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "quiet", description = "Default off", autopilot = false, lane = "plan" }
+expect = [{ pointer = "/ci_autofix", equals = false }]
+save = { off = "/id", off_run = "/run_id" }
+
+[[step]]
+path = "/api/v1/cards/${off}"
+body = { ci_autofix = true }
+expect = [{ pointer = "/ci_autofix", equals = true }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${off_run}"
+expect = [{ pointer = "/ci_autofix", equals = true }]
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Bad flag", autopilot = false, ci_autofix = "true" }
+status = 400
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Bad flag", autopilot = false, ci_autofix = 1 }
+status = 400
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Bad flag", autopilot = false, ci_autofix = "yes" }
+status = 400
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/cards", len = 2 }]

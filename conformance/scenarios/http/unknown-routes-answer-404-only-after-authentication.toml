@@ -1,0 +1,75 @@
+name = "unknown-routes-answer-404-only-after-authentication"
+area = "http"
+description = """
+An authenticated caller learns that a route does not exist with a 404, whatever the method; an unauthenticated
+caller learns nothing and gets a 403, so route names cannot be probed without a credential."""
+guarantees = [15]
+covers = ["swarmhub/server.py::Handler._handle"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[step]]
+method = "GET"
+path = "/api/v1/nope"
+status = 404
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/nope"
+body = {}
+status = 404
+
+[[step]]
+path = "/api/v1/runs/run-unknown/nope"
+body = {}
+status = 404
+
+[[step]]
+method = "DELETE"
+path = "/api/v1/runs/run-unknown"
+status = 404
+
+[[step]]
+method = "GET"
+path = "/elsewhere"
+status = 404
+
+[[step]]
+method = "GET"
+path = "/api/v2/snapshot"
+status = 404
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/api/v1/nope"
+status = 403
+
+[[step]]
+as = "none"
+path = "/api/v1/nope"
+body = {}
+status = 403
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/elsewhere"
+status = 403
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/nope"
+body = {}
+status = 404
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/nope"
+status = 403

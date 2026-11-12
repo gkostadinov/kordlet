@@ -1,0 +1,57 @@
+name = "a-stage-that-lost-its-lease-does-not-look-like-a-new-agent-start"
+area = "board"
+description = """
+When a worker disappears mid-stage and its lease expires, the card no longer shows the lost attempt as
+dispatched or started. The next claim shows the stage as dispatched again, and as started only when the new agent
+acts."""
+guarantees = [1, 6, 7]
+covers = ["tests/test_card_signals.py::test_stale_attempt_action_does_not_look_like_new_agent_start"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/cards"
+body = { description = "Signal verification", autopilot = false, lane = "plan" }
+save = { card = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/events"
+body = { job_id = "${job}", lease_token = "${token}", kind = "session.started", data = {} }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [{ pointer = "/current_stage_started_at", exists = true }]
+
+[[step]]
+kill_worker = "alpha"
+
+[[step]]
+advance_clock = "95s"
+
+[[step]]
+tick = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/current_stage_dispatched_at", exists = false },
+  { pointer = "/current_stage_started_at", exists = false },
+]

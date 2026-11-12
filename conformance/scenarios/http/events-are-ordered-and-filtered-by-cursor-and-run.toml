@@ -1,0 +1,64 @@
+name = "events-are-ordered-and-filtered-by-cursor-and-run"
+area = "http"
+description = """
+The event log is append-only and totally ordered: ids ascend without gaps, reading after a cursor returns only
+later events, and a run filter returns only that run's events. Starting the controller and registering a worker
+are events of no run."""
+guarantees = [15]
+covers = ["swarmhub/controller.py::Controller.events"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "First", idempotency_key = "one" }
+save = { first = "/id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/events?after=0"
+expect = [
+  { pointer = "/events/0/id", equals = 1 },
+  { pointer = "/events/0/kind", equals = "controller.started" },
+  { pointer = "/events/0/run_id", exists = false },
+  { pointer = "/events/[kind=worker.registered]", len = 1 },
+  { pointer = "/events/[kind=run.created]", len = 1 },
+  { pointer = "/events/[kind=job.queued]", len = 1 },
+]
+save = { last = "/events/-1/id" }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Second", idempotency_key = "two" }
+save = { second = "/id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/events?after=${last}"
+expect = [
+  { pointer = "/events/*/kind", equals = ["job.queued", "run.created"] },
+  { pointer = "/events/*/run_id", equals = ["${second}", "${second}"] },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/events?after=0&run_id=${first}"
+expect = [
+  { pointer = "/events/*/run_id", equals = ["${first}", "${first}"] },
+  { pointer = "/events/[kind=run.created]", len = 1 },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/events?after=${last}&run_id=${first}"
+expect = [{ pointer = "/events", len = 0 }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/events?after=9999"
+expect = [{ pointer = "/events", len = 0 }]

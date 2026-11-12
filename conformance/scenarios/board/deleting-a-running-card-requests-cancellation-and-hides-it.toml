@@ -1,0 +1,94 @@
+name = "deleting-a-running-card-requests-cancellation-and-hides-it"
+area = "board"
+description = """
+Deleting a card whose stage runs asks the worker to stop but does not claim that the process stopped: the card
+leaves the board for Trash with the cancellation request on record, offers no transitions and is off autopilot, the
+worker's next heartbeat learns it was cancelled, and only the worker's own final report turns the card's deletion
+from requested to hidden. The same request again returns the same record."""
+guarantees = [6, 7, 9]
+covers = ["tests/test_task_management.py::test_delete_active_requests_cancellation_without_claiming_the_process_stopped"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo", "other"]
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Retain evidence and source", autopilot = false, lane = "plan" }
+save = { card = "/id", run = "/run_id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+id = "deleted"
+path = "/api/v1/cards/${card}/delete"
+body = { idempotency_key = "delete-one" }
+expect = [
+  { pointer = "/deletion/status", equals = "cancellation_requested" },
+  { pointer = "/deletion/active_job_ids", equals = ["${job}"] },
+  { pointer = "/available_transitions", equals = [] },
+  { pointer = "/autopilot", equals = false },
+  { pointer = "/deleted_at", exists = true },
+]
+save = { deleted_at = "/deleted_at" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = { job_id = "${job}", lease_token = "${token}" }
+expect = [{ pointer = "/cancelled", equals = true }]
+
+[[step]]
+path = "/api/v1/cards/${card}/delete"
+body = { idempotency_key = "delete-one" }
+expect = [{ pointer = "/deleted_at", equals = "${deleted_at}" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/trash?project=demo"
+expect = [
+  { pointer = "/cards/*/id", equals = ["${card}"] },
+  { pointer = "/total", equals = 1 },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/trash?project=other"
+expect = [{ pointer = "/cards", equals = [] }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/board?project=demo"
+expect = [{ pointer = "/cards", equals = [] }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/jobs/0/status", equals = "cancelled" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Cancelled", error = "cancelled", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/trash"
+expect = [{ pointer = "/cards/0/deletion/status", equals = "hidden" }]

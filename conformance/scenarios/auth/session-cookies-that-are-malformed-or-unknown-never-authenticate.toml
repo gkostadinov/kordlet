@@ -1,0 +1,121 @@
+name = "session-cookies-that-are-malformed-or-unknown-never-authenticate"
+area = "auth"
+description = """
+A cookie that is missing, too short, too long, mis-named, unparsable or merely well-formed but unknown never
+authenticates, on any route, and never overrides a bearer credential: a request that carries an Authorization
+header is judged by that header alone, valid or not."""
+guarantees = [8, 15]
+covers = ["tests/test_auth.py::test_expired_and_malformed_cookie_never_authenticate"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+auth = { rp_id = "example.com", origin = "https://app.example.com" }
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "app.example.com", Origin = "https://app.example.com", Cookie = "kordlet_session=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+status = 403
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "app.example.com", Origin = "https://app.example.com", Cookie = "kordlet_session=short" }
+status = 403
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "app.example.com", Origin = "https://app.example.com", Cookie = "kordlet_session=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+status = 403
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "app.example.com", Origin = "https://app.example.com", Cookie = "kordlet_session=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;" }
+status = 403
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "app.example.com", Origin = "https://app.example.com", Cookie = "other_session=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+status = 403
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "app.example.com", Origin = "https://app.example.com", Cookie = "invalid[=cookie" }
+status = 403
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "app.example.com", Origin = "https://app.example.com", Cookie = "kordlet_session=" }
+status = 403
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "app.example.com", Origin = "https://app.example.com", Cookie = "kordlet_session=!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" }
+status = 403
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "none"
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Cookie", idempotency_key = "cookie" }
+headers = { Host = "app.example.com", Origin = "https://app.example.com", Cookie = "kordlet_session=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "app.example.com", Origin = "https://app.example.com", Cookie = "kordlet_session=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+expect = [{ pointer = "/runs", len = 0 }]
+
+[[step]]
+as = "bearer:not-a-real-credential"
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "app.example.com", Origin = "https://app.example.com", Cookie = "kordlet_session=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+status = 403
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/api/v1/devices"
+headers = { Host = "app.example.com", Origin = "https://app.example.com", Cookie = "kordlet_session=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+status = 403
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/api/v1/auth/devices"
+headers = { Host = "app.example.com", Origin = "https://app.example.com", Cookie = "kordlet_session=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/runs", len = 0 }]

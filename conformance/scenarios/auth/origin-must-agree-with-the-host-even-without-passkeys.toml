@@ -1,0 +1,46 @@
+name = "origin-must-agree-with-the-host-even-without-passkeys"
+area = "auth"
+description = """
+Without passkeys the only browser rule is that an Origin, when present, names the host the request was sent to.
+A page served from one host cannot drive the API of another with the owner's credential."""
+guarantees = [8, 15]
+covers = ["swarmhub/server.py::Handler._origin"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "workspace.example.com", Origin = "https://workspace.example.com" }
+expect = [{ pointer = "/runs", len = 0 }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "workspace.example.com", Origin = "http://workspace.example.com" }
+expect = [{ pointer = "/runs", len = 0 }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "workspace.example.com", Origin = "https://other.example.com" }
+status = 403
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+headers = { Host = "workspace.example.com:8443", Origin = "https://workspace.example.com" }
+status = 403
+
+[[step]]
+path = "/api/v1/control"
+body = { paused = true }
+headers = { Host = "workspace.example.com", Origin = "https://other.example.com" }
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/paused", equals = false }]
