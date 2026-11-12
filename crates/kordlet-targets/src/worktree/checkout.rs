@@ -1,1 +1,1287 @@
-//! Checkout. Not built yet.
+//! Attempt-scoped checkouts: Git invocation with the owner's configuration isolated, project and checkout
+//! identity, and `Workspace::prepare`, which builds the worktree of one attempt from the run's base commit and the
+//! bundles of the steps it depends on.
+//!
+//! Ported from `swarmhub/worker.py:763-880` and `_workspace` (`:1043-1161`). The branch of an attempt is
+//! `codex/swarm-<worker>-<job>-attempt-N`; every attempt gets its own worktree, so in parity mode the worktree lock
+//! never contends.
+
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use kordlet_proc::CancelToken;
+use kordlet_proc::run::{BoundedCommand, CollectSink, RunError, Runner, SystemRunner};
+use kordlet_types::failure::{FailureClass, FailureCode, from_v1_reason};
+use serde::{Deserialize, Serialize};
+
+use super::bundle::ArtifactSource;
+use super::registry::{APP_WORKTREES, JOB_WORKTREES, Registry};
+use super::sync::{self, SourceContext, SourceSyncSpec};
+use super::wtlock::{Guard, Holder, WorktreeLock};
+
+/// The prefix of a worktree this worker places inside an owner's checkout.
+pub const OWNER_WORKTREE_PREFIX: &str = "kordlet-";
+/// Installed dependencies are never committed and never count as uncommitted work.
+pub const DEPENDENCY_EXCLUDES: [&str; 4] = [
+    ":(exclude,glob)**/node_modules/**",
+    ":(exclude).kordlet-dependencies",
+    ":(exclude,glob)**/.yarn/**",
+    ":(exclude,glob)**/.pnp.*",
+];
+/// How long a Git command may run unless the caller says otherwise.
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(45);
+
+// ------------------------------------------------------------------------------------------------------ failures
+
+/// A failure with one detail line; the line is bounded and never carries more than the last 1200 characters.
+pub(crate) fn fail(class: FailureClass, code: &str, detail: &str) -> FailureCode {
+    let base = FailureCode::new(class, code).unwrap_or_else(|_| FailureCode::unclassified());
+    base.with_param("detail", tail(detail, 1200))
+}
+
+/// A failure by v1 reason (`from_v1_reason`) with one detail line.
+pub(crate) fn v1_fail(reason: &str, detail: &str) -> FailureCode {
+    from_v1_reason(reason).with_param("detail", tail(detail, 1200))
+}
+
+/// `workspace.checkout_failed`.
+pub(crate) fn checkout_failed(detail: &str) -> FailureCode {
+    fail(FailureClass::Workspace, "checkout_failed", detail)
+}
+
+fn tail(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    chars[chars.len().saturating_sub(max)..].iter().collect()
+}
+
+/// A Git revision as the controller sends it: 40 lower-case hexadecimal digits.
+pub fn is_revision(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn revision(value: &str) -> Result<String, FailureCode> {
+    if is_revision(value) {
+        Ok(value.to_string())
+    } else {
+        Err(fail(
+            FailureClass::Integrity,
+            "reference_mismatch",
+            "Invalid Git revision in job workspace",
+        ))
+    }
+}
+
+/// An identifier as v1 accepts it: `[A-Za-z0-9][A-Za-z0-9_.-]{0,95}`.
+pub fn is_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && value.len() <= 96
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+pub(crate) fn identifier(value: &str, what: &str) -> Result<String, FailureCode> {
+    if is_identifier(value) {
+        Ok(value.to_string())
+    } else {
+        Err(checkout_failed(&format!("Invalid {what}")))
+    }
+}
+
+/// A path as it is handed to Git: verbatim on Windows, so long paths work.
+pub fn path_arg(path: &Path) -> String {
+    let text = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        kordlet_proc::windows::to_verbatim(&text)
+    }
+    #[cfg(not(windows))]
+    {
+        text
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------ Git
+
+/// What a Git command printed.
+#[derive(Debug, Clone)]
+pub struct GitOut {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl GitOut {
+    /// Exit code zero.
+    pub fn ok(&self) -> bool {
+        self.code == Some(0)
+    }
+    /// Standard output, trimmed.
+    pub fn text(&self) -> &str {
+        self.stdout.trim()
+    }
+    /// Standard output as lines.
+    pub fn lines(&self) -> Vec<String> {
+        self.stdout.lines().map(str::to_string).collect()
+    }
+}
+
+/// Removes secrets from text before it reaches a failure.
+pub type Redactor = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+/// Runs Git as a bounded child with a fixed identity and no signing. Inside an owner's checkout it never runs the
+/// owner's hooks and switches off automatic gc and maintenance.
+#[derive(Clone)]
+pub struct Git {
+    runner: Arc<dyn Runner>,
+    state: PathBuf,
+    owner_roots: Arc<Mutex<BTreeSet<String>>>,
+    cancel: CancelToken,
+    redact: Redactor,
+}
+
+impl std::fmt::Debug for Git {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Git")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Git {
+    /// Git run by the system runner, keeping its private files under `state`.
+    pub fn new(state: &Path) -> Self {
+        Git::with_runner(state, Arc::new(SystemRunner))
+    }
+
+    /// Git run by another runner (a scripted one in tests).
+    pub fn with_runner(state: &Path, runner: Arc<dyn Runner>) -> Self {
+        Git {
+            runner,
+            state: state.to_path_buf(),
+            owner_roots: Arc::default(),
+            cancel: CancelToken::new(),
+            redact: Arc::new(|text| text.to_string()),
+        }
+    }
+
+    /// Every command stops when this token is cancelled.
+    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Text of a failure goes through this first.
+    pub fn with_redactor(mut self, redact: Redactor) -> Self {
+        self.redact = redact;
+        self
+    }
+
+    /// Text with the secrets of this worker removed.
+    pub fn redacted(&self, text: &str) -> String {
+        (self.redact)(text)
+    }
+
+    /// Marks a directory as an owner's checkout: Git there never runs hooks or automatic maintenance.
+    pub fn adopt_owner_root(&self, root: &Path) {
+        if let Ok(mut roots) = self.owner_roots.lock() {
+            roots.insert(root.to_string_lossy().into_owned());
+        }
+    }
+
+    fn owner_config(&self, root: &Path) -> Vec<String> {
+        let text = root.to_string_lossy();
+        let inside = self.owner_roots.lock().is_ok_and(|roots| {
+            roots
+                .iter()
+                .any(|owner| *text == **owner || text.starts_with(&format!("{owner}{}", std::path::MAIN_SEPARATOR)))
+        });
+        if !inside {
+            return Vec::new();
+        }
+        let hooks = self.state.join("no-git-hooks");
+        let _ = kordlet_proc::private_dir(&hooks);
+        vec![
+            "-c".into(),
+            format!("core.hooksPath={}", path_arg(&hooks)),
+            "-c".into(),
+            "gc.auto=0".into(),
+            "-c".into(),
+            "maintenance.auto=false".into(),
+        ]
+    }
+
+    /// Runs `git -C root args` and returns its output whatever the exit code; a command that could not run, timed
+    /// out, was cancelled or printed more than the caps allow is a failure.
+    pub fn run_unchecked(&self, root: &Path, args: &[&str], timeout: Duration) -> Result<GitOut, FailureCode> {
+        let mut argv: Vec<OsString> = [
+            "git",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=Kordlet",
+            "-c",
+            "user.email=kordlet@localhost",
+            "-c",
+            "core.longpaths=true",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        argv.extend(self.owner_config(root).into_iter().map(OsString::from));
+        argv.push("-C".into());
+        argv.push(path_arg(root).into());
+        argv.extend(args.iter().map(OsString::from));
+        let command = BoundedCommand::new(argv, root, timeout);
+        let mut sink = CollectSink::default();
+        match self.runner.run(&command, &mut sink, &self.cancel) {
+            Ok(result) if result.timed_out => Err(v1_fail("timeout", "Git command interrupted: timeout")),
+            Ok(result) if result.stdout_truncated || result.stderr_truncated => Err(v1_fail(
+                "output_limit",
+                "Git command printed more than the output limit",
+            )),
+            Ok(result) => Ok(GitOut {
+                code: result.exit_code,
+                stdout: String::from_utf8_lossy(&sink.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&sink.stderr).into_owned(),
+            }),
+            Err(RunError::Cancelled { .. }) => Err(v1_fail("cancelled", "Git command interrupted: cancelled")),
+            Err(RunError::CleanupFailed { .. }) => Err(fail(
+                FailureClass::Workspace,
+                "cleanup_failed",
+                "A Git process tree could not be confirmed stopped",
+            )),
+            Err(RunError::Refused(why)) => Err(v1_fail("executable_missing", &why)),
+            Err(RunError::Spawn(error)) => Err(v1_fail(
+                "executable_missing",
+                &format!("Git command unavailable: {error}"),
+            )),
+        }
+    }
+
+    /// Runs Git and fails on a non-zero exit with the redacted tail of its message.
+    pub fn run(&self, root: &Path, args: &[&str], timeout: Duration) -> Result<GitOut, FailureCode> {
+        let out = self.run_unchecked(root, args, timeout)?;
+        if out.ok() {
+            return Ok(out);
+        }
+        let message = if out.stderr.trim().is_empty() {
+            out.stdout.trim()
+        } else {
+            out.stderr.trim()
+        };
+        let detail = tail(&(self.redact)(message), 1200);
+        if detail.contains("No space left on device") {
+            return Err(fail(
+                FailureClass::Workspace,
+                "disk_full",
+                &format!("This machine is out of disk space: {detail}"),
+            ));
+        }
+        Err(checkout_failed(&format!("Git operation failed: {detail}")))
+    }
+
+    /// `run` with the default timeout.
+    pub fn git(&self, root: &Path, args: &[&str]) -> Result<GitOut, FailureCode> {
+        self.run(root, args, GIT_TIMEOUT)
+    }
+
+    /// `run_unchecked` with the default timeout.
+    pub fn try_git(&self, root: &Path, args: &[&str]) -> Result<GitOut, FailureCode> {
+        self.run_unchecked(root, args, GIT_TIMEOUT)
+    }
+
+    /// Whether `ancestor` is an ancestor of `descendant`.
+    pub fn is_ancestor(&self, root: &Path, ancestor: &str, descendant: &str) -> Result<bool, FailureCode> {
+        Ok(self
+            .try_git(root, &["merge-base", "--is-ancestor", ancestor, descendant])?
+            .ok())
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------ job and project
+
+/// A reference to a bundle held by the controller, with the digest it must have.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleRef {
+    pub id: String,
+    pub head: String,
+    pub base_commit: String,
+    pub sha256: String,
+}
+
+/// The verified change of an earlier step that an implementation applies to a newer destination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrationSpec {
+    pub base_commit: String,
+    pub head: String,
+    #[serde(default)]
+    pub bundle: Option<BundleRef>,
+    #[serde(default)]
+    pub mechanical: bool,
+}
+
+/// What the controller pins about a job's source.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSpec {
+    #[serde(default)]
+    pub base_commit: Option<String>,
+    #[serde(default)]
+    pub source_context: Option<SourceContext>,
+    #[serde(default)]
+    pub required_ancestor_commits: Vec<String>,
+    #[serde(default)]
+    pub bundles: Vec<BundleRef>,
+    #[serde(default)]
+    pub expected_commit: Option<String>,
+    #[serde(default)]
+    pub integration: Option<IntegrationSpec>,
+}
+
+/// The fields of a leased job the workspace needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobSpec {
+    pub id: String,
+    pub run_id: String,
+    pub project: String,
+    pub stage: String,
+    #[serde(default = "first_attempt")]
+    pub attempt: u32,
+    /// The fence the attempt runs under; it is recorded with the worktree lock.
+    #[serde(default)]
+    pub fence: u64,
+    /// The lease token an upload carries.
+    #[serde(default)]
+    pub lease_token: String,
+    #[serde(default)]
+    pub workspace: WorkspaceSpec,
+}
+
+fn first_attempt() -> u32 {
+    1
+}
+
+impl JobSpec {
+    /// `<job>-attempt-N`, the name of the attempt's worktree.
+    pub fn attempt_name(&self) -> Result<String, FailureCode> {
+        if !(1..=100).contains(&self.attempt) {
+            return Err(checkout_failed("Invalid job attempt"));
+        }
+        Ok(format!("{}-attempt-{}", identifier(&self.id, "job id")?, self.attempt))
+    }
+}
+
+/// Where a project's Claude Desktop or Codex app checkout comes from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AppProjectRoot {
+    /// Discovery, when the worker enabled it.
+    #[default]
+    Default,
+    /// Never place worktrees in an owner's checkout.
+    Disabled,
+    /// This main checkout of the enrolled repository.
+    Path(PathBuf),
+}
+
+/// An enrolled project as the worker holds it.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectSpec {
+    pub root: PathBuf,
+    pub github_repo: Option<String>,
+    pub default_branch: Option<String>,
+    /// The ref a base is read from when the controller pins none; `HEAD` when absent.
+    pub base_ref: Option<String>,
+    pub source_sync: Option<SourceSyncSpec>,
+    /// The root is a worker-private source clone.
+    pub managed: bool,
+    pub app_project_root: AppProjectRoot,
+}
+
+/// Settings of the worker's workspace.
+#[derive(Debug, Clone)]
+pub struct WorkspaceConfig {
+    pub worker_id: String,
+    /// The worker's private state directory.
+    pub state: PathBuf,
+    /// `<worktrees>/<project>/<run>/<job>-attempt-N`.
+    pub worktrees: PathBuf,
+    /// Finished agent checkouts are removed after this many hours (72 in v1).
+    pub job_retention_hours: f64,
+    /// Finished owner-checkout worktrees are removed after this many hours (72 in v1).
+    pub owner_retention_hours: f64,
+    /// The worker claims nothing below this much free disk (5 GiB in v1).
+    pub min_free_bytes: u64,
+    /// Worktrees live in an owner-chosen folder and inherit its permissions instead of being private.
+    pub external_worktrees: bool,
+    /// Place a Claude job's worktree inside the owner's checkout of the same repository.
+    pub app_projects: bool,
+    /// Main checkouts the apps already show as projects, ranked by the caller (discovery of them reads the apps'
+    /// own state and is not done here).
+    pub app_project_candidates: Vec<PathBuf>,
+    /// Dependency installs are excluded from "unfinished work".
+    pub dependency_enabled: bool,
+}
+
+impl WorkspaceConfig {
+    /// v1's defaults for a worker with this id, state directory and worktree root.
+    pub fn new(worker_id: &str, state: &Path, worktrees: &Path) -> Self {
+        WorkspaceConfig {
+            worker_id: worker_id.to_string(),
+            state: state.to_path_buf(),
+            worktrees: worktrees.to_path_buf(),
+            job_retention_hours: 72.0,
+            owner_retention_hours: 72.0,
+            min_free_bytes: super::retention::CLAIM_FLOOR_BYTES,
+            external_worktrees: false,
+            app_projects: false,
+            app_project_candidates: Vec::new(),
+            dependency_enabled: true,
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------ workspace
+
+/// A repeated merge of dependency heads that an implementation step resolves itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeResolution {
+    /// The first head that conflicted.
+    pub head: String,
+    pub conflicts: Vec<String>,
+    /// Heads imported after the conflict, left for the agent to merge.
+    pub remaining: Vec<String>,
+}
+
+/// The worker's workspace: makes, tracks and removes attempt checkouts.
+#[derive(Debug)]
+pub struct Workspace {
+    pub(crate) cfg: WorkspaceConfig,
+    pub(crate) git: Git,
+    pub(crate) registry: Registry,
+}
+
+/// A prepared checkout of one attempt. Dropping it releases the worktree lock.
+#[derive(Debug)]
+pub struct Checkout {
+    pub(crate) path: PathBuf,
+    pub(crate) base: String,
+    pub(crate) branch: Option<String>,
+    pub(crate) job: JobSpec,
+    pub(crate) merge_resolution: Option<MergeResolution>,
+    pub(crate) git: Git,
+    pub(crate) state: PathBuf,
+    pub(crate) dependency_enabled: bool,
+    pub(crate) _guard: Guard,
+}
+
+impl Checkout {
+    /// The worktree directory.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    /// The run's base commit.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+    /// The attempt's branch; none for a detached worktree in an owner's checkout.
+    pub fn branch(&self) -> Option<&str> {
+        self.branch.as_deref()
+    }
+    /// The dependency merge the step has to resolve, if one conflicted.
+    pub fn merge_resolution(&self) -> Option<&MergeResolution> {
+        self.merge_resolution.as_ref()
+    }
+    /// The commit the worktree is at.
+    pub fn head(&self) -> Result<String, FailureCode> {
+        revision(self.git.git(&self.path, &["rev-parse", "HEAD"])?.text())
+    }
+}
+
+fn now_s() -> f64 {
+    kordlet_proc::clock::wall_us().0 as f64 / 1e6
+}
+
+impl Workspace {
+    /// A workspace that runs the system's Git.
+    pub fn new(cfg: WorkspaceConfig) -> Self {
+        let git = Git::new(&cfg.state);
+        Workspace::with_git(cfg, git)
+    }
+
+    /// A workspace with its own Git runner (cancellation, redaction, a scripted runner).
+    pub fn with_git(cfg: WorkspaceConfig, git: Git) -> Self {
+        let registry = Registry::new(&cfg.state);
+        Workspace { cfg, git, registry }
+    }
+
+    /// The Git runner.
+    pub fn git(&self) -> &Git {
+        &self.git
+    }
+
+    /// The settings.
+    pub fn config(&self) -> &WorkspaceConfig {
+        &self.cfg
+    }
+
+    /// The registries.
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    fn branch_of(&self, attempt: &str) -> String {
+        format!("codex/swarm-{}-{attempt}", self.cfg.worker_id)
+    }
+
+    // -------------------------------------------------------------------------------------------- identity
+
+    /// `host/owner/repo`, lower case, of a project: its trusted GitHub repository, else its enrolled root's origin.
+    pub fn project_identity(&self, project: &ProjectSpec) -> Option<String> {
+        if let Some(repo) = &project.github_repo
+            && sync::is_repo_name(repo)
+        {
+            return Some(format!("github.com/{}", repo.to_lowercase()));
+        }
+        if project.root.is_absolute() && project.root.is_dir() {
+            let out = self
+                .git
+                .run_unchecked(
+                    &project.root,
+                    &["config", "--get", "remote.origin.url"],
+                    Duration::from_secs(10),
+                )
+                .ok()?;
+            return sync::repo_identity(out.text());
+        }
+        None
+    }
+
+    /// The identity of a main (not linked, not bare) checkout whose top level is `path`.
+    pub fn main_checkout_identity(&self, path: &Path) -> Option<String> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        let dot_git = std::fs::symlink_metadata(path.join(".git")).ok()?;
+        if !path.is_absolute() || meta.file_type().is_symlink() || !dot_git.is_dir() {
+            return None;
+        }
+        let real = path.canonicalize().ok()?;
+        let probe = self
+            .git
+            .run_unchecked(
+                &real,
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--show-toplevel",
+                    "--git-common-dir",
+                ],
+                Duration::from_secs(10),
+            )
+            .ok()?;
+        let lines = probe.lines();
+        if !probe.ok() || lines.len() != 2 {
+            return None;
+        }
+        let top = Path::new(&lines[0]).canonicalize().ok()?;
+        let common = Path::new(&lines[1]).canonicalize().ok()?;
+        if top != real || common != real.join(".git").canonicalize().ok()? {
+            return None;
+        }
+        let origin = self
+            .git
+            .run_unchecked(
+                &real,
+                &["config", "--get", "remote.origin.url"],
+                Duration::from_secs(10),
+            )
+            .ok()?;
+        sync::repo_identity(origin.text())
+    }
+
+    /// The owner's own checkout of this repository, when placing worktrees there is switched on and a main checkout
+    /// of the enrolled repository is known; none otherwise, and then nothing changes.
+    pub fn owner_checkout(&self, project: &ProjectSpec) -> Option<PathBuf> {
+        let identity = self.project_identity(project);
+        match &project.app_project_root {
+            AppProjectRoot::Disabled => None,
+            AppProjectRoot::Path(path) => {
+                let found = self.main_checkout_identity(path)?;
+                if identity.as_ref().is_some_and(|expected| *expected != found) {
+                    return None;
+                }
+                let root = path.canonicalize().ok()?;
+                self.git.adopt_owner_root(&root);
+                Some(root)
+            }
+            AppProjectRoot::Default => {
+                if !self.cfg.app_projects || !project.managed {
+                    return None;
+                }
+                let identity = identity?;
+                let mut ranked: Vec<(String, &PathBuf)> = Vec::new();
+                for folder in self.cfg.app_project_candidates.iter().take(128) {
+                    if let Some(found) = self.main_checkout_identity(folder)
+                        && !ranked.iter().any(|(known, _)| *known == found)
+                    {
+                        ranked.push((found, folder));
+                    }
+                }
+                let folder = ranked.into_iter().find(|(found, _)| *found == identity)?.1;
+                let root = folder.canonicalize().ok()?;
+                let managed = project.root.canonicalize().ok();
+                if root.starts_with(&self.cfg.state) || managed.as_ref() == Some(&root) {
+                    return None;
+                }
+                self.git.adopt_owner_root(&root);
+                Some(root)
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------------------------- prepare
+
+    /// Builds the worktree of one attempt and returns it holding the worktree lock.
+    ///
+    /// The lock is taken before anything is touched. The base is the controller's pinned commit (synchronised from
+    /// an enrolled branch first when the run has a source), the enrolled base ref otherwise. Dependency bundles are
+    /// downloaded, verified against their digest, fetched and merged; the exact tested commit, when pinned, must be
+    /// what the worktree ends at.
+    pub fn prepare(
+        &self,
+        job: &JobSpec,
+        project: &ProjectSpec,
+        artifacts: &dyn ArtifactSource,
+    ) -> Result<Checkout, FailureCode> {
+        let root = project.root.canonicalize().ok().filter(|r| r.is_dir()).ok_or_else(|| {
+            checkout_failed("Enrolled project root is unavailable").with_param("v1_reason", "runtime_missing")
+        })?;
+        let attempt = job.attempt_name()?;
+        let parent = self
+            .cfg
+            .worktrees
+            .join(identifier(&job.project, "project")?)
+            .join(identifier(&job.run_id, "run id")?);
+        let path = parent.join(&attempt);
+        if self.cfg.external_worktrees {
+            std::fs::create_dir_all(&parent).map_err(|e| checkout_failed(&e.to_string()))?;
+        } else {
+            kordlet_proc::private_dir(&parent).map_err(|e| checkout_failed(&e.to_string()))?;
+        }
+        let guard =
+            WorktreeLock::acquire(&path, Holder::current(&job.id, job.attempt, job.fence)).map_err(
+                |busy| match busy.holder {
+                    Some(holder) => fail(FailureClass::Capacity, "workspace_busy", &busy_text(&holder))
+                        .with_param("holder_step", holder.step)
+                        .with_param("holder_attempt", holder.attempt),
+                    None => fail(
+                        FailureClass::Workspace,
+                        "locked",
+                        &busy.error.unwrap_or_else(|| "the worktree is locked".into()),
+                    ),
+                },
+            )?;
+        if path.exists() {
+            return Err(checkout_failed(
+                "Job worktree already exists; inspect interrupted work before replaying",
+            ));
+        }
+        let spec = &job.workspace;
+        let mut base = spec.base_commit.clone();
+        if let Some(context) = &spec.source_context {
+            if base.is_none() && !matches!(job.stage.as_str(), "plan" | "brainstorm") {
+                return Err(fail(
+                    FailureClass::Integrity,
+                    "reference_mismatch",
+                    "Source-synchronized stages require the accepted planner's pinned base commit",
+                ));
+            }
+            base = Some(sync::synchronize(
+                &self.git,
+                &root,
+                project,
+                context,
+                base.as_deref(),
+                &job.run_id,
+            )?);
+        } else if project.source_sync.is_some() {
+            return Err(checkout_failed(
+                "Controller did not supply this worker's enrolled source branch; replan the task",
+            ));
+        }
+        let base = match base {
+            Some(base) => base,
+            None => {
+                let reference = project.base_ref.as_deref().unwrap_or("HEAD");
+                if reference.is_empty() || reference.starts_with('-') || reference.contains('\0') {
+                    return Err(checkout_failed("Invalid enrolled base ref"));
+                }
+                self.git
+                    .git(&root, &["rev-parse", "--verify", &format!("{reference}^{{commit}}")])?
+                    .text()
+                    .to_string()
+            }
+        };
+        let base = revision(&base)?;
+        if !self
+            .git
+            .try_git(&root, &["cat-file", "-e", &format!("{base}^{{commit}}")])?
+            .ok()
+        {
+            return Err(fail(
+                FailureClass::Workspace,
+                "base_missing",
+                "Run base commit is missing from this worker; synchronize the enrolled repository",
+            ));
+        }
+        if spec.required_ancestor_commits.len() > 12 || spec.required_ancestor_commits.iter().any(|c| !is_revision(c)) {
+            return Err(fail(
+                FailureClass::Integrity,
+                "reference_mismatch",
+                "Invalid merged prerequisite commits",
+            ));
+        }
+        for commit in &spec.required_ancestor_commits {
+            if !self.git.is_ancestor(&root, commit, &base)? {
+                return Err(fail(
+                    FailureClass::Integrity,
+                    "reference_mismatch",
+                    "The frozen source branch does not contain the required merged prerequisite; refresh source before continuing",
+                ));
+            }
+        }
+        let owner = self.owner_checkout(project);
+        let mut placement = owner.as_ref().map(|owner| {
+            owner
+                .join(".claude")
+                .join("worktrees")
+                .join(format!("{OWNER_WORKTREE_PREFIX}{attempt}"))
+        });
+        if let (Some(owner), Some(place)) = (&owner, &placement) {
+            // Only where the owner's checkout ignores it, so its `git status` never changes.
+            let relative = place.strip_prefix(owner).unwrap_or(place);
+            if !self
+                .git
+                .try_git(owner, &["check-ignore", "-q", &relative.to_string_lossy()])?
+                .ok()
+            {
+                placement = None;
+            }
+        }
+        let (path, branch) = match (&owner, &placement) {
+            (Some(owner), Some(_)) => (self.owner_worktree(job, owner, &root, &base, &attempt)?, None),
+            _ => {
+                let branch = self.branch_of(&attempt);
+                self.registry
+                    .record(JOB_WORKTREES, &path, |e| {
+                        e.job_id = Some(job.id.clone());
+                        e.stage = Some(job.stage.clone());
+                        e.created_at = Some(now_s());
+                        e.finished_at = None;
+                    })
+                    .map_err(|e| checkout_failed(&e.to_string()))?;
+                self.git
+                    .git(&root, &["worktree", "add", "-b", &branch, &path_arg(&path), &base])?;
+                (path, Some(branch))
+            }
+        };
+        let merge_resolution = self.import_bundles(job, &path, &base, artifacts)?;
+        if let Some(expected) = &spec.expected_commit {
+            let head = self.git.git(&path, &["rev-parse", "HEAD"])?;
+            if head.text() != revision(expected)? {
+                return Err(fail(
+                    FailureClass::Integrity,
+                    "source_mismatch",
+                    "Workspace does not match exact tested commit",
+                ));
+            }
+        }
+        Ok(Checkout {
+            path,
+            base,
+            branch,
+            job: job.clone(),
+            merge_resolution,
+            git: self.git.clone(),
+            state: self.cfg.state.clone(),
+            dependency_enabled: self.cfg.dependency_enabled,
+            _guard: guard,
+        })
+    }
+
+    /// A detached, locked linked worktree of the owner's checkout under `<owner>/.claude/worktrees`, so the apps
+    /// file the session under the owner's project. No branch or ref is created and hooks never run.
+    fn owner_worktree(
+        &self,
+        job: &JobSpec,
+        owner: &Path,
+        root: &Path,
+        base: &str,
+        attempt: &str,
+    ) -> Result<PathBuf, FailureCode> {
+        let path = owner
+            .join(".claude")
+            .join("worktrees")
+            .join(format!("{OWNER_WORKTREE_PREFIX}{attempt}"));
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return Err(checkout_failed(
+                "Job worktree already exists; inspect interrupted work before replaying",
+            ));
+        }
+        if !self
+            .git
+            .try_git(owner, &["cat-file", "-e", &format!("{base}^{{commit}}")])?
+            .ok()
+        {
+            // Objects only: no refs, no FETCH_HEAD in the owner's repository.
+            self.git.run(
+                owner,
+                &["fetch", "--no-tags", "--no-write-fetch-head", &path_arg(root), base],
+                Duration::from_secs(300),
+            )?;
+        }
+        self.registry
+            .record(APP_WORKTREES, &path, |e| {
+                e.owner = Some(owner.to_string_lossy().into_owned());
+                e.job_id = Some(job.id.clone());
+                e.created_at = Some(now_s());
+                e.finished_at = None;
+            })
+            .map_err(|e| checkout_failed(&e.to_string()))?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| checkout_failed(&e.to_string()))?;
+        }
+        self.git.run(
+            owner,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                "--lock",
+                "--reason",
+                &format!("Kordlet job {}", job.id),
+                &path_arg(&path),
+                base,
+            ],
+            Duration::from_secs(300),
+        )?;
+        Ok(path)
+    }
+}
+
+fn busy_text(holder: &Holder) -> String {
+    format!(
+        "the worktree is held by step {} attempt {} (fence {})",
+        holder.step, holder.attempt, holder.fence
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use kordlet_proc::EnvSpec;
+    use kordlet_proc::run::{OutputSink, RunResult};
+    use kordlet_testkit::fixture_repo::{FixtureRepo, RepoSpec};
+
+    use super::super::bundle::fake::MemoryArtifacts;
+    use super::super::retention::GcPolicy;
+    use super::*;
+    use kordlet_types::time::TsUs;
+
+    /// Runs Git with no home directory, so no developer configuration reaches a test, and answers the
+    /// question "which remote is origin" with a GitHub address while every other call hits the real repository.
+    struct Hermetic {
+        github: bool,
+    }
+
+    impl Runner for Hermetic {
+        fn run(
+            &self,
+            cmd: &BoundedCommand,
+            sink: &mut dyn OutputSink,
+            cancel: &CancelToken,
+        ) -> Result<kordlet_proc::RunResult, RunError> {
+            let words: Vec<String> = cmd.argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            if self.github && words.windows(2).any(|w| w == ["remote", "get-url"]) {
+                sink.stdout(b"https://github.com/acme/demo.git\n");
+                return Ok(RunResult {
+                    exit_code: Some(0),
+                    signal: None,
+                    timed_out: false,
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                });
+            }
+            let mut hermetic = cmd.clone();
+            hermetic.env = EnvSpec::Allowlist(
+                ["PATH", "SystemRoot", "TEMP", "TMP"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            );
+            SystemRunner.run(&hermetic, sink, cancel)
+        }
+    }
+
+    struct Rig {
+        dir: tempfile::TempDir,
+        repo: FixtureRepo,
+        ws: Workspace,
+        art: MemoryArtifacts,
+    }
+
+    fn rig(github: bool) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = FixtureRepo::create(
+            &dir.path().join("src"),
+            &RepoSpec {
+                name: "demo".into(),
+                branch: "main".into(),
+                files: BTreeMap::from([("README.md".to_string(), "one\ntwo\nthree\n".to_string())]),
+                commits: vec![],
+            },
+        )
+        .unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let cfg = WorkspaceConfig::new("worker-1", &state, &dir.path().join("worktrees"));
+        let runner = Git::with_runner(&state, Arc::new(Hermetic { github }));
+        Rig {
+            dir,
+            repo,
+            ws: Workspace::with_git(cfg, runner),
+            art: MemoryArtifacts::default(),
+        }
+    }
+
+    fn job(id: &str, stage: &str, attempt: u32) -> JobSpec {
+        JobSpec {
+            id: id.into(),
+            run_id: "run-1".into(),
+            project: "demo".into(),
+            stage: stage.into(),
+            attempt,
+            fence: 1,
+            lease_token: "lease".into(),
+            workspace: WorkspaceSpec::default(),
+        }
+    }
+
+    fn project(rig: &Rig) -> ProjectSpec {
+        ProjectSpec {
+            root: rig.repo.path().to_path_buf(),
+            ..ProjectSpec::default()
+        }
+    }
+
+    fn commit(c: &Checkout, file: &str, text: &str) {
+        std::fs::write(c.path().join(file), text).unwrap();
+        c.git.git(c.path(), &["add", "-A"]).unwrap();
+        c.git.git(c.path(), &["commit", "-q", "-m", "change"]).unwrap();
+    }
+
+    fn reference(ev: &super::super::bundle::GitEvidence) -> BundleRef {
+        let bundle = ev.bundle.clone().unwrap();
+        BundleRef {
+            id: bundle.id,
+            head: bundle.head,
+            base_commit: bundle.base_commit,
+            sha256: bundle.sha256,
+        }
+    }
+
+    fn code(error: &FailureCode) -> String {
+        error.full_code()
+    }
+
+    #[test]
+    fn an_attempt_gets_its_own_worktree_and_branch_and_a_busy_one_is_reported() {
+        let rig = rig(false);
+        let first = rig
+            .ws
+            .prepare(&job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert_eq!(first.branch(), Some("codex/swarm-worker-1-j1-attempt-1"));
+        assert_eq!(first.head().unwrap(), rig.repo.head());
+        assert!(first.path().ends_with("demo/run-1/j1-attempt-1"));
+        // The same attempt while the first still holds its lock is busy, not a second checkout.
+        let busy = rig
+            .ws
+            .prepare(&job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap_err();
+        assert_eq!(code(&busy), "capacity.workspace_busy");
+        drop(first);
+        let again = rig
+            .ws
+            .prepare(&job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap_err();
+        assert!(again.params["detail"].as_str().unwrap().contains("already exists"));
+        // A later attempt is a fresh worktree.
+        let second = rig
+            .ws
+            .prepare(&job("j1", "implement", 2), &project(&rig), &rig.art)
+            .unwrap();
+        assert!(second.path().ends_with("j1-attempt-2"));
+        let missing = ProjectSpec {
+            root: rig.dir.path().join("gone"),
+            ..ProjectSpec::default()
+        };
+        assert!(rig.ws.prepare(&job("j9", "plan", 1), &missing, &rig.art).is_err());
+    }
+
+    #[test]
+    fn a_dependency_bundle_is_verified_merged_and_a_conflict_is_left_to_the_implementing_step() {
+        let rig = rig(false);
+        let mut refs = Vec::new();
+        for (id, text) in [("x1", "ONE\ntwo\nthree\n"), ("x2", "uno\ntwo\nthree\n")] {
+            let step = rig
+                .ws
+                .prepare(&job(id, "implement", 1), &project(&rig), &rig.art)
+                .unwrap();
+            commit(&step, "README.md", text);
+            refs.push(reference(&step.upload_bundle(&rig.art).unwrap()));
+        }
+        let mut merge = job("y1", "implement", 1);
+        merge.workspace.base_commit = Some(rig.repo.head().to_string());
+        merge.workspace.bundles = vec![refs[0].clone()];
+        let clean = rig.ws.prepare(&merge, &project(&rig), &rig.art).unwrap();
+        assert_eq!(clean.head().unwrap(), refs[0].head);
+        assert!(clean.merge_resolution().is_none());
+        drop(clean);
+        // A digest that is not the one the controller recorded is refused before Git sees the file.
+        let mut tampered = merge.clone();
+        tampered.id = "y2".into();
+        tampered.workspace.bundles[0].sha256 = "0".repeat(64);
+        let refused = rig.ws.prepare(&tampered, &project(&rig), &rig.art).unwrap_err();
+        assert_eq!(code(&refused), "integrity.checksum_mismatch");
+        // Two steps that changed the same line: the implementation step resolves it, a review step fails.
+        let mut both = job("y3", "implement", 1);
+        both.workspace.bundles = refs.clone();
+        let step = rig.ws.prepare(&both, &project(&rig), &rig.art).unwrap();
+        let resolution = step.merge_resolution().unwrap();
+        assert_eq!(resolution.conflicts, ["README.md"]);
+        assert!(step.check_merge_resolution(false).is_err(), "markers remain");
+        std::fs::write(step.path().join("README.md"), "merged\ntwo\nthree\n").unwrap();
+        step.git.git(step.path(), &["add", "-A"]).unwrap();
+        step.git.git(step.path(), &["commit", "-q", "-m", "resolve"]).unwrap();
+        step.check_merge_resolution(false).unwrap();
+        step.check_merge_resolution(true).unwrap();
+        let mut review = job("y4", "review", 1);
+        review.workspace.bundles = refs;
+        let failed = rig.ws.prepare(&review, &project(&rig), &rig.art).unwrap_err();
+        assert_eq!(code(&failed), "code.merge_conflict");
+    }
+
+    #[test]
+    fn unfinished_work_is_kept_and_a_retry_continues_from_it_but_conflict_markers_are_not_kept() {
+        let rig = rig(false);
+        let step = rig
+            .ws
+            .prepare(&job("k1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert!(step.keep_unfinished(&rig.art).unwrap().is_none(), "nothing to keep");
+        std::fs::write(step.path().join("half.txt"), "half done\n").unwrap();
+        let kept = step.keep_unfinished(&rig.art).unwrap().expect("the work is kept");
+        assert_ne!(kept.head, kept.base_commit);
+        let mut retry = job("k1", "implement", 2);
+        retry.workspace.bundles = vec![reference(&kept)];
+        let next = rig.ws.prepare(&retry, &project(&rig), &rig.art).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(next.path().join("half.txt")).unwrap(),
+            "half done\n"
+        );
+        let marked = rig
+            .ws
+            .prepare(&job("k2", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        std::fs::write(marked.path().join("bad.txt"), "<<<<<<< ours\nx\n").unwrap();
+        assert!(marked.keep_unfinished(&rig.art).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_verified_change_is_applied_to_a_newer_destination_without_an_agent() {
+        let mut rig = rig(false);
+        let parent = rig
+            .ws
+            .prepare(&job("p1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        commit(&parent, "feature.txt", "feature\n");
+        let evidence = parent.upload_bundle(&rig.art).unwrap();
+        drop(parent);
+        let old_base = rig.repo.head().to_string();
+        let moved = rig
+            .repo
+            .advance_destination(
+                None,
+                &BTreeMap::from([("other.txt".to_string(), "x\n".to_string())]),
+                "move",
+            )
+            .unwrap();
+        rig.ws.git().git(rig.repo.path(), &["fetch", "-q", "origin"]).unwrap();
+        let mut integrate = job("i1", "implement", 1);
+        integrate.workspace.base_commit = Some(moved.clone());
+        integrate.workspace.integration = Some(IntegrationSpec {
+            base_commit: old_base,
+            head: evidence.head.clone(),
+            bundle: Some(reference(&evidence)),
+            mechanical: true,
+        });
+        let step = rig.ws.prepare(&integrate, &project(&rig), &rig.art).unwrap();
+        let outcome = step.apply_integration(&rig.art).unwrap().unwrap();
+        assert!(outcome.applied && outcome.conflicts.is_empty() && outcome.mechanical);
+        assert!(step.path().join("feature.txt").is_file());
+        let mechanical = step.integrate_mechanically(&outcome).unwrap();
+        assert!(mechanical.identical);
+        assert_eq!(mechanical.to_value()["data"]["integration"]["mechanical"], true);
+        // Only an implementation step may integrate.
+        let mut review = job("i2", "review", 1);
+        review.workspace.integration = integrate.workspace.integration.clone();
+        let review = rig.ws.prepare(&review, &project(&rig), &rig.art).unwrap();
+        assert!(review.apply_integration(&rig.art).is_err());
+    }
+
+    #[test]
+    fn finished_checkouts_are_removed_by_retention_dirty_ones_are_kept_and_listed_and_nothing_else_is_touched() {
+        let rig = rig(false);
+        let canary = rig.dir.path().join("protected").join("canary.txt");
+        std::fs::create_dir_all(canary.parent().unwrap()).unwrap();
+        std::fs::write(&canary, "keep").unwrap();
+        let stray = rig
+            .dir
+            .path()
+            .join("worktrees")
+            .join("demo")
+            .join("run-1")
+            .join("notes");
+        std::fs::create_dir_all(&stray).unwrap();
+        for (id, stage) in [("a", "implement"), ("t", "test"), ("d", "review")] {
+            let step = rig.ws.prepare(&job(id, stage, 1), &project(&rig), &rig.art).unwrap();
+            if id == "d" {
+                std::fs::write(step.path().join("unsaved.txt"), "mine\n").unwrap();
+            }
+            let path = step.path().to_path_buf();
+            drop(step);
+            assert!(path.is_dir());
+        }
+        let now = kordlet_proc::clock::wall_us();
+        let hours = |h: i64| TsUs(now.0 + h * 3_600_000_000);
+        let path = |id: &str| {
+            rig.dir
+                .path()
+                .join("worktrees/demo/run-1")
+                .join(format!("{id}-attempt-1"))
+        };
+        // A command stage holds nothing once reported; agent stages wait the retention window.
+        let report = rig.ws.finish("t", now);
+        assert_eq!(report.removed, [path("t")]);
+        rig.ws.finish("a", now);
+        rig.ws.finish("d", now);
+        assert!(path("a").is_dir() && path("d").is_dir());
+        let policy = GcPolicy::from_config(rig.ws.config(), false);
+        assert!(rig.ws.gc(&policy, hours(1)).removed.is_empty());
+        let report = rig.ws.gc(&policy, hours(73));
+        assert_eq!(report.removed, [path("a")]);
+        assert_eq!(report.retained, [path("d")]);
+        assert!(path("d").join("unsaved.txt").is_file());
+        let listed = rig.ws.dispositions();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, path("d"));
+        // A retained checkout stays, however long it has waited.
+        assert!(rig.ws.gc(&policy, hours(10_000)).removed.is_empty());
+        assert_eq!(std::fs::read_to_string(&canary).unwrap(), "keep");
+        assert!(stray.is_dir());
+        let branches = rig
+            .ws
+            .git()
+            .git(
+                rig.repo.path(),
+                &["branch", "--list", "codex/swarm-worker-1-a-attempt-1"],
+            )
+            .unwrap();
+        assert!(!branches.text().is_empty(), "the job's branch stays in the repository");
+    }
+
+    #[test]
+    fn disk_pressure_removes_only_finished_checkouts_and_names_the_numbers_when_it_stays_low() {
+        let rig = rig(false);
+        for id in ["f", "u"] {
+            let step = rig
+                .ws
+                .prepare(&job(id, "implement", 1), &project(&rig), &rig.art)
+                .unwrap();
+            drop(step);
+        }
+        let now = kordlet_proc::clock::wall_us();
+        rig.ws.finish("f", now);
+        let mut policy = GcPolicy::from_config(rig.ws.config(), true);
+        policy.min_free_bytes = u64::MAX;
+        let report = rig.ws.gc(&policy, now);
+        assert_eq!(
+            report.removed.len(),
+            1,
+            "the unfinished checkout may belong to a running job"
+        );
+        assert!(rig.dir.path().join("worktrees/demo/run-1/u-attempt-1").is_dir());
+        // The claim floor is the fixed 5 GiB; a machine with less than that free is refused with numbers.
+        if let Err(low) = rig.ws.relieve_disk_pressure(now) {
+            assert_eq!(code(&low), "capacity.disk_low");
+            assert_eq!(low.params["floor_bytes"], super::super::retention::CLAIM_FLOOR_BYTES);
+        }
+    }
+
+    #[test]
+    fn source_sync_fetches_only_the_enrolled_branch_and_keeps_the_pinned_base() {
+        let mut rig = rig(true);
+        let old = rig.repo.head().to_string();
+        let moved = rig
+            .repo
+            .advance_destination(
+                None,
+                &BTreeMap::from([("n.txt".to_string(), "n\n".to_string())]),
+                "move",
+            )
+            .unwrap();
+        let mut enrolled = project(&rig);
+        enrolled.github_repo = Some("acme/demo".into());
+        enrolled.source_sync = Some(SourceSyncSpec {
+            remote: None,
+            branches: vec!["main".into()],
+            default_branch: None,
+        });
+        let context = SourceContext {
+            github_repo: "acme/demo".into(),
+            branch: "main".into(),
+        };
+        // A planner with no pin starts at the head of the enrolled branch.
+        let mut plan = job("s1", "plan", 1);
+        plan.workspace.source_context = Some(context.clone());
+        let planner = rig.ws.prepare(&plan, &enrolled, &rig.art).unwrap();
+        assert_eq!(planner.base(), moved);
+        // A later stage keeps the planner's pin even though the branch moved on.
+        let mut implement = job("s2", "implement", 1);
+        implement.workspace.source_context = Some(context.clone());
+        implement.workspace.base_commit = Some(old.clone());
+        assert_eq!(rig.ws.prepare(&implement, &enrolled, &rig.art).unwrap().base(), old);
+        // It cannot start without the pin, and a pin outside the branch is refused.
+        let mut unpinned = job("s3", "implement", 1);
+        unpinned.workspace.source_context = Some(context.clone());
+        assert_eq!(
+            code(&rig.ws.prepare(&unpinned, &enrolled, &rig.art).unwrap_err()),
+            "integrity.reference_mismatch"
+        );
+        let mut foreign = job("s4", "implement", 1);
+        foreign.workspace.source_context = Some(context);
+        foreign.workspace.base_commit = Some("1".repeat(40));
+        assert!(rig.ws.prepare(&foreign, &enrolled, &rig.art).is_err());
+        // An enrollment without source sync refuses a job that carries one, and the reverse.
+        let mut plain = job("s5", "plan", 1);
+        plain.workspace.source_context = Some(SourceContext {
+            github_repo: "acme/demo".into(),
+            branch: "main".into(),
+        });
+        assert!(rig.ws.prepare(&plain, &project(&rig), &rig.art).is_err());
+        assert!(rig.ws.prepare(&job("s6", "plan", 1), &enrolled, &rig.art).is_err());
+        drop(planner);
+    }
+}

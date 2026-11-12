@@ -1,1 +1,457 @@
-//! Retention. Not built yet.
+//! Retention of finished checkouts and disk pressure.
+//!
+//! Agent checkouts are kept for inspection for 72 hours after the job finished; unfinished ones a day longer.
+//! Trusted command stages (test, merge, deploy) hold nothing new once reported and are removed at once. A checkout
+//! with uncommitted work is marked retained, listed by `dispositions` and never removed: deletion of dirty work
+//! only happens through an owner action. Under disk pressure every finished checkout is due, oldest first, until
+//! free space is back above the floor. The branch of a removed worktree stays, so the job's commits remain in the
+//! enrolled repository.
+//!
+//! Ported from `swarmhub/worker.py:916-994` (`_gc_job_worktrees`, `_free_bytes`, `_relieve_disk_pressure`),
+//! `:996-1026` (`_gc_owner_worktrees`) and `:2112-2136` (`_finish_worktrees`).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use kordlet_types::failure::{FailureClass, FailureCode};
+use kordlet_types::time::TsUs;
+use serde_json::json;
+
+use super::bundle::sha256_hex;
+use super::checkout::{DEPENDENCY_EXCLUDES, OWNER_WORKTREE_PREFIX, Workspace, WorkspaceConfig, fail, path_arg};
+use super::registry::{APP_WORKTREES, Entry, JOB_WORKTREES};
+use super::wtlock::{Holder, WorktreeLock};
+
+/// Below this much free disk a fresh checkout and its dependencies would fail with `disk_full`, so the worker
+/// claims nothing.
+pub const CLAIM_FLOOR_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// Stages whose work is kept for inspection; every other stage is a trusted command stage.
+pub const AGENT_STAGES: [&str; 5] = ["plan", "brainstorm", "implement", "review", "answer"];
+
+/// When a checkout is due for removal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GcPolicy {
+    /// Seconds an agent checkout is kept after its job finished.
+    pub job_retention_s: f64,
+    /// Seconds a worktree in an owner's checkout is kept after its job finished.
+    pub owner_retention_s: f64,
+    /// Every finished checkout is due, oldest first, until `min_free_bytes` is free again.
+    pub pressure: bool,
+    pub min_free_bytes: u64,
+}
+
+impl GcPolicy {
+    /// The policy of a worker's settings.
+    pub fn from_config(cfg: &WorkspaceConfig, pressure: bool) -> Self {
+        GcPolicy {
+            job_retention_s: cfg.job_retention_hours * 3600.0,
+            owner_retention_s: cfg.owner_retention_hours * 3600.0,
+            pressure,
+            min_free_bytes: cfg.min_free_bytes,
+        }
+    }
+}
+
+/// What a pass did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcReport {
+    /// Worktrees removed.
+    pub removed: Vec<PathBuf>,
+    /// Checkouts newly marked retained because they hold uncommitted work.
+    pub retained: Vec<PathBuf>,
+    /// Removals that failed or were refused because the worktree is in use; the next pass retries them.
+    pub deferred: Vec<PathBuf>,
+    /// A directory a process still holds open (`workspace.locked`), with the holder when it is known.
+    pub locked: Vec<(PathBuf, Option<String>)>,
+}
+
+impl GcReport {
+    fn merge(&mut self, other: GcReport) {
+        self.removed.extend(other.removed);
+        self.retained.extend(other.retained);
+        self.deferred.extend(other.deferred);
+        self.locked.extend(other.locked);
+    }
+}
+
+/// A retained checkout: it holds uncommitted work, so it is listed and kept.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirtyCheckout {
+    pub path: PathBuf,
+    /// Which registry holds it: `job` or `app`.
+    pub registry: &'static str,
+    pub job_id: Option<String>,
+    pub stage: Option<String>,
+    pub finished_at: Option<f64>,
+}
+
+/// Bytes free for an unprivileged user on the filesystem of `path`; none when it cannot be read.
+pub fn free_bytes(path: &Path) -> Option<u64> {
+    kordlet_proc::sysfacts::free_disk(path).ok()
+}
+
+fn seconds(now: TsUs) -> f64 {
+    now.0 as f64 / 1e6
+}
+
+/// Finished entries wait the retention window; unfinished ones a day longer.
+fn retention_due(entry: &Entry, retention_s: f64, now_s: f64, created: f64) -> bool {
+    match entry.finished_at {
+        Some(finished) => now_s - finished >= retention_s,
+        None => now_s - entry.created_at.unwrap_or(created) >= retention_s + 86_400.0,
+    }
+}
+
+fn is_agent_stage(stage: Option<&str>) -> bool {
+    stage.is_none_or(|s| AGENT_STAGES.contains(&s))
+}
+
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+impl Workspace {
+    /// Free bytes where checkouts are made; unknown reads as the floor, so nothing is removed early and claiming
+    /// continues.
+    fn free_or_floor(&self, floor: u64) -> u64 {
+        let place = if self.cfg.worktrees.exists() {
+            &self.cfg.worktrees
+        } else {
+            &self.cfg.state
+        };
+        free_bytes(place).unwrap_or(floor)
+    }
+
+    /// Removes finished checkouts that are due. Job worktrees first, then the owner-checkout ones.
+    pub fn gc(&self, policy: &GcPolicy, now: TsUs) -> GcReport {
+        let mut report = self.gc_job_worktrees(policy, seconds(now));
+        report.merge(self.gc_owner_worktrees(policy, seconds(now)));
+        report
+    }
+
+    /// Whether the checkout at `path` holds work that must not be removed: uncommitted changes (installed
+    /// dependencies excluded), or a head that is not the attempt's own branch. `expected_head` is the branch to
+    /// compare with, when the worktree has one.
+    fn holds_work(&self, path: &Path, expected_head: Option<&str>) -> Result<bool, FailureCode> {
+        if let Some(expected) = expected_head {
+            let head = self
+                .git
+                .try_git(path, &["symbolic-ref", "--quiet", "--short", "HEAD"])?
+                .text()
+                .to_string();
+            if head != expected {
+                return Ok(true);
+            }
+        }
+        let mut args = vec!["status", "--porcelain", "--", "."];
+        args.extend(DEPENDENCY_EXCLUDES);
+        let status = self.git.run_unchecked(path, &args, Duration::from_secs(120))?;
+        Ok(!status.ok() || !status.stdout.trim().is_empty())
+    }
+
+    fn gc_job_worktrees(&self, policy: &GcPolicy, now_s: f64) -> GcReport {
+        let mut report = GcReport::default();
+        let registry = self.registry.load(JOB_WORKTREES);
+        for text in registry.keys() {
+            if !Path::new(text).exists() {
+                let _ = self.registry.forget(JOB_WORKTREES, text);
+            }
+        }
+        let mut paths = attempt_dirs(&self.cfg.worktrees);
+        if policy.pressure {
+            // Unfinished checkouts may belong to a running job.
+            let finished = |p: &PathBuf| {
+                registry
+                    .get(&p.to_string_lossy().into_owned())
+                    .and_then(|e| e.finished_at)
+            };
+            paths.retain(|p| finished(p).is_some());
+            paths.sort_by(|a, b| {
+                finished(a)
+                    .partial_cmp(&finished(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        for path in paths {
+            if policy.pressure && self.free_or_floor(policy.min_free_bytes) >= policy.min_free_bytes {
+                break;
+            }
+            let text = path.to_string_lossy().into_owned();
+            let marker = path.join(".git");
+            let entry = registry.get(&text).cloned().unwrap_or_default();
+            let marker_is_file = std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file());
+            if entry.retained == Some(true) || is_link(&path) || !marker_is_file {
+                continue;
+            }
+            let retention = if policy.pressure || !is_agent_stage(entry.stage.as_deref()) {
+                0.0
+            } else {
+                policy.job_retention_s
+            };
+            let created = std::fs::metadata(&marker)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0.0, |d| d.as_secs_f64());
+            if !retention_due(&entry, retention, now_s, created) {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let expected = format!("codex/swarm-{}-{name}", self.cfg.worker_id);
+            match self.holds_work(&path, Some(&expected)) {
+                Ok(true) => {
+                    let _ = self.registry.record(JOB_WORKTREES, &path, |e| e.retained = Some(true));
+                    report.retained.push(path);
+                    continue;
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    report.deferred.push(path);
+                    continue;
+                }
+            }
+            // Never remove a worktree a live holder is still writing into.
+            let Ok(guard) = WorktreeLock::acquire(&path, Holder::current("gc", 0, 0)) else {
+                report.deferred.push(path);
+                continue;
+            };
+            match self.remove_worktree(&path) {
+                Removal::Done => {
+                    let _ = self.registry.forget(JOB_WORKTREES, &text);
+                    let resolved = path.canonicalize().unwrap_or_else(|_| path.clone());
+                    let digest = sha256_hex(resolved.to_string_lossy().as_bytes());
+                    let _ =
+                        std::fs::remove_file(self.cfg.state.join("dependency-cache").join(format!("{digest}.json")));
+                    drop(guard);
+                    WorktreeLock::remove(&path);
+                    for parent in path.ancestors().skip(1).take(2) {
+                        if std::fs::remove_dir(parent).is_err() {
+                            break;
+                        }
+                    }
+                    report.removed.push(path);
+                }
+                Removal::Deferred => report.deferred.push(path),
+                Removal::Locked(holder) => {
+                    let _ = self.registry.record(JOB_WORKTREES, &path, |e| {
+                        e.extra.insert(
+                            "locked".into(),
+                            json!({"code": "workspace.locked", "holder": holder.clone()}),
+                        );
+                    });
+                    report.locked.push((path, holder));
+                }
+            }
+        }
+        report
+    }
+
+    /// `git worktree remove --force` from the repository the worktree belongs to. `--force` only drops installed
+    /// dependencies, which the status check ignored. On Windows a failure falls back to a retrying removal; a
+    /// directory a process still holds open is reported as locked and left for the next pass.
+    fn remove_worktree(&self, path: &Path) -> Removal {
+        let common = self
+            .git
+            .try_git(path, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .map(|o| o.text().to_string())
+            .unwrap_or_default();
+        if common.is_empty() {
+            return Removal::Deferred;
+        }
+        let removed = self.git.run_unchecked(
+            Path::new(&common),
+            &["worktree", "remove", "--force", &path_arg(path)],
+            Duration::from_secs(300),
+        );
+        if removed.is_ok_and(|o| o.ok()) {
+            return Removal::Done;
+        }
+        if cfg!(windows) {
+            return match kordlet_proc::windows::remove_dir_all_retry(path, 5, Duration::from_millis(200)) {
+                Ok(()) => {
+                    let _ = self
+                        .git
+                        .run_unchecked(Path::new(&common), &["worktree", "prune"], Duration::from_secs(60));
+                    Removal::Done
+                }
+                Err(kordlet_proc::windows::RemoveError::Locked { holder }) => Removal::Locked(holder),
+                Err(_) => Removal::Deferred,
+            };
+        }
+        Removal::Deferred
+    }
+
+    fn gc_owner_worktrees(&self, policy: &GcPolicy, now_s: f64) -> GcReport {
+        let mut report = GcReport::default();
+        let mut entries: Vec<(String, Entry)> = self.registry.load(APP_WORKTREES).into_iter().collect();
+        if policy.pressure {
+            entries.retain(|(_, e)| e.finished_at.is_some());
+            entries.sort_by(|a, b| {
+                a.1.finished_at
+                    .partial_cmp(&b.1.finished_at)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        for (text, entry) in entries {
+            if policy.pressure && self.free_or_floor(policy.min_free_bytes) >= policy.min_free_bytes {
+                break;
+            }
+            let path = PathBuf::from(&text);
+            let owner = PathBuf::from(entry.owner.clone().unwrap_or_default());
+            let retention = if policy.pressure { 0.0 } else { policy.owner_retention_s };
+            if !retention_due(&entry, retention, now_s, 0.0) || entry.retained == Some(true) {
+                continue;
+            }
+            let placed = owner.is_absolute()
+                && path.parent() == Some(owner.join(".claude").join("worktrees").as_path())
+                && path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(OWNER_WORKTREE_PREFIX))
+                && owner.join(".git").is_dir();
+            if !placed {
+                // An unexpected record is left untouched.
+                continue;
+            }
+            self.git.adopt_owner_root(&owner);
+            let listed = self
+                .git
+                .try_git(&owner, &["worktree", "list", "--porcelain"])
+                .map(|o| o.lines())
+                .unwrap_or_default();
+            if listed.contains(&format!("worktree {}", path.to_string_lossy())) {
+                // Uncommitted work in a placed worktree is kept like any other.
+                match self.holds_work(&path, None) {
+                    Ok(true) => {
+                        let _ = self.registry.record(APP_WORKTREES, &path, |e| e.retained = Some(true));
+                        report.retained.push(path);
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        report.deferred.push(path);
+                        continue;
+                    }
+                }
+                let _ = self.git.try_git(&owner, &["worktree", "unlock", &path_arg(&path)]);
+                let removed = self.git.run_unchecked(
+                    &owner,
+                    &["worktree", "remove", "--force", &path_arg(&path)],
+                    Duration::from_secs(120),
+                );
+                if !removed.is_ok_and(|o| o.ok()) {
+                    report.deferred.push(path);
+                    continue;
+                }
+                report.removed.push(path.clone());
+            }
+            let _ = self.registry.forget(APP_WORKTREES, &text);
+        }
+        report
+    }
+
+    /// The checkouts that hold uncommitted work: listed, never deleted by this crate.
+    pub fn dispositions(&self) -> Vec<DirtyCheckout> {
+        let mut found = Vec::new();
+        for (name, label) in [(JOB_WORKTREES, "job"), (APP_WORKTREES, "app")] {
+            for (text, entry) in self.registry.load(name) {
+                if entry.retained == Some(true) && Path::new(&text).exists() {
+                    found.push(DirtyCheckout {
+                        path: PathBuf::from(text),
+                        registry: label,
+                        job_id: entry.job_id,
+                        stage: entry.stage,
+                        finished_at: entry.finished_at,
+                    });
+                }
+            }
+        }
+        found
+    }
+
+    /// Before claiming: removes finished checkouts when space is low. `capacity.disk_low` with the numbers while
+    /// another checkout would still not fit.
+    pub fn relieve_disk_pressure(&self, now: TsUs) -> Result<GcReport, FailureCode> {
+        let mut report = GcReport::default();
+        let min = self.cfg.min_free_bytes;
+        if self.free_or_floor(min) < min {
+            report = self.gc(&GcPolicy::from_config(&self.cfg, true), now);
+        }
+        let free = self.free_or_floor(CLAIM_FLOOR_BYTES);
+        if free < CLAIM_FLOOR_BYTES {
+            return Err(
+                fail(FailureClass::Capacity, "disk_low", "too little free disk to claim work")
+                    .with_param("free_bytes", free)
+                    .with_param("floor_bytes", CLAIM_FLOOR_BYTES),
+            );
+        }
+        Ok(report)
+    }
+
+    /// Starts the retention clock of a job's worktrees when the job ends, removes at once those with no window
+    /// (trusted command stages, or a retention of zero), and drops ignored build output from the rest: it is
+    /// regenerable, and the kept checkout holds the job's source for inspection.
+    pub fn finish(&self, job_id: &str, now: TsUs) -> GcReport {
+        let mut report = GcReport::default();
+        let mut cleanable: Vec<PathBuf> = Vec::new();
+        for (name, retention_s) in [
+            (APP_WORKTREES, self.cfg.owner_retention_hours * 3600.0),
+            (JOB_WORKTREES, self.cfg.job_retention_hours * 3600.0),
+        ] {
+            let Ok((changed, mine)) = self.registry.finish_job(name, job_id, seconds(now)) else {
+                continue;
+            };
+            let immediate = retention_s == 0.0
+                || (name == JOB_WORKTREES && mine.iter().any(|(_, e)| !is_agent_stage(e.stage.as_deref())));
+            if changed && immediate {
+                report.merge(self.gc(&GcPolicy::from_config(&self.cfg, false), now));
+            }
+            if changed {
+                cleanable.extend(mine.into_iter().map(|(path, _)| path));
+            }
+        }
+        for path in cleanable {
+            let linked = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+                && std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_file());
+            if linked {
+                let _ = self
+                    .git
+                    .run_unchecked(&path, &["clean", "-fdXq"], Duration::from_secs(300));
+            }
+        }
+        report
+    }
+}
+
+enum Removal {
+    Done,
+    Deferred,
+    Locked(Option<String>),
+}
+
+/// `<root>/<project>/<run>/<job>-attempt-N` directories.
+fn attempt_dirs(root: &Path) -> Vec<PathBuf> {
+    let list = |dir: &Path| -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map(|rd| rd.filter_map(Result::ok).map(|e| e.path()).collect())
+            .unwrap_or_default();
+        out.sort();
+        out
+    };
+    let mut found = Vec::new();
+    for project in list(root) {
+        for run in list(&project) {
+            for job in list(&run) {
+                let named = job.file_name().is_some_and(|n| {
+                    n.to_string_lossy().contains("-attempt-") && !n.to_string_lossy().starts_with('.')
+                });
+                if named && std::fs::symlink_metadata(&job).is_ok_and(|m| m.is_dir() || m.file_type().is_symlink()) {
+                    found.push(job);
+                }
+            }
+        }
+    }
+    found
+}
