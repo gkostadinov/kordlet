@@ -493,7 +493,7 @@ fn failed_implementation(seed: u64, failure: Value, error: &str) -> Incident {
 }
 
 /// A worker cancelled its own agent at the lease edge and reported `cancelled`, which v1 once read as the owner's
-/// cancel and stopped the run (R:acme-usage section 8). A failed step whose reason is `cancelled` is a worker that
+/// cancel and stopped the run. A failed step whose reason is `cancelled` is a worker that
 /// went away (`recovery.classify_failure`): the attempt is retried and the run goes on.
 pub fn worker_cancel_is_not_owner_cancel(seed: u64) -> Incident {
     failed_implementation(seed, json!({"category": "runtime", "reason": "cancelled"}), "cancelled")

@@ -2030,12 +2030,40 @@ pub fn clean_entries(
     Ok(cleaned)
 }
 
+/// The parts of v1's `steer_block_reason` (`swarmhub/live.py`) that the job document answers, in v1's order and
+/// wording; the last check, a read of the live transcript, stays with the route.
+fn steer_block_on_document(job: &Map<String, Value>) -> Option<&'static str> {
+    const STEERABLE: [&str; 4] = ["implement", "plan", "review", "answer"];
+    const MAX_STEERS: usize = 10;
+    if job.get("status").and_then(Value::as_str) != Some("running") {
+        return Some("The agent is not running");
+    }
+    let stage = job.get("stage").and_then(Value::as_str).unwrap_or("");
+    if !STEERABLE.contains(&stage) || !job.get("harness").is_some_and(truthy) {
+        return Some("Trusted command stages cannot be steered");
+    }
+    if job.get("evidence_only").is_some_and(truthy) {
+        return Some("Context-only answers cannot be steered");
+    }
+    let live = job
+        .get("steering")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|s| matches!(s.get("status").and_then(Value::as_str), Some("pending" | "applied")))
+        .count();
+    if live >= MAX_STEERS {
+        return Some("This agent already received the maximum of 10 steering messages");
+    }
+    None
+}
+
 /// v1 `live.steer` (`swarmhub/live.py:169-196`): appends to the running step's `steering`, writes the owner's
 /// message and emits `job.steer`; idempotent on `idempotency_key`.
 ///
 /// v1's block reason (`steer_block_reason`) ends with a read of the live transcript, which a `View` does not offer,
-/// so the route makes that check (and the rest of the reason, which it can make from the job document) before it
-/// submits this command, and a request that reaches here has passed it. The owner's bubble in the transcript leaves
+/// so the route makes that check before it submits this command; the checks the job document answers are made
+/// again here (see [`steer_block_on_document`]). The owner's bubble in the transcript leaves
 /// as one [`Outbound::Service`] item for [`TRANSCRIPT_SERVICE`]. The reply is `{"steer": <the item as the owner
 /// sees it>}`.
 pub fn steer(ctx: &mut Ctx<'_>, job_id: &str, body: &Map<String, Value>) -> Result<Decision, Rejection> {
@@ -2076,6 +2104,12 @@ pub fn steer(ctx: &mut Ctx<'_>, job_id: &str, body: &Map<String, Value>) -> Resu
             "steer",
             public(prior),
         )])))));
+    }
+    // v1 checks the block reason inside its lock. The route checked it on a snapshot, so the parts that the job
+    // document answers are checked again here, against the state this decision commits on: a job that finished
+    // meanwhile, or a concurrent steer that reached the limit, is refused instead of left pending for good.
+    if let Some(reason) = steer_block_on_document(&job) {
+        return Err(Rejection::Conflict(reason.to_string()));
     }
     let now = ctx.now;
     let steer_id = kordlet_types::new_id("steer", now, ctx.entropy);
@@ -3287,6 +3321,37 @@ mod tests {
         assert!(
             kinds(&decision).iter().any(|k| k.contains("job.cancel_acknowledged")),
             "{decision:?}"
+        );
+    }
+
+    #[test]
+    fn the_writer_refuses_a_steer_that_the_snapshot_let_through() {
+        let running = |extra: Value| {
+            let mut job = body(json!({"status": "running", "stage": "implement", "harness": "codex"}));
+            if let Value::Object(more) = extra {
+                job.extend(more);
+            }
+            job
+        };
+        assert_eq!(steer_block_on_document(&running(json!({}))), None);
+        let finished = body(json!({"status": "done", "stage": "implement", "harness": "codex"}));
+        assert_eq!(steer_block_on_document(&finished), Some("The agent is not running"));
+        let full: Vec<Value> = (0..10)
+            .map(|i| json!({"status": if i % 2 == 0 { "pending" } else { "applied" }}))
+            .collect();
+        assert_eq!(
+            steer_block_on_document(&running(json!({"steering": full}))),
+            Some("This agent already received the maximum of 10 steering messages")
+        );
+        let settled: Vec<Value> = (0..10).map(|_| json!({"status": "rejected"})).collect();
+        assert_eq!(steer_block_on_document(&running(json!({"steering": settled}))), None);
+        assert_eq!(
+            steer_block_on_document(&running(json!({"stage": "test"}))),
+            Some("Trusted command stages cannot be steered")
+        );
+        assert_eq!(
+            steer_block_on_document(&running(json!({"evidence_only": true}))),
+            Some("Context-only answers cannot be steered")
         );
     }
 }

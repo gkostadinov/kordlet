@@ -100,7 +100,7 @@ fn mint_token() -> String {
 type Staged = (std::path::PathBuf, std::path::PathBuf);
 
 /// Writes the credential file `<data dir>/node-credentials/<id>.key` (mode 0600 in a 0700 directory, synced), as
-/// v1 does. It is written under a temporary name and renamed once the enrolment committed, so a refused enrolment
+/// v1 does. It is written under a temporary name unique to this request and renamed once the enrolment committed, so a refused enrolment
 /// leaves nothing behind. Answers the temporary and the final path.
 fn write_credential(root: &std::path::Path, id: &str, token: &str) -> std::io::Result<Staged> {
     use std::io::Write as _;
@@ -111,8 +111,13 @@ fn write_credential(root: &std::path::Path, id: &str, token: &str) -> std::io::R
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
     }
-    let (staged, path) = (root.join(format!("{id}.key.new")), root.join(format!("{id}.key")));
-    let _ = std::fs::remove_file(&staged);
+    // Each request stages under its own name, so two enrolments of one id never remove or rename each other's file:
+    // the losing enrolment is refused by the decider and removes only its own staged file.
+    use kordlet_types::Entropy as _;
+    let mut nonce = [0u8; 8];
+    kordlet_secrets::sign::OsEntropy.fill(&mut nonce);
+    let staged = root.join(format!("{id}.key.{}.new", hex::encode(nonce)));
+    let path = root.join(format!("{id}.key"));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
