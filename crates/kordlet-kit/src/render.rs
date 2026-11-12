@@ -9,78 +9,8 @@ use kordlet_domain::{PromptKey, PromptVars, Prompts, Rendered};
 
 use crate::format::Kit;
 
-/// Fields of a key's `PromptVars` that v1's text does not use, so the L0 template cannot place them without changing
-/// v1's bytes. The validator allows exactly these to be absent from a template. Each entry is a gap in the shared
-/// contract (`kordlet_domain::prompts`), reported to the orchestrator; when the field is removed there, the entry goes.
-pub const UNUSED_FIELDS: &[(PromptKey, &str)] = &[
-    // v1 sends the idea inside the conversation snapshot (`brainstorm.py:282`), never on its own.
-    (PromptKey::BrainstormRound, "idea"),
-    // v1's destination-update prompt names only the branch and the request (`ci_recovery.py:386-391`).
-    (PromptKey::DestinationUpdate, "destination_head"),
-    (PromptKey::DestinationUpdate, "details"),
-];
-
-/// One piece of a parsed template.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Piece<'a> {
-    /// Literal text.
-    Text(&'a str),
-    /// A `{{name}}` placeholder.
-    Var(&'a str),
-}
-
-/// Why a template could not be parsed or rendered.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum TemplateError {
-    /// `{{` without a closing `}}`, at this byte offset.
-    #[error("unclosed placeholder at byte {0}")]
-    Unclosed(usize),
-    /// A placeholder whose name is not lower snake case, at this byte offset.
-    #[error("malformed placeholder at byte {0}")]
-    Malformed(usize),
-    /// A placeholder that the key's variables do not have.
-    #[error("unknown placeholder {0}")]
-    Unknown(String),
-}
-
-/// Splits a template into text and placeholders.
-pub fn parse(template: &str) -> Result<Vec<Piece<'_>>, TemplateError> {
-    let mut pieces = Vec::new();
-    let mut rest = template;
-    let mut offset = 0;
-    while let Some(start) = rest.find("{{") {
-        if start > 0 {
-            pieces.push(Piece::Text(&rest[..start]));
-        }
-        let after = &rest[start + 2..];
-        let end = after.find("}}").ok_or(TemplateError::Unclosed(offset + start))?;
-        let name = &after[..end];
-        if !is_name(name) {
-            return Err(TemplateError::Malformed(offset + start));
-        }
-        pieces.push(Piece::Var(name));
-        let consumed = start + 2 + end + 2;
-        rest = &rest[consumed..];
-        offset += consumed;
-    }
-    if !rest.is_empty() {
-        pieces.push(Piece::Text(rest));
-    }
-    Ok(pieces)
-}
-
-/// The distinct placeholder names of a template, in order of first use.
-pub fn placeholders(template: &str) -> Result<Vec<&str>, TemplateError> {
-    let mut names: Vec<&str> = Vec::new();
-    for piece in parse(template)? {
-        if let Piece::Var(name) = piece
-            && !names.contains(&name)
-        {
-            names.push(name);
-        }
-    }
-    Ok(names)
-}
+// The parser and the exempt fields decide what the frozen validator accepts, so they live in `validate.rs`.
+pub use crate::validate::{Piece, TemplateError, UNUSED_FIELDS, parse, placeholders};
 
 /// Substitutes every placeholder with its value. A placeholder that `vars` lacks is an error; a value that `vars`
 /// has and the template does not use is ignored.
@@ -94,12 +24,6 @@ pub fn render_template(template: &str, vars: &PromptVars) -> Result<String, Temp
         }
     }
     Ok(out)
-}
-
-/// Lower snake case: `[a-z][a-z0-9_]*`.
-fn is_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    matches!(chars.next(), Some('a'..='z')) && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))
 }
 
 impl Prompts for Kit {

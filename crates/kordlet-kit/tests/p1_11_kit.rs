@@ -99,6 +99,9 @@ fn conforms(value: &Value, schema: &Value) -> bool {
     }
 }
 
+/// The kit's half of the plan's scripted-reviewer scenario: the review contract accepts an approval with P2 and P3
+/// follow-ups and the advisory helpers find them. The end-to-end half (a pipeline proceeds and records the
+/// follow-ups) is owed to P1-12, where the domain runs reviews; v1 gates on `approved` alone.
 #[test]
 fn a_scripted_reviewer_approving_with_follow_ups_proceeds_and_records_them() {
     let kit = kit();
@@ -126,8 +129,9 @@ fn a_scripted_reviewer_approving_with_follow_ups_proceeds_and_records_them() {
         &json!({"approved": true, "summary": "x", "score": 9}),
         &schema
     ));
-    // A blocking finding is recognised even when the reviewer approved.
+    // A blocking finding is recognised even when the reviewer approved; a label inside a sentence is not a finding.
     assert!(standards.has_blocking("Looks fine.\n- [P1] Saving loses the draft."));
+    assert!(!standards.has_blocking("No [P0]/[P1] defects found."));
 }
 
 #[test]
@@ -282,7 +286,17 @@ fn data_files_are_served_by_path() {
     assert!(kit.data("kit.toml").unwrap().contains("layer = \"L0\""));
     assert_eq!(kit.data("missing.toml"), None);
     let prompts = kit.data_paths("prompts/code-change/");
-    assert_eq!(prompts.len(), PromptKey::ALL.len());
+    let templates: Vec<&str> = prompts.iter().copied().filter(|path| path.ends_with(".md")).collect();
+    assert_eq!(templates.len(), PromptKey::ALL.len());
+    assert!(prompts.contains(&"prompts/code-change/fragments.toml"));
+    assert_eq!(prompts.len(), PromptKey::ALL.len() + 1);
+    let fragments: toml::Table = toml::from_str(&text(&kit, "prompts/code-change/fragments.toml")).unwrap();
+    assert!(
+        fragments["recovery"]["generic"]
+            .as_str()
+            .unwrap()
+            .ends_with("\n{{failure}}")
+    );
     let mut sorted = prompts.clone();
     sorted.sort_unstable();
     assert_eq!(prompts, sorted);
@@ -322,3 +336,18 @@ fn the_hash_is_stable_across_platforms() {
     assert_eq!(tree_hash(&disk), hash);
     assert_eq!(tree_hash(&KitTree::new()).len(), 64);
 }
+
+/// The builtin kit's bytes are pinned: an editor that adds a final newline, converts line endings or changes a word
+/// in a template changes this hash. A deliberate kit change updates the constant in the same commit.
+#[test]
+fn the_builtin_kit_bytes_are_pinned() {
+    assert_eq!(kit().hash(), BUILTIN_HASH);
+    let kit = kit();
+    // repair.md is the one template that ends with a newline, as v1's text does.
+    for key in PromptKey::ALL {
+        let template = text(&kit, &kit.prompt_path(*key));
+        assert_eq!(template.ends_with('\n'), *key == PromptKey::RepairPrefix, "{key:?}");
+    }
+}
+
+const BUILTIN_HASH: &str = "d62de05a368b1b99534258d28ba2c20818375608713f45d049d637b9ed02145d";

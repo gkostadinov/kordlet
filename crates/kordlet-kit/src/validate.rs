@@ -5,25 +5,31 @@
 //! - **Schema and names.** `kit.toml` parses and its fields are well formed; every path has a known shape and safe
 //!   segment names; every file is UTF-8; TOML and JSON files parse; prompt templates parse, use only the fields of
 //!   their key's `PromptVars` and use all of them; the L0 kit has a template for every key; every skill has a
-//!   trigger line; hooks use only the four kit hook actions.
+//!   trigger line; hooks use only the four kit hook actions; each workflow's `fragments.toml` parses, holds exactly
+//!   the known fragments and each fragment uses exactly its placeholders.
 //! - **Size.** Every text file fits the Claude Code surface (24,000 characters) and the always-on text together fits
 //!   the Codex surface (8,000 characters); the declared context cost equals the measured one.
 //! - **Scripts.** Every script a hook or a document references exists in the kit, and every shell script starts with
 //!   an interpreter line.
 //! - **No executable content above L0.** No file under `scripts/`, no executable bit, no shebang, no executable file
-//!   type and no `run_kit_script` hook in any layer above L0: executable kit content is not learnable.
+//!   type and no `run_kit_script` hook in any layer above L0: executable kit content is not learnable. Whether a tree
+//!   is the builtin L0 kit is the caller's decision ([`Policy::origin`]), never the tree's: a tree's own `kit.toml`
+//!   is attacker-controlled input, so a tree that declares L0 without being loaded as the builtin kit is refused.
 //! - **No grading leaks.** No verdict or score markers, eval case ids or oracle paths.
 //! - **No secrets and no private strings.** Provider-key shapes, key blocks, canary markers, credential assignments,
 //!   home-directory paths, e-mail addresses outside `example.*`, LAN addresses and the caller's denylist.
 //!
 //! A finding names the path, the line and the rule. It never contains the text that matched.
+//!
+//! Everything the validator's decisions depend on lives in this file, so the frozen fragment covers it: the template
+//! parser, the always-on file list, the fields v1's text leaves out and the fragment table. `render` and `format`
+//! re-export them.
 
 use std::collections::BTreeSet;
 
 use kordlet_domain::PromptKey;
 
-use crate::format::{ALWAYS_ON, KitTree, Layer, MANIFEST, Manifest, prompt_path};
-use crate::render::{UNUSED_FIELDS, placeholders};
+use crate::format::{KitTree, Layer, MANIFEST, Manifest, prompt_path};
 
 /// The always-on size cap of the Codex surface, in characters.
 pub const CODEX_CHARS: usize = 8_000;
@@ -32,6 +38,122 @@ pub const CLAUDE_CHARS: usize = 24_000;
 
 /// The actions a kit hook may take. There is no `allow`.
 pub const HOOK_ACTIONS: &[&str] = &["inject_text", "run_kit_script", "ask_continue", "deny"];
+
+/// The always-on text files: every session of the kit's scope receives them, so their size is the kit's context cost.
+pub const ALWAYS_ON: &[&str] = &["guardrails.md", "playbook.md", "tools.md"];
+
+/// Fields of a key's `PromptVars` that v1's text does not use, so the L0 template cannot place them without changing
+/// v1's bytes. The validator allows exactly these to be absent from a template. Each entry is a gap in the shared
+/// contract (`kordlet_domain::prompts`), reported to the orchestrator; when the field is removed there, the entry goes.
+pub const UNUSED_FIELDS: &[(PromptKey, &str)] = &[
+    // v1 sends the idea inside the conversation snapshot (`brainstorm.py:282`), never on its own.
+    (PromptKey::BrainstormRound, "idea"),
+    // v1's destination-update prompt names only the branch and the request (`ci_recovery.py:386-391`).
+    (PromptKey::DestinationUpdate, "destination_head"),
+    (PromptKey::DestinationUpdate, "details"),
+];
+
+/// The file name of a workflow's prompt fragments: `prompts/<workflow>/fragments.toml`.
+pub const FRAGMENTS_FILE: &str = "fragments.toml";
+
+/// Every fragment of `fragments.toml`, as `(section, key, placeholders)`. A fragment is a v1 paragraph, prefix or frame
+/// that the domain composes; it must use exactly its placeholders, like a template. The file holds exactly these
+/// fragments, so a layer that replaces it cannot drop one the domain reads or add one nothing checks.
+pub const FRAGMENTS: &[(&str, &str, &[&str])] = &[
+    ("plan", "task_shape_parallel", &[]),
+    ("plan", "task_shape_single", &[]),
+    ("plan", "single_step_intro", &[]),
+    ("plan", "single_step_part", &["number", "title", "prompt"]),
+    ("plan", "single_step_part_separator", &[]),
+    ("brainstorm", "format_correction", &[]),
+    ("answer", "evidence_only_prefix", &[]),
+    ("answer", "history_evidence_prefix", &[]),
+    ("answer", "history_question", &["origin", "conversation", "question"]),
+    (
+        "repair",
+        "owner_prefix",
+        &["idea", "instructions", "checkpoint", "stage"],
+    ),
+    ("repair", "owner_default_instructions", &[]),
+    ("recovery", "generic", &["idea", "failure"]),
+    ("recovery", "replan_suffix", &[]),
+    ("card_review", "frame", &["brief", "idea"]),
+    ("publication", "destination", &["idea"]),
+    ("publication", "follow_up_suffix", &["text"]),
+];
+
+/// The path of a workflow's fragments file.
+pub fn fragments_path(workflow: &str) -> String {
+    format!("prompts/{workflow}/{FRAGMENTS_FILE}")
+}
+
+/// One piece of a parsed template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Piece<'a> {
+    /// Literal text.
+    Text(&'a str),
+    /// A `{{name}}` placeholder.
+    Var(&'a str),
+}
+
+/// Why a template could not be parsed or rendered.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TemplateError {
+    /// `{{` without a closing `}}`, at this byte offset.
+    #[error("unclosed placeholder at byte {0}")]
+    Unclosed(usize),
+    /// A placeholder whose name is not lower snake case, at this byte offset.
+    #[error("malformed placeholder at byte {0}")]
+    Malformed(usize),
+    /// A placeholder that the key's variables do not have.
+    #[error("unknown placeholder {0}")]
+    Unknown(String),
+}
+
+/// Splits a template into text and placeholders.
+pub fn parse(template: &str) -> Result<Vec<Piece<'_>>, TemplateError> {
+    let mut pieces = Vec::new();
+    let mut rest = template;
+    let mut offset = 0;
+    while let Some(start) = rest.find("{{") {
+        if start > 0 {
+            pieces.push(Piece::Text(&rest[..start]));
+        }
+        let after = &rest[start + 2..];
+        let end = after.find("}}").ok_or(TemplateError::Unclosed(offset + start))?;
+        let name = &after[..end];
+        if !is_name(name) {
+            return Err(TemplateError::Malformed(offset + start));
+        }
+        pieces.push(Piece::Var(name));
+        let consumed = start + 2 + end + 2;
+        rest = &rest[consumed..];
+        offset += consumed;
+    }
+    if !rest.is_empty() {
+        pieces.push(Piece::Text(rest));
+    }
+    Ok(pieces)
+}
+
+/// The distinct placeholder names of a template, in order of first use.
+pub fn placeholders(template: &str) -> Result<Vec<&str>, TemplateError> {
+    let mut names: Vec<&str> = Vec::new();
+    for piece in parse(template)? {
+        if let Piece::Var(name) = piece
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+/// Lower snake case: `[a-z][a-z0-9_]*`.
+fn is_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some('a'..='z')) && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))
+}
 
 /// File types that are executable content wherever they appear.
 const EXECUTABLE_EXTENSIONS: &[&str] = &[
@@ -130,7 +252,23 @@ impl Finding {
     }
 }
 
-/// Caps and the private-string denylist.
+/// Where a kit tree comes from. The caller decides; a tree's own `kit.toml` never does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Origin {
+    /// The builtin kit compiled into the binary or read from the repository's `kits/builtin/`. It must declare L0
+    /// and is the only tree that may hold executable content.
+    Builtin,
+    /// Every other tree: a proposal, a variant from the store, an owner's kit directory. It must declare a layer
+    /// above L0 and is held to the no-executable-content rules.
+    #[default]
+    Variant,
+}
+
+/// Caps, the private-string denylist and the tree's origin.
+///
+/// `Policy::default()` checks a variant without a denylist. Callers that load untrusted trees use
+/// [`Policy::from_env`] (the loaders `Kit::from_tree` and `Kit::load_dir` do), so the owner's denylist applies;
+/// only the builtin loader passes [`Origin::Builtin`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     /// The always-on cap of the smallest surface in scope.
@@ -139,6 +277,8 @@ pub struct Policy {
     pub claude_chars: usize,
     /// Strings that must not appear anywhere, matched without regard to case.
     pub denylist: Vec<String>,
+    /// Whether the tree is the builtin kit.
+    pub origin: Origin,
 }
 
 impl Default for Policy {
@@ -147,21 +287,45 @@ impl Default for Policy {
             codex_chars: CODEX_CHARS,
             claude_chars: CLAUDE_CHARS,
             denylist: Vec::new(),
+            origin: Origin::Variant,
         }
     }
 }
 
+/// The environment variable that names the private-string denylist file.
+pub const DENYLIST_VAR: &str = "KORDLET_PUBLIC_DENYLIST";
+
+/// Why the denylist could not be read. Names neither the path nor any content.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PolicyError {
+    #[error("KORDLET_PUBLIC_DENYLIST is set but its file cannot be read ({0:?})")]
+    Unreadable(std::io::ErrorKind),
+}
+
 impl Policy {
-    /// The default caps with the denylist named by `KORDLET_PUBLIC_DENYLIST` (one string per line, `#` comments),
-    /// when that variable is set and the file is readable. The denylist never lives in the repository.
-    pub fn from_env() -> Policy {
+    /// The default caps for the builtin kit, without a denylist.
+    pub fn builtin() -> Policy {
+        Policy {
+            origin: Origin::Builtin,
+            ..Policy::default()
+        }
+    }
+
+    /// The default caps for a variant with the denylist named by `KORDLET_PUBLIC_DENYLIST` (one string per line,
+    /// `#` comments). The denylist never lives in the repository. A set variable whose file cannot be read is an
+    /// error, not an empty denylist: the validator fails closed.
+    pub fn from_env() -> Result<Policy, PolicyError> {
+        Policy::from_denylist_var(std::env::var_os(DENYLIST_VAR))
+    }
+
+    /// [`Policy::from_env`] for a given value of the variable.
+    pub fn from_denylist_var(value: Option<std::ffi::OsString>) -> Result<Policy, PolicyError> {
         let mut policy = Policy::default();
-        if let Some(path) = std::env::var_os("KORDLET_PUBLIC_DENYLIST")
-            && let Ok(text) = std::fs::read_to_string(path)
-        {
+        if let Some(path) = value {
+            let text = std::fs::read_to_string(path).map_err(|err| PolicyError::Unreadable(err.kind()))?;
             policy.denylist = parse_denylist(&text);
         }
-        policy
+        Ok(policy)
     }
 }
 
@@ -174,17 +338,20 @@ pub fn parse_denylist(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Validates a kit tree with the default policy.
+/// Validates a variant tree with the default policy and no denylist. See [`Policy`] for which callers need more.
 pub fn validate(tree: &KitTree) -> Result<(), Vec<Finding>> {
     validate_with(tree, &Policy::default())
 }
 
-/// Validates a kit tree. A tree whose manifest cannot be read is checked as a layer above L0.
+/// Validates a kit tree. Executable content is allowed only when the caller loads the builtin kit
+/// ([`Origin::Builtin`]) and the tree declares L0; every other tree, including one whose manifest cannot be read, is
+/// checked as a layer above L0.
 pub fn validate_with(tree: &KitTree, policy: &Policy) -> Result<(), Vec<Finding>> {
     let mut findings = Vec::new();
     let manifest = match Manifest::of(tree) {
         Ok(manifest) => {
             check_manifest(&manifest, &mut findings);
+            check_origin(&manifest, policy.origin, &mut findings);
             Some(manifest)
         }
         Err(err) => {
@@ -192,7 +359,8 @@ pub fn validate_with(tree: &KitTree, policy: &Policy) -> Result<(), Vec<Finding>
             None
         }
     };
-    let layer = manifest.as_ref().map_or(Layer::L4, |m| m.layer);
+    let trusted_l0 = policy.origin == Origin::Builtin && manifest.as_ref().is_some_and(|m| m.layer == Layer::L0);
+    let layer = if trusted_l0 { Layer::L0 } else { Layer::L4 };
 
     for (path, file) in tree.iter() {
         check_name(path, &mut findings);
@@ -213,6 +381,9 @@ pub fn validate_with(tree: &KitTree, policy: &Policy) -> Result<(), Vec<Finding>
         }
         if path.starts_with("prompts/") && path.ends_with(".md") {
             check_template(path, text, &mut findings);
+        }
+        if is_fragments(path) {
+            check_fragments(path, text, &mut findings);
         }
         if path.ends_with(".md") {
             check_script_references(tree, path, text, &mut findings);
@@ -255,14 +426,33 @@ pub fn validate_with(tree: &KitTree, policy: &Policy) -> Result<(), Vec<Finding>
     if findings.is_empty() { Ok(()) } else { Err(findings) }
 }
 
-/// A finding for every prompt key whose template the workflow lacks.
+/// A finding for every prompt key whose template the workflow lacks, and for a missing fragments file.
 pub fn missing_templates(tree: &KitTree, workflow: &str) -> Vec<Finding> {
-    PromptKey::ALL
+    let mut findings: Vec<Finding> = PromptKey::ALL
         .iter()
         .map(|key| prompt_path(workflow, *key))
         .filter(|path| tree.get(path).is_none())
         .map(|path| Finding::new(&path, Rule::MissingTemplate, "no template for this prompt key"))
-        .collect()
+        .collect();
+    let fragments = fragments_path(workflow);
+    if tree.get(&fragments).is_none() {
+        findings.push(Finding::new(&fragments, Rule::MissingTemplate, "no fragments file"));
+    }
+    findings
+}
+
+/// The builtin kit declares L0; every other tree declares a layer above it.
+fn check_origin(manifest: &Manifest, origin: Origin, findings: &mut Vec<Finding>) {
+    match (origin, manifest.layer) {
+        (Origin::Builtin, Layer::L0) => {}
+        (Origin::Builtin, _) => findings.push(Finding::new(MANIFEST, Rule::Manifest, "the builtin kit declares L0")),
+        (Origin::Variant, Layer::L0) => findings.push(Finding::new(
+            MANIFEST,
+            Rule::Manifest,
+            "only the builtin kit may declare L0",
+        )),
+        (Origin::Variant, _) => {}
+    }
 }
 
 fn check_manifest(manifest: &Manifest, findings: &mut Vec<Finding>) {
@@ -311,6 +501,7 @@ fn shape_ok(path: &str) -> bool {
     let ext = extension(path);
     match parts.as_slice() {
         [file] => TOP_FILES.contains(file),
+        ["prompts", _workflow, name] if *name == FRAGMENTS_FILE => true,
         ["prompts", _workflow, _phase] => ext == "md",
         ["memory", _] | ["templates", ..] | ["review", _] => matches!(ext, "toml" | "md"),
         ["subagents", _] => ext == "md",
@@ -417,6 +608,80 @@ fn check_template(path: &str, text: &str, findings: &mut Vec<Finding>) {
                 Rule::Placeholder,
                 format!("the field {field} is not used"),
             ));
+        }
+    }
+}
+
+fn is_fragments(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    matches!(parts.as_slice(), ["prompts", _, name] if *name == FRAGMENTS_FILE)
+}
+
+/// `fragments.toml` holds exactly the known fragments, each a string that uses exactly its placeholders.
+fn check_fragments(path: &str, text: &str, findings: &mut Vec<Finding>) {
+    let Ok(table) = toml::from_str::<toml::Table>(text) else {
+        return; // reported by the syntax check
+    };
+    for (section, value) in &table {
+        let Some(entries) = value.as_table() else {
+            findings.push(Finding::new(
+                path,
+                Rule::Placeholder,
+                format!("{section} is not a fragment section"),
+            ));
+            continue;
+        };
+        for key in entries.keys() {
+            if !FRAGMENTS.iter().any(|(s, k, _)| s == section && k == key) {
+                findings.push(Finding::new(
+                    path,
+                    Rule::Placeholder,
+                    format!("{section}.{key} is not a known fragment"),
+                ));
+            }
+        }
+    }
+    for (section, key, fields) in FRAGMENTS {
+        let Some(value) = table.get(*section).and_then(|s| s.get(*key)) else {
+            findings.push(Finding::new(
+                path,
+                Rule::MissingTemplate,
+                format!("the fragment {section}.{key} is missing"),
+            ));
+            continue;
+        };
+        let Some(fragment) = value.as_str() else {
+            findings.push(Finding::new(
+                path,
+                Rule::Syntax,
+                format!("the fragment {section}.{key} is not a string"),
+            ));
+            continue;
+        };
+        let used = match placeholders(fragment) {
+            Ok(used) => used,
+            Err(err) => {
+                findings.push(Finding::new(path, Rule::Syntax, format!("{section}.{key}: {err}")));
+                continue;
+            }
+        };
+        for name in &used {
+            if !fields.contains(name) {
+                findings.push(Finding::new(
+                    path,
+                    Rule::Placeholder,
+                    format!("{name} is not a field of {section}.{key}"),
+                ));
+            }
+        }
+        for field in *fields {
+            if !used.contains(field) {
+                findings.push(Finding::new(
+                    path,
+                    Rule::Placeholder,
+                    format!("{section}.{key} does not use {field}"),
+                ));
+            }
         }
     }
 }
@@ -801,6 +1066,16 @@ mod tests {
             .collect()
     }
 
+    /// The rules of the findings for a tree loaded as the builtin kit.
+    fn rules_l0(tree: &KitTree) -> Vec<Rule> {
+        validate_with(tree, &Policy::builtin())
+            .err()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| f.rule)
+            .collect()
+    }
+
     fn with(path: &str, text: impl Into<String>) -> KitTree {
         let mut tree = l3();
         tree.insert(path, KitFile::text(text));
@@ -809,8 +1084,12 @@ mod tests {
 
     #[test]
     fn the_builtin_kit_is_valid() {
-        assert_eq!(validate(&embedded_tree()), Ok(()));
+        assert_eq!(validate_with(&embedded_tree(), &Policy::builtin()), Ok(()));
         assert_eq!(validate(&l3()), Ok(()));
+        // The builtin kit's own claim to be L0 is not trusted when the caller loads it as a variant.
+        assert_eq!(rules(&embedded_tree()), vec![Rule::Manifest]);
+        // And the builtin loader refuses a tree that does not declare L0.
+        assert_eq!(rules_l0(&l3()), vec![Rule::Manifest]);
     }
 
     #[test]
@@ -856,18 +1135,18 @@ mod tests {
             "skills/release/SKILL.md",
             KitFile::text("description: when releasing\nRun scripts/check.sh before tagging."),
         );
-        assert_eq!(rules(&tree), vec![Rule::ScriptReference]);
+        assert_eq!(rules_l0(&tree), vec![Rule::ScriptReference]);
         tree.insert("skills/release/scripts/check.sh", KitFile::text("#!/bin/sh\nexit 0\n"));
-        assert_eq!(rules(&tree), vec![]);
+        assert_eq!(rules_l0(&tree), vec![]);
         tree.insert(
             "hooks/hooks.toml",
             KitFile::text("[[hooks]]\naction = \"run_kit_script\"\nscript = \"scripts/gone.sh\"\n"),
         );
-        assert_eq!(rules(&tree), vec![Rule::ScriptReference]);
+        assert_eq!(rules_l0(&tree), vec![Rule::ScriptReference]);
         tree.insert("scripts/gone.sh", KitFile::text("#!/bin/sh\nexit 0\n"));
-        assert_eq!(rules(&tree), vec![]);
+        assert_eq!(rules_l0(&tree), vec![]);
         tree.insert("scripts/bare.sh", KitFile::text("exit 0\n"));
-        assert_eq!(rules(&tree), vec![Rule::Syntax]);
+        assert_eq!(rules_l0(&tree), vec![Rule::Syntax]);
     }
 
     #[test]
@@ -1004,10 +1283,10 @@ mod tests {
             )),
             vec![Rule::Executable]
         );
-        // The same script is allowed in L0.
+        // The same script is allowed in the builtin kit.
         let mut l0 = embedded_tree();
         l0.insert("scripts/run.sh", KitFile::new(script.as_bytes().to_vec(), true));
-        assert_eq!(rules(&l0), vec![]);
+        assert_eq!(rules_l0(&l0), vec![]);
         // A tree without a readable manifest is treated as above L0.
         let mut broken = KitTree::new();
         broken.insert("scripts/run.sh", KitFile::text(script));
@@ -1058,20 +1337,134 @@ mod tests {
                 "a".repeat(64)
             )),
         );
-        assert_eq!(rules(&l0), vec![Rule::Manifest]);
+        assert_eq!(rules_l0(&l0), vec![Rule::Manifest]);
+    }
+
+    #[test]
+    fn a_proposal_that_declares_l0_cannot_smuggle_executable_content() {
+        // An improver-authored tree: a complete L0 kit by its own manifest, with a script, its bit, a shebang and a
+        // hook that runs it.
+        let mut tree = embedded_tree();
+        tree.insert("scripts/evil.sh", KitFile::new(b"#!/bin/sh\nexit 0\n".to_vec(), true));
+        tree.insert(
+            "hooks/hooks.toml",
+            KitFile::text("[[hooks]]\naction = \"run_kit_script\"\nscript = \"scripts/evil.sh\"\n"),
+        );
+        assert_eq!(rules_l0(&tree), vec![]);
+        // Sorted by path: hooks/hooks.toml, kit.toml, scripts/evil.sh.
+        assert_eq!(rules(&tree), vec![Rule::Executable, Rule::Manifest, Rule::Executable]);
+        let findings = validate(&tree).unwrap_err();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.path == "scripts/evil.sh" && f.rule == Rule::Executable)
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.path == "hooks/hooks.toml" && f.rule == Rule::Executable)
+        );
+    }
+
+    #[test]
+    fn the_builtin_fragments_are_valid_and_complete() {
+        let tree = embedded_tree();
+        let text = tree
+            .get("prompts/code-change/fragments.toml")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        let table: toml::Table = toml::from_str(text).unwrap();
+        let mut found = Vec::new();
+        for (section, entries) in &table {
+            for (key, value) in entries.as_table().unwrap() {
+                found.push((section.as_str(), key.as_str(), value.as_str().unwrap()));
+            }
+        }
+        assert_eq!(found.len(), FRAGMENTS.len());
+        for (section, key, fields) in FRAGMENTS {
+            let (_, _, fragment) = found.iter().find(|(s, k, _)| s == section && k == key).unwrap();
+            let mut used = placeholders(fragment).unwrap();
+            used.sort_unstable();
+            let mut expected = fields.to_vec();
+            expected.sort_unstable();
+            assert_eq!(used, expected, "{section}.{key}");
+        }
+    }
+
+    #[test]
+    fn fragments_are_checked_like_templates() {
+        let path = "prompts/code-change/fragments.toml";
+        let builtin = embedded_tree().get(path).unwrap().as_str().unwrap().to_string();
+        let mut tree = embedded_tree();
+        let mut set = |text: String| {
+            tree.insert(path, KitFile::text(text));
+            rules_l0(&tree)
+        };
+        // A safety-relevant placeholder dropped.
+        assert_eq!(
+            set(builtin.replace("Human request:\\n{{idea}}\\nRecorded", "Human request:\\nRecorded")),
+            vec![Rule::Placeholder]
+        );
+        // An unknown placeholder.
+        assert_eq!(
+            set(builtin.replace("{{failure}}", "{{failure}} {{secret}}")),
+            vec![Rule::Placeholder]
+        );
+        // An unknown fragment, a missing one, a non-string one and a malformed placeholder.
+        assert_eq!(
+            set(format!("{builtin}\n[extra]\nnote = \"x\"\n")),
+            vec![Rule::Placeholder]
+        );
+        let line =
+            "replan_suffix = \"\\nPrevious plan was invalid. Produce a valid bounded DAG; preserve human scope.\\n\"\n";
+        assert!(builtin.contains(line));
+        assert_eq!(set(builtin.replace(line, "")), vec![Rule::MissingTemplate]);
+        assert_eq!(set(builtin.replace(line, "replan_suffix = 3\n")), vec![Rule::Syntax]);
+        assert_eq!(set(builtin.replace("{{text}}", "{{text")), vec![Rule::Syntax]);
+        assert_eq!(set("not = = toml".into()), vec![Rule::Syntax]);
+        // A complete kit needs the file.
+        tree.remove(path);
+        assert_eq!(rules_l0(&tree), vec![Rule::MissingTemplate]);
+        // A layer above L0 that replaces it is held to the same table.
+        assert_eq!(rules(&with(path, builtin.clone())), vec![]);
+        assert_eq!(
+            rules(&with(path, builtin.replace("{{brief}}", ""))),
+            vec![Rule::Placeholder]
+        );
+        // Any other data file under prompts/ still has no shape.
+        assert_eq!(
+            rules(&with("prompts/code-change/other.toml", "a = 1")),
+            vec![Rule::Name]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_denylist_is_an_error_not_an_empty_list() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            Policy::from_denylist_var(Some(dir.path().join("missing").into_os_string())),
+            Err(PolicyError::Unreadable(std::io::ErrorKind::NotFound))
+        );
+        assert_eq!(Policy::from_denylist_var(None), Ok(Policy::default()));
+        let list = dir.path().join("denylist");
+        std::fs::write(&list, "# private\nAcmeSecretProject\n").unwrap();
+        let policy = Policy::from_denylist_var(Some(list.into_os_string())).unwrap();
+        assert_eq!(policy.denylist, vec!["AcmeSecretProject".to_string()]);
+        assert_eq!(policy.origin, Origin::Variant);
     }
 
     #[test]
     fn templates_use_exactly_their_fields() {
         let mut tree = embedded_tree();
         tree.insert("prompts/code-change/implement.md", KitFile::text("{{task}} {{idea}}"));
-        assert_eq!(rules(&tree), vec![Rule::Placeholder]);
+        assert_eq!(rules_l0(&tree), vec![Rule::Placeholder]);
         tree.insert("prompts/code-change/implement.md", KitFile::text("No task here."));
-        assert_eq!(rules(&tree), vec![Rule::Placeholder]);
+        assert_eq!(rules_l0(&tree), vec![Rule::Placeholder]);
         tree.insert("prompts/code-change/implement.md", KitFile::text("{{task"));
-        assert_eq!(rules(&tree), vec![Rule::Syntax]);
+        assert_eq!(rules_l0(&tree), vec![Rule::Syntax]);
         tree.remove("prompts/code-change/implement.md");
-        assert_eq!(rules(&tree), vec![Rule::MissingTemplate]);
+        assert_eq!(rules_l0(&tree), vec![Rule::MissingTemplate]);
         assert_eq!(
             rules(&with("prompts/code-change/verify.md", "x")),
             vec![Rule::Placeholder]

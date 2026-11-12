@@ -12,8 +12,8 @@ use serde::Deserialize;
 /// The manifest file of every kit.
 pub const MANIFEST: &str = "kit.toml";
 
-/// The always-on text files: every session of the kit's scope receives them, so their size is the kit's context cost.
-pub const ALWAYS_ON: &[&str] = &["guardrails.md", "playbook.md", "tools.md"];
+// The always-on list decides the validator's size cap, so it lives in the frozen `validate.rs`.
+pub use crate::validate::ALWAYS_ON;
 
 /// The workflow whose prompts a kit holds when its manifest names none.
 pub const DEFAULT_WORKFLOW: &str = "code-change";
@@ -255,21 +255,29 @@ impl ReviewStandards {
         toml::from_str(text).map_err(|err| err.message().to_string())
     }
 
-    /// The labelled findings of a review summary, as `(label, line)`, in order.
+    /// The labelled findings of a review summary, as `(label, line)`, in order. A line is a finding when it starts
+    /// with a label, after an optional list marker (`-`, `*`, `+` or `1.`): a label mentioned inside a sentence, as in
+    /// "No [P0]/[P1] defects found", is not a finding.
     pub fn findings<'a>(&self, summary: &'a str) -> Vec<(&str, &'a str)> {
         let mut out = Vec::new();
         for line in summary.lines() {
-            for label in &self.severity.labels {
-                if line.contains(&format!("[{label}]")) {
-                    out.push((label.as_str(), line.trim()));
-                    break;
-                }
+            let body = strip_list_marker(line.trim());
+            if let Some(label) = self
+                .severity
+                .labels
+                .iter()
+                .find(|label| body.starts_with(&format!("[{label}]")))
+            {
+                out.push((label.as_str(), line.trim()));
             }
         }
         out
     }
 
-    /// Whether the summary labels any finding with a blocking label.
+    /// Whether the summary lists a finding with a blocking label.
+    ///
+    /// Advisory only. v1 gates approval on the reviewer's `approved` field alone; a caller that also refused on this
+    /// would differ from v1 and must flag the difference (`BUILD_PLAN.md` R4) before using it for approval.
     pub fn has_blocking(&self, summary: &str) -> bool {
         self.findings(summary)
             .iter()
@@ -282,18 +290,26 @@ impl ReviewStandards {
             return Vec::new();
         };
         let rest = &summary[at + self.severity.follow_up_heading.len()..];
-        rest.lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .filter(|line| {
-                self.severity
-                    .labels
-                    .iter()
-                    .filter(|label| !self.severity.blocking.contains(label))
-                    .any(|label| line.contains(&format!("[{label}]")))
-            })
+        self.findings(rest)
+            .into_iter()
+            .filter(|(label, _)| !self.severity.blocking.iter().any(|b| b == label))
+            .map(|(_, line)| line)
             .collect()
     }
+}
+
+/// A line without a leading list marker: `- `, `* `, `+ ` or `<digits>. ` / `<digits>) `.
+fn strip_list_marker(line: &str) -> &str {
+    if let Some(rest) = line.strip_prefix(['-', '*', '+']) {
+        return rest.trim_start();
+    }
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0
+        && let Some(rest) = line[digits..].strip_prefix(['.', ')'])
+    {
+        return rest.trim_start();
+    }
+    line
 }
 
 #[cfg(test)]
@@ -338,6 +354,10 @@ mod tests {
             vec!["- [P2] An empty list shows no hint.", "- [P3] Extra test."]
         );
         assert!(standards.has_blocking("[P1] Crash on save."));
+        assert!(standards.has_blocking("Summary.\n2. [P0] Data loss."));
+        // A label mentioned inside a sentence is not a finding.
+        assert!(!standards.has_blocking("No [P0]/[P1] defects found."));
+        assert!(standards.findings("Fixes the [P2] from last round.").is_empty());
         assert!(standards.follow_ups("No heading here.").is_empty());
     }
 }
