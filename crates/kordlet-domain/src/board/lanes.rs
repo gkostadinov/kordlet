@@ -1,21 +1,1808 @@
-//! Lane moves and lane advance. Not built yet: P1-06 fills the bodies.
+//! Lane moves and lane advance (`swarmhub/board.py:575-744` and `:809-867`).
+//!
+//! A card's lane is the Kanban column the owner (or autopilot) moved it to; the run behind it does the work of that
+//! lane, and `advance_lane` moves the card on when a step of the run finishes. Without autopilot a card stops after
+//! each stage until it is moved again.
 
-use kordlet_types::NewEvent;
-use serde_json::{Map, Value};
+use kordlet_types::{NewEvent, new_id};
+use serde_json::{Map, Value, json};
 
-use crate::engine::{Ctx, Decision, Rejection};
-use crate::entities::run::Run;
+use crate::board::card::{
+    Doc, LANES, Work, clip, doc_of, event, json_put, now_text, public_pure_on, py_dumps, text, truthy_at,
+};
+use crate::board::completion::{self, Live, MERGE_PROMPT, REVIEW_PROMPT, Seams, TEST_PROMPT};
+use crate::board::{card as board_card, deps, trash};
+use crate::engine::{Ctx, Decision, Rejection, VolatileOp};
+use crate::entities::run::{BlockCause, Run, RunStatus, truthy};
 use crate::entities::step::Step;
+use crate::pipeline::StepOptions;
+use crate::reply::Reply;
+use crate::view::{Overlay, View};
+use kordlet_types::TsUs;
 
-/// v1 `Board.move_card` (`swarmhub/board.py:657-744`).
-pub fn move_card(ctx: &mut Ctx<'_>, card_id: &str, body: &Map<String, Value>) -> Result<Decision, Rejection> {
-    let _ = (ctx, card_id, body);
-    todo!("P1-06: board::lanes::move_card")
+fn bad<T>(message: &str) -> Result<T, Rejection> {
+    Err(Rejection::BadRequest(message.to_string()))
 }
 
-/// v1 `advance_lane` (`swarmhub/board.py:809-867`): `None` when the run is not a lane run or the stage is an
-/// answer, so the standard pipeline goes on (v1 returns `False`).
+/// Python's `a == b` on two `dict.get` results: a missing key and an explicit `null` are both `None`, so they are
+/// equal.
+fn same(a: Option<&Value>, b: Option<&Value>) -> bool {
+    a.unwrap_or(&Value::Null) == b.unwrap_or(&Value::Null)
+}
+
+/// Runs one stage's work on a scratch copy of the decision: a refusal leaves the decision as it was before it.
+fn attempt(
+    work: &mut Work<'_, '_>,
+    f: impl FnOnce(&mut Work<'_, '_>) -> Result<(), Rejection>,
+) -> Result<(), Rejection> {
+    let saved = work.d.clone();
+    let result = f(work);
+    if result.is_err() {
+        work.d = saved;
+    }
+    result
+}
+
+/// v1 `_job` through the seam: the new queued step, as a document, with its events added.
+pub(crate) fn queue(
+    seams: &dyn Seams,
+    work: &mut Work<'_, '_>,
+    run: &Doc,
+    stage: &str,
+    prompt: &str,
+    opts: StepOptions,
+) -> Result<Doc, Rejection> {
+    let typed = Run::from_v1(&Value::Object(run.clone())).map_err(|_| Rejection::NotFound)?;
+    let (step, events) = work.seam(|c| seams.queue_step(c, &typed, stage, prompt, opts))?;
+    work.extend(events);
+    Ok(doc_of(step.to_v1()))
+}
+
+/// v1 `_assign` (`board.py:575-582`): a card pinned to a machine pins its steps to it, except the review.
+fn assign(work: &mut Work<'_, '_>, job: &mut Doc, card: &Doc, review: bool) {
+    let mut requirements = job
+        .get("requirements")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let worker = card
+        .get("assignee")
+        .and_then(|a| a.get("worker_id"))
+        .filter(|v| truthy(v));
+    if let (Some(worker), false) = (worker, review) {
+        requirements.insert("worker_id".to_string(), worker.clone());
+    }
+    job.insert("requirements".to_string(), Value::Object(requirements));
+    work.put_step(job);
+}
+
+/// v1 `_state` (`board.py:584-593`): the run takes a status and a summary, and the card the matching lane.
+pub(crate) fn state(
+    work: &mut Work<'_, '_>,
+    run_id: &str,
+    set: Doc,
+    status: &str,
+    summary: &str,
+    lane: Option<&str>,
+) -> Result<(), Rejection> {
+    let mut run = work.run(run_id).ok_or(Rejection::NotFound)?;
+    run.extend(set);
+    run.insert("status".to_string(), json!(status));
+    run.insert("summary".to_string(), json!(clip(summary, 12000)));
+    run.insert("updated_at".to_string(), json!(now_text(work.now())));
+    work.put_run(&run);
+    let card_id = text(&run, "card_id").ok_or(Rejection::NotFound)?.to_string();
+    work.clear_auto_checked(&card_id);
+    let mut card = work.raw(&card_id)?;
+    if let Some(lane) = lane {
+        card.insert("lane".to_string(), json!(lane));
+    }
+    card.insert(
+        "requested_lane".to_string(),
+        run.get("requested_lane").cloned().unwrap_or(Value::Null),
+    );
+    work.put_card(card);
+    Ok(())
+}
+
+fn allowed_of(work: &Work<'_, '_>, card: &Doc) -> Result<Vec<String>, Rejection> {
+    Ok(board_card::allowed_harnesses(&Value::Object(completion::project_of(
+        work, card,
+    )?)))
+}
+
+/// v1 `_implement` (`board.py:595-605`): one step per task of the approved plan.
+fn implement(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -> Result<(), Rejection> {
+    let run = work.run(run_id).ok_or(Rejection::NotFound)?;
+    let plan = run.get("plan").and_then(Value::as_object).cloned().unwrap_or_default();
+    let tasks = seams.validate_plan(&plan, &allowed_of(work, card)?)?;
+    let ids: Vec<(String, String)> = tasks
+        .iter()
+        .map(|task| {
+            let task_id = text(task, "id").unwrap_or_default().to_string();
+            (task_id, new_id("job", work.ctx.now, &mut *work.ctx.entropy))
+        })
+        .collect();
+    let mapped = |task_id: &str| ids.iter().find(|(id, _)| id == task_id).map(|(_, job)| job.clone());
+    for (task, (_, job_id)) in tasks.iter().zip(&ids) {
+        let harness = if truthy_at(card, "assignment_explicit") {
+            card.get("assignee")
+                .and_then(|a| a.get("harness"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        } else {
+            text(task, "harness").map(str::to_string)
+        };
+        let depends_on: Vec<String> = task
+            .get("depends_on")
+            .and_then(Value::as_array)
+            .map(|deps| deps.iter().filter_map(|d| d.as_str().and_then(mapped)).collect())
+            .unwrap_or_default();
+        let run = work.run(run_id).ok_or(Rejection::NotFound)?;
+        let mut job = queue(
+            seams,
+            work,
+            &run,
+            "implement",
+            text(task, "prompt").unwrap_or_default(),
+            StepOptions {
+                title: text(task, "title").map(str::to_string),
+                harness,
+                depends_on,
+                job_id: Some(job_id.clone()),
+                requirements: task
+                    .get("requirements")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default(),
+                ..StepOptions::default()
+            },
+        )?;
+        assign(work, &mut job, card, false);
+    }
+    state(
+        work,
+        run_id,
+        Map::new(),
+        "implementing",
+        "Implementing the approved card plan",
+        Some("implement"),
+    )
+}
+
+/// v1 `_test` (`board.py:607-614`).
+fn test(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -> Result<(), Rejection> {
+    let project = completion::project_of(work, card)?;
+    if !truthy_at(&project, "test_commands") {
+        return bad("Trusted test commands are not enrolled");
+    }
+    let run = work.run(run_id).ok_or(Rejection::NotFound)?;
+    let cycle = run.get("cycle").and_then(Value::as_i64).unwrap_or(0);
+    let implementations: Vec<String> = work
+        .steps_of_run(run_id)
+        .iter()
+        .filter(|job| {
+            text(job, "stage") == Some("implement") && job.get("cycle").and_then(Value::as_i64).unwrap_or(0) == cycle
+        })
+        .filter_map(|job| text(job, "id").map(str::to_string))
+        .collect();
+    let mut job = queue(
+        seams,
+        work,
+        &run,
+        "test",
+        TEST_PROMPT,
+        StepOptions {
+            depends_on: implementations,
+            ..StepOptions::default()
+        },
+    )?;
+    assign(work, &mut job, card, false);
+    state(
+        work,
+        run_id,
+        Map::new(),
+        "testing",
+        "Running trusted tests for the card",
+        Some("test"),
+    )
+}
+
+fn harness_of(card: &Doc) -> String {
+    card.get("assignee")
+        .and_then(|a| a.get("harness"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// v1 `_review` (`board.py:616-640`): an independent review, or the approval of an earlier copy of the same change.
+fn review(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -> Result<(), Rejection> {
+    let project = completion::project_of(work, card)?;
+    let default = if harness_of(card) == "codex" { "claude" } else { "codex" };
+    // v1 `project.get("review_harness", default)`: a value that is there is used as it is, and one that is not text
+    // is in no list of allowed agents, so the card's own agent reviews.
+    let wanted = match project.get("review_harness") {
+        None => Some(default.to_string()),
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => None,
+    };
+    let allowed = board_card::allowed_harnesses(&Value::Object(project));
+    let harness = match wanted {
+        Some(harness) if allowed.contains(&harness) => harness,
+        _ => harness_of(card),
+    };
+    let run = work.run(run_id).ok_or(Rejection::NotFound)?;
+    let brief = completion::review_brief(&run, &work.steps_of_run(run_id));
+    let prompt = format!(
+        "{REVIEW_PROMPT}{brief}\nTask:\n{}",
+        text(&run, "idea").unwrap_or_default()
+    );
+    let tested = text(&run, "tested_job_id").unwrap_or_default().to_string();
+    let typed = Run::from_v1(&Value::Object(run.clone())).map_err(|_| Rejection::NotFound)?;
+    let approved = seams.carried_review(&work.view(), work.ctx.config, &typed);
+    let opts = StepOptions {
+        harness: Some(harness),
+        depends_on: vec![tested],
+        ..StepOptions::default()
+    };
+    if let Some(approved) = approved {
+        // The destination moved without touching this change; another review would race the branch again.
+        let approved = doc_of(approved.to_v1());
+        let approved_id = text(&approved, "id").unwrap_or_default().to_string();
+        let mut job = queue(seams, work, &run, "review", &prompt, opts)?;
+        let summary = format!(
+            "The destination moved without touching this change: it is line-for-line the change that review {approved_id} approved, so that approval carries over. Trusted tests passed on the updated code."
+        );
+        job.insert("status".to_string(), json!("succeeded"));
+        job.insert("completed_at".to_string(), json!(now_text(work.now())));
+        job.insert("carried_review_job_id".to_string(), json!(approved_id));
+        job.insert(
+            "result".to_string(),
+            json!({"ok": true, "summary": py_dumps(&json!({"approved": true, "summary": summary})),
+                "data": {"git": {"base_commit": run.get("base_commit").cloned().unwrap_or(Value::Null),
+                    "head": run.get("tested_commit").cloned().unwrap_or(Value::Null)}}}),
+        );
+        work.put_step(&job);
+        let job_id = text(&job, "id").unwrap_or_default().to_string();
+        work.d.events.push(event(
+            "review.carried",
+            json!({"job_id": job_id, "approved_job_id": approved_id}),
+            Some(run_id),
+        ));
+        let fresh = work.run(run_id).ok_or(Rejection::NotFound)?;
+        advance(seams, work, &fresh, &job, true)?;
+        return Ok(());
+    }
+    let mut job = queue(seams, work, &run, "review", &prompt, opts)?;
+    assign(work, &mut job, card, true);
+    state(
+        work,
+        run_id,
+        Map::new(),
+        "reviewing",
+        "Independent review of the tested card snapshot",
+        Some("review"),
+    )
+}
+
+/// v1 `_merge` (`board.py:642-655`).
+fn merge(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -> Result<(), Rejection> {
+    let run = work.run(run_id).ok_or(Rejection::NotFound)?;
+    if let Some(reason) = completion::merge_reason(&work.view(), work.ctx.config, card, Some(&run))? {
+        return Err(Rejection::BadRequest(reason));
+    }
+    let review_job = text(&run, "review_job_id").unwrap_or_default().to_string();
+    let mut job = queue(
+        seams,
+        work,
+        &run,
+        "merge",
+        MERGE_PROMPT,
+        StepOptions {
+            depends_on: vec![review_job],
+            ..StepOptions::default()
+        },
+    )?;
+    job.insert(
+        "target_branch".to_string(),
+        card.get("target_branch").cloned().unwrap_or(Value::Null),
+    );
+    let mut requirements = job
+        .get("requirements")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let project = completion::project_of(work, card)?;
+    if let Some(worker) = project.get("merge_worker").filter(|v| truthy(v)) {
+        requirements.insert("worker_id".to_string(), worker.clone());
+    }
+    job.insert("requirements".to_string(), Value::Object(requirements));
+    work.put_step(&job);
+    let target = card.get("target_branch").cloned().unwrap_or(Value::Null);
+    let mut set = Map::new();
+    set.insert("target_branch".to_string(), target.clone());
+    set.insert("requested_lane".to_string(), json!("done"));
+    let label = target.as_str().unwrap_or_default();
+    state(
+        work,
+        run_id,
+        set,
+        "merging",
+        &format!("Merging the verified card into {label}"),
+        Some("review"),
+    )
+}
+
+/// What a lane state change writes besides the run: the card's lane and the reset of the autopilot throttle.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StateChange {
+    pub events: Vec<NewEvent>,
+    pub volatile: Vec<VolatileOp>,
+}
+
+/// v1 `BoardManager._state(run, status, summary, lane)` for the modules that call it (failure routing, operator
+/// repair, recovery): `run` is the caller's run document with its own changes already made, as after v1's
+/// `run.update(...)`, and it is written whole; the card then takes `lane` and the run's `requested_lane`.
+pub fn run_state(
+    view: &dyn View,
+    now: TsUs,
+    run: &Doc,
+    status: &str,
+    summary: &str,
+    lane: Option<&str>,
+) -> Result<StateChange, Rejection> {
+    let id = text(run, "id").ok_or(Rejection::NotFound)?.to_string();
+    let mut after = run.clone();
+    after.insert("status".to_string(), json!(status));
+    after.insert("summary".to_string(), json!(clip(summary, 12000)));
+    after.insert("updated_at".to_string(), json!(now_text(now)));
+    let before = view.run(&id).map(|r| doc_of(r.to_v1()));
+    let mut change = StateChange::default();
+    change
+        .events
+        .extend(json_put(crate::entities::run::KIND, &id, before.as_ref(), &after));
+    let card_id = text(&after, "card_id").ok_or(Rejection::NotFound)?.to_string();
+    let mut overlay = Overlay::new(view);
+    overlay.apply_events(&change.events);
+    let mut card = board_card::raw_in(&overlay, &card_id)?;
+    if let Some(lane) = lane {
+        card.insert("lane".to_string(), json!(lane));
+    }
+    card.insert(
+        "requested_lane".to_string(),
+        after.get("requested_lane").cloned().unwrap_or(Value::Null),
+    );
+    change.events.extend(board_card::card_put(&overlay, now, card));
+    change.volatile.push(VolatileOp {
+        kind: crate::entities::card::KIND,
+        id: card_id,
+        key: board_card::AUTO_CHECKED.to_string(),
+        value: None,
+    });
+    Ok(change)
+}
+
+/// v1 `BoardManager._assign` (`board.py:575-582`) as a function of the requirements: a card pinned to a machine
+/// pins its steps to it, except a review.
+pub fn pin_requirements(card: &Doc, requirements: &Doc, review: bool) -> Doc {
+    let mut pinned = requirements.clone();
+    let worker = card
+        .get("assignee")
+        .and_then(|a| a.get("worker_id"))
+        .filter(|v| truthy(v));
+    if let (Some(worker), false) = (worker, review) {
+        pinned.insert("worker_id".to_string(), worker.clone());
+    }
+    pinned
+}
+
+// --- move_card ----------------------------------------------------------------------------------------------------
+
+/// v1 `BoardManager.move_card` (`board.py:657-744`).
+pub fn move_card(ctx: &mut Ctx<'_>, card_id: &str, body: &Map<String, Value>) -> Result<Decision, Rejection> {
+    move_card_with(&Live, ctx, card_id, body)
+}
+
+fn public_of(work: &Work<'_, '_>, card_id: &str) -> Result<Doc, Rejection> {
+    public_pure_on(&work.view(), work.ctx.config, work.ctx.now, work.raw(card_id)?)
+}
+
+fn cancel_run(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str) -> Result<(), Rejection> {
+    let run = work.run(run_id).ok_or(Rejection::NotFound)?;
+    let typed = Run::from_v1(&Value::Object(run)).map_err(|_| Rejection::NotFound)?;
+    let decision = work.seam(|c| seams.cancel(c, &typed))?;
+    work.absorb(decision);
+    Ok(())
+}
+
+/// Archives the card's run id in `run_history`, as v1 does with `setdefault("run_history", []).append(run_id)`.
+fn archive_run(card: &mut Doc) {
+    let id = card.get("run_id").cloned().unwrap_or(Value::Null);
+    match card.get_mut("run_history") {
+        Some(Value::Array(history)) => history.push(id),
+        _ => {
+            card.insert("run_history".to_string(), json!([id]));
+        }
+    }
+}
+
+fn bump_revision(card: &mut Doc) {
+    let revision = card.get("revision").and_then(Value::as_i64).unwrap_or(0);
+    card.insert("revision".to_string(), json!(revision + 1));
+}
+
+pub(crate) fn move_card_with(
+    seams: &dyn Seams,
+    ctx: &mut Ctx<'_>,
+    card_id: &str,
+    body: &Doc,
+) -> Result<Decision, Rejection> {
+    let lane = match body.get("lane") {
+        Some(Value::String(s)) if LANES.contains(&s.as_str()) => s.clone(),
+        _ => return bad("Unknown board lane"),
+    };
+    let before = public_pure_on(ctx.view, ctx.config, ctx.now, board_card::raw_in(ctx.view, card_id)?)?;
+    if truthy_at(&before, "deleted_at") {
+        return Err(Rejection::Conflict(
+            "This task is in Trash. Restore it first.".to_string(),
+        ));
+    }
+    if truthy_at(&before, "managed_externally") {
+        return Err(Rejection::Conflict(board_card::EXTERNAL_REASON.to_string()));
+    }
+    let status = text(&before, "status").unwrap_or_default();
+    let in_flight = matches!(
+        status,
+        "planning" | "implementing" | "testing" | "reviewing" | "completed"
+    );
+    if (text(&before, "lane") == Some(lane.as_str()) && in_flight)
+        || (lane == "done"
+            && text(&before, "requested_lane") == Some("done")
+            && matches!(status, "merging" | "deploying"))
+    {
+        return Ok(Decision::reply(Reply::V1(Value::Object(before))));
+    }
+    let allowed = before
+        .get("available_transitions")
+        .and_then(Value::as_array)
+        .is_some_and(|list| list.iter().any(|l| l.as_str() == Some(lane.as_str())));
+    if !allowed {
+        let reason = before
+            .get("transition_blocked")
+            .and_then(|b| b.get(&lane))
+            .and_then(Value::as_str)
+            .unwrap_or("Card is not ready for that lane");
+        return Err(Rejection::Conflict(reason.to_string()));
+    }
+    let mut work = Work::new(ctx);
+    match lane.as_str() {
+        "plan" => to_plan(seams, &mut work, card_id, before)?,
+        "backlog" => {
+            if let Some(run_id) = text(&before, "run_id").filter(|id| !id.is_empty()).map(str::to_string) {
+                cancel_run(seams, &mut work, &run_id)?;
+            }
+            let mut raw = work.raw(card_id)?;
+            archive_run(&mut raw);
+            raw.insert("run_id".to_string(), Value::Null);
+            raw.insert("lane".to_string(), json!("backlog"));
+            raw.insert("requested_lane".to_string(), Value::Null);
+            bump_revision(&mut raw);
+            work.put_card(raw);
+        }
+        _ => to_stage(seams, &mut work, card_id, &lane)?,
+    }
+    if matches!(work.d.reply, Reply::RejectedAfterCommit(_)) {
+        return Ok(work.finish());
+    }
+    let shown = public_of(&work, card_id)?;
+    work.d.reply = Reply::V1(Value::Object(shown));
+    Ok(work.finish())
+}
+
+/// The move to Plan: the card's old run is cancelled and archived, and a new lane run is submitted for it.
+///
+/// v1 does this in several transactions, so a refusal at the end keeps what the earlier ones did: the decision then
+/// carries the work done so far and answers the refusal after its commit.
+fn to_plan(seams: &dyn Seams, work: &mut Work<'_, '_>, card_id: &str, before: Doc) -> Result<(), Rejection> {
+    let mut card = before;
+    if let Some(run_id) = text(&card, "run_id").filter(|id| !id.is_empty()).map(str::to_string) {
+        cancel_run(seams, work, &run_id)?;
+        let mut old = work.raw(card_id)?;
+        archive_run(&mut old);
+        old.insert("run_id".to_string(), Value::Null);
+        bump_revision(&mut old);
+        work.put_card(old);
+        card = public_of(work, card_id)?;
+    }
+    if truthy_at(&card, "restore_paused") {
+        let mut lifecycle = trash::lifecycle(&work.view(), card_id);
+        lifecycle.insert("restore_paused".to_string(), json!(false));
+        work.set_setting(&trash::lifecycle_key(card_id), Value::Object(lifecycle));
+        let mut raw = work.raw(card_id)?;
+        raw.remove("completion");
+        raw.remove("merge");
+        work.put_card(raw);
+        card = public_of(work, card_id)?;
+    }
+    let title = text(&card, "title").unwrap_or_default().to_string();
+    let description = text(&card, "description").unwrap_or_default().to_string();
+    let idea = if description.starts_with(&title) {
+        description
+    } else {
+        format!("{title}\n\n{description}")
+    };
+    let project = text(&card, "project").unwrap_or_default().to_string();
+    let assignee = card.get("assignee").cloned().unwrap_or(Value::Null);
+    let lane_context = json!({
+        "card_id": card_id,
+        "assignee": assignee,
+        "autopilot": card.get("autopilot").cloned().unwrap_or(Value::Null),
+        "ci_autofix": card.get("ci_autofix").cloned().unwrap_or(json!(true)),
+        "target_branch": card.get("target_branch").cloned().unwrap_or(Value::Null),
+        "completion_action": card.get("completion_action").cloned().unwrap_or(Value::Null),
+        "terminal_permissions": card.get("terminal_permissions").cloned().unwrap_or(json!({})),
+    });
+    let revision = card.get("revision").and_then(Value::as_i64).unwrap_or(0);
+    let body = doc_of(json!({
+        "project": project,
+        "idea": idea,
+        "source": format!("kanban:{card_id}"),
+        "brain_harness": assignee.get("harness").cloned().unwrap_or(Value::Null),
+        "external_plan": card.get("external_plan").cloned().unwrap_or(Value::Null),
+        "base_commit": card.get("base_commit").cloned().unwrap_or(Value::Null),
+        "idempotency_key": format!("{card_id}:plan:{revision}"),
+    }));
+    let has_dependencies = truthy_at(&card, "depends_on_cards");
+    let refusal = if has_dependencies {
+        // The dependency checks of `_prepare_dependencies`, answered here before a run exists, so a refusal does not
+        // leave a half-made run (v1's whole submit rolls back). They run on the run as the planner's `_job` leaves it,
+        // with its source already frozen: in a project with source synchronization that is what the prerequisites'
+        // sources are compared with.
+        let target = card.get("target_branch").cloned().unwrap_or(Value::Null);
+        let preflight = deps::planner_run(&work.view(), work.ctx.config, &project, target)
+            .and_then(|prospective| work.seam(|c| deps::plan_with(seams, c, &card, &prospective, "planner")));
+        preflight.err().map(Rejection::BadRequest)
+    } else {
+        None
+    };
+    let result = match refusal {
+        Some(rejection) => Err(rejection),
+        None => work.seam(|c| seams.submit(c, body, lane_context)),
+    };
+    match result {
+        Ok(decision) => work.absorb(decision),
+        Err(rejection) => {
+            if has_dependencies && matches!(rejection, Rejection::BadRequest(_) | Rejection::Conflict(_)) {
+                let message = match &rejection {
+                    Rejection::BadRequest(m) | Rejection::Conflict(m) => m.clone(),
+                    _ => String::new(),
+                };
+                let mut raw = work.raw(card_id)?;
+                raw.insert("dependency_preflight_error".to_string(), json!(clip(&message, 400)));
+                work.put_card(raw);
+            }
+            work.d.reply = Reply::RejectedAfterCommit(rejection);
+            return Ok(());
+        }
+    }
+    let raw = work.raw(card_id)?;
+    if let Some(run_id) = text(&raw, "run_id").filter(|id| !id.is_empty()).map(str::to_string) {
+        // submit linked the run atomically and may already have advanced an external plan.
+        for step in work.steps_of_run(&run_id) {
+            if text(&step, "status") == Some("queued") {
+                let mut step = step;
+                assign(work, &mut step, &raw, false);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The move to Implement, Test, Review or Done on the card's current run.
+fn to_stage(seams: &dyn Seams, work: &mut Work<'_, '_>, card_id: &str, lane: &str) -> Result<(), Rejection> {
+    let raw = work.raw(card_id)?;
+    let run_id = text(&raw, "run_id")
+        .filter(|id| !id.is_empty())
+        .ok_or(Rejection::NotFound)?
+        .to_string();
+    let mut run = work.run(&run_id).ok_or(Rejection::NotFound)?;
+    run.insert("requested_lane".to_string(), json!(lane));
+    if lane == "implement" && text(&run, "status") == Some("failed") {
+        let cycle = run.get("cycle").and_then(Value::as_i64).unwrap_or(0);
+        run.insert("cycle".to_string(), json!(cycle + 1));
+    }
+    work.put_run(&run);
+    match lane {
+        "implement" => implement(seams, work, &run_id, &raw),
+        "test" => test(seams, work, &run_id, &raw),
+        "review" => review(seams, work, &run_id, &raw),
+        _ => {
+            if raw.get("completion_action").and_then(Value::as_str).unwrap_or("merge") == "verify" {
+                return completion::verify(seams, work, &run_id, &raw);
+            }
+            let project = text(&raw, "project").unwrap_or_default().to_string();
+            let branches = board_card::branches(&work.view(), work.ctx.config, &project, work.now())?;
+            let target = raw.get("target_branch").and_then(Value::as_str).unwrap_or_default();
+            let verified = branches.get("available") == Some(&json!(true))
+                && branches.get("branches").and_then(Value::as_array).is_some_and(|list| {
+                    list.iter()
+                        .any(|b| b.get("name").and_then(Value::as_str) == Some(target))
+                });
+            if !verified {
+                return bad("Requested target branch could not be verified through GitHub");
+            }
+            let run = work.run(&run_id);
+            if let Some(reason) = completion::completion_reason(&work.view(), work.ctx.config, &raw, run.as_ref())? {
+                return Err(Rejection::BadRequest(reason));
+            }
+            merge(seams, work, &run_id, &raw)
+        }
+    }
+}
+
+// --- advance_lane -------------------------------------------------------------------------------------------------
+
+/// v1 `advance_lane` (`board.py:809-867`): `None` when the run is not a lane run or the stage is an answer, so the
+/// standard pipeline goes on (v1 returns `False`).
+///
+/// v1 raises out of the completion when something it does is refused (the trusted tests were un-enrolled in
+/// between, the planner chose an agent the project does not allow, the reviewer's answer cannot be read), which
+/// rolls the whole completion back and leaves the step running. This seam returns events and cannot refuse, so it
+/// differs from v1 in one way: a refusal keeps what was decided before it and leaves the refused work out. The step
+/// still finishes, the card stays where the finished step put it, and autopilot's tick tries the next lane again and
+/// says why when it cannot. [`try_advance_lane`] is the form that refuses as v1 does, for a caller that can roll
+/// the completion back (P1-03's `try_advance`; P1-12 wires it).
 pub fn advance_lane(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Option<Vec<NewEvent>> {
-    let _ = (ctx, run, step);
-    todo!("P1-06: board::lanes::advance_lane")
+    advance_lane_with(&Live, ctx, run, step)
+}
+
+/// [`advance_lane`], with the refusal v1 raises: nothing is decided, and the completion that called it is refused.
+pub fn try_advance_lane(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Option<Vec<NewEvent>>, Rejection> {
+    try_advance_lane_with(&Live, ctx, run, step)
+}
+
+pub(crate) fn advance_lane_with(seams: &dyn Seams, ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Option<Vec<NewEvent>> {
+    // The lenient form never refuses; the fallback only keeps the type honest.
+    lane_advance(seams, ctx, run, step, false).unwrap_or_else(|_| Some(Vec::new()))
+}
+
+pub(crate) fn try_advance_lane_with(
+    seams: &dyn Seams,
+    ctx: &mut Ctx<'_>,
+    run: &Run,
+    step: &Step,
+) -> Result<Option<Vec<NewEvent>>, Rejection> {
+    lane_advance(seams, ctx, run, step, true)
+}
+
+fn lane_advance(
+    seams: &dyn Seams,
+    ctx: &mut Ctx<'_>,
+    run: &Run,
+    step: &Step,
+    strict: bool,
+) -> Result<Option<Vec<NewEvent>>, Rejection> {
+    let run = doc_of(run.to_v1());
+    let job = doc_of(step.to_v1());
+    if text(&run, "execution_mode") != Some("lane") {
+        return Ok(None);
+    }
+    // v1 looks at the card first: on a deleted or paused card even an answer is "handled" by doing nothing, and a
+    // card that cannot be read stops the completion.
+    match text(&run, "card_id").map(|id| board_card::raw_in(ctx.view, id)) {
+        Some(Ok(card)) if !truthy_at(&card, "deleted_at") && !truthy_at(&card, "restore_paused") => {}
+        Some(Err(refusal)) if strict => return Err(refusal),
+        None if strict => return Err(Rejection::NotFound),
+        _ => return Ok(Some(Vec::new())),
+    }
+    if text(&job, "stage") == Some("answer") {
+        return Ok(None);
+    }
+    let mut work = Work::new(ctx);
+    // A refused stage leaves its own work out (`attempt` restores the decision), and what was decided before stays.
+    let advanced = advance(seams, &mut work, &run, &job, strict);
+    if strict {
+        advanced?;
+    }
+    Ok(Some(work.finish().events))
+}
+
+/// The body of `advance_lane` for a lane run that was not deleted.
+fn advance(seams: &dyn Seams, work: &mut Work<'_, '_>, run: &Doc, job: &Doc, strict: bool) -> Result<(), Rejection> {
+    let run_id = text(run, "id").unwrap_or_default().to_string();
+    let card_id = text(run, "card_id").ok_or(Rejection::NotFound)?.to_string();
+    let card = work.raw(&card_id)?;
+    if truthy_at(&card, "deleted_at") || truthy_at(&card, "restore_paused") {
+        return Ok(());
+    }
+    let stage = text(job, "stage").unwrap_or_default().to_string();
+    let result = job
+        .get("result")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let project = completion::project_of(work, &card)?;
+    let autopilot = truthy_at(run, "autopilot");
+    let requested = text(run, "requested_lane").unwrap_or_default().to_string();
+    let card_action = card
+        .get("completion_action")
+        .and_then(Value::as_str)
+        .unwrap_or("merge")
+        .to_string();
+    let git = |key: &str| {
+        result
+            .get("data")
+            .and_then(|d| board_card::path(d, &["git", key]))
+            .cloned()
+    };
+    match stage.as_str() {
+        "plan" => {
+            let structured = seams.structured(&result)?;
+            let plan = seams.single_step(structured, &Value::Object(project));
+            let summary = match plan.get("summary") {
+                None => "Plan ready".to_string(),
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => other.to_string(),
+            };
+            let mut set = Map::new();
+            set.insert("plan".to_string(), Value::Object(plan));
+            set.insert(
+                "base_commit".to_string(),
+                git("base_commit").ok_or(Rejection::NotFound)?,
+            );
+            state(work, &run_id, set, "planned", &summary, Some("plan"))?;
+            if autopilot {
+                attempt(work, |w| implement(seams, w, &run_id, &card))?;
+            }
+        }
+        "implement" => {
+            let cycle = run.get("cycle").and_then(Value::as_i64).unwrap_or(0);
+            let mut jobs = work.steps_of_run(&run_id);
+            // The finished step counts as finished even when the view still shows its attempt.
+            if let Some(own) = jobs.iter_mut().find(|j| text(j, "id") == text(job, "id")) {
+                *own = job.clone();
+            }
+            let done = jobs
+                .iter()
+                .filter(|j| {
+                    text(j, "stage") == Some("implement")
+                        && j.get("cycle").and_then(Value::as_i64).unwrap_or(0) == cycle
+                })
+                .all(|j| text(j, "status") == Some("succeeded"));
+            if done {
+                state(
+                    work,
+                    &run_id,
+                    Map::new(),
+                    "implemented",
+                    "Implementation ready for trusted tests",
+                    Some("implement"),
+                )?;
+                if (autopilot || matches!(requested.as_str(), "test" | "review"))
+                    && truthy_at(&project, "test_commands")
+                {
+                    attempt(work, |w| test(seams, w, &run_id, &card))?;
+                }
+            }
+        }
+        "test" => {
+            let mut set = Map::new();
+            set.insert("tested_commit".to_string(), git("head").ok_or(Rejection::NotFound)?);
+            set.insert(
+                "tested_job_id".to_string(),
+                job.get("id").cloned().unwrap_or(Value::Null),
+            );
+            state(
+                work,
+                &run_id,
+                set,
+                "tested",
+                "Trusted tests passed; independent review is next",
+                Some("test"),
+            )?;
+            if autopilot || requested == "review" {
+                attempt(work, |w| review(seams, w, &run_id, &card))?;
+            }
+        }
+        "review" => {
+            let tested = work
+                .run(&run_id)
+                .and_then(|r| r.get("tested_commit").cloned())
+                .unwrap_or(Value::Null);
+            let mut set = Map::new();
+            set.insert("verified_commit".to_string(), tested);
+            set.insert(
+                "review_job_id".to_string(),
+                job.get("id").cloned().unwrap_or(Value::Null),
+            );
+            // v1 reads the summary with `structured(...)`, which raises when the answer is not a JSON object. The
+            // completion has read the verdict already, so this fails only for a result no worker reported.
+            let said = match seams.structured(&result) {
+                Ok(read) => read
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_default(),
+                Err(refusal) if strict => return Err(refusal),
+                Err(_) => String::new(),
+            };
+            state(
+                work,
+                &run_id,
+                set,
+                "verified",
+                &format!("Tests and independent review passed. {said}"),
+                Some("review"),
+            )?;
+            if autopilot && card_action == "verify" {
+                let fresh = work.raw(&card_id)?;
+                attempt(work, |w| completion::verify(seams, w, &run_id, &fresh))?;
+            }
+        }
+        "merge" => {
+            let proof = result
+                .get("data")
+                .and_then(|d| d.get("merge"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let verified = work.run(&run_id).and_then(|r| r.get("verified_commit").cloned());
+            let exact = proof.get("merged") == Some(&json!(true))
+                && same(proof.get("target_branch"), card.get("target_branch"))
+                && same(proof.get("head"), verified.as_ref());
+            if !exact {
+                let fresh = work.run(&run_id).ok_or(Rejection::NotFound)?;
+                let typed = Run::from_v1(&Value::Object(fresh)).map_err(|_| Rejection::NotFound)?;
+                let events = work.seam(|c| {
+                    seams.finish_run(
+                        c,
+                        &typed,
+                        RunStatus::Blocked,
+                        "Merge completion lacks exact target/head evidence; inspect before retrying",
+                        Some(BlockCause::MergeProofMissing),
+                    )
+                });
+                work.extend(events);
+                return Ok(());
+            }
+            let mut stored = work.raw(&card_id)?;
+            stored.insert("merge".to_string(), proof);
+            work.put_card(stored);
+            let mut fresh = work.run(&run_id).ok_or(Rejection::NotFound)?;
+            fresh.insert(
+                "merge_job_id".to_string(),
+                job.get("id").cloned().unwrap_or(Value::Null),
+            );
+            work.put_run(&fresh);
+            let job_id = text(job, "id").unwrap_or_default().to_string();
+            let card = work.raw(&card_id)?;
+            if card_action == "deploy" {
+                attempt(work, |w| completion::deploy(seams, w, &run_id, &card, &job_id))?;
+            } else {
+                let target = card.get("target_branch").cloned().unwrap_or(Value::Null);
+                let mut evidence = Map::new();
+                evidence.insert("action".to_string(), json!("merge"));
+                evidence.insert(
+                    "head".to_string(),
+                    fresh.get("verified_commit").cloned().unwrap_or(Value::Null),
+                );
+                evidence.insert("target_branch".to_string(), target.clone());
+                evidence.insert("merge_job_id".to_string(), json!(job_id));
+                evidence.insert("completed_at".to_string(), json!(now_text(work.now())));
+                let summary = format!("Verified source merged into {}", target.as_str().unwrap_or_default());
+                attempt(work, |w| completion::complete(seams, w, &run_id, &summary, evidence))?;
+            }
+        }
+        "deploy" => {
+            let health = result
+                .get("data")
+                .and_then(|d| d.get("health"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let fresh = work.run(&run_id).ok_or(Rejection::NotFound)?;
+            let healthy = card_action == "deploy"
+                && truthy_at(&card, "merge")
+                && health.get("ok") == Some(&json!(true))
+                && same(health.get("url"), project.get("health_url"))
+                && same(health.get("revision"), fresh.get("verified_commit"));
+            if !healthy {
+                let typed = Run::from_v1(&Value::Object(fresh)).map_err(|_| Rejection::NotFound)?;
+                let events = work.seam(|c| {
+                    seams.finish_run(
+                        c,
+                        &typed,
+                        RunStatus::Blocked,
+                        "Deployment completion lacks exact source and healthy-revision evidence",
+                        Some(BlockCause::DeployProofMissing),
+                    )
+                });
+                work.extend(events);
+                return Ok(());
+            }
+            let mut evidence = Map::new();
+            evidence.insert("action".to_string(), json!("deploy"));
+            evidence.insert(
+                "head".to_string(),
+                fresh.get("verified_commit").cloned().unwrap_or(Value::Null),
+            );
+            evidence.insert(
+                "target_branch".to_string(),
+                card.get("target_branch").cloned().unwrap_or(Value::Null),
+            );
+            evidence.insert(
+                "merge_job_id".to_string(),
+                fresh.get("merge_job_id").cloned().unwrap_or(Value::Null),
+            );
+            evidence.insert(
+                "deploy_job_id".to_string(),
+                job.get("id").cloned().unwrap_or(Value::Null),
+            );
+            evidence.insert("health".to_string(), health);
+            evidence.insert("completed_at".to_string(), json!(now_text(work.now())));
+            attempt(work, |w| {
+                completion::complete(
+                    seams,
+                    w,
+                    &run_id,
+                    "Exact source was tested, reviewed, merged and deployed. Revision-bound health check passed.",
+                    evidence,
+                )
+            })?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::board::completion::fixtures::{BASE, World};
+
+    fn id_of(card: &Doc) -> String {
+        text(card, "id").unwrap_or_default().to_string()
+    }
+
+    fn is(card: &Doc, key: &str, want: Value) {
+        assert_eq!(card.get(key), Some(&want), "{key} of {card:?}");
+    }
+
+    fn transitions(card: &Doc) -> Vec<String> {
+        card["available_transitions"]
+            .as_array()
+            .map(|l| l.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default()
+    }
+
+    fn run_of(w: &World, card: &str) -> String {
+        text(&w.card(card), "run_id").unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn one_prompt_defaults_to_autopilot_and_an_immediate_plan() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"description": "Add CSV export\nKeep filtering intact"}))
+            .unwrap();
+        is(&card, "autopilot", json!(true));
+        is(&card, "title", json!("Add CSV export"));
+        is(&card, "lane", json!("plan"));
+        is(&card, "status", json!("planning"));
+        assert!(text(&card, "run_id").is_some());
+        w.plan("claude");
+        // Autopilot goes on to implementation without a second move.
+        let job = w.claim().expect("an implement step");
+        assert_eq!(text(&job, "stage"), Some("implement"));
+        assert_eq!(text(&job, "harness"), Some("claude"));
+    }
+
+    #[test]
+    fn a_manual_card_stops_until_the_owner_moves_it() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"description": "Add CSV export", "autopilot": false, "lane": "plan"}))
+            .unwrap();
+        let id = id_of(&card);
+        w.plan("claude");
+        is(&w.card(&id), "status", json!("planned"));
+        assert!(w.claim().is_none(), "nothing starts on its own");
+        assert_eq!(
+            w.mv(&id, "review"),
+            Err(Rejection::Conflict("Card is not ready for that lane".to_string()))
+        );
+        w.mv(&id, "implement").unwrap();
+        let job = w.claim().expect("implement");
+        assert_eq!(text(&job, "harness"), Some("claude"));
+        w.finish(&job, true, "Finished", json!({}));
+        is(&w.card(&id), "status", json!("implemented"));
+        assert!(w.claim().is_none());
+    }
+
+    #[test]
+    fn a_repeated_move_does_not_duplicate_the_active_stage() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"description": "Idempotent stage intent", "autopilot": false, "lane": "plan"}))
+            .unwrap();
+        let again = w.mv(&id_of(&card), "plan").unwrap();
+        assert_eq!(again["run_id"], card["run_id"]);
+        let run = text(&card, "run_id").unwrap();
+        assert_eq!(w.steps(run).len(), 1);
+        assert_eq!(w.fake.called("submit"), 1);
+    }
+
+    #[test]
+    fn a_mode_change_during_planning_applies_from_the_next_stage() {
+        let mut w = World::new();
+        let card = w.create(json!({"description": "Toggle during planning"})).unwrap();
+        let id = id_of(&card);
+        let job = w.claim().unwrap();
+        w.update(&id, json!({"autopilot": false})).unwrap();
+        w.finish(&job, true, &World::plan_json("codex"), json!({}));
+        is(&w.card(&id), "status", json!("planned"));
+        assert!(w.claim().is_none());
+    }
+
+    #[test]
+    fn a_failed_manual_stage_does_not_start_the_next_one() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"description": "Manual test fixture", "autopilot": false, "lane": "plan"}))
+            .unwrap();
+        let id = id_of(&card);
+        w.plan("claude");
+        w.mv(&id, "implement").unwrap();
+        let job = w.claim().unwrap();
+        w.finish(&job, true, "Finished", json!({}));
+        w.mv(&id, "test").unwrap();
+        let tests = w.claim().unwrap();
+        w.finish(&tests, false, "Tests fail", json!({}));
+        let run = run_of(&w, &id);
+        w.patch(crate::entities::run::KIND, &run, json!({"status": "failed"}));
+        let state = w.card(&id);
+        is(&state, "lane", json!("test"));
+        is(&state, "status", json!("failed"));
+        assert_eq!(transitions(&state), ["backlog", "plan", "test"]);
+        assert!(w.claim().is_none());
+    }
+
+    #[test]
+    fn an_autopilot_card_goes_from_plan_to_done_when_it_only_verifies() {
+        let mut w = World::with_policy(
+            json!({"authorization": "Fixture only", "allowed_harnesses": ["codex", "claude"],
+            "test_commands": [["t"]], "completion_action": "verify"}),
+        );
+        let card = w.create(json!({"description": "Verify only"})).unwrap();
+        let id = id_of(&card);
+        w.plan("claude");
+        for stage in ["implement", "test", "review"] {
+            let job = w.claim().unwrap_or_else(|| panic!("a {stage} step"));
+            assert_eq!(text(&job, "stage"), Some(stage));
+            let summary = if stage == "review" {
+                "{\"approved\":true,\"summary\":\"ok\"}"
+            } else {
+                "Finished"
+            };
+            w.finish(&job, true, summary, json!({}));
+        }
+        let done = w.card(&id);
+        is(&done, "lane", json!("done"));
+        is(&done, "status", json!("completed"));
+        assert_eq!(done["completion"]["action"], "verify");
+        assert_eq!(done["completion"]["head"], BASE);
+        assert_eq!(w.fake.called("after_completion"), 1);
+        // A request for Done on a finished card changes nothing.
+        let again = w.mv(&id, "done").unwrap();
+        assert_eq!(again["id"], done["id"]);
+    }
+
+    #[test]
+    fn a_stage_is_pinned_to_the_cards_machine() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"description": "Small task", "assignee": {"harness": "claude", "worker_id": "worker"}}))
+            .unwrap();
+        let run = text(&card, "run_id").unwrap().to_string();
+        let planner = w.steps(&run).remove(0);
+        assert_eq!(planner["harness"], "claude");
+        assert_eq!(planner["requirements"]["worker_id"], "worker");
+        assert!(planner["worker_id"].is_null());
+        w.plan("codex");
+        let implement = w.steps(&run).into_iter().find(|s| s["stage"] == "implement").unwrap();
+        // The assignment is explicit, so the card's agent replaces the plan's choice.
+        assert_eq!(implement["harness"], "claude");
+        assert_eq!(implement["requirements"]["worker_id"], "worker");
+    }
+
+    #[test]
+    fn done_waits_for_a_merge_the_worker_proves_for_the_exact_target() {
+        let mut w = World::new();
+        let card = w.verified();
+        let id = id_of(&card);
+        assert!(transitions(&card).contains(&"done".to_string()));
+        // Without a fresh observed branch list the target cannot be verified.
+        assert_eq!(
+            w.mv(&id, "done"),
+            Err(Rejection::BadRequest(
+                "Requested target branch could not be verified through GitHub".to_string()
+            ))
+        );
+        w.observe_branches(&["main"]);
+        let merging = w.mv(&id, "done").unwrap();
+        is(&merging, "lane", json!("review"));
+        is(&merging, "status", json!("merging"));
+        let job = w.claim().unwrap();
+        assert_eq!(job["target_branch"], "main");
+        // Another head does not complete the card.
+        w.finish(
+            &job,
+            true,
+            "Finished",
+            json!({"merge": {"merged": true, "target_branch": "main", "head": "b".repeat(40)}}),
+        );
+        assert_eq!(w.fake.called("finish:blocked:Some(MergeProofMissing)"), 1);
+        assert_ne!(w.card(&id)["lane"], "done");
+    }
+
+    #[test]
+    fn the_exact_merge_receipt_completes_the_card() {
+        let mut w = World::new();
+        let card = w.verified();
+        let id = id_of(&card);
+        w.observe_branches(&["main"]);
+        w.mv(&id, "done").unwrap();
+        let job = w.claim().unwrap();
+        w.finish(
+            &job,
+            true,
+            "Finished",
+            json!({"commands": [{"argv": ["/trusted/merge-helper"], "returncode": 0}],
+                "merge": {"merged": true, "target_branch": "main", "head": BASE}}),
+        );
+        let done = w.card(&id);
+        is(&done, "lane", json!("done"));
+        assert_eq!(done["completion"]["action"], "merge");
+        assert_eq!(done["completion"]["merge_job_id"], job["id"]);
+        assert_eq!(done["merge"]["head"], BASE);
+        assert_eq!(w.run_doc(text(&done, "run_id").unwrap())["merge_job_id"], job["id"]);
+    }
+
+    #[test]
+    fn a_never_merge_policy_overrides_done() {
+        let mut w = World::new();
+        let card = w.verified();
+        let id = id_of(&card);
+        w.set_policy("merge_policy", json!("never"));
+        w.observe_branches(&["main"]);
+        assert!(!transitions(&w.card(&id)).contains(&"done".to_string()));
+        assert_eq!(
+            w.mv(&id, "done"),
+            Err(Rejection::Conflict(
+                "This project's isolation policy forbids merging".to_string()
+            ))
+        );
+        is(&w.card(&id), "lane", json!("review"));
+    }
+
+    #[test]
+    fn missing_merge_enrolment_never_falls_back_to_verify() {
+        let mut w = World::new();
+        let card = w.verified();
+        let id = id_of(&card);
+        w.set_policy("merge_enabled", json!(false));
+        let state = w.card(&id);
+        is(&state, "lane", json!("review"));
+        assert!(
+            state["transition_blocked"]["done"]
+                .as_str()
+                .unwrap()
+                .contains("not enrolled")
+        );
+        assert!(w.mv(&id, "done").is_err());
+    }
+
+    #[test]
+    fn a_policy_that_restricts_the_card_blocks_it_and_one_that_allows_more_changes_nothing() {
+        let mut w = World::new();
+        let card = w.verified();
+        let id = id_of(&card);
+        assert_eq!(card["completion_action"], "merge");
+        w.set_policy("completion_action", json!("deploy"));
+        w.set_policy("auto_deploy", json!(true));
+        // The card keeps the merge it was made with.
+        let state = w.card(&id);
+        assert_eq!(state["completion_action"], "merge");
+        assert!(transitions(&state).contains(&"done".to_string()));
+        w.set_policy("completion_action", json!("verify"));
+        let restricted = w.card(&id);
+        assert!(
+            restricted["transition_blocked"]["done"]
+                .as_str()
+                .unwrap()
+                .contains("restricts")
+        );
+    }
+
+    fn deploy_world() -> World {
+        let mut w = World::new();
+        w.set_policy("completion_action", json!("deploy"));
+        w.set_policy("auto_deploy", json!(true));
+        w.set_policy("deploy_commands", json!([["deploy-fixture"]]));
+        w.set_policy("health_url", json!("https://example.invalid/health"));
+        w.set_policy("health_commit_field", json!("revision"));
+        w
+    }
+
+    #[test]
+    fn a_merge_then_a_revision_bound_deploy_and_health_before_done() {
+        let mut w = deploy_world();
+        let card = w.verified();
+        let id = id_of(&card);
+        assert_eq!(card["completion_action"], "deploy");
+        w.observe_branches(&["main"]);
+        w.mv(&id, "done").unwrap();
+        let merge = w.claim().unwrap();
+        w.finish(
+            &merge,
+            true,
+            "Finished",
+            json!({"merge": {"merged": true, "target_branch": "main", "head": BASE}}),
+        );
+        let deploying = w.card(&id);
+        is(&deploying, "lane", json!("review"));
+        is(&deploying, "status", json!("deploying"));
+        // A second request for Done while deploying changes nothing.
+        assert_eq!(w.mv(&id, "done").unwrap()["status"], "deploying");
+        let deploy = w.claim().unwrap();
+        assert_eq!(deploy["stage"], "deploy");
+        assert_eq!(deploy["depends_on"], json!([merge["id"]]));
+        // The wrong revision does not complete.
+        w.finish(
+            &deploy,
+            true,
+            "Finished",
+            json!({"health": {"url": "https://example.invalid/health", "ok": true, "revision": "b".repeat(40)}}),
+        );
+        assert_ne!(w.card(&id)["lane"], "done");
+        assert_eq!(w.fake.called("finish:blocked:Some(DeployProofMissing)"), 1);
+    }
+
+    #[test]
+    fn the_right_revision_and_healthy_url_complete_a_deploy() {
+        let mut w = deploy_world();
+        let card = w.verified();
+        let id = id_of(&card);
+        w.observe_branches(&["main"]);
+        w.mv(&id, "done").unwrap();
+        let merge = w.claim().unwrap();
+        w.finish(
+            &merge,
+            true,
+            "Finished",
+            json!({"merge": {"merged": true, "target_branch": "main", "head": BASE}}),
+        );
+        let deploy = w.claim().unwrap();
+        let health = json!({"url": "https://example.invalid/health", "ok": true, "revision": BASE});
+        w.finish(&deploy, true, "Finished", json!({"health": health}));
+        let done = w.card(&id);
+        is(&done, "lane", json!("done"));
+        assert_eq!(done["completion"]["action"], "deploy");
+        assert_eq!(done["completion"]["health"]["ok"], true);
+        assert_eq!(
+            w.stages(text(&done, "run_id").unwrap()),
+            ["plan", "implement", "test", "review", "merge", "deploy"]
+        );
+    }
+
+    #[test]
+    fn deployment_that_the_card_may_not_do_is_blocked_before_merging() {
+        let mut w = deploy_world();
+        let card = w
+            .create(json!({"description": "Needs deploy", "autopilot": false, "lane": "plan", "target_branch": "main"}))
+            .unwrap();
+        let id = id_of(&card);
+        // The card's role may merge but not deploy.
+        w.patch(
+            crate::entities::card::KIND,
+            &id,
+            json!({"terminal_permissions": {"merge": true, "deploy": false}}),
+        );
+        w.plan("claude");
+        w.mv(&id, "implement").unwrap();
+        let job = w.claim().unwrap();
+        w.finish(&job, true, "Finished", json!({}));
+        w.mv(&id, "test").unwrap();
+        let job = w.claim().unwrap();
+        w.finish(&job, true, "Finished", json!({}));
+        w.mv(&id, "review").unwrap();
+        let job = w.claim().unwrap();
+        w.finish(&job, true, "{\"approved\":true,\"summary\":\"ok\"}", json!({}));
+        w.observe_branches(&["main"]);
+        let blocked = w.card(&id)["transition_blocked"]["done"].as_str().unwrap().to_string();
+        assert!(blocked.contains("not authorized"), "{blocked}");
+        assert!(matches!(w.mv(&id, "done"), Err(Rejection::Conflict(_))));
+        assert!(w.claim().is_none(), "nothing was queued");
+    }
+
+    #[test]
+    fn an_external_plan_goes_straight_to_implementation_and_is_idempotent() {
+        let mut w = World::new();
+        let plan: Value = serde_json::from_str(&World::plan_json("claude")).unwrap();
+        let body = json!({"description": "External plan", "external_plan": plan, "base_commit": BASE,
+            "idempotency_key": "external-card"});
+        let card = w.create(body.clone()).unwrap();
+        is(&card, "lane", json!("implement"));
+        is(&card, "status", json!("implementing"));
+        let again = w.create(body).unwrap();
+        assert_eq!(again["id"], card["id"]);
+        let job = w.claim().unwrap();
+        assert_eq!(job["stage"], "implement");
+        assert_eq!(job["harness"], "claude");
+        let manual = w
+            .create(
+                json!({"description": "Manual external plan", "external_plan": plan, "base_commit": BASE,
+                "autopilot": false, "lane": "plan", "idempotency_key": "external-manual"}),
+            )
+            .unwrap();
+        is(&manual, "lane", json!("plan"));
+        is(&manual, "status", json!("planned"));
+    }
+
+    #[test]
+    fn a_review_that_carries_over_is_recorded_and_advances_the_card() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"description": "Destination moved", "autopilot": false, "lane": "plan", "target_branch": "main"}))
+            .unwrap();
+        let id = id_of(&card);
+        w.plan("claude");
+        w.mv(&id, "implement").unwrap();
+        let job = w.claim().unwrap();
+        w.finish(&job, true, "Finished", json!({}));
+        w.mv(&id, "test").unwrap();
+        let tests = w.claim().unwrap();
+        w.finish(&tests, true, "Finished", json!({}));
+        let earlier = Step::from_v1(&json!({"id": "job-earlier", "stage": "review"})).unwrap();
+        *w.fake.carried.borrow_mut() = Some(earlier);
+        w.mv(&id, "review").unwrap();
+        let run = run_of(&w, &id);
+        let review = w.steps(&run).into_iter().find(|s| s["stage"] == "review").unwrap();
+        assert_eq!(review["status"], "succeeded");
+        assert_eq!(review["carried_review_job_id"], "job-earlier");
+        assert_eq!(review["depends_on"], json!([tests["id"]]));
+        is(&w.card(&id), "status", json!("verified"));
+        assert_eq!(w.run_doc(&run)["review_job_id"], review["id"]);
+        assert_eq!(w.run_doc(&run)["verified_commit"], BASE);
+        assert!(w.claim().is_none(), "no second review is queued");
+    }
+
+    #[test]
+    fn a_review_goes_to_the_other_agent_without_the_machine_pin() {
+        let mut w = World::new();
+        let card = w
+            .create(
+                json!({"description": "Review elsewhere", "autopilot": false, "lane": "plan",
+                "assignee": {"harness": "codex", "worker_id": "worker"}}),
+            )
+            .unwrap();
+        let id = id_of(&card);
+        w.plan("codex");
+        w.mv(&id, "implement").unwrap();
+        let job = w.claim().unwrap();
+        w.finish(&job, true, "Finished", json!({}));
+        w.mv(&id, "test").unwrap();
+        let tests = w.claim().unwrap();
+        w.finish(&tests, true, "Finished", json!({}));
+        w.mv(&id, "review").unwrap();
+        let run = run_of(&w, &id);
+        let review = w.steps(&run).into_iter().find(|s| s["stage"] == "review").unwrap();
+        assert_eq!(review["harness"], "claude");
+        assert!(review["requirements"].get("worker_id").is_none());
+        let prompt = review["prompt"].as_str().unwrap();
+        assert!(prompt.starts_with("Independently review the exact tested card snapshot"));
+        assert!(prompt.ends_with("\nTask:\nReview elsewhere"));
+    }
+
+    fn step_of(w: &World, run: &str, stage: &str) -> Step {
+        let doc = w.steps(run).into_iter().find(|s| s["stage"] == stage).unwrap();
+        Step::from_v1(&Value::Object(doc)).unwrap()
+    }
+
+    #[test]
+    fn advance_lane_leaves_other_runs_answers_and_deleted_cards_alone() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"description": "A lane run", "autopilot": false, "lane": "plan"}))
+            .unwrap();
+        let run = text(&card, "run_id").unwrap().to_string();
+        let planner = step_of(&w, &run, "plan");
+        // A run that is not a lane run is the standard pipeline's.
+        let plain = Run::from_v1(&json!({"id": "run-x", "status": "planning"})).unwrap();
+        let answer = Step::from_v1(&json!({"id": "job-a", "stage": "answer", "status": "succeeded"})).unwrap();
+        let lane_run = Run::from_v1(&Value::Object(w.run_doc(&run))).unwrap();
+        let seen = w.run(|fake, ctx| {
+            assert!(advance_lane_with(fake, ctx, &plain, &planner).is_none());
+            assert!(advance_lane_with(fake, ctx, &lane_run, &answer).is_none());
+            Ok(Decision::empty())
+        });
+        assert!(seen.is_ok());
+        // A deleted card does not move on.
+        w.view.put_setting(
+            &trash::lifecycle_key(text(&card, "id").unwrap()),
+            json!({"deleted_at": "2026-01-01T00:00:00Z"}),
+        );
+        let job = w.claim().unwrap();
+        w.finish(&job, true, &World::plan_json("claude"), json!({}));
+        assert_eq!(w.run_doc(&run)["status"], "planning");
+    }
+
+    #[test]
+    fn an_answer_on_a_deleted_lane_card_is_handled_by_doing_nothing_as_in_v1() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"description": "A lane run", "autopilot": false, "lane": "plan"}))
+            .unwrap();
+        let run = Run::from_v1(&Value::Object(w.run_doc(text(&card, "run_id").unwrap()))).unwrap();
+        let answer = Step::from_v1(&json!({"id": "job-a", "stage": "answer", "status": "succeeded"})).unwrap();
+        let handled = |w: &mut World| {
+            let mut seen = None;
+            let _ = w.run(|fake, ctx| {
+                seen = Some(advance_lane_with(fake, ctx, &run, &answer));
+                Ok(Decision::empty())
+            });
+            seen.unwrap()
+        };
+        assert_eq!(handled(&mut w), None, "a live card's answer is the standard pipeline's");
+        w.view.put_setting(
+            &trash::lifecycle_key(text(&card, "id").unwrap()),
+            json!({"deleted_at": "2026-01-01T00:00:00Z"}),
+        );
+        assert_eq!(handled(&mut w), Some(Vec::new()), "a deleted card's is not");
+        // A run whose card cannot be read stops the completion the same way.
+        let orphan = Run::from_v1(&json!({"id": "run-o", "execution_mode": "lane", "card_id": "ghost"})).unwrap();
+        let mut out = None;
+        let _ = w.run(|fake, ctx| {
+            out = Some(advance_lane_with(fake, ctx, &orphan, &answer));
+            Ok(Decision::empty())
+        });
+        assert_eq!(out, Some(Some(Vec::new())));
+    }
+
+    #[test]
+    fn implementation_waits_for_every_step_of_the_cycle() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"description": "Two parts", "autopilot": false, "lane": "plan"}))
+            .unwrap();
+        let id = id_of(&card);
+        let job = w.claim().unwrap();
+        let plan = json!({"summary": "Two", "tasks": [
+            {"id": "a", "title": "A", "prompt": "Part A", "harness": "claude", "depends_on": []},
+            {"id": "b", "title": "B", "prompt": "Part B", "harness": "codex", "depends_on": ["a"]}]});
+        w.finish(&job, true, &plan.to_string(), json!({}));
+        w.mv(&id, "implement").unwrap();
+        let run = run_of(&w, &id);
+        let implements: Vec<Doc> = w
+            .steps(&run)
+            .into_iter()
+            .filter(|s| s["stage"] == "implement")
+            .collect();
+        assert_eq!(implements.len(), 2);
+        assert_eq!(implements[1]["depends_on"], json!([implements[0]["id"]]));
+        let first = w.claim().unwrap();
+        w.finish(&first, true, "Done A", json!({}));
+        is(&w.card(&id), "status", json!("implementing"));
+        let second = w.claim().unwrap();
+        w.finish(&second, true, "Done B", json!({}));
+        is(&w.card(&id), "status", json!("implemented"));
+    }
+
+    #[test]
+    fn a_failed_card_starts_a_new_cycle_in_its_lane() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"description": "Repair visible lane", "autopilot": false, "lane": "plan"}))
+            .unwrap();
+        let id = id_of(&card);
+        w.plan("claude");
+        w.mv(&id, "implement").unwrap();
+        let run = run_of(&w, &id);
+        let job = w.claim().unwrap();
+        w.finish(&job, false, "Broke", json!({}));
+        w.patch(crate::entities::run::KIND, &run, json!({"status": "failed"}));
+        assert_eq!(transitions(&w.card(&id)), ["backlog", "plan", "implement"]);
+        w.mv(&id, "implement").unwrap();
+        assert_eq!(w.run_doc(&run)["cycle"], 1);
+        let again = w.claim().unwrap();
+        assert_eq!(again["cycle"], 1);
+    }
+
+    #[test]
+    fn other_modules_move_a_lane_run_through_run_state() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"description": "Repair visible lane", "autopilot": false, "lane": "plan"}))
+            .unwrap();
+        let id = id_of(&card);
+        let run_id = run_of(&w, &id);
+        // v1's failure routing: the run is changed in place, then `_state` writes it and the card's lane.
+        let mut run = w.run_doc(&run_id);
+        run.insert("cycle".to_string(), json!(1));
+        run.insert("requested_lane".to_string(), json!("implement"));
+        let change = run_state(
+            &w.view,
+            w.now,
+            &run,
+            "implementing",
+            "Repairing test findings",
+            Some("implement"),
+        )
+        .unwrap();
+        let stamp = (card_stamp_kind(), id.clone(), board_card::AUTO_CHECKED.to_string());
+        w.view.volatile.insert(stamp.clone(), json!(1));
+        w.view.apply_events(&change.events);
+        for op in &change.volatile {
+            assert_eq!(
+                (op.id.as_str(), op.key.as_str(), op.value.clone()),
+                (id.as_str(), "auto_checked", None)
+            );
+        }
+        let shown = w.card(&id);
+        assert_eq!(
+            (
+                shown["lane"].clone(),
+                shown["status"].clone(),
+                shown["requested_lane"].clone()
+            ),
+            (json!("implement"), json!("implementing"), json!("implement"))
+        );
+        assert_eq!(w.run_doc(&run_id)["cycle"], 1);
+        assert_eq!(w.run_doc(&run_id)["summary"], "Repairing test findings");
+        // A run that is not a card's is refused, and a missing card is not found.
+        let loose = obj_of(json!({"id": run_id}));
+        assert_eq!(
+            run_state(&w.view, w.now, &loose, "x", "y", None),
+            Err(Rejection::NotFound)
+        );
+        let long = "é".repeat(13000);
+        let clipped = run_state(&w.view, w.now, &run, "implementing", &long, None).unwrap();
+        w.view.apply_events(&clipped.events);
+        assert_eq!(w.run_doc(&run_id)["summary"].as_str().unwrap().chars().count(), 12000);
+        assert_eq!(w.card(&id)["lane"], "implement", "no lane given leaves the lane alone");
+    }
+
+    fn card_stamp_kind() -> String {
+        "card".to_string()
+    }
+
+    fn obj_of(value: Value) -> Doc {
+        value.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_pinned_card_pins_its_steps_but_not_its_review() {
+        let pinned = obj_of(json!({"assignee": {"harness": "codex", "worker_id": "worker"}}));
+        let free = obj_of(json!({"assignee": {"harness": "codex"}}));
+        let wanted = obj_of(json!({"machines": ["m"]}));
+        assert_eq!(
+            pin_requirements(&pinned, &wanted, false),
+            obj_of(json!({"machines": ["m"], "worker_id": "worker"}))
+        );
+        assert_eq!(pin_requirements(&pinned, &wanted, true), wanted);
+        assert_eq!(pin_requirements(&free, &wanted, false), wanted);
+        assert_eq!(
+            pin_requirements(&pinned, &obj_of(json!({"worker_id": "other"})), false)["worker_id"],
+            "worker"
+        );
+    }
+
+    #[test]
+    fn moving_to_backlog_cancels_the_run_and_archives_it() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"description": "Back to the backlog", "autopilot": false, "lane": "plan"}))
+            .unwrap();
+        let id = id_of(&card);
+        let run = text(&card, "run_id").unwrap().to_string();
+        w.plan("claude");
+        let back = w.mv(&id, "backlog").unwrap();
+        is(&back, "lane", json!("backlog"));
+        assert!(back["run_id"].is_null());
+        assert_eq!(back["run_history"], json!([run]));
+        assert_eq!(back["revision"], 1);
+        assert_eq!(w.run_doc(&run)["status"], "cancelled");
+        assert_eq!(w.fake.called("cancel"), 1);
+        // Planning again submits a new run under a new key.
+        let again = w.mv(&id, "plan").unwrap();
+        assert_ne!(again["run_id"], json!(run));
+        assert_eq!(again["revision"], 1);
+    }
+
+    /// Marks a claimed step as finished without letting the board advance it: the completion that has been written
+    /// but not yet read by `advance_lane`.
+    fn finished_unread(w: &mut World, job: &Doc, summary: &str) -> (Run, Step) {
+        let id = text(job, "id").unwrap().to_string();
+        w.patch(
+            crate::entities::step::KIND,
+            &id,
+            json!({"status": "succeeded", "result": {"ok": true, "summary": summary,
+                "data": {"git": {"base_commit": BASE, "head": BASE}}}}),
+        );
+        let step = w.view.step(&id).unwrap();
+        let run = w.view.run(text(job, "run_id").unwrap()).unwrap();
+        (run, step)
+    }
+
+    /// A manual card whose independent review is claimed: the step that a worker is about to finish.
+    fn card_in_review(w: &mut World) -> (String, String, Doc) {
+        let card = w
+            .create(json!({"description": "Reviewed", "autopilot": false, "lane": "plan",
+                "assignee": {"harness": "claude"}}))
+            .unwrap();
+        let id = id_of(&card);
+        w.plan("claude");
+        w.mv(&id, "implement").unwrap();
+        let job = w.claim().unwrap();
+        w.finish(&job, true, "Finished", json!({}));
+        w.mv(&id, "test").unwrap();
+        let tests = w.claim().unwrap();
+        w.finish(&tests, true, "Finished", json!({}));
+        w.mv(&id, "review").unwrap();
+        let review = w.claim().unwrap();
+        let run = run_of(w, &id);
+        (id, run, review)
+    }
+
+    #[test]
+    fn a_refused_next_stage_refuses_the_completion_only_where_the_caller_can_roll_it_back() {
+        // The plan chose an agent the project does not allow, so autopilot cannot start the implementation.
+        let mut w =
+            World::with_policy(json!({"authorization": "x", "allowed_harnesses": ["codex"], "test_commands": [["t"]]}));
+        let card = w.create(json!({"description": "Disallowed harness"})).unwrap();
+        let id = id_of(&card);
+        let run_id = run_of(&w, &id);
+        let job = w.claim().unwrap();
+        let (run, step) = finished_unread(&mut w, &job, &World::plan_json("claude"));
+        let refusal = Rejection::BadRequest("Planner chose a disallowed harness".to_string());
+        // As v1: the raise rolls the completion back, so nothing is decided.
+        let checked = w.run(|fake, ctx| {
+            try_advance_lane_with(fake, ctx, &run, &step).map(|events| Decision::events(events.unwrap_or_default()))
+        });
+        assert_eq!(checked.err(), Some(refusal));
+        assert_eq!(
+            w.card(&id)["status"],
+            "planning",
+            "the checked form left everything as it was"
+        );
+        // The seam form cannot refuse: it keeps what was decided before the refusal and leaves the stage out.
+        let kept = w.run(|fake, ctx| {
+            Ok(Decision::events(
+                advance_lane_with(fake, ctx, &run, &step).unwrap_or_default(),
+            ))
+        });
+        assert!(kept.is_ok_and(|d| !d.events.is_empty()));
+        assert_eq!(w.card(&id)["status"], "planned");
+        assert_eq!(w.stages(&run_id), ["plan"], "no half-queued stage");
+    }
+
+    #[test]
+    fn the_checked_form_answers_what_the_seam_form_answers_when_nothing_is_refused() {
+        let mut w = World::new();
+        let (_, _, review) = card_in_review(&mut w);
+        let (run, step) = finished_unread(&mut w, &review, "{\"approved\":true,\"summary\":\"Fine\"}");
+        let checked = w.run(|fake, ctx| {
+            Ok(Decision::events(
+                try_advance_lane_with(fake, ctx, &run, &step)
+                    .unwrap()
+                    .unwrap_or_default(),
+            ))
+        });
+        let before = w.view.run(run.id()).unwrap();
+        assert_eq!(before.status.get().map(|s| s.as_str()), Some("verified"));
+        assert!(checked.is_ok());
+        // Not a lane run, an answer, and a card that is gone: v1's `False`, `False` and `KeyError`.
+        let plain = Run::from_v1(&json!({"id": "run-x", "status": "planning"})).unwrap();
+        let answer = Step::from_v1(&json!({"id": "job-a", "stage": "answer", "status": "succeeded"})).unwrap();
+        let orphan = Run::from_v1(&json!({"id": "run-y", "execution_mode": "lane", "card_id": "card-gone"})).unwrap();
+        let seen = w.run(|fake, ctx| {
+            assert_eq!(try_advance_lane_with(fake, ctx, &plain, &step), Ok(None));
+            assert_eq!(try_advance_lane_with(fake, ctx, &run, &answer), Ok(None));
+            assert_eq!(
+                try_advance_lane_with(fake, ctx, &orphan, &step),
+                Err(Rejection::NotFound)
+            );
+            assert_eq!(
+                advance_lane_with(fake, ctx, &orphan, &step),
+                Some(Vec::new()),
+                "the seam form stops the completion's lane work and says nothing"
+            );
+            Ok(Decision::empty())
+        });
+        assert!(seen.is_ok());
+    }
+
+    #[test]
+    fn a_review_answer_that_cannot_be_read_refuses_the_checked_completion_and_not_the_seam() {
+        let mut w = World::new();
+        let (id, run_id, review) = card_in_review(&mut w);
+        let (run, step) = finished_unread(&mut w, &review, "no json in this answer");
+        let unreadable = Rejection::BadRequest("Expected a JSON object from the agent".to_string());
+        let checked = w.run(|fake, ctx| {
+            try_advance_lane_with(fake, ctx, &run, &step).map(|events| Decision::events(events.unwrap_or_default()))
+        });
+        assert_eq!(checked.err(), Some(unreadable), "v1's `structured` raises");
+        assert_eq!(w.card(&id)["status"], "reviewing");
+        // The completion has read the verdict before it calls the lane, so the seam form only misses the summary.
+        let kept = w.run(|fake, ctx| {
+            Ok(Decision::events(
+                advance_lane_with(fake, ctx, &run, &step).unwrap_or_default(),
+            ))
+        });
+        assert!(kept.is_ok());
+        assert_eq!(w.card(&id)["status"], "verified");
+        assert_eq!(w.run_doc(&run_id)["summary"], "Tests and independent review passed. ");
+    }
+
+    #[test]
+    fn the_reviewer_is_the_projects_choice_or_else_the_cards_own_agent() {
+        // v1 `project.get("review_harness", default)`: a value that is there is used as it is, and one that is
+        // not an allowed agent (whatever its type) sends the review to the card's own.
+        let reviewer = |configured: Option<Value>| -> String {
+            let mut policy = crate::board::completion::fixtures::demo_policy();
+            if let Some(value) = configured {
+                policy["review_harness"] = value;
+            }
+            let mut w = World::with_policy(policy);
+            let (_, run_id, _) = card_in_review(&mut w);
+            let review = w.steps(&run_id).into_iter().find(|s| s["stage"] == "review").unwrap();
+            review["harness"].as_str().unwrap().to_string()
+        };
+        assert_eq!(reviewer(None), "codex", "the other agent by default");
+        assert_eq!(reviewer(Some(json!("claude"))), "claude");
+        assert_eq!(reviewer(Some(json!("codex"))), "codex");
+        for odd in [json!("elsewhere"), json!(null), json!(5), json!(true), json!(["codex"])] {
+            assert_eq!(reviewer(Some(odd.clone())), "claude", "{odd} is not an allowed agent");
+        }
+    }
+
+    #[test]
+    fn a_missing_key_and_a_null_are_the_same_value_as_python_sees_them() {
+        assert!(same(None, None));
+        assert!(same(None, Some(&Value::Null)));
+        assert!(same(Some(&Value::Null), None));
+        assert!(same(Some(&json!("main")), Some(&json!("main"))));
+        assert!(!same(Some(&json!("main")), None));
+        assert!(!same(Some(&json!("main")), Some(&Value::Null)));
+    }
+
+    #[test]
+    fn a_merge_receipt_without_a_target_matches_a_card_without_one_as_in_v1() {
+        let finished = |proof: Value| {
+            let mut w = World::new();
+            let card = w.verified();
+            let id = id_of(&card);
+            w.observe_branches(&["main"]);
+            w.mv(&id, "done").unwrap();
+            // The card's target went away after the merge was queued.
+            w.patch(crate::entities::card::KIND, &id, json!({"target_branch": null}));
+            let job = w.claim().unwrap();
+            w.finish(&job, true, "Finished", json!({"merge": proof}));
+            (
+                w.card(&id)["lane"].clone(),
+                w.fake.called("finish:blocked:Some(MergeProofMissing)"),
+            )
+        };
+        // v1: `None == None`, so a proof that names no target is exact for a card that has none.
+        assert_eq!(finished(json!({"merged": true, "head": BASE})), (json!("done"), 0));
+        assert_eq!(
+            finished(json!({"merged": true, "target_branch": null, "head": BASE})),
+            (json!("done"), 0)
+        );
+        // A proof for some target is not.
+        let (lane, blocked) = finished(json!({"merged": true, "target_branch": "main", "head": BASE}));
+        assert_ne!(lane, json!("done"));
+        assert_eq!(blocked, 1);
+    }
 }
