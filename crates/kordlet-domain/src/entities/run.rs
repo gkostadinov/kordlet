@@ -436,7 +436,8 @@ impl BlockCause {
 }
 
 v1_entity! {
-    /// A `runs.data` row (R:kordlet-core-state section 3). Sub-objects stay JSON until their package types them.
+    /// A `runs.data` row (`swarmhub/store.py:36`; written by `controller.py:216-306` and the board). Sub-objects stay
+    /// JSON until their package types them.
     pub struct Run [KIND] {
         id: String,
         project: String,
@@ -520,6 +521,60 @@ impl Run {
     pub fn is_lane(&self) -> bool {
         self.execution_mode.as_deref() == Some("lane")
     }
+
+    /// v1 `_public_run` (`controller.py:315-343`): the document plus `retry` (v1's `retry_advice(run)`) and
+    /// `followup_actions` (`followups.actions`), both computed by their owners and passed in, as for
+    /// `Step::public_v1`.
+    ///
+    /// `card` is the run's card after `task_management.apply_lifecycle`, or `None` when the run has no `card_id` or
+    /// the card is unknown (v1's `KeyError`): its `deleted_at`, `restored_at`, `restore_paused` and `deletion` are
+    /// copied when present, and `view_only` is v1's `bool(run.task_deleted or card.deleted_at or
+    /// card.restore_paused)`. `plan_display` is the `(plan, plan_source)` pair of the newest valid succeeded plan
+    /// step that v1 shows when the run has no plan and is not a brainstorm or history run (328-342); the caller
+    /// finds it, since it needs plan validation, and passes `None` when v1 would show nothing.
+    pub fn public_v1(
+        &self,
+        retry: Value,
+        followup_actions: Value,
+        card: Option<&Map<String, Value>>,
+        plan_display: Option<(Value, Value)>,
+    ) -> Value {
+        let mut public = match self.to_v1() {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
+        public.insert("retry".to_string(), retry);
+        public.insert("followup_actions".to_string(), followup_actions);
+        let has_card = public.get("card_id").is_some_and(truthy);
+        if let (true, Some(card)) = (has_card, card) {
+            for key in ["deleted_at", "restored_at", "restore_paused", "deletion"] {
+                if let Some(value) = card.get(key) {
+                    public.insert(key.to_string(), value.clone());
+                }
+            }
+            let view_only = public.get("task_deleted").is_some_and(truthy)
+                || card.get("deleted_at").is_some_and(truthy)
+                || card.get("restore_paused").is_some_and(truthy);
+            public.insert("view_only".to_string(), Value::Bool(view_only));
+        }
+        if let Some((plan, plan_source)) = plan_display {
+            public.insert("plan".to_string(), plan);
+            public.insert("plan_source".to_string(), plan_source);
+        }
+        Value::Object(public)
+    }
+}
+
+/// Python's truthiness of a JSON value: `null`, `false`, `0`, `0.0`, `""`, `[]` and `{}` are false.
+pub fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
 }
 
 /// The index key of a document by one string field: empty (not in the index) when the field is not a string.
@@ -574,6 +629,48 @@ mod tests {
 
     use super::testing::{assert_round_trip, v1_row};
     use super::*;
+
+    #[test]
+    fn the_public_run_adds_retry_followups_card_lifecycle_and_plan_display() {
+        let run = Run::from_v1(&json!({"id": "run-1", "card_id": "card-1", "status": "running", "x": 1})).unwrap();
+        let card = json!({"id": "card-1", "deleted_at": "2026-01-01T00:00:00+00:00", "deletion": {"by": "owner"},
+            "lane": "build"});
+        let public = run.public_v1(
+            json!({"allowed": false}),
+            json!([]),
+            card.as_object(),
+            Some((
+                json!({"summary": "s", "tasks": []}),
+                json!({"job_id": "job-1", "historical": true}),
+            )),
+        );
+        assert_eq!(
+            public,
+            json!({"id": "run-1", "card_id": "card-1", "status": "running", "x": 1, "retry": {"allowed": false},
+                "followup_actions": [], "deleted_at": "2026-01-01T00:00:00+00:00", "deletion": {"by": "owner"},
+                "view_only": true, "plan": {"summary": "s", "tasks": []},
+                "plan_source": {"job_id": "job-1", "historical": true}})
+        );
+        // No card known: no lifecycle keys and no `view_only`, as v1's `KeyError` path.
+        let bare = run.public_v1(json!(null), json!(["repair"]), None, None);
+        assert_eq!(bare.get("view_only"), None);
+        assert_eq!(bare["followup_actions"], json!(["repair"]));
+        // A run without a card ignores a card passed in; a deleted task is view only.
+        let deleted = Run::from_v1(&json!({"id": "run-2", "card_id": "card-2", "task_deleted": true})).unwrap();
+        let live = json!({"restore_paused": false});
+        assert_eq!(
+            deleted.public_v1(json!(null), json!([]), live.as_object(), None)["view_only"],
+            json!(true)
+        );
+        let no_card = Run::from_v1(&json!({"id": "run-3", "card_id": ""})).unwrap();
+        assert_eq!(
+            no_card
+                .public_v1(json!(null), json!([]), card.as_object(), None)
+                .get("view_only"),
+            None
+        );
+        assert!(!truthy(&json!(0.0)) && !truthy(&json!({})) && truthy(&json!("x")));
+    }
 
     #[test]
     fn unset_removes_a_shadowed_v1_value_too() {

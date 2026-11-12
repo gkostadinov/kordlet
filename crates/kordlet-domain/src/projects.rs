@@ -5,6 +5,16 @@ use serde_json::{Map, Value};
 
 use crate::engine::{Ctx, Decision, Rejection};
 
+/// `projects.initialize` (`swarmhub/projects.py:339-371`), called by `command::system::Cmd::Started`: the writes v1
+/// makes when it rehydrates the owner-managed definitions, the catalog and the history bindings (the defaults it
+/// stores back, the cleaned bindings, the node grants). Rejects as v1 raises: 400 with "Managed project ID conflicts
+/// with operator configuration" or "Catalog project ID conflicts with operator configuration". The effective
+/// policies themselves are not copied anywhere: `config::effective_project` reads them from the same settings.
+pub fn initialize(ctx: &mut Ctx<'_>) -> Result<Vec<NewEvent>, Rejection> {
+    let _ = ctx;
+    todo!("P1-10: projects::initialize")
+}
+
 /// `projects.create` (`swarmhub/projects.py:577-842`).
 pub fn create(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, Rejection> {
     let _ = (ctx, body);

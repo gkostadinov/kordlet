@@ -5,7 +5,9 @@ use serde_json::{Map, Value};
 
 use crate::engine::{Ctx, Decision, Rejection};
 
-/// Commands of the `operator` family. Every one is owner only, as in v1.
+/// Commands of the `operator` family. Every one but `Steer` is owner only, as in v1. `Steer` is also open to a brain
+/// credential with the `runs:message` scope (`server.py:249-251`, `owned("jobs", ..., "runs:message")`): the facade
+/// checks that scope, and the decider needs no actor check.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
     /// `POST /api/v1/runs/<id>/cancel`.

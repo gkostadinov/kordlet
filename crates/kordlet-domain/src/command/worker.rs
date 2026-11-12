@@ -3,6 +3,8 @@
 //! The facade checks the worker credential and that the path id is the caller's own; the commands carry the v1
 //! request body verbatim so the deciders validate it with v1's exact rules and error texts.
 
+use std::fmt;
+
 use kordlet_types::NewEvent;
 use serde_json::{Map, Value};
 
@@ -10,7 +12,10 @@ use crate::engine::{Ctx, Decision, Rejection, on_top};
 use crate::reply::Reply as AnyReply;
 
 /// Commands of the `worker` family.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` is written by hand: the bodies of heartbeat, complete, event and transcript carry the worker's
+/// `lease_token`, so every body is shown through `reply::redact_map`.
+#[derive(Clone, PartialEq)]
 pub enum Cmd {
     /// `POST /api/v1/workers/register`.
     Register {
@@ -51,6 +56,41 @@ pub enum Cmd {
         worker_id: String,
         body: Map<String, Value>,
     },
+}
+
+impl fmt::Debug for Cmd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use crate::reply::{redact_lease_tokens, redact_map};
+        let with_body = |f: &mut fmt::Formatter<'_>, name: &str, worker_id: &str, body: &Map<String, Value>| {
+            f.debug_struct(name)
+                .field("worker_id", &worker_id)
+                .field("body", &redact_map(body))
+                .finish()
+        };
+        match self {
+            Cmd::Register { worker_id, body } => with_body(f, "Register", worker_id, body),
+            Cmd::Heartbeat { worker_id, body } => with_body(f, "Heartbeat", worker_id, body),
+            Cmd::Claim {
+                worker_id,
+                interactive,
+                ticket,
+            } => f
+                .debug_struct("Claim")
+                .field("worker_id", worker_id)
+                .field("interactive", interactive)
+                .field("ticket", ticket)
+                .finish(),
+            Cmd::RouteAnswered { ticket, answer } => f
+                .debug_struct("RouteAnswered")
+                .field("ticket", ticket)
+                .field("answer", &redact_lease_tokens(answer))
+                .finish(),
+            Cmd::Complete { worker_id, body } => with_body(f, "Complete", worker_id, body),
+            Cmd::Event { worker_id, body } => with_body(f, "Event", worker_id, body),
+            Cmd::UploadArtifactMeta { worker_id, body } => with_body(f, "UploadArtifactMeta", worker_id, body),
+            Cmd::Transcript { worker_id, body } => with_body(f, "Transcript", worker_id, body),
+        }
+    }
 }
 
 /// Replies of the `worker` family. v1's answers are `Reply::V1`, `Reply::Claim` and `Reply::ClaimPending`.
@@ -203,6 +243,54 @@ mod tests {
             },
         );
         (decision, seen_enrollment, seen_paths)
+    }
+
+    #[test]
+    fn debug_of_worker_commands_never_shows_the_token() {
+        let canary = "lease-canary-91ab7e";
+        let body = json!({"job_id": "job-1", "lease_token": canary, "result": {"ok": true}});
+        let body = body.as_object().cloned().unwrap_or_default();
+        let commands = [
+            Cmd::Heartbeat {
+                worker_id: "worker-1".into(),
+                body: body.clone(),
+            },
+            Cmd::Complete {
+                worker_id: "worker-1".into(),
+                body: body.clone(),
+            },
+            Cmd::Event {
+                worker_id: "worker-1".into(),
+                body: body.clone(),
+            },
+            Cmd::Transcript {
+                worker_id: "worker-1".into(),
+                body: body.clone(),
+            },
+        ];
+        for cmd in commands {
+            let wrapped = crate::engine::Command::Worker(cmd.clone());
+            for shown in [format!("{cmd:?}"), format!("{wrapped:?}")] {
+                assert!(!shown.contains(canary), "{shown}");
+                assert!(shown.contains("job-1") && shown.contains(crate::reply::REDACTED));
+            }
+        }
+        let mut decision = Decision::reply(AnyReply::Claim {
+            job: Some(json!({"id": "job-1", "lease_token": canary})),
+        });
+        decision.outbox.push(crate::engine::Outbound::Worker {
+            worker_id: "worker-1".into(),
+            message: json!({"lease_token": canary}),
+        });
+        decision
+            .events
+            .push(settings::put("held", json!({"lease_token": canary})));
+        let shown = format!("{decision:?}");
+        assert!(!shown.contains(canary), "{shown}");
+        assert!(
+            shown.contains("settings.fields_set") || shown.contains("fields_set"),
+            "{shown}"
+        );
     }
 
     #[test]

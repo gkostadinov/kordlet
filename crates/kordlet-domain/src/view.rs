@@ -15,6 +15,7 @@
 //! they were created.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use kordlet_types::events::fields::FieldsSet;
 use kordlet_types::events::v1::V1Event;
@@ -60,8 +61,14 @@ pub trait View {
     /// Not journaled: throttle stamps and poll counters.
     fn volatile(&self, kind: EntityKind, id: &str, key: &str) -> Option<serde_json::Value>;
     /// The stored document's position in v1's table order (insertion order; the journal's `entities` rowid):
-    /// smaller was inserted first. `None` when it is not stored. A view over a table must answer it, or a document
-    /// that enters a list through a composed decision is listed last instead of in its table position.
+    /// smaller was inserted first. `None` when it is not stored.
+    ///
+    /// Every view over stored documents must answer it (`TxView` and `LiveState` in P1-14, the simulator's world in
+    /// P1-22): the ordinal is the rowid of the `entities` row, and an upsert must keep it (`ON CONFLICT DO UPDATE`,
+    /// never `REPLACE`). A view that keeps this default silently loses v1's order: a document that enters a list
+    /// through a composed decision (a step requeued and then claimed in one command) is listed last instead of in
+    /// its table position, and claim's insertion-order queue scan picks the wrong step. The default exists only for
+    /// views that hold no documents.
     fn ordinal(&self, kind: &EntityKind, id: &str) -> Option<u64> {
         let _ = (kind, id);
         None
@@ -177,9 +184,15 @@ pub fn doc_from_view(view: &dyn View, kind: &EntityKind, id: &str) -> Option<Ent
     })
 }
 
+/// The indexes `engine::indexes` declares, built once.
+fn declared_indexes() -> &'static [IndexSpec] {
+    static DECLARED: OnceLock<Vec<IndexSpec>> = OnceLock::new();
+    DECLARED.get_or_init(crate::engine::indexes)
+}
+
 /// The indexes `engine::indexes` declares, by name.
 fn spec_named(name: &str) -> Option<IndexSpec> {
-    crate::engine::indexes().into_iter().find(|s| s.name == name)
+    declared_indexes().iter().find(|s| s.name == name).cloned()
 }
 
 /// A view with a decision's events folded in, over a base view that stays untouched.

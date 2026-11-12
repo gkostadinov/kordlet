@@ -9,7 +9,7 @@ use crate::entities::run::{text_of, v1_entity};
 pub const KIND: EntityKind = EntityKind::new("message");
 
 v1_entity! {
-    /// A `messages.data` row (R:kordlet-core-state section 3).
+    /// A `messages.data` row (`swarmhub/store.py:42`).
     pub struct Message [KIND] {
         id: String,
         run_id: String,

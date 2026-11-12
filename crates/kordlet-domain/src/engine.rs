@@ -12,7 +12,11 @@
 //! hash into the step document (`Step::lease_token_sha256`), and a check that admits a cancelled or finished step
 //! (v1's `_lease(allow_cancelled=True)`, the idempotent completion replay) compares against that hash.
 
-use kordlet_types::{EntityDoc, EntityKind, Entropy, Envelope, Event, Flags, IndexSpec, LeaseState, NewEvent, TsUs};
+use std::fmt;
+
+use kordlet_types::{
+    EntityDoc, EntityKind, Entropy, Envelope, Event, Flags, IdemReceipt, IndexSpec, LeaseState, NewEvent, TsUs,
+};
 
 use crate::command;
 use crate::config::Config;
@@ -54,6 +58,19 @@ impl Actor {
 pub struct IdemKey {
     pub scope: String,
     pub key: String,
+}
+
+/// An idempotency receipt to store with the decision, in the same transaction as its events.
+///
+/// The decider that honours a key fills it (v1's `submit`, `controller.py:259-262`, and the board's `create_card`,
+/// `board.py:500-507`), because v1's digests are route-specific and conditional and only the decider knows which
+/// fields went into one: a writer-derived digest would not match the receipts imported from v1's `submissions` and
+/// `board_submissions` rows. The writer stores it with `Tx::put_idem` and reads it back through `View::idem`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IdemRecord {
+    pub scope: String,
+    pub key: String,
+    pub receipt: IdemReceipt,
 }
 
 /// Every command family.
@@ -171,7 +188,10 @@ pub struct VolatileOp {
 }
 
 /// The result of a decider: events to append and everything the shell does with them.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` is written by hand: event payloads, the reply and the outbox are shown with every `lease_token` value
+/// redacted (`reply::redact_lease_tokens`), so a `{:?}` in a log, an assertion or a panic never carries a live token.
+#[derive(Clone, PartialEq)]
 pub struct Decision {
     pub events: Vec<NewEvent>,
     pub reply: Reply,
@@ -179,6 +199,69 @@ pub struct Decision {
     pub outbox: Vec<Outbound>,
     pub leases: Vec<LeaseOp>,
     pub volatile: Vec<VolatileOp>,
+    /// The idempotency receipt the decider issues, if any (see [`IdemRecord`]).
+    pub idem: Option<IdemRecord>,
+}
+
+/// One event as `Decision`'s `Debug` shows it: stream, kind, actor and the redacted payload.
+struct RedactedEvent<'e>(&'e NewEvent);
+
+impl fmt::Debug for RedactedEvent<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let e = self.0;
+        f.debug_struct("NewEvent")
+            .field("stream", &e.stream)
+            .field("kind", &e.event.kind_name())
+            .field("actor", &e.actor)
+            .field("cause", &e.cause)
+            .field("corr", &e.corr)
+            .field("payload", &crate::reply::redact_lease_tokens(&e.event.payload()))
+            .finish()
+    }
+}
+
+struct RedactedOutbound<'o>(&'o Outbound);
+
+impl fmt::Debug for RedactedOutbound<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use crate::reply::redact_lease_tokens as redact;
+        match self.0 {
+            Outbound::RouteChoice {
+                ticket,
+                step_id,
+                request,
+            } => f
+                .debug_struct("RouteChoice")
+                .field("ticket", ticket)
+                .field("step_id", step_id)
+                .field("request", &redact(request))
+                .finish(),
+            Outbound::Worker { worker_id, message } => f
+                .debug_struct("Worker")
+                .field("worker_id", worker_id)
+                .field("message", &redact(message))
+                .finish(),
+            Outbound::Service { service, payload } => f
+                .debug_struct("Service")
+                .field("service", service)
+                .field("payload", &redact(payload))
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for Decision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decision")
+            .field("events", &self.events.iter().map(RedactedEvent).collect::<Vec<_>>())
+            .field("reply", &self.reply)
+            .field("timers", &self.timers)
+            .field("outbox", &self.outbox.iter().map(RedactedOutbound).collect::<Vec<_>>())
+            .field("leases", &self.leases)
+            .field("volatile", &self.volatile)
+            .field("idem", &self.idem)
+            .finish()
+    }
 }
 
 impl Default for Decision {
@@ -197,6 +280,7 @@ impl Decision {
             outbox: Vec::new(),
             leases: Vec::new(),
             volatile: Vec::new(),
+            idem: None,
         }
     }
 
@@ -216,8 +300,11 @@ impl Decision {
         }
     }
 
-    /// Appends another decision's work after this one's. The first non-empty reply wins.
+    /// Appends another decision's work after this one's. The first non-empty reply and the first receipt win.
     pub fn merge(&mut self, other: Decision) {
+        if self.idem.is_none() {
+            self.idem = other.idem;
+        }
         self.events.extend(other.events);
         if matches!(self.reply, Reply::Empty) {
             self.reply = other.reply;
@@ -350,9 +437,29 @@ fn derive_lease_drops(before: &dyn View, after: &Overlay<'_>, leases: &mut Vec<L
     }
 }
 
+/// A decision may never journal a plaintext lease token (`ARCHITECTURE.md` 3.4, 10.2): the grant writes
+/// `lease_token_sha256`, and the plaintext goes to the worker once, in `Reply::Claim`. A field change that sets a
+/// step's `lease_token` to anything but `null` is a decider bug; it is refused here, the one choke point, before
+/// anything is written.
+fn refuse_plaintext_tokens(events: &[NewEvent]) -> Result<(), Rejection> {
+    let leaks = events.iter().any(|e| match &e.event {
+        Event::Fields(fields) => {
+            fields.kind == entities::step::KIND && fields.set.get("lease_token").is_some_and(|v| !v.is_null())
+        }
+        _ => false,
+    });
+    if leaks {
+        return Err(Rejection::BadRequest(
+            "a decision may not journal a plaintext lease token".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn decide_with(ctx: &mut Ctx<'_>, sub: Submission, spans: &mut SpansFn<'_>) -> Result<Decision, Rejection> {
     let actor = sub.actor.id;
     let mut decision = dispatch(ctx, sub.command)?;
+    refuse_plaintext_tokens(&decision.events)?;
     fill_actor(&mut decision.events, &actor);
     let mut after = Overlay::new(ctx.view);
     after.apply_events(&decision.events);
@@ -363,17 +470,31 @@ fn decide_with(ctx: &mut Ctx<'_>, sub: Submission, spans: &mut SpansFn<'_>) -> R
     Ok(decision)
 }
 
+/// The kind of the hub tasks the hub family (phase 6) keeps, whose stream prefix is `hub.task`.
+pub const HUB_TASK_KIND: EntityKind = EntityKind::new("hub_task");
+
+/// Stream prefixes that are not their entity kind's name (`ARCHITECTURE.md` 3.4 names the streams `lease:<uri>` and
+/// `hub.task:<id>`). Every other family's stream prefix must equal its entity kind: a family whose prefix differs
+/// adds it here, in the same serialized change that adds the family.
+pub const STREAM_ALIASES: [(&str, EntityKind); 2] = [("lease", entities::resource::KIND), ("hub.task", HUB_TASK_KIND)];
+
 /// The entity an event folds into: a field change names its own; any other event the `<kind>:<id>` of its stream,
-/// when that prefix is an entity kind name. `None` means the event changes no document (a `system` event, a v1
-/// event on a run stream changes the run only through the field changes that accompany it).
+/// when that prefix is an entity kind name or one of [`STREAM_ALIASES`]. `None` means the event changes no
+/// document (a `system` event, a v1 event on a run stream changes the run only through the field changes that
+/// accompany it).
 pub fn subject(stream: &str, event: &Event) -> Option<(EntityKind, String)> {
     match event {
         Event::Fields(fields) => Some((fields.kind.clone(), fields.id.clone())),
         Event::V1(_) | Event::Eval(_) | Event::Memory(_) | Event::Release(_) | Event::Opaque(_) => None,
         _ => {
-            let (kind, id) = stream.split_once(':')?;
-            (EntityKind::is_valid_name(kind) && !id.is_empty())
-                .then(|| (EntityKind::owned(kind.to_string()), id.to_string()))
+            let (prefix, id) = stream.split_once(':')?;
+            if id.is_empty() {
+                return None;
+            }
+            if let Some((_, kind)) = STREAM_ALIASES.iter().find(|(alias, _)| *alias == prefix) {
+                return Some((kind.clone(), id.to_string()));
+            }
+            EntityKind::is_valid_name(prefix).then(|| (EntityKind::owned(prefix.to_string()), id.to_string()))
         }
     }
 }
@@ -685,6 +806,30 @@ mod tests {
         assert_eq!(subject(&v1.stream, &v1.event), None);
         let opaque = Event::decode("future.kind", 1, &json!({})).unwrap();
         assert_eq!(subject("run:run-1", &opaque), None);
+        // A family event folds by its stream: the prefix is the kind, or one of the declared aliases.
+        let started = Event::decode(
+            "system.started",
+            1,
+            &json!({"version": "2.0.0", "epoch": 1, "mode": "parity"}),
+        );
+        if let Ok(event @ Event::System(_)) = started {
+            assert_eq!(
+                subject("hub.task:abc", &event),
+                Some((HUB_TASK_KIND, "abc".to_string()))
+            );
+            assert_eq!(
+                subject("lease:repo:git:demo", &event),
+                Some((crate::entities::resource::KIND, "repo:git:demo".to_string()))
+            );
+            assert_eq!(
+                subject("card:card-1", &event),
+                Some((crate::entities::card::KIND, "card-1".to_string()))
+            );
+            assert_eq!(subject("Bad Prefix:x", &event), None);
+            assert_eq!(subject("card:", &event), None);
+        } else {
+            panic!("system.started decodes as a system event");
+        }
     }
 
     #[test]
@@ -723,7 +868,7 @@ mod tests {
         let mut calls = 0;
         let mut spans = |_: &dyn View, _: &dyn View, events: &[NewEvent], _: TsUs| {
             calls += 1;
-            assert!(events.is_empty());
+            assert_eq!(events.len().min(1), events.len(), "at most the poller setting");
             vec![fields_set(
                 crate::entities::card::KIND,
                 "card-1",
@@ -731,10 +876,15 @@ mod tests {
                 vec![],
             )]
         };
-        let started = Command::System(command::system::Cmd::Started { last_alive: None });
-        let decision = decide_with(&mut world.ctx(), sub(started), &mut spans).expect("started is accepted");
-        assert_eq!(decision.events.len(), 1);
-        assert_eq!(decision.events[0].actor, "owner");
+        let status = || {
+            Command::System(command::system::Cmd::PollerSetting {
+                key: "hub_intake:status".into(),
+                data: json!({"availability": "disabled"}),
+            })
+        };
+        let decision = decide_with(&mut world.ctx(), sub(status()), &mut spans).expect("a poller status is accepted");
+        assert_eq!(decision.events.len(), 2, "the setting, then the spans");
+        assert!(decision.events.iter().all(|e| e.actor == "owner"));
         let record = Command::System(command::system::Cmd::Record { events: Vec::new() });
         decide_with(&mut world.ctx(), sub(record), &mut spans).expect("an empty record is accepted");
         let refused = Command::System(command::system::Cmd::Record {
@@ -746,8 +896,38 @@ mod tests {
         assert!(decide_with(&mut world.ctx(), sub(unknown), &mut spans).is_err());
         assert_eq!(calls, 2);
         // The real ledger adds nothing in parity mode.
-        let started = Command::System(command::system::Cmd::Started { last_alive: None });
-        assert_eq!(decide(&mut world.ctx(), sub(started)), Ok(Decision::empty()));
+        let decision = decide(&mut world.ctx(), sub(status())).expect("accepted");
+        assert_eq!(decision.events.len(), 1);
+        let other = Command::System(command::system::Cmd::PollerSetting {
+            key: "paused".into(),
+            data: json!(true),
+        });
+        assert_eq!(
+            decide(&mut world.ctx(), sub(other)),
+            Err(Rejection::BadRequest("paused is not a poller setting".into()))
+        );
+    }
+
+    #[test]
+    fn a_decision_that_journals_a_plaintext_lease_token_is_refused() {
+        let step = crate::entities::step::KIND;
+        let leak = vec![fields_set(
+            step.clone(),
+            "job-1",
+            obj(json!({"lease_token": "plain"})),
+            vec![],
+        )];
+        assert!(matches!(refuse_plaintext_tokens(&leak), Err(Rejection::BadRequest(_))));
+        let cleared = vec![
+            fields_set(
+                step,
+                "job-1",
+                obj(json!({"lease_token": null, "lease_token_sha256": "ab"})),
+                vec![],
+            ),
+            crate::entities::settings::put("other", json!({"lease_token": "not a step"})),
+        ];
+        assert_eq!(refuse_plaintext_tokens(&cleared), Ok(()));
     }
 
     #[test]

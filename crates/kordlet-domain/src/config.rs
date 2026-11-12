@@ -2,11 +2,72 @@
 //!
 //! In parity mode the deciders read v1's configuration, so the configuration keeps v1's `controller.json` keys
 //! verbatim in `v1` (translated from the file by `kordlet-compat-v1::config_v1`) beside the constants v1 hard-codes.
-//! Project policies are entities (`entities::project`); the configured ones seed them.
+//!
+//! Effective project policy has one owner: [`effective_project`]. v1's `self.project(id)` reads the live
+//! `config["projects"]` dict, which `projects.initialize` rehydrates at start from the `managed_projects`,
+//! `project_catalog` and `project_history_bindings` settings and which create and update change together with those
+//! settings. Here [`Config::projects`] stays the file's policies, immutable, and the settings stay the source of
+//! everything the owner changed: [`effective_projects`] overlays them on the file's policies on every read, so no
+//! decider reads `Config::project` or `View::project` for a policy. Nothing seeds `project` entities from the
+//! configuration; that kind is reserved for the phase that journals policies as entities.
 
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
+
+use crate::engine::Rejection;
+use crate::entities::project::Project;
+use crate::view::View;
+
+/// v1's `projects._KEY` (`swarmhub/projects.py:26`): the owner-managed project definitions.
+pub const MANAGED_PROJECTS: &str = "managed_projects";
+/// v1's `projects._CATALOG` (`projects.py:27`): the imported catalog projects.
+pub const PROJECT_CATALOG: &str = "project_catalog";
+/// v1's `projects._BINDINGS` (`projects.py:28`): history directories per project.
+pub const PROJECT_HISTORY_BINDINGS: &str = "project_history_bindings";
+
+/// Every effective project policy by id, as v1's `config["projects"]` after `projects.initialize`
+/// (`swarmhub/projects.py:339-371`): the file's policies, then each managed definition (with v1's defaults
+/// `auto_install_dependencies: true` and `evidence_globs: ["*.png", "*.json"]`), then each catalog project, each
+/// replacing a policy of the same id whole, and finally `history_directories` from the bindings of every project
+/// present. The id conflicts v1 refuses at start are refused by `projects::initialize`, not here.
+pub fn effective_projects(view: &dyn View, config: &Config) -> BTreeMap<String, Value> {
+    let mut projects = config.projects.clone();
+    if let Some(Value::Object(managed)) = view.setting(MANAGED_PROJECTS) {
+        for (id, definition) in managed {
+            let mut definition = definition;
+            if let Value::Object(map) = &mut definition {
+                map.entry("auto_install_dependencies").or_insert(Value::Bool(true));
+                map.entry("evidence_globs")
+                    .or_insert_with(|| serde_json::json!(["*.png", "*.json"]));
+            }
+            projects.insert(id, definition);
+        }
+    }
+    if let Some(Value::Object(catalog)) = view.setting(PROJECT_CATALOG) {
+        projects.extend(catalog);
+    }
+    if let Some(Value::Object(bindings)) = view.setting(PROJECT_HISTORY_BINDINGS) {
+        for (id, directories) in bindings {
+            if let Some(Value::Object(policy)) = projects.get_mut(&id) {
+                policy.insert("history_directories".to_string(), directories);
+            }
+        }
+    }
+    projects
+}
+
+/// v1's `Controller.project(project_id)` (`controller.py:176-179`): the effective policy (see
+/// [`effective_projects`]), or v1's `ValueError("Project is not enrolled")` as a 400. The id is filled in when the
+/// policy has none, as the file's policies do not repeat their key.
+pub fn effective_project(view: &dyn View, config: &Config, id: &str) -> Result<Project, Rejection> {
+    let not_enrolled = || Rejection::BadRequest("Project is not enrolled".to_string());
+    let mut policy = effective_projects(view, config).remove(id).ok_or_else(not_enrolled)?;
+    if let Value::Object(map) = &mut policy {
+        map.entry("id").or_insert_with(|| Value::String(id.to_string()));
+    }
+    Project::from_v1(&policy).map_err(|_| not_enrolled())
+}
 
 /// v1 `LEASE_SECONDS` (`controller.py:20`): a grant and every heartbeat set `lease_until = now + 90 s`.
 pub const LEASE_SECONDS: i64 = 90;
@@ -58,7 +119,7 @@ impl Config {
         }
     }
 
-    /// A configured project policy.
+    /// A project policy of the file only; deciders read [`effective_project`], which adds the owner's changes.
     pub fn project(&self, id: &str) -> Option<&Value> {
         self.projects.get(id)
     }
@@ -85,5 +146,46 @@ mod tests {
         assert_eq!(config.lease_seconds, 90);
         assert_eq!(config.fresh_seconds, 45);
         assert_eq!(Config::from_v1(&json!(null)), Config::default());
+    }
+
+    #[test]
+    fn the_effective_policy_overlays_the_owner_settings_on_the_file() {
+        use crate::view::MemView;
+        let config = Config::from_v1(&json!({"projects": {
+            "demo": {"max_attempts": 2},
+            "other": {"max_attempts": 1, "github_repo": "o/other"},
+        }}));
+        let mut view = MemView::new();
+        assert_eq!(
+            effective_project(&view, &config, "demo").map(|p| p.to_v1()),
+            Ok(json!({"id": "demo", "max_attempts": 2}))
+        );
+        view.put_setting(
+            MANAGED_PROJECTS,
+            json!({"managed-1": {"managed": true, "max_attempts": 3}}),
+        );
+        view.put_setting(PROJECT_CATALOG, json!({"other": {"catalog": true, "max_attempts": 2}}));
+        view.put_setting(
+            PROJECT_HISTORY_BINDINGS,
+            json!({"demo": [{"path": "/h"}], "missing": [{"path": "/x"}]}),
+        );
+        let all = effective_projects(&view, &config);
+        assert_eq!(all.keys().collect::<Vec<_>>(), ["demo", "managed-1", "other"]);
+        assert_eq!(
+            all["managed-1"],
+            json!({"managed": true, "max_attempts": 3, "auto_install_dependencies": true,
+                "evidence_globs": ["*.png", "*.json"]})
+        );
+        // A catalog project replaces the file's policy whole.
+        assert_eq!(all["other"], json!({"catalog": true, "max_attempts": 2}));
+        assert_eq!(all["demo"]["history_directories"], json!([{"path": "/h"}]));
+        assert_eq!(
+            effective_project(&view, &config, "nope"),
+            Err(Rejection::BadRequest("Project is not enrolled".into()))
+        );
+        assert_eq!(
+            effective_project(&view, &config, "managed-1").map(|p| p.id().to_string()),
+            Ok("managed-1".to_string())
+        );
     }
 }

@@ -64,7 +64,7 @@ impl StepStatus {
 }
 
 v1_entity! {
-    /// A `jobs.data` row (R:kordlet-core-state section 3; shape of `_job`, `controller.py:181-214`).
+    /// A `jobs.data` row (`swarmhub/store.py:37`; shape of `_job`, `controller.py:181-214`).
     ///
     /// `lease_token` is typed so the importer can move it out: the journal holds only its hash (`ARCHITECTURE.md`
     /// 10.2), in `lease_token_sha256` (lower hex, a v2 key v1 never writes), and the plaintext lives in the private
@@ -173,7 +173,7 @@ pub struct NewStep {
     pub run_id: String,
     pub project: String,
     pub stage: String,
-    /// `None` shows the stage capitalised, as Python's `str.capitalize`.
+    /// `None` or an empty title shows the stage capitalised, as Python's `str.capitalize`.
     pub title: Option<String>,
     pub prompt: String,
     /// `None` is written as `null`, as v1 does for a step no harness was chosen for yet.
@@ -219,7 +219,12 @@ impl Step {
             id: new.id.into(),
             run_id: new.run_id.into(),
             project: new.project.into(),
-            title: new.title.unwrap_or_else(|| capitalize(&new.stage)).into(),
+            // v1: `title or stage.capitalize()`, so an empty title falls back too.
+            title: new
+                .title
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| capitalize(&new.stage))
+                .into(),
             stage: new.stage.into(),
             prompt: new.prompt.into(),
             harness: Field::from(new.harness.clone()),
@@ -427,6 +432,19 @@ mod tests {
                 .and_then(|l| l.get("timeout_s"))
                 .and_then(Value::as_i64)
         };
+        let title = |title: Option<&str>| {
+            Step::queued(NewStep {
+                title: title.map(str::to_string),
+                stage: "implement".into(),
+                ..base.clone()
+            })
+            .title
+            .get()
+            .cloned()
+        };
+        assert_eq!(title(Some("")).as_deref(), Some("Implement"));
+        assert_eq!(title(None).as_deref(), Some("Implement"));
+        assert_eq!(title(Some("Fix it")).as_deref(), Some("Fix it"));
         assert_eq!(timeout("test", Some(5), None), Some(30));
         assert_eq!(timeout("test", Some(99_999), None), Some(14_400));
         assert_eq!(timeout("implement", None, None), Some(3600));

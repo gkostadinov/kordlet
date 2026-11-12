@@ -9,7 +9,7 @@ use crate::entities::run::v1_entity;
 pub const KIND: EntityKind = EntityKind::new("worker");
 
 v1_entity! {
-    /// A `workers.data` row (R:kordlet-core-state section 3). `enabled`, `status`, `online` and `active_jobs` are
+    /// A `workers.data` row (`swarmhub/store.py:39`; `controller.py:385-444`). `enabled`, `status`, `online` and `active_jobs` are
     /// derived by v1's snapshot and are not stored; `last_seen` is an epoch float that v2 keeps in `worker_liveness`
     /// and renders back for v1.
     pub struct Worker [KIND] {

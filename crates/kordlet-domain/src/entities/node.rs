@@ -8,7 +8,7 @@ use crate::entities::run::v1_entity;
 pub const KIND: EntityKind = EntityKind::new("node");
 
 v1_entity! {
-    /// A `nodes.data` row (R:kordlet-core-state section 3). Only the sha256 of the credential is stored.
+    /// A `nodes.data` row (`swarmhub/store.py:40`; `management.py:76-150`). Only the sha256 of the credential is stored.
     pub struct Node [KIND] {
         id: String,
         machine: String,
