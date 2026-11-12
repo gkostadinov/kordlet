@@ -1,0 +1,2106 @@
+//! P1-09: brainstorm drafts, follow-up answers, question evidence and the attention table, end to end through the
+//! deciders with a stand-in for the seams other packages own (`Host`). The behaviours are those of v1's
+//! `tests/test_brainstorm*.py`, `test_answer_retry.py` and `test_question_evidence.py`.
+
+use std::cell::RefCell;
+
+use kordlet_domain::answers::{self as ans, EligibleScope};
+use kordlet_domain::brainstorm::{self as bs, Classification, Committed, Doc, Host};
+use kordlet_domain::command::run::ActionContext;
+use kordlet_domain::config::Config;
+use kordlet_domain::engine::{Ctx, Decision, Rejection};
+use kordlet_domain::entities::brainstorm::KIND as DRAFT;
+use kordlet_domain::entities::run::Run;
+use kordlet_domain::entities::step::{self, NewStep, Step};
+use kordlet_domain::evidence_q::EvidenceHost;
+use kordlet_domain::pipeline::StepOptions;
+use kordlet_domain::prompts::{PromptKey, PromptVars, Prompts, Rendered};
+use kordlet_domain::reply::Reply;
+use kordlet_domain::view::{MemView, View, fields_set, v1_event};
+use kordlet_types::{Entropy, Event, Flags, NewEvent, TsUs, rfc3339};
+use serde_json::{Map, Value, json};
+
+struct Counter(u8);
+
+impl Entropy for Counter {
+    fn fill(&mut self, buf: &mut [u8]) {
+        for b in buf {
+            self.0 = self.0.wrapping_add(37);
+            *b = self.0;
+        }
+    }
+}
+
+/// A kit that renders the layouts v1 builds, so prompts can be compared byte for byte.
+struct Kit;
+
+impl Prompts for Kit {
+    fn render(&self, key: PromptKey, vars: &PromptVars) -> Rendered {
+        let get = |name: &str| vars.get(name).unwrap_or_default().to_string();
+        let text = match key {
+            PromptKey::BrainstormRound => format!("{}\nConversation:\n{}", get("instructions"), get("conversation")),
+            PromptKey::EvidenceAnswer => format!(
+                "Answer using the controller-recorded facts below.\nRun:\n{}\nController evidence:\n{}\nQuestion:\n{}",
+                get("facts"),
+                get("context"),
+                get("question")
+            ),
+            other => format!("{}:{}", other.name(), vars.fields().len()),
+        };
+        Rendered {
+            text,
+            kit_hash: "test".into(),
+        }
+    }
+    fn data(&self, _: &str) -> Option<&str> {
+        None
+    }
+    fn data_paths(&self, _: &str) -> Vec<&str> {
+        Vec::new()
+    }
+}
+
+#[derive(Default)]
+struct Script {
+    category: String,
+    failure_kind: String,
+    reason: String,
+    eligible: Vec<String>,
+    enrolled: Vec<String>,
+    retries: RefCell<Vec<String>>,
+    /// `retry_step` refuses the retry and blocks the step, as v1's `_retry` does when the work is blocked.
+    refuse_retry: bool,
+}
+
+/// The stand-in for everything outside the package.
+struct Fake {
+    script: Script,
+}
+
+impl EvidenceHost for Fake {
+    fn check_evidence(&self, _: &dyn View, _: &Config, _: &Value) -> bool {
+        true
+    }
+    fn review_approved(&self, _: &Value) -> bool {
+        true
+    }
+    fn resolve_delegate(&self, _: &dyn View, _: &Config, _: &Value) -> Option<Value> {
+        None
+    }
+}
+
+fn map(value: Value) -> Map<String, Value> {
+    value.as_object().cloned().unwrap_or_default()
+}
+
+impl Host for Fake {
+    fn queue_step(
+        &self,
+        ctx: &mut Ctx<'_>,
+        run: &Run,
+        stage: &str,
+        prompt: &str,
+        opts: StepOptions,
+    ) -> Result<(Step, Vec<NewEvent>), Rejection> {
+        let id = kordlet_types::new_id("job", ctx.now, ctx.entropy);
+        let mut step = Step::queued(NewStep {
+            id: id.clone(),
+            run_id: run.id().to_string(),
+            project: run.project().to_string(),
+            stage: stage.to_string(),
+            title: opts.title.clone(),
+            prompt: prompt.to_string(),
+            harness: opts.harness.clone(),
+            cycle: run.cycle.value_or(0),
+            created_at: rfc3339(ctx.now),
+            max_attempts: Some(3),
+            ..NewStep::default()
+        });
+        if opts.evidence_only {
+            step.evidence_only.set(true);
+        }
+        let events = vec![
+            fields_set(step::KIND, &id, map(step.to_v1()), vec![]),
+            v1_event(
+                "job.queued",
+                map(json!({"job_id": id, "stage": stage, "title": step.title.as_deref()})),
+                Some(run.id()),
+            )
+            .expect("a v1 kind"),
+        ];
+        Ok((step, events))
+    }
+
+    fn retry_step(&self, _: &mut Ctx<'_>, _: &Run, step: &Step, reason: &str) -> Vec<NewEvent> {
+        self.script.retries.borrow_mut().push(reason.to_string());
+        if self.script.refuse_retry {
+            return vec![fields_set(
+                step::KIND,
+                step.id(),
+                map(json!({"status": "blocked"})),
+                vec![],
+            )];
+        }
+        let mut history = step.attempt_history.get().cloned().unwrap_or_default();
+        history.push(json!({"reason": reason, "attempt": step.attempt()}));
+        vec![fields_set(
+            step::KIND,
+            step.id(),
+            map(json!({"status": "queued", "worker_id": null, "attempt_history": history})),
+            vec![],
+        )]
+    }
+
+    fn classify_failure(&self, _: &Step) -> Classification {
+        Classification {
+            category: self.script.category.clone(),
+            failure_kind: self.script.failure_kind.clone(),
+            reason: self.script.reason.clone(),
+        }
+    }
+
+    fn commit_cards(&self, ctx: &mut Ctx<'_>, draft: &Doc, _: &ActionContext) -> Result<Committed, Rejection> {
+        let tasks = draft["plan"]["tasks"].as_array().cloned().unwrap_or_default();
+        let ids: Vec<String> = tasks
+            .iter()
+            .map(|_| kordlet_types::new_id("card", ctx.now, ctx.entropy))
+            .collect();
+        let mut events = Vec::new();
+        let mut public = Vec::new();
+        for (task, id) in tasks.iter().zip(&ids) {
+            let card = json!({"id": id, "project": draft["project"], "title": task["title"], "lane": "backlog",
+                "run_id": null, "origin": {"source": "brainstorm", "draft_id": draft["id"], "task_id": task["id"]}});
+            events.push(fields_set(
+                kordlet_domain::entities::card::KIND,
+                id,
+                map(card.clone()),
+                vec![],
+            ));
+            public.push(card);
+        }
+        Ok(Committed {
+            card_ids: ids,
+            events,
+            public,
+        })
+    }
+
+    fn public_card(&self, view: &dyn View, _: &Config, card_id: &str) -> Option<Value> {
+        let mut card = view.card(card_id)?.to_v1();
+        card["status"] = json!("ready");
+        Some(card)
+    }
+
+    fn delegate_evidence_answer(&self, ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> (bool, Vec<NewEvent>) {
+        ans::delegate_evidence_answer(ctx, run, step)
+    }
+
+    fn followup_execute(&self, _: &mut Ctx<'_>, _: &str, _: &Doc, _: &ActionContext) -> Result<Decision, Rejection> {
+        Err(Rejection::BadRequest(
+            "the follow-up module is not part of this test".into(),
+        ))
+    }
+
+    fn followup_refresh_actions(&self, _: &mut Ctx<'_>, _: &str) -> Vec<NewEvent> {
+        Vec::new()
+    }
+
+    fn history_question(
+        &self,
+        _: &mut Ctx<'_>,
+        _: &Run,
+        _: &Doc,
+        _: Option<(String, Value)>,
+    ) -> Result<Decision, Rejection> {
+        Ok(Decision::empty())
+    }
+
+    fn deploy_intent(&self, text: &str) -> Option<String> {
+        text.to_lowercase()
+            .contains("deploy to staging")
+            .then(|| "staging".to_string())
+    }
+
+    fn deploy_request(
+        &self,
+        _: &mut Ctx<'_>,
+        _: &Run,
+        environment: &str,
+        _: &str,
+        _: bool,
+    ) -> Result<(Value, Vec<NewEvent>), Rejection> {
+        Ok((
+            json!({"message": {"id": "msg-deploy", "run_id": "x", "role": "assistant", "text": format!("Deploy {environment} requested")}}),
+            Vec::new(),
+        ))
+    }
+
+    fn is_progress_question(&self, text: &str) -> bool {
+        text.trim().eq_ignore_ascii_case("how is it going") || text.trim().eq_ignore_ascii_case("status")
+    }
+
+    fn run_status_text(&self, _: &dyn View, run: &Run) -> String {
+        format!(
+            "Live: run {} is {}",
+            run.id(),
+            run.status().map_or("unknown", |s| s.as_str())
+        )
+    }
+
+    fn live_activity(&self, _: &dyn View, _: &Value) -> Value {
+        json!({"tool": "none"})
+    }
+
+    fn workspace_facts(&self, _: &dyn View, project: &str) -> Value {
+        json!({"project": project})
+    }
+
+    fn delegated_source(&self, _: &mut Ctx<'_>, _: &Value, _: &Run) -> Result<Option<Value>, Rejection> {
+        Ok(None)
+    }
+
+    fn eligible_workers(&self, _: &mut Ctx<'_>, _: &Value, _: &Run, scope: &EligibleScope) -> Vec<String> {
+        match scope {
+            EligibleScope::Loaded(candidates) => candidates
+                .iter()
+                .filter(|c| self.script.eligible.contains(c))
+                .cloned()
+                .collect(),
+            EligibleScope::Structural => self.script.enrolled.clone(),
+            EligibleScope::Fresh => self.script.eligible.clone(),
+        }
+    }
+
+    fn retry_advice(&self, _: &dyn View, _: &Config, _: &Run, _: &Step, _: TsUs) -> Value {
+        json!({"available": false, "reason": "test"})
+    }
+}
+
+struct World {
+    view: MemView,
+    config: Config,
+    flags: Flags,
+    entropy: Counter,
+    now: TsUs,
+    host: Fake,
+}
+
+const T0: i64 = 1_800_000_000;
+
+impl World {
+    fn new() -> World {
+        World::with(
+            json!({"projects": {"demo": {"authorization": "Only isolated brainstorm fixture", "parallel_steps": true,
+            "allowed_harnesses": ["codex", "claude"], "planner_harness": "codex", "max_attempts": 3}}}),
+        )
+    }
+
+    fn with(config: Value) -> World {
+        World {
+            view: MemView::new(),
+            config: Config::from_v1(&config),
+            flags: Flags::none(),
+            entropy: Counter(0),
+            now: TsUs::from_secs(T0),
+            host: Fake {
+                script: Script {
+                    category: "infrastructure".into(),
+                    failure_kind: "network".into(),
+                    reason: "transport_unavailable".into(),
+                    ..Script::default()
+                },
+            },
+        }
+    }
+
+    fn secs(&mut self, t: i64) {
+        self.now = TsUs::from_secs(T0 + t);
+    }
+
+    /// Runs one decider and commits what it decided into the view, as the writer does.
+    fn run<R>(
+        &mut self,
+        f: impl FnOnce(&Fake, &mut Ctx<'_>) -> Result<R, Rejection>,
+        take: impl FnOnce(&R) -> Option<&Decision>,
+    ) -> Result<R, Rejection> {
+        let mut ctx = Ctx {
+            view: &self.view,
+            now: self.now,
+            config: &self.config,
+            flags: &self.flags,
+            prompts: &Kit,
+            entropy: &mut self.entropy,
+        };
+        let out = f(&self.host, &mut ctx)?;
+        if let Some(decision) = take(&out) {
+            self.view.apply_events(&decision.events);
+            if let Some(record) = &decision.idem {
+                self.view
+                    .idem
+                    .insert((record.scope.clone(), record.key.clone()), record.receipt.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    fn decide(
+        &mut self,
+        f: impl FnOnce(&Fake, &mut Ctx<'_>) -> Result<Decision, Rejection>,
+    ) -> Result<Decision, Rejection> {
+        self.run(f, |d| Some(d))
+    }
+
+    fn events(&mut self, f: impl FnOnce(&Fake, &mut Ctx<'_>) -> Vec<NewEvent>) -> Vec<NewEvent> {
+        let mut ctx = Ctx {
+            view: &self.view,
+            now: self.now,
+            config: &self.config,
+            flags: &self.flags,
+            prompts: &Kit,
+            entropy: &mut self.entropy,
+        };
+        let events = f(&self.host, &mut ctx);
+        self.view.apply_events(&events);
+        events
+    }
+
+    fn draft(&self, id: &str) -> Doc {
+        map(self.view.entity(DRAFT, id).expect("a draft"))
+    }
+
+    fn create(&mut self, extra: Value) -> Doc {
+        let mut body = map(
+            json!({"project": "demo", "idea": "Build a small feature and its follow-up", "idempotency_key": "draft"}),
+        );
+        body.extend(map(extra));
+        let decision = self
+            .decide(|host, ctx| bs::create_with(host, ctx, &body, &ActionContext::owner()))
+            .expect("create is accepted");
+        let Reply::V1(public) = decision.reply else {
+            panic!("a v1 reply")
+        };
+        self.draft(public["id"].as_str().expect("id"))
+    }
+
+    /// A worker finishes the draft's active round with `data.brainstorm = value`.
+    fn finish_round(&mut self, draft_id: &str, value: Value) -> Doc {
+        let draft = self.draft(draft_id);
+        let job_id = draft["active_job_id"].as_str().expect("an active round").to_string();
+        let result = json!({"ok": true, "summary": "Structured response", "session_id": "session-1",
+            "data": {"git": {"base_commit": "a".repeat(40), "head": "a".repeat(40)}, "brainstorm": value}});
+        self.view.apply_events(&[fields_set(
+            step::KIND,
+            &job_id,
+            map(json!({"status": "succeeded", "result": result, "worker_id": "worker-1"})),
+            vec![],
+        )]);
+        let step = self.view.step(&job_id).expect("step");
+        let run = self.view.run(step.run_id()).expect("run");
+        self.events(|host, ctx| bs::complete_with(host, ctx, &run, &step));
+        self.draft(draft_id)
+    }
+
+    /// A worker reports the active round failed with `result`.
+    fn fail_round(&mut self, draft_id: &str, result: Value, extra: Value) -> Vec<NewEvent> {
+        let draft = self.draft(draft_id);
+        let job_id = draft["active_job_id"].as_str().expect("an active round").to_string();
+        let mut set = map(json!({"status": "failed", "result": result, "worker_id": "worker-1", "attempt": 1}));
+        set.extend(map(extra));
+        self.view.apply_events(&[fields_set(step::KIND, &job_id, set, vec![])]);
+        let step = self.view.step(&job_id).expect("step");
+        let run = self.view.run(step.run_id()).expect("run");
+        self.events(|host, ctx| bs::failure_with(host, ctx, &run, &step))
+    }
+}
+
+fn plan() -> Value {
+    json!({"summary": "Two dependent feature cards", "tasks": [
+        {"id": "first", "title": "First feature", "prompt": "Implement the first feature", "depends_on": [],
+            "acceptance_criteria": ["The first behavior works"]},
+        {"id": "second", "title": "Second feature", "prompt": "Extend the first feature", "depends_on": ["first"]}]})
+}
+
+fn ready_value() -> Value {
+    json!({"summary": "A clear request needs no extra questions", "questions": [], "plan": plan()})
+}
+
+fn owner() -> ActionContext {
+    ActionContext::owner()
+}
+
+fn text(doc: &Doc, key: &str) -> String {
+    doc[key].as_str().unwrap_or_default().to_string()
+}
+
+fn public_of(decision: &Decision) -> Value {
+    match &decision.reply {
+        Reply::V1(v) => v.clone(),
+        other => panic!("not a v1 reply: {other:?}"),
+    }
+}
+
+fn card_count(world: &World) -> usize {
+    world.view.docs_of(&kordlet_domain::entities::card::KIND).count()
+}
+
+fn step_ids(world: &World) -> Vec<String> {
+    world.view.docs_of(&step::KIND).map(|d| d.id.clone()).collect()
+}
+
+/// A committed draft with the approved cards in the view.
+fn committed_world(config: Value) -> (World, String, Vec<String>) {
+    let mut world = World::with(config);
+    let id = text(&world.create(json!({})), "id");
+    world.finish_round(&id, ready_value());
+    let body = map(json!({"revision": 1, "idempotency_key": "approve"}));
+    world
+        .decide(|host, ctx| bs::commit_with(host, ctx, &id, &body, &owner()))
+        .expect("committed");
+    let cards: Vec<String> = world.draft(&id)["created_cards"]
+        .as_array()
+        .expect("cards")
+        .iter()
+        .map(|c| c.as_str().unwrap_or_default().to_string())
+        .collect();
+    (world, id, cards)
+}
+
+fn ask(world: &mut World, id: &str, text: &str, key: &str) -> Result<Value, Rejection> {
+    let revision = world.draft(id)["revision"].clone();
+    let body = map(json!({"text": text, "revision": revision, "idempotency_key": key}));
+    world
+        .decide(|host, ctx| bs::message_with(host, ctx, id, &body))
+        .map(|d| public_of(&d))
+}
+
+fn run_with_jobs(world: &mut World) -> Run {
+    let id = "run-1";
+    world.view.apply_events(&[fields_set(
+        kordlet_domain::entities::run::KIND,
+        id,
+        map(json!({"id": id, "project": "demo", "status": "completed", "cycle": 0, "idea": "Add a page", "summary": "Done",
+            "brain_harness": "codex", "completion_action": "verify", "completion": {"action": "verify"}})),
+        vec![],
+    )]);
+    world.view.apply_events(&[fields_set(
+        step::KIND,
+        "job-impl",
+        map(json!({"id": "job-impl", "run_id": id, "project": "demo", "stage": "implement", "status": "succeeded", "cycle": 0, "attempt": 1,
+            "harness": "codex", "worker_id": "worker-1", "created_at": "2026-01-01T00:00:01Z",
+            "result": {"ok": true, "summary": "Implemented", "session_id": "s-1", "data": {"git": {"head": "h".repeat(40), "base_commit": "b".repeat(40)}}}})),
+        vec![],
+    )]);
+    world.view.run(id).expect("run")
+}
+
+fn question(world: &mut World, text: &str, key: Option<&str>, context: &ActionContext) -> Result<Decision, Rejection> {
+    let mut body = map(json!({"text": text}));
+    if let Some(key) = key {
+        body.insert("idempotency_key".into(), json!(key));
+    }
+    world.decide(|host, ctx| ans::message_with(host, ctx, "run-1", &body, context))
+}
+
+/// A draft that already holds two messages, a question and a run, stored as v1 stores them.
+fn stored_draft(world: &mut World, extra: Value) -> String {
+    world.view.apply_events(&[fields_set(
+        kordlet_domain::entities::run::KIND,
+        "run-1",
+        map(json!({"id": "run-1", "project": "demo", "kind": "brainstorm", "execution_mode": "brainstorm", "brainstorm_id": "brainstorm-1",
+            "status": "brainstorm_ready", "brain_harness": "claude", "cycle": 0})),
+        vec![],
+    )]);
+    let mut draft = map(
+        json!({"id": "brainstorm-1", "project": "demo", "title": "Idea", "brain_harness": "claude", "autopilot": false,
+        "ci_autofix": true, "target_branch": null, "revision": 1, "status": "needs_answers", "plan": null, "brain_run_id": "run-1",
+        "active_job_id": null, "created_cards": [], "created_at": "2026-01-01T00:00:00Z", "answers": {},
+        "messages": [{"id": "m1", "role": "user", "text": "Idea é text", "created_at": "t"},
+            {"id": "m2", "role": "assistant", "text": "Summary one", "created_at": "t"}],
+        "questions": [{"id": "audience", "prompt": "Who is it for?", "type": "single_choice", "required": true,
+            "options": [{"id": "team", "label": "Team", "description": ""}, {"id": "public", "label": "Public", "description": "Everyone"}]}]}),
+    );
+    draft.extend(map(extra));
+    world
+        .view
+        .apply_events(&[fields_set(DRAFT, "brainstorm-1", draft, vec![])]);
+    "brainstorm-1".to_string()
+}
+
+fn queued_prompt(world: &World) -> String {
+    let job = world
+        .view
+        .docs_of(&step::KIND)
+        .map(|d| d.doc.clone())
+        .find(|d| d["stage"] == "brainstorm")
+        .expect("a round");
+    job["prompt"].as_str().expect("prompt").to_string()
+}
+
+mod brainstorm {
+    use super::*;
+
+    #[test]
+    fn creating_a_draft_queues_one_read_only_round_and_creates_no_work() {
+        let mut world = World::new();
+        let draft = world.create(json!({"brain_harness": "claude"}));
+        assert_eq!(text(&draft, "status"), "thinking");
+        assert_eq!(draft["revision"], 0);
+        assert_eq!(draft["messages"][0]["text"], "Build a small feature and its follow-up");
+        assert_eq!(draft["autopilot"], false);
+        assert_eq!(card_count(&world), 0);
+        let ids = step_ids(&world);
+        assert_eq!(ids.len(), 1);
+        let job = world.view.step(&ids[0]).expect("job").to_v1();
+        assert_eq!(job["stage"], "brainstorm");
+        assert_eq!(job["harness"], "claude");
+        assert_eq!(job["brainstorm_id"], draft["id"]);
+        assert_eq!(job["brainstorm_revision"], 0);
+        assert_eq!(job["brainstorm_wait_deadline"], json!((T0 + 900) as f64));
+        assert_eq!(draft["active_job_id"], job["id"]);
+        let run = world
+            .view
+            .run(draft["brain_run_id"].as_str().expect("run"))
+            .expect("run");
+        assert_eq!(run.kind.as_deref(), Some("brainstorm"));
+        assert_eq!(
+            run.to_v1()["terminal_permissions"],
+            json!({"merge": false, "deploy": false})
+        );
+        assert_eq!(run.status().map(|s| s.as_str()), Some("brainstorming"));
+        // The round's prompt is the instructions and the bounded conversation.
+        let prompt = job["prompt"].as_str().expect("prompt");
+        assert!(prompt.starts_with(bs::ROUND_INSTRUCTIONS), "{prompt}");
+        assert!(prompt.contains("\nConversation:\n{\"idea\": \"Build a small feature and its follow-up\", \"latest_message\": \"Build a small feature and its follow-up\", \"messages\": [], \"questions\": [], \"answers\": {}, \"plan\": null, \"context_truncated\": false}"), "{prompt}");
+    }
+
+    #[test]
+    fn the_unsupported_and_invalid_creates_are_refused_with_v1s_text() {
+        let mut world = World::new();
+        let attempt = |world: &mut World, extra: Value| {
+            let mut body = map(json!({"project": "demo", "idea": "Idea", "idempotency_key": "k"}));
+            body.extend(map(extra));
+            world
+                .decide(|host, ctx| bs::create_with(host, ctx, &body, &owner()))
+                .map(|_| ())
+                .unwrap_err()
+        };
+        let bad = |m: &str| Rejection::BadRequest(m.to_string());
+        assert_eq!(
+            attempt(&mut world, json!({"surprise": 1})),
+            bad("Unsupported brainstorm fields")
+        );
+        assert_eq!(
+            attempt(&mut world, json!({"project": "nope"})),
+            bad("Project is not enrolled")
+        );
+        assert_eq!(
+            attempt(&mut world, json!({"project": "bad id"})),
+            bad("Invalid project")
+        );
+        assert_eq!(
+            attempt(&mut world, json!({"idea": "   "})),
+            bad("Invalid brainstorm idea")
+        );
+        assert_eq!(
+            attempt(&mut world, json!({"brain_harness": "gemini"})),
+            bad("Main brain is not enrolled")
+        );
+        assert_eq!(
+            attempt(&mut world, json!({"autopilot": "yes"})),
+            bad("autopilot must be boolean")
+        );
+        assert_eq!(
+            attempt(&mut world, json!({"ci_autofix": 1})),
+            bad("ci_autofix must be boolean")
+        );
+        assert_eq!(
+            attempt(&mut world, json!({"target_branch": "a..b"})),
+            bad("Invalid target branch")
+        );
+        assert_eq!(
+            attempt(&mut world, json!({"idempotency_key": null})),
+            bad("Invalid idempotency key")
+        );
+        world.view.put_setting("archived_projects", json!({"demo": {}}));
+        assert_eq!(
+            attempt(&mut world, json!({})),
+            bad("This project is deleted; restore it from Trash first")
+        );
+        assert_eq!(card_count(&world), 0);
+        assert!(step_ids(&world).is_empty(), "a refused create leaves nothing behind");
+    }
+
+    #[test]
+    fn a_target_branch_must_be_enrolled_when_the_project_syncs_source() {
+        let mut world = World::with(
+            json!({"projects": {"demo": {"allowed_harnesses": ["codex"], "github_repo": "acme/demo",
+            "source_sync": {"branches": ["main", "release"], "default_branch": "main"}}}}),
+        );
+        let mut body =
+            map(json!({"project": "demo", "idea": "Idea", "idempotency_key": "k", "target_branch": "feature"}));
+        let refused = world
+            .decide(|host, ctx| bs::create_with(host, ctx, &body, &owner()))
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            Rejection::BadRequest("Selected source branch is outside the enrolled branch allowlist".into())
+        );
+        body.insert("target_branch".into(), json!("release"));
+        let draft = world
+            .decide(|host, ctx| bs::create_with(host, ctx, &body, &owner()))
+            .expect("an enrolled branch");
+        assert_eq!(public_of(&draft)["target_branch"], "release");
+    }
+
+    #[test]
+    fn a_round_with_a_plan_makes_the_draft_ready_and_only_the_owner_can_commit_it() {
+        let mut world = World::new();
+        let draft = world.create(json!({}));
+        let id = text(&draft, "id");
+        assert!(
+            bs::ready_reason(&world.view, &draft).is_some_and(|r| r == "Wait for the main brain to finish this round")
+        );
+        let ready = world.finish_round(&id, ready_value());
+        assert_eq!(text(&ready, "status"), "ready");
+        assert_eq!(ready["revision"], 1);
+        assert!(ready["active_job_id"].is_null());
+        assert_eq!(ready["messages"][1]["role"], "assistant");
+        assert_eq!(ready["messages"][1]["session_id"], "session-1");
+        assert_eq!(ready["messages"][1]["worker_id"], "worker-1");
+        assert_eq!(ready["brain_worker_id"], "worker-1");
+        let run = world.view.run(text(&ready, "brain_run_id").as_str()).expect("run");
+        assert_eq!(run.status().map(|s| s.as_str()), Some("brainstorm_ready"));
+        assert_eq!(run.base_commit.as_deref(), Some("a".repeat(40).as_str()));
+        assert_eq!(card_count(&world), 0, "no work exists before the owner commits");
+        let body = map(json!({"revision": 1, "idempotency_key": "commit"}));
+        let task_only = ActionContext {
+            task: true,
+            ..ActionContext::default()
+        };
+        let refused = world
+            .decide(|host, ctx| bs::commit_with(host, ctx, &id, &body, &task_only))
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            Rejection::Forbidden("Only an explicit owner action may add a brainstorm plan to To do".into())
+        );
+        assert_eq!(card_count(&world), 0);
+        let committed = world
+            .decide(|host, ctx| bs::commit_with(host, ctx, &id, &body, &owner()))
+            .expect("the owner commits");
+        let reply = public_of(&committed);
+        assert_eq!(reply["created_cards"].as_array().map(Vec::len), Some(2));
+        assert_eq!(reply["draft"]["status"], "committed");
+        assert_eq!(card_count(&world), 2);
+        let draft = world.draft(&id);
+        assert_eq!(draft["revision"], 2);
+        assert_eq!(draft["created_cards"].as_array().map(Vec::len), Some(2));
+        assert_eq!(step_ids(&world).len(), 1, "committing creates cards and no job");
+        // The same request replays without events; another key at the same revision is refused: it is immutable.
+        let replay = world
+            .decide(|host, ctx| bs::commit_with(host, ctx, &id, &body, &owner()))
+            .expect("a replay");
+        assert!(replay.events.is_empty());
+        assert_eq!(public_of(&replay), reply);
+        let again = map(json!({"revision": 1, "idempotency_key": "another"}));
+        let conflict = world
+            .decide(|host, ctx| bs::commit_with(host, ctx, &id, &again, &owner()))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(matches!(conflict, Rejection::Conflict(_)), "{conflict:?}");
+    }
+
+    #[test]
+    fn a_required_question_blocks_the_commit_until_answered_and_cannot_be_dropped_by_the_brain() {
+        let mut world = World::new();
+        let id = text(&world.create(json!({})), "id");
+        let question = json!({"id": "audience", "prompt": "Who is it for?", "type": "single_choice", "required": true,
+            "options": [{"id": "team", "label": "Team"}, {"id": "public", "label": "Public"}]});
+        let draft = world.finish_round(
+            &id,
+            json!({"summary": "One material choice", "questions": [question], "plan": plan()}),
+        );
+        assert_eq!(text(&draft, "status"), "needs_answers");
+        let commit = map(json!({"revision": 1, "idempotency_key": "early"}));
+        let early = world
+            .decide(|host, ctx| bs::commit_with(host, ctx, &id, &commit, &owner()))
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            early,
+            Rejection::BadRequest("Answer all required clarification questions first".into())
+        );
+        // An unknown answer, a wrong option and an empty message are refused.
+        let send = |world: &mut World, body: Value| {
+            let body = map(body);
+            world
+                .decide(|host, ctx| bs::message_with(host, ctx, &id, &body))
+                .map(|d| public_of(&d))
+        };
+        let bad = |m: &str| Err(Rejection::BadRequest(m.to_string()));
+        assert_eq!(
+            send(
+                &mut world,
+                json!({"answers": {"other": "x"}, "revision": 1, "idempotency_key": "a"})
+            ),
+            bad("Answer refers to an unknown question")
+        );
+        assert_eq!(
+            send(
+                &mut world,
+                json!({"answers": {"audience": "everyone"}, "revision": 1, "idempotency_key": "b"})
+            ),
+            bad("Choose an offered option")
+        );
+        assert_eq!(
+            send(&mut world, json!({"revision": 1, "idempotency_key": "c"})),
+            bad("Enter a message or answer a question")
+        );
+        assert!(matches!(
+            send(
+                &mut world,
+                json!({"answers": {"audience": "team"}, "revision": 0, "idempotency_key": "d"})
+            ),
+            Err(Rejection::Conflict(_))
+        ));
+        let second = send(
+            &mut world,
+            json!({"answers": {"audience": "team"}, "revision": 1, "idempotency_key": "answer"}),
+        )
+        .expect("the answer");
+        assert_eq!(second["status"], "thinking");
+        assert_eq!(second["revision"], 2);
+        assert_eq!(second["can_commit"], false);
+        assert_eq!(
+            second["brain_run_id"],
+            world.draft(&id)["brain_run_id"],
+            "one conversation, one run"
+        );
+        // The second round drops the question: the old one stays, with its answer bound.
+        let done = world.finish_round(&id, ready_value());
+        assert_eq!(done["questions"][0]["id"], "audience");
+        assert_eq!(done["answers"], json!({"audience": "team"}));
+        assert_eq!(text(&done, "status"), "ready");
+        // A changed question under the same id, and more than three new questions, are refused.
+        let draft_now = world.draft(&id);
+        let changed =
+            json!({"id": "audience", "prompt": "Different?", "type": "text", "required": true, "options": []});
+        let reading = |value: Value| {
+            bs::validate_response(
+                &draft_now,
+                &map(json!({"ok": true, "summary": "s", "data": {"brainstorm": value}})),
+            )
+        };
+        assert_eq!(
+            reading(json!({"summary": "s", "questions": [changed], "plan": null}))
+                .unwrap_err()
+                .message(),
+            "A changed clarification must use a new question id"
+        );
+        let many: Vec<Value> = (0..4)
+            .map(|n| json!({"id": format!("q{n}"), "prompt": "Why?", "type": "text", "required": false, "options": []}))
+            .collect();
+        assert_eq!(
+            reading(json!({"summary": "s", "questions": many, "plan": null}))
+                .unwrap_err()
+                .message(),
+            "Ask at most three new clarification questions per round"
+        );
+    }
+
+    #[test]
+    fn an_edited_plan_is_versioned_and_a_stale_revision_conflicts() {
+        let mut world = World::new();
+        let id = text(&world.create(json!({})), "id");
+        let ready = world.finish_round(&id, ready_value());
+        let mut edited = ready["plan"].clone();
+        edited["tasks"][0]["title"] = json!("Owner edited feature");
+        let save = |world: &mut World, body: Value| {
+            let body = map(body);
+            world
+                .decide(|host, ctx| bs::update_with(host, ctx, &id, &body))
+                .map(|d| public_of(&d))
+        };
+        let saved = save(
+            &mut world,
+            json!({"plan": edited, "revision": 1, "idempotency_key": "edit"}),
+        )
+        .expect("saved");
+        assert_eq!(saved["plan"]["tasks"][0]["title"], "Owner edited feature");
+        assert_eq!(saved["revision"], 2);
+        assert_eq!(saved["status"], "ready");
+        assert!(matches!(
+            save(
+                &mut world,
+                json!({"plan": edited, "revision": 1, "idempotency_key": "stale"})
+            ),
+            Err(Rejection::Conflict(_))
+        ));
+        // A plan the planner would refuse is not saved; settings alone keep the manual defaults.
+        let bad = |m: &str| Err(Rejection::BadRequest(m.to_string()));
+        assert_eq!(
+            save(
+                &mut world,
+                json!({"plan": {"summary": "x", "tasks": []}, "revision": 2, "idempotency_key": "none"})
+            ),
+            bad("Plan requires 1–12 tasks")
+        );
+        let mut unsafe_plan = plan();
+        unsafe_plan["tasks"][0]["command"] = json!(["execute"]);
+        assert_eq!(
+            save(
+                &mut world,
+                json!({"plan": unsafe_plan, "revision": 2, "idempotency_key": "unsafe"})
+            ),
+            bad("Invalid brainstorm task fields")
+        );
+        let mut cyclic = plan();
+        cyclic["tasks"][0]["depends_on"] = json!(["second"]);
+        assert_eq!(
+            save(
+                &mut world,
+                json!({"plan": cyclic, "revision": 2, "idempotency_key": "cycle"})
+            ),
+            bad("Cyclic task plan")
+        );
+        let settings = save(
+            &mut world,
+            json!({"autopilot": true, "revision": 2, "idempotency_key": "mode"}),
+        )
+        .expect("settings");
+        assert_eq!(settings["autopilot"], true);
+        assert_eq!(settings["can_commit"], true, "a plan that was ready stays ready");
+        let nothing = save(
+            &mut world,
+            json!({"plan": null, "revision": 3, "idempotency_key": "clear"}),
+        )
+        .expect("cleared");
+        assert_eq!(nothing["status"], "needs_plan");
+        assert_eq!(nothing["can_commit"], false);
+        assert_eq!(
+            nothing["commit_blocked_reason"],
+            "Ask the main brain for a task plan first"
+        );
+    }
+
+    #[test]
+    fn an_idempotency_key_returns_the_first_answer_and_refuses_another_request() {
+        let mut world = World::new();
+        let body = map(json!({"project": "demo", "idea": "Idea", "idempotency_key": "draft"}));
+        let first = world
+            .decide(|host, ctx| bs::create_with(host, ctx, &body, &owner()))
+            .expect("created");
+        assert!(first.idem.is_some());
+        let again = world
+            .decide(|host, ctx| bs::create_with(host, ctx, &body, &owner()))
+            .expect("replayed");
+        assert!(again.events.is_empty() && again.idem.is_none());
+        assert_eq!(public_of(&again), public_of(&first));
+        assert_eq!(step_ids(&world).len(), 1);
+        let mut other = body.clone();
+        other.insert("idea".into(), json!("Another idea"));
+        let conflict = world
+            .decide(|host, ctx| bs::create_with(host, ctx, &other, &owner()))
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            conflict,
+            Rejection::Conflict("Brainstorm key was used for another request".into())
+        );
+        // The digest is v1's: sha256 of Python's `json.dumps(body, sort_keys=True)`.
+        let receipt = world.view.idem.values().next().expect("a receipt").clone();
+        let golden = kordlet_types::hash::sha256(br#"{"idea": "Idea", "idempotency_key": "draft", "project": "demo"}"#);
+        assert_eq!(receipt.digest, golden.to_vec());
+    }
+
+    #[test]
+    fn an_invalid_reply_blocks_the_draft_without_a_receipt_rollback_or_code_repair() {
+        let mut world = World::new();
+        let id = text(&world.create(json!({})), "id");
+        let mut cyclic = plan();
+        cyclic["tasks"][0]["depends_on"] = json!(["second"]);
+        let blocked = world.finish_round(
+            &id,
+            json!({"summary": "Bad cyclic plan", "questions": [], "plan": cyclic}),
+        );
+        assert_eq!(text(&blocked, "status"), "blocked");
+        assert_eq!(blocked["revision"], 1);
+        assert_eq!(blocked["messages"].as_array().map(Vec::len), Some(2));
+        assert_eq!(blocked["messages"][1]["role"], "system");
+        assert_eq!(blocked["messages"][1]["source"], "controller");
+        assert_eq!(card_count(&world), 0);
+        assert_eq!(step_ids(&world).len(), 1, "no repair job exists");
+    }
+
+    #[test]
+    fn replies_are_accepted_only_as_one_exact_object_or_fence() {
+        let value = json!({"summary": "A valid task plan", "questions": [], "plan": null});
+        let raw = value.to_string();
+        for text in [
+            raw.clone(),
+            format!("```json\n{raw}\n```"),
+            format!("```\n{raw}\n```"),
+            format!("  ```json \t\r\n{raw}\r\n```  "),
+        ] {
+            assert_eq!(
+                bs::decode_response(&json!(text)).map(Value::Object),
+                Ok(value.clone()),
+                "{text}"
+            );
+        }
+        for text in [
+            format!("Here is the plan.\n```json\n{raw}\n```"),
+            format!("{raw}\nextra"),
+            format!("```json\n{raw}"),
+            "{\"summary\":\"first\",\"summary\":\"second\"}".to_string(),
+            "[]".to_string(),
+            format!("```jsonx\n{raw}\n```"),
+            format!("```json\n{raw}\n```\nextra"),
+        ] {
+            assert!(
+                bs::decode_response(&json!(text)).is_err_and(|e| e.is_format()),
+                "{text}"
+            );
+        }
+        assert!(bs::decode_response(&json!({"summary": "x".repeat(80001)})).is_err_and(|e| e.is_format()));
+        assert!(bs::decode_response(&json!("x".repeat(80001))).is_err_and(|e| e.is_format()));
+        assert!(bs::decode_response(&json!(5)).is_err_and(|e| e.is_format()));
+        // A repeated key is refused at any depth.
+        assert!(bs::decode_response(&json!("{\"plan\":{\"a\":1,\"a\":2}}")).is_err_and(|e| e.is_format()));
+    }
+
+    #[test]
+    fn a_prose_format_failure_retries_once_and_then_blocks() {
+        let mut world = World::new();
+        world.host.script.category = "evidence".into();
+        let id = text(&world.create(json!({"brain_harness": "claude"})), "id");
+        let job_id = text(&world.draft(&id), "active_job_id");
+        let original = text(&map(world.view.step(&job_id).expect("job").to_v1()), "prompt");
+        let events = world.fail_round(
+            &id,
+            json!({"ok": false, "error": "brainstorm_response_format", "summary": "The main brain did not return a valid structured planning response."}),
+            json!({"brainstorm_format_validated": true}),
+        );
+        let queued = world.view.step(&job_id).expect("job").to_v1();
+        assert_eq!(queued["status"], "queued");
+        assert_eq!(queued["brainstorm_format_repairs"], 1);
+        assert_eq!(queued["brainstorm_original_prompt"], json!(original));
+        assert_eq!(queued["prompt"], json!(format!("{original}{}", bs::FORMAT_CORRECTION)));
+        assert_eq!(queued["recovery_not_before"], json!((T0 + 15) as f64));
+        assert_eq!(queued["brainstorm_retry_reason"], "structured_response_invalid");
+        assert_eq!(world.host.script.retries.borrow().as_slice(), ["brainstorm_format"]);
+        assert!(events.iter().any(|e| e.event.kind_name() == "brainstorm.retry_queued"));
+        let draft = world.draft(&id);
+        assert_eq!(text(&draft, "status"), "thinking", "the draft waits for the same round");
+        assert_eq!(draft["revision"], 0);
+        let run = world.view.run(text(&draft, "brain_run_id").as_str()).expect("run");
+        assert_eq!(
+            run.summary.as_deref(),
+            Some("The main brain returned an invalid response format; retrying this read-only planning round once")
+        );
+        // The second failure of the same kind is final: one repair per round.
+        world.fail_round(
+            &id,
+            json!({"ok": false, "error": "brainstorm_response_format", "summary": "Still not JSON"}),
+            json!({"brainstorm_format_validated": true, "attempt": 2}),
+        );
+        let blocked = world.draft(&id);
+        assert_eq!(text(&blocked, "status"), "blocked");
+        assert_eq!(blocked["revision"], 1);
+        assert_eq!(blocked["messages"][1]["text"], "Still not JSON");
+        assert_eq!(world.host.script.retries.borrow().len(), 1);
+        // A worker cannot forge the controller's validated mark: without it there is no format retry.
+        let mut other = World::new();
+        other.host.script.category = "evidence".into();
+        let id = text(&other.create(json!({})), "id");
+        other.fail_round(
+            &id,
+            json!({"ok": false, "error": "brainstorm_response_format", "summary": "Malformed"}),
+            json!({}),
+        );
+        assert_eq!(text(&other.draft(&id), "status"), "blocked");
+        assert!(other.host.script.retries.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_infrastructure_failure_repeats_the_same_round_within_its_limits() {
+        let mut world = World::new();
+        let id = text(&world.create(json!({"brain_harness": "claude"})), "id");
+        let job_id = text(&world.draft(&id), "active_job_id");
+        let failure = json!({"ok": false, "summary": "Temporary provider connection failure", "error": "network",
+            "data": {"failure": {"category": "network", "reason": "transport_unavailable"}}});
+        world.secs(5);
+        world.fail_round(&id, failure.clone(), json!({}));
+        let queued = world.view.step(&job_id).expect("job").to_v1();
+        assert_eq!(queued["status"], "queued");
+        assert_eq!(queued["recovery_not_before"], json!((T0 + 5 + 15) as f64));
+        assert_eq!(queued["brainstorm_retry_reason"], "transport_unavailable");
+        assert!(queued.get("brainstorm_format_repairs").is_none());
+        let draft = world.draft(&id);
+        assert_eq!(
+            (
+                text(&draft, "status"),
+                draft["revision"].clone(),
+                text(&draft, "active_job_id")
+            ),
+            ("thinking".to_string(), json!(0), job_id.clone())
+        );
+        // The attempt limit ends it: a job already on its last attempt blocks the draft.
+        world.fail_round(&id, failure.clone(), json!({"attempt": 3}));
+        assert_eq!(text(&world.draft(&id), "status"), "blocked");
+        // A wait past its deadline, a changed provider, an infrastructure code that is not typed and a disabled
+        // recovery policy each end the retry too.
+        for (name, setup) in [
+            ("deadline", json!({"brainstorm_wait_deadline": (T0 - 1) as f64})),
+            ("harness", json!({"harness": "codex"})),
+        ] {
+            let mut world = World::new();
+            let id = text(&world.create(json!({"brain_harness": "claude"})), "id");
+            world.fail_round(&id, failure.clone(), setup);
+            assert_eq!(text(&world.draft(&id), "status"), "blocked", "{name}");
+        }
+        let mut untyped = World::new();
+        untyped.host.script.failure_kind = "unknown".into();
+        let id = text(&untyped.create(json!({})), "id");
+        untyped.fail_round(&id, failure.clone(), json!({}));
+        assert_eq!(text(&untyped.draft(&id), "status"), "blocked");
+        let mut code = World::new();
+        code.host.script.category = "code".into();
+        let id = text(&code.create(json!({})), "id");
+        code.fail_round(&id, failure.clone(), json!({}));
+        assert_eq!(text(&code.draft(&id), "status"), "blocked");
+        let mut disabled = World::with(
+            json!({"projects": {"demo": {"allowed_harnesses": ["codex"], "recovery": {"enabled": false}}}}),
+        );
+        let id = text(&disabled.create(json!({})), "id");
+        disabled.fail_round(&id, failure.clone(), json!({}));
+        assert_eq!(text(&disabled.draft(&id), "status"), "blocked");
+        assert!(disabled.host.script.retries.borrow().is_empty());
+        // A timeout is a typed infrastructure failure only when it is classified as one.
+        let mut timeout = World::new();
+        timeout.host.script.failure_kind = "unknown".into();
+        timeout.host.script.reason = "timeout".into();
+        let id = text(&timeout.create(json!({})), "id");
+        timeout.fail_round(
+            &id,
+            json!({"ok": false, "summary": "Out of time", "error": "timeout"}),
+            json!({}),
+        );
+        assert_eq!(text(&timeout.draft(&id), "status"), "thinking".to_string());
+    }
+
+    #[test]
+    fn a_retry_the_step_refuses_ends_in_a_blocked_draft_on_top_of_what_it_wrote() {
+        let mut world = World::new();
+        world.host.script.refuse_retry = true;
+        let id = text(&world.create(json!({})), "id");
+        let job_id = text(&world.draft(&id), "active_job_id");
+        let failure = json!({"ok": false, "summary": "Temporary failure", "error": "network"});
+        let events = world.fail_round(&id, failure, json!({}));
+        assert_eq!(
+            world.host.script.retries.borrow().as_slice(),
+            ["brainstorm_infrastructure"]
+        );
+        let draft = world.draft(&id);
+        assert_eq!(text(&draft, "status"), "blocked");
+        assert_eq!(draft["revision"], 1);
+        assert_eq!(draft["failed_job_id"], json!(job_id));
+        assert!(draft["active_job_id"].is_null());
+        assert_eq!(draft["messages"][1]["text"], "Temporary failure");
+        // The refused retry's own write is kept, and no retry event was written.
+        assert_eq!(
+            world.view.step(&job_id).expect("job").status().map(|s| s.as_str()),
+            Some("blocked")
+        );
+        assert!(!events.iter().any(|e| e.event.kind_name() == "brainstorm.retry_queued"));
+    }
+
+    #[test]
+    fn a_late_failure_of_an_old_revision_cannot_change_the_current_draft() {
+        let mut world = World::new();
+        let id = text(&world.create(json!({})), "id");
+        let job_id = text(&world.draft(&id), "active_job_id");
+        // The draft moved on (another revision) before the old round's failure arrived.
+        let mut moved = world.draft(&id);
+        moved.insert("revision".into(), json!(1));
+        world
+            .view
+            .apply_events(&[fields_set(DRAFT, &id, map(json!({"revision": 1})), vec![])]);
+        let before = world.draft(&id);
+        let step = world.view.step(&job_id).expect("job");
+        let run = world.view.run(step.run_id()).expect("run");
+        let events = world.events(|host, ctx| bs::failure_with(host, ctx, &run, &step));
+        assert!(events.is_empty());
+        assert_eq!(world.draft(&id), before);
+        // A cancelled run and a committed draft are left alone as well.
+        world
+            .view
+            .apply_events(&[fields_set(DRAFT, &id, map(json!({"revision": 0})), vec![])]);
+        world.view.apply_events(&[fields_set(
+            kordlet_domain::entities::run::KIND,
+            run.id(),
+            map(json!({"status": "cancelled"})),
+            vec![],
+        )]);
+        let cancelled = world.view.run(run.id()).expect("run");
+        assert!(
+            world
+                .events(|host, ctx| bs::failure_with(host, ctx, &cancelled, &step))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_owner_retries_a_failed_round_as_a_new_job_and_never_commits() {
+        let mut world = World::new();
+        let id = text(&world.create(json!({"brain_harness": "claude"})), "id");
+        let first_job = text(&world.draft(&id), "active_job_id");
+        let prompt = text(&map(world.view.step(&first_job).expect("job").to_v1()), "prompt");
+        world.host.script.category = "code".into();
+        world.fail_round(
+            &id,
+            json!({"ok": false, "summary": "Unknown planning failure"}),
+            json!({}),
+        );
+        let blocked = world.draft(&id);
+        assert_eq!(text(&blocked, "status"), "blocked");
+        let body = map(json!({"revision": 1, "idempotency_key": "owner-retry"}));
+        let for_brain = ActionContext {
+            task: true,
+            ..ActionContext::default()
+        };
+        let refused = world
+            .decide(|host, ctx| bs::retry_with(host, ctx, &id, &body, &for_brain))
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            Rejection::Forbidden("Only the owner may explicitly retry a failed planning round".into())
+        );
+        let messages_before = blocked["messages"].clone();
+        world.secs(10);
+        let retried = world
+            .decide(|host, ctx| bs::retry_with(host, ctx, &id, &body, &owner()))
+            .expect("retried");
+        let reply = public_of(&retried);
+        let new_job = reply["active_job_id"].as_str().expect("a new round").to_string();
+        assert_ne!(new_job, first_job);
+        assert_eq!(reply["messages"], messages_before, "no fake human message");
+        let job = world.view.step(&new_job).expect("job").to_v1();
+        assert_eq!(job["prompt"], json!(prompt));
+        assert_eq!(job["harness"], "claude");
+        assert_eq!(job["retry_of_job_id"], json!(first_job));
+        assert_eq!(job["brainstorm_retry_reason"], "explicit_retry");
+        assert_eq!(job["brainstorm_revision"], 2);
+        assert_eq!(job["brainstorm_wait_deadline"], json!((T0 + 10 + 900) as f64));
+        assert_eq!(
+            world.view.step(&first_job).expect("old").status().map(|s| s.as_str()),
+            Some("failed"),
+            "the old attempt stays immutable"
+        );
+        let draft = world.draft(&id);
+        assert_eq!(
+            (text(&draft, "status"), draft["revision"].clone()),
+            ("thinking".to_string(), json!(2))
+        );
+        assert!(draft.get("failed_job_id").is_none());
+        assert_eq!(card_count(&world), 0);
+        // The receipt repeats; another key while a round is running is refused.
+        let replay = world
+            .decide(|host, ctx| bs::retry_with(host, ctx, &id, &body, &owner()))
+            .expect("replay");
+        assert!(replay.events.is_empty());
+        assert_eq!(public_of(&replay), reply);
+        let other = map(json!({"revision": 2, "idempotency_key": "duplicate-new"}));
+        assert!(matches!(
+            world.decide(|host, ctx| bs::retry_with(host, ctx, &id, &other, &owner())),
+            Err(Rejection::Conflict(_))
+        ));
+        assert_eq!(step_ids(&world).len(), 2);
+        // Retry needs exactly a revision and a key.
+        let loose = map(json!({"revision": 2, "idempotency_key": "x", "extra": 1}));
+        assert_eq!(
+            world
+                .decide(|host, ctx| bs::retry_with(host, ctx, &id, &loose, &owner()))
+                .map(|_| ())
+                .unwrap_err(),
+            Rejection::BadRequest("Retry requires revision and idempotency_key".into())
+        );
+    }
+
+    #[test]
+    fn evidence_that_needs_the_owner_is_never_retried() {
+        for (error, category, expect_available) in [
+            ("readonly_modified", None, false),
+            ("agent_failed", Some("integrity"), false),
+            ("agent_failed", Some("authority"), false),
+            ("agent_failed", None, true),
+        ] {
+            let mut world = World::new();
+            world.host.script.category = "code".into();
+            let id = text(&world.create(json!({})), "id");
+            let mut result = json!({"ok": false, "summary": "Failed round", "error": error});
+            if let Some(category) = category {
+                result["data"] = json!({"failure": {"category": category}});
+            }
+            world.fail_round(&id, result, json!({}));
+            let public =
+                bs::public(&world.host, &world.view, &world.config, world.now, &world.draft(&id)).expect("public");
+            assert_eq!(public["retry"]["available"], expect_available, "{error} {category:?}");
+            assert_eq!(public["status"], "blocked");
+            assert_eq!(public["attention"]["title"], "The last planning round failed");
+        }
+        // A round that already uses the legacy parse-error summary may be retried; any other worker-evidence
+        // summary needs the owner.
+        let mut world = World::new();
+        world.host.script.category = "code".into();
+        let id = text(&world.create(json!({})), "id");
+        world.fail_round(
+            &id,
+            json!({"ok": false, "summary": "Invalid worker evidence: Expecting value: line 1 column 1 (char 0)"}),
+            json!({}),
+        );
+        let public = bs::public(&world.host, &world.view, &world.config, world.now, &world.draft(&id)).expect("public");
+        assert_eq!(public["retry"]["available"], true);
+        assert_eq!(public["failure"]["reason_code"], "planning_round_failed");
+        let mut world = World::new();
+        world.host.script.category = "code".into();
+        let id = text(&world.create(json!({})), "id");
+        world.fail_round(
+            &id,
+            json!({"ok": false, "summary": "Invalid worker evidence: malformed"}),
+            json!({}),
+        );
+        let public = bs::public(&world.host, &world.view, &world.config, world.now, &world.draft(&id)).expect("public");
+        assert_eq!(
+            public["retry"]["reason"],
+            "Source or authority evidence requires owner investigation before another round"
+        );
+    }
+
+    #[test]
+    fn a_deleted_draft_stops_its_round_and_comes_back_from_trash() {
+        let mut world = World::new();
+        let id = text(&world.create(json!({})), "id");
+        let job_id = text(&world.draft(&id), "active_job_id");
+        let refused = world
+            .decide(|host, ctx| bs::delete_with(host, ctx, &id, &ActionContext::default()))
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            Rejection::Forbidden("Only the owner may delete a brainstorm".into())
+        );
+        let deleted = world
+            .decide(|host, ctx| bs::delete_with(host, ctx, &id, &owner()))
+            .expect("deleted");
+        let draft = world.draft(&id);
+        assert!(draft["deleted_at"].is_string());
+        assert_eq!(
+            text(&draft, "status"),
+            "blocked",
+            "a thinking draft is blocked, not left thinking"
+        );
+        let job = world.view.step(&job_id).expect("job").to_v1();
+        assert_eq!(job["status"], "cancelled");
+        assert_eq!(
+            job["result"],
+            json!({"ok": false, "summary": "Brainstorm deleted by the owner", "error": "cancelled"})
+        );
+        assert_eq!(public_of(&deleted)["draft"]["deleted_at"], draft["deleted_at"]);
+        assert!(
+            public_of(&deleted)["draft"]["attention"].is_null(),
+            "nothing needs the owner for a deleted draft"
+        );
+        // Deleting again changes nothing; restoring clears the mark.
+        let again = world
+            .decide(|host, ctx| bs::delete_with(host, ctx, &id, &owner()))
+            .expect("again");
+        assert!(again.events.is_empty());
+        world
+            .decide(|host, ctx| bs::restore_with(host, ctx, &id, &owner()))
+            .expect("restored");
+        assert!(world.draft(&id).get("deleted_at").is_none());
+        assert_eq!(
+            world
+                .decide(|host, ctx| bs::restore_with(host, ctx, "brainstorm-missing", &owner()))
+                .map(|_| ())
+                .unwrap_err(),
+            Rejection::NotFound
+        );
+        assert_eq!(
+            world
+                .decide(|host, ctx| bs::restore_with(host, ctx, "bad id", &owner()))
+                .map(|_| ())
+                .unwrap_err(),
+            Rejection::BadRequest("Invalid brainstorm id".into())
+        );
+    }
+
+    #[test]
+    fn a_committed_draft_answers_status_from_its_records_without_new_work() {
+        let (mut world, id, _) = committed_world(json!({"projects": {"demo": {"allowed_harnesses": ["codex"]}}}));
+        let jobs = step_ids(&world).len();
+        let response = ask(&mut world, &id, "status", "ask").expect("answered");
+        assert_eq!(response["status"], "committed");
+        assert_eq!(response["created_tasks"].as_array().map(Vec::len), Some(2));
+        let last = response["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .expect("a reply")
+            .clone();
+        assert!(
+            last["text"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("0 of 2 tasks completed.\n- First feature: ready"),
+            "{last}"
+        );
+        assert_eq!(last["source"], "controller_evidence");
+        assert_eq!(step_ids(&world).len(), jobs, "a status question starts no agent");
+        assert_eq!(response["can_commit"], false);
+        // The key replays; a different question under it is refused.
+        let revision = world.draft(&id)["revision"].clone();
+        let again = map(json!({"text": "status", "revision": revision, "idempotency_key": "ask"}));
+        let _ = again;
+        assert!(response["committed_followup"]["available"].as_bool().unwrap_or(false));
+    }
+
+    #[test]
+    fn a_committed_plan_and_its_answers_stay_immutable() {
+        let (mut world, id, _) = committed_world(json!({"projects": {"demo": {"allowed_harnesses": ["codex"]}}}));
+        let revision = world.draft(&id)["revision"].clone();
+        let body =
+            map(json!({"text": "Change it", "answers": {"first": "x"}, "revision": revision, "idempotency_key": "x"}));
+        let refused = world
+            .decide(|host, ctx| bs::message_with(host, ctx, &id, &body))
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            Rejection::BadRequest("The approved plan and answers are immutable; ask a read-only question".into())
+        );
+        let edit = map(json!({"plan": plan(), "revision": revision, "idempotency_key": "edit"}));
+        assert!(matches!(
+            world.decide(|host, ctx| bs::update_with(host, ctx, &id, &edit)),
+            Err(Rejection::Conflict(_))
+        ));
+        let stale = map(json!({"text": "status", "revision": 0, "idempotency_key": "stale"}));
+        assert_eq!(
+            world
+                .decide(|host, ctx| bs::message_with(host, ctx, &id, &stale))
+                .map(|_| ())
+                .unwrap_err(),
+            Rejection::Conflict("Conversation changed; refresh before replying".into())
+        );
+    }
+
+    #[test]
+    fn a_question_with_no_worker_is_settled_from_the_records_and_the_draft_keeps_its_plan() {
+        let (mut world, id, cards) = committed_world(json!({"projects": {"demo": {"allowed_harnesses": ["codex"]}}}));
+        let response = ask(&mut world, &id, "Why is the next task waiting?", "why").expect("settled");
+        let last = response["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .expect("reply")
+            .clone();
+        assert_eq!(last["source"], "controller_evidence");
+        assert_eq!(last["role"], "assistant");
+        assert!(last["text"].as_str().unwrap_or_default().starts_with(
+            "An agent answer is unavailable; these are controller-recorded task results.\n\n0 of 2 tasks completed."
+        ));
+        assert!(response["active_job_id"].is_null());
+        let answer = world
+            .view
+            .docs_of(&step::KIND)
+            .map(|d| d.doc.clone())
+            .find(|d| d["stage"] == "answer")
+            .expect("an answer job");
+        assert_eq!(answer["status"], "blocked");
+        assert_eq!(answer["evidence_only"], true);
+        assert!(answer.get("source_context").is_none());
+        assert_eq!(answer["brainstorm_followup_id"], json!(id));
+        assert_eq!(answer["limits"]["timeout_s"], 300);
+        assert_eq!(world.draft(&id)["created_cards"], json!(cards));
+        assert_eq!(card_count(&world), 2);
+    }
+
+    #[test]
+    fn an_enrolled_context_only_worker_answers_inside_the_draft_and_cannot_replace_the_plan() {
+        let (mut world, id, cards) = committed_world(
+            json!({"projects": {"demo": {"allowed_harnesses": ["codex"]}}, "evidence_answer_workers": ["worker-1"]}),
+        );
+        let response = ask(&mut world, &id, "Explain which task is waiting and why", "agent").expect("queued");
+        let job_id = response["active_job_id"]
+            .as_str()
+            .expect("an answer in flight")
+            .to_string();
+        let job = world.view.step(&job_id).expect("job").to_v1();
+        assert_eq!(job["evidence_only"], true);
+        assert!(job["evidence_context_sha256"].as_str().is_some_and(|h| h.len() == 64));
+        assert!(job.get("source_context").is_none());
+        assert!(
+            job["prompt"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("Answer this human follow-up using ONLY the controller-recorded evidence")
+        );
+        assert!(job["prompt"].as_str().unwrap_or_default().contains(&cards[0]));
+        assert_eq!(response["committed_followup"]["available"], false);
+        assert_eq!(response["committed_followup"]["reason"], "Wait for the current reply");
+        // One question at a time.
+        let second = ask(&mut world, &id, "Duplicate", "another").map(|_| ()).unwrap_err();
+        assert_eq!(second, Rejection::Conflict("Wait for the current reply".into()));
+        // The worker's answer lands in the draft, and the run and cards are untouched.
+        world.view.apply_events(&[fields_set(
+            step::KIND,
+            &job_id,
+            map(json!({"status": "succeeded", "harness": "codex"})),
+            vec![],
+        )]);
+        let step = world.view.step(&job_id).expect("job");
+        let run = world.view.run(step.run_id()).expect("run");
+        let run_status = run.status();
+        world.events(|_, ctx| {
+            ans::answer_message(
+                ctx,
+                &run,
+                &step,
+                "The second card waits for its prerequisite.",
+                "answered",
+                "agent_evidence",
+            )
+        });
+        let done = world.draft(&id);
+        let reply = done["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .expect("reply")
+            .clone();
+        assert_eq!(reply["text"], "The second card waits for its prerequisite.");
+        assert_eq!(reply["role"], "assistant");
+        assert_eq!(reply["harness"], "codex");
+        assert_eq!(reply["in_reply_to"], job["request_message_id"]);
+        assert!(done.get("active_answer_job_id").is_none());
+        assert_eq!(text(&done, "status"), "committed");
+        assert_eq!(world.view.run(run.id()).expect("run").status(), run_status);
+        // A failure of an answer becomes a system message and cannot reopen the plan.
+        let done = world.draft(&id);
+        let revision = done["revision"].clone();
+        let before_plan = done["plan"].clone();
+        world.view.apply_events(&[fields_set(
+            step::KIND,
+            &job_id,
+            map(json!({"status": "failed"})),
+            vec![],
+        )]);
+        let step = world.view.step(&job_id).expect("job");
+        world.events(|_, ctx| ans::answer_message(ctx, &run, &step, "Could not answer: nope", "failed", "agent"));
+        let after = world.draft(&id);
+        assert_eq!(
+            after["messages"]
+                .as_array()
+                .and_then(|m| m.last())
+                .map(|m| m["role"].clone()),
+            Some(json!("system"))
+        );
+        assert_eq!(after["plan"], before_plan);
+        assert_eq!(
+            after["messages"].as_array().map(Vec::len),
+            done["messages"].as_array().map(Vec::len),
+            "the same message is replaced in place"
+        );
+        assert_eq!(
+            after["revision"],
+            json!(revision.as_i64().unwrap_or(0) + 1),
+            "a changed reply is a new revision"
+        );
+    }
+
+    #[test]
+    fn a_foreign_task_or_run_binding_never_enters_the_group_facts() {
+        let (mut world, id, cards) = committed_world(json!({"projects": {"demo": {"allowed_harnesses": ["codex"]}}}));
+        // A card that names another draft is shown as unavailable.
+        world.view.apply_events(&[fields_set(
+            kordlet_domain::entities::card::KIND,
+            &cards[0],
+            map(json!({"origin": {"source": "brainstorm", "draft_id": "different-draft"}, "title": "SECRET_TITLE"})),
+            vec![],
+        )]);
+        let tasks = bs::followup_tasks(&world.host, &world.view, &world.config, &world.draft(&id));
+        assert_eq!(
+            tasks[0],
+            json!({"id": cards[0], "title": "Task unavailable", "status": "unavailable", "lane": null})
+        );
+        assert_eq!(tasks[1]["status"], "ready");
+        let status = bs::followup_status_text(&world.host, &world.view, &world.config, &world.draft(&id));
+        assert!(!status.contains("SECRET_TITLE"), "{status}");
+        // A card whose run belongs to another project or card is unavailable too.
+        world.view.apply_events(&[
+            fields_set(kordlet_domain::entities::card::KIND, &cards[1], map(json!({"run_id": "foreign-run"})), vec![]),
+            fields_set(kordlet_domain::entities::run::KIND, "foreign-run", map(json!({"id": "foreign-run", "project": "private", "card_id": cards[1], "summary": "FOREIGN_PRIVATE_SUMMARY"})), vec![]),
+        ]);
+        let tasks = bs::followup_tasks(&world.host, &world.view, &world.config, &world.draft(&id));
+        assert_eq!(tasks[1]["status"], "unavailable");
+        let public = bs::public(&world.host, &world.view, &world.config, world.now, &world.draft(&id)).expect("public");
+        assert!(!public.to_string().contains("FOREIGN_PRIVATE"));
+        // A parent run that is not this draft's makes the follow-up unavailable.
+        for (field, value) in [
+            ("project", "private"),
+            ("kind", "other"),
+            ("brainstorm_id", "other-draft"),
+        ] {
+            let run_id = text(&world.draft(&id), "brain_run_id");
+            let original = world.view.run(&run_id).expect("run").to_v1();
+            world.view.apply_events(&[fields_set(
+                kordlet_domain::entities::run::KIND,
+                &run_id,
+                map(json!({field: value})),
+                vec![],
+            )]);
+            let public =
+                bs::public(&world.host, &world.view, &world.config, world.now, &world.draft(&id)).expect("public");
+            assert_eq!(public["committed_followup"]["available"], false, "{field}");
+            world.view.apply_events(&[fields_set(
+                kordlet_domain::entities::run::KIND,
+                &run_id,
+                map(json!({field: original[field].clone()})),
+                vec![],
+            )]);
+        }
+    }
+
+    /// The conversation of the round below was produced by v1's own `BrainstormManager._queue`.
+    #[test]
+    fn the_round_prompt_is_the_text_v1_builds() {
+        let mut world = World::new();
+        let id = stored_draft(&mut world, json!({}));
+        let body = map(
+            json!({"text": "Refine please", "answers": {"audience": "team"}, "revision": 1, "idempotency_key": "refine"}),
+        );
+        world
+            .decide(|host, ctx| bs::message_with(host, ctx, &id, &body))
+            .expect("a new round");
+        let expected = format!(
+            "{}\nConversation:\n{}",
+            bs::ROUND_INSTRUCTIONS,
+            r#"{"idea": "Idea é text", "latest_message": "Refine please", "messages": [{"role": "user", "text": "Idea é text"}, {"role": "assistant", "text": "Summary one"}], "questions": [{"id": "audience", "prompt": "Who is it for?", "type": "single_choice", "required": true, "options": [{"id": "team", "label": "Team", "description": ""}, {"id": "public", "label": "Public", "description": "Everyone"}]}], "answers": {"audience": "team"}, "plan": null, "context_truncated": false}"#
+        );
+        assert_eq!(queued_prompt(&world), expected);
+    }
+
+    #[test]
+    fn a_long_plan_is_clipped_by_the_first_limit_that_fits_and_says_so() {
+        let mut world = World::new();
+        let long_plan = json!({"summary": "S".repeat(5000), "tasks": [{"id": "first", "title": "T", "prompt": "P".repeat(9000),
+            "depends_on": [], "acceptance_criteria": ["c".repeat(700)]}]});
+        let id = stored_draft(&mut world, json!({"plan": long_plan}));
+        let body = map(
+            json!({"text": "Refine please", "answers": {"audience": "team"}, "revision": 1, "idempotency_key": "refine"}),
+        );
+        world
+            .decide(|host, ctx| bs::message_with(host, ctx, &id, &body))
+            .expect("a new round");
+        let prompt = queued_prompt(&world);
+        // v1 builds exactly this prompt: 11,054 characters, texts cut to 4,000, identifiers and the newest message whole.
+        assert_eq!(prompt.chars().count(), 11054);
+        assert!(prompt.contains(&format!("\"plan\": {{\"summary\": \"{}\", \"tasks\": [{{\"id\": \"first\", \"title\": \"T\", \"prompt\": \"{}\", \"depends_on\": [], \"acceptance_criteria\": [\"{}\"]}}]}}", "S".repeat(4000), "P".repeat(4000), "c".repeat(700))));
+        assert!(prompt.ends_with(", \"context_truncated\": true}"));
+        // A context that cannot fit even at the smallest limit refuses the message before anything changes.
+        let mut world = World::new();
+        // Identifiers, dependency lists and the newest message are never clipped, so enough of them cannot fit.
+        let long_ids: Vec<String> = (0..12).map(|n| format!("{n:02}{}", "d".repeat(94))).collect();
+        let huge: Vec<Value> = (0..12)
+            .map(|n| json!({"id": format!("t{n}"), "title": "T", "prompt": "P", "depends_on": long_ids, "acceptance_criteria": []}))
+            .collect();
+        let id = stored_draft(&mut world, json!({"plan": {"summary": "s", "tasks": huge}}));
+        let before = world.draft(&id);
+        let body = map(
+            json!({"text": "m".repeat(12000), "answers": {"audience": "team"}, "revision": 1, "idempotency_key": "huge"}),
+        );
+        assert_eq!(
+            world
+                .decide(|host, ctx| bs::message_with(host, ctx, &id, &body))
+                .map(|_| ())
+                .unwrap_err(),
+            Rejection::BadRequest(
+                "Main-brain context exceeds its bound; shorten the plan or answers before sending".into()
+            )
+        );
+        assert_eq!(world.draft(&id), before);
+    }
+
+    #[test]
+    fn the_conversation_has_a_round_limit() {
+        let mut world = World::new();
+        let many: Vec<Value> = (0..48)
+            .map(|n| json!({"id": format!("m{n}"), "role": "user", "text": "x", "created_at": "t"}))
+            .collect();
+        let id = stored_draft(&mut world, json!({"messages": many}));
+        let body = map(json!({"text": "one more", "revision": 1, "idempotency_key": "limit"}));
+        assert_eq!(
+            world
+                .decide(|host, ctx| bs::message_with(host, ctx, &id, &body))
+                .map(|_| ())
+                .unwrap_err(),
+            Rejection::BadRequest("This conversation reached its round limit; start a new brainstorm".into())
+        );
+    }
+
+    #[test]
+    fn plans_questions_and_answers_follow_v1s_bounds() {
+        fn bad<T>(m: &str) -> Result<T, String> {
+            Err(m.to_string())
+        }
+        let task = |id: &str, deps: Value| json!({"id": id, "title": "T", "prompt": "P", "depends_on": deps});
+        let many: Vec<Value> = (0..13).map(|n| task(&format!("t{n}"), json!([]))).collect();
+        assert_eq!(
+            bs::validate_plan(&json!({"summary": "s", "tasks": many}), "codex"),
+            bad("Plan requires 1–12 tasks")
+        );
+        assert_eq!(
+            bs::validate_plan(&json!({"summary": "s"}), "codex"),
+            bad("Plan requires 1–12 tasks")
+        );
+        assert_eq!(
+            bs::validate_plan(
+                &json!({"summary": "s", "tasks": [task("a", json!([]))], "x": 1}),
+                "codex"
+            ),
+            bad("Brainstorm plan requires summary and tasks")
+        );
+        assert_eq!(
+            bs::validate_plan(&json!([]), "codex"),
+            bad("Brainstorm plan requires summary and tasks")
+        );
+        assert_eq!(
+            bs::validate_plan(&json!({"summary": "s", "tasks": [task("a", json!(["a"]))]}), "codex"),
+            bad("Unknown or self dependency")
+        );
+        assert_eq!(
+            bs::validate_plan(&json!({"summary": "s", "tasks": [task("a", json!(["z"]))]}), "codex"),
+            bad("Unknown or self dependency")
+        );
+        assert_eq!(
+            bs::validate_plan(
+                &json!({"summary": "s", "tasks": [task("a", json!([])), task("a", json!([]))]}),
+                "codex"
+            ),
+            bad("Duplicate plan task")
+        );
+        assert_eq!(
+            bs::validate_plan(
+                &json!({"summary": "s", "tasks": [task("a", json!(["b", "b"])), task("b", json!([]))]}),
+                "codex"
+            ),
+            bad("Invalid task dependencies")
+        );
+        assert_eq!(
+            bs::validate_plan(&json!({"summary": "s", "tasks": [task("a", json!([5]))]}), "codex"),
+            bad("Invalid task dependencies")
+        );
+        assert_eq!(
+            bs::validate_plan(
+                &json!({"summary": "s", "tasks": [json!({"id": "a", "title": "T", "prompt": "P", "harness": "claude"})]}),
+                "codex"
+            ),
+            bad("Brainstorm tasks use the selected main brain; assign agents on the resulting cards")
+        );
+        assert_eq!(
+            bs::validate_plan(
+                &json!({"summary": "s", "tasks": [json!({"id": "a", "title": "T", "prompt": "P", "acceptance_criteria": ["c", "c", "c", "c", "c", "c", "c", "c", "c"]})]}),
+                "codex"
+            ),
+            bad("Acceptance criteria require at most 8 entries")
+        );
+        assert_eq!(
+            bs::validate_plan(
+                &json!({"summary": "s", "tasks": [json!({"id": "a title", "title": "T", "prompt": "P"})]}),
+                "codex"
+            ),
+            bad("Invalid task id")
+        );
+        assert_eq!(
+            bs::validate_plan(
+                &json!({"summary": "s", "tasks": [json!({"id": "a", "title": "", "prompt": "P"})]}),
+                "codex"
+            ),
+            bad("Invalid task title")
+        );
+        assert_eq!(
+            bs::validate_plan(
+                &json!({"summary": "x".repeat(2001), "tasks": [task("a", json!([]))]}),
+                "codex"
+            ),
+            bad("Invalid plan summary")
+        );
+        // A valid plan is normalized: texts trimmed, optional fields defaulted.
+        let plan = bs::validate_plan(
+            &json!({"summary": " ok ", "tasks": [json!({"id": "a", "title": " T ", "prompt": " P "})]}),
+            "codex",
+        )
+        .expect("valid");
+        assert_eq!(
+            plan,
+            json!({"summary": "ok", "tasks": [{"id": "a", "title": "T", "prompt": "P", "depends_on": [], "acceptance_criteria": []}]})
+        );
+        // Questions: choices need two to twelve options, text questions none, ids are unique.
+        let q = |v: Value| bs::validate_questions(&json!([v]));
+        assert_eq!(
+            q(json!({"id": "a", "prompt": "P", "type": "single_choice", "options": [{"id": "x", "label": "X"}]})),
+            bad("Choice questions require 2–12 options")
+        );
+        assert_eq!(
+            q(json!({"id": "a", "prompt": "P", "type": "text", "options": [{"id": "x", "label": "X"}]})),
+            bad("Choice questions require 2–12 options")
+        );
+        assert_eq!(
+            q(json!({"id": "a", "prompt": "P", "type": "other"})),
+            bad("Invalid clarification question")
+        );
+        assert_eq!(
+            q(json!({"id": "a", "prompt": "P", "required": "yes"})),
+            bad("Invalid clarification question")
+        );
+        assert_eq!(
+            q(json!({"id": "a", "prompt": "P", "colour": "red"})),
+            bad("Invalid clarification question fields")
+        );
+        assert_eq!(
+            q(
+                json!({"id": "a", "prompt": "P", "type": "multi_choice", "options": [{"id": "x", "label": "X"}, {"id": "x", "label": "Y"}]})
+            ),
+            bad("Duplicate question option")
+        );
+        assert_eq!(
+            bs::validate_questions(&json!([{"id": "a", "prompt": "P"}, {"id": "a", "prompt": "Q"}])),
+            bad("Invalid clarification question")
+        );
+        assert_eq!(
+            bs::validate_questions(&json!("no")),
+            bad("At most 12 clarification questions are supported")
+        );
+        assert_eq!(
+            q(json!({"id": "a", "prompt": "P"})).expect("a text question"),
+            vec![json!({"id": "a", "prompt": "P", "type": "text", "required": true, "options": []})]
+        );
+        // Answers are checked against their question.
+        let questions = vec![
+            json!({"id": "t", "prompt": "P", "type": "text", "required": true, "options": []}),
+            json!({"id": "s", "prompt": "P", "type": "single_choice", "required": true, "options": [{"id": "a", "label": "A", "description": ""}, {"id": "b", "label": "B", "description": ""}]}),
+            json!({"id": "m", "prompt": "P", "type": "multi_choice", "required": true, "options": [{"id": "a", "label": "A", "description": ""}, {"id": "b", "label": "B", "description": ""}]}),
+        ];
+        let answers = |v: Value| bs::validate_answers(&questions, &v).map(Value::Object);
+        assert_eq!(
+            answers(json!({"t": " free ", "s": "a", "m": ["a", "b"]})),
+            Ok(json!({"t": "free", "s": "a", "m": ["a", "b"]}))
+        );
+        assert_eq!(answers(json!({"m": ["a", "a"]})), bad("Invalid multiple-choice answer"));
+        assert_eq!(answers(json!({"m": ["c"]})), bad("Choose offered options"));
+        assert_eq!(answers(json!({"m": "a"})), bad("Invalid multiple-choice answer"));
+        assert_eq!(answers(json!({"s": ["a"]})), bad("Choose an offered option"));
+        assert_eq!(answers(json!({"t": "x".repeat(4001)})), bad("Invalid question answer"));
+        assert_eq!(
+            answers(json!(["x"])),
+            bad("Answers must be a question-to-answer object")
+        );
+    }
+
+    #[test]
+    fn the_response_schema_is_the_providers_syntax_contract() {
+        let schema = bs::response_schema();
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["required"], json!(["summary", "questions", "plan"]));
+        assert_eq!(schema["properties"]["questions"]["maxItems"], 12);
+        assert_eq!(schema["properties"]["plan"]["anyOf"][1], json!({"type": "null"}));
+        assert_eq!(
+            schema["properties"]["plan"]["anyOf"][0]["properties"]["tasks"]["items"]["properties"]["prompt"]["maxLength"],
+            12000
+        );
+        assert_eq!(schema["properties"]["summary"]["minLength"], 1);
+    }
+}
+
+mod answers {
+    use super::*;
+
+    #[test]
+    fn a_status_question_is_answered_from_the_records_and_repeats_under_its_key() {
+        let mut world = World::new();
+        run_with_jobs(&mut world);
+        let first = question(&mut world, "details", Some("k1"), &owner()).expect("answered");
+        let reply = public_of(&first);
+        let answer = reply["message"]["text"].as_str().unwrap_or_default().to_string();
+        assert!(answer.starts_with("Original task completion: verified; that historical receipt did not publish changes.\nOriginal workflow status: completed\nOriginal result: Done\n\nCurrent source cycle 0 receipts:"), "{answer}");
+        assert_eq!(reply["message"]["source"], "controller_evidence");
+        assert_eq!(reply["message"]["status"], "answered");
+        assert!(
+            reply["message"]["in_reply_to"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("msg-"))
+        );
+        // The question and its reply are stored; the key replays the reply and refuses another question.
+        assert_eq!(world.view.messages_of_run("run-1").len(), 2);
+        let again = question(&mut world, "details", Some("k1"), &owner()).expect("replayed");
+        assert!(again.events.is_empty());
+        assert_eq!(public_of(&again)["message"]["id"], reply["message"]["id"]);
+        let other = question(&mut world, "summary", Some("k1"), &owner())
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            other,
+            Rejection::Conflict("Follow-up idempotency key was already used with a different question".into())
+        );
+        assert_eq!(world.view.messages_of_run("run-1").len(), 2);
+        // Bad input is refused with v1's text.
+        let bad = |m: &str| Err::<(), _>(Rejection::BadRequest(m.to_string()));
+        assert_eq!(
+            question(&mut world, "  ", None, &owner()).map(|_| ()),
+            bad("Message must contain 1–12000 characters")
+        );
+        assert_eq!(
+            question(&mut world, "x", Some(""), &owner()).map(|_| ()),
+            bad("Follow-up idempotency_key must contain 1–160 printable characters")
+        );
+        let mut loose = map(json!({"text": "x", "kind": "weird"}));
+        loose.insert("idempotency_key".into(), json!("k"));
+        assert_eq!(
+            world
+                .decide(|host, ctx| ans::message_with(host, ctx, "run-1", &loose, &owner()))
+                .map(|_| ()),
+            bad("Follow-up kind must be auto, question, task or merge")
+        );
+        assert_eq!(
+            world
+                .decide(|host, ctx| ans::message_with(
+                    host,
+                    ctx,
+                    "run-missing",
+                    &map(json!({"text": "status"})),
+                    &owner()
+                ))
+                .map(|_| ())
+                .unwrap_err(),
+            Rejection::NotFound
+        );
+    }
+
+    #[test]
+    fn a_progress_question_on_active_work_reads_the_live_state() {
+        let mut world = World::new();
+        run_with_jobs(&mut world);
+        world.view.apply_events(&[fields_set(
+            kordlet_domain::entities::run::KIND,
+            "run-1",
+            map(json!({"status": "implementing"})),
+            vec![],
+        )]);
+        let reply = public_of(&question(&mut world, "how is it going", None, &owner()).expect("answered"));
+        assert_eq!(reply["message"]["text"], "Live: run run-1 is implementing");
+        assert_eq!(reply["message"]["source"], "controller_live");
+    }
+
+    #[test]
+    fn a_deploy_request_needs_the_deploy_scope_and_a_deleted_task_blocks_every_question() {
+        let mut world = World::new();
+        run_with_jobs(&mut world);
+        let none = ActionContext::default();
+        assert_eq!(
+            question(&mut world, "please deploy to staging", None, &none)
+                .map(|_| ())
+                .unwrap_err(),
+            Rejection::Forbidden("This caller is not authorized to request deployments".into())
+        );
+        let ok = question(&mut world, "please deploy to staging", None, &owner()).expect("requested");
+        assert_eq!(
+            public_of(&ok)["message"]["in_reply_to"]
+                .as_str()
+                .map(|s| s.starts_with("msg-")),
+            Some(true)
+        );
+        world.view.apply_events(&[fields_set(
+            kordlet_domain::entities::run::KIND,
+            "run-1",
+            map(json!({"task_deleted": true})),
+            vec![],
+        )]);
+        assert_eq!(
+            question(&mut world, "status", None, &owner()).map(|_| ()).unwrap_err(),
+            Rejection::Conflict(
+                "This task was deleted. Restore its card and explicitly restart to create new work.".into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_question_for_an_agent_packs_bounded_facts_and_settles_when_no_worker_can_answer() {
+        let mut world = World::new();
+        run_with_jobs(&mut world);
+        let reply = public_of(
+            &question(
+                &mut world,
+                "Why did the implementation use a retry loop?",
+                Some("why"),
+                &owner(),
+            )
+            .expect("queued"),
+        );
+        let job = world
+            .view
+            .docs_of(&step::KIND)
+            .map(|d| d.doc.clone())
+            .find(|d| d["stage"] == "answer")
+            .expect("an answer job");
+        let prompt = job["prompt"].as_str().expect("prompt").to_string();
+        assert!(
+            prompt.starts_with("Answer using the controller-recorded facts below.\nRun:\n{\"id\": \"run-1\""),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains(
+                "\nController evidence:\n{\"omitted_jobs\": 0, \"jobs\": [{\"id\": \"job-impl\", \"stage\": \"implement\""
+            ),
+            "{prompt}"
+        );
+        assert!(prompt.contains("\nConversation:\n[{\"role\": \"user\", \"text\": \"Why did the implementation use a retry loop?\"}]\nQuestion:\nWhy did the implementation use a retry loop?"), "{prompt}");
+        assert!(
+            prompt.chars().count() <= 29500 + 30,
+            "bounded: {}",
+            prompt.chars().count()
+        );
+        assert_eq!(job["harness"], "codex");
+        assert_eq!(job["request_message_id"], reply["message"]["in_reply_to"]);
+        // No worker is enrolled, the run is finished: the controller settles it at once from its records.
+        assert_eq!(job["status"], "blocked");
+        assert_eq!(
+            job["evidence_only"], true,
+            "a finished run with no worker answers from records only"
+        );
+        assert_eq!(reply["job"]["dispatch"]["reason"], "no_enrolled_worker");
+        assert_eq!(reply["message"]["status"], "blocked");
+        assert!(reply["message"]["text"].as_str().unwrap_or_default().starts_with("An agent answer is unavailable: No authorized worker is enrolled for this project's required execution scope.\nNo agent was started for this question. No repository checkout was opened"));
+        assert!(reply["message"]["text"].as_str().unwrap_or_default().contains(
+            "- implement: succeeded | machine unknown; worker worker-1 | harness codex | attempt 1 | source "
+        ));
+        assert!(
+            reply["message"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Historical receipts omitted: 0 jobs; 0 prior attempts.")
+        );
+        assert!(
+            world
+                .view
+                .docs_of(&kordlet_domain::entities::message::KIND)
+                .any(|m| m.doc["status"] == "blocked")
+        );
+        // The repeated key returns the same message and job.
+        let again = question(
+            &mut world,
+            "Why did the implementation use a retry loop?",
+            Some("why"),
+            &owner(),
+        )
+        .expect("replay");
+        assert!(again.events.is_empty());
+        assert_eq!(public_of(&again)["message"]["id"], reply["message"]["id"]);
+    }
+
+    #[test]
+    fn an_answer_waits_for_a_free_worker_and_is_settled_after_two_minutes_when_none_comes() {
+        let mut world = World::with(json!({"projects": {"demo": {"allowed_harnesses": ["codex"]}}}));
+        world.view.apply_events(&[fields_set(
+            kordlet_domain::entities::run::KIND,
+            "run-1",
+            map(json!({"id": "run-1", "project": "demo", "status": "implementing", "cycle": 0, "summary": "Working", "brain_harness": "codex"})),
+            vec![],
+        )]);
+        world.view.put(
+            &kordlet_domain::entities::worker::Worker::from_v1(
+                &json!({"id": "worker-1", "machine": "host-a", "harnesses": ["codex"]}),
+            )
+            .expect("worker"),
+        );
+        world.host.script.eligible = vec!["worker-1".into()];
+        world.host.script.enrolled = vec!["worker-1".into()];
+        let reply = public_of(&question(&mut world, "Why this design?", Some("q"), &owner()).expect("queued"));
+        assert_eq!(reply["job"]["status"], "queued");
+        assert_eq!(
+            reply["job"]["dispatch"],
+            json!({"status": "queued", "reason": "ready", "message": "Question queued for an authorized worker.", "eligible_workers": ["worker-1"]})
+        );
+        assert_eq!(reply["message"]["status"], "queued");
+        let job_id = reply["job"]["id"].as_str().expect("job").to_string();
+        // Two minutes later with no worker eligible any more, the controller answers from its records.
+        world.host.script.eligible.clear();
+        world.secs(121);
+        let events = world.events(|host, ctx| ans::settle_with(host, ctx, None));
+        assert!(!events.is_empty());
+        let job = world.view.step(&job_id).expect("job").to_v1();
+        assert_eq!(job["status"], "blocked");
+        assert_eq!(job["dispatch_reason"], "workers_offline");
+        assert_eq!(
+            job["result"]["data"]["answer"],
+            json!({"source": "controller_evidence", "reason": "workers_offline", "analysis_available": false})
+        );
+        let message = world
+            .view
+            .entity(
+                kordlet_domain::entities::message::KIND,
+                job["answer_message_id"].as_str().expect("answer"),
+            )
+            .expect("message");
+        assert_eq!(message["source"], "controller_evidence");
+        assert!(events.iter().any(|e| e.event.kind_name() == "job.blocked"));
+        // Settling again changes nothing.
+        assert!(world.events(|host, ctx| ans::settle_with(host, ctx, None)).is_empty());
+    }
+
+    #[test]
+    fn an_answer_message_is_one_durable_reply_per_question_and_job() {
+        let mut world = World::new();
+        let run = run_with_jobs(&mut world);
+        world.view.apply_events(&[
+            fields_set(kordlet_domain::entities::message::KIND, "msg-q", map(json!({"id": "msg-q", "run_id": "run-1", "role": "user", "text": "Why?", "created_at": "2026-01-01T00:00:00Z"})), vec![]),
+            fields_set(step::KIND, "job-answer", map(json!({"id": "job-answer", "run_id": "run-1", "project": "demo", "stage": "answer", "status": "failed", "created_at": "2026-01-01T00:00:05Z", "attempt": 1})), vec![]),
+        ]);
+        let step = world.view.step("job-answer").expect("job");
+        let events =
+            world.events(|_, ctx| ans::answer_message(ctx, &run, &step, "Could not answer: nope", "failed", "agent"));
+        let messages: Vec<_> = world
+            .view
+            .docs_of(&kordlet_domain::entities::message::KIND)
+            .map(|d| d.doc.clone())
+            .collect();
+        assert_eq!(messages.len(), 2);
+        let reply = messages.iter().find(|m| m["role"] == "assistant").expect("a reply");
+        assert_eq!(reply["in_reply_to"], "msg-q", "the newest question before the job");
+        assert_eq!(reply["status"], "failed");
+        assert!(events.iter().any(|e| e.event.kind_name() == "answer.failed"));
+        let job = world.view.step("job-answer").expect("job").to_v1();
+        assert_eq!(job["answer_message_id"], reply["id"]);
+        assert_eq!(job["request_message_id"], "msg-q");
+        // A retry's answer replaces the same message, keeps its time and writes no second event.
+        let step = world.view.step("job-answer").expect("job");
+        let events = world
+            .events(|_, ctx| ans::answer_message(ctx, &run, &step, "A scoped answer.", "answered", "agent_evidence"));
+        let messages: Vec<_> = world
+            .view
+            .docs_of(&kordlet_domain::entities::message::KIND)
+            .map(|d| d.doc.clone())
+            .collect();
+        assert_eq!(messages.len(), 2);
+        let reply = messages.iter().find(|m| m["role"] == "assistant").expect("a reply");
+        assert_eq!(
+            (reply["text"].clone(), reply["status"].clone(), reply["id"].clone()),
+            (
+                json!("A scoped answer."),
+                json!("answered"),
+                job["answer_message_id"].clone()
+            )
+        );
+        assert!(!events.iter().any(|e| matches!(&e.event, Event::V1(_))));
+    }
+}

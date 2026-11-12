@@ -1,0 +1,232 @@
+# The attention table: what stopped a step, in plain words (ported from v1 `attention.py:25-96`).
+#
+# `crates/kordlet-domain/src/attention.rs` embeds this file. A step's cause is the FIRST `[[cause]]` row with a
+# `when` clause that matches; a row matches when ANY of its clauses matches, and a clause matches when ALL the
+# keys it names match. Rows are typed by failure reason, error and category. A clause marked `compat = true` is the
+# summary-substring rule v1 used before reasons were typed: it stays only so that steps imported from v1, which
+# may carry a free-text summary and no reason, read the same as before.
+#
+# Clause keys (all optional; text comparisons are exact unless named otherwise):
+#   reason               one of: `failure.reason`, else `result.error`, else ""
+#   reason_not           none of
+#   error                `result.error` is one of
+#   category             `failure.category` is one of
+#   stage                the step's stage is one of
+#   limit_words          a usage-limit phrase (see `limit_words`) occurs in the lower-cased message and summary
+#   low_contains         one of these occurs in the lower-cased failure message plus summary
+#   summary_prefix       the summary starts with this text
+#   summary_contains     this text occurs in the summary (case sensitive)
+#   summary_lower_contains   one of these occurs in the lower-cased summary
+#
+# Placeholders in `title` and `text`: {machine} {harness} {stage_label} {after} {when} {category}
+# {category_cap} {summary200} {summary320} {target}. `kind = "findings"` means the code needs changes; every other
+# kind is about the machine, account or step, so retrying (or fixing that machine) is the answer.
+
+limit_words = ["usage limit", "session limit", "weekly limit", "hit your limit", "rate limit", "quota"]
+
+[stages]
+plan = "Planning"
+implement = "Implementation"
+test = "Tests"
+review = "Review"
+merge = "Merge"
+deploy = "Deploy"
+answer = "Answer"
+brainstorm = "Planning round"
+
+[harnesses]
+codex = "Codex"
+claude = "Claude"
+other = "The agent"
+
+[[cause]]
+kind = "disk"
+title = "{machine} ran out of disk space"
+text = "{machine} ran out of disk space while preparing this step, so it never ran. Nothing is wrong with the code. Free space on that machine, then retry; a retry can also go to another machine."
+[[cause.when]]
+reason = ["disk_full"]
+[[cause.when]]
+compat = true
+low_contains = ["no space left on device"]
+
+[[cause]]
+kind = "output"
+title = "{harness} was cut off on {machine}"
+text = "The worker on {machine} stopped {harness}{after} because its session streamed more output than the worker allows. Nothing is wrong with the code. Retrying runs the step again."
+[[cause.when]]
+error = ["output_limit"]
+
+[[cause]]
+kind = "timeout"
+title = "{stage_label} ran out of time"
+text = "{harness} on {machine} didn't finish within the step's time limit{after}. Retrying continues in a fresh session; if it keeps running out of time, split the step into smaller ones."
+[[cause.when]]
+error = ["timeout"]
+reason_not = ["lease_expired"]
+
+[[cause]]
+kind = "quota"
+title = "{harness} hit its usage limit"
+text = "{harness} on {machine} hit its usage limit, so the step stopped. Nothing is wrong with the code.{when} Retrying now hands it to another agent or machine where one is available."
+[[cause.when]]
+category = ["quota"]
+[[cause.when]]
+category = ["provider"]
+limit_words = true
+
+[[cause]]
+kind = "hub"
+title = "Project lock unavailable"
+text = "The worker on {machine} couldn't take its project lock on the shared agent hub. That happens when an earlier job on that machine was interrupted. Workers now release stale locks when they restart, so retrying is safe."
+[[cause.when]]
+compat = true
+summary_prefix = "Hub "
+[[cause.when]]
+reason = ["authority_required"]
+summary_lower_contains = ["hub"]
+
+[[cause]]
+kind = "authentication"
+title = "{harness} isn't available on {machine}"
+text = "{harness} on {machine} isn't available ({category}). Sign in or check the account on that machine, or retry so another machine takes it."
+[[cause.when]]
+category = ["authentication"]
+
+[[cause]]
+kind = "model"
+title = "{harness} isn't available on {machine}"
+text = "{harness} on {machine} isn't available ({category}). Sign in or check the account on that machine, or retry so another machine takes it."
+[[cause.when]]
+category = ["model"]
+
+[[cause]]
+kind = "network"
+title = "{category_cap} problem on {machine}"
+text = "{harness} on {machine} stopped because of a {category} problem, not because of the code: {summary200}"
+[[cause.when]]
+category = ["network"]
+
+[[cause]]
+kind = "runtime"
+title = "{category_cap} problem on {machine}"
+text = "{harness} on {machine} stopped because of a {category} problem, not because of the code: {summary200}"
+[[cause.when]]
+category = ["runtime"]
+
+[[cause]]
+kind = "sandbox"
+title = "{category_cap} problem on {machine}"
+text = "{harness} on {machine} stopped because of a {category} problem, not because of the code: {summary200}"
+[[cause.when]]
+category = ["sandbox"]
+
+[[cause]]
+kind = "lease"
+title = "{machine} stopped reporting"
+text = "The worker on {machine} stopped reporting while it ran this step (for example it restarted). Retrying runs it again in a fresh checkout."
+[[cause.when]]
+reason = ["lease_expired"]
+[[cause.when]]
+compat = true
+summary_lower_contains = ["lease expired"]
+
+[[cause]]
+kind = "cancelled"
+title = "Step cancelled"
+text = "This step was cancelled before it finished. Retrying runs it again."
+[[cause.when]]
+reason = ["cancelled"]
+[[cause.when]]
+compat = true
+low_contains = ["interrupted: cancelled"]
+
+[[cause]]
+kind = "agent"
+title = "{harness} stopped without finishing"
+text = "{harness} on {machine} ended without a final answer, for example because its session was cut off. Retrying runs the step again."
+[[cause.when]]
+compat = true
+low_contains = ["no final result"]
+
+[[cause]]
+kind = "dependency"
+title = "Dependency install failed on {machine}"
+text = "Installing the project's dependencies failed on {machine}: {summary200}"
+[[cause.when]]
+category = ["dependency"]
+
+[[cause]]
+kind = "other"
+title = "{stage_label} couldn't run"
+text = "{summary320}"
+text_empty = "This step did not finish."
+[[cause.when]]
+category = ["configuration", "authority"]
+stage = ["review", "test"]
+
+[[cause]]
+kind = "destination"
+title = "{target} moved before the merge"
+text = "Tests and review passed, but {target} moved on after this change was tested, so nothing was merged. Bringing it up to date applies the change to the newer {target}, then tests and reviews it again before merging."
+[[cause.when]]
+stage = ["merge"]
+reason = ["destination_changed"]
+[[cause.when]]
+compat = true
+stage = ["merge"]
+summary_contains = "Destination changed; integrate and retest"
+
+[[cause]]
+kind = "agent"
+title = "Couldn't read the review's verdict"
+text = "{harness} on {machine} finished the review without an approve-or-change verdict Kordlet could read, so its findings were not used. Nothing is wrong with the code. Retrying reviews it again."
+[[cause.when]]
+stage = ["review"]
+reason = ["review_verdict_unreadable"]
+[[cause.when]]
+compat = true
+stage = ["review"]
+summary_prefix = "Invalid worker evidence:"
+
+[[cause]]
+kind = "findings"
+title = "Review asked for changes"
+text = "The independent review asked for changes: {summary320}"
+[[cause.when]]
+stage = ["review"]
+
+[[cause]]
+kind = "findings"
+title = "Tests failed"
+text = "The trusted tests failed: {summary320}"
+[[cause.when]]
+stage = ["test"]
+
+[[cause]]
+kind = "plan"
+title = "The plan wasn't usable"
+text = "The planner's task list wasn't valid: {summary200}"
+text_empty = "The planner's task list wasn't valid: no details."
+[[cause.when]]
+reason = ["invalid_plan"]
+
+# The fall-through: no title, the summary (or a plain fallback) as the text.
+[[cause]]
+kind = "other"
+text = "{summary320}"
+text_empty = "This step did not finish."
+[[cause.when]]
+always = true
+
+# What automatic recovery says about why it stopped, by `run.recovery.reason_code` (v1 `_recovery_text`).
+# `{amount}` and `{detail}` are filled by the code: the cost line, and a parenthesised detail or nothing.
+[recovery_text]
+elapsed_budget_exhausted = "Automatic recovery ran out of its time budget, so it stopped retrying."
+cost_budget_exhausted = "This task's agents have used {amount} (pay-per-use API charges), so automatic recovery stopped."
+infrastructure_budget_exhausted = "Automatic recovery used up its retry budget, so it stopped."
+publication_reconciliation_required = "A merge or deploy was attempted, so Kordlet won't retry automatically. Check GitHub or the environment first."
+recovery_configuration_or_checkpoint_invalid = "Automatic recovery couldn't check this step's saved progress{detail}, so it stopped instead of retrying."
+no_worker_or_failure_progress = "Every machine that could take this step failed the same way, so automatic recovery stopped."
+eligible_worker_unavailable = "No machine that can run this step was free, so automatic recovery stopped waiting."
+eligible_worker_wait_budget_exhausted = "No machine that can run this step was free, so automatic recovery stopped waiting."
+recovery_target_unavailable = "Kordlet tried to hand the step to another machine, but none that can run it was free, so it paused the task."
