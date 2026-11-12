@@ -1656,6 +1656,84 @@ mod tests {
         assert_eq!(attention["causes"].as_array().map(Vec::len), Some(2));
     }
 
+    /// A card with one step cut off while its siblings still run: the cause is the worker's, not the agent's last
+    /// words, and the explanation says what happens to the rest of the stage.
+    #[test]
+    fn one_stopped_step_beside_running_ones_says_what_happens_next() {
+        let mut view = MemView::new();
+        view.put(
+            &Run::from_v1(
+                &json!({"id": "run-1", "project": "demo", "status": "blocked", "cycle": 0,
+                "recovery": {"reason_code": "recovery_target_unavailable", "job_id": "job-clip",
+                    "summary": "No authorized worker became available for recovery"}}),
+            )
+            .expect("a run"),
+        );
+        view.put(&step(
+            json!({"id": "job-clip", "run_id": "run-1", "stage": "implement", "title": "clip",
+            "status": "blocked", "attempt": 1, "cycle": 0, "machine": "win", "harness": "claude",
+            "result": {"ok": false, "error": "output_limit",
+                "summary": "I'll inspect the current tests, then send the parent exact test cases.",
+                "data": {"duration_s": 72.8}}}),
+        ));
+        for (id, status, attempt) in [
+            ("job-wire", "running", 1),
+            ("job-engine", "queued", 0),
+            ("job-docs", "queued", 0),
+        ] {
+            view.put(&step(
+                json!({"id": id, "run_id": "run-1", "stage": "implement", "title": id,
+                "status": status, "attempt": attempt, "cycle": 0}),
+            ));
+        }
+        let run = view.run("run-1").expect("run");
+        let card = json!({"id": "card-1", "lane": "implement", "available_transitions": ["plan"]});
+        let advice = |_: &dyn View, _: &Config, _: &Run, _: TsUs| json!({"available": true, "job_id": "job-clip", "stage": "implement"});
+        let a = for_card(&view, &Config::default(), &card, Some(&run), TsUs(0), &advice).expect("attention");
+        assert_eq!(a["title"], "Claude was cut off on win");
+        let explanation = a["explanation"].as_str().unwrap_or_default();
+        assert!(
+            explanation.starts_with("“clip” stopped. The worker on win stopped Claude after 73 s"),
+            "{explanation}"
+        );
+        assert!(
+            !explanation.contains("send the parent"),
+            "the agent's last words are not the cause"
+        );
+        assert!(explanation.contains("1 other step is still running"), "{explanation}");
+        assert!(
+            explanation.contains("2 steps haven't started yet and start when you retry"),
+            "{explanation}"
+        );
+        assert_eq!(
+            a["progress"],
+            json!({"total": 4, "stopped": 1, "finished": 0, "running": 1, "waiting": 2})
+        );
+        let actions = a["actions"].as_array().expect("actions");
+        let retry = actions.iter().find(|x| x["id"] == "retry").expect("retry");
+        assert_eq!(
+            (retry["label"].as_str(), retry["primary"].as_bool()),
+            (Some("Retry this step"), Some(true))
+        );
+        assert_eq!(retry["body"], json!({"job_id": "job-clip"}));
+        let restart = actions.iter().find(|x| x["id"] == "restart").expect("restart");
+        assert!(restart.get("primary").is_none_or(|p| p == &json!(false)));
+        assert!(
+            a["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("clip: output_limit (win, claude, attempt 1)"),
+            "{}",
+            a["detail"]
+        );
+        assert!(
+            a["explanation"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Kordlet tried to hand the step")
+        );
+    }
+
     #[test]
     fn pending_approvals_and_linked_repairs_come_before_the_failure() {
         let mut view = MemView::new();

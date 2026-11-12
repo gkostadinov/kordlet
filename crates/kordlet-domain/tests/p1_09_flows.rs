@@ -1572,6 +1572,81 @@ mod brainstorm {
         }
     }
 
+    #[test]
+    fn a_deleted_task_stays_deleted_in_the_group_and_status_never_resurrects_it() {
+        let (mut world, id, cards) = committed_world(json!({"projects": {"demo": {"allowed_harnesses": ["codex"]}}}));
+        world.view.apply_events(&[fields_set(
+            kordlet_domain::entities::card::KIND,
+            &cards[0],
+            map(json!({"deleted_at": "2026-01-01T00:00:00Z"})),
+            vec![],
+        )]);
+        let response = ask(&mut world, &id, "status", "after-delete").expect("answered");
+        assert!(response["created_tasks"][0]["deleted_at"].is_string());
+        assert_eq!(response["created_tasks"][1]["status"], "ready");
+        let last = response["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .expect("a reply")
+            .clone();
+        let reply = last["text"].as_str().unwrap_or_default();
+        assert!(reply.contains("- First feature: Deleted"), "{reply}");
+        assert!(reply.contains("- Second feature: ready"), "{reply}");
+        // A task restored paused reads the same way.
+        world.view.apply_events(&[fields_set(
+            kordlet_domain::entities::card::KIND,
+            &cards[0],
+            map(json!({"restore_paused": true})),
+            vec!["deleted_at".to_string()],
+        )]);
+        let status = bs::followup_status_text(&world.host, &world.view, &world.config, &world.draft(&id));
+        assert!(status.contains("- First feature: Restored · paused"), "{status}");
+    }
+
+    #[test]
+    fn the_active_round_reports_the_provider_start_of_its_current_attempt_only() {
+        let mut world = World::new();
+        world.host.script.category = "evidence".into();
+        let id = text(&world.create(json!({"brain_harness": "claude"})), "id");
+        let job_id = text(&world.draft(&id), "active_job_id");
+        let started = |world: &World| {
+            bs::public(&world.host, &world.view, &world.config, world.now, &world.draft(&id)).expect("public")
+                ["active_job"]["provider_started_at"]
+                .clone()
+        };
+        assert!(started(&world).is_null(), "no session has started");
+        world.view.apply_events(&[fields_set(
+            step::KIND,
+            &job_id,
+            map(json!({"provider_started_at": "2026-01-01T00:00:00Z"})),
+            vec![],
+        )]);
+        assert_eq!(started(&world), json!("2026-01-01T00:00:00Z"));
+        // The format retry is a new attempt: the old provider session is not the new one.
+        world.fail_round(
+            &id,
+            json!({"ok": false, "error": "brainstorm_response_format", "summary": "Invalid format"}),
+            json!({"brainstorm_format_validated": true}),
+        );
+        assert_eq!(text(&world.draft(&id), "status"), "thinking");
+        assert!(started(&world).is_null(), "{}", started(&world));
+    }
+
+    #[test]
+    fn a_round_limited_to_one_attempt_is_never_repeated() {
+        // The project's own limit is stricter than the global cap of three.
+        let mut world = World::new();
+        let id = text(&world.create(json!({})), "id");
+        let failure = json!({"ok": false, "summary": "Temporary provider connection failure", "error": "network",
+            "data": {"failure": {"category": "network", "reason": "transport_unavailable"}}});
+        world.fail_round(&id, failure, json!({"max_attempts": 1, "attempt": 1}));
+        assert_eq!(text(&world.draft(&id), "status"), "blocked");
+        assert!(world.host.script.retries.borrow().is_empty());
+        let public = bs::public(&world.host, &world.view, &world.config, world.now, &world.draft(&id)).expect("public");
+        assert_eq!(public["failure"]["reason_code"], "planning_round_failed");
+        assert!(public.get("active_job").is_none(), "no round is active any more");
+    }
+
     /// The conversation of the round below was produced by v1's own `BrainstormManager._queue`.
     #[test]
     fn the_round_prompt_is_the_text_v1_builds() {
