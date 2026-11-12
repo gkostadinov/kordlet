@@ -247,11 +247,17 @@ pub fn last_seen_seconds(view: &dyn View, worker: &Worker) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// The refusal of the clockless [`authority`] shim, which names the function to call instead.
+pub const UNCLOCKED_AUTHORITY: &str =
+    "Publication authority needs the controller clock: call publication::authority::authority_at with ctx.now";
+
 /// v1 `_publication_authority(run, job, require_available=..., completed_receipt=...)`: P1-01's seam signature,
 /// kept so the callers that compile against it (P1-02 claim and complete, P1-08 CI recovery) keep compiling.
 ///
 /// v1 reads `time.time()` for the publisher's freshness, and this signature has no clock, so it cannot answer.
-/// Callers pass `ctx.now` to [`authority_at`]; P1-12 replaces the remaining calls and deletes this shim.
+/// Callers pass `ctx.now` to [`authority_at`]; P1-12 replaces the remaining calls and deletes this shim. Until
+/// then it fails closed: a caller that still reaches it is refused, never answered without a clock and never
+/// panicked on the writer thread.
 pub fn authority(
     view: &dyn View,
     config: &Config,
@@ -261,7 +267,7 @@ pub fn authority(
     completed_receipt: bool,
 ) -> Result<Value, Rejection> {
     let _ = (view, config, run, step, require_available, completed_receipt);
-    todo!("P1-12: call publication::authority::authority_at with ctx.now; v1 reads time.time() here")
+    Err(Rejection::Forbidden(UNCLOCKED_AUTHORITY.to_string()))
 }
 
 /// v1 `_publication_authority(run, job, require_available=..., completed_receipt=...)` at `now`: v1's `expected`,

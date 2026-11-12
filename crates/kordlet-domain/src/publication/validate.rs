@@ -21,11 +21,17 @@ pub const ANCHOR_KEYS: [&str; 6] = ["pending", "pr_number", "pr_url", "head", "t
 /// The keys that fix a publication's identity (`controller.py:1179`).
 pub const IDENTITY_KEYS: [&str; 4] = ["pr_number", "pr_url", "head", "target_branch"];
 
+/// The refusal of the clockless [`validate`] shim, which names the function to call instead.
+pub const UNCLOCKED_VALIDATE: &str =
+    "Publication validation needs the controller clock: call publication::validate::validate_at with ctx.now";
+
 /// v1 `_publication_validate(run, job, result, operator=...)`: P1-01's seam signature, kept so the callers that
 /// compile against it (P1-02 complete, P1-08 CI recovery) keep compiling.
 ///
 /// The authority check inside reads v1's `time.time()`, and this signature has no clock, so it cannot answer.
-/// Callers pass `ctx.now` to [`validate_at`]; P1-12 replaces the remaining calls and deletes this shim.
+/// Callers pass `ctx.now` to [`validate_at`]; P1-12 replaces the remaining calls and deletes this shim. Until
+/// then it fails closed: a caller that still reaches it is refused, never answered without a clock and never
+/// panicked on the writer thread.
 pub fn validate(
     view: &dyn View,
     config: &Config,
@@ -35,7 +41,7 @@ pub fn validate(
     operator: bool,
 ) -> Result<Value, Rejection> {
     let _ = (view, config, run, step, result, operator);
-    todo!("P1-12: call publication::validate::validate_at with ctx.now; v1 reads time.time() here")
+    Err(Rejection::Forbidden(UNCLOCKED_VALIDATE.to_string()))
 }
 
 /// v1 `_publication_validate(run, job, result, operator=...)` at `now`: the anchor

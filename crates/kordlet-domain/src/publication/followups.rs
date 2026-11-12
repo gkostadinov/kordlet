@@ -231,9 +231,14 @@ impl PrepareRead {
     }
 
     /// `GET` path of the compare to read after the branch, when a publication is stored and the branch row names a
-    /// head.
+    /// head that is a full 40-character lowercase commit id. v1 checks the head before it reads the compare
+    /// (`publication.py:187-188`), so a malformed or hostile `sha` never becomes part of a request path.
     pub fn compare_path(&self, branch: &Value) -> Option<String> {
-        let head = get(get_or_empty(branch, "commit"), "sha").and_then(Value::as_str)?;
+        let sha = get(get_or_empty(branch, "commit"), "sha")?;
+        if !is_sha40(Some(sha)) {
+            return None;
+        }
+        let head = sha.as_str()?;
         let integrated = self.integrated.as_deref()?;
         Some(format!("/compare/{integrated}...{head}"))
     }

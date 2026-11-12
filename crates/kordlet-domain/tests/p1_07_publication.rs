@@ -1835,6 +1835,48 @@ mod publication {
     }
 
     #[test]
+    fn the_compare_path_refuses_a_head_that_is_not_a_full_commit_id() {
+        let w = verified_world();
+        let fake = Fake::default();
+        *fake.merged.borrow_mut() = Ok(Some(json!({"head": "e".repeat(40)})));
+        let task = json!({"kind": "task", "text": "Add a flag"});
+        let Ok(Prepare::Read(read)) =
+            prepare_merge_followup_with(&fake, &w.view, &w.config, &w.run(), &task, &json!({"merge": true}), NOW)
+        else {
+            panic!("no read");
+        };
+        // v1 checks the head with re.fullmatch before it reads the compare (publication.py:187-188).
+        for sha in [
+            json!("F".repeat(40)),
+            json!("f".repeat(39)),
+            json!(format!("{}/../../x", "f".repeat(40))),
+            json!("../../repos/other/compare/a...b"),
+            json!(40),
+            Value::Null,
+        ] {
+            let branch = json!({"name": "main", "commit": {"sha": sha}});
+            assert_eq!(read.compare_path(&branch), None, "{branch}");
+        }
+        assert!(read.compare_path(&branch_at("f".repeat(40))).is_some());
+    }
+
+    #[test]
+    fn the_clockless_seams_fail_closed_instead_of_panicking() {
+        use kordlet_domain::publication::authority::{UNCLOCKED_AUTHORITY, authority};
+        use kordlet_domain::publication::validate::{UNCLOCKED_VALIDATE, validate};
+        let w = World::new();
+        let step = w.step("job-merge");
+        assert_eq!(
+            authority(&w.view, &w.config, &w.run(), &step, true, true),
+            Err(Rejection::Forbidden(UNCLOCKED_AUTHORITY.into()))
+        );
+        assert_eq!(
+            validate(&w.view, &w.config, &w.run(), &step, &pending_result(), false),
+            Err(Rejection::Forbidden(UNCLOCKED_VALIDATE.into()))
+        );
+    }
+
+    #[test]
     fn the_integration_prompt_clips_like_v1() {
         let long = "x".repeat(10_000);
         let prompt = integration_prompt(&long, &json!({"kind": "merge"}));
@@ -1843,6 +1885,7 @@ mod publication {
         assert!(task.ends_with(&"y".repeat(12_000)) && !task.ends_with(&"y".repeat(12_001)));
     }
 
+    // Tripwires for the two collaborators P1-12 wires. R8: P1-12 turns these into real tests, never deletes them.
     #[test]
     #[should_panic(expected = "P1-12: wire v1 followups.verified_source")]
     fn the_unwired_verified_source_names_its_owner() {
@@ -1901,6 +1944,10 @@ mod publication {
 
         /// An attempted merge whose outcome is not an exact pending receipt (unknown, failed, substituted) is never
         /// queued again: the only answers that requeue a merge step are exact pending receipts.
+        ///
+        /// Scope: `wait_with` calls `validate_with` itself, so the equality below mostly restates that; what this
+        /// adds is that a requeue keeps the exact anchor identity. The end-to-end property, through v1's whole
+        /// receipt chain (`_check_evidence`'s merge branch and its anchor-substitution check), belongs to P1-12.
         #[test]
         fn an_attempted_merge_with_an_unknown_outcome_is_never_requeued(
             corruptions in prop::collection::vec(corruption(), 1..4),
@@ -1930,6 +1977,8 @@ mod publication {
         }
 
         /// A forged, pending or wrong-head merge receipt never passes the merge proof.
+        ///
+        /// Scope: this exercises `merge_proof_verified` only; the rest of the receipt chain is P1-12's sweep.
         #[test]
         fn a_forged_pending_or_wrong_head_receipt_never_reaches_done(
             corruptions in prop::collection::vec((0usize..6, any::<u8>()), 1..4),

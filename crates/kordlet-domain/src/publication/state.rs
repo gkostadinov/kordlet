@@ -329,6 +329,11 @@ pub fn truthy_opt(value: Option<&Value>) -> bool {
 }
 
 /// A refusal with v1's `ValueError` text (400).
+///
+/// It is also used, with the bare key name, where v1 would raise `KeyError` on a missing field (`github_repo`,
+/// `merge_commands`, `attempt`, `card_id`, `base_commit`, `idea`, `run_id`). v1 answers an uncaught `KeyError` with
+/// 404 "Not found" (`server.py:738`); here it is a 400. Those fields are always present on validated data, so the
+/// path is unreachable in practice, and refusing is what matters; P1-12 may switch them to `Rejection::NotFound`.
 pub fn bad(message: &str) -> Rejection {
     Rejection::BadRequest(message.to_string())
 }
