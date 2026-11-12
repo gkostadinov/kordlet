@@ -108,7 +108,22 @@ async fn preview(State(state): State<AppState>, identity: Identity, request: Req
 }
 
 async fn import(State(state): State<AppState>, identity: Identity, request: Request) -> Result<Response, ApiError> {
-    setup(state, identity, request, |body| Cmd::Import { body }, false).await
+    let woken = state.clone();
+    let answered = setup(state, identity, request, |body| Cmd::Import { body }, false).await?;
+    wake_history(&woken);
+    Ok(answered)
+}
+
+/// v1 lets the history poller run at once after a catalog import or a directory mapping
+/// (`swarmhub/server.py:362-366, 510-513`), instead of waiting for its next turn.
+fn wake_history(state: &AppState) {
+    if let Some(any) = state
+        .controller
+        .service_state(kordlet_controller::session_history::SERVICE)
+        && let Ok(poller) = any.downcast::<kordlet_controller::session_history::HistoryPoller>()
+    {
+        poller.wake();
+    }
 }
 
 async fn update(
@@ -173,7 +188,9 @@ async fn directories(
         let (parts, body) = request.into_parts();
         let body = json_body(&state, &parts.headers, body).await?;
         let command = Command::Project(Cmd::AddHistoryBinding { project_id: id, body });
-        return reply_response(submit(&state, command, "operator").await?);
+        let answered = reply_response(submit(&state, command, "operator").await?)?;
+        wake_history(&state);
+        return Ok(answered);
     }
     Ok(ok(
         &json!({"bindings": policy.get("history_directories").cloned().unwrap_or_else(|| json!([]))}),

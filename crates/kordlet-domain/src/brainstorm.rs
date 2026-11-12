@@ -82,6 +82,32 @@ pub const SESSION_CONTINUITY: &str =
 /// A JSON object document, as Python's `dict`.
 pub type Doc = Map<String, Value>;
 
+thread_local! {
+    /// What the shell read from the live transcript for the question being decided (`answers::LIVE_STATUS_KEY`).
+    static LIVE_SLOT: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Holds the shell's live reading for the duration of one decision and clears it after.
+pub(crate) struct LiveSlot;
+
+impl LiveSlot {
+    pub(crate) fn hold(live: Option<Value>) -> LiveSlot {
+        LIVE_SLOT.with(|slot| *slot.borrow_mut() = live);
+        LiveSlot
+    }
+}
+
+impl Drop for LiveSlot {
+    fn drop(&mut self) {
+        LIVE_SLOT.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// One part of the shell's live reading (`activity`, `workspace`), when it supplied one.
+fn live_slot(part: &str) -> Option<Value> {
+    LIVE_SLOT.with(|slot| slot.borrow().as_ref().and_then(|live| live.get(part).cloned()))
+}
+
 /// The first part of a round's prompt (v1 `_queue`), up to the conversation. Typos are v1's, kept for parity.
 pub const ROUND_INSTRUCTIONS: &str = "You are the sole main brain in a brainstorming conversation. Only inspect and reason; never implement, edit source, run tests, merge or deploy. Ask concrete clarification questions when needed and develop an editable task plan. Answer the latest human message. Existing answers remain authoritative unless the human changes them. Do not delegate to agents. Ask at most3 NEW questions per round, only for material ambiguities; suggest defaults from known project settings. A clear idea can have a ready plan without any forced questions. Inspect only bounded relevant source files, never an exhaustive audit. Plan feature work, not the workflow's own implementation/test/review stages unless those stages are themselves the human's requested deliverable. Each task becomes its own card, implemented, tested, reviewed and merged on its own, so make every task a complete change worth shipping by itself. Prefer one task per feature: never split a feature into layers (backend, UI, docs) or steps that wait for each other; the implementing agent runs its own subagents in parallel. No implementation is authorized before the owner explicitly adds the approved plan to To do. The latest_message is complete; context_truncated means earlier descriptions were shortened. Never invent omitted facts. Return ONLY JSON {\"summary\":string,\"questions\":[{\"id\":string,\"prompt\":string,\"type\":\"text|single_choice|multi_choice\",\"required\":boolean,\"options\":[{\"id\":string,\"label\":string,\"description\":string}]}],\"plan\":{\"summary\":string,\"tasks\":[{\"id\":string,\"title\":string,\"prompt\":string,\"depends_on\":[string],\"acceptance_criteria\":[string]}]}|null}. Use at most12 questions and12 tasks. Keep completed clarification questions with stable IDs so their answers remain bound.";
 
@@ -326,13 +352,18 @@ impl Host for crate::evidence_q::Live {
     }
 
     fn live_activity(&self, view: &dyn View, step: &Value) -> Value {
-        let _ = (view, step);
-        json!([])
+        let _ = view;
+        let id = step.get("id").and_then(Value::as_str).unwrap_or_default();
+        live_slot("activity")
+            .and_then(|activity| activity.get(id).cloned())
+            .unwrap_or_else(|| json!([]))
     }
 
     fn workspace_facts(&self, view: &dyn View, project: &str) -> Value {
         let _ = view;
-        json!({"project": project, "workspace_status": "", "active_agents": []})
+        live_slot("workspace")
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({"project": project, "workspace_status": "", "active_agents": []}))
     }
 
     fn delegated_source(&self, ctx: &mut Ctx<'_>, delegated: &Value, run: &Run) -> Result<Option<Value>, Rejection> {

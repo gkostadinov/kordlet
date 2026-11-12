@@ -253,6 +253,7 @@ async fn the_services_reads_for_the_facades_answer_what_the_domain_asked_for() {
     );
     // The destination read of "bring this task up to date": branch, publication pulls, and a compare.
     let reads = json!({"checkpoint": {"job_id": "job-1", "attempt": 1, "base_commit": H0},
+        "target_branch": "release/1", "base_commit": H0,
         "reads": {"branch": "/branches/release%2F1",
             "pulls": "/pulls?state=all&head=acme%3Acodex%2Fkordlet%2Frun-1&base=release%2F1",
             "compare": format!("/compare/{H2}...release%2F1")}});
@@ -261,7 +262,8 @@ async fn the_services_reads_for_the_facades_answer_what_the_domain_asked_for() {
     assert_eq!(observed["pulls"], json!([]));
     assert_eq!(observed["compare"]["status"], json!("diverged"));
     // A head GitHub never saw is marked as missing instead of failing the read.
-    let unseen = json!({"checkpoint": {}, "reads": {"branch": "/branches/main", "pulls": "/pulls?state=all",
+    let unseen = json!({"checkpoint": {}, "target_branch": "main", "base_commit": H0,
+        "reads": {"branch": "/branches/main", "pulls": "/pulls?state=all",
         "compare": "/compare/9999999999999999999999999999999999999999...main"}});
     let observed = service.destination_observation(&view, "demo", &unseen).await.unwrap();
     assert_eq!(observed["compare_missing"], json!(true));

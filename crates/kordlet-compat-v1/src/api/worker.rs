@@ -55,7 +55,8 @@ fn route_of(path: &str) -> Vec<&str> {
 /// its call runs out (the deterministic fallback) arrives before the claim gives up.
 const ROUTE_WAIT_MARGIN: Duration = Duration::from_secs(2);
 
-/// How long a claim waits for the router: the configured `router.timeout_s`, from 1 s up to the ceiling, and the margin.
+/// How long a claim waits for the router: what a choice may take (two calls of the configured `router.timeout_s`, from
+/// 1 s, and the wait between them, up to the ceiling) and the margin.
 fn route_wait(state: &AppState) -> Duration {
     let config = domain_config(state);
     let configured = config
@@ -65,7 +66,9 @@ fn route_wait(state: &AppState) -> Duration {
         .and_then(|section| section.get("timeout_s"))
         .and_then(Value::as_f64)
         .unwrap_or(ROUTE_WAIT_CEILING.as_secs_f64());
-    Duration::from_secs_f64(configured.clamp(1.0, ROUTE_WAIT_CEILING.as_secs_f64())) + ROUTE_WAIT_MARGIN
+    // Two calls of the configured length and the longest wait between them, as the router service budgets a choice.
+    let per_call = configured.clamp(1.0, ROUTE_WAIT_CEILING.as_secs_f64());
+    Duration::from_secs_f64((per_call * 2.0 + 5.0).min(ROUTE_WAIT_CEILING.as_secs_f64())) + ROUTE_WAIT_MARGIN
 }
 
 type Vaults = Mutex<HashMap<PathBuf, Arc<TokenVault>>>;

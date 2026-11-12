@@ -1,0 +1,34 @@
+# The conformance matrix: which systems under test run which areas, and where the Rust side differs on purpose.
+#
+#   cargo xtask conformance --sut rust-controller --area <area>
+#
+# `cargo xtask conformance --in-scope` (part of `cargo xtask ci`) runs, for every built system under test, the
+# areas this file lists for it. The areas of the Rust controller are the controller-side ones of build plan P1-24; the
+# areas of the Rust worker arrive with P2-11 and P3-09. The Python oracle runs every area that has scenarios.
+#
+# A `[[flagged-difference]]` is a scenario whose v1 behaviour is itself the defect: the Rust system under test does
+# something else on purpose, so the scenario is not run against it (the runner reports it as skipped, with the
+# reason). `flag` names the `Flag` of `kordlet-types` that will change the behaviour (it is off by default, so the
+# Rust controller still behaves as v1 does until the owner turns it on). An entry with `flag = ""` records a
+# difference that no flag guards yet; the build plan does not allow one to stay, so each such entry needs a flag
+# (or the Rust behaviour needs to change) before milestone M2.
+
+schema = 1
+
+[systems.python]
+# The oracle: every area that has scenarios.
+areas = [
+  "core", "leases", "pipeline", "recovery", "scheduler", "board", "publication", "ci", "destination",
+  "environments", "brainstorm", "answers", "projects", "management", "auth", "http", "brain", "live",
+  "hub_intake", "history", "portability", "worker", "worktrees", "deps", "runtime", "adapters", "evidence",
+  "private_history", "release", "services", "hub_bridge",
+]
+
+[systems.rust-controller]
+# The controller side: a Python worker against the Rust controller. `core` holds the cross-cutting scenarios that
+# the other areas do not take.
+areas = [
+  "core", "leases", "pipeline", "recovery", "scheduler", "board", "publication", "ci", "destination",
+  "environments", "brainstorm", "answers", "projects", "management", "auth", "http", "brain", "live",
+  "hub_intake", "history", "portability",
+]

@@ -12,6 +12,8 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use kordlet_api::errors::ApiError;
 use kordlet_api::state::AppState;
+use kordlet_controller::github::GitHubService;
+use kordlet_domain::Rejection;
 use serde_json::{Map, Value, json};
 
 use crate::dto::worker::{parse_qs, single_values};
@@ -26,10 +28,32 @@ pub trait RepositoryPreview: Send + Sync {
     fn preview(&self, repo: String) -> BoxFuture<'static, Value>;
 }
 
-/// The preview reader the controller registered, if any.
+/// The preview reader the controller registered, if any: a service that registered one under [`PREVIEW_SERVICE`],
+/// else the controller's own forge service (`kordlet_controller::github`), which cannot implement this facade trait
+/// itself because the controller does not depend on this crate.
 pub fn preview_reader(state: &AppState) -> Option<Arc<dyn RepositoryPreview>> {
-    let any = state.controller.service_state(PREVIEW_SERVICE)?;
-    any.downcast_ref::<Arc<dyn RepositoryPreview>>().cloned()
+    if let Some(any) = state.controller.service_state(PREVIEW_SERVICE) {
+        return any.downcast_ref::<Arc<dyn RepositoryPreview>>().cloned();
+    }
+    let any = state.controller.service_state(kordlet_controller::github::SERVICE)?;
+    let service = any.downcast::<GitHubService>().ok()?;
+    Some(Arc::new(ForgePreview(service)))
+}
+
+/// [`RepositoryPreview`] over the controller's forge service.
+struct ForgePreview(Arc<GitHubService>);
+
+impl RepositoryPreview for ForgePreview {
+    fn preview(&self, repo: String) -> BoxFuture<'static, Value> {
+        let service = self.0.clone();
+        Box::pin(async move {
+            match service.preview_repo(&Value::String(repo)).await {
+                Ok(preview) => preview,
+                Err(Rejection::BadRequest(reason)) => json!({"available": false, "reason": reason}),
+                Err(_) => json!({"available": false, "reason": "GitHub metadata is unavailable"}),
+            }
+        })
+    }
 }
 
 /// The query of a route that takes only the named keys, each once; otherwise v1's `ValueError` with `what`.

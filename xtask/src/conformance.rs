@@ -21,7 +21,7 @@ use crate::{cargo, repo_root, run_inherit};
 /// The systems under test and whether each is built.
 const SUTS: &[(&str, bool)] = &[
     ("python", true),
-    ("rust-controller", false),
+    ("rust-controller", true),
     ("rust-worker", false),
     ("rust", false),
 ];
@@ -189,15 +189,38 @@ fn in_scope(root: &Path) -> Result<(), String> {
         println!("conformance: no scenarios yet");
         return Ok(());
     }
+    let matrix = matrix_areas(root);
     for (sut, built) in SUTS {
         if !built {
             continue;
         }
         for area in &areas {
+            // `conformance/matrix.toml` lists the areas each system under test runs; without a listing it runs all.
+            if matrix.get(*sut).is_some_and(|listed| !listed.iter().any(|a| a == area)) {
+                continue;
+            }
             scenarios(root, sut, area, None, None, false)?;
         }
     }
     Ok(())
+}
+
+/// The areas each system under test runs, from `conformance/matrix.toml` (empty when there is none).
+fn matrix_areas(root: &Path) -> std::collections::BTreeMap<String, Vec<String>> {
+    let text = std::fs::read_to_string(root.join("conformance").join("matrix.toml")).unwrap_or_default();
+    let doc: toml::Table = toml::from_str(&text).unwrap_or_default();
+    let mut out = std::collections::BTreeMap::new();
+    if let Some(systems) = doc.get("systems").and_then(toml::Value::as_table) {
+        for (name, entry) in systems {
+            let areas = entry
+                .get("areas")
+                .and_then(toml::Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            out.insert(name.clone(), areas);
+        }
+    }
+    out
 }
 
 fn scenarios(
@@ -286,6 +309,19 @@ mod tests {
         );
         assert!(parse_args(&args(&["--sut", "python", "--area", "nowhere"])).is_err());
         assert!(parse_args(&args(&["--area", "core"])).is_err());
+    }
+
+    #[test]
+    fn the_matrix_says_which_areas_each_system_runs() {
+        let dir = crate::TempDir::new("conformance-matrix");
+        dir.write(
+            "conformance/matrix.toml",
+            "schema = 1\n[systems.python]\nareas = [\"core\", \"leases\"]\n[systems.rust-controller]\nareas = [\"leases\"]\n",
+        );
+        let areas = matrix_areas(dir.path());
+        assert_eq!(areas["python"], vec!["core".to_string(), "leases".to_string()]);
+        assert_eq!(areas["rust-controller"], vec!["leases".to_string()]);
+        assert!(matrix_areas(&dir.path().join("nowhere")).is_empty());
     }
 
     #[test]

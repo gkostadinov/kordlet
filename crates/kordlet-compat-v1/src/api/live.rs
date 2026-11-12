@@ -25,7 +25,7 @@ use kordlet_domain::View;
 use kordlet_domain::entities::{card, node, run, step, worker};
 use kordlet_journal::JournalError;
 use kordlet_types::{Clock, IndexArg};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::api::transcript::Transcripts;
 use crate::render::live::{self as render, Counts, LiveSource, ViewCache};
@@ -202,7 +202,47 @@ pub struct Snapshot {
 
 /// The snapshot of the controller behind a request.
 pub fn snapshot(state: &AppState) -> Snapshot {
+    // What a worker sent a moment ago is in the transcript before anything reads it (v1 wrote it in the same
+    // transaction as the request).
+    kordlet_controller::session_svc::flush(&state.controller);
     snapshot_with(state, Transcripts::open(state.controller.journal().dir()))
+}
+
+/// What the live feed says about a question (`answers::LIVE_STATUS_KEY`): whether it is a progress question and the
+/// run's status text, the recent activity of the run's running steps and, for a workspace conversation, the
+/// facts of its project. The decider has no transcript, so the route reads it and hands it over.
+pub async fn live_slot(state: &AppState, run: Option<&Value>, project: &str, text: &str) -> Option<Value> {
+    use crate::render::live::LiveSource;
+    let (run, project, text) = (run.cloned(), project.to_string(), text.to_string());
+    let snapshot = snapshot(state);
+    blocking(move || {
+        let progress = render::is_progress_question(&text);
+        let status = match (&run, progress) {
+            (Some(run), true) => Some(render::run_status_text(&snapshot, run)),
+            _ => None,
+        };
+        let run_id = run
+            .as_ref()
+            .and_then(|r| r.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mut activity = serde_json::Map::new();
+        for job in snapshot.jobs() {
+            let running = job.get("status").and_then(Value::as_str) == Some("running");
+            let answer = job.get("stage").and_then(Value::as_str) == Some("answer");
+            if running && !answer && job.get("run_id").and_then(Value::as_str) == Some(run_id) {
+                let id = job.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                activity.insert(id, json!(render::live_activity(&snapshot, &job, 8)));
+            }
+        }
+        let workspace = run
+            .as_ref()
+            .is_none_or(|r| r.get("kind").and_then(Value::as_str) == Some("workspace"))
+            .then(|| render::workspace_facts(&snapshot, &project, &snapshot.archived()));
+        Ok(json!({"progress": progress, "text": status, "activity": activity, "workspace": workspace}))
+    })
+    .await
+    .ok()
 }
 
 /// [`snapshot`] over a transcript reader the caller keeps, so a long-lived caller reuses its connections.

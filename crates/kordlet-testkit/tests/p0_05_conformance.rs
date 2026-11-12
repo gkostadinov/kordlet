@@ -4,7 +4,8 @@
 //! inventory matches its scenarios. `conformance` runs the scenarios against a system under test only when
 //! `KORDLET_CONFORMANCE_SUT` is set; `cargo xtask conformance --sut <s> --area <a>` sets it:
 //!
-//! * `KORDLET_CONFORMANCE_SUT`: `python` (the v1 oracle); the Rust systems under test arrive with their packages.
+//! * `KORDLET_CONFORMANCE_SUT`: `python` (the v1 oracle) or `rust-controller` (the Rust controller with Python
+//!   workers); the Rust worker arrives with its package.
 //! * `KORDLET_CONFORMANCE_AREA`: an area, or `all`.
 //! * `KORDLET_CONFORMANCE_FILTER`: run only scenarios whose name contains this text.
 //! * `KORDLET_CONFORMANCE_JOBS`: scenarios run at the same time (default 4).
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use kordlet_testkit::python_sut::PythonSut;
+use kordlet_testkit::rust_controller_sut::{Matrix, RustControllerSut};
 use kordlet_testkit::scenario::{self, Inventory, RunEnv, ScenarioReport};
 use kordlet_testkit::sut::Sut;
 
@@ -90,6 +92,34 @@ fn conformance() {
         !scenarios.is_empty(),
         "no scenario matches area `{area}` and filter `{filter}`"
     );
+    // A scenario whose v1 behaviour is itself the defect is not run against a system that differs on purpose
+    // (`conformance/matrix.toml`).
+    let matrix = Matrix::load(&root()).unwrap_or_else(|e| panic!("{e}"));
+    let flagged = matrix.flagged_for(&sut_name);
+    scenarios.retain(|s| match flagged.iter().find(|f| f.scenario == s.name) {
+        Some(f) => {
+            eprintln!(
+                "skip {} (flagged difference, flag `{}`): {}",
+                s.name,
+                if f.flag.is_empty() { "none yet" } else { &f.flag },
+                f.reason
+            );
+            false
+        }
+        None => true,
+    });
+    let gaps = matrix.gaps_for(&sut_name);
+    scenarios.retain(|s| match gaps.iter().find(|g| g.scenario == s.name) {
+        Some(g) => {
+            eprintln!("skip {} (open parity gap): {}", s.name, g.reason);
+            false
+        }
+        None => true,
+    });
+    if scenarios.is_empty() {
+        eprintln!("every scenario of area `{area}` is skipped for `{sut_name}`");
+        return;
+    }
     let env = RunEnv {
         repo_root: root(),
         fake_claude: Some(PathBuf::from(env!("CARGO_BIN_EXE_fake-claude"))),
@@ -100,6 +130,7 @@ fn conformance() {
     let make = |name: &str| -> Box<dyn Sut + Send> {
         match name {
             "python" => Box::new(PythonSut::new(&root())),
+            "rust-controller" => Box::new(RustControllerSut::new(&root())),
             other => panic!("system under test `{other}` is not built yet"),
         }
     };

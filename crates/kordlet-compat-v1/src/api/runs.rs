@@ -18,6 +18,7 @@ use kordlet_api::auth::identity::Identity;
 use kordlet_api::errors::ApiError;
 use kordlet_api::state::AppState;
 use kordlet_controller::LiveState;
+use kordlet_domain::answers::{FOLLOWUP_READ_REPLY, FOLLOWUP_READS_KEY, LIVE_STATUS_KEY};
 use kordlet_domain::command::operator::Cmd as Op;
 use kordlet_domain::command::run::Cmd as RunCmd;
 use kordlet_domain::entities::{message::Message, node::Node, run::Run, run::V1Entity, step::Step};
@@ -26,7 +27,7 @@ use kordlet_domain::{Command, Reply};
 use kordlet_journal::JournalError;
 use kordlet_journal::events::{COLUMNS, read_row};
 use kordlet_types::Envelope;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::dto::owner::{Caller, brain_auto, forge_reader, project_policy, truthy};
 use crate::dto::worker::{domain_config, json_body, now, ok, parse_qs, reply_response, submit};
@@ -163,6 +164,13 @@ async fn get_run(
         let run = live.run(&id).ok_or(ApiError::NotFound)?;
         caller.scope(&state, "runs:read", Some(run.project()))?;
     }
+    // v1 brings the run's linked actions up to date before it answers; the refresh is a command, and only a run
+    // whose actions changed needs one.
+    if !kordlet_domain::answers::refresh_actions(&*live, &id).is_empty() {
+        let refresh = Command::Run(RunCmd::Refresh { run_id: id.clone() });
+        submit(&state, refresh, &caller.actor()).await?;
+    }
+    let live = state.controller.live();
     let (events, total) = run_events(&state, &id).await?;
     let config = domain_config(&state);
     let mut value = run_view(&*live, &config.domain, now(&state), &id, &events, total)?;
@@ -220,12 +228,41 @@ async fn message(
             _ => {}
         }
     }
-    let command = Command::Run(RunCmd::Message {
-        run_id: id,
-        body,
-        context: caller.action_context(&state),
-    });
-    reply_response(submit(&state, command, &caller.actor()).await?)
+    // The reads of a merge follow-up's destination and the live feed's reading of a question are the controller's
+    // own: a client can never supply them.
+    let mut body = body;
+    body.remove(FOLLOWUP_READS_KEY);
+    body.remove(LIVE_STATUS_KEY);
+    if intent == "question"
+        && let Some(text) = body.get("text").and_then(Value::as_str)
+        && let Some(live) =
+            crate::api::live::live_slot(&state, Some(&run.to_v1()), run.project(), &text.to_string()).await
+    {
+        body.insert(LIVE_STATUS_KEY.to_string(), live);
+    }
+    let command = |body: Map<String, Value>| {
+        Command::Run(RunCmd::Message {
+            run_id: id.clone(),
+            body,
+            context: caller.action_context(&state),
+        })
+    };
+    let first = submit(&state, command(body.clone()), &caller.actor()).await?;
+    let request = match &first {
+        Reply::V1(Value::Object(map)) if map.contains_key(FOLLOWUP_READ_REPLY) => map[FOLLOWUP_READ_REPLY].clone(),
+        _ => return reply_response(first),
+    };
+    // v1 caught every failure of this preparation and recorded the action as blocked; the second pass does the same
+    // for reads that did not happen.
+    let reads = match forge_reader(&state) {
+        Some(reader) => reader
+            .followup(request)
+            .await
+            .unwrap_or_else(|_| json!({"failed": true})),
+        None => json!({"failed": true}),
+    };
+    body.insert(FOLLOWUP_READS_KEY.to_string(), reads);
+    reply_response(submit(&state, command(body), &caller.actor()).await?)
 }
 
 /// One of the owner's actions on a run: the role check comes after the body is read, as in v1.
@@ -297,21 +334,45 @@ async fn repair(
     .await
 }
 
+/// `POST /api/v1/runs/<id>/update-destination`: the decider names the reads (`destination::update_reads`), the
+/// controller's forge reader makes them, and the decider gets what they saw beside the owner's unchanged body. The
+/// observation slot is the controller's own: a body that names it is refused by `update_reads`.
 async fn update_destination(
     State(state): State<AppState>,
     identity: Identity,
     Path(id): Path<String>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    owner_action(
-        state,
-        identity,
-        id,
-        request,
-        "Administrator credential required to bring a task up to date",
-        |run_id, body| Op::UpdateDestination { run_id, body },
-    )
-    .await
+    let caller = Caller::of(&identity);
+    caller.require_controller()?;
+    let (parts, body) = request.into_parts();
+    let body = json_body(&state, &parts.headers, body).await?;
+    caller.require_admin("Administrator credential required to bring a task up to date")?;
+    let reads = {
+        let (live, config, at) = (state.controller.live(), state.controller.config(), now(&state));
+        let (run_id, body) = (id.clone(), body.clone());
+        crate::dto::board::blocking(move || {
+            Ok(kordlet_domain::destination::update_reads(
+                &*live,
+                &config.domain,
+                &run_id,
+                &body,
+                at,
+            ))
+        })
+        .await?
+        .map_err(ApiError::from)?
+    };
+    let forge =
+        forge_reader(&state).ok_or_else(|| ApiError::BadRequest("GitHub repository is not configured".to_string()))?;
+    let observed = forge
+        .destination(id.clone(), reads)
+        .await
+        .map_err(ApiError::BadRequest)?;
+    let mut body = body;
+    body.insert("github".to_string(), observed);
+    let command = Command::Operator(Op::UpdateDestination { run_id: id, body });
+    reply_response(submit(&state, command, &caller.actor()).await?)
 }
 
 /// `POST /api/v1/runs/<id>/reconcile-publication`: the first submission answers the reads to make, the second
