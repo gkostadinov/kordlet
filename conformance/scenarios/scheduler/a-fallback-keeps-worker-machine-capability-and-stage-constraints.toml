@@ -1,0 +1,50 @@
+name = "a-fallback-keeps-worker-machine-capability-and-stage-constraints"
+area = "scheduler"
+description = """
+A step pinned to a worker, a machine and a capability that does not offer the requested harness takes the harness
+that worker does offer, and only that worker may lease it. A machine outside the pin is offered nothing, and the
+pin itself is unchanged."""
+guarantees = [5, 8]
+covers = ["tests/test_scheduler_fallback.py::test_fallback_retains_worker_machine_capability_and_stage_constraints"]
+
+[fixture.projects.demo]
+authorization = "Local scheduler fixture only"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "claude"
+max_parallel = 2
+
+[[fixture.workers]]
+id = "pinned"
+machine = "gpu-host"
+harnesses = ["codex"]
+projects = ["demo"]
+extra = { capabilities = ["gpu"] }
+
+[[fixture.workers]]
+id = "elsewhere"
+machine = "other-host"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement on the GPU host", idempotency_key = "pinned", brain_harness = "codex", external_plan = { summary = "Plan", tasks = [{ id = "gpu", title = "GPU work", prompt = "Implement on the GPU host", harness = "claude", depends_on = [], requirements = { worker_id = "pinned", machines = ["gpu-host"], capabilities = ["gpu"] } }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:elsewhere"
+path = "/api/v1/workers/elsewhere/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
+
+[[step]]
+as = "worker:pinned"
+path = "/api/v1/workers/pinned/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/harness", equals = "codex" },
+  { pointer = "/job/worker_id", equals = "pinned" },
+  { pointer = "/job/requirements", equals = { worker_id = "pinned", machines = ["gpu-host"], capabilities = ["gpu"] } },
+  { pointer = "/job/requested_harness", equals = "claude" },
+]

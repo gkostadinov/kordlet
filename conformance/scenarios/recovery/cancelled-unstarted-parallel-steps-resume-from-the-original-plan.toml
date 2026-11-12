@@ -1,0 +1,82 @@
+name = "cancelled-unstarted-parallel-steps-resume-from-the-original-plan"
+area = "recovery"
+description = """
+When one of two parallel steps fails for good, the other, not yet started, is cancelled. An owner retry brings back
+both steps from the original plan, they run again, and the trusted tests follow."""
+guarantees = [5]
+covers = ["tests/test_retry.py::test_cancelled_unstarted_parallel_tasks_resume_from_original_plan"]
+
+[fixture.projects.demo]
+authorization = "Local retry fixture only"
+parallel_steps = true
+allowed_harnesses = ["codex"]
+max_attempts = 1
+max_repairs = 0
+test_commands = [["@python", "-m", "unittest"]]
+
+[[fixture.workers]]
+id = "worker"
+machine = "local"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Parallel fixture", idempotency_key = "parallel", external_plan = { summary = "Two tasks", tasks = [{ id = "first", title = "first", prompt = "first", harness = "codex", depends_on = [] }, { id = "second", title = "second", prompt = "second", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { first = "/job/id", first_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${first}", lease_token = "${first_token}", result = { ok = false, summary = "Startup failure" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/status", equals = "failed" },
+  { pointer = "/jobs/[stage=implement]/*/status", equals = ["failed", "cancelled"] },
+]
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${first}", idempotency_key = "resume-parallel" }
+expect = [{ pointer = "/resumed_jobs", len = 2 }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { again1 = "/job/id", again1_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${again1}", lease_token = "${again1_token}", result = { ok = true, summary = "Verified existing behavior", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { again2 = "/job/id", again2_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${again2}", lease_token = "${again2_token}", result = { ok = true, summary = "Verified existing behavior", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]

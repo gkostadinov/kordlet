@@ -1,0 +1,50 @@
+name = "an-evidence-only-answer-leases-without-a-repository-workspace"
+area = "pipeline"
+description = """
+An answer that may use only recorded evidence is leased without any checkout: its workspace is empty, whatever
+source the project enrolls, even after the run was cancelled."""
+guarantees = [9]
+covers = ["tests/test_dispatch_preflight.py::test_evidence_only_answer_never_preflights_a_repository_workspace"]
+
+[fixture.controller]
+evidence_answer_workers = ["worker"]
+
+[fixture.projects.demo]
+authorization = "Offline source preflight fixture"
+parallel_steps = true
+allowed_harnesses = ["codex"]
+github_repo = "acme/demo"
+source_sync = { remote = "origin", branches = ["main", "preview"], default_branch = "main" }
+max_attempts = 2
+test_commands = [["@python", "-m", "unittest"]]
+
+[[fixture.workers]]
+id = "worker"
+harnesses = ["codex"]
+projects = ["demo"]
+extra = { evidence_answers = true, evidence_harnesses = ["codex"] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Preserve the exact source", idempotency_key = "source", external_plan = { summary = "Approved offline plan", tasks = [{ id = "first", title = "first", prompt = "first", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/runs/${run}/cancel"
+body = {}
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Explain the recorded facts" }
+expect = [{ pointer = "/job/evidence_only", equals = true }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/stage", equals = "answer" },
+  { pointer = "/job/evidence_only", equals = true },
+  { pointer = "/job/workspace", equals = {} },
+]

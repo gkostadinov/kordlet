@@ -1,0 +1,149 @@
+name = "a-waiting-answer-shows-no-failure-and-ends-with-a-single-reply"
+area = "recovery"
+description = """
+While recovery waits for another machine to answer a question, the run shows neither a failure reply nor a failed-answer
+event; the answer step says that it waits for automatic recovery. When the second machine answers, exactly one reply is recorded
+and it is the answer."""
+guarantees = [5, 9]
+covers = ["tests/test_controller_recovery.py::test_waiting_answer_recovery_never_backfills_failure_and_final_reply_is_single"]
+
+[fixture.controller]
+evidence_answer_workers = ["a", "b"]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0 }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+extra = { evidence_answers = true, evidence_harnesses = ["codex"] }
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["claude"]
+projects = ["demo"]
+register = false
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement and verify a bounded feature", idempotency_key = "fixture", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { impl = "/job/id", impl_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${impl}", lease_token = "${impl_token}", result = { ok = true, summary = "Implemented", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { test = "/job/id", test_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${test}", lease_token = "${test_token}", result = { ok = true, summary = "Trusted checks passed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["@python", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { review = "/job/id", review_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${review}", lease_token = "${review_token}", result = { ok = true, summary = "{\"approved\": true, \"summary\": \"Looks right\"}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/status", equals = "completed" }]
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Explain the recorded evidence" }
+save = { question = "/job/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { first = "/job/id", first_token = "/job/lease_token", context = "/job/evidence_context_sha256" }
+expect = [{ pointer = "/job/stage", equals = "answer" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${first}", lease_token = "${first_token}", result = { ok = false, summary = "Account unavailable", data = { failure = { category = "authentication" } } } }
+
+[[step]]
+tick = true
+
+[[step]]
+tick = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/messages/[job_id=${question}]", len = 0 },
+  { pointer = "/events/[kind=answer.failed]", len = 0 },
+  { pointer = "/jobs/[id=${question}]/0/dispatch/reason", equals = "automatic_recovery_waiting" },
+]
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/register"
+body = { id = "b", machine = "b", harnesses = ["claude"], projects = ["demo"], capacity = 1, evidence_answers = true, evidence_harnesses = ["claude"] }
+
+[[step]]
+advance_clock = "20s"
+keep_fresh = ["a", "b"]
+
+[[step]]
+tick = true
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/claim"
+body = {}
+save = { retry = "/job/id", retry_token = "/job/lease_token" }
+expect = [{ pointer = "/job/id", equals = "${question}" }]
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/complete"
+body = { job_id = "${retry}", lease_token = "${retry_token}", result = { ok = true, summary = "Answered from the recorded evidence", data = { answer = { source = "agent_evidence", checkout = false, tool_policy = "context_only", context_sha256 = "${context}" } } } }
+
+[[step]]
+tick = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/messages/[job_id=${question}]", len = 1 },
+  { pointer = "/messages/[job_id=${question}]/0/status", equals = "answered" },
+  { pointer = "/events/[kind=answer.failed]", len = 0 },
+]

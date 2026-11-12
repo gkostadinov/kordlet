@@ -1,0 +1,56 @@
+name = "a-plan-without-source-evidence-is-never-replanned-from-an-assumed-base"
+area = "pipeline"
+description = """
+An invalid first plan is replanned only from a source the planner attested unchanged. The planner reported no source revision at all. The run records no
+base commit, is not replanned, and queues no implementation; it stops or is checked again from a fresh checkout."""
+guarantees = [3, 5]
+covers = ["tests/test_plan_transport.py::test_changed_source_or_missing_git_never_becomes_a_replan_base"]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0 }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Separate source case", idempotency_key = "source" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "This is not a task DAG", session_id = "plan-session", usage = { input_tokens = 2 } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/base_commit", exists = false },
+  { pointer = "/recovery/reason_code", not_equals = "bounded_replan" },
+  { pointer = "/jobs/[recovery_action=replan]", len = 0 },
+  { pointer = "/jobs/[stage=implement]", len = 0 },
+]

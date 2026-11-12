@@ -1,0 +1,153 @@
+name = "an-implementation-that-fails-the-worker-evidence-is-repaired-in-place-and-its-dependent-step-still-runs"
+area = "recovery"
+description = """
+A step's own evidence command rejects what its agent wrote. Recovery repairs that same step from its recorded checkpoint,
+not a new one, and the step that depends on it runs afterwards on the repaired source; the trusted tests, which need both steps'
+files, then pass and the run completes in the first cycle without any owner action."""
+guarantees = [3, 5]
+covers = ["tests/test_recovery_end_to_end.py::test_implementation_code_repair_preserves_same_task_and_queued_dag_dependents"]
+
+[fixture.projects.demo]
+authorization = "Only this isolated automatic recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+completion_action = "verify"
+max_repairs = 2
+max_attempts = 1
+test_commands = [["@python", "check.py"]]
+recovery = { enabled = true, retry_after_s = 0 }
+
+[[fixture.repos]]
+name = "demo"
+files = { "feature.txt" = "initial", "evidence.py" = "from pathlib import Path\nassert Path('feature.txt').read_text() == 'ready'\n", "check.py" = "from pathlib import Path\nassert Path('feature.txt').read_text() == 'ready'\nassert Path('dependent.txt').read_text() == 'complete'\n" }
+
+[[fixture.workers]]
+id = "worker-a"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex"]
+projects = ["demo"]
+extra = { projects = { demo = { root = "${repo.demo}", test_commands = [["@python", "check.py"]], evidence_commands = [["@python", "evidence.py"]] } } }
+
+[[fixture.workers]]
+id = "worker-b"
+kind = "process"
+machine = "host-b"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { projects = { demo = { root = "${repo.demo}", test_commands = [["@python", "check.py"]], evidence_commands = [["@python", "evidence.py"]] } } }
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+lines = [
+  "{\"type\": \"system\", \"subtype\": \"init\", \"model\": \"fake-claude\", \"tools\": [\"Write\"], \"session_id\": \"${session_id}\"}",
+  "{\"type\": \"result\", \"subtype\": \"success\", \"session_id\": \"${session_id}\", \"result\": \"{\\\"approved\\\": true, \\\"summary\\\": \\\"Fixture reviewed exact tested head\\\"}\", \"usage\": {}, \"structured_output\": {\"approved\": true, \"summary\": \"Fixture reviewed exact tested head\"}}",
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+lines = [
+  "{\"type\": \"thread.started\", \"thread_id\": \"${session_id}\"}",
+  "{\"type\": \"item.completed\", \"item\": {\"id\": \"item_0\", \"type\": \"agent_message\", \"text\": \"{\\\"approved\\\": true, \\\"summary\\\": \\\"Fixture reviewed exact tested head\\\"}\"}}",
+  "{\"type\": \"turn.completed\", \"usage\": {}}",
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "repair"
+when_stdin = ["Repair only this original DAG task"]
+times = 0
+write_files = { "feature.txt" = "ready" }
+lines = [
+  "{\"type\": \"system\", \"subtype\": \"init\", \"model\": \"fake-claude\", \"tools\": [\"Write\"], \"session_id\": \"${session_id}\"}",
+  "{\"type\": \"result\", \"subtype\": \"success\", \"session_id\": \"${session_id}\", \"result\": \"Fixture implementation recorded\", \"usage\": {}}",
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "repair"
+when_stdin = ["Repair only this original DAG task"]
+times = 0
+write_files = { "feature.txt" = "ready" }
+lines = [
+  "{\"type\": \"thread.started\", \"thread_id\": \"${session_id}\"}",
+  "{\"type\": \"item.completed\", \"item\": {\"id\": \"item_0\", \"type\": \"agent_message\", \"text\": \"Fixture implementation recorded\"}}",
+  "{\"type\": \"turn.completed\", \"usage\": {}}",
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["DEPENDENT_TASK"]
+times = 0
+write_files = { "dependent.txt" = "complete" }
+lines = [
+  "{\"type\": \"system\", \"subtype\": \"init\", \"model\": \"fake-claude\", \"tools\": [\"Write\"], \"session_id\": \"${session_id}\"}",
+  "{\"type\": \"result\", \"subtype\": \"success\", \"session_id\": \"${session_id}\", \"result\": \"Dependent fixture completed\", \"usage\": {}}",
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "implement"
+when_stdin = ["DEPENDENT_TASK"]
+times = 0
+write_files = { "dependent.txt" = "complete" }
+lines = [
+  "{\"type\": \"thread.started\", \"thread_id\": \"${session_id}\"}",
+  "{\"type\": \"item.completed\", \"item\": {\"id\": \"item_0\", \"type\": \"agent_message\", \"text\": \"Dependent fixture completed\"}}",
+  "{\"type\": \"turn.completed\", \"usage\": {}}",
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "implement"
+when_stdin = ["Implement the fixture feature"]
+times = 1
+write_files = { "feature.txt" = "broken" }
+lines = [
+  "{\"type\": \"thread.started\", \"thread_id\": \"${session_id}\"}",
+  "{\"type\": \"item.completed\", \"item\": {\"id\": \"item_0\", \"type\": \"agent_message\", \"text\": \"Fixture implementation recorded\"}}",
+  "{\"type\": \"turn.completed\", \"usage\": {}}",
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["Implement the fixture feature"]
+times = 1
+write_files = { "feature.txt" = "broken" }
+lines = [
+  "{\"type\": \"system\", \"subtype\": \"init\", \"model\": \"fake-claude\", \"tools\": [\"Write\"], \"session_id\": \"${session_id}\"}",
+  "{\"type\": \"result\", \"subtype\": \"success\", \"session_id\": \"${session_id}\", \"result\": \"Fixture implementation recorded\", \"usage\": {}}",
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Complete both dependent fixture tasks", idempotency_key = "implementation-dag", base_commit = "${head.demo}", external_plan = { summary = "Both tasks required", tasks = [{ id = "feature", title = "Feature", prompt = "Implement the fixture feature", harness = "codex", depends_on = [] }, { id = "dependent", title = "Dependent feature", prompt = "DEPENDENT_TASK: add dependent.txt", harness = "claude", depends_on = ["feature"] }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "240s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/status", equals = "completed" },
+  { pointer = "/cycle", equals = 0 },
+  { pointer = "/jobs/[stage=implement]", len = 2 },
+  { pointer = "/jobs/[stage=implement]/*/status", equals = ["succeeded", "succeeded"] },
+  { pointer = "/jobs/[stage=implement]/0/attempt", equals = 2 },
+  { pointer = "/jobs/[stage=implement]/1/attempt", equals = 1 },
+  { pointer = "/jobs/[stage=implement]/1/depends_on", len = 1 },
+  { pointer = "/jobs/[stage=merge]", len = 0 },
+  { pointer = "/jobs/[stage=deploy]", len = 0 },
+]

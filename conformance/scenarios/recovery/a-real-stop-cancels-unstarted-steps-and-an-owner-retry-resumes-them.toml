@@ -1,0 +1,122 @@
+name = "a-real-stop-cancels-unstarted-steps-and-an-owner-retry-resumes-them"
+area = "recovery"
+description = """
+When no machine is left that can take the failed step, the task stops after the wait: the step is blocked, the steps that
+had not started are cancelled and the run is blocked. The owner's retry then brings back the failed step and the cancelled ones."""
+guarantees = [5]
+covers = ["tests/test_recovery_wait.py::test_a_real_stop_cancels_unstarted_steps_and_retry_resumes_them"]
+
+[fixture.projects.demo]
+authorization = "Local recovery fixture only"
+parallel_steps = true
+allowed_harnesses = ["codex"]
+max_attempts = 2
+max_parallel = 3
+recovery = { enabled = true, retry_after_s = 60 }
+
+[[fixture.workers]]
+id = "windows"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["codex"]
+projects = ["demo"]
+register = false
+
+[[fixture.workers]]
+id = "c"
+harnesses = ["codex"]
+projects = ["demo"]
+register = false
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Sequence", idempotency_key = "seq", external_plan = { summary = "Four parts", tasks = [{ id = "clip", title = "clip", prompt = "clip", harness = "codex", depends_on = [] }, { id = "wire", title = "wire", prompt = "wire", harness = "codex", depends_on = [] }, { id = "engine", title = "engine", prompt = "engine", harness = "codex", depends_on = [] }, { id = "docs", title = "docs", prompt = "docs", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:windows"
+path = "/api/v1/workers/windows/claim"
+body = {}
+save = { clip = "/job/id", clip_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/title", equals = "clip" }]
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/register"
+body = { id = "b", machine = "b", harnesses = ["codex"], projects = ["demo"], capacity = 1 }
+
+[[step]]
+as = "worker:c"
+path = "/api/v1/workers/register"
+body = { id = "c", machine = "c", harnesses = ["codex"], projects = ["demo"], capacity = 1 }
+
+[[step]]
+as = "worker:windows"
+path = "/api/v1/workers/windows/complete"
+body = { job_id = "${clip}", lease_token = "${clip_token}", result = { ok = false, summary = "Provider unavailable", data = { failure = { category = "quota" }, git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/claim"
+body = {}
+save = { wire = "/job/id", wire_token = "/job/lease_token" }
+expect = [{ pointer = "/job/title", equals = "wire" }]
+
+[[step]]
+as = "worker:c"
+path = "/api/v1/workers/c/claim"
+body = {}
+save = { engine = "/job/id", engine_token = "/job/lease_token" }
+expect = [{ pointer = "/job/title", equals = "engine" }]
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/complete"
+body = { job_id = "${wire}", lease_token = "${wire_token}", result = { ok = true, summary = "Done", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:c"
+path = "/api/v1/workers/c/complete"
+body = { job_id = "${engine}", lease_token = "${engine_token}", result = { ok = true, summary = "Done", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/register"
+body = { id = "b", machine = "b", harnesses = ["codex"], projects = [], capacity = 1 }
+
+[[step]]
+as = "worker:c"
+path = "/api/v1/workers/register"
+body = { id = "c", machine = "c", harnesses = ["codex"], projects = [], capacity = 1 }
+
+[[step]]
+advance_clock = "100s"
+keep_fresh = ["b", "c"]
+
+[[step]]
+tick = true
+
+[[step]]
+advance_clock = "301s"
+keep_fresh = ["b", "c"]
+
+[[step]]
+tick = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/status", equals = "blocked" },
+  { pointer = "/jobs/[id=${clip}]/0/status", equals = "blocked" },
+  { pointer = "/jobs/[title=docs]/0/status", equals = "cancelled" },
+  { pointer = "/retry/available", equals = true },
+]
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${clip}", idempotency_key = "after-stop" }
+expect = [{ pointer = "/resumed_jobs", len = 2 }, { pointer = "/resumed_jobs", contains = "${clip}" }]

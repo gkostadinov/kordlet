@@ -1,0 +1,82 @@
+name = "an-uncertain-implementation-waits-a-bounded-time-and-then-stops-for-the-owner"
+area = "recovery"
+description = """
+An implementation whose worker could not confirm its cleanup may have changed the source. Recovery waits for the
+outcome to be reconciled, without spending a retry, and stops for the owner after five minutes; the step is never replayed
+in the meantime."""
+guarantees = [2, 5]
+covers = [
+  "tests/test_controller_recovery.py::test_uncertain_implementation_and_vanished_queued_target_both_stop_boundedly",
+  "tests/test_recovery.py::test_uncertain_implementation_timeout_and_cleanup_failure_require_reconciliation",
+]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0 }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement and verify a bounded feature", idempotency_key = "fixture", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Cleanup not confirmed", data = { failure = { category = "runtime", reason = "completed_cleanup_failed" }, git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/recovery/status", equals = "waiting" }]
+
+[[step]]
+advance_clock = "301s"
+keep_fresh = ["a", "b"]
+
+[[step]]
+tick = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/recovery/status", equals = "needs_owner" },
+  { pointer = "/jobs/[stage=implement]/0/attempt", equals = 1 },
+]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]

@@ -1,0 +1,76 @@
+name = "a-run-never-has-more-steps-running-than-its-projects-parallel-limit"
+area = "scheduler"
+description = """
+A project limits how many steps of one run run at the same time, however many workers are free. A step beyond the
+limit is offered to nobody until one of the running steps ends."""
+guarantees = [1]
+covers = ["swarmhub/controller.py::_eligible"]
+
+[fixture.projects.demo]
+authorization = "Local scheduler fixture only"
+parallel_steps = true
+allowed_harnesses = ["codex"]
+max_parallel = 2
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "c"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Three independent parts", idempotency_key = "request", external_plan = { summary = "Three parts", tasks = [{ id = "one", title = "One", prompt = "Implement one", harness = "codex", depends_on = [] }, { id = "two", title = "Two", prompt = "Implement two", harness = "codex", depends_on = [] }, { id = "three", title = "Three", prompt = "Implement three", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { j1 = "/job/id", t1 = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/claim"
+body = {}
+save = { j2 = "/job/id", t2 = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:c"
+path = "/api/v1/workers/c/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${j1}", lease_token = "${t1}", result = { ok = true, summary = "First part done", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { j3 = "/job/id", t3 = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:c"
+path = "/api/v1/workers/c/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[status=running]"
+len = 2

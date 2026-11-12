@@ -1,0 +1,77 @@
+name = "a-second-invalid-plan-is-not-replanned"
+area = "recovery"
+description = """
+An invalid first plan gets one automatic replan. When the replan is invalid too, recovery stops for the owner and names
+the exhausted replan budget; nothing else is queued."""
+guarantees = [5]
+covers = ["tests/test_recovery.py::test_plan_replans_are_bounded_and_history_never_gets_execution_authority"]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0 }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "A bounded requested feature", idempotency_key = "plan" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { plan1 = "/job/id", plan1_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${plan1}", lease_token = "${plan1_token}", result = { ok = true, summary = "This is not a task DAG", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/recovery/reason_code", equals = "bounded_replan" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { plan2 = "/job/id", plan2_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${plan2}", lease_token = "${plan2_token}", result = { ok = true, summary = "This is not a task DAG", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/recovery/status", equals = "needs_owner" },
+  { pointer = "/recovery/reason_code", equals = "replan_budget_exhausted" },
+]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]

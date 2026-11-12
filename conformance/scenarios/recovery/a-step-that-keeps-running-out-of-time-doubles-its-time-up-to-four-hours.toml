@@ -1,0 +1,117 @@
+name = "a-step-that-keeps-running-out-of-time-doubles-its-time-up-to-four-hours"
+area = "recovery"
+description = """
+Each time the worker has to stop a step for running out of time, the retry gets twice the time, up to 14400 seconds: the
+limits are 3600, 7200, 14400 and then 14400 again. The four timeouts differ in their exit codes, so the controller does not
+take them for one repeated failure."""
+guarantees = [2, 5, 12]
+covers = [
+  "swarmhub/controller.py::_retry",
+  "swarmhub/controller.py::_job",
+]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "codex"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0 }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex", "claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement and verify a bounded feature", idempotency_key = "fixture", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { try1 = "/job/id", try1_token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/stage", equals = "implement" },
+  { pointer = "/job/attempt", equals = 1 },
+  { pointer = "/job/limits/timeout_s", equals = 3600 },
+]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${try1}", lease_token = "${try1_token}", result = { ok = false, summary = "The worker stopped the agent because the step ran out of time.", error = "timeout", data = { agent_stopped = true, commands = [{ argv = ["agent"], returncode = 101 }] } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/recovery/status", equals = "queued" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { try2 = "/job/id", try2_token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/stage", equals = "implement" },
+  { pointer = "/job/attempt", equals = 2 },
+  { pointer = "/job/limits/timeout_s", equals = 7200 },
+]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${try2}", lease_token = "${try2_token}", result = { ok = false, summary = "The worker stopped the agent because the step ran out of time.", error = "timeout", data = { agent_stopped = true, commands = [{ argv = ["agent"], returncode = 102 }] } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/recovery/status", equals = "queued" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { try3 = "/job/id", try3_token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/stage", equals = "implement" },
+  { pointer = "/job/attempt", equals = 3 },
+  { pointer = "/job/limits/timeout_s", equals = 14400 },
+]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${try3}", lease_token = "${try3_token}", result = { ok = false, summary = "The worker stopped the agent because the step ran out of time.", error = "timeout", data = { agent_stopped = true, commands = [{ argv = ["agent"], returncode = 103 }] } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/recovery/status", equals = "queued" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { try4 = "/job/id", try4_token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/stage", equals = "implement" },
+  { pointer = "/job/attempt", equals = 4 },
+  { pointer = "/job/limits/timeout_s", equals = 14400 },
+]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${try4}", lease_token = "${try4_token}", result = { ok = false, summary = "The worker stopped the agent because the step ran out of time.", error = "timeout", data = { agent_stopped = true, commands = [{ argv = ["agent"], returncode = 104 }] } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/recovery/status", equals = "queued" }]

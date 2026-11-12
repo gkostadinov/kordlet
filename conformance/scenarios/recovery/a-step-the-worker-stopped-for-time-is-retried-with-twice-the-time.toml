@@ -1,0 +1,68 @@
+name = "a-step-the-worker-stopped-for-time-is-retried-with-twice-the-time"
+area = "recovery"
+description = """
+A step whose agent the live worker itself stopped for running out of time is retried at once, as an automatic
+recovery, with twice the time and on any machine that can take it. The first attempt is marked as settled by the stopped
+agent, so the retry does not wait for a worker restart."""
+guarantees = [2, 5]
+covers = ["tests/test_controller_recovery.py::test_a_step_the_worker_stopped_for_time_is_retried_with_twice_the_time"]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0 }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement and verify a bounded feature", idempotency_key = "fixture", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/limits/timeout_s", equals = 3600 }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "The worker stopped Codex after 1802 s because the step ran out of time.", error = "timeout", data = { agent_stopped = true } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/recovery/status", equals = "queued" }]
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/claim"
+body = {}
+save = { again = "/job/id", again_token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/id", equals = "${job}" },
+  { pointer = "/job/attempt", equals = 2 },
+  { pointer = "/job/limits/timeout_s", equals = 7200 },
+]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[id=${job}]/0/outcome_reconciled_by"
+equals = "worker_stopped_agent"

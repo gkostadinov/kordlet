@@ -1,0 +1,155 @@
+name = "a-step-gets-two-attempts-by-default-and-never-more-than-three"
+area = "leases"
+description = """
+A step is attempted twice unless the project says otherwise, a project can lower this to one attempt or raise it,
+and nothing raises it past three. After the last attempt fails the run fails and nothing more is offered."""
+guarantees = [5]
+covers = ["swarmhub/controller.py::_job"]
+
+[fixture.projects.dflt]
+authorization = "Local conformance fixture only"
+allowed_harnesses = ["codex"]
+
+[fixture.projects.one]
+authorization = "Local conformance fixture only"
+allowed_harnesses = ["codex"]
+max_attempts = 0
+
+[fixture.projects.many]
+authorization = "Local conformance fixture only"
+allowed_harnesses = ["codex"]
+max_attempts = 9
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["dflt", "one", "many"]
+capacity = 3
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "dflt", idea = "Implement feature", idempotency_key = "dflt" }
+save = { run_dflt = "/id" }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "one", idea = "Implement feature", idempotency_key = "one" }
+save = { run_one = "/id" }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "many", idea = "Implement feature", idempotency_key = "many" }
+save = { run_many = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job_dflt = "/job/id", token_dflt = "/job/lease_token" }
+expect = [{ pointer = "/job/run_id", equals = "${run_dflt}" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job_one = "/job/id", token_one = "/job/lease_token" }
+expect = [{ pointer = "/job/run_id", equals = "${run_one}" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job_many = "/job/id", token_many = "/job/lease_token" }
+expect = [{ pointer = "/job/run_id", equals = "${run_many}" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run_dflt}"
+expect = [{ pointer = "/jobs/0/max_attempts", equals = 2 }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run_one}"
+expect = [{ pointer = "/jobs/0/max_attempts", equals = 1 }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run_many}"
+expect = [{ pointer = "/jobs/0/max_attempts", equals = 3 }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job_one}", lease_token = "${token_one}", result = { ok = false, summary = "Plan failed" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run_one}"
+expect = [{ pointer = "/status", equals = "failed" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job_dflt}", lease_token = "${token_dflt}", result = { ok = false, summary = "Plan failed" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run_dflt}"
+expect = [{ pointer = "/status", equals = "planning" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job_dflt2 = "/job/id", token_dflt2 = "/job/lease_token" }
+expect = [{ pointer = "/job/run_id", equals = "${run_dflt}" }, { pointer = "/job/attempt", equals = 2 }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job_dflt2}", lease_token = "${token_dflt2}", result = { ok = false, summary = "Plan failed again" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run_dflt}"
+expect = [{ pointer = "/status", equals = "failed" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job_many}", lease_token = "${token_many}", result = { ok = false, summary = "Plan failed" } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job_many2 = "/job/id", token_many2 = "/job/lease_token" }
+expect = [{ pointer = "/job/attempt", equals = 2 }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job_many2}", lease_token = "${token_many2}", result = { ok = false, summary = "Plan failed" } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job_many3 = "/job/id", token_many3 = "/job/lease_token" }
+expect = [{ pointer = "/job/attempt", equals = 3 }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job_many3}", lease_token = "${token_many3}", result = { ok = false, summary = "Plan failed" } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
+
+[[expect]]
+get = "/api/v1/runs/${run_many}"
+pointer = "/status"
+equals = "failed"

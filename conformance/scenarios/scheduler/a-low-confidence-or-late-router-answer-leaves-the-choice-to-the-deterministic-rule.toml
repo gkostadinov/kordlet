@@ -1,0 +1,98 @@
+name = "a-low-confidence-or-late-router-answer-leaves-the-choice-to-the-deterministic-rule"
+area = "scheduler"
+description = """
+When the router answers with no real preference, or answers after its time limit, its choice is not followed. The step
+is meant for the worker that sorts first: a claim by the other worker gets no job, and the first worker's claim gets it, with the
+recorded reason saying why the router was not followed."""
+guarantees = [8]
+covers = ["tests/test_routing.py::test_uncertainty_escalates_with_deterministic_fallback"]
+
+[fixture.controller]
+router = { enabled = true, endpoint = "${router_url}", name = "fixture-router", timeout_s = 1 }
+
+[fixture.projects.demo]
+authorization = "Local routing fixture only"
+allowed_harnesses = ["codex"]
+max_parallel = 4
+
+[[fixture.workers]]
+id = "alpha"
+harnesses = ["codex"]
+projects = ["demo"]
+capacity = 4
+
+[[fixture.workers]]
+id = "beta"
+harnesses = ["codex"]
+projects = ["demo"]
+capacity = 4
+
+[[router_script]]
+answer = "low_confidence"
+choice = 1
+
+[[router_script]]
+answer = "delay"
+choice = 1
+delay_ms = 3000
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Change", idempotency_key = "run_unsure", external_plan = { summary = "Change", tasks = [{ id = "code", title = "Code", prompt = "Implement", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run_unsure = "/id" }
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job_unsure = "/job/id", token_unsure = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Change", idempotency_key = "run_late", external_plan = { summary = "Change", tasks = [{ id = "code", title = "Code", prompt = "Implement", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run_late = "/id" }
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job_late = "/job/id", token_late = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[expect]]
+get = "/api/v1/runs/${run_unsure}"
+pointer = "/events/[kind=route.selected]/0/data/reason"
+equals = "escalation_required:fixture-router_low_confidence"
+
+[[expect]]
+get = "/api/v1/runs/${run_unsure}"
+pointer = "/events/[kind=route.selected]/0/data/source"
+equals = "deterministic"
+
+[[expect]]
+get = "/api/v1/runs/${run_unsure}"
+pointer = "/events/[kind=route.selected]/0/data/worker_id"
+equals = "alpha"
+
+[[expect]]
+get = "/api/v1/runs/${run_late}"
+pointer = "/events/[kind=route.selected]/0/data/reason"
+equals = "escalation_required:fixture-router_unavailable_or_invalid"
+
+[[expect]]
+get = "/api/v1/runs/${run_late}"
+pointer = "/events/[kind=route.selected]/0/data/worker_id"
+equals = "alpha"

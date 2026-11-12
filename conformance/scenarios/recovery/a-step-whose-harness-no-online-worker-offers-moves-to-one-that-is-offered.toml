@@ -1,0 +1,64 @@
+name = "a-step-whose-harness-no-online-worker-offers-moves-to-one-that-is-offered"
+area = "recovery"
+description = """
+A queued step for Claude, while no online worker offers Claude, stays as it is for the first minutes and moves to Codex once the wait for a Claude machine has lasted ten minutes and a Codex machine is online; that machine then leases it."""
+guarantees = [5]
+covers = ["tests/test_controller_recovery.py::test_a_step_whose_harness_no_online_worker_offers_moves_to_one_that_is_offered"]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0 }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement and verify a bounded feature", idempotency_key = "claude-task", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "claude", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+advance_clock = "50s"
+keep_fresh = ["a"]
+
+[[step]]
+tick = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/jobs/[stage=implement]/0/harness", equals = "claude" }]
+
+[[step]]
+advance_clock = "601s"
+keep_fresh = ["a"]
+
+[[step]]
+tick = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/jobs/[stage=implement]/0/harness", equals = "codex" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/harness", equals = "codex" }]

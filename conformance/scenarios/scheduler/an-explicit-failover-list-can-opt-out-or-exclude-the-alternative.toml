@@ -1,0 +1,63 @@
+name = "an-explicit-failover-list-can-opt-out-or-exclude-the-alternative"
+area = "scheduler"
+description = """
+A project whose failover list is empty never moves a step to another harness, and neither does a project whose
+failover list leaves the only available harness out. The step waits with its requested harness."""
+guarantees = [5]
+covers = ["tests/test_scheduler_fallback.py::test_explicit_failover_list_can_opt_out_or_exclude_alternative"]
+
+[fixture.projects.optout]
+authorization = "Local scheduler fixture only"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "claude"
+max_parallel = 2
+failover_harnesses = []
+
+[fixture.projects.excluded]
+authorization = "Local scheduler fixture only"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "claude"
+max_parallel = 2
+failover_harnesses = ["claude"]
+
+[[fixture.workers]]
+id = "codex-node"
+harnesses = ["codex"]
+projects = ["optout", "excluded"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "optout", idea = "Implement approved behavior", idempotency_key = "optout" }
+save = { run_optout = "/id" }
+
+[[step]]
+as = "worker:codex-node"
+path = "/api/v1/workers/codex-node/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run_optout}"
+expect = [{ pointer = "/jobs/0/harness", equals = "claude" }, { pointer = "/jobs/0/status", equals = "queued" }]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "excluded", idea = "Implement approved behavior", idempotency_key = "excluded" }
+save = { run_excluded = "/id" }
+
+[[step]]
+as = "worker:codex-node"
+path = "/api/v1/workers/codex-node/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run_excluded}"
+expect = [{ pointer = "/jobs/0/harness", equals = "claude" }, { pointer = "/jobs/0/status", equals = "queued" }]
+
+[[expect]]
+get = "/api/v1/runs/${run_excluded}"
+pointer = "/events/[kind=job.harness_fallback]"
+len = 0

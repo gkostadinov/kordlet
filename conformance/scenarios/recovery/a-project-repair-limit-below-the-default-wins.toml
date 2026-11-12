@@ -1,0 +1,197 @@
+name = "a-project-repair-limit-below-the-default-wins"
+area = "recovery"
+description = """
+A project that limits its repairs to two gets two automatic repair rounds and no more, although the default is six."""
+guarantees = [5]
+covers = ["tests/test_controller_recovery.py::test_a_project_without_its_own_limit_gets_six_repairs_and_none_goes_past_ten"]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "codex"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0, max_code_repairs = 2 }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex", "claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement and verify a bounded feature", idempotency_key = "fixture", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { i0 = "/job/id", i0_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/cycle", equals = 0 }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/artifacts"
+body = { job_id = "${i0}", lease_token = "${i0_token}", name = "changes.bundle", data = "aW1wbGVtZW50YXRpb24gMA==" }
+save = { ib0_id = "/id", ib0_sha = "/sha256" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${i0}", lease_token = "${i0_token}", result = { ok = true, summary = "Implementation 0", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${ib0_id}", sha256 = "${ib0_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { t0 = "/job/id", t0_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/artifacts"
+body = { job_id = "${t0}", lease_token = "${t0_token}", name = "tested.bundle", data = "aW1wbGVtZW50YXRpb24gMA==" }
+save = { tb0_id = "/id", tb0_sha = "/sha256" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${t0}", lease_token = "${t0_token}", result = { ok = true, summary = "Trusted checks passed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${tb0_id}", sha256 = "${tb0_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }, commands = [{ argv = ["@python", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { r0 = "/job/id", r0_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${r0}", lease_token = "${r0_token}", result = { ok = true, summary = "{\"approved\": false, \"summary\": \"Source change required\"}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/cycle", equals = 1 }, { pointer = "/recovery/status", equals = "queued" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { i1 = "/job/id", i1_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/cycle", equals = 1 }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/artifacts"
+body = { job_id = "${i1}", lease_token = "${i1_token}", name = "changes.bundle", data = "aW1wbGVtZW50YXRpb24gMQ==" }
+save = { ib1_id = "/id", ib1_sha = "/sha256" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${i1}", lease_token = "${i1_token}", result = { ok = true, summary = "Implementation 1", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "cccccccccccccccccccccccccccccccccccccccc", bundle = { id = "${ib1_id}", sha256 = "${ib1_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "cccccccccccccccccccccccccccccccccccccccc" } } } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { t1 = "/job/id", t1_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/artifacts"
+body = { job_id = "${t1}", lease_token = "${t1_token}", name = "tested.bundle", data = "aW1wbGVtZW50YXRpb24gMQ==" }
+save = { tb1_id = "/id", tb1_sha = "/sha256" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${t1}", lease_token = "${t1_token}", result = { ok = true, summary = "Trusted checks passed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "cccccccccccccccccccccccccccccccccccccccc", bundle = { id = "${tb1_id}", sha256 = "${tb1_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "cccccccccccccccccccccccccccccccccccccccc" } }, commands = [{ argv = ["@python", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { r1 = "/job/id", r1_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${r1}", lease_token = "${r1_token}", result = { ok = true, summary = "{\"approved\": false, \"summary\": \"Source change required\"}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "cccccccccccccccccccccccccccccccccccccccc" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/cycle", equals = 2 }, { pointer = "/recovery/status", equals = "queued" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { i2 = "/job/id", i2_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/cycle", equals = 2 }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/artifacts"
+body = { job_id = "${i2}", lease_token = "${i2_token}", name = "changes.bundle", data = "aW1wbGVtZW50YXRpb24gMg==" }
+save = { ib2_id = "/id", ib2_sha = "/sha256" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${i2}", lease_token = "${i2_token}", result = { ok = true, summary = "Implementation 2", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "dddddddddddddddddddddddddddddddddddddddd", bundle = { id = "${ib2_id}", sha256 = "${ib2_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "dddddddddddddddddddddddddddddddddddddddd" } } } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { t2 = "/job/id", t2_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/artifacts"
+body = { job_id = "${t2}", lease_token = "${t2_token}", name = "tested.bundle", data = "aW1wbGVtZW50YXRpb24gMg==" }
+save = { tb2_id = "/id", tb2_sha = "/sha256" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${t2}", lease_token = "${t2_token}", result = { ok = true, summary = "Trusted checks passed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "dddddddddddddddddddddddddddddddddddddddd", bundle = { id = "${tb2_id}", sha256 = "${tb2_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "dddddddddddddddddddddddddddddddddddddddd" } }, commands = [{ argv = ["@python", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { r2 = "/job/id", r2_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${r2}", lease_token = "${r2_token}", result = { ok = true, summary = "{\"approved\": false, \"summary\": \"Source change required\"}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "dddddddddddddddddddddddddddddddddddddddd" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/cycle", equals = 2 },
+  { pointer = "/recovery/reason_code", equals = "code_repair_budget_exhausted" },
+  { pointer = "/recovery/requires_owner", equals = true },
+]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]

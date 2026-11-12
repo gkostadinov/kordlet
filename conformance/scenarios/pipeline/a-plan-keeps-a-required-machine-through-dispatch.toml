@@ -1,0 +1,67 @@
+name = "a-plan-keeps-a-required-machine-through-dispatch"
+area = "pipeline"
+description = """
+A machine requirement the planner puts on a task reaches the implementation step unchanged, and only a worker on
+that machine is offered the step."""
+guarantees = [8]
+covers = ["tests/test_controller.py::test_plan_preserves_required_machine_through_dispatch"]
+
+[fixture.projects.demo]
+authorization = "Implement and deploy the local test fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+deploy_commands = [["python3", "deploy.py"]]
+health_url = "http://127.0.0.1:9999/health"
+auto_deploy = true
+max_repairs = 1
+max_attempts = 1
+max_parallel = 2
+
+[[fixture.workers]]
+id = "alpha"
+harnesses = ["codex", "claude"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "beta"
+harnesses = ["codex", "claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export", idempotency_key = "one" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "{\"summary\": \"CSV export\", \"tasks\": [{\"id\": \"on-beta\", \"title\": \"Required OS\", \"prompt\": \"Implement on beta\", \"harness\": \"codex\", \"depends_on\": [], \"requirements\": {\"machines\": [\"beta\"]}}]}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/jobs/[stage=implement]/0/requirements", equals = { machines = ["beta"] } }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/stage", equals = "implement" },
+  { pointer = "/job/requirements", equals = { machines = ["beta"] } },
+]

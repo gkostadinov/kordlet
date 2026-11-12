@@ -1,0 +1,63 @@
+name = "a-retry-in-a-card-lane-restores-the-current-stage-in-the-same-run"
+area = "recovery"
+description = """
+A card whose first planning step failed for good is retried in place: the run goes back to planning, the card keeps
+its run and stays in the planning lane, and no new run is created."""
+guarantees = [5]
+covers = ["tests/test_retry.py::test_lane_retry_restores_current_stage_without_creating_a_new_run"]
+
+[fixture.projects.demo]
+authorization = "Local retry fixture only"
+parallel_steps = true
+allowed_harnesses = ["codex"]
+max_attempts = 1
+max_repairs = 0
+test_commands = [["@python", "-m", "unittest"]]
+
+[[fixture.workers]]
+id = "worker"
+machine = "local"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "A manual task", autopilot = false, idempotency_key = "manual" }
+save = { card = "/id" }
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "plan" }
+save = { run = "/run_id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { plan = "/job/id", plan_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${plan}", lease_token = "${plan_token}", result = { ok = false, summary = "Startup failed" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/status", equals = "failed" }]
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${plan}", idempotency_key = "manual" }
+expect = [{ pointer = "/status", equals = "planning" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [{ pointer = "/run_id", equals = "${run}" }, { pointer = "/lane", equals = "plan" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/runs", len = 1 }]

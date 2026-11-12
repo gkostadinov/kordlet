@@ -1,0 +1,114 @@
+name = "a-malformed-or-failed-router-answer-never-routes-and-falls-back-deterministically"
+area = "scheduler"
+description = """
+A router answer that is cut off, or an HTTP error, is never followed. The step goes to the worker that sorts first,
+the recorded reason says the router was unavailable or invalid, and an error is not retried: the next step is the one that
+meets the router's next answer."""
+guarantees = [6, 8]
+covers = [
+  "tests/test_routing.py::test_invalid_answers_never_route_from_provider_or_leak",
+  "tests/test_routing.py::test_redirect_and_nontransient_error_never_retry",
+]
+
+[fixture.controller]
+router = { enabled = true, endpoint = "${router_url}", name = "fixture-router", timeout_s = 1 }
+
+[fixture.projects.demo]
+authorization = "Local routing fixture only"
+allowed_harnesses = ["codex"]
+max_parallel = 4
+
+[[fixture.workers]]
+id = "alpha"
+harnesses = ["codex"]
+projects = ["demo"]
+capacity = 4
+
+[[fixture.workers]]
+id = "beta"
+harnesses = ["codex"]
+projects = ["demo"]
+capacity = 4
+
+[[router_script]]
+answer = "malformed"
+
+[[router_script]]
+answer = "error"
+status = 500
+
+[[router_script]]
+answer = "choice"
+choice = 1
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Change", idempotency_key = "run_cut", external_plan = { summary = "Change", tasks = [{ id = "code", title = "Code", prompt = "Implement", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run_cut = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Change", idempotency_key = "run_error", external_plan = { summary = "Change", tasks = [{ id = "code", title = "Code", prompt = "Implement", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run_error = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Change", idempotency_key = "run_choice", external_plan = { summary = "Change", tasks = [{ id = "code", title = "Code", prompt = "Implement", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run_choice = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }, { pointer = "", len = 1 }]
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[expect]]
+get = "/api/v1/runs/${run_cut}"
+pointer = "/events/[kind=route.selected]/0/data/reason"
+equals = "escalation_required:fixture-router_unavailable_or_invalid"
+
+[[expect]]
+get = "/api/v1/runs/${run_cut}"
+pointer = "/events/[kind=route.selected]/0/data/source"
+equals = "deterministic"
+
+[[expect]]
+get = "/api/v1/runs/${run_error}"
+pointer = "/events/[kind=route.selected]/0/data/reason"
+equals = "escalation_required:fixture-router_unavailable_or_invalid"
+
+[[expect]]
+get = "/api/v1/runs/${run_error}"
+pointer = "/events/[kind=route.selected]/0/data/worker_id"
+equals = "alpha"
+
+[[expect]]
+get = "/api/v1/runs/${run_choice}"
+pointer = "/events/[kind=route.selected]/0/data/source"
+equals = "fixture-router"
+
+[[expect]]
+get = "/api/v1/runs/${run_choice}"
+pointer = "/events/[kind=route.selected]/0/data/worker_id"
+equals = "beta"

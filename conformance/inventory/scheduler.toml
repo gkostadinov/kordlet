@@ -1,0 +1,119 @@
+# The v1 tests that the `scheduler` scenarios draw from, and what became of each.
+# A test either names the scenarios of this area that cover its behaviour, or the reason none does.
+
+area = "scheduler"
+
+# Cases the scenario format cannot express yet. Each is a required check of the router and the claim, not an optional
+# one: a later change to the P0-05 runner and fake router converts them into scenarios, and until then the router
+# client of P1-20 (`router_choice`) carries them as unit tests.
+#
+# - Router request log (`router_expect`): an assertion on the requests the fake router received, their bodies and
+#   whether they carried an Authorization header. Needed by the credential-redaction test and by the endpoint-swap
+#   test of `test_routing.py`. The credential-redaction case is a secret-handling guarantee (rule R6): credentials in
+#   a task's text never reach an external router, so it is a required unit test of the router client until it is a
+#   scenario.
+# - Answer kinds in the fake router: an oversized body, a truncated answer and a distribution that does not sum to
+#   one, for the oversize, truncation and distribution tests of `test_routing.py`.
+# - A step that runs while a claim waits for the router, or a step that reconfigures the controller. The claim asks
+#   the router outside its lock and checks the answer again before it leases it (the second phase of `claim` in
+#   `swarmhub/controller.py`). The scenario `a-routed-worker-that-went-offline-during-the-router-call-is-not-leased`
+#   pins that check for a worker that went offline during the call, using only the clock. Still required and not
+#   pinned: the routed worker disabled, drained or filled up by a request made while the router is answering, and a
+#   route whose harness differs from the step's. Each returns {job: null} and clears the cached route. A policy
+#   change while the router answers blocks the step before any lease instead; that is the v1 test inventoried in
+#   `pipeline`.
+# - An assertion that tells a null value from a missing key (for example `is_null`). A claim with no job returns
+#   {"job": null} in v1, and `exists = false` accepts a missing key too. The claims of these areas also check that
+#   the whole response has exactly one key, which rules out {} but not an unrelated key.
+
+[[test]]
+test = "tests/test_scheduler_fallback.py::test_unavailable_harness_falls_back_with_original_request_and_reason"
+scenarios = ["an-unavailable-harness-falls-back-with-the-original-request-and-reason"]
+
+[[test]]
+test = "tests/test_scheduler_fallback.py::test_busy_requested_harness_keeps_its_queue_assignment"
+scenarios = ["a-busy-requested-harness-keeps-its-queue-assignment"]
+
+[[test]]
+test = "tests/test_scheduler_fallback.py::test_fallback_retains_worker_machine_capability_and_stage_constraints"
+scenarios = ["a-fallback-keeps-worker-machine-capability-and-stage-constraints"]
+
+[[test]]
+test = "tests/test_scheduler_fallback.py::test_global_alternative_cannot_relax_missing_pinned_node_requirements"
+scenarios = ["a-global-alternative-cannot-relax-missing-pinned-node-requirements"]
+
+[[test]]
+test = "tests/test_scheduler_fallback.py::test_explicit_failover_list_can_opt_out_or_exclude_alternative"
+scenarios = ["an-explicit-failover-list-can-opt-out-or-exclude-the-alternative"]
+
+[[test]]
+test = "tests/test_scheduler_fallback.py::test_stale_disabled_and_wrong_project_harnesses_do_not_block_fallback"
+scenarios = ["stale-disabled-and-wrong-project-workers-do-not-block-the-fallback"]
+
+[[test]]
+test = "tests/test_scheduler_fallback.py::test_eligible_remains_a_pure_query"
+dropped = "A pure function of the stored state; the differential property test `eligibility` (P1-05) compares it with v1 and checks that the input is unchanged."
+
+[[test]]
+test = "tests/test_routing.py::test_no_worker_is_an_error"
+dropped = "Unit contract of the router client: with no eligible worker the controller never reaches it, which the pinned-step scenarios show."
+
+[[test]]
+test = "tests/test_routing.py::test_one_worker_never_calls_network_or_reads_key"
+scenarios = ["one-eligible-worker-is-chosen-without-asking-the-router-or-reading-its-key"]
+
+[[test]]
+test = "tests/test_routing.py::test_disabled_routing_is_stable_and_does_not_read_credentials"
+scenarios = ["disabled-routing-picks-the-same-worker-whatever-order-they-registered-in"]
+
+[[test]]
+test = "tests/test_routing.py::test_invalid_answers_never_route_from_provider_or_leak"
+scenarios = ["a-malformed-or-failed-router-answer-never-routes-and-falls-back-deterministically"]
+
+[[test]]
+test = "tests/test_routing.py::test_bounded_state_redacts_common_credentials_and_omits_other_fields"
+dropped = "Asserts the exact request the router receives, and credentials must never reach it (rule R6); the runner has no assertion on the fake router request log, so until a router_expect key exists this is a required unit test of the router client (P1-20)."
+
+[[test]]
+test = "tests/test_routing.py::test_private_file_required"
+scenarios = ["a-router-key-file-that-others-can-read-is-refused"]
+
+[[test]]
+test = "tests/test_routing.py::test_bounded_retry_and_authentication"
+scenarios = ["a-rate-limited-router-is-asked-once-more-and-then-followed"]
+
+[[test]]
+test = "tests/test_routing.py::test_redirect_and_nontransient_error_never_retry"
+scenarios = ["a-malformed-or-failed-router-answer-never-routes-and-falls-back-deterministically"]
+
+[[test]]
+test = "tests/test_routing.py::test_oversized_provider_response_is_rejected"
+dropped = "The fake router cannot answer with an oversized body; a P0-05 follow-up adds an oversize answer kind to the fake router, and until then the router client of P1-20 tests it."
+
+[[test]]
+test = "tests/test_routing.py::test_laya_native_confidence_is_normalized_and_traced"
+scenarios = ["a-typed-choice-is-normalized-and-traced-in-the-route-event"]
+
+[[test]]
+test = "tests/test_routing.py::test_truncation_escalates_even_when_confident"
+dropped = "The fake router cannot report truncation; a P0-05 follow-up adds a truncated answer kind to the fake router, and until then the router client of P1-20 tests it."
+
+[[test]]
+test = "tests/test_routing.py::test_endpoint_swap_uses_same_request_wire_contract"
+dropped = "Asserts the request body keys and the missing Authorization header; the runner has no assertion on the fake router request log, so a P0-05 follow-up adds a router_expect key and the router client of P1-20 tests it until then."
+
+[[test]]
+test = "tests/test_routing.py::test_factory_accepts_old_jev_settings_and_prefers_router"
+scenarios = ["the-legacy-router-section-still-configures-the-router", "the-router-section-wins-over-the-legacy-section"]
+
+[[test]]
+test = "tests/test_routing.py::test_endpoint_rejects_insecure_or_credential_urls"
+dropped = "A controller that refuses to start on an invalid endpoint cannot be expressed as a scenario; it is a unit test of the Rust router client (P1-20)."
+
+[[test]]
+test = "tests/test_routing.py::test_rounding_tolerance_is_allowed_but_invalid_totals_are_not"
+dropped = "The fake router always answers a distribution that sums to one; a P0-05 follow-up adds a bad-distribution answer kind to the fake router, and until then the router client of P1-20 tests it."
+
+[[test]]
+test = "tests/test_routing.py::test_uncertainty_escalates_with_deterministic_fallback"
+scenarios = ["a-low-confidence-or-late-router-answer-leaves-the-choice-to-the-deterministic-rule"]

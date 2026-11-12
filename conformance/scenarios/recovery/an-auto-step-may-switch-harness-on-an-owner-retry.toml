@@ -1,0 +1,71 @@
+name = "an-auto-step-may-switch-harness-on-an-owner-retry"
+area = "recovery"
+description = """
+A card on Auto lets the plan's harness flex: when the owner retries a timed-out step the step goes back to the queue with its time doubled. The timeout left the outcome of the first attempt uncertain, so the controller waited for it
+and, once the wait ran out, stopped for the owner."""
+guarantees = [5, 8]
+covers = ["tests/test_controller_recovery.py::test_an_owner_chosen_harness_survives_a_retry_and_auto_may_switch"]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0 }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Implement and verify a bounded feature", autopilot = true, idempotency_key = "card", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { card = "/id", run = "/run_id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/harness", equals = "codex" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "The step ran out of time.", error = "timeout" } }
+
+[[step]]
+advance_clock = "400s"
+keep_fresh = ["a", "b"]
+
+[[step]]
+tick = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/status", equals = "blocked" }]
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${job}", idempotency_key = "owner-retry" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/jobs/[id=${job}]/0/status", equals = "queued" },
+  { pointer = "/jobs/[id=${job}]/0/harness", equals = "claude" },
+  { pointer = "/jobs/[id=${job}]/0/limits/timeout_s", equals = 7200 },
+]

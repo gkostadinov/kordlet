@@ -1,0 +1,56 @@
+name = "an-unavailable-harness-falls-back-with-the-original-request-and-reason"
+area = "scheduler"
+description = """
+When no online worker of the matching fleet offers the harness a queued step asked for, the step moves to a
+harness the fleet does offer. The step keeps the harness it originally asked for, is still on its first attempt, and
+one event records the reason."""
+guarantees = [5]
+covers = ["tests/test_scheduler_fallback.py::test_unavailable_harness_falls_back_with_original_request_and_reason"]
+
+[fixture.projects.demo]
+authorization = "Local scheduler fixture only"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "claude"
+max_parallel = 2
+
+[[fixture.workers]]
+id = "codex-node"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement approved behavior", idempotency_key = "request" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:codex-node"
+path = "/api/v1/workers/codex-node/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/harness", equals = "codex" },
+  { pointer = "/job/requested_harness", equals = "claude" },
+  { pointer = "/job/attempt", equals = 1 },
+  { pointer = "/job/stage", equals = "plan" },
+]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=job.harness_fallback]"
+len = 1
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=job.harness_fallback]/0/data/reason"
+equals = "requested_harness_unavailable_on_matching_fleet"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=job.harness_fallback]/0/data/previous_harness"
+equals = "claude"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=job.harness_fallback]/0/data/next_harness"
+equals = "codex"

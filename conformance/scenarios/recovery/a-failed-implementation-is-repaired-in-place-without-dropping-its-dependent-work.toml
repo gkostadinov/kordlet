@@ -1,0 +1,102 @@
+name = "a-failed-implementation-is-repaired-in-place-without-dropping-its-dependent-work"
+area = "recovery"
+description = """
+When one step of a plan fails with a finding, recovery repairs that same step, not a new one, and the steps that
+depend on it still run afterwards from the original plan. Only when every step succeeded do the tests start, and no repair
+cycle was spent."""
+guarantees = [5]
+covers = ["tests/test_controller_recovery.py::test_failed_implementation_repairs_same_dag_task_without_dropping_dependent_work"]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0 }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement and verify a bounded feature", idempotency_key = "fixture", external_plan = { summary = "One task", tasks = [{ id = "first", title = "First", prompt = "Implement first feature", harness = "codex", depends_on = [] }, { id = "second", title = "Second", prompt = "Implement dependent feature", harness = "codex", depends_on = ["first"] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { first = "/job/id", first_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${first}", lease_token = "${first_token}", result = { ok = false, summary = "A concrete code finding", data = { failure = { category = "code" }, git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/recovery/status", equals = "queued" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { repair = "/job/id", repair_token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/id", equals = "${first}" },
+  { pointer = "/job/cycle", equals = 0 },
+  { pointer = "/job/depends_on", equals = [] },
+  { pointer = "/job/prompt", contains = "Implement first feature" },
+]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${repair}", lease_token = "${repair_token}", result = { ok = true, summary = "First task repaired", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { second = "/job/id", second_token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/stage", equals = "implement" },
+  { pointer = "/job/title", equals = "Second" },
+  { pointer = "/job/depends_on", equals = ["${first}"] },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/jobs/[stage=test]", len = 0 }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${second}", lease_token = "${second_token}", result = { ok = true, summary = "Dependent task implemented", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/cycle"
+equals = 0

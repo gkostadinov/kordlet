@@ -1,0 +1,124 @@
+name = "a-routed-worker-that-went-offline-during-the-router-call-is-not-leased"
+area = "scheduler"
+description = """
+A claim asks the router outside its lock and checks the answer again before it leases anything. Here the router
+names a worker that was still online when it was asked but has gone offline by the time the answer arrives (the
+answer takes a few real seconds and the worker was 41 seconds from its last contact). The claim returns {job: null}
+and records no route; the answer is forgotten, so a later claim is not held up by the first one and asks the router
+again. Once the worker has made contact again the router is asked afresh, its new answer is the one that is
+recorded and followed, and the step is leased to the worker that answer names."""
+guarantees = [8]
+covers = ["swarmhub/controller.py::claim"]
+
+[fixture.controller]
+router = { enabled = true, endpoint = "${router_url}", name = "fixture-router", timeout_s = 10 }
+
+[fixture.projects.demo]
+authorization = "Local routing fixture only"
+allowed_harnesses = ["codex"]
+max_parallel = 4
+
+[[fixture.workers]]
+id = "alpha"
+harnesses = ["codex"]
+projects = ["demo"]
+capacity = 4
+
+[[fixture.workers]]
+id = "beta"
+harnesses = ["codex"]
+projects = ["demo"]
+capacity = 4
+
+# The first answer takes five seconds and names beta; the second is immediate and names alpha.
+[[router_script]]
+answer = "delay"
+choice = 1
+probability = 0.9
+delay_ms = 5000
+model = "router-fixture-first"
+
+[[router_script]]
+answer = "choice"
+choice = 0
+probability = 0.9
+model = "router-fixture-second"
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Change", idempotency_key = "run", external_plan = { summary = "Change", tasks = [{ id = "code", title = "Code", prompt = "Implement", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { run = "/id" }
+
+# Beta's last contact is now. Forty-one seconds later it is still online (the limit is 45) when the claim starts, and
+# the five-second router answer carries the claim past the limit.
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/heartbeat"
+body = {}
+
+[[step]]
+advance_clock = "41s"
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [
+  { pointer = "/job", exists = false },
+  { pointer = "", len = 1 },
+]
+
+# Nothing was leased and nothing was routed: the job is queued with no cached route and no pending recommendation.
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/events/[kind=route.selected]", len = 0 },
+  { pointer = "/jobs/[stage=implement]/0/status", equals = "queued" },
+  { pointer = "/jobs/[stage=implement]/0/attempt", equals = 0 },
+  { pointer = "/jobs/[stage=implement]/0/routing_pending", exists = false },
+  { pointer = "/jobs/[stage=implement]/0/routing/route", exists = false },
+]
+
+# Beta makes contact again. Nothing is held back from the first claim, and the router is asked again: its second
+# answer (the immediate one) names alpha, and that is the route that is recorded and followed.
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/heartbeat"
+body = {}
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/stage", equals = "implement" },
+  { pointer = "/job/attempt", equals = 1 },
+]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]"
+len = 1
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/returned_model"
+equals = "router-fixture-second"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/worker_id"
+equals = "alpha"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=route.selected]/0/data/source"
+equals = "fixture-router"
+
+# The route is cached on the job again, now for the second answer.
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/routing/route/worker_id"
+equals = "alpha"

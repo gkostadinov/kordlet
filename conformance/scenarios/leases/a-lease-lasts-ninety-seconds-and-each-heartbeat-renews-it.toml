@@ -1,0 +1,113 @@
+name = "a-lease-lasts-ninety-seconds-and-each-heartbeat-renews-it"
+area = "leases"
+description = """
+A lease runs out ninety seconds after the claim or after the last heartbeat, whichever is later. A worker that
+stops heartbeating but reports back inside the window keeps its lease, a heartbeat inside the window extends it by
+another ninety seconds, and once the window has passed the old token is fenced for heartbeats and for completion,
+while a fresh attempt gets a new token."""
+guarantees = [1]
+covers = [
+  "swarmhub/controller.py::heartbeat",
+  "swarmhub/controller.py::_lease",
+]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+allowed_harnesses = ["codex"]
+max_attempts = 2
+max_parallel = 2
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement feature", idempotency_key = "request" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/attempt", equals = 1 }]
+
+[[step]]
+kill_worker = "a"
+
+[[step]]
+advance_clock = "80s"
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/heartbeat"
+body = { job_id = "${job}", lease_token = "${token}" }
+expect = [{ pointer = "/ok", equals = true }, { pointer = "/cancelled", equals = false }]
+
+[[step]]
+advance_clock = "80s"
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/heartbeat"
+body = { job_id = "${job}", lease_token = "${token}" }
+expect = [{ pointer = "/ok", equals = true }]
+
+[[step]]
+advance_clock = "100s"
+
+[[step]]
+tick = true
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/heartbeat"
+body = { job_id = "${job}", lease_token = "${token}" }
+status = 403
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Too late" } }
+status = 403
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/heartbeat"
+body = {}
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/claim"
+body = {}
+save = { retry = "/job/id", retry_token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/id", equals = "${job}" },
+  { pointer = "/job/attempt", equals = 2 },
+  { pointer = "/job/lease_token", not_equals = "${token}" },
+]
+
+# The new attempt has its own token: it is accepted, and the first attempt's token stays refused.
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/heartbeat"
+body = { job_id = "${job}", lease_token = "${retry_token}" }
+expect = [{ pointer = "/ok", equals = true }, { pointer = "/cancelled", equals = false }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/heartbeat"
+body = { job_id = "${job}", lease_token = "${token}" }
+status = 403
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/0/attempt_history/0/worker_id"
+equals = "a"
