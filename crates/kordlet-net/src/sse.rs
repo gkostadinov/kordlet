@@ -112,7 +112,25 @@ impl SseParser {
     }
 
     /// Parses a chunk and returns the events it completed. After an error the parser must not be used again.
+    ///
+    /// On an error the events the chunk completed before it are dropped, and the resume point is put back where it
+    /// was before the chunk, so it never moves past an event that was not returned. A reader that wants those events
+    /// uses [`SseParser::feed_partial`].
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, SseError> {
+        let before = self.last_id.clone();
+        match self.feed_partial(chunk) {
+            (events, None) => Ok(events),
+            (_, Some(error)) => {
+                self.last_id = before;
+                Err(error)
+            }
+        }
+    }
+
+    /// Parses a chunk and returns every event it completed, also when a later line of the same chunk is an error,
+    /// together with that error. The resume point covers exactly the returned events. After an error the parser
+    /// must not be used again.
+    pub fn feed_partial(&mut self, chunk: &[u8]) -> (Vec<SseEvent>, Option<SseError>) {
         let mut out = Vec::new();
         if !self.started {
             // The byte-order mark may arrive split, so hold back until three bytes or a line end are known.
@@ -120,15 +138,16 @@ impl SseParser {
             probe.extend_from_slice(chunk);
             if probe.len() < 3 && b"\xEF\xBB\xBF".starts_with(&probe) {
                 self.line = probe;
-                return Ok(out);
+                return (out, None);
             }
             self.started = true;
             let skip = if probe.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
             let rest = probe[skip..].to_vec();
-            return self.feed_started(&rest, &mut out).map(|()| out);
+            let error = self.feed_started(&rest, &mut out).err();
+            return (out, error);
         }
-        self.feed_started(chunk, &mut out)?;
-        Ok(out)
+        let error = self.feed_started(chunk, &mut out).err();
+        (out, error)
     }
 
     fn feed_started(&mut self, bytes: &[u8], out: &mut Vec<SseEvent>) -> Result<(), SseError> {
@@ -216,17 +235,24 @@ pub struct SseStream {
     parser: SseParser,
     ready: VecDeque<SseEvent>,
     done: bool,
+    /// A parse error to report once the events completed before it are delivered.
+    failed: Option<SseError>,
+    /// The id of the last event handed out (or the id resumed from), used while parsed events wait in `ready`.
+    delivered: String,
     idle: Option<Duration>,
 }
 
 impl SseStream {
     /// Reads events from a stream of byte chunks.
     pub fn from_bytes(body: impl Stream<Item = Result<Bytes, NetError>> + Send + 'static, parser: SseParser) -> Self {
+        let delivered = parser.last_event_id().to_string();
         SseStream {
             body: Box::pin(body),
+            delivered,
             parser,
             ready: VecDeque::new(),
             done: false,
+            failed: None,
             idle: None,
         }
     }
@@ -242,7 +268,11 @@ impl SseStream {
     pub async fn next(&mut self) -> Option<Result<SseEvent, NetError>> {
         loop {
             if let Some(event) = self.ready.pop_front() {
+                self.delivered.clone_from(&event.id);
                 return Some(Ok(event));
+            }
+            if let Some(error) = self.failed.take() {
+                return Some(Err(NetError::Sse(error)));
             }
             if self.done {
                 return None;
@@ -266,20 +296,27 @@ impl SseStream {
                     self.done = true;
                     return Some(Err(error));
                 }
-                Some(Ok(chunk)) => match self.parser.feed(&chunk) {
-                    Ok(events) => self.ready.extend(events),
-                    Err(error) => {
+                Some(Ok(chunk)) => {
+                    let (events, error) = self.parser.feed_partial(&chunk);
+                    self.ready.extend(events);
+                    if let Some(error) = error {
+                        // The events completed before the error are delivered first; the error ends the stream.
                         self.done = true;
-                        return Some(Err(NetError::Sse(error)));
+                        self.failed = Some(error);
                     }
-                },
+                }
             }
         }
     }
 
-    /// The id to resume from.
+    /// The id to resume from. While parsed events still wait to be handed out it is the id of the last event handed
+    /// out, so a reconnect may repeat an event but never skips one.
     pub fn last_event_id(&self) -> &str {
-        self.parser.last_event_id()
+        if self.ready.is_empty() {
+            self.parser.last_event_id()
+        } else {
+            &self.delivered
+        }
     }
 
     /// The last reconnection time the server asked for, in milliseconds.
@@ -404,6 +441,45 @@ mod tests {
         assert_eq!(
             p.feed(b"data: abc\ndata: def\n"),
             Err(SseError::EventTooLarge { limit: 6 })
+        );
+    }
+
+    #[test]
+    fn events_before_an_error_in_the_same_chunk_are_delivered_first() {
+        let mut chunk = b"id: 1\ndata: a\n\nid: 2\ndata: b\n\n".to_vec();
+        chunk.extend(std::iter::repeat_n(b'x', 64));
+        let mut p = SseParser::new(32, 1024);
+        let (events, error) = p.feed_partial(&chunk);
+        assert_eq!(events.len(), 2);
+        assert_eq!(error, Some(SseError::LineTooLong { limit: 32 }));
+        assert_eq!(p.last_event_id(), "2");
+        let mut p = SseParser::new(32, 1024);
+        assert_eq!(p.feed(&chunk), Err(SseError::LineTooLong { limit: 32 }));
+        assert_eq!(
+            p.last_event_id(),
+            "",
+            "feed drops the events, so the resume point stays before them"
+        );
+
+        let mut s = SseStream::from_bytes(
+            futures_util::stream::iter(vec![Ok(Bytes::from(chunk))]),
+            SseParser::new(32, 1024),
+        );
+        let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+        rt.block_on(async {
+            assert_eq!(s.next().await.expect("event").expect("ok").data, "a");
+            assert_eq!(s.last_event_id(), "1", "event 2 is parsed but not handed out yet");
+            assert_eq!(s.next().await.expect("event").expect("ok").data, "b");
+            assert!(matches!(
+                s.next().await,
+                Some(Err(NetError::Sse(SseError::LineTooLong { limit: 32 })))
+            ));
+            assert!(s.next().await.is_none());
+        });
+        assert_eq!(
+            s.last_event_id(),
+            "2",
+            "both delivered events are behind the resume point"
         );
     }
 

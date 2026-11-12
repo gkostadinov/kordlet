@@ -1,7 +1,7 @@
 //! Bounded bodies and exact content-type checks.
 //!
 //! v1 reads at most one byte past its limit and refuses the response when that byte arrives
-//! (`swarmhub/github_api.py:53-70`, `swarmhub/private_history.py:166-176`), and it refuses a declared
+//! (`swarmhub/github_api.py:53-70`, `swarmhub/private_history.py:172-180`), and it refuses a declared
 //! `Content-Length` above the limit before reading. [`read_bounded`] does the same and also reports how much it kept,
 //! so a caller that wants a cut body (a log tail) can have one. Content types are compared exactly on the media type:
 //! v1's `startswith("application/json")` would also accept `application/jsonp`.

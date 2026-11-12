@@ -504,10 +504,49 @@ mod tests {
                 }),
             )
             .route(
+                "/canary/redirect",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(
+                            header::LOCATION,
+                            "https://user:CANARY-7f3a@evil.example.com/CANARY-7f3a",
+                        )],
+                        CANARY_BODY,
+                    )
+                }),
+            )
+            .route(
+                "/canary/status",
+                get(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [("x-canary", "CANARY-7f3a")],
+                        CANARY_BODY,
+                    )
+                }),
+            )
+            .route(
+                "/canary/text",
+                get(|| async { ([(header::CONTENT_TYPE, "text/plain; charset=CANARY-7f3a")], CANARY_BODY) }),
+            )
+            .route(
+                "/canary/json",
+                get(|| async { ([(header::CONTENT_TYPE, "application/json")], CANARY_BODY) }),
+            )
+            .route(
+                "/canary/big",
+                get(|| async { ([("x-canary", "CANARY-7f3a")], CANARY_BODY.repeat(64)) }),
+            )
+            .route(
                 "/peer",
                 get(|ConnectInfo(addr): ConnectInfo<SocketAddr>| async move { addr.ip().to_string() }),
             )
     }
+
+    /// A marker planted in response bodies, headers and `Location`; no error may repeat it.
+    const CANARY: &str = "CANARY-7f3a";
+    const CANARY_BODY: &str = "{not json: CANARY-7f3a, token=CANARY-7f3a}";
 
     async fn serve(l: Listener) -> oneshot::Sender<()> {
         let (tx, rx) = oneshot::channel::<()>();
@@ -584,6 +623,149 @@ mod tests {
             assert!(!whole.truncated);
             assert_eq!(whole.body.len(), 4096);
         }
+    }
+
+    #[tokio::test]
+    async fn errors_from_a_response_never_repeat_what_the_server_sent() {
+        let (base, _stop) = local_server().await;
+        let client = Client::new(NetPolicy::new());
+        let g = test_grant();
+        let get = |path: &str| Request::get(&format!("{base}{path}?q={CANARY}")).expect("url");
+        let mut errors = Vec::new();
+        errors.push(client.send(&g, get("/canary/redirect")).await.expect_err("redirect"));
+        errors.push(
+            client
+                .send(&g, get("/canary/status"))
+                .await
+                .expect("send")
+                .error_for_status()
+                .expect_err("status"),
+        );
+        errors.push(
+            client
+                .send(&g, get("/canary/big").max_body(64))
+                .await
+                .expect_err("oversize"),
+        );
+        errors.push(
+            client
+                .send(&g, get("/canary/text").expect("application/json"))
+                .await
+                .expect_err("content type"),
+        );
+        errors.push(
+            client
+                .send(&g, get("/canary/json").expect("application/json"))
+                .await
+                .expect("send")
+                .json::<serde_json::Value>()
+                .expect_err("decode"),
+        );
+        let mut parser_error = crate::sse::SseParser::new(16, 64);
+        let (_, error) = parser_error.feed_partial(format!("data: {CANARY}{CANARY}\n").as_bytes());
+        errors.push(NetError::Sse(error.expect("too long")));
+        assert_eq!(errors.len(), 6);
+        assert!(matches!(errors[0], NetError::Redirect { status: 302 }));
+        assert!(matches!(errors[1], NetError::Status { status: 500 }));
+        assert!(matches!(errors[2], NetError::BodyTooLarge { limit: 64 }));
+        assert!(matches!(errors[3], NetError::ContentType { .. }));
+        assert!(matches!(errors[4], NetError::Decode));
+        for error in &errors {
+            let text = format!("{error} {error:?}");
+            assert!(!text.contains(CANARY), "{text}");
+            assert!(!text.contains("evil.example.com"), "{text}");
+            assert!(!text.contains("127.0.0.1"), "{text}");
+        }
+    }
+
+    /// Run only as a child of `the_environment_never_selects_a_proxy`, with proxy variables set in its environment.
+    #[tokio::test]
+    #[ignore = "a child of the_environment_never_selects_a_proxy"]
+    async fn proxy_environment_child() {
+        let Ok(target) = std::env::var("KORDLET_NET_TEST_TARGET") else {
+            return;
+        };
+        let resp = Client::new(NetPolicy::new())
+            .send(
+                &test_grant(),
+                Request::get(&target).expect("url").timeout(Duration::from_secs(10)),
+            )
+            .await
+            .expect("a direct request");
+        assert_eq!(
+            &resp.body[..],
+            br#"{"ok":true}"#,
+            "the answer came from the target, not the proxy"
+        );
+    }
+
+    /// A loopback listener that counts every request and answers each one itself, as a proxy would.
+    async fn counting_proxy() -> (String, Arc<std::sync::atomic::AtomicUsize>, oneshot::Sender<()>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let app = Router::new().fallback(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { "proxied" }
+        });
+        let l = tcp("127.0.0.1:0".parse().expect("addr"), NetPolicy::new()).expect("bind");
+        let addr = l.local_addr().expect("addr");
+        let (tx, rx) = oneshot::channel::<()>();
+        tokio::spawn(l.serve_with_shutdown(app, async {
+            let _ = rx.await;
+        }));
+        (format!("http://{addr}"), hits, tx)
+    }
+
+    #[tokio::test]
+    async fn the_environment_never_selects_a_proxy() {
+        use std::sync::atomic::Ordering;
+        let (base, _stop) = local_server().await;
+        let (proxy, hits, _stop_proxy) = counting_proxy().await;
+        let target = format!("{base}/json");
+        let child = {
+            let _spawning = spawn_or_socket_lock();
+            let mut cmd = tokio::process::Command::new(std::env::current_exe().expect("test binary"));
+            cmd.args([
+                "--exact",
+                "listen::tests::proxy_environment_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("KORDLET_NET_TEST_TARGET", &target)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+            for name in [
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+            ] {
+                cmd.env(name, &proxy);
+            }
+            cmd.spawn().expect("spawn the child test")
+        };
+        let out = child.wait_with_output().await.expect("child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(stdout.contains("1 passed"), "the child test ran: {stdout}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "proxy variables in the environment are ignored"
+        );
+
+        let configured = Client::try_new(NetPolicy::new().with_proxy(&proxy).expect("proxy")).expect("client");
+        let resp = configured
+            .send(&test_grant(), Request::get(&target).expect("url"))
+            .await
+            .expect("send");
+        assert_eq!(&resp.body[..], b"proxied");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "a configured proxy carries the request");
     }
 
     #[tokio::test]

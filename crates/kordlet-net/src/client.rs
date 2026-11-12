@@ -23,15 +23,16 @@
 //! Trust: the client trusts the bundled webpki roots (Mozilla's list), not the operating system's store, so a
 //! machine that relies on a private authority installed in its OS store must name that authority with
 //! [`NetPolicy::with_ca_pem`]. Once any authority is named the bundled roots are dropped and only the named ones are
-//! trusted, as v1's `ca_file` replaced its default roots (`swarmhub/__main__.py:34-35`).
+//! trusted, as v1's `ca_file` replaced its default roots (`swarmhub/__main__.py:35-36`).
 //!
 //! Timeouts: [`Client::send`] bounds the whole request, body included. [`Client::sse`] bounds only the connection and
 //! the response headers with that deadline, and then the gap between two chunks with
 //! [`NetPolicy::sse_idle_timeout`], so a stream with keep-alive comments can last for hours.
 //!
-//! Retries: the client never retries. v1's router call retries 429, 503 and 529 a bounded number of times, honouring
-//! `Retry-After` up to 5 s (`swarmhub/routing.py:100-117`); that loop belongs to the router choice service of the
-//! controller (P1-20), which can read the hint with [`Response::retry_after`].
+//! Retries: the client never retries. v1's router call retries a 429, 503 or 529 answer once, after `Retry-After`
+//! seconds clamped to 0..5 s, or 1 s when the header is missing or not a number (`swarmhub/routing.py:107-119`); that
+//! loop belongs to the router choice service of the controller (P1-20), which can read the hint with
+//! [`Response::retry_after`].
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -144,6 +145,9 @@ pub fn install_crypto_provider() {
     });
 }
 
+/// Header names that always carry a credential, marked sensitive by [`Request::header`].
+const SENSITIVE_HEADERS: [&str; 4] = ["authorization", "proxy-authorization", "cookie", "x-api-key"];
+
 /// A request.
 #[derive(Clone)]
 pub struct Request {
@@ -195,10 +199,23 @@ impl Request {
         Self::new(Method::POST, url)
     }
 
-    /// Adds a header.
-    pub fn header(mut self, name: &str, value: &str) -> Result<Self, NetError> {
+    /// Adds a header. A header that carries a credential (`Authorization`, `Proxy-Authorization`, `Cookie`,
+    /// `X-Api-Key`) is marked sensitive, so it is never logged; [`Request::secret_header`] does the same for any
+    /// other name.
+    pub fn header(self, name: &str, value: &str) -> Result<Self, NetError> {
+        let sensitive = SENSITIVE_HEADERS.iter().any(|s| name.eq_ignore_ascii_case(s));
+        self.add_header(name, value, sensitive)
+    }
+
+    /// Adds a header marked sensitive, so it is never logged.
+    pub fn secret_header(self, name: &str, value: &str) -> Result<Self, NetError> {
+        self.add_header(name, value, true)
+    }
+
+    fn add_header(mut self, name: &str, value: &str, sensitive: bool) -> Result<Self, NetError> {
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| NetError::InvalidHeader)?;
-        let value = HeaderValue::from_str(value).map_err(|_| NetError::InvalidHeader)?;
+        let mut value = HeaderValue::from_str(value).map_err(|_| NetError::InvalidHeader)?;
+        value.set_sensitive(sensitive);
         self.headers.append(name, value);
         Ok(self)
     }
@@ -249,10 +266,15 @@ impl Request {
         self
     }
 
-    /// Sets `Last-Event-ID` for resuming an event stream. An id that is not a valid header value is dropped.
+    /// Sets `Last-Event-ID` for resuming an event stream. The id is sent as its UTF-8 bytes, so a non-ASCII id
+    /// resumes too. An id with a control character cannot be a header value; it is dropped with a warning, and the
+    /// server then replays from its start.
     pub fn last_event_id(mut self, id: &str) -> Self {
-        if let Ok(value) = HeaderValue::from_str(id) {
-            self.headers.insert(HeaderName::from_static("last-event-id"), value);
+        match HeaderValue::from_bytes(id.as_bytes()) {
+            Ok(value) => {
+                self.headers.insert(HeaderName::from_static("last-event-id"), value);
+            }
+            Err(_) => tracing::warn!("an event id with a control character cannot be sent as Last-Event-ID"),
         }
         self
     }
@@ -294,14 +316,16 @@ impl Response {
         }
     }
 
-    /// The `Retry-After` hint as a number of seconds. The HTTP-date form is not read (it needs a clock), so it gives
-    /// `None`, as does a missing or malformed header.
+    /// The `Retry-After` hint as a number of seconds, decimals allowed as v1 reads it (`1.5` is 1.5 s,
+    /// `swarmhub/routing.py:113-117`). The HTTP-date form is not read (it needs a clock), so it gives `None`, as does
+    /// a missing, negative or malformed header; v1's caller then waits 1 s.
     pub fn retry_after(&self) -> Option<Duration> {
         let text = self.headers.get(http::header::RETRY_AFTER)?.to_str().ok()?.trim();
-        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
             return None;
         }
-        text.parse().ok().map(Duration::from_secs)
+        let seconds: f64 = text.parse().ok()?;
+        Duration::try_from_secs_f64(seconds).ok()
     }
 
     /// Decodes the body as JSON.
@@ -326,17 +350,33 @@ impl std::fmt::Debug for Client {
 }
 
 impl Client {
-    /// A client that follows the policy. Building it opens no connection. A policy the TLS stack cannot use (an
-    /// invalid CA certificate) yields a client whose every send fails with [`NetError::Setup`].
+    /// A client that follows the policy. Building it opens no connection. A policy that cannot be used (an invalid
+    /// CA certificate, or a proxy the policy refuses) yields a client whose every send fails with
+    /// [`NetError::Setup`]; use [`Client::try_new`] to find that out at startup instead.
     pub fn new(policy: NetPolicy) -> Self {
-        install_crypto_provider();
-        let inner = build(&policy)
+        let inner = Self::try_build(&policy)
             .inspect_err(|_| tracing::warn!("the HTTP client could not be built from its policy"))
             .ok();
         Client {
             inner,
             policy: Arc::new(policy),
         }
+    }
+
+    /// A client that follows the policy, or the reason the policy cannot be used: [`NetError::Policy`] for a proxy
+    /// the policy refuses, [`NetError::Setup`] for TLS material the stack cannot load. Opens no connection.
+    pub fn try_new(policy: NetPolicy) -> Result<Self, NetError> {
+        let inner = Self::try_build(&policy)?;
+        Ok(Client {
+            inner: Some(inner),
+            policy: Arc::new(policy),
+        })
+    }
+
+    fn try_build(policy: &NetPolicy) -> Result<reqwest::Client, NetError> {
+        install_crypto_provider();
+        policy.validate()?;
+        build(policy)
     }
 
     pub fn policy(&self) -> &NetPolicy {
@@ -346,7 +386,7 @@ impl Client {
     /// Sends one request and reads its body up to the limit. Redirects are errors; other statuses are returned.
     ///
     /// The body limit is enforced on a successful answer to a request other than `HEAD`. Any other answer is
-    /// classified by its status, as v1 does (`swarmhub/github_api.py:67-70`): its body is cut at the limit (with
+    /// classified by its status, as v1 does (`swarmhub/github_api.py:74-76`): its body is cut at the limit (with
     /// `truncated` set) instead of turning the status into [`NetError::BodyTooLarge`].
     pub async fn send(&self, g: &LiveGrant, req: Request) -> Result<Response, NetError> {
         let limit = req.max_body.unwrap_or(self.policy.max_body());
@@ -391,9 +431,8 @@ impl Client {
         let resume_from = req
             .headers
             .get("last-event-id")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_string();
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+            .unwrap_or_default();
         let mut req = req;
         req.headers
             .insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
@@ -502,6 +541,57 @@ mod tests {
     }
 
     #[test]
+    fn credential_headers_are_sensitive() {
+        let req = Request::get("https://api.example.com/")
+            .expect("url")
+            .header("X-Api-Key", "k")
+            .and_then(|r| r.header("authorization", "Basic a"))
+            .and_then(|r| r.header("Proxy-Authorization", "Basic b"))
+            .and_then(|r| r.header("cookie", "c=d"))
+            .and_then(|r| r.secret_header("x-custom-token", "t"))
+            .and_then(|r| r.header("accept", "text/plain"))
+            .expect("headers");
+        for name in [
+            "x-api-key",
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "x-custom-token",
+        ] {
+            assert!(req.headers[name].is_sensitive(), "{name}");
+        }
+        assert!(!req.headers["accept"].is_sensitive());
+    }
+
+    #[test]
+    fn a_non_ascii_event_id_is_sent_and_a_control_character_is_not() {
+        let req = Request::get("https://api.example.com/")
+            .expect("url")
+            .last_event_id("évent-1");
+        assert_eq!(req.headers["last-event-id"].as_bytes(), "évent-1".as_bytes());
+        let req = Request::get("https://api.example.com/")
+            .expect("url")
+            .last_event_id("a\x01b");
+        assert!(req.headers.get("last-event-id").is_none());
+    }
+
+    #[test]
+    fn try_new_reports_an_unusable_policy_at_once() {
+        assert!(matches!(
+            Client::try_new(NetPolicy::new().with_ca_pem(b"not a certificate".to_vec())),
+            Err(NetError::Setup)
+        ));
+        let refused = NetPolicy::new()
+            .with_proxy("http://proxy.example.com:3128")
+            .expect("bare");
+        assert!(matches!(
+            Client::try_new(refused),
+            Err(NetError::Policy(PolicyViolation::PlainHttp))
+        ));
+        assert!(Client::try_new(NetPolicy::new()).is_ok());
+    }
+
+    #[test]
     fn invalid_input_is_reported_without_the_input() {
         assert!(matches!(Request::get("not a url"), Err(NetError::InvalidUrl)));
         let bad = Request::get("https://api.example.com/")
@@ -535,7 +625,10 @@ mod tests {
             ("3", Some(Duration::from_secs(3))),
             (" 12 ", Some(Duration::from_secs(12))),
             ("-1", None),
-            ("1.5", None),
+            ("1.5", Some(Duration::from_millis(1500))),
+            ("0", Some(Duration::ZERO)),
+            ("1e3", None),
+            ("1.2.3", None),
             ("Wed, 21 Oct 2015 07:28:00 GMT", None),
         ] {
             resp.headers

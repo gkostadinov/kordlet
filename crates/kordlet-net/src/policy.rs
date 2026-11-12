@@ -91,14 +91,30 @@ impl NetPolicy {
 
     /// Sends every request through this proxy. The proxy URL follows the same rules as a request URL, except that it
     /// may not have a path, a query or a fragment. Without this call no proxy is used, whatever the environment says.
+    ///
+    /// The rules that do not depend on the rest of the policy (scheme, host, credentials, path, query, fragment) are
+    /// checked here. Whether plain HTTP may reach the proxy's host depends on [`NetPolicy::allow_http`], which may come
+    /// later in the builder chain, so it is checked by [`NetPolicy::validate`], which [`crate::Client::try_new`] calls.
     pub fn with_proxy(mut self, proxy: &str) -> Result<Self, NetError> {
         let url = Url::parse(proxy).map_err(|_| NetError::InvalidUrl)?;
-        self.check_url(&url)?;
+        match NetPolicy::check_url_shape(&url) {
+            Ok(()) | Err(NetError::Policy(PolicyViolation::PlainHttp)) => {}
+            Err(error) => return Err(error),
+        }
         if url.query().is_some() || !matches!(url.path(), "" | "/") {
             return Err(NetError::Policy(PolicyViolation::Proxy));
         }
         self.proxy = Some(url);
         Ok(self)
+    }
+
+    /// Checks the parts of the policy that depend on each other, once it is complete: the proxy must be reachable
+    /// under the policy's own plain-HTTP rule.
+    pub fn validate(&self) -> Result<(), NetError> {
+        match &self.proxy {
+            Some(url) => self.check_url(url),
+            None => Ok(()),
+        }
     }
 
     /// Trusts this certificate authority, as PEM (v1's `ca_file`). Once any authority is named, the client trusts the
@@ -181,6 +197,22 @@ impl NetPolicy {
 
     /// Checks a request URL against the policy. The error names the rule, never the URL.
     pub fn check_url(&self, url: &Url) -> Result<(), NetError> {
+        match Self::check_url_shape(url) {
+            Err(NetError::Policy(PolicyViolation::PlainHttp)) => {
+                let name = url.host().map(|h| host_text(&h)).unwrap_or_default();
+                if self.http_allowed.iter().any(|e| e.matches(&name, url.port())) {
+                    Ok(())
+                } else {
+                    Err(NetError::Policy(PolicyViolation::PlainHttp))
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// The rules that hold whatever the policy allows; plain HTTP to a host that is not loopback is reported as
+    /// [`PolicyViolation::PlainHttp`], and that check comes last.
+    fn check_url_shape(url: &Url) -> Result<(), NetError> {
         let scheme = url.scheme();
         if scheme != "http" && scheme != "https" {
             return Err(NetError::Policy(PolicyViolation::Scheme));
@@ -195,10 +227,7 @@ impl NetPolicy {
             return Err(NetError::Policy(PolicyViolation::Fragment));
         }
         if scheme == "http" && !is_loopback_host(&host) {
-            let name = host_text(&host);
-            if !self.http_allowed.iter().any(|e| e.matches(&name, url.port())) {
-                return Err(NetError::Policy(PolicyViolation::PlainHttp));
-            }
+            return Err(NetError::Policy(PolicyViolation::PlainHttp));
         }
         Ok(())
     }
@@ -306,7 +335,29 @@ mod tests {
     #[test]
     fn a_proxy_must_be_bare_and_follow_the_rules() {
         assert!(NetPolicy::new().with_proxy("http://127.0.0.1:3128").is_ok());
-        assert!(NetPolicy::new().with_proxy("http://proxy.example.com:3128").is_err());
+        let plain = NetPolicy::new()
+            .with_proxy("http://proxy.example.com:3128")
+            .expect("bare");
+        assert!(matches!(
+            plain.validate(),
+            Err(NetError::Policy(PolicyViolation::PlainHttp))
+        ));
+        assert!(
+            plain
+                .clone()
+                .allow_http("proxy.example.com", Some(3128))
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            NetPolicy::new()
+                .allow_http("proxy.example.com", None)
+                .with_proxy("http://proxy.example.com:3128")
+                .expect("bare")
+                .validate()
+                .is_ok(),
+            "the order of the builder calls does not matter"
+        );
         assert!(NetPolicy::new().with_proxy("http://u:p@localhost:3128").is_err());
         assert!(NetPolicy::new().with_proxy("http://127.0.0.1:3128/path").is_err());
         let p = NetPolicy::new().with_proxy("https://proxy.example.com").expect("proxy");
