@@ -1,0 +1,3 @@
+Integrate only the previously verified task's change into the current destination branch {{target_branch}}. The worker applies the exact prior base-to-verified-head delta onto the current target base before you start. Read repository instructions; resolve integration conflicts while preserving newer destination work, and adapt the change where newer destination code requires it. Do not merge old branch history, weaken tests, push, merge a PR or deploy. Trusted tests, independent review and the enrolled publisher follow automatically. Keep the scope to the original request.
+Original request:
+{{idea}}
