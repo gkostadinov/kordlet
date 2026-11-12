@@ -1,0 +1,33 @@
+name = "the-import-budget-admits-every-changed-task-over-successive-reads"
+area = "hub_intake"
+description = """
+A read admits at most the configured number of changed tasks, oldest first, and the next read admits the rest, so a busy
+hub cannot starve its older tasks."""
+guarantees = [9, 15]
+covers = ["tests/test_hub_intake.py::test_import_budget_eventually_admits_all_changed_tasks"]
+
+[fixture.projects.approved]
+managed = true
+completion_action = "verify"
+authorization = "Observe approved existing external work"
+
+[fixture.projects.fixture]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+hub_intake = { enabled = true, command = ["${python}", "${repo.hub}/read_only_hub.py", "${origin.hub}"], project_map = { "/original/source" = "approved" }, since = "2026-01-01T00:00:00+00:00", interval_s = 15, timeout_s = 5, max_tasks_per_poll = 1 }
+
+[[fixture.repos]]
+name = "hub"
+files = { "read_only_hub.py" = "import json, subprocess, sys\nfrom pathlib import Path\nif sys.argv[2:] not in ([\"tasks\"], [\"agents\"]):\n    raise SystemExit(92)\nraw = subprocess.run([\"git\", \"--git-dir\", sys.argv[1], \"show\", \"main:fixture.json\"], capture_output=True, text=True, check=True).stdout\nrows = json.loads(raw)\nif rows.get(\"unavailable\"):\n    print(\"Bearer fixture-private-diagnostic\", file=sys.stderr)\n    raise SystemExit(3)\nprint(json.dumps(rows[sys.argv[2]]))\n", "fixture.json" = "{\"tasks\": [{\"id\": \"task-first-one\", \"title\": \"first-one\", \"description\": \"Human-authorized existing work\", \"project\": \"/original/source\", \"created_by\": \"direct-codex\", \"owner\": \"direct-codex\", \"created_at\": \"2026-06-01T00:00:00+00:00\", \"updated_at\": \"2026-06-01T00:00:01+00:00\", \"status\": \"active\", \"note\": \"Stage: plan\\nInspecting the approved source\", \"claim\": {\"machine\": \"original-machine\"}}, {\"id\": \"task-second-one\", \"title\": \"second-one\", \"description\": \"Human-authorized existing work\", \"project\": \"/original/source\", \"created_by\": \"direct-codex\", \"owner\": \"direct-codex\", \"created_at\": \"2026-06-01T00:00:00+00:00\", \"updated_at\": \"2026-06-01T00:00:02+00:00\", \"status\": \"active\", \"note\": \"Stage: plan\\nInspecting the approved source\", \"claim\": {\"machine\": \"original-machine\"}}], \"agents\": [{\"id\": \"direct-codex\", \"machine\": \"original-machine\", \"tool\": \"codex\", \"thread\": \"original-chat-123\", \"heartbeat_at\": \"2026-06-01T00:00:01+00:00\"}]}" }
+
+[[step]]
+wait = { get = "/api/v1/board", timeout = "60s", until = [{ pointer = "/cards", len = 1 }] }
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/cards/0/title", equals = "first-one" }]
+
+[[step]]
+wait = { get = "/api/v1/board", timeout = "60s", until = [{ pointer = "/cards", len = 2 }] }

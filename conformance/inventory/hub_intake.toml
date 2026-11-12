@@ -1,0 +1,78 @@
+# Every test of tests/test_hub_intake.py. The hub is read through a fixed read-only command; the scenarios use a small script
+# of a fixture repository that answers `tasks` and `agents` from a file in that repository's origin, which a step can
+# change, so the controller's own reads see the new state without any change to the controller. The intake reads at most
+# every fifteen seconds, which is why the scenarios that need a second read wait for it.
+
+area = "hub_intake"
+
+[[test]]
+test = "tests/test_hub_intake.py::test_fixed_read_only_cli_imports_origin_without_launching_duplicate_work"
+scenarios = ["existing-hub-work-is-imported-as-a-read-only-card-without-launching-work"]
+
+[[test]]
+test = "tests/test_hub_intake.py::test_stage_transitions_use_only_exact_first_line"
+scenarios = ["hub-tasks-take-their-lane-from-the-exact-first-line-and-their-state-from-the-source-status"]
+
+[[test]]
+test = "tests/test_hub_intake.py::test_first_unknown_active_stage_defaults_to_work_and_known_stage_does_not_regress"
+scenarios = ["a-changed-hub-task-updates-its-card-and-an-older-view-or-an-unmarked-note-cannot-move-it-back"]
+
+[[test]]
+test = "tests/test_hub_intake.py::test_malformed_timestamp_neighbor_cannot_abort_healthy_import"
+dropped = "needs a task with an impossible timestamp beside a good one; the scenario format cannot hold a year-one date in a fixture without it being rejected by the importer first, so it runs as a Rust unit test of the intake in P1-20"
+
+[[test]]
+test = "tests/test_hub_intake.py::test_queued_failed_blocked_and_completed_have_truthful_distinct_states"
+scenarios = ["hub-tasks-take-their-lane-from-the-exact-first-line-and-their-state-from-the-source-status"]
+
+[[test]]
+test = "tests/test_hub_intake.py::test_cards_reject_move_edit_and_mode_change_even_idempotent_done"
+scenarios = ["an-observed-card-cannot-be-moved-edited-or-switched-to-autopilot"]
+
+[[test]]
+test = "tests/test_hub_intake.py::test_origin_dedup_survives_restart_and_unchanged_polls_do_not_add_events"
+scenarios = ["an-observed-task-keeps-its-card-after-a-restart-and-unchanged-reads-add-no-events"]
+
+[[test]]
+test = "tests/test_hub_intake.py::test_stale_source_snapshot_cannot_move_card_backwards"
+scenarios = ["a-changed-hub-task-updates-its-card-and-an-older-view-or-an-unmarked-note-cannot-move-it-back"]
+
+[[test]]
+test = "tests/test_hub_intake.py::test_since_unknown_project_unmanaged_target_and_own_worker_tasks_are_excluded"
+scenarios = ["only-recent-mapped-tasks-of-other-sessions-are-admitted"]
+
+[[test]]
+test = "tests/test_hub_intake.py::test_automatic_mapping_supports_unique_plain_name_windows_posix_and_canonical_repo"
+scenarios = ["automatic-mapping-finds-a-unique-project-by-name-path-or-repository"]
+
+[[test]]
+test = "tests/test_hub_intake.py::test_automatic_mapping_is_opt_in_ambiguous_names_skip_and_exact_map_wins"
+scenarios = ["an-ambiguous-name-is-skipped-and-an-explicit-mapping-wins"]
+
+[[test]]
+test = "tests/test_hub_intake.py::test_automatic_mapping_never_matches_other_owner_repo_or_credential_url"
+scenarios = ["automatic-mapping-never-matches-another-owner-or-a-credential-url"]
+
+[[test]]
+test = "tests/test_hub_intake.py::test_missing_agent_metadata_is_unknown_without_fabricating_harness_or_links"
+scenarios = ["missing-agent-metadata-stays-unknown"]
+
+[[test]]
+test = "tests/test_hub_intake.py::test_credentials_control_sequences_and_untrusted_execution_fields_are_not_imported"
+scenarios = ["credentials-control-sequences-and-execution-fields-are-never-imported"]
+
+[[test]]
+test = "tests/test_hub_intake.py::test_disabled_or_invalid_intake_does_not_start_a_read"
+dropped = "its claim is that something does not happen: no read is started. A black-box scenario cannot observe a read that never occurs; ported as a Rust unit test of the intake's configuration in P1-20"
+
+[[test]]
+test = "tests/test_hub_intake.py::test_unavailable_hub_preserves_cards_and_does_not_publish_raw_diagnostics"
+scenarios = ["an-unavailable-hub-is-reported-and-keeps-the-cards-without-raw-diagnostics"]
+
+[[test]]
+test = "tests/test_hub_intake.py::test_poll_is_nonblocking_single_flight_and_never_holds_controller_lock_during_read"
+dropped = "it patches the reader and inspects the controller's own lock; ported as a Rust test of the intake service in P1-20"
+
+[[test]]
+test = "tests/test_hub_intake.py::test_import_budget_eventually_admits_all_changed_tasks"
+scenarios = ["the-import-budget-admits-every-changed-task-over-successive-reads"]
