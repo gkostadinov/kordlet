@@ -1,5 +1,205 @@
 //! Resource URIs of the form `scheme:kind:id[:more]`.
+//!
+//! A URI is a scheme followed by one or more segments separated by `:`. The scheme is `[a-z][a-z0-9_.-]*`; a segment
+//! is non-empty and holds no `:`, whitespace or control character (so `branch:acme/demo:main` is valid). The known
+//! schemes have a fixed number of segments:
+//!
+//! | Scheme | Shape |
+//! |---|---|
+//! | `worktree` | `worktree:<project>` |
+//! | `ssh` | `ssh:<site>:<host>` |
+//! | `hv` | `hv:<site>:node:<name>` or `hv:<site>:vm:<id>` |
+//! | `device` | `device:<site>:<kind>:<serial>` |
+//! | `human` | `human:<owner>` |
+//! | `branch` | `branch:<repo>:<name>` |
+//!
+//! Any other scheme is accepted as opaque with at least one segment.
+
+use std::fmt;
+use std::str::FromStr;
+
+/// The longest URI accepted, in bytes.
+pub const MAX_LEN: usize = 512;
 
 /// A resource URI. Unknown schemes are accepted as opaque.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ResourceUri(String);
+
+/// Why text is not a resource URI.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UriError {
+    #[error("a resource URI is at most {MAX_LEN} bytes")]
+    TooLong,
+    #[error("a resource URI starts with a lower-case scheme")]
+    BadScheme,
+    #[error("a resource URI has at least one segment after its scheme")]
+    NoSegments,
+    #[error("a resource URI segment is non-empty and holds no colon, whitespace or control character")]
+    BadSegment,
+    #[error("a `{scheme}` URI has the shape {shape}")]
+    WrongShape { scheme: &'static str, shape: &'static str },
+}
+
+/// The schemes with a fixed shape: (scheme, segments after the scheme, shape text).
+const KNOWN: &[(&str, usize, &str)] = &[
+    ("worktree", 1, "worktree:<project>"),
+    ("ssh", 2, "ssh:<site>:<host>"),
+    ("hv", 3, "hv:<site>:node:<name> or hv:<site>:vm:<id>"),
+    ("device", 3, "device:<site>:<kind>:<serial>"),
+    ("human", 1, "human:<owner>"),
+    ("branch", 2, "branch:<repo>:<name>"),
+];
+
+impl ResourceUri {
+    /// The URI text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The scheme, for example `branch`.
+    pub fn scheme(&self) -> &str {
+        self.0.split(':').next().unwrap_or_default()
+    }
+
+    /// The segments after the scheme.
+    pub fn segments(&self) -> impl Iterator<Item = &str> {
+        self.0.split(':').skip(1)
+    }
+
+    /// Whether the scheme is one of the known, shape-checked schemes.
+    pub fn is_known_scheme(&self) -> bool {
+        KNOWN.iter().any(|(s, _, _)| *s == self.scheme())
+    }
+}
+
+impl FromStr for ResourceUri {
+    type Err = UriError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.len() > MAX_LEN {
+            return Err(UriError::TooLong);
+        }
+        let mut parts = s.split(':');
+        let scheme = parts.next().unwrap_or_default();
+        let mut chars = scheme.bytes();
+        let scheme_ok = matches!(chars.next(), Some(b'a'..=b'z'))
+            && chars.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'));
+        if !scheme_ok {
+            return Err(UriError::BadScheme);
+        }
+        let segments: Vec<&str> = parts.collect();
+        if segments.is_empty() {
+            return Err(UriError::NoSegments);
+        }
+        if segments
+            .iter()
+            .any(|seg| seg.is_empty() || seg.chars().any(|c| c.is_whitespace() || c.is_control()))
+        {
+            return Err(UriError::BadSegment);
+        }
+        if let Some((name, count, shape)) = KNOWN.iter().find(|(name, _, _)| *name == scheme) {
+            let shape_ok = segments.len() == *count && (*name != "hv" || matches!(segments[1], "node" | "vm"));
+            if !shape_ok {
+                return Err(UriError::WrongShape { scheme: name, shape });
+            }
+        }
+        Ok(ResourceUri(s.to_string()))
+    }
+}
+
+impl fmt::Display for ResourceUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl serde::Serialize for ResourceUri {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ResourceUri {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok(s: &str) -> ResourceUri {
+        s.parse().unwrap_or_else(|e| panic!("{s}: {e}"))
+    }
+
+    #[test]
+    fn known_shapes_parse() {
+        for s in [
+            "worktree:demo",
+            "ssh:site-a:host-a",
+            "hv:site-a:node:node-1",
+            "hv:site-a:vm:101",
+            "device:site-a:printer:SN123",
+            "human:user",
+            "branch:acme/demo:main",
+            "branch:acme/demo:feature/x.y",
+        ] {
+            let uri = ok(s);
+            assert!(uri.is_known_scheme());
+            assert_eq!(uri.to_string(), s);
+        }
+        let uri = ok("branch:acme/demo:main");
+        assert_eq!(uri.scheme(), "branch");
+        assert_eq!(uri.segments().collect::<Vec<_>>(), ["acme/demo", "main"]);
+    }
+
+    #[test]
+    fn unknown_schemes_are_opaque() {
+        let uri = ok("gpu:host-a:0:extra:more");
+        assert!(!uri.is_known_scheme());
+        assert_eq!(uri.segments().count(), 4);
+        ok("x.y-z_1:a");
+    }
+
+    #[test]
+    fn rejects() {
+        let cases = [
+            ("", UriError::BadScheme),
+            ("Branch:a:b", UriError::BadScheme),
+            ("1x:a", UriError::BadScheme),
+            ("noseg", UriError::NoSegments),
+            ("x:", UriError::BadSegment),
+            ("x:a::b", UriError::BadSegment),
+            ("x:a b", UriError::BadSegment),
+            ("x:a\u{0}", UriError::BadSegment),
+        ];
+        for (text, err) in cases {
+            assert_eq!(text.parse::<ResourceUri>(), Err(err), "{text:?}");
+        }
+        assert!(matches!(
+            "worktree:a:b".parse::<ResourceUri>(),
+            Err(UriError::WrongShape { .. })
+        ));
+        assert!(matches!(
+            "hv:s:box:1".parse::<ResourceUri>(),
+            Err(UriError::WrongShape { .. })
+        ));
+        assert!(matches!(
+            "branch:repo".parse::<ResourceUri>(),
+            Err(UriError::WrongShape { .. })
+        ));
+        assert_eq!(
+            format!("x:{}", "a".repeat(MAX_LEN)).parse::<ResourceUri>(),
+            Err(UriError::TooLong)
+        );
+    }
+
+    #[test]
+    fn serde_validates() {
+        let uri: ResourceUri = serde_json::from_str("\"human:user\"").unwrap();
+        assert_eq!(serde_json::to_string(&uri).unwrap(), "\"human:user\"");
+        assert!(serde_json::from_str::<ResourceUri>("\"human\"").is_err());
+    }
+}
