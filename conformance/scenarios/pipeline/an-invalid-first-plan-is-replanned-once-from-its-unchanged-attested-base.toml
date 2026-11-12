@@ -1,0 +1,102 @@
+name = "an-invalid-first-plan-is-replanned-once-from-its-unchanged-attested-base"
+area = "pipeline"
+description = """
+A planner whose answer is not a task graph, on a source that did not change, is replanned exactly once, from the
+base commit it attested. The failed answer keeps its session and usage, no implementation is queued, the replan is not
+duplicated by a controller restart or by later ticks, and a valid plan from the replan is admitted."""
+guarantees = [5]
+covers = ["tests/test_plan_transport.py::test_invalid_first_plan_pins_unchanged_attested_base_and_replans_once_across_restart"]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0 }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "A bounded requested feature", idempotency_key = "plan" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "This is not a task DAG", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } }, session_id = "plan-session", usage = { input_tokens = 2 } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/base_commit", equals = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+  { pointer = "/recovery/reason_code", equals = "bounded_replan" },
+  { pointer = "/jobs/[id=${job}]/0/result/session_id", equals = "plan-session" },
+  { pointer = "/jobs/[id=${job}]/0/result/usage", equals = { input_tokens = 2 } },
+  { pointer = "/jobs/[recovery_action=replan]", len = 1 },
+  { pointer = "/jobs/[stage=implement]", len = 0 },
+]
+
+[[step]]
+restart_controller = true
+
+[[step]]
+tick = true
+
+[[step]]
+tick = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/jobs/[recovery_action=replan]", len = 1 },
+  { pointer = "/jobs/[stage=implement]", len = 0 },
+  { pointer = "/jobs/[id=${job}]/0/result/session_id", equals = "plan-session" },
+]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/heartbeat"
+body = {}
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { replan = "/job/id", replan_token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/stage", equals = "plan" },
+  { pointer = "/job/workspace/base_commit", equals = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${replan}", lease_token = "${replan_token}", result = { ok = true, summary = "A short plan", data = { summary = "A short plan", tasks = [{ id = "feature", title = "Feature", prompt = "Implement requested behavior", harness = "codex", depends_on = [] }], git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]"
+len = 1

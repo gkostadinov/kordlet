@@ -12,12 +12,24 @@ test = "tests/test_controller.py::test_trusted_stage_policy_pins_tests_to_enroll
 scenarios = ["a-trusted-stage-policy-pins-the-tests-to-the-enrolled-machine"]
 
 [[test]]
+test = "tests/test_controller.py::test_followup_has_authoritative_machine_revision_and_bounded_prompt"
+scenarios = ["a-follow-up-question-carries-the-recorded-machine-and-revision-in-a-bounded-prompt"]
+
+[[test]]
 test = "tests/test_operator_repair.py::test_review_repair_uses_exact_test_bundle_and_preserves_old_rows_and_branch_context"
 scenarios = ["an-owner-repair-of-a-failed-review-starts-from-the-exact-test-bundle"]
 
 [[test]]
+test = "tests/test_operator_repair.py::test_failed_test_repair_and_current_card_assignment_are_honored"
+scenarios = ["an-owner-repair-of-a-failed-test-keeps-the-cards-explicit-assignment"]
+
+[[test]]
 test = "tests/test_operator_repair.py::test_repair_receipt_is_idempotent_after_restart_and_cannot_change_instructions"
 scenarios = ["an-owner-repair-receipt-is-idempotent-across-a-restart-and-cannot-change-its-instructions"]
+
+[[test]]
+test = "tests/test_operator_repair.py::test_manual_repair_does_not_inherit_an_old_request_to_advance_to_review"
+scenarios = ["a-manual-card-repair-stops-after-the-implementation"]
 
 [[test]]
 test = "tests/test_operator_repair.py::test_bad_body_old_cycle_unstarted_failure_and_cycle_budgets_are_rejected"
@@ -42,3 +54,55 @@ scenarios = ["only-the-owner-can-request-a-repair"]
 [[test]]
 test = "tests/test_operator_repair.py::test_new_implementation_runs_trusted_tests_then_independent_review"
 scenarios = ["a-repaired-implementation-runs-the-trusted-tests-and-an-independent-review-again"]
+
+[[test]]
+test = "tests/test_dispatch_preflight.py::test_source_enrollment_change_returns_http200_and_blocks_before_routing_or_lease"
+dropped = "Needs a reconfigure step in the scenario format: the project's enrolled source branches must change while a run is queued, and the controller configuration is fixed for a whole scenario."
+
+[[test]]
+test = "tests/test_dispatch_preflight.py::test_fixed_policy_owner_retry_reclaims_same_zero_attempt_job_and_checkpoint"
+dropped = "Needs a reconfigure step in the scenario format: the dispatch block it recovers from is caused by removing and restoring the project's enrolled source branches."
+
+[[test]]
+test = "tests/test_dispatch_preflight.py::test_zero_attempt_is_retryable_only_for_dispatch_blocked_not_arbitrary_failure"
+dropped = "Needs a reconfigure step in the scenario format: a dispatch-blocked step only exists after the project's enrolled source branches changed."
+
+[[test]]
+test = "tests/test_dispatch_preflight.py::test_policy_change_while_router_runs_is_blocked_before_second_phase_lease"
+dropped = "Needs a reconfigure step and a concurrent step in the scenario format: the project's source enrollment must change while a claim waits for the router."
+
+[[test]]
+test = "tests/test_dispatch_preflight.py::test_parallel_workflow_queues_cancel_but_readonly_question_stays_queued"
+dropped = "Needs a reconfigure step in the scenario format: the dispatch block that cancels the queued steps is caused by removing the project's enrolled source branches."
+
+[[test]]
+test = "tests/test_dispatch_preflight.py::test_evidence_only_answer_never_preflights_a_repository_workspace"
+scenarios = ["an-evidence-only-answer-leases-without-a-repository-workspace"]
+
+[[test]]
+test = "tests/test_plan_transport.py::test_claude_native_plan_schema_preserves_readonly_permission_and_scope_requirements"
+scenarios = ["a-claude-plan-uses-the-native-schema-read-only-and-arrives-whole-above-24000-characters"]
+
+[[test]]
+test = "tests/test_plan_transport.py::test_native_claude_and_codex_plans_over_24k_arrive_as_full_objects_not_summary_json"
+scenarios = ["a-claude-plan-uses-the-native-schema-read-only-and-arrives-whole-above-24000-characters", "a-codex-plan-above-24000-characters-arrives-as-a-whole-object"]
+
+[[test]]
+test = "tests/test_plan_transport.py::test_exact_large_fence_compatibility_and_prose_outro_is_never_salvaged"
+scenarios = ["a-large-fenced-plan-is-accepted-but-prose-after-the-fence-is-never-salvaged"]
+
+[[test]]
+test = "tests/test_plan_transport.py::test_oversized_plan_cannot_be_clipped_into_an_accepted_document"
+scenarios = ["an-oversized-plan-is-never-clipped-into-an-accepted-document"]
+
+[[test]]
+test = "tests/test_plan_transport.py::test_invalid_first_plan_pins_unchanged_attested_base_and_replans_once_across_restart"
+scenarios = ["an-invalid-first-plan-is-replanned-once-from-its-unchanged-attested-base"]
+
+[[test]]
+test = "tests/test_plan_transport.py::test_changed_source_or_missing_git_never_becomes_a_replan_base"
+scenarios = ["a-plan-from-changed-source-is-never-replanned-from-that-source", "a-plan-without-source-evidence-is-never-replanned-from-an-assumed-base"]
+
+[[test]]
+test = "tests/test_plan_transport.py::test_typed_large_data_plan_is_admitted_but_cycle_and_disallowed_harness_remain_blocked"
+scenarios = ["a-large-typed-plan-is-admitted-while-cycles-and-unknown-harnesses-stay-refused"]

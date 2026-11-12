@@ -1,0 +1,101 @@
+name = "an-owner-repair-of-a-failed-test-keeps-the-cards-explicit-assignment"
+area = "pipeline"
+description = """
+A card whose owner picked a harness and a machine keeps both through an owner repair, even when the project's
+repair harness is another one. The repair starts from the failed test's own bundle and the card stays linked to the same
+run, back in the implementation lane and on autopilot."""
+guarantees = [5, 8]
+covers = ["tests/test_operator_repair.py::test_failed_test_repair_and_current_card_assignment_are_honored"]
+
+[fixture.projects.demo]
+authorization = "Repair only this isolated fixture"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+repair_harness = "codex"
+review_harness = "codex"
+max_repairs = 0
+github_repo = "acme/demo"
+source_sync = { remote = "origin", branches = ["main", "preview"], default_branch = "main" }
+test_commands = [["@python", "-m", "unittest"]]
+completion_action = "verify"
+merge_policy = "never"
+
+[[fixture.workers]]
+id = "alpha"
+harnesses = ["codex", "claude"]
+projects = ["demo"]
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:create", "runs:read", "runs:message", "nodes:manage", "cards:merge", "runs:deploy"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Implement the original human feature", autopilot = true, assignee = { harness = "claude", worker_id = "alpha" }, idempotency_key = "card", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement the feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { card = "/id", run = "/run_id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { impl = "/job/id", impl_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }, { pointer = "/job/harness", equals = "claude" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/artifacts"
+body = { job_id = "${impl}", lease_token = "${impl_token}", name = "changes.bundle", data = "aW1wbGVtZW50YXRpb24gY2hlY2twb2ludA==" }
+save = { impl_bundle_id = "/id", impl_bundle_sha = "/sha256" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${impl}", lease_token = "${impl_token}", result = { ok = true, summary = "Original implementation", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${impl_bundle_id}", sha256 = "${impl_bundle_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { test = "/job/id", test_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/artifacts"
+body = { job_id = "${test}", lease_token = "${test_token}", name = "tested.bundle", data = "ZXhhY3QgY2hlY2twb2ludCBieXRlcw==" }
+save = { test_bundle_id = "/id", test_bundle_sha = "/sha256" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${test}", lease_token = "${test_token}", result = { ok = false, summary = "Recorded test receipt", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${test_bundle_id}", sha256 = "${test_bundle_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }, commands = [{ argv = ["@python", "-m", "unittest"], returncode = 1 }] } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/status", equals = "failed" }]
+
+[[step]]
+path = "/api/v1/runs/${run}/repair"
+body = { job_id = "${test}", idempotency_key = "repair" }
+expect = [
+  { pointer = "/job/harness", equals = "claude" },
+  { pointer = "/job/requirements/worker_id", equals = "alpha" },
+  { pointer = "/job/repair_bundle", equals = { id = "${test_bundle_id}", sha256 = "${test_bundle_sha}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } },
+  { pointer = "/new_cycle", equals = 1 },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/run_id", equals = "${run}" },
+  { pointer = "/lane", equals = "implement" },
+  { pointer = "/autopilot", equals = true },
+]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[operator_repair=true]/0/harness"
+equals = "claude"

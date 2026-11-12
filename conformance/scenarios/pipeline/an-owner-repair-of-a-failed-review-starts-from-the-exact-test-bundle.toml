@@ -15,7 +15,7 @@ planner_harness = "codex"
 repair_harness = "claude"
 review_harness = "codex"
 max_repairs = 0
-github_repo = "owner/repo"
+github_repo = "acme/demo"
 source_sync = { remote = "origin", branches = ["main", "preview"], default_branch = "main" }
 test_commands = [["@python", "-m", "unittest"]]
 completion_action = "verify"
