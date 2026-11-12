@@ -1,0 +1,132 @@
+name = "a-busy-authorized-worker-keeps-the-question-queued-with-a-visible-wait"
+area = "answers"
+description = """
+A question that waits only because its worker is busy is not failed when the wait limit passes: it stays queued and
+says the workers are busy, and the question the worker is answering keeps running."""
+guarantees = [6, 15]
+covers = ["tests/test_followup.py::test_busy_authorized_worker_keeps_question_queued_with_visible_wait"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "claude"
+max_attempts = 2
+max_parallel = 2
+test_commands = [["true"]]
+completion_action = "verify"
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "old-node"
+projects = ["demo"]
+machine = "old-machine"
+
+[[fixture.workers]]
+id = "codex-node"
+harnesses = ["codex"]
+projects = ["demo"]
+register = false
+machine = "codex-node"
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement a local feature", idempotency_key = "history" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Plan ready", "tasks": [{"id": "a", "title": "A", "prompt": "Implement a local feature", "harness": "claude", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Historical source was verified", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "test" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Tests pass", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["true"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "review" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:old-node"
+path = "/api/v1/workers/old-node/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"approved": true, "summary": "Reviewed"}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/status", equals = "completed" }]
+save = { summary = "/summary" }
+
+[[step]]
+method = "DELETE"
+path = "/api/v1/nodes/old-node"
+
+[[step]]
+as = "worker:codex-node"
+path = "/api/v1/workers/register"
+body = { id = "codex-node", machine = "codex-node", harnesses = ["codex"], projects = ["demo"], capacity = 1 }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Which machine performed the work?" }
+save = { first_job = "/job/id" }
+
+[[step]]
+as = "worker:codex-node"
+path = "/api/v1/workers/codex-node/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "answer" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Explain the source revision" }
+save = { second_job = "/job/id" }
+
+[[step]]
+advance_clock = "130s"
+keep_fresh = ["codex-node"]
+
+[[step]]
+tick = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/jobs/[id=${second_job}]/0/status", equals = "queued" },
+  { pointer = "/jobs/[id=${second_job}]/0/dispatch/reason", equals = "workers_busy" },
+  { pointer = "/jobs/[id=${first_job}]/0/status", equals = "running" },
+]
