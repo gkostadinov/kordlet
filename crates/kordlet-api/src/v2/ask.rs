@@ -15,7 +15,6 @@ use axum::response::Response;
 use axum::routing::get;
 use http::StatusCode;
 use kordlet_domain::config::FRESH_SECONDS;
-use kordlet_domain::entities::run::V1Entity;
 use kordlet_domain::View;
 use kordlet_types::{IndexArg, TsUs, parse_rfc3339, rfc3339};
 use serde::Deserialize;
@@ -547,6 +546,7 @@ pub fn routes() -> Router<AppState> {
 
 #[cfg(test)]
 mod tests {
+    use kordlet_domain::entities::run::V1Entity;
     use kordlet_domain::entities::run::Run;
     use kordlet_domain::entities::step::Step;
     use kordlet_domain::entities::worker::Worker;

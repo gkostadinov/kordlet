@@ -14,7 +14,6 @@ use axum::extract::State;
 use axum::response::Response;
 use axum::routing::get;
 use http::StatusCode;
-use kordlet_domain::entities::run::V1Entity;
 use kordlet_domain::{View, attention};
 use kordlet_types::{FailureCode, GateResult, IndexArg, TsUs, rfc3339};
 use serde_json::{Map, Value, json};
@@ -169,6 +168,7 @@ pub fn routes() -> Router<AppState> {
 
 #[cfg(test)]
 mod tests {
+    use kordlet_domain::entities::run::V1Entity;
     use kordlet_domain::entities::run::Run;
     use kordlet_domain::entities::step::Step;
     use kordlet_domain::view::MemView;
