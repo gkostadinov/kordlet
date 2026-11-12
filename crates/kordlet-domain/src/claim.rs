@@ -1,8 +1,66 @@
-//! The two-phase claim. Not built yet: P1-02 fills the bodies.
+//! The two-phase claim (`controller.py:685-886`).
+//!
+//! v1 scans the queue under its lock, asks the external router outside the lock, and grants in a second
+//! transaction after re-validating. Here the first phase is one decision: when the route is a policy route (a
+//! question, a plan or brainstorm round, a trusted command stage) or a cached one, the grant follows in the same
+//! decision, on top of the scan's writes, exactly as v1's second transaction reads the first one's. When the
+//! external router must choose, the decision stores the routing ticket on the step (`routing_pending`, as v1
+//! does), asks through `Outbound::RouteChoice` and answers `Reply::ClaimPending`. `Cmd::RouteAnswered` records the
+//! answer on the ticket, and the claim submitted again with the ticket takes v1's re-validation path. A ticket
+//! older than 60 s is ignored; the 30 s route cache applies as in v1.
+//!
+//! The token is generated here, written to the journal only as its hash (`lease_token_sha256` and the
+//! `LeaseOp::Put` row), and handed to the facade once, in `Reply::Claim`.
 
-use serde_json::Value;
+use kordlet_types::NewEvent;
+use serde_json::{Map, Value};
 
-use crate::engine::{Ctx, Decision, Rejection};
+use crate::engine::{Ctx, Decision, LeaseOp, Outbound, Rejection};
+use crate::entities::run::{BlockCause, Run, RunStatus, truthy};
+use crate::entities::step::{PRIVATE_FIELDS, Step};
+use crate::entities::worker::Worker;
+use crate::lease::{
+    Seams, Wired, Work, clip, dict, float, is_set, new_token, number, obj, object, py_round, redact_v1, seconds_since,
+    seen, seen_op, status_of, text, token_hex16, token_sha256, v1_now, v1_time,
+};
+use crate::reply::Reply;
+use crate::sched::eligible::Eligibility;
+use crate::sched::workspace::WorkspaceDecision;
+
+/// How long a routing ticket stays valid (`controller.py:787`).
+pub const TICKET_SECONDS: f64 = 60.0;
+/// How long a chosen route is reused for the same candidates (`controller.py:780`).
+pub const ROUTE_CACHE_SECONDS: f64 = 30.0;
+
+/// The project configuration a claimed step carries to its worker (`controller.py:871`).
+pub const PROJECT_CONFIG_KEYS: [&str; 16] = [
+    "test_commands",
+    "deploy_commands",
+    "health_url",
+    "auto_deploy",
+    "authorization",
+    "base_ref",
+    "repo_url",
+    "health_commit_field",
+    "merge_commands",
+    "auto_merge",
+    "merge_enabled",
+    "github_repo",
+    "merge_policy",
+    "auto_install_dependencies",
+    "direct_push",
+    "default_branch",
+];
+
+/// v1 `interactive_job`: a context-only follow-up answer.
+pub fn interactive_job(job: &Map<String, Value>) -> bool {
+    text(job, "stage") == "answer" && job.get("evidence_only") == Some(&Value::Bool(true))
+}
+
+/// v1 `after_completion`: questions and environment deploys may run on a finished task.
+pub fn after_completion(job: &Map<String, Value>) -> bool {
+    text(job, "stage") == "answer" || is_set(job, "environment")
+}
 
 /// v1 `claim` (`controller.py:685-886`). Answers `Reply::Claim`, or `Reply::ClaimPending` with an
 /// `Outbound::RouteChoice` while the external router chooses; the claim then comes back with the ticket.
@@ -12,12 +70,1018 @@ pub fn claim(
     interactive: bool,
     ticket: Option<&str>,
 ) -> Result<Decision, Rejection> {
-    let _ = (ctx, worker_id, interactive, ticket);
-    todo!("P1-02: claim::claim")
+    claim_with(ctx, worker_id, interactive, ticket, &Wired)
 }
 
-/// Records the external router's answer for a routing ticket.
+/// Records the external router's answer for a routing ticket. An answer for an unknown or expired ticket changes
+/// nothing; an answer that names no worker is v1's `router_unavailable` fallback (the first candidate by id).
 pub fn route_answered(ctx: &mut Ctx<'_>, ticket: &str, answer: &Value) -> Result<Decision, Rejection> {
-    let _ = (ctx, ticket, answer);
-    todo!("P1-02: claim::route_answered")
+    let Some(step) = ticketed(ctx.view, ticket) else {
+        return Ok(Decision::empty());
+    };
+    let mut job = dict(&step);
+    let mut pending = object(&job, "routing_pending");
+    if number(&pending, "until", 0.0) <= v1_time(ctx.now) {
+        return Ok(Decision::empty());
+    }
+    let route = match answer.as_object() {
+        Some(route) if route.get("worker_id").is_some_and(Value::is_string) => route.clone(),
+        _ => {
+            let first = pending
+                .get("candidates")
+                .and_then(Value::as_array)
+                .and_then(|c| c.first())
+                .cloned();
+            let Some(first) = first else {
+                return Ok(Decision::empty());
+            };
+            fallback_route(first, harness_of(&job), "router_unavailable", "deterministic")
+        }
+    };
+    pending.insert("answer".into(), Value::Object(route));
+    job.insert("routing_pending".into(), Value::Object(pending));
+    let mut work = Work::new(ctx);
+    work.put::<Step>(step.id(), &job);
+    Ok(Decision::events(work.events))
+}
+
+/// The queued step that holds this routing ticket.
+fn ticketed(view: &dyn crate::view::View, ticket: &str) -> Option<Step> {
+    view.queued_steps().into_iter().find(|s| {
+        s.routing_pending
+            .get()
+            .and_then(|p| p.get("id"))
+            .and_then(Value::as_str)
+            == Some(ticket)
+    })
+}
+
+fn harness_of(job: &Map<String, Value>) -> Value {
+    job.get("harness").cloned().unwrap_or(Value::Null)
+}
+
+fn fallback_route(worker: Value, harness: Value, reason: &str, source: &str) -> Map<String, Value> {
+    obj([
+        ("worker_id", worker),
+        ("harness", harness),
+        ("source", Value::from(source)),
+        ("reason", Value::from(reason)),
+        ("usage", Value::Object(Map::new())),
+    ])
+}
+
+fn no_job(events: Vec<NewEvent>) -> Decision {
+    let mut decision = Decision::events(events);
+    decision.reply = Reply::Claim { job: None };
+    decision
+}
+
+fn paused(work: &mut Work<'_, '_>) -> bool {
+    work.setting("paused").is_some_and(|p| truthy(&p))
+}
+
+/// Whether every dependency of the step succeeded (a missing dependency has not).
+fn dependencies_done(work: &mut Work<'_, '_>, job: &Map<String, Value>) -> bool {
+    let deps: Vec<String> = job
+        .get("depends_on")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.as_str().map(str::to_string))
+        .collect();
+    deps.iter()
+        .all(|d| work.step(d).is_some_and(|s| status_of(&s) == "succeeded"))
+}
+
+/// v1 `_eligible` over every worker: the eligible workers that did not fail this step before, else all of them.
+fn candidates(work: &mut Work<'_, '_>, step: &Step, seams: &dyn Seams) -> Vec<Worker> {
+    work.with(|c| {
+        let mut preferred = Vec::new();
+        let mut all = Vec::new();
+        for worker in c.view.workers() {
+            if let Eligibility::Eligible { preferred: p } = seams.eligible(c.view, step, &worker, c.config, c.now) {
+                if p {
+                    preferred.push(worker.clone());
+                }
+                all.push(worker);
+            }
+        }
+        if preferred.is_empty() { all } else { preferred }
+    })
+}
+
+fn sorted_ids(workers: &[Worker]) -> Vec<Value> {
+    let mut ids: Vec<String> = workers.iter().map(|w| w.id().to_string()).collect();
+    ids.sort();
+    ids.into_iter().map(Value::String).collect()
+}
+
+/// v1 `claim` with its seams passed in.
+pub(crate) fn claim_with(
+    ctx: &mut Ctx<'_>,
+    worker_id: &str,
+    interactive: bool,
+    ticket: Option<&str>,
+    seams: &dyn Seams,
+) -> Result<Decision, Rejection> {
+    if let Some(ticket) = ticket {
+        return resume(ctx, worker_id, ticket, seams);
+    }
+    let recovered = crate::expiry::recover_with(ctx, seams);
+    let mut work = Work::new(ctx);
+    work.events = recovered;
+    if paused(&mut work) {
+        return Ok(no_job(work.events));
+    }
+    let caller = work
+        .step_view_worker(worker_id)
+        .ok_or_else(|| Rejection::BadRequest("Register worker first".to_string()))?;
+    let events = work.events;
+    let now = ctx.now;
+    let mut decision = seen(ctx, worker_id, |ctx| {
+        let mut work = Work::new(ctx);
+        work.events = events;
+        scan(&mut work, worker_id, &caller, interactive, seams)
+    })?;
+    decision.leases.insert(0, seen_op(worker_id, now));
+    Ok(decision)
+}
+
+impl Work<'_, '_> {
+    fn step_view_worker(&mut self, id: &str) -> Option<Worker> {
+        self.with(|c| c.view.worker(id))
+    }
+}
+
+/// The first phase: the queue scan in insertion order, up to the routing decision.
+fn scan(
+    work: &mut Work<'_, '_>,
+    worker_id: &str,
+    caller: &Worker,
+    interactive: bool,
+    seams: &dyn Seams,
+) -> Result<Decision, Rejection> {
+    let now = v1_time(work.ctx.now);
+    let caller_lane = caller.interactive_lane.get() == Some(&true);
+    let ids: Vec<String> = work.with(|c| c.view.queued_steps().iter().map(|s| s.id().to_string()).collect());
+    let mut prepared = None;
+    for id in ids {
+        let Some(step) = work.step(&id) else {
+            continue;
+        };
+        let job = dict(&step);
+        if status_of(&step) != "queued" {
+            continue;
+        }
+        // Workers with an interactive lane take questions only through that lane.
+        if interactive != (interactive_job(&job) && caller_lane) {
+            continue;
+        }
+        let Some(run) = work.run(step.run_id()) else {
+            continue;
+        };
+        if run.is_terminal() && !after_completion(&job) {
+            continue;
+        }
+        if number(&job, "recovery_not_before", 0.0).max(number(&job, "publication_not_before", 0.0)) > now {
+            continue;
+        }
+        if is_set(&job, "publication_pending") {
+            let authority = work.with(|c| seams.publication_authority(c.view, c.config, &run, &step, false));
+            match authority {
+                Ok(_) => {}
+                Err(Rejection::Forbidden(text)) => return Err(Rejection::Forbidden(text)),
+                Err(_) => {
+                    let summary = "Publication enrollment or exact verification changed; reconcile the existing PR before continuing";
+                    work.part(|c| seams.publication_stop(c, &run, &step, summary));
+                    continue;
+                }
+            }
+        }
+        if !dependencies_done(work, &job) {
+            continue;
+        }
+        if !is_set(&job, "evidence_only") {
+            let decision = work.with(|c| seams.workspace(c.view, &step, caller));
+            if let WorkspaceDecision::Refused(message) = decision {
+                block_dispatch(work, &run, &step, &message, seams);
+                continue;
+            }
+        }
+        work.part(|c| seams.fallback_harness(c, &run, &step));
+        let Some(step) = work.step(&id) else {
+            continue;
+        };
+        work.part(|c| seams.take_free_harness(c, &run, &step, caller));
+        let Some(step) = work.step(&id) else {
+            continue;
+        };
+        let found = candidates(work, &step, seams);
+        if !found.iter().any(|w| w.id() == worker_id) {
+            continue;
+        }
+        let key = sorted_ids(&found);
+        let mut job = dict(&step);
+        let cached = object(&job, "routing");
+        let fresh_cache = cached.get("candidates") == Some(&Value::Array(key.clone()))
+            && now - number(&cached, "at", 0.0) < ROUTE_CACHE_SECONDS;
+        let route = cached
+            .get("route")
+            .and_then(Value::as_object)
+            .filter(|_| fresh_cache)
+            .cloned();
+        let mut ticket = None;
+        if route.is_none() {
+            let pending = object(&job, "routing_pending");
+            if number(&pending, "until", 0.0) > now {
+                continue;
+            }
+            let id_hex = work.with(|c| token_hex16(&mut *c.entropy));
+            job.insert(
+                "routing_pending".into(),
+                Value::Object(obj([
+                    ("id", Value::from(id_hex.as_str())),
+                    ("until", float(now + TICKET_SECONDS)),
+                ])),
+            );
+            work.put::<Step>(&id, &job);
+            ticket = Some(id_hex);
+        }
+        prepared = Some((id, found, route, ticket));
+        break;
+    }
+    let Some((id, found, route, ticket)) = prepared else {
+        return Ok(no_job(std::mem::take(&mut work.events)));
+    };
+    let Some(proposed) = work.step(&id) else {
+        return Ok(no_job(std::mem::take(&mut work.events)));
+    };
+    let job = dict(&proposed);
+    let ids = sorted_ids(&found);
+    let first = ids.first().cloned().unwrap_or(Value::Null);
+    let route = match route {
+        Some(route) => route,
+        None if interactive_job(&job) => {
+            // Instant policy routing: prefer a free question lane, then the least busy machine.
+            let running = work.with(|c| c.view.running_steps());
+            let load = |w: &Worker| {
+                running
+                    .iter()
+                    .filter(|s| s.worker_id.as_deref() == Some(w.id()))
+                    .count()
+            };
+            let pick = found
+                .iter()
+                .min_by_key(|w| (w.interactive_lane.get() != Some(&true), load(w), w.id().to_string()))
+                .map_or(Value::Null, |w| Value::from(w.id()));
+            fallback_route(pick, harness_of(&job), "instant_answer_dispatch", "policy")
+        }
+        None if ["plan", "brainstorm"].contains(&proposed.stage()) => {
+            let preferred = job.get("brainstorm_preferred_worker").cloned().unwrap_or(Value::Null);
+            let pick = if found.iter().any(|w| Some(w.id()) == preferred.as_str()) {
+                preferred
+            } else {
+                first
+            };
+            fallback_route(pick, harness_of(&job), "instant_brain_dispatch", "policy")
+        }
+        None if job.get("harness").is_some_and(truthy) => {
+            let Some(ticket) = ticket else {
+                return Ok(no_job(std::mem::take(&mut work.events)));
+            };
+            // The external router chooses outside the writer; the answer comes back on this ticket.
+            let mut job = job;
+            let mut pending = object(&job, "routing_pending");
+            pending.insert("candidates".into(), Value::Array(ids));
+            job.insert("routing_pending".into(), Value::Object(pending));
+            work.put::<Step>(&id, &job);
+            let mut public = job.clone();
+            for key in PRIVATE_FIELDS {
+                public.remove(key);
+            }
+            let request = Value::Object(obj([
+                ("job", Value::Object(public)),
+                (
+                    "candidates",
+                    Value::Array(found.iter().map(|w| Value::Object(dict(w))).collect()),
+                ),
+            ]));
+            let mut decision = Decision::events(std::mem::take(&mut work.events));
+            decision.outbox.push(Outbound::RouteChoice {
+                ticket: ticket.clone(),
+                step_id: id,
+                request,
+            });
+            decision.reply = Reply::ClaimPending { ticket };
+            return Ok(decision);
+        }
+        None => fallback_route(first, Value::Null, "trusted_command_stage", "policy"),
+    };
+    grant(work, worker_id, &id, &route, ticket.as_deref(), seams)
+}
+
+/// A claim submitted again with its routing ticket.
+fn resume(ctx: &mut Ctx<'_>, worker_id: &str, ticket: &str, seams: &dyn Seams) -> Result<Decision, Rejection> {
+    let Some(step) = ticketed(ctx.view, ticket) else {
+        return Ok(no_job(Vec::new()));
+    };
+    let pending = object(&dict(&step), "routing_pending");
+    if number(&pending, "until", 0.0) <= v1_time(ctx.now) {
+        return Ok(no_job(Vec::new()));
+    }
+    let Some(route) = pending.get("answer").and_then(Value::as_object).cloned() else {
+        return Ok(Decision::reply(Reply::ClaimPending {
+            ticket: ticket.to_string(),
+        }));
+    };
+    let mut work = Work::new(ctx);
+    grant(&mut work, worker_id, step.id(), &route, Some(ticket), seams)
+}
+
+/// The second phase: re-validate and grant (`controller.py:816-886`).
+fn grant(
+    work: &mut Work<'_, '_>,
+    worker_id: &str,
+    id: &str,
+    route: &Map<String, Value>,
+    ticket: Option<&str>,
+    seams: &dyn Seams,
+) -> Result<Decision, Rejection> {
+    let now = work.ctx.now;
+    let now_f = v1_time(now);
+    let Some(step) = work.step(id) else {
+        return Ok(no_job(std::mem::take(&mut work.events)));
+    };
+    let Some(run) = work.run(step.run_id()) else {
+        return Ok(no_job(std::mem::take(&mut work.events)));
+    };
+    let mut job = dict(&step);
+    if status_of(&step) != "queued" || paused(work) || (run.is_terminal() && !after_completion(&job)) {
+        return Ok(no_job(std::mem::take(&mut work.events)));
+    }
+    let pending_id = object(&job, "routing_pending").get("id").cloned();
+    if let Some(ticket) = ticket
+        && pending_id.as_ref().and_then(Value::as_str) != Some(ticket)
+    {
+        return Ok(no_job(std::mem::take(&mut work.events)));
+    }
+    let snapshot = work.with(|c| c.view.steps_of_run(run.id()));
+    if !dependencies_done(work, &job) {
+        return Ok(no_job(std::mem::take(&mut work.events)));
+    }
+    let fresh = candidates(work, &step, seams);
+    let chosen = route.get("worker_id").and_then(Value::as_str);
+    let valid = fresh.iter().find(|w| Some(w.id()) == chosen).cloned();
+    job.remove("routing_pending");
+    let harness_differs = job.get("harness").is_some_and(truthy) && route.get("harness") != job.get("harness");
+    let Some(valid) = valid.filter(|_| !harness_differs) else {
+        job.remove("routing");
+        work.put::<Step>(id, &job);
+        return Ok(no_job(std::mem::take(&mut work.events)));
+    };
+    if ticket.is_some() {
+        job.insert(
+            "routing".into(),
+            Value::Object(obj([
+                ("candidates", Value::Array(sorted_ids(&fresh))),
+                ("at", float(now_f)),
+                ("route", Value::Object(route.clone())),
+            ])),
+        );
+        let mut selected = obj([("job_id", Value::from(id))]);
+        selected.extend(route.clone());
+        if let Value::Object(selected) = redact_v1(&Value::Object(selected)) {
+            work.event("route.selected", selected, Some(run.id()));
+        }
+    }
+    if chosen != Some(worker_id) {
+        work.put::<Step>(id, &job);
+        return Ok(no_job(std::mem::take(&mut work.events)));
+    }
+    if is_set(&job, "publication_pending") {
+        let deadline = if is_set(&job, "publication_verification_only") {
+            number(&job, "operator_verification_until", 0.0)
+        } else {
+            number(&object(&job, "publication_polling"), "deadline", 0.0)
+        };
+        if now_f >= deadline || step.attempt() >= 100 {
+            let summary = "The bounded publication verification window expired; no further publication was dispatched";
+            return Ok(stop(work, &run, id, &job, summary, seams));
+        }
+        let typed: Step = crate::lease::typed(&job);
+        let authority = work.with(|c| seams.publication_authority(c.view, c.config, &run, &typed, false));
+        match authority {
+            Ok(_) => {}
+            Err(Rejection::Forbidden(text)) => return Err(Rejection::Forbidden(text)),
+            Err(_) => {
+                let summary =
+                    "Publication enrollment or exact verification changed; reconcile the existing PR before continuing";
+                return Ok(stop(work, &run, id, &job, summary, seams));
+            }
+        }
+    }
+    let evidence = is_set(&job, "evidence_only");
+    let workspace = if evidence {
+        Value::Object(Map::new())
+    } else {
+        let typed: Step = crate::lease::typed(&job);
+        match work.with(|c| seams.workspace(c.view, &typed, &valid)) {
+            WorkspaceDecision::Ready(workspace) => workspace,
+            WorkspaceDecision::Refused(message) => {
+                // Enrollment may change while the router runs outside the writer.
+                work.put::<Step>(id, &job);
+                let fresh_step = work.step(id).unwrap_or(typed);
+                block_dispatch(work, &run, &fresh_step, &message, seams);
+                return Ok(no_job(std::mem::take(&mut work.events)));
+            }
+        }
+    };
+    let project_settings = if evidence {
+        Map::new()
+    } else {
+        dict(&work.with(|c| crate::config::effective_project(c.view, c.config, run.project()))?)
+    };
+    let policy = text(&project_settings, "merge_policy").to_string();
+    if step.stage() == "merge" && ["pull_request", "protected_pr"].contains(&policy.as_str()) {
+        let typed: Step = crate::lease::typed(&job);
+        let authority = work.with(|c| seams.publication_authority(c.view, c.config, &run, &typed, true));
+        let authority = match authority {
+            Ok(authority) => authority,
+            Err(Rejection::Forbidden(text)) => return Err(Rejection::Forbidden(text)),
+            Err(_) => {
+                let summary = "The publication lease could not verify current enrollment and exact Test/Review proof";
+                return Ok(stop(work, &run, id, &job, summary, seams));
+            }
+        };
+        let run_doc = dict(&run);
+        let mut context = authority.as_object().cloned().unwrap_or_default();
+        context.insert(
+            "merge_commands".into(),
+            project_settings.get("merge_commands").cloned().unwrap_or(Value::Null),
+        );
+        context.insert("merge_policy".into(), Value::from(policy.as_str()));
+        context.insert(
+            "tested_job_id".into(),
+            run_doc.get("tested_job_id").cloned().unwrap_or(Value::Null),
+        );
+        context.insert(
+            "review_job_id".into(),
+            run_doc.get("review_job_id").cloned().unwrap_or(Value::Null),
+        );
+        job.insert("publication_lease_context".into(), Value::Object(context));
+    }
+    let token = work.with(|c| new_token(&mut *c.entropy));
+    let lease_until = now.0 + work.ctx.config.lease_seconds * 1_000_000;
+    let attempt = step.attempt() + 1;
+    let machine = valid.machine.as_deref().unwrap_or_default().to_string();
+    job.insert("status".into(), Value::from("running"));
+    job.insert("worker_id".into(), Value::from(worker_id));
+    job.insert("machine".into(), Value::from(machine.as_str()));
+    job.insert("lease_token".into(), Value::Null);
+    job.insert(
+        "lease_token_sha256".into(),
+        Value::from(hex::encode(token_sha256(&token))),
+    );
+    job.insert("lease_until".into(), float(lease_until as f64 / 1e6));
+    job.insert("attempt".into(), Value::from(attempt));
+    job.insert("started_at".into(), Value::from(v1_now(now)));
+    let mut run_doc = dict(&run);
+    if is_set(&job, "publication_pending") {
+        if is_set(&job, "publication_verification_only") {
+            let mut limits = object(&job, "limits");
+            let configured = number(&limits, "timeout_s", 300.0) as i64;
+            let left = (number(&job, "operator_verification_until", 0.0) - now_f) as i64;
+            limits.insert("timeout_s".into(), Value::from(configured.min(300).min(left).max(1)));
+            job.insert("limits".into(), Value::Object(limits));
+        }
+        let mut wait = object(&run_doc, "publication_wait");
+        wait.insert("status".into(), Value::from("running"));
+        wait.insert("summary".into(), Value::from("Checking the existing GitHub PR"));
+        wait.insert("job_id".into(), Value::from(id));
+        wait.insert("updated_at".into(), Value::from(v1_now(now)));
+        run_doc.insert("publication_wait".into(), Value::Object(wait));
+        run_doc.insert("summary".into(), Value::from("Checking the existing GitHub PR"));
+        work.put::<Run>(run.id(), &run_doc);
+    }
+    if !evidence {
+        job.insert("dispatch_workspace".into(), workspace.clone());
+    }
+    let mut recovery = object(&run_doc, "recovery");
+    if is_set(&job, "recovery_failure_id")
+        && ["queued", "waiting"].contains(&text(&recovery, "status"))
+        && recovery.get("job_id").and_then(Value::as_str) == Some(id)
+    {
+        recovery.insert("status".into(), Value::from("running"));
+        recovery.insert(
+            "summary".into(),
+            Value::from(format!("Automatic recovery is running {}", step.stage())),
+        );
+        recovery.insert("job_id".into(), Value::from(id));
+        recovery.insert("stage".into(), Value::from(step.stage()));
+        recovery.insert("updated_at".into(), Value::from(v1_now(now)));
+        run_doc.insert("recovery".into(), Value::Object(recovery));
+        work.put::<Run>(run.id(), &run_doc);
+    }
+    if let Some(harness) = job.get("harness").filter(|h| truthy(h)).and_then(Value::as_str) {
+        let harness = harness.to_string();
+        let profile = work.with(|c| seams.effective_profile(c.view, c.config, worker_id, &harness))?;
+        job.insert("harness_profile".into(), profile);
+    }
+    work.put::<Step>(id, &job);
+    let mut metrics = object(&run_doc, "metrics");
+    if step.stage() != "answer" && !metrics.contains_key("dispatch_latency_ms") {
+        let created = text(&run_doc, "created_at").to_string();
+        let elapsed = seconds_since(now, &created)
+            .ok_or_else(|| Rejection::BadRequest(format!("Invalid isoformat string: '{created}'")))?;
+        metrics.insert("dispatch_latency_ms".into(), Value::from(py_round(elapsed * 1000.0)));
+        run_doc.insert("metrics".into(), Value::Object(metrics));
+        work.put::<Run>(run.id(), &run_doc);
+    }
+    work.event(
+        "job.started",
+        obj([
+            ("job_id", Value::from(id)),
+            ("worker_id", Value::from(worker_id)),
+            ("machine", Value::from(machine.as_str())),
+            ("stage", Value::from(step.stage())),
+            ("attempt", Value::from(attempt)),
+        ]),
+        Some(run.id()),
+    );
+    let mut claimed = job;
+    claimed.remove("lease_token_sha256");
+    claimed.insert("lease_token".into(), Value::from(token.as_str()));
+    claimed.insert("workspace".into(), workspace);
+    let projects = work.with(|c| crate::config::effective_projects(c.view, c.config));
+    let live = projects
+        .get(run.project())
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut project_config: Map<String, Value> = live
+        .iter()
+        .filter(|(k, _)| PROJECT_CONFIG_KEYS.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if is_set(&live, "managed") {
+        project_config
+            .entry("auto_install_dependencies")
+            .or_insert(Value::Bool(true));
+    }
+    if let Some(environment) = claimed.get("environment").filter(|e| truthy(e)).cloned() {
+        let project = work.with(|c| crate::config::effective_project(c.view, c.config, run.project()))?;
+        let name = environment.as_str().unwrap_or_default();
+        let values = seams.environment_settings(&crate::entities::run::V1Entity::to_v1(&project), name)?;
+        for key in ["deploy_commands", "health_url", "health_commit_field", "auto_deploy"] {
+            project_config.insert(key.into(), values.get(key).cloned().unwrap_or(Value::Null));
+        }
+        project_config.insert("environment".into(), environment);
+    }
+    if evidence {
+        claimed.insert("project_config".into(), Value::Object(Map::new()));
+        claimed.insert("context".into(), Value::Array(Vec::new()));
+    } else {
+        claimed.insert("project_config".into(), Value::Object(project_config));
+        let context = work.with(|c| seams.recorded_context(c.view, &snapshot));
+        claimed.insert("context".into(), context);
+    }
+    let mut decision = Decision::events(std::mem::take(&mut work.events));
+    decision.leases.push(LeaseOp::Put(kordlet_types::LeaseState {
+        step: id.to_string(),
+        attempt,
+        token_hash: token_sha256(&token).to_vec(),
+        lease_until_us: u64::try_from(lease_until).unwrap_or(0),
+        last_beat_us: u64::try_from(now.0).unwrap_or(0),
+    }));
+    decision.reply = Reply::Claim {
+        job: Some(Value::Object(claimed)),
+    };
+    Ok(decision)
+}
+
+/// v1 `_publication_stop` on the step as the second phase changed it, answering `{job: null}`.
+fn stop(
+    work: &mut Work<'_, '_>,
+    run: &Run,
+    id: &str,
+    job: &Map<String, Value>,
+    summary: &str,
+    seams: &dyn Seams,
+) -> Decision {
+    work.put::<Step>(id, job);
+    if let Some(step) = work.step(id) {
+        work.part(|c| seams.publication_stop(c, run, &step, summary));
+    }
+    no_job(std::mem::take(&mut work.events))
+}
+
+/// v1 `block_dispatch` (`controller.py:686-712`): the workspace policy refused the step before execution.
+fn block_dispatch(work: &mut Work<'_, '_>, run: &Run, step: &Step, error: &str, seams: &dyn Seams) {
+    let now = work.ctx.now;
+    let message = clip(&seams.redact_message(error), 500);
+    let mut job = dict(step);
+    let prior = object(&job, "result");
+    let data = object(&prior, "data");
+    let summary = format!("Dispatch blocked before execution: {message}");
+    let mut failure_data = data;
+    failure_data.insert(
+        "failure".into(),
+        Value::Object(obj([
+            ("category", Value::from("configuration")),
+            ("source", Value::from("dispatch")),
+            ("message", Value::from(message.as_str())),
+        ])),
+    );
+    let mut result = prior;
+    result.insert("ok".into(), Value::Bool(false));
+    result.insert("error".into(), Value::from("dispatch_blocked"));
+    result.insert("summary".into(), Value::from(summary.as_str()));
+    result.insert("data".into(), Value::Object(failure_data));
+    for (key, value) in [
+        ("status", Value::from("blocked")),
+        ("dispatch_blocked", Value::Bool(true)),
+        ("dispatch_reason", Value::from("workspace_policy")),
+        ("dispatch_message", Value::from(message.as_str())),
+        ("completed_at", Value::from(v1_now(now))),
+        ("worker_id", Value::Null),
+        ("lease_token", Value::Null),
+        ("lease_until", Value::Null),
+        ("routing", Value::Object(Map::new())),
+        ("result", Value::Object(result)),
+    ] {
+        job.insert(key.into(), value);
+    }
+    job.remove("routing_pending");
+    work.put::<Step>(step.id(), &job);
+    work.event(
+        "job.dispatch_blocked",
+        obj([
+            ("job_id", Value::from(step.id())),
+            ("stage", Value::from(step.stage())),
+            ("reason", Value::from("workspace_policy")),
+            ("message", Value::from(message.as_str())),
+            ("attempt", Value::from(step.attempt())),
+        ]),
+        Some(run.id()),
+    );
+    let (Some(blocked), Some(run)) = (work.step(step.id()), work.run(run.id())) else {
+        return;
+    };
+    if step.stage() == "answer" {
+        // A new question cannot rewrite a historical workflow's result.
+        work.part(|c| seams.answer_message(c, &run, &blocked, &summary, "blocked", "controller_evidence"));
+        return;
+    }
+    if let Some(events) = work.with(|c| seams.recover_failure(c, &run, &blocked)) {
+        work.events.extend(events);
+        return;
+    }
+    work.part(|c| seams.finish_run(c, &run, RunStatus::Blocked, &summary, Some(BlockCause::WorkspacePolicy)));
+    for pending in work.with(|c| c.view.steps_of_run(run.id())) {
+        if pending.id() != step.id() && status_of(&pending) == "queued" && pending.stage() != "answer" {
+            let mut cancelled = dict(&pending);
+            cancelled.insert("status".into(), Value::from("cancelled"));
+            cancelled.remove("routing_pending");
+            work.put::<Step>(pending.id(), &cancelled);
+        }
+    }
+}
+
+/// Runs a claim on top of earlier events (used by tests that compose).
+#[cfg(test)]
+fn claim_on(
+    ctx: &mut Ctx<'_>,
+    events: &[NewEvent],
+    worker: &str,
+    ticket: Option<&str>,
+    seams: &dyn Seams,
+) -> Result<Decision, Rejection> {
+    crate::engine::on_top(ctx, events, |c| claim_with(c, worker, false, ticket, seams))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::lease::testing::*;
+    use crate::view::View;
+
+    fn world() -> World {
+        let mut w = World::new();
+        w.run_1();
+        w.put_worker("worker-1");
+        w.put_worker("worker-2");
+        w
+    }
+
+    fn queued(w: &mut World, id: &str, stage: &str, harness: Value) {
+        w.put_step(
+            json!({"id": id, "run_id": "run-1", "project": "demo", "stage": stage, "status": "queued",
+            "attempt": 0, "max_attempts": 2, "depends_on": [], "result": {}, "harness": harness,
+            "worker_id": null, "lease_token": null, "lease_until": null, "limits": {"timeout_s": 1800}}),
+        );
+    }
+
+    fn take(w: &mut World, worker: &str, fake: &Fake) -> Decision {
+        let decision = claim_with(&mut w.ctx(), worker, false, None, fake).expect("claim");
+        w.commit(&decision);
+        decision
+    }
+
+    fn job_of(decision: &Decision) -> Option<Value> {
+        match &decision.reply {
+            Reply::Claim { job } => job.clone(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_policy_route_grants_in_one_decision_and_journals_only_the_hash() {
+        let mut w = world();
+        queued(&mut w, "job-1", "plan", json!("codex"));
+        let fake = Fake::default();
+        let decision = take(&mut w, "worker-1", &fake);
+        let job = job_of(&decision).expect("granted");
+        let token = job["lease_token"].as_str().unwrap().to_string();
+        assert_eq!(token.len(), 43);
+        assert_eq!(job["attempt"], 1);
+        assert_eq!(job["status"], "running");
+        assert_eq!(job["machine"], "host-a");
+        assert_eq!(job["lease_until"], json!(1_700_000_090.0));
+        assert_eq!(job["workspace"]["bundles"], json!([]));
+        assert_eq!(job["harness_profile"]["harness"], "codex");
+        assert!(job.get("lease_token_sha256").is_none());
+        assert_eq!(job["context"], json!([{"id": "job-1"}]));
+        assert!(kinds(&decision).contains(&"route.selected".to_string()));
+        assert!(kinds(&decision).contains(&"job.started".to_string()));
+        for event in &decision.events {
+            assert!(!event.event.payload().to_string().contains(&token), "token journaled");
+        }
+        let put = decision.leases.iter().find_map(|op| match op {
+            LeaseOp::Put(lease) => Some(lease.clone()),
+            _ => None,
+        });
+        let put = put.expect("a lease row");
+        assert_eq!(put.token_hash, token_sha256(&token).to_vec());
+        assert_eq!(put.lease_until_us, 1_700_000_090_000_000);
+        assert!(matches!(decision.leases[0], LeaseOp::Seen { .. }));
+        // The holder of the new token passes the check; nobody else does.
+        assert!(crate::lease::check(&w.view, "worker-1", "job-1", &token, w.now, false).is_ok());
+        assert!(crate::lease::check(&w.view, "worker-2", "job-1", &token, w.now, false).is_err());
+        let run = w.view.run("run-1").unwrap();
+        assert_eq!(run.metrics.get().unwrap()["dispatch_latency_ms"], json!(800_000));
+        let routed = w.view.step("job-1").unwrap();
+        assert!(routed.routing_pending.is_absent());
+        assert_eq!(
+            routed.routing.get().unwrap()["route"]["reason"],
+            "instant_brain_dispatch"
+        );
+        // The queue is empty now.
+        assert_eq!(job_of(&take(&mut w, "worker-2", &fake)), None);
+    }
+
+    #[test]
+    fn the_external_router_is_asked_through_a_ticket() {
+        let mut w = world();
+        queued(&mut w, "job-1", "implement", json!("codex"));
+        let fake = Fake::default();
+        let first = take(&mut w, "worker-1", &fake);
+        let Reply::ClaimPending { ticket } = first.reply.clone() else {
+            panic!("{first:?}")
+        };
+        assert!(matches!(&first.outbox[..], [Outbound::RouteChoice { step_id, .. }] if step_id == "job-1"));
+        // While the router chooses, other claims skip the step.
+        assert_eq!(job_of(&take(&mut w, "worker-2", &fake)), None);
+        // A claim with the ticket before the answer keeps waiting.
+        let early = claim_with(&mut w.ctx(), "worker-1", false, Some(&ticket), &fake).unwrap();
+        assert_eq!(early.reply, Reply::ClaimPending { ticket: ticket.clone() });
+        let answer = json!({"worker_id": "worker-1", "harness": "codex", "source": "router", "usage": {}});
+        let answered = route_answered(&mut w.ctx(), &ticket, &answer).unwrap();
+        w.commit(&answered);
+        // A mismatched ticket never grants.
+        let wrong = claim_with(&mut w.ctx(), "worker-1", false, Some("feedbeef"), &fake).unwrap();
+        assert_eq!(job_of(&wrong), None);
+        let granted = take_ticket(&mut w, "worker-1", &ticket, &fake);
+        assert_eq!(job_of(&granted).unwrap()["attempt"], 1);
+        assert!(kinds(&granted).contains(&"route.selected".to_string()));
+    }
+
+    fn take_ticket(w: &mut World, worker: &str, ticket: &str, fake: &Fake) -> Decision {
+        let decision = claim_with(&mut w.ctx(), worker, false, Some(ticket), fake).expect("claim");
+        w.commit(&decision);
+        decision
+    }
+
+    #[test]
+    fn a_late_ticket_never_grants_and_the_route_cache_serves_the_chosen_worker() {
+        let mut w = world();
+        queued(&mut w, "job-1", "implement", json!("codex"));
+        let fake = Fake::default();
+        let Reply::ClaimPending { ticket } = take(&mut w, "worker-1", &fake).reply else {
+            panic!()
+        };
+        w.advance(61.0);
+        w.put_worker("worker-1");
+        w.put_worker("worker-2");
+        let late = route_answered(
+            &mut w.ctx(),
+            &ticket,
+            &json!({"worker_id": "worker-1", "harness": "codex"}),
+        )
+        .unwrap();
+        assert!(late.events.is_empty(), "a late answer is ignored");
+        assert_eq!(job_of(&take_ticket(&mut w, "worker-1", &ticket, &fake)), None);
+        // A new ticket; the router picks worker-2, which the claimant (worker-1) is not.
+        let Reply::ClaimPending { ticket } = take(&mut w, "worker-1", &fake).reply else {
+            panic!()
+        };
+        let answered = route_answered(
+            &mut w.ctx(),
+            &ticket,
+            &json!({"worker_id": "worker-2", "harness": "codex"}),
+        )
+        .unwrap();
+        w.commit(&answered);
+        assert_eq!(job_of(&take_ticket(&mut w, "worker-1", &ticket, &fake)), None);
+        assert!(w.view.step("job-1").unwrap().routing.is_value());
+        // Within 30 s the cached route grants to worker-2 directly, without asking again.
+        w.advance(5.0);
+        let decision = take(&mut w, "worker-2", &fake);
+        assert_eq!(job_of(&decision).unwrap()["worker_id"], "worker-2");
+        assert!(decision.outbox.is_empty());
+    }
+
+    #[test]
+    fn an_unusable_router_answer_falls_back_to_the_first_candidate() {
+        let mut w = world();
+        queued(&mut w, "job-1", "implement", json!("codex"));
+        let fake = Fake::default();
+        let Reply::ClaimPending { ticket } = take(&mut w, "worker-2", &fake).reply else {
+            panic!()
+        };
+        let answered = route_answered(&mut w.ctx(), &ticket, &json!({"error": "timeout"})).unwrap();
+        w.commit(&answered);
+        let pending = w.view.step("job-1").unwrap().routing_pending.get().cloned().unwrap();
+        assert_eq!(pending["answer"]["worker_id"], "worker-1");
+        assert_eq!(pending["answer"]["reason"], "router_unavailable");
+        assert_eq!(
+            job_of(&take_ticket(&mut w, "worker-1", &ticket, &fake)).unwrap()["worker_id"],
+            "worker-1"
+        );
+    }
+
+    #[test]
+    fn a_claim_refuses_unknown_workers_and_answers_nothing_while_paused() {
+        let mut w = world();
+        queued(&mut w, "job-1", "plan", json!("codex"));
+        let fake = Fake::default();
+        assert_eq!(
+            claim_with(&mut w.ctx(), "worker-9", false, None, &fake),
+            Err(Rejection::BadRequest("Register worker first".into()))
+        );
+        w.view.put_setting("paused", json!(true));
+        let decision = claim_with(&mut w.ctx(), "worker-1", false, None, &fake).unwrap();
+        assert_eq!(decision.reply, Reply::Claim { job: None });
+        assert!(decision.leases.is_empty(), "v1 returns before it records the contact");
+    }
+
+    #[test]
+    fn the_claim_records_the_contact_before_eligibility_reads_it() {
+        let mut w = world();
+        queued(&mut w, "job-1", "plan", json!("codex"));
+        w.view
+            .seen
+            .insert("worker-1".into(), kordlet_types::TsUs(w.now.0 - 300_000_000));
+        let decision = take(&mut w, "worker-1", &Fake::default());
+        assert!(job_of(&decision).is_some());
+    }
+
+    #[test]
+    fn dependencies_lanes_and_finished_runs_are_respected() {
+        let mut w = world();
+        queued(&mut w, "job-0", "implement", json!(null));
+        w.put_step(
+            json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "test", "status": "queued",
+            "attempt": 0, "depends_on": ["job-0"], "harness": null}),
+        );
+        let mut step = w.view.step("job-0").unwrap();
+        step.status.set(crate::entities::step::StepStatus::Failed);
+        w.view.put(&step);
+        let fake = Fake::default();
+        assert_eq!(job_of(&take(&mut w, "worker-1", &fake)), None, "dependency not done");
+        // An evidence-only answer goes only to an interactive-lane claim of a lane worker.
+        w.put_step(
+            json!({"id": "job-q", "run_id": "run-1", "project": "demo", "stage": "answer", "status": "queued",
+            "attempt": 0, "depends_on": [], "harness": null, "evidence_only": true}),
+        );
+        let mut worker = w.view.worker("worker-1").unwrap();
+        worker.interactive_lane.set(true);
+        w.view.put(&worker);
+        assert_eq!(job_of(&take(&mut w, "worker-1", &fake)), None);
+        let decision = claim_with(&mut w.ctx(), "worker-1", true, None, &fake).unwrap();
+        let job = job_of(&decision).expect("the question lane takes it");
+        assert_eq!(job["project_config"], json!({}));
+        assert_eq!(job["context"], json!([]));
+        assert_eq!(job["workspace"], json!({}));
+        // A finished run keeps only questions and environment deploys.
+        let mut w = world();
+        w.put_run(
+            json!({"id": "run-1", "project": "demo", "status": "completed", "created_at": "2023-11-14T22:00:00+00:00"}),
+        );
+        queued(&mut w, "job-1", "test", json!(null));
+        assert_eq!(job_of(&take(&mut w, "worker-1", &fake)), None);
+        w.put_step(
+            json!({"id": "job-d", "run_id": "run-1", "project": "demo", "stage": "deploy", "status": "queued",
+            "attempt": 0, "depends_on": [], "harness": null, "environment": "staging"}),
+        );
+        let job = job_of(&take(&mut w, "worker-1", &fake)).expect("an environment deploy runs on a finished task");
+        assert_eq!(job["project_config"]["environment"], "staging");
+        assert_eq!(job["project_config"]["health_url"], "https://example.com/health");
+    }
+
+    #[test]
+    fn a_refused_workspace_blocks_the_run_and_cancels_its_queue() {
+        let mut w = world();
+        queued(&mut w, "job-1", "implement", json!(null));
+        queued(&mut w, "job-2", "test", json!(null));
+        queued(&mut w, "job-3", "answer", json!(null));
+        let fake = Fake {
+            refuse_workspace: true,
+            ..Fake::default()
+        };
+        let decision = take(&mut w, "worker-1", &fake);
+        assert_eq!(job_of(&decision), None);
+        assert!(
+            fake.called("finish:blocked:Some(WorkspacePolicy)"),
+            "{:?}",
+            fake.calls.borrow()
+        );
+        assert!(kinds(&decision).contains(&"job.dispatch_blocked".to_string()));
+        let blocked = w.view.step("job-1").unwrap();
+        assert_eq!(status_of(&blocked), "blocked");
+        assert_eq!(
+            blocked.result.get().unwrap()["summary"],
+            "Dispatch blocked before execution: Recovery source differs from its original dispatch"
+        );
+        assert_eq!(status_of(&w.view.step("job-2").unwrap()), "cancelled");
+        // The block does not cancel answers; the scan then reaches the answer, whose own refusal is posted as its answer.
+        assert!(fake.called("answer:job-3:blocked:controller_evidence:Dispatch blocked before execution"));
+    }
+
+    #[test]
+    fn a_step_requeued_by_expiry_in_the_same_claim_keeps_its_place_and_a_new_attempt() {
+        let mut w = world();
+        w.running("job-1", "worker-1", "tok-1");
+        let mut held = w.view.step("job-1").unwrap();
+        held.stage.set("test".into());
+        held.harness.set_null();
+        w.view.put(&held);
+        queued(&mut w, "job-2", "test", json!(null));
+        w.advance(91.0);
+        w.put_worker("worker-1");
+        w.put_worker("worker-2");
+        let fake = Fake::default();
+        let decision = take(&mut w, "worker-1", &fake);
+        assert!(fake.called("retry:job-1:lease_expired"));
+        let job = job_of(&decision).expect("granted");
+        assert_eq!(job["id"], "job-1", "FIFO: the requeued step was inserted first");
+        assert_eq!(job["attempt"], 2);
+        // The old token is fenced.
+        assert!(crate::lease::check(&w.view, "worker-1", "job-1", "tok-1", w.now, true).is_err());
+        let events = [crate::view::fields_set(
+            crate::entities::step::KIND,
+            "job-2",
+            body(json!({"status": "succeeded"})),
+            vec![],
+        )];
+        let after = claim_on(&mut w.ctx(), &events, "worker-2", None, &fake).unwrap();
+        assert_eq!(job_of(&after), None);
+    }
+
+    #[test]
+    fn a_pending_publication_past_its_window_is_stopped_not_dispatched() {
+        let mut w = world();
+        w.put_step(
+            json!({"id": "job-m", "run_id": "run-1", "project": "demo", "stage": "merge", "status": "queued",
+            "attempt": 1, "depends_on": [], "harness": null, "publication_pending": {"pending": true},
+            "publication_polling": {"deadline": 1_700_000_000.0}}),
+        );
+        let fake = Fake::default();
+        let decision = take(&mut w, "worker-1", &fake);
+        assert_eq!(job_of(&decision), None);
+        assert!(fake.called("publication_stop:job-m:The bounded publication verification window expired"));
+        let fake = Fake {
+            authority_refuses: true,
+            ..Fake::default()
+        };
+        let mut w = world();
+        w.put_step(
+            json!({"id": "job-m", "run_id": "run-1", "project": "demo", "stage": "merge", "status": "queued",
+            "attempt": 1, "depends_on": [], "harness": null, "publication_pending": {"pending": true},
+            "publication_polling": {"deadline": 1_800_000_000.0}}),
+        );
+        take(&mut w, "worker-1", &fake);
+        assert!(fake.called("publication_stop:job-m:Publication enrollment or exact verification changed"));
+    }
 }
