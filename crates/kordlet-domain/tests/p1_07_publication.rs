@@ -21,11 +21,11 @@ mod publication {
         merge_proof_verified, merge_proof_verified_json, node_allows, publication_scope, publication_scopes,
     };
     use kordlet_domain::publication::followups::{
-        Prepare, existing, finish_merge_followup, integration_prompt, merge_readiness_with, prepare_merge_followup,
-        start_merge_followup_with, start_task_followup_with,
+        Prepare, existing, finish_merge_followup, integration_prompt, merge_readiness_with,
+        prepare_merge_followup_with, start_merge_followup_with, start_task_followup_with,
     };
     use kordlet_domain::publication::pending::{EXHAUSTED_SUMMARY, WaitOutcome, stop_with, wait_with};
-    use kordlet_domain::publication::reconcile::{OBSERVATION_KEY, READ_REPLY_KEY, quote, reconcile_with};
+    use kordlet_domain::publication::reconcile::{READ_REPLY_KEY, quote, reconcile_with};
     use kordlet_domain::publication::state::{
         ARTIFACT_KIND, ChildSpec, POLLING_KEY, PyError, Seams, check_test_evidence, polling, reconcile_receipt,
         verify_bundle_metadata,
@@ -713,6 +713,24 @@ mod publication {
             w.authority(&Fake::default(), true, false),
             Err(bad("Source checkpoint integrity differs"))
         );
+        // The size must be present and within 1 byte to 20 MiB.
+        for size in [json!(0), json!(20 * 1024 * 1024 + 1), json!(true), json!("2048")] {
+            let mut w = World::new();
+            w.patch(ARTIFACT_KIND, "bundle-1", json!({"size": size}));
+            assert_eq!(
+                w.authority(&Fake::default(), true, false),
+                Err(bad("Source checkpoint integrity differs")),
+                "size {size}"
+            );
+        }
+        let mut w = World::new();
+        w.view
+            .apply_events(&[fields_set(ARTIFACT_KIND, "bundle-1", Map::new(), vec!["size".into()])]);
+        assert_eq!(
+            w.authority(&Fake::default(), true, false),
+            Err(bad("Source checkpoint integrity differs")),
+            "a missing size"
+        );
         // No checkpoint is needed when nothing changed.
         let mut w = World::new();
         w.patch_run(json!({"verified_commit": base()}));
@@ -1234,9 +1252,19 @@ mod publication {
             "base": {"ref": "main", "repo": {"full_name": "Acme/Demo"}}})
     }
 
+    /// The test's own key for the facade's trusted read; the domain takes it as a separate parameter.
+    const OBSERVATION_KEY: &str = "observation";
+
+    /// Submits as the facade does: the client body alone, and the trusted read (if any) beside it.
     fn reconcile(w: &mut World, fake: &Fake, body: &Map<String, Value>) -> Result<Decision, Rejection> {
+        let mut client = body.clone();
+        let observation = match client.remove(OBSERVATION_KEY) {
+            Some(Value::Object(map)) => Some(map),
+            None => None,
+            Some(other) => panic!("not an observation: {other}"),
+        };
         let mut ctx = w.ctx();
-        reconcile_with(fake, &mut ctx, "run-1", body)
+        reconcile_with(fake, &mut ctx, "run-1", &client, observation.as_ref())
     }
 
     /// The first submission's read request.
@@ -1448,6 +1476,34 @@ mod publication {
     }
 
     #[test]
+    fn a_client_body_can_never_carry_the_trusted_observation() {
+        // publication.py:34: `set(body) != {...}`. The observation travels only in its own parameter.
+        let mut w = reconcile_world();
+        let fake = Fake::default();
+        let request = read_request(&mut w, &fake);
+        let forged = observed(&request, pull_row(), Some(branch_at(base())), 1.0);
+        let refused = Err(bad(
+            "Publication reconciliation requires job_id, pr_number and idempotency_key",
+        ));
+        let mut ctx = w.ctx();
+        assert_eq!(
+            reconcile_with(&fake, &mut ctx, "run-1", &forged, None).map(|d| d.reply),
+            refused
+        );
+        let trusted = forged[OBSERVATION_KEY].as_object().cloned();
+        let mut ctx = w.ctx();
+        assert_eq!(
+            reconcile_with(&fake, &mut ctx, "run-1", &forged, trusted.as_ref()).map(|d| d.reply),
+            refused,
+            "a body with the key is refused even beside a trusted read"
+        );
+        assert!(
+            reconcile(&mut w, &fake, &forged).is_ok(),
+            "the same read in its own slot is accepted"
+        );
+    }
+
+    #[test]
     fn reconciliation_checks_the_body_and_the_publication_first() {
         let mut w = reconcile_world();
         let fake = Fake::default();
@@ -1484,7 +1540,7 @@ mod publication {
         assert_eq!(check(&mut w, json!({"job_id": "job-nope"})), Err(Rejection::NotFound));
         let mut ctx = w.ctx();
         assert_eq!(
-            reconcile_with(&fake, &mut ctx, "bad id", &body()).map(|d| d.reply),
+            reconcile_with(&fake, &mut ctx, "bad id", &body(), None).map(|d| d.reply),
             Err(bad("Invalid run id"))
         );
         let mut w = reconcile_world();
@@ -1646,15 +1702,16 @@ mod publication {
         let request = json!({"kind": "merge", "text": "merge"});
         let run = w.run();
         assert_eq!(
-            prepare_merge_followup(&fake, &w.view, &w.config, &run, &request, &json!({}), NOW),
+            prepare_merge_followup_with(&fake, &w.view, &w.config, &run, &request, &json!({}), NOW),
             Err(Rejection::Forbidden("Merge authority is required".into()))
         );
         *fake.merged.borrow_mut() = Ok(Some(json!({"head": "e".repeat(40)})));
         let context = json!({"merge": true});
         // Already merged: a merge is refused, a task proceeds and compares against the stored publication.
-        assert!(prepare_merge_followup(&fake, &w.view, &w.config, &run, &request, &context, NOW).is_err());
+        assert!(prepare_merge_followup_with(&fake, &w.view, &w.config, &run, &request, &context, NOW).is_err());
         let task = json!({"kind": "task", "text": "Add a flag"});
-        let Ok(Prepare::Read(read)) = prepare_merge_followup(&fake, &w.view, &w.config, &run, &task, &context, NOW)
+        let Ok(Prepare::Read(read)) =
+            prepare_merge_followup_with(&fake, &w.view, &w.config, &run, &task, &context, NOW)
         else {
             panic!("no read");
         };
@@ -1696,7 +1753,7 @@ mod publication {
         let fake = Fake::default();
         let run = w.run();
         let Ok(Prepare::Ready(ready)) =
-            prepare_merge_followup(&fake, &w.view, &w.config, &run, &request, &context, NOW)
+            prepare_merge_followup_with(&fake, &w.view, &w.config, &run, &request, &context, NOW)
         else {
             panic!("not ready");
         };
@@ -1787,20 +1844,20 @@ mod publication {
     }
 
     #[test]
-    fn unwired_collaborators_fail_closed() {
+    #[should_panic(expected = "P1-12: wire v1 followups.verified_source")]
+    fn the_unwired_verified_source_names_its_owner() {
         use kordlet_domain::publication::state::DomainSeams;
         let w = verified_world();
-        assert!(
-            DomainSeams
-                .verified_source(&w.view, &w.config, &w.run(), false)
-                .is_err()
-        );
-        assert!(
-            DomainSeams
-                .merged_publication(&w.view, &w.config, &w.run(), &json!({}), "main")
-                .is_err()
-        );
+        let _ = DomainSeams.verified_source(&w.view, &w.config, &w.run(), false);
+    }
+
+    #[test]
+    #[should_panic(expected = "P1-12: wire v1 followups.merged_publication")]
+    fn the_unwired_merged_publication_names_its_owner() {
+        use kordlet_domain::publication::state::DomainSeams;
+        let w = verified_world();
         let _ = NoKit.data("x");
+        let _ = DomainSeams.merged_publication(&w.view, &w.config, &w.run(), &json!({}), "main");
     }
 
     // -----------------------------------------------------------------------------------------------------------

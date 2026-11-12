@@ -21,10 +21,27 @@ pub const ANCHOR_KEYS: [&str; 6] = ["pending", "pr_number", "pr_url", "head", "t
 /// The keys that fix a publication's identity (`controller.py:1179`).
 pub const IDENTITY_KEYS: [&str; 4] = ["pr_number", "pr_url", "head", "target_branch"];
 
-/// v1 `_publication_validate(run, job, result, operator=...)`: the anchor
+/// v1 `_publication_validate(run, job, result, operator=...)`: P1-01's seam signature, kept so the callers that
+/// compile against it (P1-02 complete, P1-08 CI recovery) keep compiling.
+///
+/// The authority check inside reads v1's `time.time()`, and this signature has no clock, so it cannot answer.
+/// Callers pass `ctx.now` to [`validate_at`]; P1-12 replaces the remaining calls and deletes this shim.
+pub fn validate(
+    view: &dyn View,
+    config: &Config,
+    run: &Run,
+    step: &Step,
+    result: &Map<String, Value>,
+    operator: bool,
+) -> Result<Value, Rejection> {
+    let _ = (view, config, run, step, result, operator);
+    todo!("P1-12: call publication::validate::validate_at with ctx.now; v1 reads time.time() here")
+}
+
+/// v1 `_publication_validate(run, job, result, operator=...)` at `now`: the anchor
 /// `{pending, pr_number, pr_url, head, target_branch, phase}`, or v1's `ValueError` text as a 400. `now` is v1's
 /// `time.time()`, which the authority check reads.
-pub fn validate(
+pub fn validate_at(
     view: &dyn View,
     config: &Config,
     run: &Run,
@@ -36,7 +53,7 @@ pub fn validate(
     validate_with(&DomainSeams, view, config, run, step, result, operator, now)
 }
 
-/// [`validate`] with explicit collaborators.
+/// [`validate_at`] with explicit collaborators.
 #[allow(clippy::too_many_arguments)]
 pub fn validate_with(
     seams: &dyn Seams,

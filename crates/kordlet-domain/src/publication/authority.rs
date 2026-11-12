@@ -247,12 +247,29 @@ pub fn last_seen_seconds(view: &dyn View, worker: &Worker) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// v1 `_publication_authority(run, job, require_available=..., completed_receipt=...)`: v1's `expected`,
+/// v1 `_publication_authority(run, job, require_available=..., completed_receipt=...)`: P1-01's seam signature,
+/// kept so the callers that compile against it (P1-02 claim and complete, P1-08 CI recovery) keep compiling.
+///
+/// v1 reads `time.time()` for the publisher's freshness, and this signature has no clock, so it cannot answer.
+/// Callers pass `ctx.now` to [`authority_at`]; P1-12 replaces the remaining calls and deletes this shim.
+pub fn authority(
+    view: &dyn View,
+    config: &Config,
+    run: &Run,
+    step: &Step,
+    require_available: bool,
+    completed_receipt: bool,
+) -> Result<Value, Rejection> {
+    let _ = (view, config, run, step, require_available, completed_receipt);
+    todo!("P1-12: call publication::authority::authority_at with ctx.now; v1 reads time.time() here")
+}
+
+/// v1 `_publication_authority(run, job, require_available=..., completed_receipt=...)` at `now`: v1's `expected`,
 /// `{"head", "base_commit", "target_branch", "repo"}`, or v1's `ValueError` text as a 400.
 ///
 /// `now` is v1's `time.time()`: a publisher must be fresh at `now` when `require_available`, and with
 /// `require_available` false its last contact is taken as `now`.
-pub fn authority(
+pub fn authority_at(
     view: &dyn View,
     config: &Config,
     run: &Run,
@@ -273,7 +290,7 @@ pub fn authority(
     )
 }
 
-/// [`authority`] with explicit collaborators.
+/// [`authority_at`] with explicit collaborators.
 #[allow(clippy::too_many_arguments)]
 pub fn authority_with(
     seams: &dyn Seams,
@@ -468,7 +485,12 @@ impl View for AdmissionView<'_> {
         self.base.step(id)
     }
     fn steps_of_run(&self, run_id: &str) -> Vec<Step> {
-        self.base.steps_of_run(run_id)
+        // v1's empty job list: no running step counts against the per-run parallel cap either.
+        self.base
+            .steps_of_run(run_id)
+            .into_iter()
+            .filter(|s| s.status() != Some(step::StepStatus::Running))
+            .collect()
     }
     fn card(&self, id: &str) -> Option<crate::entities::card::Card> {
         self.base.card(id)

@@ -250,7 +250,25 @@ pub enum Prepare {
 
 /// The first half of v1 `prepare_merge_followup`: merge authority, readiness, the exact source with its bytes, and
 /// either the existing follow-up or what to read.
+///
+/// One ordering differs from v1, because the domain does no I/O: v1 reads the destination branch before it looks
+/// up the stored publication, so a destination it cannot verify is reported first. Here the stored publication is
+/// looked up first (it decides whether the shell must also read a compare row), so its error, when there is one,
+/// is reported before [`finish_merge_followup`] checks the branch. Both refuse; only the text of the refusal can
+/// differ.
 pub fn prepare_merge_followup(
+    view: &dyn View,
+    config: &Config,
+    parent: &Run,
+    request: &Value,
+    context: &Value,
+    now: TsUs,
+) -> Result<Prepare, Rejection> {
+    prepare_merge_followup_with(&DomainSeams, view, config, parent, request, context, now)
+}
+
+/// [`prepare_merge_followup`] with explicit collaborators.
+pub fn prepare_merge_followup_with(
     seams: &dyn Seams,
     view: &dyn View,
     config: &Config,

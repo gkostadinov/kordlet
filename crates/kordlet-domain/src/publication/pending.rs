@@ -9,6 +9,22 @@
 //!
 //! The poll counters are written to the `volatile` table (see `state.rs`); everything else is a field change of the
 //! step and the run, plus v1's `publication.waiting` and `publication.wait_stopped` events.
+//!
+//! # Integration contract
+//!
+//! What P1-02 (claim, complete, expiry) and P1-12 must meet when they call this module:
+//!
+//! - **The volatile key.** The counters are the volatile row `publication_polling` under the merge step, read
+//!   through `state::polling`, never a step field. P1-02's `expiry::recover` (v1 `controller.py:958-968`) and
+//!   claim (v1 736, 817-848) read them there.
+//! - **The lease.** A [`WaitOutcome`] that queues the step again does not drop the step's lease. The caller drops
+//!   it in the same decision, as v1's requeue leaves the job without a worker.
+//! - **The base of the field diff.** [`wait_with`] diffs against the `step` it is given and [`stop_with`] against
+//!   the stored step. A caller that holds an in-memory, changed step (v1 1411-1429, 1442, 1465) first applies its
+//!   own events with `engine::on_top` and passes the step as stored after them; otherwise its changes are lost.
+//! - **What stays with the caller.** The anchor's completion update (`pending: false, phase: "completed"`, v1
+//!   1456-1459) and the `publication-completion:*` receipt (v1 1431, `state::completion_receipt_key`) are written by
+//!   P1-02's complete, not here.
 
 use kordlet_types::NewEvent;
 use serde_json::{Map, Value, json};

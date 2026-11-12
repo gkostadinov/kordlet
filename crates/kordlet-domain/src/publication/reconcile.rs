@@ -10,13 +10,17 @@
 //!    answers at once (a lost response is answered again without a read). Otherwise the reply is
 //!    `Reply::V1({"publication_reconcile_read": <request>})`: the facade (P1-17) must not pass this to the client;
 //!    it takes the time, performs the reads the request names with no writer transaction held, and submits the
-//!    command again with the owner's body plus `observation` (see [`Observation`]).
+//!    command again with the owner's unchanged body and, in a separate trusted slot, the [`Observation`]
+//!    ([`reconcile_observed`]).
 //! 2. With the observation, the PR and branch rows are checked against the state of step 1, the state is read
 //!    again and must be unchanged, the observation must be at most 60 s old, and the step is queued through
 //!    `pending::wait` with `operator = true`. The receipt and `publication.reconciled` are written with it.
 //!
-//! The facade must refuse a client body with any key other than the three, as v1 does, so a client can never supply
-//! the `observation` itself.
+//! The body is held to exactly the three keys on both submissions, as v1 holds it (`publication.py:34`), so a client
+//! can never supply the observation: a body that carries an `observation` key is refused. The trusted observation
+//! travels only in its own parameter. P1-01's `Cmd::ReconcilePublication { run_id, body }` has no slot for it yet,
+//! so through that command only the first submission can succeed; the orchestrator adds
+//! `observation: Option<Map<String, Value>>` to the command and routes it to [`reconcile_observed`].
 
 use serde_json::{Map, Value, json};
 
@@ -35,19 +39,29 @@ use crate::view::{View, v1_event};
 
 /// The key of the read request in the first reply.
 pub const READ_REPLY_KEY: &str = "publication_reconcile_read";
-/// The body key the facade adds on the second submission.
-pub const OBSERVATION_KEY: &str = "observation";
 /// The three keys of the owner's body.
 pub const BODY_KEYS: [&str; 3] = ["job_id", "pr_number", "idempotency_key"];
 
-/// What the facade adds on the second submission: `{"observed_at": <epoch seconds taken before the first read>,
+/// What the facade passes beside the body on the second submission: `{"observed_at": <epoch seconds taken before the first read>,
 /// "expected": <the request's "expected", unchanged>, "pull": <GET /pulls/N>, "branch": <GET /branches/<target>,
 /// only when the pull's "merged" is not true, else absent or null>}`.
 pub type Observation = Map<String, Value>;
 
-/// v1 `publication.reconcile(c, run_id, body)`: see the module documentation for the two submissions.
+/// v1 `publication.reconcile(c, run_id, body)` without an observation: the first submission (see the module
+/// documentation).
 pub fn reconcile(ctx: &mut Ctx<'_>, run_id: &str, body: &Map<String, Value>) -> Result<Decision, Rejection> {
-    reconcile_with(&DomainSeams, ctx, run_id, body)
+    reconcile_with(&DomainSeams, ctx, run_id, body, None)
+}
+
+/// v1 `publication.reconcile(c, run_id, body)` with the controller's own GitHub read, when there is one: the
+/// second submission. `observation` comes from the facade's trusted read, never from the client's body.
+pub fn reconcile_observed(
+    ctx: &mut Ctx<'_>,
+    run_id: &str,
+    body: &Map<String, Value>,
+    observation: Option<&Observation>,
+) -> Result<Decision, Rejection> {
+    reconcile_with(&DomainSeams, ctx, run_id, body, observation)
 }
 
 enum Checkpoint {
@@ -61,11 +75,11 @@ pub fn reconcile_with(
     ctx: &mut Ctx<'_>,
     run_id: &str,
     body: &Map<String, Value>,
+    observation: Option<&Observation>,
 ) -> Result<Decision, Rejection> {
     let run_id_value = Value::String(run_id.to_string());
     identifier(Some(&run_id_value), "run id")?;
-    let mut client = body.clone();
-    let observation = client.remove(OBSERVATION_KEY);
+    let client = body;
     if client.len() != BODY_KEYS.len() || !BODY_KEYS.iter().all(|k| client.contains_key(*k)) {
         return Err(bad(
             "Publication reconciliation requires job_id, pr_number and idempotency_key",
@@ -100,8 +114,7 @@ pub fn reconcile_with(
             });
             return Ok(Decision::reply(Reply::V1(json!({READ_REPLY_KEY: request}))));
         }
-        (Checkpoint::State(_), Some(Value::Object(observation))) => observation,
-        (Checkpoint::State(_), Some(_)) => return Err(bad("Invalid publication observation")),
+        (Checkpoint::State(_), Some(observation)) => observation,
     };
     let expected = observation.get("expected").cloned().unwrap_or(Value::Null);
     if !expected.is_object() {

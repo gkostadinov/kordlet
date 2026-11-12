@@ -9,6 +9,24 @@
 //! Poll counters are not document fields in v2 (`ARCHITECTURE.md` 3.6): `publication_polling` lives in the
 //! non-journaled `volatile` table under the step, and [`polling`] reads it there first and from an imported v1
 //! document second.
+//!
+//! # Integration contract
+//!
+//! What the callers outside this module (P1-02 claim, complete and expiry; P1-12 wiring; P1-13 import) must meet:
+//!
+//! - **The volatile key.** v1 keeps `publication_polling` on the job document. Here it is the volatile row
+//!   [`POLLING_KEY`] under the merge step. Every reader of the counters, including P1-02's `expiry::recover`
+//!   (v1 `controller.py:958-968`, the deadline stop) and claim (v1 736, 817-848), reads them through [`polling`],
+//!   never from the step document.
+//! - **The artifact rows.** [`verify_bundle_metadata`] reads the source bundle's metadata as an entity of kind
+//!   [`ARTIFACT_KIND`] (`"artifact"`), keyed by the artifact id, with exactly v1's `artifacts` fields `id, run_id,
+//!   project, job_id, kind, suffix, sha256, size` (`size` required, 1 byte to 20 MiB). P1-02's artifact upload and
+//!   P1-13's importer write that kind and shape. The byte re-verification v1 does at use time (the file exists, is
+//!   not a symlink, its size and its sha256) is not a domain check: the shell that holds the artifact store does it
+//!   at claim time before it hands the bundle out (P1-16), and refuses the claim on a mismatch.
+//! - **The collaborators.** [`DomainSeams::verified_source`], [`DomainSeams::merged_publication`] and
+//!   [`DomainSeams::create_child`] are v1 `followups.py:27-156, 220-290`, which this package does not own; they are
+//!   `todo!` until P1-12 wires them, so its gate sees them.
 
 use kordlet_types::{EntityKind, NewEvent, TsUs, rfc3339, sha256};
 use serde_json::{Map, Value, json};
@@ -47,61 +65,6 @@ pub const POLLING_KEY: &str = "publication_polling";
 pub const MERGE_CAPABILITY: &str = "github-pr-merge-v1";
 /// The source branch of a run's pull request (`publication.py:82`).
 pub const SOURCE_BRANCH_PREFIX: &str = "codex/kordlet/";
-
-/// `run.publication_wait`: `waiting`, `running`, `needs_owner` or `completed`, as v1 writes it at
-/// `controller.py:1201-1202` and `1248-1250` (and the claim and completion paths update `status` and `summary`).
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct PublicationWait {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub job_id: Option<String>,
-    /// v1 writes `null` when the stopped step had no anchor, so the value is kept as JSON.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pr_number: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-    /// Epoch seconds, as v1's `time.time()`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub not_before: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attempt: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<String>,
-    #[serde(flatten)]
-    pub ext: serde_json::Map<String, serde_json::Value>,
-}
-
-/// A merge step's `publication_pending` anchor: exactly `pending, pr_number, pr_url, head, target_branch, phase`
-/// (`controller.py:1177`). Completion later sets `pending: false, phase: "completed"` (1457).
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct PublicationPending {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pr_number: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pr_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub head: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_branch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phase: Option<String>,
-    #[serde(flatten)]
-    pub ext: serde_json::Map<String, serde_json::Value>,
-}
-
-/// A merge step's poll counters (`controller.py:1217-1238`), in epoch seconds.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PublicationPolling {
-    pub first_pending_at: f64,
-    pub deadline: f64,
-    /// A count; an imported float count keeps its float form when written back.
-    pub polls: f64,
-}
 
 /// The poll counters of a step: the volatile row, else the imported v1 document's `publication_polling`, else
 /// `None` (v1's `{}`).
@@ -458,10 +421,12 @@ pub struct ChildSpec {
 }
 
 /// The collaborators as the domain wires them: the scheduler (P1-05), plan extraction and finishing (P1-03), and
-/// local ports where no seam exists yet. A collaborator that is not wired refuses: publication fails closed.
+/// local ports where no seam exists yet. A collaborator whose owner has not landed is `todo!` naming P1-12, which
+/// wires it.
 pub struct DomainSeams;
 
-/// The entity kind v2 keeps artifact metadata under (P1-02's `upload_artifact`), as v1's `artifacts` rows.
+/// The entity kind v2 keeps artifact metadata under (P1-02's `upload_artifact`, P1-13's importer), as v1's
+/// `artifacts` rows: `id, run_id, project, job_id, kind, suffix, sha256, size`.
 pub const ARTIFACT_KIND: EntityKind = EntityKind::new("artifact");
 
 impl Seams for DomainSeams {
@@ -500,7 +465,7 @@ impl Seams for DomainSeams {
     }
 
     fn verified_source(&self, _: &dyn View, _: &Config, _: &Run, _: bool) -> Result<Value, Rejection> {
-        Err(bad("The verified source cannot be resolved by this build"))
+        todo!("P1-12: wire v1 followups.verified_source (swarmhub/followups.py:27-89)")
     }
 
     fn merged_publication(
@@ -511,16 +476,17 @@ impl Seams for DomainSeams {
         _: &Value,
         _: &str,
     ) -> Result<Option<Value>, Rejection> {
-        Err(bad("Recorded publication could not be verified by this build"))
+        todo!("P1-12: wire v1 followups.merged_publication (swarmhub/followups.py:92-156)")
     }
 
     fn create_child(&self, _: &mut Ctx<'_>, _: &ChildSpec) -> Result<(Value, Vec<NewEvent>), Rejection> {
-        Err(bad("Follow-up tasks cannot be created by this build"))
+        todo!("P1-12: wire v1 followups.create_child (swarmhub/followups.py:220-290)")
     }
 }
 
 /// The `test` branch of v1 `_check_evidence` (`controller.py:1061-1079`), the only stage publication authority
-/// checks: the step's project test commands must be configured and the evidence must match them, one successful
+/// checks. P1-03 owns the full port (1061-1107); P1-12 routes [`DomainSeams::check_evidence`] to it and deletes this
+/// copy. Until then: the step's project test commands must be configured and the evidence must match them, one successful
 /// command per configured argv, in order.
 pub fn check_test_evidence(view: &dyn View, config: &Config, step: &Step, result: &Value) -> Result<(), Rejection> {
     let job = step.to_v1();
@@ -560,9 +526,10 @@ pub fn check_test_evidence(view: &dyn View, config: &Config, step: &Step, result
     Ok(())
 }
 
-/// The metadata part of v1 `_recovery_verify_bundle` (`controller.py:1598-1609`). The byte checks (the file exists,
-/// its size, its hash) are the artifact store's: v2 stores artifacts by content hash and refuses a mismatch at
-/// upload. Missing metadata refuses.
+/// The metadata part of v1 `_recovery_verify_bundle` (`controller.py:1598-1609`): the row must exist with every
+/// field equal, and `size` present and within 1 byte to 20 MiB. Missing metadata refuses. v1's use-time byte checks
+/// (the file exists, is not a symlink, its size, its hash) need the artifact store and are the shell's at claim time
+/// (see the module's integration contract).
 pub fn verify_bundle_metadata(
     view: &dyn View,
     run: &Run,
@@ -583,8 +550,9 @@ pub fn verify_bundle_metadata(
         && text(&metadata, "suffix") == Some(".bundle")
         && py_eq_opt(get(&metadata, "sha256"), get(bundle, "sha256"))
         && get(&metadata, "size")
+            .filter(|v| !v.is_boolean())
             .and_then(Value::as_f64)
-            .is_none_or(|size| (1.0..=20.0 * 1024.0 * 1024.0).contains(&size));
+            .is_some_and(|size| (1.0..=20.0 * 1024.0 * 1024.0).contains(&size));
     if !ok {
         return Err(differs());
     }
