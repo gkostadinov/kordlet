@@ -322,8 +322,17 @@ pub struct Live;
 
 impl EvidenceHost for Live {
     fn check_evidence(&self, view: &dyn View, config: &Config, step: &Value) -> bool {
-        let _ = (view, config, step);
-        todo!("P1-12: wire P1-03's `_check_evidence` (controller.py:1061-1107)")
+        // v1 `_check_evidence(job, job["result"])` inside `try`, so anything it raises reads as `False`. Only a
+        // succeeded test step reaches here, and the test branch never reads the clock (the publisher-freshness
+        // check is the merge branch's), so no time is passed in.
+        let Ok(typed) = crate::entities::step::Step::from_v1(step) else {
+            return false;
+        };
+        let result = match step.get("result") {
+            Some(Value::Object(result)) => result.clone(),
+            _ => Map::new(),
+        };
+        crate::pipeline::check_evidence(view, config, &typed, &result, kordlet_types::TsUs(0)).is_ok()
     }
 
     fn review_approved(&self, result: &Value) -> bool {
@@ -334,8 +343,8 @@ impl EvidenceHost for Live {
     }
 
     fn resolve_delegate(&self, view: &dyn View, config: &Config, run: &Value) -> Option<Value> {
-        let _ = (view, config, run);
-        todo!("P1-12: wire P1-08's `ci_recovery::resolve_delegate` (swarmhub/ci_recovery.py:523-537)")
+        // v1 reads `None` where `resolve_delegate` raises.
+        crate::ci_recovery::resolve_delegate(view, config, run).ok().flatten()
     }
 }
 

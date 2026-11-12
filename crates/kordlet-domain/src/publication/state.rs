@@ -25,8 +25,8 @@
 //!   not a symlink, its size and its sha256) is not a domain check: the shell that holds the artifact store does it
 //!   at claim time before it hands the bundle out (P1-16), and refuses the claim on a mismatch.
 //! - **The collaborators.** [`DomainSeams::verified_source`], [`DomainSeams::merged_publication`] and
-//!   [`DomainSeams::create_child`] are v1 `followups.py:27-156, 220-290`, which this package does not own; they are
-//!   `todo!` until P1-12 wires them, so its gate sees them.
+//!   [`DomainSeams::create_child`] are v1 `followups.py:27-156, 220-290`, which this package does not own: they call
+//!   `board::deps` (P1-06) and `ci_recovery::create_child_from_spec` (P1-08), as P1-12 wired them.
 
 use kordlet_types::{EntityKind, NewEvent, TsUs, rfc3339, sha256};
 use serde_json::{Map, Value, json};
@@ -425,14 +425,41 @@ pub struct ChildSpec {
     pub source_base_commit: Value,
 }
 
-/// The collaborators as the domain wires them: the scheduler (P1-05), plan extraction and finishing (P1-03), and
-/// local ports where no seam exists yet. A collaborator whose owner has not landed is `todo!` naming P1-12, which
-/// wires it.
+/// The collaborators as the domain wires them: the scheduler (P1-05), plan extraction, evidence and finishing (P1-03),
+/// the verified source and merged publication of P1-06, and the linked child of P1-08 (wired by P1-12).
 pub struct DomainSeams;
 
 /// The entity kind v2 keeps artifact metadata under (P1-02's `upload_artifact`, P1-13's importer), as v1's
 /// `artifacts` rows: `id, run_id, project, job_id, kind, suffix, sha256, size`.
 pub const ARTIFACT_KIND: EntityKind = EntityKind::new("artifact");
+
+/// v1's dict of `followups.verified_source`: `{base_commit, head, bundle, source_context, test_job_id,
+/// review_job_id}` and, for a delegated source, `source_run_id`.
+pub fn source_value(source: &crate::board::deps::VerifiedSource) -> Value {
+    let mut out = json!({
+        "base_commit": source.base_commit, "head": source.head, "bundle": source.bundle,
+        "source_context": source.source_context, "test_job_id": source.test_job_id,
+        "review_job_id": source.review_job_id,
+    });
+    if let (Some(id), Value::Object(map)) = (&source.source_run_id, &mut out) {
+        map.insert("source_run_id".into(), json!(id));
+    }
+    out
+}
+
+/// The typed source of a dict that [`source_value`] wrote (`None` for anything else).
+pub fn source_of(value: &Value) -> Option<crate::board::deps::VerifiedSource> {
+    let s = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
+    Some(crate::board::deps::VerifiedSource {
+        base_commit: s("base_commit")?,
+        head: s("head")?,
+        bundle: value.get("bundle").cloned().unwrap_or(Value::Null),
+        source_context: value.get("source_context").cloned().unwrap_or(Value::Null),
+        test_job_id: s("test_job_id")?,
+        review_job_id: s("review_job_id")?,
+        source_run_id: s("source_run_id"),
+    })
+}
 
 impl Seams for DomainSeams {
     fn eligible(&self, view: &dyn View, step: &Step, worker: &Worker, config: &Config, now: TsUs) -> bool {
@@ -451,7 +478,13 @@ impl Seams for DomainSeams {
     }
 
     fn check_evidence(&self, view: &dyn View, config: &Config, step: &Step, result: &Value) -> Result<(), Rejection> {
-        check_test_evidence(view, config, step, result)
+        // P1-03's full `_check_evidence`. Publication asks only about the test step, whose branch never reads the
+        // clock (the publisher-freshness check is the merge branch's), so no time is passed in.
+        let result = match result {
+            Value::Object(map) => map.clone(),
+            _ => Map::new(),
+        };
+        crate::pipeline::check_evidence(view, config, step, &result, TsUs(0)).map_err(Rejection::BadRequest)
     }
 
     fn verify_bundle(&self, view: &dyn View, run: &Run, owner: &Step, bundle: Option<&Value>) -> Result<(), Rejection> {
@@ -469,23 +502,34 @@ impl Seams for DomainSeams {
         crate::pipeline::finish_run(ctx, run, status, summary, cause)
     }
 
-    fn verified_source(&self, _: &dyn View, _: &Config, _: &Run, _: bool) -> Result<Value, Rejection> {
-        todo!("P1-12: wire v1 followups.verified_source (swarmhub/followups.py:27-89)")
+    fn verified_source(&self, view: &dyn View, config: &Config, parent: &Run, _: bool) -> Result<Value, Rejection> {
+        // `verify_bytes` is the shell's: the artifact store re-hashes the bundle before it hands it out (module
+        // documentation), so the domain checks the identity and the metadata only.
+        let doc = match parent.to_v1() {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
+        crate::board::deps::verified_source(view, config, &doc).map(|source| source_value(&source))
     }
 
     fn merged_publication(
         &self,
-        _: &dyn View,
-        _: &Config,
-        _: &Run,
-        _: &Value,
-        _: &str,
+        view: &dyn View,
+        config: &Config,
+        parent: &Run,
+        source: &Value,
+        target: &str,
     ) -> Result<Option<Value>, Rejection> {
-        todo!("P1-12: wire v1 followups.merged_publication (swarmhub/followups.py:92-156)")
+        let doc = match parent.to_v1() {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
+        let source = source_of(source).ok_or_else(|| bad("Invalid verified source"))?;
+        crate::board::deps::merged_publication(view, config, &doc, &source, target)
     }
 
-    fn create_child(&self, _: &mut Ctx<'_>, _: &ChildSpec) -> Result<(Value, Vec<NewEvent>), Rejection> {
-        todo!("P1-12: wire v1 followups.create_child (swarmhub/followups.py:220-290)")
+    fn create_child(&self, ctx: &mut Ctx<'_>, spec: &ChildSpec) -> Result<(Value, Vec<NewEvent>), Rejection> {
+        crate::ci_recovery::create_child_from_spec(ctx, spec)
     }
 }
 

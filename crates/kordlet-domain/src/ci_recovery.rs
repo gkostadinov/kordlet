@@ -980,6 +980,75 @@ pub(crate) struct ChildRequest {
     pub target_branch: Value,
 }
 
+/// v1 `followups.create_child(c, parent, request, context, **spec)` as publication's merge and task follow-ups call
+/// it (`publication.py:231-234`): the child run, card and planner, and the events that create them.
+///
+/// The spec's `external_plan` is a one-task plan (`{summary, tasks: [{id, title, prompt, harness, depends_on}]}`),
+/// whose summary text keeps v1's key order; any other plan is refused as v1's `validate_plan` would refuse a
+/// malformed one. A truthy `source_base_commit` is kept in the continuation, as v1's keyword argument is.
+pub fn create_child_from_spec(
+    ctx: &mut Ctx<'_>,
+    spec: &crate::publication::state::ChildSpec,
+) -> Result<(Value, Vec<NewEvent>), Rejection> {
+    let parent = ctx
+        .view
+        .run(&spec.parent_id)
+        .map(|r| r.to_v1())
+        .ok_or(Rejection::NotFound)?;
+    let text = gs(&spec.request, "text").unwrap_or_default().to_string();
+    let kind = if gs(&spec.request, "kind") == Some("merge") {
+        "merge"
+    } else {
+        "task"
+    };
+    let seed_mode = match spec.seed_mode.as_str() {
+        "snapshot" => "snapshot",
+        "integration" => "integration",
+        _ => return Err(value_error("Invalid continuation mode")),
+    };
+    let external_plan = if spec.external_plan.is_null() {
+        None
+    } else {
+        let tasks = g(&spec.external_plan, "tasks").as_array().cloned().unwrap_or_default();
+        let [task] = tasks.as_slice() else {
+            return Err(value_error("Invalid external plan"));
+        };
+        Some(one_task_plan(
+            gs(&spec.external_plan, "summary").unwrap_or_default(),
+            gs(task, "id").unwrap_or_default(),
+            gs(task, "title").unwrap_or_default(),
+            gs(task, "prompt").unwrap_or_default(),
+            g(task, "harness"),
+        ))
+    };
+    let req = ChildRequest {
+        text,
+        kind,
+        merge: is_true(g(&spec.context, "merge")),
+        deploy: is_true(g(&spec.context, "deploy")),
+        base_commit: spec.base_commit.clone(),
+        source_context: spec.source_context.clone(),
+        source_head: json!(spec.source_head),
+        source_bundle: spec.source_bundle.clone(),
+        seed_mode,
+        external_plan,
+        completion_action: json!(spec.completion_action),
+        target_branch: json!(spec.target_branch),
+    };
+    let mut work = Work::new(ctx);
+    let result = create_child(&mut work, &SEAMS, &parent, req)?;
+    if truthy(&spec.source_base_commit) {
+        let run_id = gs(&result, "run_id").unwrap_or_default().to_string();
+        if let Some(mut child) = work.run(&run_id) {
+            if let Some(Value::Object(cont)) = child.get_mut("continuation") {
+                cont.insert("source_base_commit".into(), spec.source_base_commit.clone());
+            }
+            work.put(RUN, &child);
+        }
+    }
+    Ok((result, work.events))
+}
+
 /// v1 `followups.create_child` (`followups.py:220-289`), inside the caller's decision: the linked child run, its
 /// card, its planner (already succeeded with the external plan) and the run's advance past it.
 ///

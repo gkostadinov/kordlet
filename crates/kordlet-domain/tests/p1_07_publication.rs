@@ -1885,22 +1885,42 @@ mod publication {
         assert!(task.ends_with(&"y".repeat(12_000)) && !task.ends_with(&"y".repeat(12_001)));
     }
 
-    // Tripwires for the two collaborators P1-12 wires. R8: P1-12 turns these into real tests, never deletes them.
+    // The two collaborators P1-12 wired (formerly tripwires): they answer what P1-06's `board::deps` answers, in v1's
+    // dict shape.
     #[test]
-    #[should_panic(expected = "P1-12: wire v1 followups.verified_source")]
-    fn the_unwired_verified_source_names_its_owner() {
-        use kordlet_domain::publication::state::DomainSeams;
+    fn the_wired_verified_source_is_the_boards_in_v1_shape() {
+        use kordlet_domain::publication::state::{DomainSeams, source_value};
         let w = verified_world();
-        let _ = DomainSeams.verified_source(&w.view, &w.config, &w.run(), false);
+        let doc = w.run().to_v1().as_object().cloned().unwrap_or_default();
+        let expected = kordlet_domain::board::deps::verified_source(&w.view, &w.config, &doc).map(|s| source_value(&s));
+        assert_eq!(
+            DomainSeams.verified_source(&w.view, &w.config, &w.run(), false),
+            expected
+        );
+        assert_eq!(
+            DomainSeams.verified_source(&w.view, &w.config, &w.run(), true),
+            expected
+        );
     }
 
     #[test]
-    #[should_panic(expected = "P1-12: wire v1 followups.merged_publication")]
-    fn the_unwired_merged_publication_names_its_owner() {
-        use kordlet_domain::publication::state::DomainSeams;
+    fn the_wired_merged_publication_refuses_a_value_that_is_not_a_verified_source() {
+        use kordlet_domain::publication::state::{DomainSeams, source_of, source_value};
         let w = verified_world();
         let _ = NoKit.data("x");
-        let _ = DomainSeams.merged_publication(&w.view, &w.config, &w.run(), &json!({}), "main");
+        assert!(matches!(
+            DomainSeams.merged_publication(&w.view, &w.config, &w.run(), &json!({}), "main"),
+            Err(Rejection::BadRequest(_))
+        ));
+        let source = json!({"base_commit": base(), "head": head(), "bundle": null, "source_context": null,
+            "test_job_id": "job-test", "review_job_id": "job-review"});
+        let typed = source_of(&source).expect("a verified source");
+        assert_eq!(source_value(&typed), source);
+        let doc = w.run().to_v1().as_object().cloned().unwrap_or_default();
+        assert_eq!(
+            DomainSeams.merged_publication(&w.view, &w.config, &w.run(), &source, "main"),
+            kordlet_domain::board::deps::merged_publication(&w.view, &w.config, &doc, &typed, "main")
+        );
     }
 
     // -----------------------------------------------------------------------------------------------------------
