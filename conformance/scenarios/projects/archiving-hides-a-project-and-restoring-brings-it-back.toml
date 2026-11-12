@@ -1,0 +1,76 @@
+name = "archiving-hides-a-project-and-restoring-brings-it-back"
+area = "projects"
+description = """
+Only the owner can delete a project. A deleted project leaves the active list, shows in the archived list with
+the time it was archived, and returns when restored."""
+guarantees = [15]
+covers = [
+  "swarmhub/projects.py::archive",
+  "swarmhub/projects.py::restore",
+]
+
+[fixture.projects.fixture]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+project_management = { github_cli = "/nonexistent/gh" }
+
+[[fixture.brains]]
+name = "reader"
+scopes = ["runs:read"]
+projects = ["fixture"]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }] }
+save = { pid = "/projects/0/id" }
+
+[[step]]
+as = "brain:reader"
+path = "/api/v1/projects/${pid}/delete"
+body = {}
+status = 403
+
+[[step]]
+path = "/api/v1/projects/${pid}/delete"
+body = {}
+expect = [{ pointer = "/project/id", equals = "${pid}" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects/*/id", equals = ["fixture"] }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects?archived=1"
+expect = [
+  { pointer = "/projects/*/id", equals = ["${pid}"] },
+  { pointer = "/projects/0/archived_at", exists = true },
+]
+
+[[step]]
+as = "brain:reader"
+path = "/api/v1/projects/${pid}/restore"
+body = {}
+status = 403
+
+[[step]]
+path = "/api/v1/projects/${pid}/restore"
+body = {}
+expect = [{ pointer = "/project/id", equals = "${pid}" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects/*/id", equals = ["fixture", "${pid}"] }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects?archived=1"
+expect = [{ pointer = "/projects", equals = [] }]
+
+[[step]]
+path = "/api/v1/projects/nowhere/delete"
+body = {}
+status = 404

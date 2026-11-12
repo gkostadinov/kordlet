@@ -1,0 +1,137 @@
+name = "worker-manifests-are-scoped-to-the-selected-worker-and-end-with-its-enrolment"
+area = "projects"
+description = """
+A worker reads the manifest of the projects selected for it, under its own credential only: another worker, the
+owner and a brain are refused on that path, a worker that was not selected reads an empty list, and a revoked worker
+is refused both the manifest and its heartbeat. The manifest holds no controller-side tool path."""
+guarantees = [15]
+covers = [
+  "tests/test_projects.py::test_selected_worker_manifest_is_bounded_and_no_server_credentials",
+  "tests/test_project_enrollment_api.py::test_manifest_scope_and_node_revocation_remain_strict",
+]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+project_management = { github_cli = "${workdir}/bin/claude" }
+
+[[fixture.workers]]
+id = "ghstub"
+kind = "process"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "beta"
+projects = ["demo"]
+
+[[fixture.brains]]
+name = "reader"
+scopes = ["runs:read"]
+projects = ["demo"]
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n" }
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "branches"]
+lines = ['[{"name": "main", "protected": true}, {"name": "preview", "protected": false}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "contents/package.json"]
+lines = ['{"encoding": "base64", "content": "eyJzY3JpcHRzIjogeyJ0ZXN0IjogInZpdGVzdCBydW4ifX0="}']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "contents"]
+lines = ['[{"name": "package.json", "type": "file"}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo"]
+lines = ['{"full_name": "owner/repo", "name": "repo", "default_branch": "main"}']
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/*/id", contains = "ghstub" }] }
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "create", worker_ids = ["alpha"], test_command = 'npm test -- "with space"' }
+save = { pid = "/project/id" }
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [
+  { pointer = "/projects/*/id", equals = ["${pid}"] },
+  { pointer = "/projects/0/test_commands", equals = [["npm", "test", "--", "with space"]] },
+  { pointer = "/projects/0/source_sync/branches", equals = ["main", "preview"] },
+  { pointer = "/projects/0/source_sync/default_branch", equals = "main" },
+  { pointer = "/projects/0/completion_action", equals = "verify" },
+  { pointer = "/projects/0/merge_policy", equals = "never" },
+  { pointer = "/projects/0/github_repo", equals = "owner/repo" },
+  { pointer = "/projects/0/managed", equals = true },
+  { pointer = "/projects/0/github_cli", exists = false },
+  { pointer = "/projects/0/selected_workers", exists = false },
+  { pointer = "/version", exists = true },
+]
+
+[[step]]
+as = "worker:beta"
+method = "GET"
+path = "/api/v1/workers/beta/projects"
+expect = [{ pointer = "/projects", equals = [] }]
+
+[[step]]
+as = "worker:beta"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+status = 403
+
+[[step]]
+as = "brain:reader"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+status = 403
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+status = 403
+
+[[step]]
+method = "DELETE"
+path = "/api/v1/nodes/alpha"
+expect = [{ pointer = "/revoked", equals = true }]
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+status = 403
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = { project_enrollment = {} }
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects/[id=${pid}]/0/readiness/status", equals = "needs_workers" }]

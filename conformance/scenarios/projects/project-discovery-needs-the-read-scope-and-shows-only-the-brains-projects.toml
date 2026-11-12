@@ -1,0 +1,109 @@
+name = "project-discovery-needs-the-read-scope-and-shows-only-the-brains-projects"
+area = "projects"
+description = """
+A brain with the read scope lists its own projects and no others; a brain without it, a worker and an anonymous
+caller cannot list, and no brain can preview a repository, create, edit or import a project. An operator-defined
+project is identified as such and is not editable from the owner API."""
+guarantees = [15]
+covers = [
+  "tests/test_project_enrollment_api.py::test_project_discovery_requires_read_scope_and_filters_projects",
+  "tests/test_projects.py::test_fixture_is_identified_and_not_owner_editable",
+]
+
+[fixture.projects.fixture]
+authorization = "Local conformance fixture only"
+
+[fixture.projects.private]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+project_management = { github_cli = "/nonexistent/gh" }
+
+[[fixture.workers]]
+id = "one"
+projects = ["fixture"]
+
+[[fixture.brains]]
+name = "read"
+scopes = ["runs:read"]
+projects = ["fixture"]
+
+[[fixture.brains]]
+name = "usage"
+scopes = ["usage:read"]
+projects = ["fixture"]
+
+[[step]]
+as = "brain:read"
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects/*/id", equals = ["fixture"] }]
+
+[[step]]
+as = "brain:usage"
+method = "GET"
+path = "/api/v1/projects"
+status = 403
+
+[[step]]
+as = "worker:one"
+method = "GET"
+path = "/api/v1/projects"
+status = 403
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/api/v1/projects"
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects/*/id", equals = ["fixture", "private"] }]
+
+[[step]]
+as = "brain:read"
+path = "/api/v1/projects/preview"
+body = { github_repo = "owner/repo" }
+status = 403
+
+[[step]]
+as = "brain:read"
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "k" }
+status = 403
+
+[[step]]
+as = "brain:read"
+path = "/api/v1/projects/fixture"
+body = { name = "Escalated" }
+status = 403
+
+[[step]]
+as = "brain:read"
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }] }
+status = 403
+
+[[step]]
+as = "brain:read"
+path = "/api/v1/projects/fixture/directories"
+body = { machine = "m", path = "/home/user/x" }
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [
+  { pointer = "/projects/[id=fixture]/0/managed", equals = false },
+  { pointer = "/projects/[id=fixture]/0/kind", equals = "fixture" },
+  { pointer = "/projects/[id=fixture]/0/readiness/status", equals = "ready" },
+  { pointer = "/projects/[id=fixture]/0/readiness/message", contains = "Add project" },
+]
+
+[[step]]
+path = "/api/v1/projects/fixture"
+body = { name = "Changed" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]

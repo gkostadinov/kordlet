@@ -1,0 +1,188 @@
+name = "catalog-entries-are-strictly-validated-and-only-the-owner-imports"
+area = "projects"
+description = """
+A catalog entry names a source, a machine and an absolute directory and nothing that could start work: relative,
+traversing, URL, device and control-character paths, escalation fields, a URL as a source id, an empty batch, a batch
+of more than a hundred entries and a project that is not a catalog entry are all refused with a 400, and creating a
+brain or a worker cannot import at all. Nothing is left behind by a refusal."""
+guarantees = [15]
+covers = [
+  "tests/test_project_catalog.py::test_rejects_relative_uri_device_credentials_and_traversal_paths",
+  "tests/test_project_catalog.py::test_strict_schema_rejects_escalation_and_catalog_edit_endpoint",
+]
+
+[fixture.projects.fixture]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+project_management = { github_cli = "/nonexistent/gh" }
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["fixture"]
+
+[[fixture.brains]]
+name = "reader"
+scopes = ["runs:read"]
+projects = ["fixture"]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "relative/project" }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "C:relative" }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/a/../b" }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/a/./b" }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "C:\\a\\..\\b" }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/" }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "C:\\" }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "https://user:password@example.invalid/project" }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "file:///private/source" }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "\\\\?\\C:\\source" }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "\\\\user:password@host\\share\\folder" }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/a\ncommand" }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research", auto_deploy = true }] }
+status = 400
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research", root = "/private/source" }] }
+status = 400
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research", github_token_file = "/private/key" }] }
+status = 400
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research", test_commands = [["run"]] }] }
+status = 400
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research", subtree = true }] }
+status = 400
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "https://private.example/key", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }] }
+status = 400
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "source-0", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-1", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-2", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-3", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-4", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-5", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-6", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-7", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-8", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-9", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-10", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-11", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-12", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-13", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-14", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-15", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-16", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-17", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-18", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-19", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-20", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-21", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-22", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-23", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-24", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-25", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-26", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-27", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-28", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-29", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-30", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-31", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-32", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-33", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-34", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-35", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-36", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-37", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-38", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-39", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-40", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-41", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-42", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-43", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-44", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-45", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-46", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-47", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-48", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-49", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-50", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-51", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-52", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-53", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-54", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-55", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-56", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-57", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-58", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-59", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-60", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-61", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-62", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-63", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-64", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-65", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-66", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-67", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-68", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-69", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-70", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-71", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-72", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-73", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-74", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-75", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-76", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-77", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-78", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-79", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-80", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-81", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-82", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-83", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-84", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-85", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-86", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-87", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-88", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-89", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-90", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-91", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-92", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-93", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-94", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-95", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-96", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-97", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-98", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-99", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }, { source_id = "source-100", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }] }
+status = 400
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [] }
+status = 400
+
+[[step]]
+path = "/api/v1/projects/import"
+body = {}
+status = 400
+
+[[step]]
+as = "brain:reader"
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }] }
+status = 403
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }] }
+status = 403
+
+[[step]]
+as = "none"
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }] }
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects/*/id", equals = ["fixture"] }]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }] }
+save = { pid = "/projects/0/id" }
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { test_command = "publish" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}"
+body = { name = "Edited" }
+status = 400
+
+[[step]]
+path = "/api/v1/projects/fixture"
+body = { name = "Edited" }
+status = 400

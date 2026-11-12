@@ -1,0 +1,46 @@
+name = "a-catalog-batch-is-atomic-and-its-source-repository-cannot-silently-change"
+area = "projects"
+description = """
+A source that already names a repository cannot be pointed at another one: the whole batch is refused with a
+409 and not even its valid entries are kept, and the earlier project is exactly as it was."""
+guarantees = [15]
+covers = ["tests/test_project_catalog.py::test_source_repo_cannot_silently_change_and_batch_rolls_back_memory_and_db"]
+
+[fixture.projects.fixture]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+project_management = { github_cli = "/nonexistent/gh" }
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research", github_repo = "owner/repo" }] }
+expect = [{ pointer = "/projects/0/github_repo", equals = "owner/repo" }]
+save = { pid = "/projects/0/id" }
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "new-source", name = "New", machine = "host-a", path = "/different/project" }, { source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research", github_repo = "different/repo" }] }
+status = 409
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [
+  { pointer = "/projects/*/id", equals = ["fixture", "${pid}"] },
+  { pointer = "/projects/[id=${pid}]/0/github_repo", equals = "owner/repo" },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects/${pid}/directories"
+expect = [{ pointer = "/bindings", len = 1 }]
+
+[[step]]
+restart_controller = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects", len = 2 }]

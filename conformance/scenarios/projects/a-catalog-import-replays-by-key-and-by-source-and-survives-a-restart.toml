@@ -1,0 +1,96 @@
+name = "a-catalog-import-replays-by-key-and-by-source-and-survives-a-restart"
+area = "projects"
+description = """
+The same import under the same key returns the same answer; the same entries without a key import nothing new and
+name the same project; the same key with other entries is a 409. A batch that mixes a local folder and a repository
+imports both once. A restart keeps the project, its exact directory and the replay."""
+guarantees = [15]
+covers = [
+  "tests/test_project_catalog.py::test_mixed_local_then_repository_batch_handles_nullable_remotes",
+  "tests/test_project_catalog.py::test_restart_dedup_and_idempotency_preserve_exact_directory",
+]
+
+[fixture.projects.fixture]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+project_management = { github_cli = "/nonexistent/gh" }
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }], idempotency_key = "import-a" }
+expect = [{ pointer = "/imported", equals = 1 }]
+save = { pid = "/projects/0/id" }
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }], idempotency_key = "import-a" }
+expect = [
+  { pointer = "/imported", equals = 1 },
+  { pointer = "/projects/0/id", equals = "${pid}" },
+]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }] }
+expect = [
+  { pointer = "/imported", equals = 0 },
+  { pointer = "/projects/0/id", equals = "${pid}" },
+]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Changed", machine = "host-a", path = "/home/user/Development/Research" }], idempotency_key = "import-a" }
+status = 409
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+restart_controller = true
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }], idempotency_key = "import-a" }
+expect = [
+  { pointer = "/imported", equals = 1 },
+  { pointer = "/projects/0/id", equals = "${pid}" },
+]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }] }
+expect = [{ pointer = "/imported", equals = 0 }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects/${pid}/directories"
+expect = [{ pointer = "/bindings", equals = [{ machine = "host-a", path = "/home/user/Development/Research", subtree = false }] }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [
+  { pointer = "/projects/*/id", contains = "${pid}" },
+  { pointer = "/projects", len = 2 },
+]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "local-b", name = "Local", machine = "host-a", path = "/home/user/local" }, { source_id = "repository", name = "Repository", machine = "host-a", path = "/home/user/repository", github_repo = "owner/repository" }] }
+expect = [
+  { pointer = "/imported", equals = 2 },
+  { pointer = "/projects/1/github_repo", equals = "owner/repository" },
+  { pointer = "/projects/0/github_repo", exists = false },
+]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "local-b", name = "Local", machine = "host-a", path = "/home/user/local" }, { source_id = "repository", name = "Repository", machine = "host-a", path = "/home/user/repository", github_repo = "owner/repository" }] }
+expect = [
+  { pointer = "/imported", equals = 0 },
+  { pointer = "/updated", equals = 0 },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects", len = 4 }]

@@ -1,0 +1,97 @@
+name = "history-grants-go-only-to-named-existing-and-unrevoked-workers"
+area = "projects"
+description = """
+Only workers named in the history configuration, known to the controller and not revoked can read a project's
+history directories; every other worker reads none, a revoked worker is refused, and a grant never turns into the
+right to run code there."""
+guarantees = [15]
+covers = ["tests/test_project_catalog.py::test_only_explicit_existing_nonrevoked_history_workers_receive_grants"]
+
+[fixture.projects.fixture]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+project_management = { github_cli = "/nonexistent/gh" }
+session_history = { answer_workers = ["answer", "revoked", "unknown"] }
+
+[[fixture.workers]]
+id = "answer"
+projects = ["fixture"]
+
+[[fixture.workers]]
+id = "other"
+projects = ["fixture"]
+
+[[fixture.workers]]
+id = "revoked"
+projects = ["fixture"]
+
+[[step]]
+method = "DELETE"
+path = "/api/v1/nodes/revoked"
+expect = [{ pointer = "/revoked", equals = true }]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }] }
+save = { pid = "/projects/0/id" }
+
+[[step]]
+as = "worker:answer"
+method = "GET"
+path = "/api/v1/workers/answer/history-grants"
+expect = [
+  { pointer = "/bindings", len = 1 },
+  { pointer = "/bindings/0/project", equals = "${pid}" },
+  { pointer = "/bindings/0/machine", equals = "host-a" },
+]
+
+[[step]]
+as = "worker:other"
+method = "GET"
+path = "/api/v1/workers/other/history-grants"
+expect = [{ pointer = "/bindings", equals = [] }]
+
+[[step]]
+as = "worker:revoked"
+method = "GET"
+path = "/api/v1/workers/revoked/history-grants"
+status = 403
+
+[[step]]
+as = "worker:other"
+method = "GET"
+path = "/api/v1/workers/answer/history-grants"
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/workers/answer/history-grants"
+status = 403
+
+[[step]]
+as = "worker:answer"
+method = "GET"
+path = "/api/v1/workers/answer/projects"
+expect = [{ pointer = "/projects", equals = [] }]
+
+[[step]]
+as = "worker:other"
+method = "GET"
+path = "/api/v1/workers/other/projects"
+expect = [{ pointer = "/projects", equals = [] }]
+
+[[step]]
+restart_controller = true
+
+[[step]]
+as = "worker:answer"
+method = "GET"
+path = "/api/v1/workers/answer/history-grants"
+expect = [{ pointer = "/bindings", len = 1 }]
+
+[[step]]
+as = "worker:other"
+method = "GET"
+path = "/api/v1/workers/other/history-grants"
+expect = [{ pointer = "/bindings", equals = [] }]

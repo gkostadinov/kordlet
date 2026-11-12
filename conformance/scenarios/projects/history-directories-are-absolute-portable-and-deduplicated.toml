@@ -1,0 +1,138 @@
+name = "history-directories-are-absolute-portable-and-deduplicated"
+area = "projects"
+description = """
+A project keeps one binding per machine and directory. A trailing slash, another source id for the same
+directory or a Windows path in another case is the same binding; a renamed source updates the name and adds its new
+machine's directory without making a second project; a relative path, a missing machine and an unexpected field are
+refused. Bindings added to an operator-defined project survive a restart and change none of its policy."""
+guarantees = [15]
+covers = [
+  "tests/test_project_catalog.py::test_directory_alias_and_source_name_updates_preserve_project_identity",
+  "tests/test_project_catalog.py::test_windows_bindings_are_portable_absolute_and_case_insensitive_for_dedup",
+  "tests/test_project_catalog.py::test_binding_operator_project_survives_restart_without_policy_changes",
+]
+
+[fixture.projects.fixture]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+project_management = { github_cli = "/nonexistent/gh" }
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Research", machine = "host-a", path = "/home/user/Development/Research" }] }
+save = { pid = "/projects/0/id" }
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "alias", name = "Research", machine = "host-a", path = "/home/user/Development/Research/" }] }
+expect = [
+  { pointer = "/projects/0/id", equals = "${pid}" },
+  { pointer = "/reused", equals = 1 },
+  { pointer = "/imported", equals = 0 },
+]
+
+[[step]]
+path = "/api/v1/projects/import"
+body = { entries = [{ source_id = "codex-project-a", name = "Renamed", machine = "host-b", path = "/home/user/Research" }] }
+expect = [
+  { pointer = "/projects/0/id", equals = "${pid}" },
+  { pointer = "/projects/0/name", equals = "Renamed" },
+  { pointer = "/updated", equals = 1 },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects/${pid}/directories"
+expect = [
+  { pointer = "/bindings", len = 2 },
+  { pointer = "/bindings/*/machine", equals = ["host-a", "host-b"] },
+]
+
+[[step]]
+path = "/api/v1/projects/${pid}/directories"
+body = { machine = "windows", path = "C:\\Users\\Owner\\Development\\Project" }
+expect = [{ pointer = "/bindings", len = 3 }]
+
+[[step]]
+path = "/api/v1/projects/${pid}/directories"
+body = { machine = "windows", path = "c:/users/owner/development/project/" }
+expect = [{ pointer = "/bindings", len = 3 }]
+
+[[step]]
+path = "/api/v1/projects/${pid}/directories"
+body = { machine = "host-c", path = "/home/user/Research" }
+expect = [{ pointer = "/bindings", len = 4 }]
+
+[[step]]
+path = "/api/v1/projects/${pid}/directories"
+body = { machine = "windows", path = "relative" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}/directories"
+body = { machine = "windows" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}/directories"
+body = { path = "/home/user/x" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}/directories"
+body = { machine = "windows", path = "/home/user/x", subtree = true }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/${pid}/directories"
+body = { machine = "", path = "/home/user/x" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects/nowhere/directories"
+status = 400
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/api/v1/projects/${pid}/directories"
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/projects/[id=fixture]/0/completion_action", equals = "merge" }]
+
+[[step]]
+path = "/api/v1/projects/fixture/directories"
+body = { machine = "host-a", path = "/home/user/fixture" }
+expect = [{ pointer = "/bindings", equals = [{ machine = "host-a", path = "/home/user/fixture", subtree = false }] }]
+
+[[step]]
+restart_controller = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects/fixture/directories"
+expect = [{ pointer = "/bindings", equals = [{ machine = "host-a", path = "/home/user/fixture", subtree = false }] }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [
+  { pointer = "/projects/[id=fixture]/0/completion_action", equals = "merge" },
+  { pointer = "/projects/[id=fixture]/0/auto_deploy", equals = false },
+  { pointer = "/projects/[id=fixture]/0/kind", equals = "fixture" },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects/${pid}/directories"
+expect = [{ pointer = "/bindings", len = 4 }]
