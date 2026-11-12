@@ -118,6 +118,8 @@ pub struct ArgvSpec<'a> {
     /// A title for the provider's session list; used only when the CLI can name sessions.
     pub title: Option<&'a str>,
     pub names_sessions: bool,
+    /// Leave the permission mode to the CLI's own default (a writing stage only).
+    pub inherit_permission: bool,
 }
 
 /// The flags that follow the program (`claude`), in v1's order.
@@ -152,15 +154,17 @@ pub fn build(spec: &ArgvSpec<'_>) -> Result<Vec<String>, ArgvError> {
         };
         argv.extend(["--replay-user-messages".into(), "--session-id".into(), id.to_string()]);
     }
-    argv.extend([
-        "--permission-mode".into(),
-        match mode {
-            SandboxMode::ReadOnly => "plan",
-            SandboxMode::WorkspaceWrite => "acceptEdits",
-            SandboxMode::Bypass => "bypassPermissions",
-        }
-        .into(),
-    ]);
+    if !(spec.inherit_permission && mode != SandboxMode::ReadOnly) {
+        argv.extend([
+            "--permission-mode".into(),
+            match mode {
+                SandboxMode::ReadOnly => "plan",
+                SandboxMode::WorkspaceWrite => "acceptEdits",
+                SandboxMode::Bypass => "bypassPermissions",
+            }
+            .into(),
+        ]);
+    }
     let isolated = ["--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}"];
     let hardened = ["--safe-mode", "--restricted", "--no-chrome", "--disable-slash-commands"];
     if stage == "evidence_answer" {
@@ -228,6 +232,7 @@ mod tests {
             args: &[],
             title: None,
             names_sessions: false,
+            inherit_permission: false,
         }
     }
 

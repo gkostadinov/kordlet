@@ -3,6 +3,6 @@
   "transcript": "stream-structured-plan.jsonl",
   "stage": "plan",
   "expect": {
-    "result_text": "{\"summary\":\"One change\",\"tasks\":[{\"depends_on\":[],\"harness\":\"claude\",\"id\":\"a\",\"prompt\":\"Create alpha.txt\",\"title\":\"Write alpha\"}]}"
+    "result_text": "{\"summary\": \"One change\", \"tasks\": [{\"depends_on\": [], \"harness\": \"claude\", \"id\": \"a\", \"prompt\": \"Create alpha.txt\", \"title\": \"Write alpha\"}]}"
   }
 }

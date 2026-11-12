@@ -68,6 +68,19 @@ pub struct WorkerConfig {
     pub private_history: Value,
     #[serde(default)]
     pub usage: Value,
+    /// Hours a finished agent checkout is kept (`job_worktree_retention_hours`, 72 by default).
+    #[serde(default = "default_retention")]
+    pub job_worktree_retention_hours: Value,
+    /// Hours a finished worktree of an owner checkout is kept (`app_worktree_retention_hours`, 72 by default).
+    #[serde(default = "default_retention")]
+    pub app_worktree_retention_hours: Value,
+    /// The worker's own runtime preflight settings: a bool or an object (`enabled`, search paths, pins).
+    #[serde(default)]
+    pub runtime_preflight: Value,
+}
+
+fn default_retention() -> Value {
+    Value::from(72)
 }
 
 fn false_value() -> Value {
@@ -142,6 +155,8 @@ impl WorkerConfig {
             Some(gb) if !self.min_free_disk_gb.is_boolean() && (0.0..=100_000.0).contains(&gb) => {}
             _ => return err("min_free_disk_gb must be between 0 and 100000"),
         }
+        self.retention_hours("job_worktree_retention_hours")?;
+        self.retention_hours("app_worktree_retention_hours")?;
         let managed = self.managed_projects == Value::Bool(true)
             || self.managed_projects.get("enabled") == Some(&Value::Bool(true));
         if self.projects.is_empty() && !self.evidence_answers() && !managed {
@@ -154,11 +169,25 @@ impl WorkerConfig {
             if !project.get("root").is_some_and(Value::is_string) {
                 return err("Enrolled project requires root");
             }
+            validate_project(project)?;
         }
         if !self.harnesses.keys().all(|h| h == "codex" || h == "claude") {
             return err("Unsupported worker harness");
         }
         Ok(())
+    }
+
+    /// A retention window in hours, between 0 and 8760 (v1 `_retention_seconds`).
+    pub fn retention_hours(&self, key: &str) -> Result<f64, ConfigError> {
+        let value = if key == "job_worktree_retention_hours" {
+            &self.job_worktree_retention_hours
+        } else {
+            &self.app_worktree_retention_hours
+        };
+        match value.as_f64() {
+            Some(h) if !value.is_boolean() && (0.0..=24.0 * 365.0).contains(&h) => Ok(h),
+            _ => Err(ConfigError(format!("{key} must be between 0 and 8760"))),
+        }
     }
 
     /// The controller base URL without a trailing slash: http or https, a host, no credentials, query, fragment or
@@ -230,6 +259,45 @@ impl WorkerConfig {
     }
 }
 
+/// The checks of v1 on one enrolled project: bounded command lists, a bounded adapter registry of argv arrays that
+/// never recurse, and reservation and release commands that come together.
+fn validate_project(project: &Value) -> Result<(), ConfigError> {
+    use crate::execute::command_stage::{StageError, commands};
+    let bad = |e: StageError| ConfigError(e.message);
+    for key in [
+        "test_commands",
+        "deploy_commands",
+        "merge_commands",
+        "evidence_commands",
+    ] {
+        commands(project.get(key).unwrap_or(&Value::Array(Vec::new()))).map_err(bad)?;
+    }
+    let empty = Value::Object(Default::default());
+    let registry = match project.get("command_adapters").unwrap_or(&empty) {
+        Value::Object(m) if m.len() <= 64 => m,
+        _ => return err("Command adapters must be a bounded local registry"),
+    };
+    for (adapter, argv) in registry {
+        if !identifier_ok(adapter) {
+            return err("Invalid command adapter");
+        }
+        let list = commands(&Value::Array(vec![argv.clone()])).map_err(bad)?;
+        if list[0][0].starts_with('@') && list[0][0] != "@python" {
+            return err("Command adapters may not recurse or use unknown markers");
+        }
+    }
+    let truthy = |key: &str| crate::execute::agent::truthy(project.get(key));
+    for key in ["reservation_command", "release_command"] {
+        if truthy(key) {
+            commands(&Value::Array(vec![project[key].clone()])).map_err(bad)?;
+        }
+    }
+    if truthy("reservation_command") != truthy("release_command") {
+        return err("Reservation and release commands must be configured together");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +326,48 @@ mod tests {
         let cfg = WorkerConfig::from_toml(toml).unwrap();
         assert!(cfg.interactive_lane());
         assert_eq!(cfg.poll().as_secs(), 1);
+    }
+
+    #[test]
+    fn retention_windows_and_enrolled_commands_are_bounded_as_in_v1() {
+        for bad in [
+            serde_json::json!(-1),
+            serde_json::json!(9000),
+            serde_json::json!(true),
+            serde_json::json!("72"),
+        ] {
+            let mut m = base();
+            m.insert("job_worktree_retention_hours".into(), bad);
+            assert!(parse(m).unwrap_err().0.contains("must be between 0 and 8760"));
+        }
+        let mut m = base();
+        m.insert("job_worktree_retention_hours".into(), serde_json::json!(0));
+        assert_eq!(
+            parse(m).unwrap().retention_hours("job_worktree_retention_hours"),
+            Ok(0.0)
+        );
+        let project = |extra: Value| {
+            let mut m = base();
+            m.insert(
+                "projects".into(),
+                serde_json::json!({"demo": {"root": "/src/demo", "command_adapters": extra}}),
+            );
+            parse(m)
+        };
+        assert!(
+            project(serde_json::json!({"check": ["@adapter:check"]}))
+                .unwrap_err()
+                .0
+                .contains("may not recurse")
+        );
+        assert!(project(serde_json::json!({"check": "python3 check.py && echo done"})).is_err());
+        assert!(project(serde_json::json!({"check": ["python3", "check.py"]})).is_ok());
+        let mut m = base();
+        m.insert(
+            "projects".into(),
+            serde_json::json!({"demo": {"root": "/src/demo", "reservation_command": ["reserve"]}}),
+        );
+        assert!(parse(m).unwrap_err().0.contains("together"));
     }
 
     #[test]

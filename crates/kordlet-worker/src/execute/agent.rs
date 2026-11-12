@@ -14,22 +14,25 @@
 //!
 //! Every attempt emits `attempt.started` with a full [`SessionStart`] (rule R9), `Unknown` where a value is not known.
 //!
-//! Differences from v1 that are not yet ported, so a job that needs them fails closed or runs without them: the
-//! runtime preflight (`_prepare_runtime`), dependency setup for implementation steps, the enrolled evidence
-//! commands and evidence-file upload after an implementation, the job variables of `evidence_globs` and the owner's
-//! app-project worktrees.
+//! An implementation runs the runtime preflight and the dependency setup first, and after its source is recorded the
+//! enrolled evidence commands run and the evidence files are uploaded (none of them may change the source).
+//!
+//! Not ported yet, so a job that needs them runs without them: the `KORDLET_*` variables and the runtime `PATH` of an
+//! implementation session's own environment (a driver's child environment takes an environment spec only, and the
+//! preamble still names the evidence directory and the trusted tools), the egress proxy of a confined session, and
+//! the owner's app-project worktrees.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use kordlet_exec::claude::stream::{ClaudeCli, ClaudeOptions, SandboxLaunch};
 use kordlet_exec::codex::appserver::CodexAppServer;
 use kordlet_exec::codex::exec::CodexOptions;
 use kordlet_exec::contract::{Close, Executor, InterruptMode, SessionSpec, TurnInput, unknown_start};
-use kordlet_exec::events::ExecEvent;
+use kordlet_exec::events::{ExecEvent, RateLimit};
 use kordlet_exec::failure_map::render_v1;
 use kordlet_exec::registry::ExecutorConfig;
 use kordlet_exec::steer::SteerMode;
@@ -41,17 +44,21 @@ use kordlet_targets::worktree::checkout::{
     AppProjectRoot, Checkout, DEPENDENCY_EXCLUDES, Git, JobSpec, ProjectSpec, Workspace,
 };
 use kordlet_targets::worktree::deps::{CommandExec, CommandRequest};
+use kordlet_targets::worktree::sync::SourceSyncSpec;
 use kordlet_types::failure::{FailureClass, FailureCode};
-use kordlet_types::{Clock, Known, SessionStart};
+use kordlet_types::time::{parse_rfc3339, rfc3339};
+use kordlet_types::{Clock, Known, SessionStart, TsUs};
 use serde_json::{Map, Value, json};
 
 use super::command_stage::{DependencyScope, StageError, StageInput, run_test_stage};
 use super::merge::{CommandsOutcome, StageHost};
 use super::modes::{self, NodeSandbox, SessionSandbox};
 use crate::evidence::{self, FetchError};
-use crate::hub_bridge::{HubBridge, HubLocks, LockHub};
+use crate::hub_bridge::{HubLink, HubLocks, LockHub};
+use crate::lease::CancelSignal;
+use crate::preflight::{self, PreflightResult};
 use crate::reservation::{self, JobIds, Release};
-use crate::run_loop::{Job, JobCtx, JobResult, JobRunner};
+use crate::run_loop::{Emitter, Job, JobCtx, JobResult, JobRunner};
 use crate::steer_inbox::STEERABLE_STAGES;
 use crate::v1_client::V1Client;
 
@@ -238,20 +245,29 @@ pub trait PrivateHistory: Send + Sync {
 /// Reads one recorded artifact from the controller.
 pub type Fetch = Arc<dyn Fn(&str) -> Result<Value, FetchError> + Send + Sync>;
 
+const EVIDENCE_MODIFIED: &str =
+    "Trusted evidence changed the recorded source; evidence is not valid for this checkpoint.";
+
+/// Posts one evidence file to the controller and returns its answer.
+pub type PostArtifact = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
+
 /// Everything a job runs with besides its lease.
 pub struct WorkerHost {
     pub worker_id: String,
     pub machine: String,
     pub state: PathBuf,
     pub worktrees: PathBuf,
-    /// Local project enrollments by id.
-    pub projects: BTreeMap<String, Value>,
+    /// Local project enrollments by id: the configured ones, and the owner-approved managed projects once a sync
+    /// has provisioned them ([`WorkerHost::set_projects`]).
+    projects: RwLock<BTreeMap<String, Value>>,
     /// Local harness settings by v1 harness name.
     pub harnesses: BTreeMap<String, Value>,
     /// The enrollments were imported from v1 (bypass, stripped environment).
     pub imported: bool,
     /// Local opt-in for context-only answers.
     pub evidence_answers: bool,
+    /// The worker's own `runtime_preflight` settings (a bool or an object); `Null` when not configured.
+    pub runtime_preflight: Value,
     pub node: NodeSandbox,
     pub grant: LiveGrant,
     pub drivers: Arc<dyn DriverFactory>,
@@ -264,14 +280,20 @@ pub struct WorkerHost {
     pub secrets: Vec<String>,
     /// Set when a release needs inspection: the worker stops.
     pub stop: Arc<AtomicBool>,
-    pub hub: Option<Mutex<HubBridge>>,
+    pub hub: Option<Mutex<HubLink>>,
     pub hub_locks: HubLocks,
     pub history: Option<Arc<dyn PrivateHistory>>,
     /// The owner's private-history grant bindings, read from the controller.
     pub history_grants: Arc<dyn Fn() -> Result<Value, String> + Send + Sync>,
     /// Reads recorded evidence from the controller (review inputs).
     pub fetch: Fetch,
+    /// Uploads one evidence file (v1 `/artifacts`), answering the controller's reply.
+    pub upload_evidence: PostArtifact,
     current: Mutex<Option<(String, PathBuf)>>,
+    /// The running job's event emitter and cancel signal, for the stages that run through [`StageHost`].
+    current_ctx: Mutex<Option<(Emitter, CancelSignal)>>,
+    /// The account readings the worker keeps for its heartbeats (v1 `_accounts`).
+    accounts: Mutex<Vec<Value>>,
 }
 
 /// What [`WorkerHost::new`] needs; the rest has v1's defaults.
@@ -301,10 +323,11 @@ impl WorkerHost {
             machine: parts.machine,
             state: parts.state,
             worktrees: parts.worktrees,
-            projects: parts.projects,
+            projects: RwLock::new(parts.projects),
             harnesses: parts.harnesses,
             imported: true,
             evidence_answers: false,
+            runtime_preflight: Value::Null,
             node: NodeSandbox::default(),
             grant: parts.grant,
             drivers: parts.drivers,
@@ -319,8 +342,34 @@ impl WorkerHost {
             history: None,
             history_grants: Arc::new(|| Err("Private history grants are unavailable".into())),
             fetch: Arc::new(|_| Err(FetchError::Network)),
+            upload_evidence: Arc::new(|_| Err("Controller transport is unavailable".into())),
             current: Mutex::new(None),
+            current_ctx: Mutex::new(None),
+            accounts: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Merges account readings and answers what the heartbeat reports; a reading expires after fifteen minutes or
+    /// at its reset (v1 `_merge_accounts`).
+    pub fn merge_accounts(&self, incoming: &[Value]) -> Vec<Value> {
+        let mut kept = self.accounts.lock().unwrap_or_else(|p| p.into_inner());
+        *kept = merge_account_observations(&kept, incoming, wall_now());
+        kept.clone()
+    }
+
+    /// The enrollment of one project.
+    pub fn project(&self, id: &str) -> Option<Value> {
+        self.projects.read().unwrap_or_else(|p| p.into_inner()).get(id).cloned()
+    }
+
+    /// The enrolled projects, by id.
+    pub fn projects(&self) -> BTreeMap<String, Value> {
+        self.projects.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Replaces the enrolled projects (the managed ones come and go with the owner's selection).
+    pub fn set_projects(&self, projects: BTreeMap<String, Value>) {
+        *self.projects.write().unwrap_or_else(|p| p.into_inner()) = projects;
     }
 
     pub(crate) fn secret_refs(&self) -> Vec<&str> {
@@ -351,7 +400,7 @@ impl WorkerHost {
             return super::evidence_answer::execute(self, job, ctx);
         }
         let project = spec["project"].as_str().unwrap_or_default();
-        let local = self.projects.get(project).cloned().unwrap_or(Value::Null);
+        let local = self.project(project).unwrap_or(Value::Null);
         let root = PathBuf::from(local.get("root").and_then(Value::as_str).unwrap_or_default());
         let ids = JobIds {
             worker_id: &self.worker_id,
@@ -362,13 +411,16 @@ impl WorkerHost {
         let cancel = ctx.cancel.clone();
         let cancelled_fn = move || cancel.is_cancelled();
         let mut hub = self.hub.as_ref().map(|h| h.lock().unwrap_or_else(|p| p.into_inner()));
+        let nonce = format!("{:x}", kordlet_proc::continuous_us());
         let (holds, taken) = reservation::acquire(
             &local,
             &root,
             ids,
             self.exec.as_ref(),
             &cancelled_fn,
-            hub.as_deref_mut().map(|h| h as &mut dyn LockHub),
+            hub.as_mut()
+                .and_then(|link| link.bridge(kordlet_proc::continuous_us(), &nonce))
+                .map(|b| b as &mut dyn LockHub),
             &self.hub_locks,
         );
         let result = match taken {
@@ -380,13 +432,16 @@ impl WorkerHost {
             &local,
             &root,
             self.exec.as_ref(),
-            hub.as_deref_mut().map(|h| h as &mut dyn LockHub),
+            hub.as_mut()
+                .and_then(|link| link.bridge(kordlet_proc::continuous_us(), &nonce))
+                .map(|b| b as &mut dyn LockHub),
             &self.hub_locks,
         );
         if let Release::StopForInspection(_) = released {
             self.stop.store(true, Ordering::SeqCst);
         }
         *self.current.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.current_ctx.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.workspace.finish(&job.id, self.clock.now());
         result
     }
@@ -412,7 +467,7 @@ impl WorkerHost {
             ));
         }
         let project = spec["project"].as_str().unwrap_or_default();
-        if !self.projects.contains_key(project) && !truthy(spec.get("evidence_only")) {
+        if self.project(project).is_none() && !truthy(spec.get("evidence_only")) {
             return Err(StageError::config("Project is not locally enrolled"));
         }
         if spec
@@ -482,9 +537,25 @@ impl WorkerHost {
         };
         ctx.emit("workspace.ready", json!({"base_commit": base}));
         *self.current.lock().unwrap_or_else(|p| p.into_inner()) = Some((job.id.clone(), cwd.clone()));
+        *self.current_ctx.lock().unwrap_or_else(|p| p.into_inner()) = Some((ctx.emitter.clone(), ctx.cancel.clone()));
         let emit = |kind: &str, data: Value| ctx.emit(kind, data);
+        let cancel = ctx.cancel.clone();
+        let cancelled_fn = move || cancel.is_cancelled();
+        let refs = self.secret_refs();
+        let runtime = self
+            .prepare_runtime(job, &cwd, local, &cancelled_fn)
+            .map_err(|e| e.to_result(None, &refs))?;
+        if let Some(rt) = runtime.as_ref().filter(|r| !r.ready) {
+            let mut result = value_result(rt.failure_result());
+            let uploaded = checkout
+                .upload_bundle(self.artifacts.as_ref())
+                .map_err(|e| self.failure(&e))?;
+            data(&mut result).insert("git".into(), json!(uploaded));
+            return Ok(result);
+        }
+        let mut dependency_python = None;
         let mut result = match stage {
-            "test" => self.test_stage(job, ctx, local, &cwd),
+            "test" => self.test_stage(job, ctx, local, &cwd, runtime.as_ref()),
             "merge" => super::merge::execute(self, job, &emit),
             "deploy" => super::deploy::execute(self, job, &emit),
             _ => match &integration {
@@ -494,10 +565,17 @@ impl WorkerHost {
                 }
                 _ => {
                     let integration = integration.as_ref().map(|i| json!(i));
-                    self.agent_stage(job, ctx, local, &checkout, integration, &marker)?
+                    let (result, python) =
+                        self.agent_stage(job, ctx, local, &checkout, integration, &marker, runtime.as_ref())?;
+                    dependency_python = python;
+                    result
                 }
             },
         };
+        let dependencies_ready = data(&mut result).contains_key("dependencies");
+        if let Some(rt) = &runtime {
+            data(&mut result).insert("runtime".into(), rt.public());
+        }
         if ctx.cancelled() {
             return Ok(cancelled(
                 "Job cancelled; any local changes are retained for inspection.",
@@ -506,7 +584,7 @@ impl WorkerHost {
         if stage == "implement" && result.extra.get("error") == Some(&json!("timeout")) {
             match checkout.keep_unfinished(self.artifacts.as_ref()) {
                 Ok(Some(kept)) => {
-                    data(&mut result).insert("unfinished".into(), json!(kept));
+                    data(&mut result).insert("git".into(), json!(kept));
                 }
                 Ok(None) => {}
                 Err(e) => tracing::warn!(code = %e.full_code(), "unfinished work was not kept"),
@@ -515,7 +593,9 @@ impl WorkerHost {
         if result.ok && stage == "implement" {
             checkout.check_merge_resolution(false).map_err(|e| self.failure(&e))?;
             let mut add = vec!["add", "--all", "--", "."];
-            add.extend(DEPENDENCY_EXCLUDES);
+            if dependencies_ready {
+                add.extend(DEPENDENCY_EXCLUDES);
+            }
             git.git(&cwd, &add).map_err(|e| self.failure(&e))?;
             let merging = git
                 .try_git(&cwd, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
@@ -574,6 +654,18 @@ impl WorkerHost {
                     return Ok(result);
                 }
             }
+            if let Some(early) = self.evidence_commands(
+                job,
+                ctx,
+                local,
+                &cwd,
+                &mut result,
+                runtime.as_ref(),
+                dependency_python.as_deref(),
+                &cancelled_fn,
+            )? {
+                return Ok(early);
+            }
         }
         let git_data = if stage == "implement" && data(&mut result).contains_key("git") {
             None
@@ -589,37 +681,257 @@ impl WorkerHost {
         if let Some(g) = git_data {
             data(&mut result).insert("git".into(), g);
         }
+        if let Some(rt) = &runtime {
+            data(&mut result).insert("runtime".into(), rt.public());
+        }
+        if stage != "brainstorm" && truthy(local.get("evidence_globs")) {
+            let dir = evidence::evidence_dir(&self.state, &job.spec).map_err(|e| e.to_result(None, &refs))?;
+            let mut upload = |name: &str, raw: &[u8]| -> Result<Value, StageError> {
+                let body = evidence::artifact_body(&job.spec, name, raw);
+                (self.upload_evidence)(&body).map_err(|_| StageError::config("Controller transport is unavailable"))
+            };
+            let (uploaded, skipped) = evidence::gather_evidence(&job.spec, local, &dir, &mut upload)
+                .map_err(|e| e.to_result(runtime.as_ref(), &refs))?;
+            result.extra.insert("artifacts".into(), json!(uploaded));
+            if skipped > 0 {
+                data(&mut result).insert("skipped_evidence_artifacts".into(), json!(skipped));
+            }
+        }
         Ok(result)
     }
 
-    fn test_stage(&self, job: &Job, ctx: &JobCtx, local: &Value, cwd: &Path) -> JobResult {
-        let evidence = match evidence::evidence_dir(&self.state, &job.spec) {
-            Ok(d) => d,
-            Err(e) => return e.to_result(None, &self.secret_refs()),
+    /// The facts a trusted command of the job starts with: the process environment, the worker-owned `KORDLET_*`
+    /// variables, and a ready runtime's `PATH` (v1 `_command_environment`).
+    fn command_env(
+        &self,
+        job: &Job,
+        local: &Value,
+        cwd: Option<&Path>,
+        runtime: Option<&PreflightResult>,
+    ) -> Result<Vec<(String, String)>, StageError> {
+        let evidence = evidence::evidence_dir(&self.state, &job.spec)?;
+        let source = cwd.and_then(|c| {
+            self.workspace
+                .git()
+                .git(c, &["rev-parse", "HEAD"])
+                .ok()
+                .map(|o| o.text().trim().to_string())
+        });
+        let mut env =
+            evidence::command_environment(&job.spec, local, &evidence, source.as_deref(), &self.secret_refs());
+        if let Some(rt) = runtime.filter(|r| r.ready) {
+            for (k, v) in &rt.env {
+                env.retain(|(n, _)| n != k);
+                env.push((k.clone(), v.clone()));
+            }
+        }
+        Ok(env)
+    }
+
+    /// Selects the runtime of an implementation or test job when the settings ask for it (v1 `_prepare_runtime`).
+    fn prepare_runtime(
+        &self,
+        job: &Job,
+        cwd: &Path,
+        local: &Value,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<PreflightResult>, StageError> {
+        let Some(settings) = preflight::settings_for(&job.stage, &self.runtime_preflight, local)? else {
+            return Ok(None);
         };
-        let source = self
-            .workspace
-            .git()
-            .git(cwd, &["rev-parse", "HEAD"])
-            .ok()
-            .map(|o| o.text().trim().to_string());
-        let env = evidence::command_environment(&job.spec, local, &evidence, source.as_deref(), &self.secret_refs());
+        let enrolled = preflight::enrolled_for(&job.stage, local)?;
+        let mut env: Vec<(String, String)> = std::env::vars().collect();
+        for (k, v) in self.command_env(job, local, None, None)? {
+            env.retain(|(n, _)| *n != k);
+            env.push((k, v));
+        }
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let opts = preflight::AssessOpts {
+            exec: self.exec.as_ref(),
+            env,
+            home,
+            platform: preflight::host_platform().to_string(),
+            arch: preflight::arch_name(std::env::consts::ARCH),
+            cancelled,
+        };
+        Ok(Some(preflight::preflight(cwd, &enrolled, &settings, &opts)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_input<'a>(
+        &'a self,
+        job: &'a Job,
+        ctx: &JobCtx,
+        local: &'a Value,
+        cwd: &'a Path,
+        runtime: Option<&'a PreflightResult>,
+        env: Vec<(String, String)>,
+        cancelled: &'a (dyn Fn() -> bool + Sync),
+    ) -> StageInput<'a> {
         let emitter = ctx.emitter.clone();
-        let cancel = ctx.cancel.clone();
-        let cancelled_fn = move || cancel.is_cancelled();
-        let input = StageInput {
+        StageInput {
             job: &job.spec,
             local,
             cwd,
             git: self.workspace.git(),
             exec: self.exec.as_ref(),
             env,
-            runtime: None,
+            runtime,
             emit: Arc::new(move |kind, data| emitter.emit(kind, data)),
             clock: self.clock.clone(),
             secrets: self.secrets.clone(),
-            cancelled: &cancelled_fn,
+            cancelled,
+        }
+    }
+
+    /// The enrolled evidence commands, run after the source is recorded (v1 `execute`): none may change it. `Some`
+    /// is the failed result to return at once.
+    #[allow(clippy::too_many_arguments)]
+    fn evidence_commands(
+        &self,
+        job: &Job,
+        ctx: &JobCtx,
+        local: &Value,
+        cwd: &Path,
+        result: &mut JobResult,
+        runtime: Option<&PreflightResult>,
+        dependency_python: Option<&str>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<JobResult>, JobResult> {
+        let refs = self.secret_refs();
+        let git = self.workspace.git();
+        let recorded = data(result)
+            .get("git")
+            .and_then(|g| g.get("head"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let moved = |git: &Git| -> bool {
+            let dirty = git
+                .git(cwd, &["diff", "--name-only", "HEAD"])
+                .map(|o| !o.text().trim().is_empty())
+                .unwrap_or(true);
+            let head = git
+                .git(cwd, &["rev-parse", "HEAD"])
+                .map(|o| o.text().trim().to_string());
+            dirty || head.map(|h| h != recorded).unwrap_or(true)
         };
+        let enrolled = super::command_stage::commands(local.get("evidence_commands").unwrap_or(&json!([])))
+            .map_err(|e| e.to_result(runtime, &refs))?;
+        for (index, command) in enrolled.iter().enumerate() {
+            let executable = super::command_stage::resolve_command(command, local, runtime, dependency_python)
+                .map_err(|e| e.to_result(runtime, &refs))?;
+            ctx.emit("command.started", json!({"stage": "evidence", "index": index + 1}));
+            let env = self
+                .command_env(job, local, Some(cwd), runtime)
+                .map_err(|e| e.to_result(runtime, &refs))?;
+            let mut tail: Vec<String> = Vec::new();
+            let emitter = ctx.emitter.clone();
+            let mut feed = crate::transcript_buf::CommandFeed::new(
+                Arc::new(move |kind, data| emitter.emit(kind, data)),
+                self.clock.clone(),
+                &executable,
+                "evidence",
+                self.secrets.clone(),
+                &evidence_feed_id(&job.id, index, self.clock.now().0),
+            );
+            let mut req = CommandRequest::new(executable.clone(), cwd, Duration::from_secs(120));
+            req.set = env;
+            let outcome = self.exec.run(
+                &req,
+                &mut |_, line| {
+                    tail.push(clip(&kordlet_secrets::redact::redact_with(line, &refs), 1000));
+                    if tail.len() > 8 {
+                        tail.remove(0);
+                    }
+                    feed.line(line);
+                },
+                cancelled,
+            );
+            let (returncode, error, duration) = match outcome {
+                Ok(o) => (o.returncode, o.error.clone(), o.duration_s),
+                Err(_) => (Some(127), Some("executable_missing".to_string()), 0.0),
+            };
+            feed.finish(returncode, error.as_deref());
+            if let Some(list) = data(result)
+                .entry("evidence_commands")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+            {
+                list.push(json!({"argv": command, "returncode": returncode, "duration_s": duration, "error": error}));
+            }
+            ctx.emit(
+                "command.completed",
+                json!({"stage": "evidence", "index": index + 1, "returncode": returncode}),
+            );
+            if moved(git) {
+                let mut out = result.clone();
+                out.ok = false;
+                out.extra.insert("error".into(), json!("evidence_modified_source"));
+                out.summary = EVIDENCE_MODIFIED.into();
+                data(&mut out).insert(
+                    "failure".into(),
+                    json!({"category": "integrity", "reason": "evidence_modified_source"}),
+                );
+                return Ok(Some(out));
+            }
+            if returncode != Some(0) || error.is_some() {
+                let agent = clip(&result.summary, 1500);
+                result.ok = false;
+                result.extra.insert("error".into(), json!("evidence_command_failed"));
+                result.summary = format!(
+                    "Enrolled evidence command {} failed.\n{}\nAgent result:\n{}",
+                    index + 1,
+                    tail.join("\n"),
+                    agent
+                );
+                let ordinary = returncode.is_some_and(|c| c > 0) && error.is_none();
+                let reason = if ordinary {
+                    "code_findings"
+                } else {
+                    match error.as_deref() {
+                        Some("cancelled") => "cancelled",
+                        Some("timeout") => "timeout",
+                        Some("executable_missing") => "runtime_missing",
+                        _ => "runtime_probe_failed",
+                    }
+                };
+                data(result).insert(
+                    "failure".into(),
+                    json!({"category": if ordinary { "code" } else { "runtime" }, "reason": reason}),
+                );
+                return Ok(Some(result.clone()));
+            }
+        }
+        if moved(git) {
+            let mut out = result.clone();
+            out.ok = false;
+            out.extra.insert("error".into(), json!("evidence_modified_source"));
+            out.summary = EVIDENCE_MODIFIED.into();
+            return Ok(Some(out));
+        }
+        Ok(None)
+    }
+
+    fn test_stage(
+        &self,
+        job: &Job,
+        ctx: &JobCtx,
+        local: &Value,
+        cwd: &Path,
+        runtime: Option<&PreflightResult>,
+    ) -> JobResult {
+        let refs = self.secret_refs();
+        let env = match self.command_env(job, local, Some(cwd), runtime) {
+            Ok(e) => e,
+            Err(e) => return e.to_result(runtime, &refs),
+        };
+        let cancel = ctx.cancel.clone();
+        let cancelled_fn = move || cancel.is_cancelled();
+        let input = self.stage_input(job, ctx, local, cwd, runtime, env, &cancelled_fn);
         let cache = self.state.join("dependency-cache");
         let scope = DependencyScope {
             worktrees: &self.worktrees,
@@ -657,7 +969,8 @@ impl WorkerHost {
             self.node,
         )
         .map_err(|e| StageError::new(&e, "sandbox", "sandbox"))?;
-        let config = executor_config(call.harness, call.settings).map_err(|e| StageError::config(&e))?;
+        let mut config = executor_config(call.harness, call.settings).map_err(|e| StageError::config(&e))?;
+        config.inherit_permission = call.harness == "claude" && effective == "default";
         let mut exec = self
             .drivers
             .driver(call.harness, config.clone(), &sandbox)
@@ -679,7 +992,12 @@ impl WorkerHost {
         // Rule R9; the learning fields carry no archived text, so a private answer emits them too.
         ctx.emit("attempt.started", start_json(&spec.start));
         if let Some(refusal) = exec.refusal(&spec) {
-            return Err(StageError::new(&refusal.reason, "sandbox", "sandbox"));
+            // v1 builds the command before it starts anything: a refusal is a process that could not start.
+            return Ok(AgentRun {
+                start_failure: Some(refusal.reason),
+                permission_mode: effective,
+                ..AgentRun::default()
+            });
         }
         let mut run = drive(
             exec.as_mut(),
@@ -694,6 +1012,7 @@ impl WorkerHost {
         Ok(run)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn agent_stage(
         &self,
         job: &Job,
@@ -702,7 +1021,8 @@ impl WorkerHost {
         checkout: &Checkout,
         integration: Option<Value>,
         marker: &[u8],
-    ) -> Result<JobResult, JobResult> {
+        runtime: Option<&PreflightResult>,
+    ) -> Result<(JobResult, Option<String>), JobResult> {
         let spec = &job.spec;
         let stage = job.stage.as_str();
         let refs = self.secret_refs();
@@ -765,6 +1085,59 @@ impl WorkerHost {
                 );
             }
         }
+        let cancel = ctx.cancel.clone();
+        let cancelled_fn = move || cancel.is_cancelled();
+        let mut dependency_receipt = None;
+        let mut dependency_python = None;
+        if stage == "implement" {
+            let env = self
+                .command_env(job, local, None, runtime)
+                .map_err(|e| e.to_result(runtime, &refs))?;
+            let input = self.stage_input(job, ctx, local, cwd, runtime, env, &cancelled_fn);
+            let cache = self.state.join("dependency-cache");
+            let scope = DependencyScope {
+                worktrees: &self.worktrees,
+                cache: &cache,
+                owner_worktree: false,
+            };
+            match super::command_stage::prepare_dependencies(&input, &scope) {
+                Ok(Some((receipt, python))) => {
+                    dependency_receipt = Some(receipt);
+                    dependency_python = python;
+                }
+                Ok(None) => {}
+                Err(e) => return Err(super::command_stage::dependency_failure(&e, runtime, &refs)),
+            }
+            if truthy(local.get("evidence_globs")) {
+                preamble.push_str(&format!(
+                    "Write requested verification PNGs and concise JSON receipts to the private KORDLET_EVIDENCE_DIR \
+                     environment path, at most {max} files; the worker keeps only the first {max} by name. Label \
+                     fixtures versus actual app renders accurately. Keep credentials, config and transcripts out of \
+                     artifacts. The worker binds these files to this job's resulting source checkpoint; screenshots \
+                     alone do not prove tests passed.\n",
+                    max = evidence::MAX_EVIDENCE_ARTIFACTS
+                ));
+            }
+        }
+        if let Some(python) = &dependency_python {
+            preamble.push_str(&format!("Trusted project Python environment: {python}\n"));
+        }
+        if let Some(rt) = runtime {
+            let tools: BTreeMap<&String, &Vec<String>> = rt
+                .tools
+                .iter()
+                .filter(|(k, _)| {
+                    matches!(
+                        k.as_str(),
+                        "node" | "npm" | "npx" | "corepack" | "pnpm" | "yarn" | "python"
+                    )
+                })
+                .collect();
+            preamble.push_str(&format!(
+                "Trusted installed tools (absolute argv prefixes; use these for commands): {}\n",
+                clip(&json!(tools).to_string(), 8000)
+            ));
+        }
         let context = spec.get("context").cloned().unwrap_or(json!([]));
         let mut context_text: String = context.to_string().chars().take(24_000).collect();
         if stage == "review" {
@@ -825,8 +1198,12 @@ impl WorkerHost {
                 },
                 ctx,
             )
-            .map_err(|e| e.to_result(None, &refs))?;
+            .map_err(|e| e.to_result(runtime, &refs))?;
         let mut result = shape_result(&run, stage, &harness, &settings, &refs);
+        if let Some(receipt) = dependency_receipt {
+            data(&mut result).insert("dependencies".into(), receipt);
+        }
+        self.merge_accounts(&run.accounts);
         if let Some(session) = run.session_id.as_deref() {
             let facts = kordlet_exec::session_links::SessionFacts {
                 harness: &harness,
@@ -849,7 +1226,7 @@ impl WorkerHost {
                 "source_mismatch",
             ));
         }
-        Ok(result)
+        Ok((result, dependency_python))
     }
 }
 
@@ -878,7 +1255,7 @@ impl JobRunner for Arc<WorkerHost> {
 
 impl StageHost for WorkerHost {
     fn local_enrollment(&self, job: &Job) -> Option<Value> {
-        self.projects.get(job.spec.get("project")?.as_str()?).cloned()
+        self.project(job.spec.get("project")?.as_str()?)
     }
 
     fn workspace(&self, job: &Job) -> Option<PathBuf> {
@@ -895,54 +1272,64 @@ impl StageHost for WorkerHost {
         job: &Job,
         stage: &str,
         commands: &[Vec<String>],
-        emit: &dyn Fn(&str, Value),
+        _emit: &dyn Fn(&str, Value),
     ) -> CommandsOutcome {
-        let Some(cwd) = StageHost::workspace(self, job) else {
-            return CommandsOutcome {
-                ok: false,
-                error: Some("workspace_missing".into()),
-                summary: "The job's checkout is not prepared".into(),
-                commands: Vec::new(),
-            };
+        let refused = |summary: &str, error: &str| CommandsOutcome {
+            ok: false,
+            error: Some(error.into()),
+            summary: summary.into(),
+            commands: Vec::new(),
         };
-        let timeout = stage_timeout(&job.spec, 1800.0);
-        let mut records = Vec::new();
-        for (index, argv) in commands.iter().enumerate() {
-            emit("command.started", json!({"stage": stage, "index": index + 1}));
-            let mut tail: Vec<String> = Vec::new();
-            let outcome = self.exec.run(
-                &CommandRequest::new(argv.clone(), &cwd, timeout),
-                &mut |_, line| {
-                    tail.push(self.redact(line, 1000));
-                    if tail.len() > 12 {
-                        tail.remove(0);
-                    }
+        let Some(cwd) = StageHost::workspace(self, job) else {
+            return refused("The job's checkout is not prepared", "workspace_missing");
+        };
+        let Some((emitter, cancel)) = self.current_ctx.lock().unwrap_or_else(|p| p.into_inner()).clone() else {
+            return refused("The job is not running", "workspace_missing");
+        };
+        let local = StageHost::local_enrollment(self, job).unwrap_or(Value::Null);
+        let env = match self.command_env(job, &local, Some(&cwd), None) {
+            Ok(env) => env,
+            Err(e) => return refused(&e.message, &e.reason),
+        };
+        let cancelled_fn = move || cancel.is_cancelled();
+        let input = StageInput {
+            job: &job.spec,
+            local: &local,
+            cwd: &cwd,
+            git: self.workspace.git(),
+            exec: self.exec.as_ref(),
+            env,
+            runtime: None,
+            emit: Arc::new(move |kind, data| emitter.emit(kind, data)),
+            clock: self.clock.clone(),
+            secrets: self.secrets.clone(),
+            cancelled: &cancelled_fn,
+        };
+        let mut result = super::command_stage::new_result();
+        let ran = super::command_stage::run_commands(&input, commands, None, &[], &mut result);
+        let list = data(&mut result)
+            .get("commands")
+            .cloned()
+            .and_then(|c| c.as_array().cloned())
+            .unwrap_or_default();
+        let _ = stage;
+        match ran {
+            Ok(ok) => CommandsOutcome {
+                ok,
+                error: result.extra.get("error").and_then(Value::as_str).map(str::to_string),
+                summary: if ok {
+                    format!("All {} enrolled {stage} commands passed.", commands.len())
+                } else {
+                    result.summary.clone()
                 },
-                &|| false,
-            );
-            let (returncode, error, duration) = match &outcome {
-                Ok(o) => (o.returncode, o.error.clone(), o.duration_s),
-                Err(_) => (Some(127), Some("executable_missing".to_string()), 0.0),
-            };
-            emit(
-                "command.completed",
-                json!({"stage": stage, "index": index + 1, "returncode": returncode}),
-            );
-            records.push(json!({"argv": argv, "returncode": returncode, "error": error, "duration_s": duration}));
-            if returncode != Some(0) || error.is_some() {
-                return CommandsOutcome {
-                    ok: false,
-                    error: Some(error.unwrap_or_else(|| "command_failed".into())),
-                    summary: format!("Enrolled {stage} command {} failed.\n{}", index + 1, tail.join("\n")),
-                    commands: records,
-                };
-            }
-        }
-        CommandsOutcome {
-            ok: true,
-            error: None,
-            summary: format!("All {} enrolled {stage} commands passed.", commands.len()),
-            commands: records,
+                commands: list,
+            },
+            Err(e) => CommandsOutcome {
+                ok: false,
+                error: Some(e.reason.clone()),
+                summary: e.message.clone(),
+                commands: list,
+            },
         }
     }
 
@@ -1033,6 +1420,153 @@ pub struct AgentRun {
     pub steering_turns: u32,
     pub transport: String,
     pub permission_mode: String,
+    /// The command could not be built or started (a refused enrollment argument, a disabled harness).
+    pub start_failure: Option<String>,
+    /// Canonical events seen (v1 `events_seen`).
+    pub events_seen: u64,
+    /// The account readings of the session's rate-limit events (v1 `account_observations`).
+    pub accounts: Vec<Value>,
+}
+
+/// Seconds an account reading stays fresh (v1 `ACCOUNT_FRESHNESS_S`).
+const ACCOUNT_FRESHNESS_S: f64 = 900.0;
+
+fn wall_now() -> TsUs {
+    TsUs(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX)),
+    )
+}
+
+/// `usage.normalize_claude_rate_limit`: a Claude rate-limit event becomes one account reading; nothing of the raw
+/// provider payload leaves it.
+fn claude_observation(limit: &RateLimit, now: TsUs) -> Value {
+    let observed = rfc3339(now);
+    let unavailable = |reason: &str| {
+        json!({"provider": "claude", "observed_at": observed, "availability": "unavailable", "reason": reason,
+               "source": "harness_stream"})
+    };
+    let Some(name) = limit.window.as_deref() else {
+        return unavailable("rate_limit_window_not_returned");
+    };
+    let Some(utilization) = limit.utilization else {
+        return unavailable("rate_limit_utilization_not_returned");
+    };
+    let minutes = match name {
+        "five_hour" => json!(300),
+        n if n.starts_with("seven_day") => json!(10080),
+        _ => Value::Null,
+    };
+    json!({"provider": "claude", "observed_at": observed, "availability": "available", "source": "harness_stream",
+           "limits": [{"name": name, "used_percent": (utilization * 100.0 * 1e6).round() / 1e6,
+                       "reset_at": limit.resets_at, "window_minutes": minutes}]})
+}
+
+/// `usage.merge_account_observations`: a genuine fresh reading survives an unavailable one, and a failed read
+/// never refreshes the age of an earlier success.
+pub fn merge_account_observations(previous: &[Value], incoming: &[Value], now: TsUs) -> Vec<Value> {
+    let current = now.0 as f64 / 1e6;
+    let seconds = |text: &str| parse_rfc3339(text).map(|t| t.0 as f64 / 1e6);
+    let parsed = |item: &Value| -> Option<Value> {
+        let provider = item
+            .get("provider")?
+            .as_str()
+            .filter(|p| matches!(*p, "codex" | "claude"))?;
+        let availability = item
+            .get("availability")?
+            .as_str()
+            .filter(|a| matches!(*a, "available" | "unavailable"))?;
+        let observed = seconds(item.get("observed_at")?.as_str()?)?;
+        if observed > current + 60.0 {
+            return None;
+        }
+        let mut result = item.clone();
+        let mut expiry = observed + ACCOUNT_FRESHNESS_S;
+        if availability == "available" {
+            let limits = item.get("limits")?.as_array().filter(|l| !l.is_empty())?;
+            for limit in limits {
+                let reset = limit.as_object()?.get("reset_at").and_then(Value::as_f64);
+                if let Some(reset) = reset.filter(|r| r.is_finite()) {
+                    expiry = expiry.min(reset);
+                }
+            }
+            if current >= expiry {
+                return Some(
+                    json!({"provider": provider, "observed_at": rfc3339(now), "availability": "unavailable",
+                                   "reason": "cached_account_observation_expired",
+                                   "last_observed_at": item["observed_at"],
+                                   "source": item.get("source").cloned().unwrap_or(json!("supported_reader"))}),
+                );
+            }
+            result["fresh_until"] = json!(rfc3339(TsUs((expiry * 1e6) as i64)));
+        }
+        Some(result)
+    };
+    let mut merged: BTreeMap<String, Value> = BTreeMap::new();
+    for item in previous.iter().take(8) {
+        if let Some(value) = parsed(item) {
+            merged.insert(value["provider"].as_str().unwrap_or_default().to_string(), value);
+        }
+    }
+    for item in incoming.iter().take(8) {
+        let Some(value) = parsed(item) else { continue };
+        let provider = value["provider"].as_str().unwrap_or_default().to_string();
+        let old = merged.get(&provider);
+        let keeps_old = value["availability"] == "unavailable"
+            && old.is_some_and(|o| o["availability"] == "available")
+            && !matches!(
+                value.get("reason").and_then(Value::as_str),
+                Some("collection_disabled" | "login_required" | "executor_disabled")
+            );
+        if keeps_old {
+            continue;
+        }
+        if let Some(old) = old
+            && old["availability"] == "available"
+            && value["availability"] == "available"
+            && let (Some(new_at), Some(old_at)) = (
+                value["observed_at"].as_str().and_then(seconds),
+                old["observed_at"].as_str().and_then(seconds),
+            )
+            && new_at < old_at
+        {
+            continue;
+        }
+        merged.insert(provider, value);
+    }
+    ["codex", "claude"]
+        .iter()
+        .filter_map(|name| merged.remove(*name))
+        .collect()
+}
+
+/// An integral number is an integer in JSON, as v1's usage counters are.
+fn number(value: f64) -> Value {
+    if value.fract() == 0.0 && value.abs() < 9.0e15 {
+        json!(value as i64)
+    } else {
+        json!(value)
+    }
+}
+
+/// The session ids v1 announces (`[A-Za-z0-9_.:-]{1,160}`).
+fn announceable(id: &str) -> bool {
+    (1..=160).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
+/// The raw event names v1 reports as coarse liveness: the first event of a session and its terminal event.
+fn progress_kind(harness: &str, terminal: bool, failed: bool) -> &'static str {
+    match (harness, terminal, failed) {
+        ("codex", false, _) => "thread.started",
+        ("codex", true, false) => "turn.completed",
+        ("codex", true, true) => "turn.failed",
+        (_, false, _) => "system",
+        (_, true, _) => "result",
+    }
 }
 
 fn session_start(harness: &str, cfg: &ExecutorConfig, stage: &str, sandbox: &str) -> SessionStart {
@@ -1081,6 +1615,8 @@ pub(crate) fn drive(
         run.persistent = handle.persistent;
         run.transport = handle.transport.clone();
         let started = tokio::time::Instant::now();
+        let mut announced = false;
+        let mut pending: Option<SessionStart> = None;
         loop {
             if ctx.cancelled() {
                 let _ = exec.interrupt(InterruptMode::Interrupt).await;
@@ -1115,17 +1651,28 @@ pub(crate) fn drive(
                 Ok(None) => break,
                 Err(_) => continue,
             };
+            if !private && run.events_seen == 0 {
+                ctx.emit(
+                    "progress",
+                    json!({"harness": harness, "event_type": progress_kind(harness, false, false), "events_seen": 1}),
+                );
+            }
+            run.events_seen += 1;
             match event {
                 ExecEvent::Entry(entry) if !private => {
                     ctx.emit("transcript", super::brainstorm::redacted(&entry.to_json(), &refs));
                 }
                 ExecEvent::SessionStarted(start) if !private => {
-                    ctx.emit("session.started", start_json(&start));
+                    pending = Some(start);
+                }
+                ExecEvent::RateLimit(limit) if harness == "claude" => {
+                    let now = wall_now();
+                    run.accounts = merge_account_observations(&run.accounts, &[claude_observation(&limit, now)], now);
                 }
                 ExecEvent::Usage(usage) => {
                     for (k, v) in usage.fields {
                         let sum = run.usage.get(&k).and_then(Value::as_f64).unwrap_or(0.0) + v;
-                        run.usage.insert(k, json!(sum));
+                        run.usage.insert(k, number(sum));
                     }
                 }
                 ExecEvent::Result(result) => {
@@ -1134,7 +1681,7 @@ pub(crate) fn drive(
                     if result.session_id.is_some() {
                         run.session_id = result.session_id;
                     }
-                    run.usage = result.usage.fields.into_iter().map(|(k, v)| (k, json!(v))).collect();
+                    run.usage = result.usage.fields.into_iter().map(|(k, v)| (k, number(v))).collect();
                     break;
                 }
                 ExecEvent::Failure(code) => {
@@ -1143,16 +1690,54 @@ pub(crate) fn drive(
                 }
                 _ => {}
             }
+            if !private && !announced && announce(ctx, harness, run.session_id.as_deref(), pending.as_ref()) {
+                announced = true;
+            }
         }
         let record = exec.close(Close::Graceful).await;
         if run.failure.is_none() && !run.ok {
             run.failure = record.failure;
+        }
+        if run.session_id.is_none() {
+            run.session_id = record.session_id.clone();
+        }
+        if !private {
+            if !announced
+                && !announce(ctx, harness, run.session_id.as_deref(), pending.as_ref())
+                && let Some(start) = &pending
+            {
+                let mut body = start_json(start);
+                body["harness"] = json!(harness);
+                ctx.emit("session.started", body);
+            }
+            if run.events_seen > 0 {
+                ctx.emit(
+                    "progress",
+                    json!({"harness": harness, "event_type": progress_kind(harness, true, run.failure.is_some()),
+                           "events_seen": run.events_seen}),
+                );
+            }
         }
         if private && let Some(id) = run.session_id.as_deref().filter(|id| uuid_shaped(id)) {
             ctx.emit("session.started", json!({"harness": harness, "session_id": id}));
         }
         run
     })
+}
+
+/// The one `session.started` event of a session (v1 announces it when the stream first names the session).
+fn announce(ctx: &JobCtx, harness: &str, session: Option<&str>, start: Option<&SessionStart>) -> bool {
+    let Some(id) = session.filter(|id| announceable(id)) else {
+        return false;
+    };
+    let mut body = start
+        .map(start_json)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    body.insert("harness".into(), json!(harness));
+    body.insert("session_id".into(), json!(id));
+    ctx.emit("session.started", Value::Object(body));
+    true
 }
 
 pub(crate) fn uuid_shaped(id: &str) -> bool {
@@ -1174,6 +1759,19 @@ pub(crate) fn shape_result(
 ) -> JobResult {
     let mut data = Map::new();
     data.insert("harness".into(), json!(harness));
+    if let Some(message) = &run.start_failure {
+        let detail = kordlet_exec::failure_map::diagnose(message, "process_start", secrets);
+        data.insert(
+            "failure".into(),
+            detail
+                .map(|d| json!({"category": d.category, "message": d.message, "source": d.source}))
+                .unwrap_or(Value::Null),
+        );
+        let mut out = JobResult::failure("Agent process could not start.", "process_start_failed");
+        out.extra.insert("session_persistent".into(), json!(false));
+        out.extra.insert("data".into(), Value::Object(data));
+        return out;
+    }
     data.insert("permission_mode".into(), json!(run.permission_mode));
     if stage != "evidence_answer"
         && let Ok(mode) = modes::validate_permission_mode(harness, settings.get("permission_mode"))
@@ -1211,8 +1809,30 @@ pub(crate) fn shape_result(
         out.extra.insert("error".into(), json!(error));
     } else if let Some(code) = &run.failure {
         let v1 = render_v1(code);
-        out.extra.insert("error".into(), json!(v1.reason));
-        data.insert("failure".into(), json!({"category": v1.category, "reason": v1.reason}));
+        let param = |key: &str| code.params.get(key).and_then(Value::as_str).map(str::to_string);
+        if let (Some(message), Some(category), Some(source)) = (
+            param("diagnostic_message"),
+            param("diagnostic_category"),
+            param("diagnostic_source"),
+        ) {
+            // v1 publishes the bounded diagnostic and leaves the error to what the process did: a stream that
+            // ended without a result is incomplete, an error the stream itself reported is a failed agent.
+            let error = if source == "stderr" {
+                "incomplete_agent_stream"
+            } else {
+                "agent_failed"
+            };
+            out.extra.insert("error".into(), json!(error));
+            let mut failure = json!({"category": category, "message": message, "source": source});
+            if let Some(provider) = param("provider_code") {
+                failure["provider_code"] = json!(provider);
+            }
+            data.insert("failure".into(), failure);
+            out.summary = format!("Agent failed ({category}): {message}");
+        } else {
+            out.extra.insert("error".into(), json!(v1.reason));
+            data.insert("failure".into(), json!({"category": v1.category, "reason": v1.reason}));
+        }
     }
     if out.ok && matches!(stage, "plan" | "brainstorm") {
         super::brainstorm::structured(&mut out, &mut data, stage, &run.text, secrets);
@@ -1220,6 +1840,9 @@ pub(crate) fn shape_result(
     out.extra.insert("session_id".into(), json!(run.session_id));
     out.extra.insert("session_persistent".into(), json!(run.persistent));
     out.extra.insert("usage".into(), Value::Object(run.usage.clone()));
+    if !run.accounts.is_empty() {
+        out.extra.insert("account_observations".into(), json!(run.accounts));
+    }
     out.extra.insert("data".into(), Value::Object(data));
     out
 }
@@ -1270,6 +1893,13 @@ pub(crate) fn data(result: &mut JobResult) -> &mut Map<String, Value> {
     entry.as_object_mut().expect("an object")
 }
 
+/// The id of an evidence command's live entry: twenty hex characters, as v1's `uuid4().hex[:20]` has.
+fn evidence_feed_id(job: &str, index: usize, now_us: i64) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{job}\0evidence\0{index}\0{now_us}").as_bytes());
+    hex::encode(digest)[..20].to_string()
+}
+
 fn clip(text: &str, n: usize) -> String {
     text.chars().take(n).collect()
 }
@@ -1287,10 +1917,9 @@ fn value_result(value: Value) -> JobResult {
 /// A v1 failure result from a failure code.
 pub(crate) fn failure_result(code: &FailureCode, secrets: &[&str]) -> JobResult {
     let v1 = render_v1(code);
-    let message = code
-        .params
-        .get("message")
-        .and_then(Value::as_str)
+    let message = ["message", "detail"]
+        .iter()
+        .find_map(|key| code.params.get(*key).and_then(Value::as_str).filter(|m| !m.is_empty()))
         .map(str::to_string)
         .unwrap_or_else(|| code.full_code());
     let mut out = JobResult::failure(
@@ -1302,7 +1931,7 @@ pub(crate) fn failure_result(code: &FailureCode, secrets: &[&str]) -> JobResult 
     );
     out.extra.insert(
         "data".into(),
-        json!({"failure": {"category": v1.category, "reason": v1.reason}}),
+        json!({"failure": {"category": v1.category, "reason": v1.reason, "repair_code": false}}),
     );
     out
 }
@@ -1334,7 +1963,18 @@ pub fn project_spec(local: &Value) -> ProjectSpec {
         github_repo: text("github_repo"),
         default_branch: text("default_branch"),
         base_ref: text("base_ref"),
-        source_sync: None,
+        source_sync: local.get("source_sync").map(|v| {
+            let text = |key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
+            SourceSyncSpec {
+                remote: text("remote"),
+                branches: v
+                    .get("branches")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default(),
+                default_branch: text("default_branch"),
+            }
+        }),
         managed: local.get("managed") == Some(&Value::Bool(true)),
         app_project_root: app,
     }
@@ -1347,6 +1987,31 @@ pub fn workspace_git(host: &WorkerHost) -> &Git {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_fresh_account_reading_survives_an_unavailable_one_and_expires_with_its_reset() {
+        let now = TsUs(1_900_000_000_000_000);
+        let limits = |reset: f64| json!([{"name": "seven_day", "used_percent": 75.0, "reset_at": reset, "window_minutes": 10080}]);
+        let reading = json!({"provider": "claude", "observed_at": rfc3339(now), "availability": "available",
+                             "source": "harness_stream", "limits": limits(2_000_000_000.0)});
+        let nothing = json!({"provider": "claude", "observed_at": rfc3339(now), "availability": "unavailable",
+                             "reason": "rate_limit_utilization_not_returned", "source": "harness_stream"});
+        let merged = merge_account_observations(&[], &[reading, nothing], now);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0]["availability"], "available");
+        assert!(merged[0]["fresh_until"].is_string());
+        let later = TsUs(now.0 + 901 * 1_000_000);
+        let expired = merge_account_observations(&merged, &[], later);
+        assert_eq!(expired[0]["availability"], "unavailable");
+        assert_eq!(expired[0]["reason"], "cached_account_observation_expired");
+        let limit = RateLimit {
+            window: Some("five_hour".into()),
+            status: "allowed".into(),
+            utilization: None,
+            resets_at: Some(1.9e9),
+        };
+        assert_eq!(claude_observation(&limit, now)["availability"], "unavailable");
+    }
+
     use std::sync::atomic::AtomicUsize;
 
     use kordlet_exec::attest::{AttestProbe, Attestation};

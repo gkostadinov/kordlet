@@ -249,6 +249,7 @@ struct Ctx {
     effort: Option<String>,
     schema: Option<Value>,
     args: Vec<String>,
+    inherit_permission: bool,
     title: Option<String>,
     names_sessions: bool,
     transport: Transport,
@@ -668,7 +669,7 @@ impl Core {
         }
         self.usage = usage;
         if let Some(structured) = event.get("structured_output").filter(|v| v.is_object()) {
-            self.final_text = structured.to_string();
+            self.final_text = crate::events::py_json(structured);
         }
         if self.failed {
             let message = event
@@ -1132,6 +1133,7 @@ impl Executor for ClaudeCli {
                 effort: spec.effort.clone().or(cfg.effort.clone()),
                 schema: spec.schema.clone(),
                 args: cfg.args.clone(),
+                inherit_permission: cfg.inherit_permission,
                 title: Some(spec.title.clone()),
                 names_sessions,
                 transport,
@@ -1367,6 +1369,7 @@ fn argv_spec<'a>(ctx: &'a Ctx, session_id: Option<&'a str>, resume: Option<&'a s
         args: &ctx.args,
         title: ctx.title.as_deref(),
         names_sessions: ctx.names_sessions,
+        inherit_permission: ctx.inherit_permission,
     }
 }
 

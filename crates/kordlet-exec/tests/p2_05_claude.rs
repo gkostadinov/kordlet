@@ -599,6 +599,7 @@ fn the_sandbox_layer_changes_the_argv_not_the_policy() {
         args: &[],
         title: None,
         names_sessions: false,
+        inherit_permission: false,
     };
     let provider = build(&mk(SandboxLayer::ProviderTool)).unwrap();
     let os = build(&mk(SandboxLayer::KordletOs)).unwrap();
