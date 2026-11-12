@@ -1,0 +1,9 @@
+{
+  "name": "appserver-review-approved",
+  "transcript": "appserver-review-approved.jsonl",
+  "transport": "app-server",
+  "stage": "review",
+  "expect": {
+    "result_text": "{\"approved\": true, \"summary\": \"Looks right\"}"
+  }
+}

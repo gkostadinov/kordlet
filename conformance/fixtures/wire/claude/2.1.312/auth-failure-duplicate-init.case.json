@@ -1,0 +1,15 @@
+{
+  "name": "auth-failure-duplicate-init",
+  "transcript": "stream-auth-failure-duplicate-init.jsonl",
+  "exit_code": 1,
+  "expect": {
+    "failure": "auth.login_expired",
+    "entries": [
+      {
+        "id": "result-0",
+        "kind": "result",
+        "status": "error"
+      }
+    ]
+  }
+}

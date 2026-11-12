@@ -1,0 +1,9 @@
+{
+  "name": "appserver-plan",
+  "transcript": "appserver-plan.jsonl",
+  "transport": "app-server",
+  "stage": "plan",
+  "expect": {
+    "result_text": "{\"summary\": \"One change\", \"tasks\": [{\"id\": \"a\", \"title\": \"Write alpha\", \"prompt\": \"Create alpha.txt\", \"harness\": \"codex\", \"depends_on\": [], \"requirements\": null}]}"
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "name": "exec-items-first-turn",
+  "transcript": "exec-items-first-turn.jsonl",
+  "transport": "exec",
+  "stage": "implement",
+  "expect": {
+    "result_text": "turn one",
+    "entries": [
+      {
+        "id": "item_0",
+        "kind": "tool",
+        "status": "error"
+      },
+      {
+        "id": "item_1",
+        "kind": "tool",
+        "status": "ok"
+      },
+      {
+        "id": "item_2",
+        "kind": "todo"
+      },
+      {
+        "id": "item_3",
+        "kind": "tool",
+        "status": "ok"
+      },
+      {
+        "id": "item_4",
+        "kind": "tool",
+        "status": "ok"
+      },
+      {
+        "id": "item_5",
+        "kind": "reasoning"
+      },
+      {
+        "id": "item_9",
+        "kind": "message"
+      }
+    ]
+  }
+}

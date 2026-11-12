@@ -1,0 +1,42 @@
+{
+  "name": "tools-todo-malformed",
+  "transcript": "stream-tools-todo-malformed-events-and-result.jsonl",
+  "stage": "implement",
+  "canaries": [
+    "supersecret-local-value-123"
+  ],
+  "expect": {
+    "result_text": "Done",
+    "entries": [
+      {
+        "id": "init-0",
+        "kind": "system",
+        "status": "ok"
+      },
+      {
+        "id": "toolu_01",
+        "kind": "tool",
+        "status": "ok"
+      },
+      {
+        "id": "toolu_02",
+        "kind": "tool",
+        "status": "ok"
+      },
+      {
+        "id": "toolu_03",
+        "kind": "todo"
+      },
+      {
+        "id": "toolu_t5",
+        "kind": "tool",
+        "status": "running"
+      },
+      {
+        "id": "result-0",
+        "kind": "result",
+        "status": "ok"
+      }
+    ]
+  }
+}

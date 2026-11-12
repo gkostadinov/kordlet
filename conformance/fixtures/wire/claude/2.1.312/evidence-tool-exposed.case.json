@@ -1,0 +1,8 @@
+{
+  "name": "evidence-tool-exposed",
+  "transcript": "stream-structured-review.jsonl",
+  "stage": "evidence_answer",
+  "expect": {
+    "failure": "env.runtime_error"
+  }
+}

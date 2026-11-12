@@ -1,0 +1,20 @@
+{
+  "name": "exec-turn-failed",
+  "transcript": "exec-turn-failed.jsonl",
+  "transport": "exec",
+  "exit_code": 1,
+  "canaries": [
+    "CANARYFAILQUERY123456",
+    "CANARYFAILBEARER0123456789"
+  ],
+  "expect": {
+    "failure": "transient.network_unreachable",
+    "entries": [
+      {
+        "id": "error-0",
+        "kind": "error",
+        "status": "error"
+      }
+    ]
+  }
+}

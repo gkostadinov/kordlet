@@ -1,0 +1,78 @@
+{
+  "pin": "the methods and notifications the Kordlet Codex app-server driver sends, reads, ignores or declines, as of codex-cli 0.153.4",
+  "cli_version": "0.153.4",
+  "dialect": "lite",
+  "client_requests": [
+    "initialize",
+    "project/list",
+    "thread/start",
+    "thread/name/set",
+    "turn/start",
+    "turn/steer",
+    "turn/interrupt",
+    "account/rateLimits/read"
+  ],
+  "client_notifications": ["initialized"],
+  "server_notifications": [
+    "turn/started",
+    "turn/completed",
+    "turn/plan/updated",
+    "item/started",
+    "item/completed",
+    "item/agentMessage/delta",
+    "item/reasoning/summaryTextDelta",
+    "item/reasoning/textDelta",
+    "item/commandExecution/outputDelta",
+    "thread/tokenUsage/updated",
+    "account/rateLimits/updated",
+    "error",
+    "warning"
+  ],
+  "ignored_notifications": [
+    "thread/started",
+    "thread/name/updated",
+    "thread/status/changed",
+    "turn/diff/updated",
+    "item/reasoning/summaryPartAdded",
+    "item/fileChange/outputDelta",
+    "item/mcpToolCall/progress",
+    "mcpServer/startupStatus/updated",
+    "account/updated",
+    "model/rerouted",
+    "thread/compacted",
+    "configWarning",
+    "deprecationNotice"
+  ],
+  "server_requests": {
+    "item/commandExecution/requestApproval": {"decision": "decline"},
+    "item/fileChange/requestApproval": {"decision": "decline"},
+    "applyPatchApproval": {"decision": "denied"},
+    "execCommandApproval": {"decision": "denied"}
+  },
+  "item_types": [
+    "userMessage",
+    "agentMessage",
+    "reasoning",
+    "plan",
+    "commandExecution",
+    "fileChange",
+    "mcpToolCall",
+    "webSearch",
+    "hookPrompt",
+    "contextCompaction",
+    "enteredReviewMode",
+    "exitedReviewMode",
+    "sleep"
+  ],
+  "turn_statuses": ["inProgress", "completed", "interrupted", "failed"],
+  "exec_events": [
+    "thread.started",
+    "turn.started",
+    "item.started",
+    "item.updated",
+    "item.completed",
+    "turn.completed",
+    "turn.failed",
+    "error"
+  ]
+}

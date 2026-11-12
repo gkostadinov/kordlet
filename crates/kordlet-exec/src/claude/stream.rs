@@ -1,1 +1,1567 @@
-//! Stream. Not built yet.
+//! The Claude Code driver: one supervised `claude` process (stream-json) or one per turn (exec), the steering turns
+//! and the canonical events (`swarmhub/adapters.py:1117-1229` `_ClaudeStream`, `1534-1855` `run_harness`).
+//!
+//! # Shape
+//!
+//! [`ClaudeCli::start`] checks what can be checked without a model call (binary, isolation probes, layer), then a
+//! supervisor thread runs the process through a [`Runner`] and feeds every output line to the session [`Core`]. The
+//! core is the one place the session's state lives; the async calls (`send`, `interrupt`, `close`) and the watchdog
+//! lock it for a moment, collect the events it made and send them after they let go of it, so a slow consumer never
+//! holds the lock. Exactly one terminal event ends the stream: the supervisor decides it when the process is gone.
+//!
+//! Usage: a `Usage` event carries the increment of each finished turn; the terminal `Result` carries the session's
+//! total. Time on entries and deadlines come from the injected clock; nothing here reads the system clock.
+//!
+//! The pieces the Codex drivers share (event emitter, sandbox wrapping, native launcher, line sink) are `pub(crate)`
+//! here because no neutral module exists for them.
+
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use kordlet_net::LiveGrant;
+use kordlet_proc::EnvSpec;
+use kordlet_proc::run::{
+    BoundedCommand, CancelToken, OutputSink, RunError, RunResult, Runner, StdinSpec, StdinWriter, Stream, StreamCaps,
+    SystemRunner, WindowMode,
+};
+use kordlet_proc::sandbox::exec::{ProfileFile, support, wrap};
+use kordlet_proc::sandbox::profile::{SandboxLayer, SandboxProfile};
+use kordlet_types::{BoxFut, Clock, Entropy, FailureClass, FailureCode, Known};
+use serde_json::{Value, json};
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
+
+use super::argv::{self, ArgvSpec, Transport, effective_mode};
+use super::map::{ClaudeMapper, child_of, rate_limit, result_is_error};
+use crate::attest::{AttestProbe, Attestation};
+use crate::contract::{
+    Close, Delivery, DeliveryAck, Executor, InstanceView, InterruptMode, Readiness, Refusal, SandboxMode,
+    SessionHandle, SessionRecord, SessionSpec, TurnInput, default_readiness,
+};
+use crate::events::{
+    EntryKind, EntryStatus, ExecEvent, ExecEventSender, ExecEventStream, TEXT_CHARS, TranscriptState, TurnResult,
+    UsageDelta, clip, sum_usage, transcript_entries, usage_fields,
+};
+use crate::failure_map::{DriverSignal, FailureMap, V1FailureMap, diagnose};
+use crate::probe::{self, Env, ProbeRunner};
+use crate::registry::{ExecutorConfig, ProviderSpec, Registry, claude_code};
+use crate::session_links::{command_persistent, valid_session_id};
+use crate::steer::{Lead, Offer, STEERABLE_STAGES, Steer, Steering, steer_entry, steer_prompt};
+use crate::usage::UsageReport;
+
+/// The time a job gets when the spec names no deadline (v1's `timeout_s`).
+pub(crate) const DEFAULT_DEADLINE: Duration = Duration::from_secs(1800);
+/// Less than this and a new turn is not started (v1 `remaining() < 30`).
+const MIN_TURN_SECONDS: f64 = 30.0;
+/// A written message that never started a turn ends the session after this long.
+const AWAIT_TURN_US: u64 = 30_000_000;
+/// An interrupt that was not answered by a result in this time lets the guidance go in live.
+const INTERRUPT_WAIT_US: u64 = 20_000_000;
+/// How often the watchdog looks at the timers.
+const WATCHDOG_TICK: Duration = Duration::from_millis(250);
+
+/// The code of a closed-table failure; a name that is not in the table becomes `internal.unclassified`.
+pub(crate) fn code(class: FailureClass, name: &str) -> FailureCode {
+    FailureCode::new(class, name).unwrap_or_else(|_| FailureCode::unclassified())
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Sends events from the supervisor thread (blocking) or from an async call.
+#[derive(Clone)]
+pub(crate) struct Emitter {
+    tx: ExecEventSender,
+    handle: Handle,
+}
+
+impl Emitter {
+    pub(crate) fn new(tx: ExecEventSender, handle: Handle) -> Self {
+        Emitter { tx, handle }
+    }
+
+    /// From a thread outside the runtime: waits for room in the stream.
+    pub(crate) fn blocking(&self, events: Vec<ExecEvent>) {
+        for event in events {
+            let _ = self.handle.block_on(self.tx.send(event));
+        }
+    }
+
+    pub(crate) async fn send(&self, events: Vec<ExecEvent>) {
+        for event in events {
+            let _ = self.tx.send(event).await;
+        }
+    }
+}
+
+/// The profile Kordlet applies around the CLI under the `kordlet_os` layer, and the helper binary that applies it.
+#[derive(Debug, Clone)]
+pub struct SandboxLaunch {
+    pub profile: SandboxProfile,
+    pub helper: PathBuf,
+}
+
+/// The command under the layer's rule: `kordlet_os` runs it through the sandbox helper and refuses to run it at all
+/// when no profile can be applied (a CLI whose own tool sandbox is off is never started unconfined).
+pub(crate) fn wrap_sandbox(
+    cmd: BoundedCommand,
+    layer: SandboxLayer,
+    mode: SandboxMode,
+    launch: Option<&SandboxLaunch>,
+) -> Result<(BoundedCommand, Option<ProfileFile>), FailureCode> {
+    if layer != SandboxLayer::KordletOs || mode == SandboxMode::Bypass {
+        return Ok((cmd, None));
+    }
+    let denied = || code(FailureClass::Env, "sandbox_denied");
+    let launch = launch.ok_or_else(denied)?;
+    support(&launch.profile).map_err(|_| denied())?;
+    let file = ProfileFile::write(&launch.profile).map_err(|_| denied())?;
+    Ok((wrap(&launch.helper, &file, &cmd), Some(file)))
+}
+
+/// The argv prefix that starts the CLI without a shell. On Windows an npm-installed CLI is started through its native
+/// executable (`resolve_native`) and a `.cmd` or `.bat` shim is refused with `env.tool_missing` naming the native
+/// path that was looked for.
+pub fn native_launcher(
+    binary: &Path,
+    name: &str,
+    configured: bool,
+    windows: bool,
+) -> Result<Vec<OsString>, FailureCode> {
+    let missing = |looked_for: &str| code(FailureClass::Env, "tool_missing").with_param("looked_for", looked_for);
+    if !windows {
+        return Ok(vec![binary.as_os_str().to_os_string()]);
+    }
+    if kordlet_proc::windows::is_shell_shim(binary) {
+        let native = binary.with_extension("exe");
+        return Err(missing(&native.to_string_lossy()));
+    }
+    if configured {
+        return Ok(vec![binary.as_os_str().to_os_string()]);
+    }
+    match kordlet_proc::windows::resolve_native(name) {
+        Ok(resolved) => Ok(resolved.argv()),
+        Err(_) => Err(missing(&format!("{name}.exe"))),
+    }
+}
+
+/// A random version-4 UUID.
+pub(crate) fn uuid4(entropy: &mut dyn Entropy) -> String {
+    let mut b = [0u8; 16];
+    entropy.fill(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h = hex::encode(b);
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+}
+
+/// Hands each complete line of the child's output to a function that returns events, and sends them.
+pub(crate) struct LineSink<'a, F: FnMut(Stream, &str) -> Vec<ExecEvent>> {
+    pub(crate) handler: F,
+    pub(crate) emit: &'a Emitter,
+}
+
+impl<F: FnMut(Stream, &str) -> Vec<ExecEvent>> LineSink<'_, F> {
+    fn line(&mut self, stream: Stream, chunk: &[u8]) {
+        // The runner hands over one line per call; a scripted one may hand over several at once.
+        for part in chunk.split_inclusive(|b| *b == b'\n') {
+            let text = String::from_utf8_lossy(part);
+            let events = (self.handler)(stream, text.trim_end_matches(['\r', '\n']));
+            self.emit.blocking(events);
+        }
+    }
+}
+
+impl<F: FnMut(Stream, &str) -> Vec<ExecEvent>> OutputSink for LineSink<'_, F> {
+    fn stdout(&mut self, chunk: &[u8]) {
+        self.line(Stream::Out, chunk);
+    }
+    fn stderr(&mut self, chunk: &[u8]) {
+        self.line(Stream::Err, chunk);
+    }
+}
+
+/// What a finished session tells `close`.
+#[derive(Debug, Clone)]
+pub(crate) struct Finished {
+    pub(crate) failure: Option<FailureCode>,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) session_id: Option<String>,
+    pub(crate) turns: u32,
+}
+
+/// What the configuration and the environment give a driver.
+#[derive(Clone)]
+pub struct ClaudeOptions {
+    pub config: ExecutorConfig,
+    /// Where the binary is looked up.
+    pub env: Env,
+    /// Runs the capability probes (`--help`); never a model.
+    pub probes: Arc<dyn ProbeRunner + Send + Sync>,
+    /// Runs the session process.
+    pub runner: Arc<dyn Runner>,
+    pub layer: SandboxLayer,
+    pub sandbox: Option<SandboxLaunch>,
+    /// The environment of the child.
+    pub child_env: EnvSpec,
+    pub clock: Arc<dyn Clock>,
+    pub entropy: Arc<Mutex<Box<dyn Entropy>>>,
+    /// Ask the CLI for a Remote Control URL when a stream-json session starts (v1's default).
+    pub remote_control: bool,
+}
+
+impl ClaudeOptions {
+    /// Options with the running system's binary lookup, process runner, clock and entropy.
+    pub fn system(config: ExecutorConfig, layer: SandboxLayer, sandbox: Option<SandboxLaunch>) -> Self {
+        ClaudeOptions {
+            config,
+            env: Env::current(),
+            probes: Arc::new(probe::ProcRunner::default()),
+            runner: Arc::new(SystemRunner),
+            layer,
+            sandbox,
+            child_env: EnvSpec::InheritStripped,
+            clock: Arc::new(kordlet_proc::clock::SystemClock),
+            entropy: Arc::new(Mutex::new(Box::new(kordlet_secrets::sign::OsEntropy))),
+            remote_control: true,
+        }
+    }
+}
+
+/// Everything the supervisor needs besides the core.
+struct Ctx {
+    runner: Arc<dyn Runner>,
+    program: Vec<OsString>,
+    cwd: PathBuf,
+    child_env: EnvSpec,
+    layer: SandboxLayer,
+    sandbox: Option<SandboxLaunch>,
+    mode: SandboxMode,
+    stage: String,
+    prompt: String,
+    model: Option<String>,
+    effort: Option<String>,
+    schema: Option<Value>,
+    args: Vec<String>,
+    title: Option<String>,
+    names_sessions: bool,
+    transport: Transport,
+    resume: Option<String>,
+    cli: crate::registry::CliSpec,
+}
+
+/// The mutable state of one session.
+struct Core {
+    stage: String,
+    secrets: Vec<String>,
+    label: String,
+    clock: Arc<dyn Clock>,
+    entropy: Arc<Mutex<Box<dyn Entropy>>>,
+    deadline_us: Option<u64>,
+    transport: Transport,
+    remote_control: bool,
+    steering: Steering,
+    ts: TranscriptState,
+    out: Vec<ExecEvent>,
+    // The process of the current turn.
+    writer: Option<StdinWriter>,
+    feed_closed: bool,
+    cancel: CancelToken,
+    running: bool,
+    // Session facts.
+    session_id: Option<String>,
+    initialized: bool,
+    started_sent: bool,
+    start: kordlet_types::SessionStart,
+    in_turn: bool,
+    interrupt_sent_us: Option<u64>,
+    interrupt_stale: bool,
+    interrupt_request: Option<String>,
+    exec_interrupt: bool,
+    remote_request: Option<String>,
+    outstanding: HashSet<String>,
+    awaiting_us: Option<u64>,
+    ended: bool,
+    owner_cancelled: bool,
+    // The current turn.
+    finished: bool,
+    failed: bool,
+    final_text: String,
+    usage: BTreeMap<String, f64>,
+    total_usage: BTreeMap<String, f64>,
+    diagnostic: Option<(String, String)>,
+    stderr_diagnostic: Option<(String, String)>,
+    api_key_source: Option<String>,
+    events_seen: u64,
+    evidence_violation: bool,
+    // Facts about the finished process.
+    last_exit: Option<i32>,
+}
+
+fn secs(us: i64) -> f64 {
+    us as f64 / 1e6
+}
+
+impl Core {
+    fn now(&self) -> f64 {
+        secs(self.clock.now().0)
+    }
+
+    fn remaining_s(&self) -> f64 {
+        match self.deadline_us {
+            None => f64::MAX,
+            Some(d) => (d as f64 - self.clock.continuous_us() as f64) / 1e6,
+        }
+    }
+
+    fn secrets_ref(&self) -> Vec<&str> {
+        self.secrets.iter().map(String::as_str).collect()
+    }
+
+    fn take_events(&mut self) -> Vec<ExecEvent> {
+        std::mem::take(&mut self.out)
+    }
+
+    fn push_entry(&mut self, entry: crate::events::TranscriptEntry) {
+        self.out.push(ExecEvent::Entry(entry));
+    }
+
+    fn system_entry(&mut self, id: &str, status: EntryStatus, text: &str) {
+        let now = self.now();
+        self.ts.set_time(now);
+        let mut entry = self.ts.entry(EntryKind::System, id);
+        entry.status = Some(status);
+        entry.text = Some(self.ts.clip(text, TEXT_CHARS, false));
+        self.push_entry(entry);
+    }
+
+    fn ensure_started(&mut self) {
+        if self.started_sent {
+            return;
+        }
+        self.started_sent = true;
+        let start = self.start.clone();
+        self.out.push(ExecEvent::SessionStarted(start));
+    }
+
+    fn write(&mut self, line: &str) -> bool {
+        match &self.writer {
+            Some(w) if !self.feed_closed => w.write_line(line).is_ok(),
+            _ => false,
+        }
+    }
+
+    fn close_feed(&mut self) {
+        if let Some(w) = &self.writer
+            && !self.feed_closed
+        {
+            w.close();
+        }
+        self.feed_closed = true;
+    }
+
+    fn user_line(&mut self, text: &str, track: bool) -> String {
+        let id = uuid4(&mut **lock(&self.entropy));
+        if track {
+            self.outstanding.insert(id.clone());
+        }
+        json!({"type": "user", "uuid": id, "session_id": self.session_id, "parent_tool_use_id": null,
+               "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
+        .to_string()
+    }
+
+    fn control(&mut self, request: Value) -> String {
+        let mut bytes = [0u8; 8];
+        lock(&self.entropy).fill(&mut bytes);
+        let id = format!("kordlet-{}", hex::encode(bytes));
+        let line = json!({"type": "control_request", "request_id": id, "request": request}).to_string();
+        self.write(&line);
+        id
+    }
+
+    /// Folds the finished turn into the totals and starts a clean one (`run_harness.new_turn`).
+    fn new_turn(&mut self) {
+        self.total_usage = sum_usage(&self.total_usage, &self.usage);
+        self.final_text.clear();
+        self.finished = false;
+        self.failed = false;
+        self.usage.clear();
+        self.diagnostic = None;
+        self.stderr_diagnostic = None;
+    }
+
+    fn reject_batch(&mut self, batch: &[Steer], reason: &str) {
+        let now = self.now();
+        let secrets: Vec<String> = self.secrets.clone();
+        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        for e in self.steering.reject(batch, reason, now, &refs) {
+            self.out.push(ExecEvent::Entry(e));
+        }
+    }
+
+    /// Writes the queued steers as one user message (`_ClaudeStream._deliver`).
+    fn deliver(&mut self, lead: Lead) -> bool {
+        let batch = self.steering.take();
+        if batch.is_empty() {
+            return false;
+        }
+        if !self.in_turn && self.remaining_s() < MIN_TURN_SECONDS {
+            self.reject_batch(&batch, "not enough job time remains for another turn");
+            return false;
+        }
+        let line = self.user_line(&steer_prompt(&batch, &self.stage, lead), true);
+        if !self.write(&line) {
+            self.reject_batch(&batch, "the agent session is no longer accepting messages");
+            return false;
+        }
+        if !self.in_turn {
+            self.new_turn();
+            self.in_turn = true;
+        }
+        let now = self.now();
+        let secrets = self.secrets.clone();
+        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let (turn, entries) = self.steering.ack(&batch, now, &refs);
+        self.ts.turn = turn;
+        for e in entries {
+            self.out.push(ExecEvent::Entry(e));
+        }
+        true
+    }
+
+    /// What the timers and a waiting steer ask for now (`_ClaudeStream.tick`).
+    fn try_deliver(&mut self) {
+        if self.feed_closed || self.transport != Transport::StreamJson {
+            return;
+        }
+        let now = self.clock.continuous_us();
+        if let Some(at) = self.awaiting_us
+            && now.saturating_sub(at) > AWAIT_TURN_US
+        {
+            self.close_feed();
+            return;
+        }
+        if self.steering.queued().is_empty() || !self.initialized {
+            return;
+        }
+        if self.steering.interrupt() && self.in_turn {
+            if self.interrupt_sent_us.is_none() {
+                let request = self.control(json!({"subtype": "interrupt"}));
+                self.interrupt_request = Some(request);
+                self.interrupt_sent_us = Some(now);
+            }
+            let waited = self.interrupt_sent_us.map_or(0, |at| now.saturating_sub(at));
+            if !self.interrupt_stale && waited < INTERRUPT_WAIT_US {
+                return; // the interrupted turn's result delivers the guidance
+            }
+        }
+        let lead = if self.in_turn { Lead::Live } else { Lead::Queued };
+        self.deliver(lead);
+    }
+
+    /// Time passes: the timers of the stream-json session.
+    fn tick(&mut self) {
+        self.try_deliver();
+    }
+
+    fn settle(&mut self, error: bool) -> bool {
+        let interrupted = self.interrupt_sent_us.is_some();
+        self.interrupt_sent_us = None;
+        self.interrupt_stale = false;
+        self.in_turn = false;
+        if interrupted && error {
+            let id = format!("interrupted-{}", self.steering.turns());
+            self.system_entry(&id, EntryStatus::Ok, "Turn interrupted for the owner's guidance");
+        }
+        if !self.steering.queued().is_empty() {
+            if error && !interrupted {
+                let batch = self.steering.take();
+                self.reject_batch(&batch, "the agent turn did not finish successfully");
+            } else if self.deliver(if interrupted { Lead::Interrupted } else { Lead::Queued }) {
+                return true;
+            }
+        }
+        if !self.outstanding.is_empty() {
+            // A message written as the turn ended starts the next turn by itself.
+            self.new_turn();
+            self.in_turn = true;
+            self.awaiting_us = Some(self.clock.continuous_us());
+            return true;
+        }
+        self.close_feed();
+        self.cancel.terminal();
+        false
+    }
+
+    fn remote(&mut self, response: &serde_json::Map<String, Value>) {
+        let payload = response.get("response").and_then(Value::as_object);
+        let url = payload.and_then(|p| p.get("session_url")).and_then(Value::as_str);
+        let ok = response.get("subtype").and_then(Value::as_str) == Some("success");
+        let mut entry = self.ts.entry(EntryKind::System, "remote-control");
+        entry.turn = self.steering.turns();
+        match (ok, url) {
+            (true, Some(url)) if remote_url_ok(url) => {
+                entry.status = Some(EntryStatus::Ok);
+                entry.text = Some(format!("Remote Control: {url}"));
+            }
+            _ => {
+                let reason = if ok {
+                    "no session URL returned".to_string()
+                } else {
+                    response
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error")
+                        .to_string()
+                };
+                entry.status = Some(EntryStatus::Error);
+                entry.text = Some(format!(
+                    "Remote Control unavailable: {}",
+                    self.ts.one_line(&reason, 300)
+                ));
+            }
+        }
+        self.push_entry(entry);
+    }
+
+    /// One line of the child's standard output.
+    fn on_stdout(&mut self, line: &str) {
+        let now = self.now();
+        self.ts.set_time(now);
+        let Ok(Value::Object(event)) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        if self.evidence_violation {
+            return; // the answer is rejected; whatever the dying process still says is not read
+        }
+        let kind = event
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let subtype = event.get("subtype").and_then(Value::as_str).map(str::to_string);
+        let init = kind == "system" && subtype.as_deref() == Some("init");
+        if self.stage == "evidence_answer" && exposes_tool(&event, &kind, init) {
+            self.evidence_violation = true;
+            self.failed = true;
+            self.diagnostic = Some((
+                "Context-only harness exposed or attempted a tool; answer rejected".into(),
+                "isolation".into(),
+            ));
+            self.cancel.cancel();
+            return;
+        }
+        self.events_seen += 1;
+        if init {
+            if let Some(model) = event
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|m| !m.is_empty() && m.chars().count() <= 200 && !m.chars().any(char::is_control))
+            {
+                self.start.model = Known::Value(model.to_string());
+            }
+            if let Some(source) = event.get("apiKeySource").and_then(Value::as_str) {
+                self.api_key_source = Some(source.to_string());
+            }
+        }
+        if let Some(id) = event
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|s| valid_session_id(s))
+        {
+            self.session_id = Some(id.to_string());
+        }
+        self.ensure_started();
+        if let Some(limit) = rate_limit(&event) {
+            self.out.push(ExecEvent::RateLimit(limit));
+        }
+        match kind.as_str() {
+            "result" => self.read_result(&event),
+            "error" => {
+                self.failed = true;
+                let error = event.get("error").unwrap_or(&Value::Null);
+                let message = match error {
+                    Value::Object(o) => o.get("message").and_then(Value::as_str),
+                    other => other.as_str().or_else(|| event.get("message").and_then(Value::as_str)),
+                };
+                if let Some(m) = message.filter(|m| !m.trim().is_empty()) {
+                    self.diagnostic = Some((m.to_string(), "error".into()));
+                }
+            }
+            _ => {}
+        }
+        let value = Value::Object(event.clone());
+        for entry in transcript_entries(&ClaudeMapper, &value, &mut self.ts) {
+            let child = child_of(&entry);
+            self.out.push(ExecEvent::Entry(entry));
+            if let Some(child) = child {
+                self.out.push(ExecEvent::Child(child));
+            }
+        }
+        // What follows the event (`_ClaudeStream.after`).
+        match kind.as_str() {
+            "assistant" | "user" => {
+                self.awaiting_us = None;
+                if kind == "user"
+                    && event.get("isReplay") == Some(&Value::Bool(true))
+                    && let Some(id) = event.get("uuid").and_then(Value::as_str)
+                {
+                    self.outstanding.remove(id);
+                }
+            }
+            "system" if init => {
+                self.initialized = true;
+                if self.transport == Transport::StreamJson {
+                    if self.remote_control && self.remote_request.is_none() {
+                        let label = self.label.clone();
+                        let id = self.control(json!({"subtype": "remote_control", "enabled": true, "name": label}));
+                        self.remote_request = Some(id);
+                    }
+                    self.try_deliver();
+                }
+            }
+            "control_response" => {
+                if let Some(response) = event.get("response").and_then(Value::as_object) {
+                    let id = response.get("request_id").and_then(Value::as_str);
+                    if id.is_some() && id == self.remote_request.as_deref() {
+                        self.remote(response);
+                    } else if id.is_some()
+                        && id == self.interrupt_request.as_deref()
+                        && response.get("subtype").and_then(Value::as_str) != Some("success")
+                    {
+                        self.interrupt_stale = true; // deliver now as live guidance
+                    }
+                }
+            }
+            "result" => {
+                let error = result_is_error(&event);
+                self.out.push(ExecEvent::Usage(UsageDelta {
+                    fields: self.usage.clone(),
+                }));
+                if self.transport == Transport::StreamJson {
+                    self.settle(error);
+                } else {
+                    self.cancel.terminal();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn read_result(&mut self, event: &serde_json::Map<String, Value>) {
+        self.finished = true;
+        self.failed = result_is_error(event);
+        self.final_text = event.get("result").and_then(Value::as_str).unwrap_or("").to_string();
+        let cost = event.get("total_cost_usd").and_then(Value::as_f64);
+        let mut usage = usage_fields(event.get("usage").unwrap_or(&Value::Null), cost);
+        // Claude prices every session at API rates; a subscription login ("none") bills nothing per token.
+        if let Some(c) = usage.get("total_cost_usd").copied()
+            && self.api_key_source.as_deref() != Some("none")
+        {
+            usage.insert("billed_cost_usd".into(), c);
+        }
+        self.usage = usage;
+        if let Some(structured) = event.get("structured_output").filter(|v| v.is_object()) {
+            self.final_text = structured.to_string();
+        }
+        if self.failed {
+            let message = event
+                .get("errors")
+                .and_then(Value::as_array)
+                .and_then(|errors| {
+                    errors
+                        .iter()
+                        .take(8)
+                        .find_map(|e| e.as_str().filter(|s| !s.trim().is_empty()))
+                })
+                .or_else(|| event.get("result").and_then(Value::as_str));
+            if let Some(m) = message.filter(|m| !m.trim().is_empty()) {
+                self.diagnostic = Some((m.to_string(), "result".into()));
+            }
+        }
+    }
+
+    fn on_stderr(&mut self, line: &str) {
+        // Only recognizable runtime failures qualify; arbitrary stderr may carry tool output or private content.
+        let secrets = self.secrets_ref();
+        if let Some(d) = diagnose(line, "stderr", &secrets)
+            && d.category != "provider"
+        {
+            self.stderr_diagnostic = Some((line.chars().take(4000).collect(), "stderr".into()));
+        }
+    }
+
+    /// A steer from the owner (`send`).
+    fn offer(&mut self, input: crate::contract::TurnInput) -> Result<DeliveryAck, FailureCode> {
+        let steer = Steer {
+            id: input.id.clone(),
+            text: input.text.trim().chars().take(crate::steer::STEER_TEXT_CHARS).collect(),
+            mode: input.mode,
+        };
+        let ack = |delivery, turn| DeliveryAck {
+            id: input.id.clone(),
+            delivery,
+            turn,
+        };
+        match self.steering.offer_steer(steer.clone()) {
+            Offer::Duplicate => Ok(ack(Delivery::Duplicate, self.steering.turns())),
+            Offer::Invalid => Err(code(FailureClass::Policy, "scope_denied")),
+            Offer::Rejected(reason) => {
+                let now = self.now();
+                let secrets = self.secrets.clone();
+                let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+                let entry = steer_entry(&steer, self.steering.turns(), now, &refs, Some(&reason));
+                self.push_entry(entry);
+                Err(code(FailureClass::Policy, "scope_denied"))
+            }
+            Offer::Queued if self.ended => {
+                let now = self.now();
+                let secrets = self.secrets.clone();
+                let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+                for e in self.steering.close("the agent session already ended", now, &refs) {
+                    self.out.push(ExecEvent::Entry(e));
+                }
+                Err(code(FailureClass::Policy, "scope_denied"))
+            }
+            Offer::Queued => {
+                let was_in_turn = self.in_turn;
+                let id = steer.id.clone();
+                match self.transport {
+                    Transport::StreamJson => self.try_deliver(),
+                    Transport::Exec => {
+                        // Interrupt only a live, resumable turn with time left for its successor.
+                        let resumable = self.session_id.is_some() && self.running && !self.finished;
+                        if steer.mode == crate::steer::SteerMode::Interrupt
+                            && resumable
+                            && self.remaining_s() > MIN_TURN_SECONDS
+                        {
+                            self.exec_interrupt = true;
+                            self.cancel.cancel();
+                        }
+                    }
+                }
+                let turn = self.steering.turns();
+                let delivery = match self.steering.state(&id) {
+                    Some(crate::steer::SteerState::Applied) if was_in_turn => Delivery::Live,
+                    Some(crate::steer::SteerState::Rejected(_)) => {
+                        return Err(code(FailureClass::Policy, "scope_denied"));
+                    }
+                    _ if self.interrupt_sent_us.is_some() || self.exec_interrupt => Delivery::Interrupted,
+                    _ => Delivery::Queued,
+                };
+                Ok(ack(delivery, turn))
+            }
+        }
+    }
+
+    /// The failure of a finished session, from what the stream said and how the process ended.
+    fn failure(&self, run: &Result<RunResult, RunError>, map: &dyn FailureMap) -> FailureCode {
+        let secrets = self.secrets_ref();
+        failure_for(
+            &FailureFacts {
+                secrets: &secrets,
+                owner_cancelled: self.owner_cancelled,
+                evidence_violation: self.evidence_violation,
+                diagnostic: self.diagnostic.as_ref().or(self.stderr_diagnostic.as_ref()),
+                failed: self.failed,
+                finished: self.finished,
+            },
+            run,
+            map,
+        )
+    }
+
+    fn terminal(&mut self, run: &Result<RunResult, RunError>, map: &dyn FailureMap) -> (ExecEvent, Finished) {
+        self.ensure_started();
+        let cleanup = matches!(run, Ok(r) if r.exit_code.is_none() && self.cancel.is_terminal() && !r.timed_out);
+        let exit_ok = matches!(run, Ok(r) if r.exit_code == Some(0)) || cleanup;
+        let ok =
+            exit_ok && self.finished && !self.failed && !self.final_text.trim().is_empty() && !self.owner_cancelled;
+        let usage = sum_usage(&self.total_usage, &self.usage);
+        let exit_code = match run {
+            Ok(r) => r.exit_code,
+            Err(_) => None,
+        };
+        let turns = self.steering.turns();
+        if ok {
+            let text = clip(&self.final_text, TEXT_CHARS, &self.secrets_ref(), false);
+            let event = ExecEvent::Result(TurnResult {
+                text,
+                session_id: self.session_id.clone(),
+                is_error: false,
+                turn: turns,
+                usage: UsageDelta { fields: usage },
+            });
+            (
+                event,
+                Finished {
+                    failure: None,
+                    exit_code,
+                    session_id: self.session_id.clone(),
+                    turns,
+                },
+            )
+        } else {
+            let failure = self.failure(run, map);
+            (
+                ExecEvent::Failure(failure.clone()),
+                Finished {
+                    failure: Some(failure),
+                    exit_code,
+                    session_id: self.session_id.clone(),
+                    turns,
+                },
+            )
+        }
+    }
+}
+
+/// What a finished session knows about why it failed.
+pub(crate) struct FailureFacts<'a> {
+    pub(crate) secrets: &'a [&'a str],
+    pub(crate) owner_cancelled: bool,
+    pub(crate) evidence_violation: bool,
+    /// The raw error text of the stream or of stderr and where it came from; never published as it is.
+    pub(crate) diagnostic: Option<&'a (String, String)>,
+    pub(crate) failed: bool,
+    pub(crate) finished: bool,
+}
+
+/// The failure of a session that did not end in a usable answer: the owner's cancel, an isolation violation, how the
+/// process ended (time, output, start), what the provider said, and else how far the stream got.
+pub(crate) fn failure_for(
+    facts: &FailureFacts<'_>,
+    run: &Result<RunResult, RunError>,
+    map: &dyn FailureMap,
+) -> FailureCode {
+    let secrets = facts.secrets;
+    if facts.owner_cancelled {
+        return kordlet_types::failure::from_v1_reason("cancelled");
+    }
+    if facts.evidence_violation {
+        return code(FailureClass::Env, "runtime_error");
+    }
+    match run {
+        Ok(r) if r.timed_out => return map.map(&DriverSignal::Timeout, secrets),
+        Ok(r) if r.stdout_truncated || r.stderr_truncated => return map.map(&DriverSignal::OutputLimit, secrets),
+        Err(RunError::Spawn(e)) => {
+            let signal = if e.kind() == std::io::ErrorKind::NotFound {
+                DriverSignal::ExecutableMissing
+            } else {
+                DriverSignal::ProcessStart
+            };
+            return map.map(&signal, secrets);
+        }
+        Err(RunError::Refused(_)) => return map.map(&DriverSignal::ProcessStart, secrets),
+        Err(RunError::CleanupFailed { .. }) => {
+            return kordlet_types::failure::from_v1_reason("completed_cleanup_failed");
+        }
+        _ => {}
+    }
+    if let Some((text, source)) = facts.diagnostic {
+        return map.map(
+            &DriverSignal::Message {
+                text: text.clone(),
+                source: source.clone(),
+            },
+            secrets,
+        );
+    }
+    if !facts.failed && !facts.finished {
+        map.map(&DriverSignal::IncompleteStream, secrets)
+    } else {
+        map.map(&DriverSignal::NoFinalResult, secrets)
+    }
+}
+
+/// Whether the process ended the way a good turn ends: exit code 0, or stopped by the runner after the terminal
+/// result (`completed_cleanup`). The second value says which.
+pub(crate) fn exit_ok(run: &Result<RunResult, RunError>, terminal_reported: bool) -> (bool, bool) {
+    let cleanup = matches!(run, Ok(r) if r.exit_code.is_none() && terminal_reported && !r.timed_out);
+    (matches!(run, Ok(r) if r.exit_code == Some(0)) || cleanup, cleanup)
+}
+
+fn remote_url_ok(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host_ok = !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
+    host_ok
+        && !rest.is_empty()
+        && rest.contains('/')
+        && path.chars().count() <= 400
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '/' | '%' | ':' | '@' | '+' | '-'))
+}
+
+/// Whether an event shows the CLI exposing or using a tool in a context-only session (`run_harness.handle`).
+fn exposes_tool(event: &serde_json::Map<String, Value>, kind: &str, init: bool) -> bool {
+    let tool_block = |v: Option<&Value>| v.and_then(|b| b.get("type")).and_then(Value::as_str) == Some("tool_use");
+    let message_tool = event
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+        .is_some_and(|parts| parts.iter().any(|p| tool_block(Some(p))));
+    (kind == "system"
+        && init
+        && event
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|t| !t.is_empty()))
+        || tool_block(event.get("content_block"))
+        || message_tool
+}
+
+/// The driver of the Claude Code CLI.
+pub struct ClaudeCli {
+    spec: ProviderSpec,
+    opts: ClaudeOptions,
+    tx: Option<ExecEventSender>,
+    rx: Option<ExecEventStream>,
+    core: Option<Arc<Mutex<Core>>>,
+    emit: Option<Emitter>,
+    done: Option<oneshot::Receiver<Finished>>,
+    finished: Option<Finished>,
+    stop_watchdog: Arc<AtomicBool>,
+}
+
+impl ClaudeCli {
+    /// A driver for one session.
+    pub fn new(opts: ClaudeOptions) -> Self {
+        let (tx, rx) = ExecEventStream::channel(256);
+        ClaudeCli {
+            spec: claude_code(),
+            opts,
+            tx: Some(tx),
+            rx: Some(rx),
+            core: None,
+            emit: None,
+            done: None,
+            finished: None,
+            stop_watchdog: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn cli(&self) -> &crate::registry::CliSpec {
+        self.spec.cli.as_ref().expect("the built-in spec has a cli table")
+    }
+
+    /// The reason a spec cannot run, without touching the system.
+    fn check(&self, spec: &SessionSpec) -> Option<String> {
+        let cfg = &self.opts.config;
+        if !cfg.enabled {
+            return Some("Harness executor is disabled in local enrollment".into());
+        }
+        if !matches!(
+            spec.stage.as_str(),
+            "implement" | "plan" | "review" | "answer" | "brainstorm" | "evidence_answer"
+        ) {
+            return Some(format!("the `{}` stage does not run an agent session", spec.stage));
+        }
+        if let Err(e) = argv::check_enrollment_args(&cfg.args) {
+            return Some(e.0);
+        }
+        if spec.stage == "evidence_answer" && (!cfg.context_only_enabled || !cfg.args.is_empty()) {
+            return Some("Installed harness cannot safely answer from evidence without tools".into());
+        }
+        if spec.stage == "brainstorm" && !cfg.args.is_empty() {
+            return Some("Brainstorm isolation does not accept additional harness arguments".into());
+        }
+        if let Some(resume) = &spec.resume
+            && (!STEERABLE_STAGES.contains(&spec.stage.as_str()) || !valid_session_id(resume))
+        {
+            return Some("Only a provider session of a steerable stage can be resumed".into());
+        }
+        let mode = effective_mode(&spec.stage, spec.sandbox);
+        if !self.spec.supports_sandbox(mode) {
+            return Some("the requested sandbox mode is not supported".into());
+        }
+        if self.opts.layer == SandboxLayer::KordletOs && mode != SandboxMode::Bypass && self.opts.sandbox.is_none() {
+            return Some("the kordlet_os layer needs a sandbox profile and none was given".into());
+        }
+        None
+    }
+
+    fn start_fields(&self, spec: &SessionSpec, mode: SandboxMode) -> kordlet_types::SessionStart {
+        let mut start = spec.start.clone();
+        start.executor = Known::Value("claude-cli".into());
+        start.provider = Known::Value(self.spec.id.clone());
+        if !start.model.is_known() {
+            start.model = spec.model.clone().into();
+        }
+        if !start.effort.is_known() {
+            start.effort = spec.effort.clone().into();
+        }
+        if !start.sandbox_profile.is_known() {
+            let layer = match self.opts.layer {
+                SandboxLayer::ProviderTool => "provider_tool",
+                SandboxLayer::KordletOs => "kordlet_os",
+                SandboxLayer::None => "none",
+            };
+            start.sandbox_profile = Known::Value(format!("{layer}:{}", mode_name(mode)));
+        }
+        start
+    }
+}
+
+fn mode_name(mode: SandboxMode) -> &'static str {
+    match mode {
+        SandboxMode::ReadOnly => "read_only",
+        SandboxMode::WorkspaceWrite => "workspace_write",
+        SandboxMode::Bypass => "bypass",
+    }
+}
+
+impl FailureMap for ClaudeCli {
+    fn map(&self, signal: &DriverSignal, secrets: &[&str]) -> FailureCode {
+        V1FailureMap.map(signal, secrets)
+    }
+}
+
+impl Executor for ClaudeCli {
+    fn manifest(&self) -> &ProviderSpec {
+        &self.spec
+    }
+
+    fn validate(&self, cfg: &ExecutorConfig) -> Result<(), Refusal> {
+        Registry::builtin().check_config(cfg)?;
+        if cfg.provider != self.spec.id {
+            return Err(Refusal {
+                reason: format!("`{}` is not served by the Claude Code driver", cfg.provider),
+            });
+        }
+        argv::check_enrollment_args(&cfg.args).map_err(|e| Refusal { reason: e.0 })
+    }
+
+    fn readiness(&self, view: &InstanceView) -> Readiness {
+        default_readiness(view)
+    }
+
+    fn refusal(&self, spec: &SessionSpec) -> Option<Refusal> {
+        self.check(spec).map(|reason| Refusal { reason })
+    }
+
+    fn attest<'a>(
+        &'a mut self,
+        _g: &'a LiveGrant,
+        _probe: AttestProbe,
+    ) -> BoxFut<'a, Result<Attestation, FailureCode>> {
+        Box::pin(async move {
+            let cfg = &self.opts.config;
+            let binary = probe::resolve_binary(self.cli(), cfg.binary.as_deref(), &self.opts.env)
+                .map_err(|_| code(FailureClass::Env, "tool_missing"))?;
+            // `--version` spends no tokens; a binary that cannot even say what it is is not ready.
+            self.opts
+                .probes
+                .output(&binary, &["--version"])
+                .map(|_| Attestation)
+                .ok_or_else(|| code(FailureClass::Env, "process_start_failed"))
+        })
+    }
+
+    fn start<'a>(&'a mut self, _g: &'a LiveGrant, spec: SessionSpec) -> BoxFut<'a, Result<SessionHandle, FailureCode>> {
+        Box::pin(async move {
+            if self.core.is_some() {
+                return Err(code(FailureClass::Internal, "invariant_violation"));
+            }
+            if self.check(&spec).is_some() {
+                return Err(code(FailureClass::Env, "preflight_failed"));
+            }
+            let handle = Handle::try_current().map_err(|_| code(FailureClass::Internal, "invariant_violation"))?;
+            let cfg = self.opts.config.clone();
+            let cli = self.cli().clone();
+            let binary = probe::resolve_binary(&cli, cfg.binary.as_deref(), &self.opts.env)
+                .map_err(|_| code(FailureClass::Env, "tool_missing"))?;
+            let program = native_launcher(&binary, &cli.binary, cfg.binary.is_some(), cfg!(windows))?;
+            let stage = spec.stage.clone();
+            let mode = effective_mode(&stage, spec.sandbox);
+            // The probes: a context-only answer and brainstorming fail closed before any model call.
+            let runner = &*self.opts.probes;
+            match stage.as_str() {
+                "evidence_answer" if !probe::evidence_supported(&cli, &cfg, &self.opts.env, runner) => {
+                    return Err(code(FailureClass::Env, "preflight_failed"));
+                }
+                "brainstorm" if probe::isolation(&cli, probe::Isolation::Brainstorm, &binary, runner).is_err() => {
+                    return Err(code(FailureClass::Env, "preflight_failed"));
+                }
+                _ => {}
+            }
+            let transport = if spec.resume.is_some() {
+                Transport::Exec
+            } else {
+                match probe::transport_for(&cli, &cfg, &stage, &self.opts.env, runner).as_str() {
+                    "stream-json" => Transport::StreamJson,
+                    _ => Transport::Exec,
+                }
+            };
+            let names_sessions = runner
+                .output(&binary, &["--help"])
+                .is_some_and(|help| probe::names_sessions(&help));
+            let mut entropy = lock(&self.opts.entropy);
+            let session_id = (transport == Transport::StreamJson).then(|| uuid4(&mut **entropy));
+            drop(entropy);
+            let label = probe::session_label(&spec.title, &stage);
+            let mut secrets = spec.secrets.clone();
+            secrets.retain(|s| s.chars().count() >= 6);
+            let deadline = spec.deadline.unwrap_or(DEFAULT_DEADLINE);
+            let now_c = self.opts.clock.continuous_us();
+            let deadline_us = now_c.saturating_add(deadline.as_micros().min(u64::MAX as u128) as u64);
+            let cwd_text = spec.cwd.to_string_lossy().into_owned();
+            let ctx = Ctx {
+                runner: self.opts.runner.clone(),
+                program,
+                cwd: spec.cwd.clone(),
+                child_env: self.opts.child_env.clone(),
+                layer: self.opts.layer,
+                sandbox: self.opts.sandbox.clone(),
+                mode,
+                stage: stage.clone(),
+                prompt: spec.prompt.clone(),
+                model: spec.model.clone().or(cfg.model.clone()),
+                effort: spec.effort.clone().or(cfg.effort.clone()),
+                schema: spec.schema.clone(),
+                args: cfg.args.clone(),
+                title: Some(spec.title.clone()),
+                names_sessions,
+                transport,
+                resume: spec.resume.clone(),
+                cli,
+            };
+            // A resumed session continues the turn count of its provider session: it starts at turn 1.
+            let first_turn = u32::from(spec.resume.is_some());
+            let mut start = self.start_fields(&spec, mode);
+            if let Some(model) = &ctx.model
+                && !start.model.is_known()
+            {
+                start.model = Known::Value(model.clone());
+            }
+            let core = Core {
+                stage: stage.clone(),
+                secrets: secrets.clone(),
+                label: label.clone(),
+                clock: self.opts.clock.clone(),
+                entropy: self.opts.entropy.clone(),
+                deadline_us: Some(deadline_us),
+                transport,
+                remote_control: self.opts.remote_control,
+                steering: Steering::new(&stage, spec.steer_cap),
+                ts: TranscriptState::new(&secrets, Some(&cwd_text), first_turn),
+                out: Vec::new(),
+                writer: None,
+                feed_closed: false,
+                cancel: CancelToken::new(),
+                running: false,
+                session_id: session_id.clone().or(spec.resume.clone()),
+                initialized: false,
+                started_sent: false,
+                start,
+                in_turn: transport == Transport::StreamJson,
+                interrupt_sent_us: None,
+                interrupt_stale: false,
+                interrupt_request: None,
+                exec_interrupt: false,
+                remote_request: None,
+                outstanding: HashSet::new(),
+                awaiting_us: None,
+                ended: false,
+                owner_cancelled: false,
+                finished: false,
+                failed: false,
+                final_text: String::new(),
+                usage: BTreeMap::new(),
+                total_usage: BTreeMap::new(),
+                diagnostic: None,
+                stderr_diagnostic: None,
+                api_key_source: None,
+                events_seen: 0,
+                evidence_violation: false,
+                last_exit: None,
+            };
+            let core = Arc::new(Mutex::new(core));
+            let tx = self
+                .tx
+                .take()
+                .ok_or_else(|| code(FailureClass::Internal, "invariant_violation"))?;
+            let emit = Emitter::new(tx, handle);
+            let (done_tx, done_rx) = oneshot::channel();
+            let sup_core = core.clone();
+            let sup_emit = emit.clone();
+            let stop = self.stop_watchdog.clone();
+            let map = V1FailureMap;
+            let persistent_probe = {
+                // The saved session persists unless the argv carries the CLI's flag that turns saving off.
+                let probe_argv = argv::build(&argv_spec(&ctx, session_id.as_deref().or(Some("probe")), None))
+                    .map_err(|_| code(FailureClass::Env, "preflight_failed"))?;
+                let mut full = vec!["claude".to_string()];
+                full.extend(probe_argv);
+                command_persistent(&ctx.cli, &full).unwrap_or(false)
+            };
+            std::thread::Builder::new()
+                .name("kordlet-claude".into())
+                .spawn(move || {
+                    let finished = supervise(&sup_core, &ctx, &sup_emit, &map);
+                    stop.store(true, Ordering::SeqCst);
+                    let _ = done_tx.send(finished);
+                })
+                .map_err(|_| code(FailureClass::Env, "process_start_failed"))?;
+            // The watchdog: the timers of a stream-json session.
+            if transport == Transport::StreamJson {
+                let wd_core = core.clone();
+                let wd_emit = emit.clone();
+                let stop = self.stop_watchdog.clone();
+                let _ = std::thread::Builder::new()
+                    .name("kordlet-claude-watch".into())
+                    .spawn(move || {
+                        let (_hold, rx) = mpsc::channel::<()>();
+                        while !stop.load(Ordering::SeqCst) {
+                            let _ = rx.recv_timeout(WATCHDOG_TICK);
+                            let events = {
+                                let mut c = lock(&wd_core);
+                                c.tick();
+                                c.take_events()
+                            };
+                            wd_emit.blocking(events);
+                        }
+                    });
+            }
+            self.core = Some(core);
+            self.emit = Some(emit);
+            self.done = Some(done_rx);
+            Ok(SessionHandle {
+                session_id,
+                transport: transport.as_str().to_string(),
+                persistent: persistent_probe,
+                steerable: STEERABLE_STAGES.contains(&stage.as_str()),
+            })
+        })
+    }
+
+    fn send<'a>(&'a mut self, input: TurnInput) -> BoxFut<'a, Result<DeliveryAck, FailureCode>> {
+        Box::pin(async move {
+            let (Some(core), Some(emit)) = (self.core.clone(), self.emit.clone()) else {
+                return Err(code(FailureClass::Internal, "invariant_violation"));
+            };
+            let (result, events) = {
+                let mut c = lock(&core);
+                let result = c.offer(input);
+                (result, c.take_events())
+            };
+            emit.send(events).await;
+            result
+        })
+    }
+
+    fn interrupt<'a>(&'a mut self, mode: InterruptMode) -> BoxFut<'a, Result<(), FailureCode>> {
+        Box::pin(async move {
+            let Some(core) = self.core.clone() else {
+                return Err(code(FailureClass::Internal, "invariant_violation"));
+            };
+            let mut c = lock(&core);
+            if c.ended {
+                return Err(code(FailureClass::Policy, "scope_denied"));
+            }
+            match (c.transport, mode) {
+                (Transport::StreamJson, _) if c.initialized && c.in_turn => {
+                    if c.interrupt_sent_us.is_none() {
+                        let now = c.clock.continuous_us();
+                        let id = c.control(json!({"subtype": "interrupt"}));
+                        c.interrupt_request = Some(id);
+                        c.interrupt_sent_us = Some(now);
+                    }
+                    Ok(())
+                }
+                (Transport::Exec, _) if c.running => {
+                    c.exec_interrupt = true;
+                    c.cancel.cancel();
+                    Ok(())
+                }
+                _ => Err(code(FailureClass::Policy, "scope_denied")),
+            }
+        })
+    }
+
+    fn events(&mut self) -> ExecEventStream {
+        self.rx.take().expect("the event stream is taken once")
+    }
+
+    fn usage<'a>(&'a mut self) -> BoxFut<'a, UsageReport> {
+        Box::pin(async { UsageReport })
+    }
+
+    fn close<'a>(&'a mut self, how: Close) -> BoxFut<'a, SessionRecord> {
+        Box::pin(async move {
+            if let Some(core) = self.core.clone() {
+                let mut c = lock(&core);
+                if how == Close::Kill {
+                    c.owner_cancelled = true;
+                    c.cancel.cancel();
+                } else {
+                    c.close_feed();
+                }
+            }
+            if let Some(mut rx) = self.done.take() {
+                let grace = if how == Close::Kill {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::from_secs(8)
+                };
+                let finished = match tokio::time::timeout(grace, &mut rx).await {
+                    Ok(Ok(f)) => Some(f),
+                    _ => {
+                        if let Some(core) = &self.core {
+                            let mut c = lock(core);
+                            c.owner_cancelled = c.owner_cancelled || how == Close::Kill;
+                            c.cancel.cancel();
+                        }
+                        tokio::time::timeout(Duration::from_secs(10), rx)
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                    }
+                };
+                self.finished = finished;
+            }
+            self.stop_watchdog.store(true, Ordering::SeqCst);
+            match &self.finished {
+                Some(f) => SessionRecord {
+                    session_id: f.session_id.clone(),
+                    exit_code: f.exit_code,
+                    turns: f.turns,
+                    closed: how,
+                    failure: f.failure.clone(),
+                },
+                None => SessionRecord {
+                    session_id: None,
+                    exit_code: None,
+                    turns: 0,
+                    closed: how,
+                    failure: Some(code(FailureClass::Workspace, "cleanup_failed")),
+                },
+            }
+        })
+    }
+}
+
+fn argv_spec<'a>(ctx: &'a Ctx, session_id: Option<&'a str>, resume: Option<&'a str>) -> ArgvSpec<'a> {
+    ArgvSpec {
+        stage: &ctx.stage,
+        sandbox: ctx.mode,
+        layer: ctx.layer,
+        transport: ctx.transport,
+        model: ctx.model.as_deref(),
+        effort: ctx.effort.as_deref(),
+        resume,
+        session_id,
+        schema: ctx.schema.as_ref(),
+        args: &ctx.args,
+        title: ctx.title.as_deref(),
+        names_sessions: ctx.names_sessions,
+    }
+}
+
+/// Runs the turns of one session and returns how it ended (`run_harness`'s loop). Emits the one terminal event.
+fn supervise(core: &Arc<Mutex<Core>>, ctx: &Ctx, emit: &Emitter, map: &dyn FailureMap) -> Finished {
+    let mut transport = ctx.transport;
+    let mut resume = ctx.resume.clone();
+    let mut prompt = ctx.prompt.clone();
+    let result = loop {
+        let session = lock(core).session_id.clone();
+        let flags = {
+            let spec = ArgvSpec {
+                transport,
+                ..argv_spec(ctx, session.as_deref(), resume.as_deref())
+            };
+            argv::build(&spec)
+        };
+        let (cmd, writer, _profile) = {
+            let mut c = lock(core);
+            let built = flags
+                .map_err(|_| code(FailureClass::Env, "preflight_failed"))
+                .and_then(|flags| {
+                    let mut argv = ctx.program.clone();
+                    argv.extend(flags.into_iter().map(OsString::from));
+                    let (stdin, writer) = if transport == Transport::StreamJson {
+                        c.transport = Transport::StreamJson;
+                        let line = format!("{}\n", c.user_line(&prompt, false));
+                        let (spec, writer) = StdinSpec::feed(line.into_bytes());
+                        (spec, Some(writer))
+                    } else {
+                        c.transport = Transport::Exec;
+                        (StdinSpec::Bytes(prompt.clone().into_bytes()), None)
+                    };
+                    let remaining = c.remaining_s();
+                    let deadline = Duration::from_secs_f64(remaining.clamp(0.1, 1.0e9));
+                    let mut cmd = BoundedCommand::new(argv, ctx.cwd.clone(), deadline);
+                    cmd.env = ctx.child_env.clone();
+                    cmd.stdin = stdin;
+                    cmd.caps = StreamCaps::SESSION;
+                    cmd.window = WindowMode::Hidden;
+                    wrap_sandbox(cmd, ctx.layer, ctx.mode, ctx.sandbox.as_ref()).map(|(cmd, file)| (cmd, writer, file))
+                });
+            match built {
+                Ok(v) => v,
+                Err(failure) => {
+                    c.ensure_started();
+                    let events = {
+                        c.ended = true;
+                        let mut out = c.take_events();
+                        out.push(ExecEvent::Failure(failure.clone()));
+                        out
+                    };
+                    let finished = Finished {
+                        failure: Some(failure),
+                        exit_code: None,
+                        session_id: c.session_id.clone(),
+                        turns: c.steering.turns(),
+                    };
+                    drop(c);
+                    emit.blocking(events);
+                    return finished;
+                }
+            }
+        };
+        let cancel = {
+            let mut c = lock(core);
+            c.new_turn_state(writer, transport);
+            c.cancel.clone()
+        };
+        let mut sink = LineSink {
+            handler: |stream, line: &str| {
+                let mut c = lock(core);
+                match stream {
+                    Stream::Out => c.on_stdout(line),
+                    Stream::Err => c.on_stderr(line),
+                }
+                c.take_events()
+            },
+            emit,
+        };
+        let run = ctx.runner.run(&cmd, &mut sink, &cancel);
+        // Decide what follows, under the lock, so a steer arriving now is either taken or rejected.
+        let mut c = lock(core);
+        c.running = false;
+        c.close_feed();
+        let owner = c.owner_cancelled;
+        let timed_out = matches!(&run, Ok(r) if r.timed_out);
+        if transport == Transport::StreamJson
+            && !c.initialized
+            && c.events_seen == 0
+            && !owner
+            && !timed_out
+            && !c.evidence_violation
+            && c.remaining_s() > MIN_TURN_SECONDS
+        {
+            // Nothing ran yet: the per-turn exec transport takes the same prompt.
+            c.ensure_started();
+            c.system_entry(
+                "transport-fallback",
+                EntryStatus::Error,
+                "Claude stream-json unavailable (session_exited_before_start); using the per-turn CLI",
+            );
+            c.ts.turn = 0;
+            transport = Transport::Exec;
+            let events = c.take_events();
+            drop(c);
+            emit.blocking(events);
+            continue;
+        }
+        c.last_exit = match &run {
+            Ok(r) => r.exit_code,
+            Err(_) => None,
+        };
+        let interrupted = c.exec_interrupt && matches!(&run, Err(RunError::Cancelled { .. })) && !owner;
+        c.exec_interrupt = false;
+        let cleanup = matches!(&run, Ok(r) if r.exit_code.is_none() && c.cancel.is_terminal() && !r.timed_out);
+        let turn_ok = matches!(&run, Ok(r) if r.exit_code == Some(0) || cleanup) && c.finished && !c.failed;
+        if c.steering.queued().is_empty() {
+            c.ended = true;
+            break run;
+        }
+        let reason = if owner {
+            Some("the job was cancelled")
+        } else if !interrupted && !turn_ok {
+            Some("the agent turn did not finish successfully")
+        } else if !c.session_id.as_deref().is_some_and(valid_session_id) {
+            Some("no provider session to resume")
+        } else if c.remaining_s() < MIN_TURN_SECONDS {
+            Some("not enough job time remains for another turn")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            let batch = c.steering.take();
+            c.reject_batch(&batch, reason);
+            c.ended = true;
+            break run;
+        }
+        // Steers left after a session ended (or with exec) resume the provider session.
+        let batch = c.steering.take();
+        let now = c.now();
+        let secrets = c.secrets.clone();
+        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let (turn, entries) = c.steering.ack(&batch, now, &refs);
+        c.ts.turn = turn;
+        for e in entries {
+            c.push_entry(e);
+        }
+        c.new_turn();
+        prompt = steer_prompt(
+            &batch,
+            &c.stage,
+            if interrupted { Lead::Interrupted } else { Lead::Queued },
+        );
+        resume = c.session_id.clone();
+        transport = Transport::Exec;
+        let events = c.take_events();
+        drop(c);
+        emit.blocking(events);
+    };
+    let (events, finished) = {
+        let mut c = lock(core);
+        let now = c.now();
+        let secrets = c.secrets.clone();
+        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        for e in c.steering.close("the agent session ended", now, &refs) {
+            c.push_entry(e);
+        }
+        let (terminal, finished) = c.terminal(&result, map);
+        let mut events = c.take_events();
+        events.push(terminal);
+        (events, finished)
+    };
+    emit.blocking(events);
+    finished
+}
+
+impl Core {
+    /// The state a new process of the session starts with.
+    fn new_turn_state(&mut self, writer: Option<StdinWriter>, transport: Transport) {
+        self.writer = writer;
+        self.feed_closed = false;
+        self.cancel = CancelToken::new();
+        self.running = true;
+        self.initialized = false;
+        self.transport = transport;
+        self.in_turn = transport == Transport::StreamJson;
+        self.interrupt_sent_us = None;
+        self.interrupt_stale = false;
+        self.interrupt_request = None;
+        self.remote_request = None;
+        self.awaiting_us = None;
+        self.outstanding.clear();
+        if transport == Transport::Exec {
+            self.session_id = self.session_id.clone().filter(|s| valid_session_id(s));
+        }
+    }
+}

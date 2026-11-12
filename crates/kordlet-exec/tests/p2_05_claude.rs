@@ -1,0 +1,608 @@
+//! The Claude Code driver of work package P2-05, driven through fake processes and recorded wire transcripts.
+//!
+//! No real `claude` binary, login or global configuration is touched: transcripts replay through a scripted runner,
+//! and the steering test runs a small shell script that speaks the stream-json protocol.
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use kordlet_exec::attest::AttestProbe;
+use kordlet_exec::claude::argv::{ArgvSpec, Transport, build};
+use kordlet_exec::claude::map::ClaudeMapper;
+use kordlet_exec::claude::stream::{ClaudeCli, ClaudeOptions, native_launcher};
+use kordlet_exec::contract::{
+    Case, Close, Delivery, Executor, InterruptMode, SandboxMode, SessionSpec, TurnInput, conformance,
+};
+use kordlet_exec::events::{EntryKind, ExecEvent, TranscriptState, transcript_entries};
+use kordlet_exec::probe::{Env, ProbeRunner};
+use kordlet_exec::registry::ExecutorConfig;
+use kordlet_exec::steer::SteerMode;
+use kordlet_proc::EnvSpec;
+use kordlet_proc::run::{
+    BoundedCommand, CancelToken, OutputSink, RunError, RunResult, Runner, Scripted, ScriptedRunner,
+};
+use kordlet_proc::sandbox::profile::SandboxLayer;
+use kordlet_testkit::sut::test_grant;
+use proptest::prelude::*;
+use serde_json::Value;
+
+const SESSION: &str = "sess-fixture-0001";
+const HELP: &str = "Usage: claude [options]\n  --input-format <f>\n  --replay-user-messages\n  --session-id <id>\n  -n, --name <name>\n  --output-format\n  --tools\n  --strict-mcp-config\n  --mcp-config\n  --safe-mode\n  --restricted\n  --no-chrome\n  --disable-slash-commands\n  --no-session-persistence\n  --allowedTools\n  --json-schema\n";
+
+fn fixtures_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fixtures/wire/claude/2.1.312")
+}
+
+/// Answers every probe with a help text that lists every flag the driver looks for.
+struct Help(String);
+
+impl ProbeRunner for Help {
+    fn output(&self, _binary: &Path, _args: &[&str]) -> Option<String> {
+        Some(self.0.clone())
+    }
+}
+
+/// A directory on a search path with an executable named `claude` in it (its content is never run).
+fn bin_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let name = if cfg!(windows) { "claude.exe" } else { "claude" };
+    let path = dir.path().join(name);
+    std::fs::write(&path, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    dir
+}
+
+fn options(bin: &Path, runner: Arc<dyn Runner>, config: ExecutorConfig) -> ClaudeOptions {
+    let mut config = config;
+    // Named explicitly: the lookup of the built-in spec would otherwise find an installed CLI.
+    config.binary = Some(
+        bin.join(if cfg!(windows) { "claude.exe" } else { "claude" })
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let mut opts = ClaudeOptions::system(config, SandboxLayer::None, None);
+    opts.env = Env {
+        path: OsString::from(bin),
+        home: None,
+        os: std::env::consts::OS,
+    };
+    opts.probes = Arc::new(Help(HELP.into()));
+    opts.runner = runner;
+    opts.remote_control = false;
+    opts
+}
+
+/// One process per turn: the recorded turns mostly have no init line, which a stream-json session would not accept.
+fn config() -> ExecutorConfig {
+    let mut cfg = ExecutorConfig::new("claude-code");
+    cfg.transport = "exec".into();
+    cfg
+}
+
+fn stream_config() -> ExecutorConfig {
+    ExecutorConfig::new("claude-code")
+}
+
+fn ok_result(code: i32) -> RunResult {
+    RunResult {
+        exit_code: Some(code),
+        signal: None,
+        timed_out: false,
+        stdout_truncated: false,
+        stderr_truncated: false,
+    }
+}
+
+fn scripted(lines: &[String], code: i32) -> Scripted {
+    let mut text = lines.join("\n");
+    text.push('\n');
+    Scripted {
+        stdout: text.into_bytes(),
+        stderr: Vec::new(),
+        result: ok_result(code),
+    }
+}
+
+fn transcript(case: &Case) -> (Vec<String>, i32) {
+    transcript_named(&case.name)
+}
+
+fn transcript_named(name: &str) -> (Vec<String>, i32) {
+    let raw = std::fs::read_to_string(fixtures_dir().join(format!("{name}.case.json"))).unwrap();
+    let meta: Value = serde_json::from_str(&raw).unwrap();
+    let file = meta["transcript"].as_str().unwrap();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let lines = std::fs::read_to_string(fixtures_dir().join(file))
+        .unwrap()
+        .lines()
+        .map(|l| l.replace("${session_id}", SESSION).replace("${cwd}", &cwd))
+        .collect();
+    (lines, meta["exit_code"].as_i64().unwrap_or(0) as i32)
+}
+
+/// The driver conformance helper over the recorded Claude transcripts.
+#[test]
+fn the_recorded_transcripts_pass_the_driver_conformance_suite() {
+    let bin = bin_dir();
+    let report = conformance(
+        &test_grant(),
+        |case| {
+            let (lines, code) = transcript(case);
+            let runner = Arc::new(ScriptedRunner::new([scripted(&lines, code)]));
+            Box::new(ClaudeCli::new(options(bin.path(), runner, config())))
+        },
+        &fixtures_dir(),
+    );
+    assert!(report.passed(), "{report}");
+    assert!(report.cases >= 8, "{report}");
+}
+
+async fn run_to_end(exec: &mut ClaudeCli, spec: SessionSpec) -> Vec<ExecEvent> {
+    let mut stream = exec.events();
+    exec.start(&test_grant(), spec).await.expect("the session starts");
+    let mut out = Vec::new();
+    while let Some(event) = stream.recv().await {
+        let terminal = event.is_terminal();
+        out.push(event);
+        if terminal {
+            break;
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn usage_carries_the_billed_cost_only_for_a_paid_login() {
+    let bin = bin_dir();
+    for (file, billed) in [
+        ("stream-result-with-cost.jsonl", true),
+        ("stream-subscription-login-with-cost.jsonl", false),
+    ] {
+        let lines: Vec<String> = std::fs::read_to_string(fixtures_dir().join(file))
+            .unwrap()
+            .lines()
+            .map(|l| l.replace("${session_id}", SESSION))
+            .collect();
+        let runner = Arc::new(ScriptedRunner::new([scripted(&lines, 0)]));
+        let mut exec = ClaudeCli::new(options(bin.path(), runner, config()));
+        let events = run_to_end(&mut exec, SessionSpec::new("implement", std::env::temp_dir(), "go")).await;
+        let Some(ExecEvent::Result(result)) = events.last() else {
+            panic!("no result: {events:?}");
+        };
+        assert_eq!(result.usage.fields.get("total_cost_usd"), Some(&0.02), "{file}");
+        assert_eq!(result.usage.fields.contains_key("billed_cost_usd"), billed, "{file}");
+        assert!(matches!(events.first(), Some(ExecEvent::SessionStarted(_))));
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_events_become_signals_and_nothing_else_of_them() {
+    let bin = bin_dir();
+    let (lines, _) = transcript_named("rate-limit-events-and-usage");
+    let runner = Arc::new(ScriptedRunner::new([scripted(&lines, 0)]));
+    let mut exec = ClaudeCli::new(options(bin.path(), runner, config()));
+    let events = run_to_end(&mut exec, SessionSpec::new("implement", std::env::temp_dir(), "go")).await;
+    let limits: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            ExecEvent::RateLimit(l) => Some(l.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(limits.len(), 2);
+    assert_eq!(limits[0].status, "warning");
+    assert_eq!(limits[0].utilization, Some(0.75));
+    assert!(!serde_json::to_string(&events).unwrap().contains("NEVER_PUBLISH"));
+}
+
+/// Windows: a `.cmd` shim is refused with `env.tool_missing`, naming the native path that was looked for.
+#[test]
+fn a_shell_shim_is_refused_naming_the_native_path() {
+    let failure = native_launcher(Path::new("C:/npm/claude.cmd"), "claude", true, true).expect_err("a shim is refused");
+    assert_eq!(failure.full_code(), "env.tool_missing");
+    assert!(
+        format!("{:?}", failure.params).contains("claude.exe"),
+        "{:?}",
+        failure.params
+    );
+    let ok = native_launcher(Path::new("/usr/bin/claude"), "claude", true, false);
+    assert!(ok.is_ok());
+}
+
+/// The fake CLI that records that the global configuration is byte-identical before and after is a driver that
+/// never writes to the home directory; the home of the lookup holds a settings file and a login.
+#[tokio::test]
+async fn the_global_configuration_is_byte_identical_after_a_session() {
+    let bin = bin_dir();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    std::fs::write(home.path().join(".claude/settings.json"), b"{\"theme\":\"dark\"}").unwrap();
+    std::fs::write(home.path().join(".claude.json"), b"{\"login\":\"kept\"}").unwrap();
+    let snapshot = |dir: &Path| {
+        let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    files.push((p.clone(), std::fs::read(&p).unwrap()));
+                }
+            }
+        }
+        files.sort();
+        files
+    };
+    let before = snapshot(home.path());
+    let lines: Vec<String> = std::fs::read_to_string(fixtures_dir().join("stream-result-with-cost.jsonl"))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let runner = Arc::new(ScriptedRunner::new([scripted(&lines, 0)]));
+    let mut opts = options(bin.path(), runner, config());
+    opts.env.home = Some(home.path().to_path_buf());
+    let mut exec = ClaudeCli::new(opts);
+    run_to_end(&mut exec, SessionSpec::new("implement", std::env::temp_dir(), "go")).await;
+    assert_eq!(snapshot(home.path()), before);
+}
+
+#[tokio::test]
+async fn evidence_only_isolation_fails_closed_before_a_model_call() {
+    let bin = bin_dir();
+    let runner = Arc::new(ScriptedRunner::new([]));
+    let mut opts = options(bin.path(), runner.clone(), config());
+    opts.probes = Arc::new(Help("Usage: claude\n".into())); // lacks every isolation flag
+    let mut exec = ClaudeCli::new(opts);
+    let err = exec
+        .start(
+            &test_grant(),
+            SessionSpec::new("evidence_answer", std::env::temp_dir(), "q"),
+        )
+        .await
+        .expect_err("the isolation probe fails");
+    assert_eq!(err.full_code(), "env.preflight_failed");
+    assert!(runner.calls().is_empty(), "no process was started");
+    // Extra enrollment arguments could weaken the isolation: refused without probing.
+    let mut cfg = config();
+    cfg.args = vec!["--verbose-extra".into()];
+    let exec = ClaudeCli::new(options(bin.path(), Arc::new(ScriptedRunner::new([])), cfg));
+    assert!(
+        exec.refusal(&SessionSpec::new("evidence_answer", std::env::temp_dir(), "q"))
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn the_session_argv_is_the_stream_json_argv_with_the_stage_isolation() {
+    let bin = bin_dir();
+    let lines: Vec<String> = vec![r#"{"type":"result","subtype":"success","result":"x","session_id":"s1"}"#.into()];
+    let runner = Arc::new(ScriptedRunner::new([scripted(&lines, 0)]));
+    let mut exec = ClaudeCli::new(options(bin.path(), runner.clone(), stream_config()));
+    let mut spec = SessionSpec::new("review", std::env::temp_dir(), "go");
+    spec.sandbox = SandboxMode::Bypass;
+    spec.schema = Some(serde_json::json!({"type": "object"}));
+    let events = run_to_end(&mut exec, spec).await;
+    assert!(matches!(events.last(), Some(ExecEvent::Result(_))));
+    let argv: Vec<String> = runner.calls()[0]
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    // A review stays read-only whatever was requested, and its answer is held to the schema.
+    assert!(argv.windows(2).any(|w| w == ["--permission-mode", "plan"]), "{argv:?}");
+    assert!(
+        argv.windows(2).any(|w| w == ["--json-schema", "{\"type\":\"object\"}"]),
+        "{argv:?}"
+    );
+    assert!(argv.contains(&"--input-format".to_string()));
+}
+
+/// Runs a shell script as the CLI for one turn per call: the first call waits for the gate, like a turn that is
+/// still working when the owner's steer arrives.
+struct Gated {
+    inner: ScriptedRunner,
+    gate: Mutex<VecDeque<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl Runner for Gated {
+    fn run(
+        &self,
+        cmd: &BoundedCommand,
+        sink: &mut dyn OutputSink,
+        cancel: &CancelToken,
+    ) -> Result<RunResult, RunError> {
+        let gate = self.gate.lock().unwrap().pop_front();
+        if let Some(gate) = gate {
+            let _ = gate.recv();
+        }
+        self.inner.run(cmd, sink, cancel)
+    }
+}
+
+#[tokio::test]
+async fn a_queued_steer_resumes_the_provider_session_after_the_turn_exactly_once() {
+    let bin = bin_dir();
+    let first = vec![
+        r#"{"type":"system","subtype":"init","session_id":"sess-1","model":"m"}"#.to_string(),
+        r#"{"type":"result","subtype":"success","session_id":"sess-1","result":"first","usage":{"input_tokens":3}}"#
+            .to_string(),
+    ];
+    let second = vec![
+        r#"{"type":"system","subtype":"init","session_id":"sess-1"}"#.to_string(),
+        r#"{"type":"result","subtype":"success","session_id":"sess-1","result":"second","usage":{"input_tokens":4}}"#
+            .to_string(),
+    ];
+    let (release, gate) = std::sync::mpsc::channel();
+    let runner = Arc::new(Gated {
+        inner: ScriptedRunner::new([scripted(&first, 0), scripted(&second, 0)]),
+        gate: Mutex::new(VecDeque::from([gate])),
+    });
+    let mut exec = ClaudeCli::new(options(bin.path(), runner.clone(), config()));
+    let mut stream = exec.events();
+    exec.start(&test_grant(), SessionSpec::new("implement", std::env::temp_dir(), "go"))
+        .await
+        .unwrap();
+    let input = TurnInput {
+        id: "s1".into(),
+        text: "also add docs".into(),
+        mode: SteerMode::Queue,
+    };
+    let ack = exec.send(input.clone()).await.unwrap();
+    assert_eq!(ack.delivery, Delivery::Queued);
+    assert_eq!(exec.send(input).await.unwrap().delivery, Delivery::Duplicate);
+    release.send(()).unwrap();
+    let mut events = Vec::new();
+    while let Some(event) = stream.recv().await {
+        let terminal = event.is_terminal();
+        events.push(event);
+        if terminal {
+            break;
+        }
+    }
+    let Some(ExecEvent::Result(result)) = events.last() else {
+        panic!("no result: {events:?}");
+    };
+    assert_eq!(result.text, "second");
+    assert_eq!(result.turn, 1);
+    assert_eq!(
+        result.usage.fields.get("input_tokens"),
+        Some(&7.0),
+        "usage is summed over turns"
+    );
+    let steers = events
+        .iter()
+        .filter(
+            |e| matches!(e, ExecEvent::Entry(en) if en.kind == EntryKind::User && en.steer_id.as_deref() == Some("s1")),
+        )
+        .count();
+    assert_eq!(steers, 1, "the steer is acknowledged once");
+    let calls = runner.inner.calls();
+    assert_eq!(calls.len(), 2);
+    let resumed: Vec<String> = calls[1].iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert!(resumed.windows(2).any(|w| w == ["--resume", "sess-1"]), "{resumed:?}");
+    let record = exec.close(Close::Graceful).await;
+    assert_eq!(record.turns, 1);
+    assert!(record.failure.is_none());
+}
+
+#[tokio::test]
+async fn a_steer_after_the_session_ended_is_rejected_not_lost() {
+    let bin = bin_dir();
+    let lines = vec![r#"{"type":"result","subtype":"success","result":"x","session_id":"s1"}"#.to_string()];
+    let runner = Arc::new(ScriptedRunner::new([scripted(&lines, 0)]));
+    let mut exec = ClaudeCli::new(options(bin.path(), runner, config()));
+    let mut stream = exec.events();
+    exec.start(&test_grant(), SessionSpec::new("implement", std::env::temp_dir(), "go"))
+        .await
+        .unwrap();
+    while let Some(event) = stream.recv().await {
+        if event.is_terminal() {
+            break;
+        }
+    }
+    let late = TurnInput {
+        id: "late".into(),
+        text: "too late".into(),
+        mode: SteerMode::Queue,
+    };
+    assert!(exec.send(late).await.is_err());
+    assert!(exec.interrupt(InterruptMode::Interrupt).await.is_err());
+    let attested = exec.attest(&test_grant(), AttestProbe).await;
+    assert!(attested.is_ok(), "the probe finds the binary and its version");
+}
+
+/// A shell script that speaks the stream-json protocol: it prints its init, waits for one steering message, replays
+/// it as consumed and answers.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_steer_goes_into_the_running_stream_json_session() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("claude");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+case "$1" in
+  --help) printf '%b' '{help}'; exit 0;;
+  --version) echo "2.1.312 (Claude Code)"; exit 0;;
+esac
+sid=""; prev=""
+for a in "$@"; do [ "$prev" = "--session-id" ] && sid="$a"; prev="$a"; done
+IFS= read -r prompt
+echo '{{"type":"system","subtype":"init","session_id":"'"$sid"'","model":"fake"}}'
+IFS= read -r steer
+uuid=$(printf '%s' "$steer" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+echo '{{"type":"user","isReplay":true,"uuid":"'"$uuid"'","session_id":"'"$sid"'","message":{{"role":"user","content":[{{"type":"text","text":"guidance"}}]}}}}'
+echo '{{"type":"assistant","session_id":"'"$sid"'","message":{{"id":"m1","content":[{{"type":"text","text":"applying"}}]}}}}'
+echo '{{"type":"result","subtype":"success","session_id":"'"$sid"'","result":"done after steer","usage":{{"input_tokens":1}}}}'
+cat >/dev/null
+"#,
+            help = HELP.replace('\n', "\\n")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = stream_config();
+    // The fake, by its path: the lookup of the built-in spec would otherwise find an installed CLI.
+    config.binary = Some(script.to_string_lossy().into_owned());
+    let mut opts = ClaudeOptions::system(config, SandboxLayer::None, None);
+    opts.env = Env {
+        path: OsString::from(dir.path()),
+        home: None,
+        os: std::env::consts::OS,
+    };
+    opts.remote_control = false;
+    opts.child_env = EnvSpec::InheritStripped;
+    let mut exec = ClaudeCli::new(opts);
+    let mut stream = exec.events();
+    let handle = exec
+        .start(
+            &test_grant(),
+            SessionSpec::new("implement", std::env::temp_dir(), "start"),
+        )
+        .await
+        .expect("the fake CLI starts");
+    assert_eq!(handle.transport, "stream-json");
+    assert!(handle.session_id.is_some() && handle.steerable);
+    let input = TurnInput {
+        id: "s1".into(),
+        text: "use the other approach".into(),
+        mode: SteerMode::Queue,
+    };
+    let first = exec.send(input.clone()).await.unwrap();
+    assert!(matches!(first.delivery, Delivery::Live | Delivery::Queued), "{first:?}");
+    assert_eq!(exec.send(input).await.unwrap().delivery, Delivery::Duplicate);
+    let mut events = Vec::new();
+    while let Some(event) = stream.recv().await {
+        let terminal = event.is_terminal();
+        events.push(event);
+        if terminal {
+            break;
+        }
+    }
+    let Some(ExecEvent::Result(result)) = events.last() else {
+        panic!("no result: {events:?}");
+    };
+    assert_eq!(result.text, "done after steer");
+    assert_eq!(result.turn, 1, "the steer was one steering turn");
+    let acks = events
+        .iter()
+        .filter(|e| matches!(e, ExecEvent::Entry(en) if en.steer_id.as_deref() == Some("s1")))
+        .count();
+    assert_eq!(acks, 1);
+    let record = exec.close(Close::Graceful).await;
+    assert!(record.failure.is_none(), "{record:?}");
+    assert_eq!(record.exit_code, Some(0));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Fuzzing: truncated, reordered and oversized frames.
+
+fn fixture_lines() -> Vec<String> {
+    let mut lines = Vec::new();
+    for entry in std::fs::read_dir(fixtures_dir()).unwrap().flatten() {
+        if entry.path().extension().is_some_and(|e| e == "jsonl") {
+            lines.extend(
+                std::fs::read_to_string(entry.path())
+                    .unwrap()
+                    .lines()
+                    .map(|l| l.replace("${session_id}", SESSION).replace("${cwd}", "/work")),
+            );
+        }
+    }
+    lines
+}
+
+fn mangle(line: &str, cut: usize, grow: usize) -> String {
+    let mut end = cut.min(line.len());
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut text = line[..end].to_string();
+    if grow > 0 {
+        text.push_str(&"y".repeat(grow));
+    }
+    text
+}
+
+proptest! {
+    /// No panic, and no entry the schema rejects, however the frames are cut, reordered or inflated.
+    #[test]
+    fn the_mapper_survives_truncated_reordered_and_oversized_frames(
+        picks in proptest::collection::vec((0usize..64, 0usize..4096, 0usize..40_000), 1..24),
+        junk in proptest::collection::vec(any::<String>(), 0..4),
+    ) {
+        let lines = fixture_lines();
+        let mut state = TranscriptState::new(&["a-secret-value".to_string()], Some("/work"), 0);
+        let mut frames: Vec<String> = picks
+            .iter()
+            .map(|(i, cut, grow)| mangle(&lines[i % lines.len()], *cut, *grow))
+            .collect();
+        frames.extend(junk);
+        for frame in frames {
+            // Whole oversized text inside a valid frame, and frames that are not JSON at all.
+            let value: Value = serde_json::from_str(&frame).unwrap_or(Value::String(frame.clone()));
+            for entry in transcript_entries(&ClaudeMapper, &value, &mut state) {
+                prop_assert!(entry.is_valid(), "{entry:?}");
+            }
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    /// The whole driver on a mangled stream still ends in exactly one terminal event.
+    #[test]
+    fn the_driver_ends_a_mangled_stream_in_one_terminal_event(
+        picks in proptest::collection::vec((0usize..64, 0usize..4096, 0usize..40_000), 1..16),
+    ) {
+        let lines = fixture_lines();
+        let frames: Vec<String> = picks.iter().map(|(i, cut, grow)| mangle(&lines[i % lines.len()], *cut, *grow)).collect();
+        let bin = bin_dir();
+        let runner = Arc::new(ScriptedRunner::new([scripted(&frames, 0)]));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let events = rt.block_on(async {
+            let mut exec = ClaudeCli::new(options(bin.path(), runner, config()));
+            run_to_end(&mut exec, SessionSpec::new("implement", std::env::temp_dir(), "go")).await
+        });
+        let terminals = events.iter().filter(|e| e.is_terminal()).count();
+        prop_assert_eq!(terminals, 1);
+        for event in &events {
+            if let ExecEvent::Entry(entry) = event {
+                prop_assert!(entry.is_valid());
+            }
+        }
+    }
+}
+
+#[test]
+fn the_sandbox_layer_changes_the_argv_not_the_policy() {
+    let mk = |layer| ArgvSpec {
+        stage: "implement",
+        sandbox: SandboxMode::WorkspaceWrite,
+        layer,
+        transport: Transport::Exec,
+        model: None,
+        effort: None,
+        resume: None,
+        session_id: None,
+        schema: None,
+        args: &[],
+        title: None,
+        names_sessions: false,
+    };
+    let provider = build(&mk(SandboxLayer::ProviderTool)).unwrap();
+    let os = build(&mk(SandboxLayer::KordletOs)).unwrap();
+    assert!(provider.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
+    assert!(os.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
+    assert!(os.iter().any(|a| a == "--settings") && !provider.iter().any(|a| a == "--settings"));
+}
