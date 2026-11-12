@@ -1,10 +1,519 @@
 //! Environment construction for child processes.
+//!
+//! v1 did not filter: it gave an implement agent the worker's whole environment plus the job metadata, so any provider
+//! key in a worker's environment reached the agent. Kordlet builds the environment instead:
+//!
+//! * [`EnvSpec::Allowlist`] starts from nothing: a small base set (`PATH`, `HOME`, locale, temporary directory and the
+//!   variables Windows needs to start a program) plus the named variables.
+//! * [`EnvSpec::InheritStripped`] and [`EnvSpec::InheritStrippedWith`] take the worker's environment minus the loader
+//!   and package-manager variables v1's preflight drops, minus every variable whose name matches v1's secret-name
+//!   pattern (`KEY|TOKEN|PASSWORD|SECRET`), and minus every variable whose value has a token shape. Provider-key names
+//!   and provider-key values are always removed; another secret-shaped variable stays only when the project profile
+//!   names it in `pass`. This is a deliberate difference from v1, which passed everything.
+//! * [`EnvSpec::InheritFull`] is v1's behaviour. It exists only for an enrollment the owner marked so, and the caller
+//!   shows it with [`EnvSpec::badge`].
+//!
+//! Every variant still removes provider keys except `InheritFull`. The job's own variables (the `KORDLET_*` metadata and
+//! the runtime path, validated by [`JobVars::validate`] with v1's limits) are applied last.
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 
 /// How a child's environment is built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnvSpec {
-    /// The caller's environment with secrets stripped (v1 behaviour).
+    /// The caller's environment with loader variables and secrets stripped; nothing secret-shaped is passed.
+    /// Equal to `InheritStrippedWith { pass: vec![] }`.
     InheritStripped,
-    /// Only the named variables.
+    /// The caller's environment stripped as above, except the secret-shaped names listed in `pass` (by the project's
+    /// private profile). Provider keys are removed even when listed.
+    InheritStrippedWith { pass: Vec<String> },
+    /// Only the base set and the named variables (still never a provider key).
     Allowlist(Vec<String>),
+    /// The caller's whole environment, as v1 did. Only for an enrollment the owner marked so; it is badged.
+    InheritFull,
+}
+
+impl EnvSpec {
+    /// A stripped environment that passes these secret-shaped names.
+    pub fn stripped(pass: Vec<String>) -> Self {
+        if pass.is_empty() {
+            EnvSpec::InheritStripped
+        } else {
+            EnvSpec::InheritStrippedWith { pass }
+        }
+    }
+
+    /// The badge an operator surface shows for this spec, if any.
+    pub fn badge(&self) -> Option<&'static str> {
+        match self {
+            EnvSpec::InheritFull => Some("full environment"),
+            _ => None,
+        }
+    }
+}
+
+/// Variables an allowlisted environment always keeps, when the worker has them.
+const BASE_NAMES: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "TERM",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    // Windows needs these to start most programs.
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+];
+
+/// Names of model-provider credentials that never reach an agent, whatever the profile says.
+const PROVIDER_NAMES: &[&str] = &[
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "OPENAI_ADMIN_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "AZURE_OPENAI_AD_TOKEN",
+    "HF_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+];
+
+/// Value prefixes of model-provider keys, with the shortest body that counts.
+const PROVIDER_SHAPES: &[(&str, usize)] = &[
+    ("sk-ant-", 8),
+    ("sk-proj-", 16),
+    ("sk-svcacct-", 16),
+    ("sk-", 20),
+    ("AIza", 30),
+    ("gsk_", 20),
+    ("xai-", 20),
+    ("hf_", 20),
+    ("r8_", 20),
+    ("pplx-", 20),
+];
+
+/// Value prefixes of other tokens: stripped unless the profile passes the name.
+const TOKEN_SHAPES: &[(&str, usize)] = &[
+    ("ghp_", 20),
+    ("gho_", 20),
+    ("ghs_", 20),
+    ("ghu_", 20),
+    ("github_pat_", 20),
+    ("glpat-", 16),
+    ("xoxb-", 16),
+    ("xoxp-", 16),
+    ("pypi-", 40),
+    ("npm_", 30),
+    ("AKIA", 16),
+    ("ASIA", 16),
+];
+
+/// Uppercased name, as Windows compares names without case.
+fn upper(name: &OsStr) -> String {
+    name.to_string_lossy().to_ascii_uppercase()
+}
+
+/// A loader or package-manager variable v1's preflight drops (`runtime_preflight.py:380-383`).
+pub fn is_loader_name(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.starts_with("NODE_")
+        || name.starts_with("NPM_CONFIG_")
+        || name.starts_with("DYLD_")
+        || matches!(name.as_str(), "LD_PRELOAD" | "LD_AUDIT" | "LD_LIBRARY_PATH")
+}
+
+/// v1's secret-name pattern (`adapters.py:108-110`): `KEY|TOKEN|PASSWORD|SECRET`, case-insensitive.
+pub fn is_secret_name(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    ["KEY", "TOKEN", "PASSWORD", "SECRET"].iter().any(|p| name.contains(p))
+}
+
+/// A model-provider credential name: every `*_API_KEY` and the known provider token names.
+pub fn is_provider_name(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.ends_with("_API_KEY") || PROVIDER_NAMES.contains(&name.as_str())
+}
+
+fn shaped(value: &str, shapes: &[(&str, usize)]) -> bool {
+    let value = value.trim();
+    shapes.iter().any(|(prefix, min)| {
+        value.strip_prefix(prefix).is_some_and(|body| {
+            body.len() >= *min
+                && body
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        })
+    })
+}
+
+/// A value shaped like a model-provider key.
+pub fn is_provider_value(value: &OsStr) -> bool {
+    value.to_str().is_some_and(|v| shaped(v, PROVIDER_SHAPES))
+}
+
+/// A value shaped like another kind of access token.
+pub fn is_token_value(value: &OsStr) -> bool {
+    value.to_str().is_some_and(|v| shaped(v, TOKEN_SHAPES))
+}
+
+/// Why a variable is dropped from a stripped environment, if it is.
+fn strip_reason(name: &OsStr, value: &OsStr, pass: &[String]) -> Option<&'static str> {
+    let n = upper(name);
+    if is_provider_name(&n) || is_provider_value(value) {
+        return Some("provider key");
+    }
+    if is_loader_name(&n) {
+        return Some("loader");
+    }
+    if (is_secret_name(&n) || is_token_value(value)) && !pass.iter().any(|p| p.eq_ignore_ascii_case(&n)) {
+        return Some("secret");
+    }
+    None
+}
+
+/// Builds a child's environment from the spec, the worker's (service) environment and the job's variables.
+///
+/// The result is in the order of `service_env`, with job variables last; a job variable replaces a service variable
+/// of the same name.
+pub fn build_env<I, K, V>(spec: &EnvSpec, service_env: I, job: &JobVars) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: Into<OsString>,
+    V: Into<OsString>,
+{
+    let service: Vec<(OsString, OsString)> = service_env.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+    let mut out: Vec<(OsString, OsString)> = match spec {
+        EnvSpec::InheritFull => service,
+        EnvSpec::InheritStripped => keep(service, |n, v| strip_reason(n, v, &[]).is_none()),
+        EnvSpec::InheritStrippedWith { pass } => keep(service, |n, v| strip_reason(n, v, pass).is_none()),
+        EnvSpec::Allowlist(names) => keep(service, |n, v| {
+            let u = upper(n);
+            let listed = BASE_NAMES.contains(&u.as_str())
+                || u.starts_with("LC_")
+                || names.iter().any(|name| name.eq_ignore_ascii_case(&u));
+            listed && !is_provider_name(&u) && !is_provider_value(v) && !is_loader_name(&u)
+        }),
+    };
+    for (name, value) in &job.metadata {
+        set(&mut out, OsString::from(name), OsString::from(value));
+    }
+    if !job.runtime_path.is_empty() {
+        let current = get(&out, "PATH").unwrap_or_default();
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for dir in &job.runtime_path {
+            if !dirs.contains(dir) {
+                dirs.push(dir.clone());
+            }
+        }
+        // v1 joins the runtime directories and the old PATH, also when the old PATH is empty.
+        let mut joined = std::env::join_paths(&dirs).unwrap_or_default();
+        joined.push(if cfg!(windows) { ";" } else { ":" });
+        joined.push(current);
+        set(&mut out, OsString::from("PATH"), joined);
+    }
+    out
+}
+
+fn keep(env: Vec<(OsString, OsString)>, f: impl Fn(&OsStr, &OsStr) -> bool) -> Vec<(OsString, OsString)> {
+    env.into_iter().filter(|(n, v)| f(n, v)).collect()
+}
+
+fn same(a: &OsStr, b: &str) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn get(env: &[(OsString, OsString)], name: &str) -> Option<OsString> {
+    env.iter().find(|(n, _)| same(n, name)).map(|(_, v)| v.clone())
+}
+
+fn set(env: &mut Vec<(OsString, OsString)>, name: OsString, value: OsString) {
+    let key = name.to_string_lossy().into_owned();
+    env.retain(|(n, _)| !same(n, &key));
+    env.push((name, value));
+}
+
+/// The names `InheritStripped` removes from this environment, sorted, for `kordlet worker import-v1 --check`. Names
+/// only, never values.
+pub fn stripped_names<I, K, V>(service_env: I) -> Vec<String>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: Into<OsString>,
+    V: Into<OsString>,
+{
+    let mut names: Vec<String> = service_env
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .filter(|(n, v)| strip_reason(n, v, &[]).is_some())
+        .map(|(n, _)| n.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Applies a spec to a command: clears its environment and sets the built one, with no job variables. The process's
+/// own environment is the service environment.
+pub fn apply(spec: &EnvSpec, command: &mut std::process::Command) {
+    let env = build_env(spec, std::env::vars_os(), &JobVars::default());
+    command.env_clear();
+    command.envs(env);
+}
+
+/// The job's own variables: worker-owned `KORDLET_*` metadata and the runtime path, both implement-stage only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobVars {
+    pub metadata: Vec<(String, String)>,
+    /// Directories put in front of `PATH`, deduplicated in order.
+    pub runtime_path: Vec<PathBuf>,
+}
+
+/// The metadata names and their length limits (v1 `JOB_ENV_LIMITS`, `adapters.py:42-43`).
+pub const JOB_ENV_LIMITS: &[(&str, usize)] = &[
+    ("KORDLET_EVIDENCE_DIR", 4096),
+    ("KORDLET_BASE_COMMIT", 128),
+    ("KORDLET_JOB_ID", 96),
+    ("KORDLET_RUN_ID", 96),
+];
+
+/// Why job variables were refused. Each refusal fails the start of the child (v1's `process_start_failed`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum JobEnvError {
+    #[error("job environment metadata is only available during implementation")]
+    WrongStage,
+    #[error("invalid implementation job environment metadata")]
+    InvalidMetadata,
+    #[error("invalid internal implementation runtime path")]
+    InvalidRuntimePath,
+}
+
+fn has_control(value: &str) -> bool {
+    value.chars().any(|c| (c as u32) < 32 || c as u32 == 127)
+}
+
+impl JobVars {
+    /// Checks the job's variables as v1's `_job_environment` does (`adapters.py:660-682`): only the implement stage
+    /// takes any; metadata names come from [`JOB_ENV_LIMITS`], values are non-blank, within their limit and free of
+    /// control characters; the runtime path has at most 8 absolute, existing directories of at most 4096 characters.
+    pub fn validate(
+        stage: &str,
+        metadata: Vec<(String, String)>,
+        runtime_path: Vec<PathBuf>,
+    ) -> Result<Self, JobEnvError> {
+        if metadata.is_empty() && runtime_path.is_empty() {
+            return Ok(JobVars::default());
+        }
+        if stage != "implement" {
+            return Err(if runtime_path.is_empty() {
+                JobEnvError::WrongStage
+            } else {
+                JobEnvError::InvalidRuntimePath
+            });
+        }
+        let bad_dir = |p: &Path| {
+            let text = p.to_string_lossy();
+            !p.is_absolute() || !p.is_dir() || text.chars().count() > 4096 || has_control(&text)
+        };
+        if runtime_path.len() > 8 || runtime_path.iter().any(|p| bad_dir(p)) {
+            return Err(JobEnvError::InvalidRuntimePath);
+        }
+        for (name, value) in &metadata {
+            let Some((_, limit)) = JOB_ENV_LIMITS.iter().find(|(n, _)| n == name) else {
+                return Err(JobEnvError::InvalidMetadata);
+            };
+            if value.trim().is_empty() || value.chars().count() > *limit || has_control(value) {
+                return Err(JobEnvError::InvalidMetadata);
+            }
+        }
+        Ok(JobVars { metadata, runtime_path })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn service() -> Vec<(String, String)> {
+        vec![
+            ("PATH".into(), "/usr/bin".into()),
+            ("HOME".into(), "/home/user".into()),
+            ("LC_ALL".into(), "C".into()),
+            ("KORDLET_TEST_INHERITED".into(), "preserved".into()),
+            ("ANTHROPIC_API_KEY".into(), "planted-provider-value".into()),
+            ("DEPLOY_TOKEN".into(), "planted-generic-value".into()),
+            ("INNOCENT".into(), format!("sk-ant-{}", "a".repeat(24))),
+            ("NODE_OPTIONS".into(), "--require x".into()),
+            ("LD_PRELOAD".into(), "/x.so".into()),
+            ("DB_PASSWORD".into(), "hunter22".into()),
+        ]
+    }
+
+    fn names(env: &[(OsString, OsString)]) -> Vec<String> {
+        env.iter().map(|(n, _)| n.to_string_lossy().into_owned()).collect()
+    }
+
+    fn value(env: &[(OsString, OsString)], name: &str) -> Option<String> {
+        get(env, name).map(|v| v.to_string_lossy().into_owned())
+    }
+
+    fn metadata() -> Vec<(String, String)> {
+        vec![
+            ("KORDLET_EVIDENCE_DIR".into(), "/tmp/private evidence".into()),
+            ("KORDLET_BASE_COMMIT".into(), "a".repeat(40)),
+            ("KORDLET_JOB_ID".into(), "job-fixture".into()),
+            ("KORDLET_RUN_ID".into(), "run-fixture".into()),
+        ]
+    }
+
+    #[test]
+    fn stripped_removes_provider_keys_secrets_and_loader_variables() {
+        let env = build_env(&EnvSpec::InheritStripped, service(), &JobVars::default());
+        assert_eq!(names(&env), ["PATH", "HOME", "LC_ALL", "KORDLET_TEST_INHERITED"]);
+    }
+
+    #[test]
+    fn a_passed_token_stays_but_a_provider_key_never_does() {
+        let spec = EnvSpec::stripped(vec![
+            "deploy_token".into(),
+            "ANTHROPIC_API_KEY".into(),
+            "INNOCENT".into(),
+        ]);
+        let env = build_env(&spec, service(), &JobVars::default());
+        assert_eq!(value(&env, "DEPLOY_TOKEN").as_deref(), Some("planted-generic-value"));
+        assert!(value(&env, "ANTHROPIC_API_KEY").is_none());
+        assert!(value(&env, "INNOCENT").is_none());
+        assert!(value(&env, "DB_PASSWORD").is_none());
+    }
+
+    #[test]
+    fn allowlist_keeps_the_base_set_and_named_variables_only() {
+        let spec = EnvSpec::Allowlist(vec!["KORDLET_TEST_INHERITED".into(), "ANTHROPIC_API_KEY".into()]);
+        let env = build_env(&spec, service(), &JobVars::default());
+        assert_eq!(names(&env), ["PATH", "HOME", "LC_ALL", "KORDLET_TEST_INHERITED"]);
+    }
+
+    #[test]
+    fn inherit_full_changes_nothing_and_is_badged() {
+        let env = build_env(&EnvSpec::InheritFull, service(), &JobVars::default());
+        assert_eq!(env.len(), service().len());
+        assert_eq!(EnvSpec::InheritFull.badge(), Some("full environment"));
+        assert_eq!(EnvSpec::InheritStripped.badge(), None);
+    }
+
+    #[test]
+    fn stripped_names_lists_names_only() {
+        let names = stripped_names(service());
+        assert_eq!(
+            names,
+            [
+                "ANTHROPIC_API_KEY",
+                "DB_PASSWORD",
+                "DEPLOY_TOKEN",
+                "INNOCENT",
+                "LD_PRELOAD",
+                "NODE_OPTIONS"
+            ]
+        );
+    }
+
+    #[test]
+    fn metadata_reaches_the_child_without_replacing_inherited_variables() {
+        let job = JobVars::validate("implement", metadata(), vec![]).unwrap();
+        let env = build_env(&EnvSpec::InheritStripped, service(), &job);
+        for (name, v) in metadata() {
+            assert_eq!(value(&env, &name), Some(v));
+        }
+        assert_eq!(value(&env, "KORDLET_TEST_INHERITED").as_deref(), Some("preserved"));
+        assert!(value(&env, "KORDLET_TEST_UNENROLLED").is_none());
+        // Absent metadata leaves the normal environment.
+        let plain = build_env(&EnvSpec::InheritStripped, service(), &JobVars::default());
+        assert_eq!(value(&plain, "KORDLET_TEST_INHERITED").as_deref(), Some("preserved"));
+        assert!(value(&plain, "KORDLET_JOB_ID").is_none());
+    }
+
+    #[test]
+    fn illegal_metadata_and_other_stages_are_refused() {
+        let cases: Vec<Vec<(String, String)>> = vec![
+            vec![("PATH".into(), "untrusted".into())],
+            vec![("KORDLET_JOB_ID".into(), "bad\0value".into())],
+            vec![("KORDLET_JOB_ID".into(), "bad\nvalue".into())],
+            vec![("KORDLET_RUN_ID".into(), "x".repeat(97))],
+            vec![("KORDLET_EVIDENCE_DIR".into(), "x".repeat(4097))],
+            vec![("KORDLET_BASE_COMMIT".into(), String::new())],
+        ];
+        for case in cases {
+            assert_eq!(
+                JobVars::validate("implement", case, vec![]),
+                Err(JobEnvError::InvalidMetadata)
+            );
+        }
+        for stage in ["plan", "review", "answer", "evidence_answer", "test", "deploy", "merge"] {
+            assert_eq!(
+                JobVars::validate(stage, metadata(), vec![]),
+                Err(JobEnvError::WrongStage)
+            );
+        }
+    }
+
+    #[test]
+    fn the_runtime_path_goes_in_front_of_path_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_path_buf();
+        let job = JobVars::validate("implement", vec![], vec![d.clone(), d.clone()]).unwrap();
+        let env = build_env(&EnvSpec::InheritStripped, service(), &job);
+        let path = get(&env, "PATH").unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(parts, [d.clone(), PathBuf::from("/usr/bin")]);
+        assert_eq!(
+            JobVars::validate("implement", vec![], vec![PathBuf::from("relative")]),
+            Err(JobEnvError::InvalidRuntimePath)
+        );
+        assert_eq!(
+            JobVars::validate("implement", vec![], vec![d.clone(); 9]),
+            Err(JobEnvError::InvalidRuntimePath)
+        );
+        assert_eq!(
+            JobVars::validate("review", vec![], vec![d]),
+            Err(JobEnvError::InvalidRuntimePath)
+        );
+    }
+
+    #[test]
+    fn a_real_child_sees_the_constructed_environment() {
+        let mut command = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "set"]);
+            c
+        } else {
+            std::process::Command::new("/usr/bin/env")
+        };
+        let mut env = service();
+        env.push(("SYSTEMROOT".into(), std::env::var("SYSTEMROOT").unwrap_or_default()));
+        let built = build_env(&EnvSpec::InheritStripped, env, &JobVars::default());
+        command.env_clear().envs(built);
+        let out = String::from_utf8(command.output().unwrap().stdout).unwrap();
+        assert!(out.contains("KORDLET_TEST_INHERITED=preserved"));
+        assert!(!out.contains("planted-provider-value"));
+        assert!(!out.contains("planted-generic-value"));
+    }
 }

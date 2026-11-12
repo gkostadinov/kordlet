@@ -1,1 +1,451 @@
-//! Linux. Not built yet.
+//! Linux: a Landlock ruleset applied by the single-threaded helper just before `exec`.
+//!
+//! [`Ruleset::build`] does everything that allocates or opens files (the ruleset, the path rules). It runs in the
+//! helper, which checks from `/proc/self/status` that it is single-threaded. [`Ruleset::restrict_self`] then calls only
+//! `prctl(PR_SET_NO_NEW_PRIVS)` and `landlock_restrict_self`, both async-signal-safe system calls, so it may also run
+//! between `fork` and `exec`. A kernel without Landlock yields [`SandboxError::Unsupported`]; nothing ever runs
+//! unsandboxed in its place.
+//!
+//! Landlock allows; it cannot deny below an allowed directory. Reads are therefore granted beneath every sibling on
+//! the way from `/` to each denied path, never beneath an ancestor of one. Network rules need ABI 4 and filter TCP by
+//! port only: under `LoopbackOnly` the session may connect to the profile's `loopback_ports` and bind nothing.
+
+#[cfg(target_os = "linux")]
+pub use imp::*;
+
+use super::profile::SandboxError;
+
+/// The `Threads:` count of a `/proc/<pid>/status` text.
+pub fn threads_in_status(status: &str) -> Option<usize> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:"))
+        .and_then(|rest| rest.trim().parse().ok())
+}
+
+/// Fails unless this process has exactly one thread (Linux), as the helper must when it restricts itself.
+pub fn ensure_single_threaded() -> Result<(), SandboxError> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    match threads_in_status(&status) {
+        Some(1) => Ok(()),
+        Some(n) => Err(SandboxError::NotSingleThreaded(n)),
+        None => Err(SandboxError::Unsupported("no thread count in /proc/self/status".into())),
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::collections::BTreeSet;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use super::super::profile::{Enforcement, NetPolicy, SandboxError, SandboxProfile, real};
+
+    const CREATE_RULESET_VERSION: u32 = 1;
+    const RULE_PATH_BENEATH: libc::c_int = 1;
+    const RULE_NET_PORT: libc::c_int = 2;
+
+    const EXECUTE: u64 = 1 << 0;
+    const WRITE_FILE: u64 = 1 << 1;
+    const READ_FILE: u64 = 1 << 2;
+    const READ_DIR: u64 = 1 << 3;
+    const REMOVE_DIR: u64 = 1 << 4;
+    const REMOVE_FILE: u64 = 1 << 5;
+    const MAKE_CHAR: u64 = 1 << 6;
+    const MAKE_DIR: u64 = 1 << 7;
+    const MAKE_REG: u64 = 1 << 8;
+    const MAKE_SOCK: u64 = 1 << 9;
+    const MAKE_FIFO: u64 = 1 << 10;
+    const MAKE_BLOCK: u64 = 1 << 11;
+    const MAKE_SYM: u64 = 1 << 12;
+    const REFER: u64 = 1 << 13;
+    const TRUNCATE: u64 = 1 << 14;
+    const IOCTL_DEV: u64 = 1 << 15;
+
+    const NET_BIND_TCP: u64 = 1 << 0;
+    const NET_CONNECT_TCP: u64 = 1 << 1;
+
+    const READ: u64 = EXECUTE | READ_FILE | READ_DIR;
+    const WRITE_V1: u64 = WRITE_FILE
+        | REMOVE_DIR
+        | REMOVE_FILE
+        | MAKE_CHAR
+        | MAKE_DIR
+        | MAKE_REG
+        | MAKE_SOCK
+        | MAKE_FIFO
+        | MAKE_BLOCK
+        | MAKE_SYM;
+
+    #[repr(C)]
+    struct RulesetAttr {
+        handled_access_fs: u64,
+        handled_access_net: u64,
+    }
+
+    #[repr(C, packed)]
+    struct PathBeneathAttr {
+        allowed_access: u64,
+        parent_fd: i32,
+    }
+
+    #[repr(C)]
+    struct NetPortAttr {
+        allowed_access: u64,
+        port: u64,
+    }
+
+    /// The Landlock ABI version of this kernel, or `None` when Landlock is missing or disabled.
+    pub fn abi() -> Option<u32> {
+        // SAFETY: a version query passes no pointer and returns an integer.
+        let v = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                std::ptr::null::<RulesetAttr>(),
+                0usize,
+                CREATE_RULESET_VERSION,
+            )
+        };
+        (v > 0).then_some(v as u32)
+    }
+
+    fn fs_mask(abi: u32) -> u64 {
+        let mut write = WRITE_V1;
+        if abi >= 2 {
+            write |= REFER;
+        }
+        if abi >= 3 {
+            write |= TRUNCATE;
+        }
+        if abi >= 5 {
+            write |= IOCTL_DEV;
+        }
+        READ | write
+    }
+
+    /// A built ruleset, ready to apply.
+    pub struct Ruleset {
+        fd: OwnedFd,
+        enforcement: Enforcement,
+    }
+
+    fn open_path(path: &Path) -> io::Result<OwnedFd> {
+        let mut bytes = path.as_os_str().as_bytes().to_vec();
+        bytes.push(0);
+        // SAFETY: `bytes` is a NUL-terminated path that outlives the call.
+        let fd = unsafe { libc::open(bytes.as_ptr().cast(), libc::O_PATH | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just returned by open and is owned by nobody else.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// The directories beneath which reading is granted: `/` split around every denied path.
+    pub fn read_roots(denied: &[PathBuf]) -> Vec<PathBuf> {
+        let denied: Vec<PathBuf> = denied.iter().map(|d| real(d)).filter(|d| d.is_absolute()).collect();
+        if denied.is_empty() {
+            return vec![PathBuf::from("/")];
+        }
+        // Every strict ancestor of a denied path is split; everything else is granted whole.
+        let mut ancestors: BTreeSet<PathBuf> = BTreeSet::new();
+        for d in &denied {
+            let mut p = d.parent();
+            while let Some(a) = p {
+                ancestors.insert(a.to_path_buf());
+                p = a.parent();
+            }
+        }
+        let mut roots = Vec::new();
+        for a in &ancestors {
+            let Ok(entries) = std::fs::read_dir(a) else { continue };
+            for entry in entries.flatten() {
+                let child = entry.path();
+                if ancestors.contains(&child) || denied.iter().any(|d| d == &child) {
+                    continue;
+                }
+                roots.push(child);
+            }
+        }
+        roots
+    }
+
+    impl Ruleset {
+        /// Builds the ruleset for a profile. Allocates and opens files: call it in the helper, never after `fork`.
+        pub fn build(profile: &SandboxProfile) -> Result<Ruleset, SandboxError> {
+            let abi = abi().ok_or_else(|| SandboxError::Unsupported("this kernel has no Landlock".into()))?;
+            let handled_fs = fs_mask(abi);
+            let net_enforced = profile.net == NetPolicy::LoopbackOnly && abi >= 4;
+            let attr = RulesetAttr {
+                handled_access_fs: handled_fs,
+                handled_access_net: if net_enforced {
+                    NET_BIND_TCP | NET_CONNECT_TCP
+                } else {
+                    0
+                },
+            };
+            let size = if abi >= 4 {
+                std::mem::size_of::<RulesetAttr>()
+            } else {
+                std::mem::size_of::<u64>()
+            };
+            // SAFETY: `attr` is a valid ruleset attribute of at least `size` bytes.
+            let fd = unsafe {
+                libc::syscall(
+                    libc::SYS_landlock_create_ruleset,
+                    &attr as *const RulesetAttr,
+                    size,
+                    0u32,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            // SAFETY: the kernel returned a new file descriptor owned by this ruleset.
+            let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+            let ruleset = Ruleset {
+                fd,
+                enforcement: Enforcement {
+                    fs: true,
+                    net: net_enforced || profile.net != NetPolicy::LoopbackOnly,
+                },
+            };
+            let writable = profile.writable().unwrap_or_else(|| vec![PathBuf::from("/")]);
+            for root in read_roots(&profile.deny_paths) {
+                ruleset.add_path(&root, READ & handled_fs)?;
+            }
+            for dir in writable {
+                ruleset.add_path(&real(&dir), handled_fs)?;
+            }
+            for dev in ["/dev/null", "/dev/zero", "/dev/tty", "/dev/urandom", "/dev/random"] {
+                ruleset.add_path(
+                    Path::new(dev),
+                    (READ_FILE | WRITE_FILE | TRUNCATE | IOCTL_DEV) & handled_fs,
+                )?;
+            }
+            if net_enforced {
+                for port in &profile.loopback_ports {
+                    ruleset.add_port(*port)?;
+                }
+            }
+            Ok(ruleset)
+        }
+
+        fn add_path(&self, path: &Path, access: u64) -> Result<(), SandboxError> {
+            let Ok(fd) = open_path(path) else {
+                return Ok(()); // a path that does not exist grants nothing
+            };
+            let is_dir = std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
+            // File rules may hold file rights only.
+            let access = if is_dir {
+                access
+            } else {
+                access & (EXECUTE | READ_FILE | WRITE_FILE | TRUNCATE | IOCTL_DEV)
+            };
+            let attr = PathBeneathAttr {
+                allowed_access: access,
+                parent_fd: fd.as_raw_fd(),
+            };
+            // SAFETY: `attr` is a valid path-beneath rule and both descriptors are open.
+            let r = unsafe {
+                libc::syscall(
+                    libc::SYS_landlock_add_rule,
+                    self.fd.as_raw_fd(),
+                    RULE_PATH_BENEATH,
+                    &attr as *const PathBeneathAttr,
+                    0u32,
+                )
+            };
+            if r < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            Ok(())
+        }
+
+        fn add_port(&self, port: u16) -> Result<(), SandboxError> {
+            let attr = NetPortAttr {
+                allowed_access: NET_CONNECT_TCP,
+                port: u64::from(port),
+            };
+            // SAFETY: `attr` is a valid net-port rule and the ruleset descriptor is open.
+            let r = unsafe {
+                libc::syscall(
+                    libc::SYS_landlock_add_rule,
+                    self.fd.as_raw_fd(),
+                    RULE_NET_PORT,
+                    &attr as *const NetPortAttr,
+                    0u32,
+                )
+            };
+            if r < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            Ok(())
+        }
+
+        /// What this ruleset enforces.
+        pub fn enforcement(&self) -> Enforcement {
+            self.enforcement
+        }
+
+        /// Restricts the calling thread (and everything it later executes). Only `prctl` and
+        /// `landlock_restrict_self`: async-signal-safe, so it may run between `fork` and `exec`.
+        pub fn restrict_self(&self) -> io::Result<()> {
+            // SAFETY: plain system calls with integer arguments.
+            unsafe {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::syscall(libc::SYS_landlock_restrict_self, self.fd.as_raw_fd(), 0u32) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// A command that applies the ruleset between `fork` and `exec` of `argv`: the ruleset is built here, in the
+    /// caller, and the child makes only the async-signal-safe calls of [`Ruleset::restrict_self`]. The worker uses the
+    /// helper instead; this serves the canary and tests that run without the `kordlet` binary.
+    pub fn command_in_process(profile: &SandboxProfile, argv: &[std::ffi::OsString]) -> Result<Command, SandboxError> {
+        use std::os::unix::process::CommandExt;
+        let ruleset = Ruleset::build(profile)?;
+        let (program, args) = argv
+            .split_first()
+            .ok_or_else(|| SandboxError::Profile("empty command".into()))?;
+        let mut command = Command::new(program);
+        command.args(args);
+        // SAFETY: the hook makes only the prctl and landlock_restrict_self calls, which are async-signal-safe.
+        unsafe {
+            command.pre_exec(move || ruleset.restrict_self());
+        }
+        Ok(command)
+    }
+
+    /// Whether Landlock can be applied here.
+    pub fn supported() -> bool {
+        abi().is_some()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+        use std::process::Command;
+
+        /// Runs a shell script under the ruleset, applied between fork and exec as the helper would apply it before
+        /// its own exec. Returns `None` on a kernel without Landlock, after checking that it reports `unsupported`.
+        fn sh(profile: &SandboxProfile, script: &str) -> Option<std::process::Output> {
+            match command_in_process(profile, &["/bin/sh".into(), "-c".into(), script.into()]) {
+                Ok(mut c) => Some(c.output().unwrap()),
+                Err(e) => {
+                    assert!(e.is_unsupported(), "{e}");
+                    assert!(!supported());
+                    None
+                }
+            }
+        }
+
+        #[test]
+        fn read_roots_skip_denied_paths_and_their_ancestors() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = real(dir.path());
+            fs::create_dir(root.join("secret")).unwrap();
+            fs::create_dir(root.join("open")).unwrap();
+            let roots = read_roots(&[root.join("secret")]);
+            assert!(roots.contains(&root.join("open")));
+            assert!(!roots.iter().any(|r| r == &root.join("secret") || root.starts_with(r)));
+        }
+
+        #[test]
+        fn read_only_refuses_a_workspace_write() {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("ws");
+            fs::create_dir(&ws).unwrap();
+            let target = ws.join("f");
+            let Some(out) = sh(
+                &SandboxProfile::read_only(&ws),
+                &format!("echo x > '{}'", target.display()),
+            ) else {
+                return;
+            };
+            assert!(!out.status.success());
+            assert!(!target.exists());
+        }
+
+        #[test]
+        fn workspace_write_allows_the_workspace_only_and_hides_a_planted_credential() {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("ws");
+            let secret = dir.path().join("secret");
+            fs::create_dir(&ws).unwrap();
+            fs::create_dir(&secret).unwrap();
+            fs::write(secret.join("credentials"), "planted-canary-value").unwrap();
+            let profile = SandboxProfile::workspace_write(&ws, vec![]).deny(&secret);
+            let Some(inside) = sh(&profile, &format!("echo x > '{}'", ws.join("f").display())) else {
+                return;
+            };
+            assert!(inside.status.success(), "{inside:?}");
+            let outside = dir.path().join("outside");
+            let out = sh(&profile, &format!("echo x > '{}'", outside.display())).unwrap();
+            assert!(!out.status.success());
+            assert!(!outside.exists());
+            let read = sh(&profile, &format!("cat '{}'", secret.join("credentials").display())).unwrap();
+            assert!(!read.status.success());
+            assert!(!String::from_utf8_lossy(&read.stdout).contains("planted-canary-value"));
+            assert!(sh(&profile, "true").unwrap().status.success());
+        }
+
+        #[test]
+        fn loopback_only_refuses_a_tcp_connection_when_the_kernel_filters_ports() {
+            if abi().is_none_or(|v| v < 4) {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let profile = SandboxProfile::workspace_write(dir.path(), vec![]);
+            let out = sh(&profile, "exec bash -c 'exec 3<>/dev/tcp/192.0.2.1/443'").unwrap();
+            assert!(!out.status.success());
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("Permission denied"),
+                "{out:?}"
+            );
+        }
+
+        #[test]
+        fn bypass_changes_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("f");
+            // Bypass never builds a ruleset; the helper runs the command directly.
+            let out = Command::new("/bin/sh")
+                .args(["-c", &format!("echo x > '{}'", target.display())])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            assert!(target.exists());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_thread_count_is_read_from_proc_status() {
+        assert_eq!(threads_in_status("Name:\tkordlet\nThreads:\t1\nSigQ:\t0/1\n"), Some(1));
+        assert_eq!(threads_in_status("Threads:  12\n"), Some(12));
+        assert_eq!(threads_in_status("Name: x\n"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_multi_threaded_process_may_not_restrict_itself() {
+        // The test harness runs this test on a worker thread, so the process has at least two.
+        let other = std::thread::spawn(|| std::thread::park_timeout(std::time::Duration::from_millis(200)));
+        assert!(matches!(ensure_single_threaded(), Err(SandboxError::NotSingleThreaded(n)) if n >= 2));
+        let _ = other.join();
+    }
+}
