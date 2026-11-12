@@ -708,7 +708,17 @@ mod tests {
         let stale = std::os::unix::net::UnixListener::bind(path).unwrap();
         drop(stale);
         assert!(path.exists());
-        let again = bind(&ep).unwrap();
+        // While tests run in parallel, a process forked by another test can hold a copy of the closed listener for a
+        // moment, so the liveness probe may briefly see it as live; the stale socket is replaced once that copy closes.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let again = loop {
+            match bind(&ep) {
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                other => break other.unwrap(),
+            }
+        };
         drop(again);
         std::fs::write(path, "not a socket").unwrap();
         assert_eq!(bind(&ep).err().map(|e| e.kind()), Some(io::ErrorKind::AlreadyExists));
