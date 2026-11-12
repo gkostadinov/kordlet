@@ -80,6 +80,12 @@ pub fn after_completion(job: &Value) -> bool {
 /// v1 `_eligible` for one worker, against every worker the view holds and the running steps.
 ///
 /// `Eligible` exactly when v1's list contains the worker.
+///
+/// Where v1 raises (project not enrolled, invalid CI lineage, unknown card), this per-worker seam answers
+/// `Ineligible` with v1's text, so a claim returns no job instead of v1's error response. That is a deliberate,
+/// fail-closed difference; [`eligible_workers`] and [`eligible_among`] keep v1's error as [`Raised`] for a caller
+/// that must surface it. Each call rebuilds the candidate pool from the view; a scan over many workers should call
+/// [`eligible_workers`] once per step instead.
 pub fn eligible(view: &dyn View, step: &Step, worker: &Worker, config: &Config, now: TsUs) -> Eligibility {
     let Some(run) = view.run(step.run_id()) else {
         return Eligibility::Ineligible {

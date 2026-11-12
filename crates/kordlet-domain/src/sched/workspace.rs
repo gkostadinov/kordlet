@@ -118,7 +118,7 @@ fn build(view: &dyn View, config: &Config, step: &Step, run: &Run, deps: &dyn Wo
         "implement" => {
             let mut seen: Vec<String> = Vec::new();
             for dep in field(&job, "depends_on").as_array().into_iter().flatten() {
-                visit(&all_jobs, dep, &mut seen, &mut bundles);
+                visit(&all_jobs, dep, &mut seen, &mut bundles)?;
             }
             let repair = field(&job, "repair_bundle");
             if truthy(repair) {
@@ -286,22 +286,32 @@ fn ws_bundles(ws: &mut Map<String, Value>) -> &mut Vec<Value> {
 }
 
 /// The post-order walk of `_workspace`'s `visit` (`controller.py:612-622`): every dependency's own dependencies
-/// first, then its bundle. An id that is not a step of the run is skipped (v1 raises `KeyError` and the claim fails).
-fn visit(all: &[Value], id: &Value, seen: &mut Vec<String>, bundles: &mut Vec<Value>) {
+/// first, then its bundle. An id that is not a step of the run refuses the step: v1 raises `KeyError` and the claim
+/// fails, so the step is never checked out on a base that lacks that dependency's bundle.
+fn visit(all: &[Value], id: &Value, seen: &mut Vec<String>, bundles: &mut Vec<Value>) -> Result<(), String> {
     let key = id.to_string();
     if seen.contains(&key) {
-        return;
+        return Ok(());
     }
     seen.push(key);
     let Some(prior) = all.iter().find(|j| field(j, "id") == id) else {
-        return;
+        return Err(format!("Step dependency {} is not a step of this run", bounded_id(id)));
     };
     for dep in field(prior, "depends_on").as_array().into_iter().flatten() {
-        visit(all, dep, seen, bundles);
+        visit(all, dep, seen, bundles)?;
     }
     let bundle = git_of(prior, "bundle");
     if truthy(bundle) {
         bundles.push(bundle.clone());
+    }
+    Ok(())
+}
+
+/// A dependency id for an error text: the id itself when it is an identifier, otherwise a fixed placeholder.
+fn bounded_id(id: &Value) -> String {
+    match id.as_str() {
+        Some(text) if crate::sched::eligible::is_identifier(text) => text.to_string(),
+        _ => "(invalid id)".to_string(),
     }
 }
 
@@ -585,6 +595,17 @@ mod tests {
                 bundle("merge"),
                 bundle("checkpoint")
             ])
+        );
+    }
+
+    #[test]
+    fn a_dangling_transitive_dependency_refuses_the_step() {
+        let mut j = job("job-3", "implement", Some("codex"));
+        j["depends_on"] = json!(["job-2"]);
+        let s = json!({"runs": [run()], "jobs": [done("job-2", "implement", &["job-gone"], Some("b2")), j]});
+        assert_eq!(
+            decide(&s, &fixture::config(json!({"demo": {}})), "job-3", &WithoutDelegation),
+            WorkspaceDecision::Refused("Step dependency job-gone is not a step of this run".into())
         );
     }
 

@@ -4,7 +4,7 @@
 //! The claim asks the router outside any lock. In v2 that is the two-phase claim of P1-02: `decide` stores a routing
 //! ticket on the step, emits `Outbound::RouteChoice` with a serialized [`RouteRequest`], and answers
 //! `Reply::ClaimPending`; the shell (P1-20) performs the HTTP call, turns the response into a route with
-//! [`RouteRequest::answer`] and submits it back. Everything here is pure: the request body, the validation of the
+//! [`RouteRequest::answer`] (typed as [`RouteAnswer`]) and submits it back. Everything here is pure: the request body, the validation of the
 //! response, the confidence arithmetic and every fallback. The endpoint, the credential file and the transport
 //! (one retry on 429, 503 and 529, body limits, no redirects) are the shell's.
 //!
@@ -536,9 +536,16 @@ impl RouteRequest {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
 
-    /// The request from `Outbound::RouteChoice`.
+    /// The request from `Outbound::RouteChoice`, or `None` for one [`RouteRequest::build`] never produces: no
+    /// routes, more than [`MAX_ROUTES`] routes to ask about, a body to send for fewer than two routes, or neither or
+    /// both of `payload` and `decided`.
     pub fn from_json(value: &Value) -> Option<RouteRequest> {
-        serde_json::from_value(value.clone()).ok()
+        let request: RouteRequest = serde_json::from_value(value.clone()).ok()?;
+        let asks = request.payload.is_some();
+        let well_formed = !request.routes.is_empty()
+            && asks != request.decided.is_some()
+            && (!asks || (2..=MAX_ROUTES).contains(&request.routes.len()));
+        well_formed.then_some(request)
     }
 
     fn trace(&self) -> Map<String, Value> {
@@ -558,10 +565,11 @@ impl RouteRequest {
     }
 
     fn fallback(&self, trace: &Map<String, Value>, reason: &str, confidence: f64, usage: Map<String, Value>) -> Value {
-        let first = &self.routes[0];
+        // `from_json` and `build` never yield a request without routes; a hand-built one answers no worker.
+        let first = self.routes.first();
         let mut route = Map::new();
-        route.insert("worker_id".to_string(), json!(first.worker_id));
-        route.insert("harness".to_string(), json!(first.harness));
+        route.insert("worker_id".to_string(), json!(first.map(|o| o.worker_id.as_str())));
+        route.insert("harness".to_string(), json!(first.map(|o| o.harness.as_str())));
         route.insert("source".to_string(), json!("deterministic"));
         route.insert("confidence".to_string(), json!(confidence));
         route.insert("usage".to_string(), Value::Object(usage));
@@ -595,7 +603,15 @@ impl RouteRequest {
         }
     }
 
+    /// [`RouteRequest::answer`] as the typed [`RouteAnswer`]; `None` only for a hand-built request without routes.
+    pub fn route_answer(&self, response: Option<&Value>) -> Option<RouteAnswer> {
+        RouteAnswer::from_json(&self.answer(response))
+    }
+
     fn interpret(&self, response: Option<&Value>, trace: &mut Map<String, Value>) -> Result<Value, ()> {
+        if self.routes.len() < 2 {
+            return Err(());
+        }
         let result = response.and_then(Value::as_object).ok_or(())?;
         let model = result
             .get("model")
@@ -697,6 +713,43 @@ impl RouteRequest {
         route.insert("reason".to_string(), json!(format!("typed_choice:{model}")));
         route.extend(trace.clone());
         Ok(Value::Object(route))
+    }
+}
+
+/// The typed choice answer (`swarmhub/routing.py:177-231`) the shell submits back in `Cmd::RouteAnswered`. Its JSON
+/// is exactly v1's route dict: the named fields, plus every trace key (`requested_model`, `returned_model`,
+/// `backend`, `distribution`, `confidence_metric`, `raw_confidence`, `max_probability`, `checkpoint`, `truncated`,
+/// `candidates`) at the top level.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteAnswer {
+    /// The chosen worker; the claim checks it is still one of the step's eligible workers.
+    pub worker_id: String,
+    pub harness: String,
+    /// `deterministic`, or the router backend that chose.
+    pub source: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    #[serde(default)]
+    pub usage: Map<String, Value>,
+    /// Measured by the shell around the whole choice ([`with_latency`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<f64>,
+    /// The router trace keys.
+    #[serde(flatten)]
+    pub trace: Map<String, Value>,
+}
+
+impl RouteAnswer {
+    /// The answer as the JSON `Cmd::RouteAnswered` carries.
+    pub fn to_json(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+
+    /// The answer from `Cmd::RouteAnswered`, or `None` when it is not a route dict naming a worker and a harness.
+    pub fn from_json(value: &Value) -> Option<RouteAnswer> {
+        let answer: RouteAnswer = serde_json::from_value(value.clone()).ok()?;
+        (!answer.worker_id.is_empty() && !answer.harness.is_empty()).then_some(answer)
     }
 }
 
@@ -1053,6 +1106,37 @@ mod tests {
     #[test]
     fn a_request_round_trips_through_the_outbound_json() {
         let request = RouteRequest::build(&task(), &workers(), &enabled()).unwrap();
-        assert_eq!(RouteRequest::from_json(&request.to_json()), Some(request));
+        assert_eq!(RouteRequest::from_json(&request.to_json()), Some(request.clone()));
+        // A request `build` never makes is refused rather than answered: no routes, or a body for a single route.
+        let mut empty = request.to_json();
+        empty["routes"] = json!([]);
+        assert_eq!(RouteRequest::from_json(&empty), None);
+        let mut single = request.to_json();
+        single["routes"] = json!([single["routes"][0].clone()]);
+        assert_eq!(RouteRequest::from_json(&single), None);
+        let mut both = request.to_json();
+        both["decided"] = json!("single_eligible_worker");
+        assert_eq!(RouteRequest::from_json(&both), None);
+        // A hand-built request without routes answers no worker instead of panicking.
+        let mut bare = request.clone();
+        bare.routes.clear();
+        assert!(bare.answer(None)["worker_id"].is_null());
+        assert_eq!(bare.route_answer(None), None);
+    }
+
+    #[test]
+    fn an_answer_round_trips_as_v1s_route_dict() {
+        let request = RouteRequest::build(&task(), &workers(), &enabled()).unwrap();
+        let route = with_latency(request.answer(None), 12.5);
+        let answer = RouteAnswer::from_json(&route).unwrap();
+        assert_eq!(answer.source, "deterministic");
+        assert_eq!(answer.latency_ms, Some(12.5));
+        assert_eq!(answer.trace["backend"], route["backend"]);
+        assert_eq!(answer.to_json(), route);
+        assert_eq!(
+            RouteAnswer::from_json(&json!({"worker_id": "", "harness": "codex"})),
+            None
+        );
+        assert_eq!(RouteAnswer::from_json(&json!({"harness": "codex"})), None);
     }
 }

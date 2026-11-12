@@ -295,6 +295,15 @@ pub fn rehome_unserved_after(view: &dyn View, config: &Config, now: TsUs, wait_s
         }
         let run = view.run(step.run_id()).map(|r| r.to_v1());
         if run.as_ref().is_some_and(|run| owner_chose(view, run, &job)) {
+            // Deliberate difference from v1 (ARCHITECTURE 4.3): an owner-pinned harness is never moved, so a pinned
+            // step keeps no unserved marker; one left from before the pin is cleared, as v1 clears a served one.
+            if !field(&job, "harness_unserved_since").is_null() {
+                let mut after = job.clone();
+                if let Value::Object(map) = &mut after {
+                    map.remove("harness_unserved_since");
+                }
+                events.extend(changed(&step, after, None).map(|c| c.events).unwrap_or_default());
+            }
             continue;
         }
         let project = run.as_ref().map(|r| field(r, "project").clone()).unwrap_or(Value::Null);
@@ -650,6 +659,15 @@ mod tests {
             assert!(tick(&mut view, &config, at).is_empty());
         }
         assert_eq!(view.step("job-1").unwrap().to_v1()["harness"], json!("claude"));
+        // A marker left from before the pin is cleared rather than kept forever.
+        let mut marked = job("job-1", "implement", Some("claude"));
+        marked["harness_unserved_since"] = json!(NOW as f64);
+        s["jobs"] = json!([marked]);
+        let mut view = fixture::view(&s);
+        assert_eq!(tick(&mut view, &config, NOW + 7200).len(), 1);
+        let doc = view.step("job-1").unwrap().to_v1();
+        assert!(doc.get("harness_unserved_since").is_none());
+        assert_eq!(doc["harness"], json!("claude"));
     }
 
     #[test]
