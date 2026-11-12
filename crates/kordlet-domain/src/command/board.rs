@@ -1,11 +1,16 @@
-//! Command family `board`. Not built yet.
+//! Command family `board`: the board's own clock duty. Card commands are the `card` family; the board listing is a
+//! read the facade renders from the view.
+
+use kordlet_types::IndexSpec;
 
 use crate::engine::{Ctx, Decision, Rejection};
-use kordlet_types::IndexSpec;
 
 /// Commands of the `board` family.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Cmd;
+pub enum Cmd {
+    /// One pass of v1's board tick (`swarmhub/board.py:779-806`). `System::Tick` runs the same pass.
+    Tick,
+}
 
 /// Replies of the `board` family.
 #[derive(Debug, Clone, PartialEq)]
@@ -13,8 +18,9 @@ pub enum Reply {}
 
 /// Registration point: decides one command of this family.
 pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection> {
-    let _ = (ctx, cmd);
-    Err(Rejection::BadRequest("not built".to_string()))
+    match cmd {
+        Cmd::Tick => Ok(crate::board::tick::tick(ctx)),
+    }
 }
 
 /// Registration point: the indexes this family declares.

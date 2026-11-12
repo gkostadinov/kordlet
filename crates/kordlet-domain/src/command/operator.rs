@@ -1,11 +1,37 @@
-//! Command family `operator`. Not built yet.
+//! Command family `operator`: owner actions on runs and controller settings (routes at `server.py:340-351, 690-745`).
+
+use kordlet_types::IndexSpec;
+use serde_json::{Map, Value};
 
 use crate::engine::{Ctx, Decision, Rejection};
-use kordlet_types::IndexSpec;
 
-/// Commands of the `operator` family.
+/// Commands of the `operator` family. Every one is owner only, as in v1.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Cmd;
+pub enum Cmd {
+    /// `POST /api/v1/runs/<id>/cancel`.
+    Cancel { run_id: String },
+    /// `POST /api/v1/runs/<id>/retry`.
+    Retry { run_id: String, body: Map<String, Value> },
+    /// `POST /api/v1/runs/<id>/repair`.
+    Repair { run_id: String, body: Map<String, Value> },
+    /// `POST /api/v1/control` (pause and resume).
+    Control { body: Map<String, Value> },
+    /// `POST /api/v1/runs/<id>/update-destination`.
+    UpdateDestination { run_id: String, body: Map<String, Value> },
+    /// `POST /api/v1/runs/<id>/reconcile-publication`.
+    ReconcilePublication { run_id: String, body: Map<String, Value> },
+    /// `POST /api/v1/runs/<id>/approvals/<approval_id>`.
+    DecideApproval {
+        run_id: String,
+        approval_id: String,
+        body: Map<String, Value>,
+        actor: String,
+    },
+    /// `POST /api/v1/execution/defaults`.
+    SetExecutionDefaults { body: Map<String, Value> },
+    /// `POST /api/v1/nodes/<id>/permissions`.
+    SetNodeProfile { node_id: String, body: Map<String, Value> },
+}
 
 /// Replies of the `operator` family.
 #[derive(Debug, Clone, PartialEq)]
@@ -13,8 +39,26 @@ pub enum Reply {}
 
 /// Registration point: decides one command of this family.
 pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection> {
-    let _ = (ctx, cmd);
-    Err(Rejection::BadRequest("not built".to_string()))
+    match cmd {
+        Cmd::Cancel { run_id } => {
+            // v1 reads the run before anything else and answers 404 for an unknown one (`controller.py:2544-2546`).
+            let run = ctx.view.run(&run_id).ok_or(Rejection::NotFound)?;
+            crate::operator::cancel(ctx, &run)
+        }
+        Cmd::Retry { run_id, body } => crate::operator::retry(ctx, &run_id, &body),
+        Cmd::Repair { run_id, body } => crate::operator::repair(ctx, &run_id, &body),
+        Cmd::Control { body } => crate::operator::control(ctx, &body),
+        Cmd::UpdateDestination { run_id, body } => crate::destination::start_update(ctx, &run_id, &body),
+        Cmd::ReconcilePublication { run_id, body } => crate::publication::reconcile::reconcile(ctx, &run_id, &body),
+        Cmd::DecideApproval {
+            run_id,
+            approval_id,
+            body,
+            actor,
+        } => crate::environments::decide(ctx, &run_id, &approval_id, &body, &actor),
+        Cmd::SetExecutionDefaults { body } => crate::exec_settings::set_defaults(ctx, &body),
+        Cmd::SetNodeProfile { node_id, body } => crate::exec_settings::set_node_profile(ctx, &node_id, &body),
+    }
 }
 
 /// Registration point: the indexes this family declares.

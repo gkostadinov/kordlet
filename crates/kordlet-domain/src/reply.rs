@@ -5,10 +5,18 @@ use crate::command;
 /// What a command answers with. One variant per family, each defined in the family's file.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
+    /// Nothing to say.
     Empty,
+    /// v1's JSON response body, exactly as v1 answers.
     V1(serde_json::Value),
-    Claim { job: serde_json::Value },
-    ClaimPending { ticket: String },
+    /// A claim: the v1 claim response's job (lease token in plaintext, once), or `None` for `{"job": null}`.
+    Claim {
+        job: Option<serde_json::Value>,
+    },
+    /// A claim waiting for the external router; the facade submits the claim again with this ticket.
+    ClaimPending {
+        ticket: String,
+    },
     Worker(command::worker::Reply),
     Run(command::run::Reply),
     Card(command::card::Reply),

@@ -1,14 +1,26 @@
-//! The read-only view of state that deciders see.
+//! The read-only view of state that deciders see, the scratch overlay that composes deciders, an in-memory view
+//! for tests and tools, and the event builders every decider uses.
+//!
+//! Composition: v1's controller mutates rows in place and a later step of the same command reads what an earlier
+//! step wrote (`_recover` expires a lease and then retries the job in one pass). A pure decider gets the same
+//! behaviour by running the later step on an [`Overlay`]: the base view with the earlier step's events folded in by
+//! [`crate::engine::apply`], the one fold. `engine::on_top` and `Decision::then` wrap that.
 
-use kordlet_types::{EntityDoc, EntityKind, IdemReceipt, IndexArg, LeaseState, TsUs};
+use std::collections::BTreeMap;
 
-use crate::entities::card::Card;
-use crate::entities::message::Message;
-use crate::entities::node::Node;
-use crate::entities::project::Project;
-use crate::entities::run::Run;
-use crate::entities::step::Step;
-use crate::entities::worker::Worker;
+use kordlet_types::events::fields::FieldsSet;
+use kordlet_types::events::v1::V1Event;
+use kordlet_types::{EntityDoc, EntityKind, Event, IdemReceipt, IndexArg, IndexSpec, LeaseState, NewEvent, TsUs};
+use serde_json::{Map, Value};
+
+use crate::entities::card::{self, Card};
+use crate::entities::message::{self, Message};
+use crate::entities::node::{self, Node};
+use crate::entities::project::{self, Project};
+use crate::entities::run::{self, Run, V1Entity, is_terminal_text};
+use crate::entities::settings;
+use crate::entities::step::{self, Step};
+use crate::entities::worker::{self, Worker};
 
 /// Owned values; implementations cache per transaction.
 pub trait View {
@@ -20,14 +32,16 @@ pub trait View {
     fn workers(&self) -> Vec<Worker>;
     fn node(&self, id: &str) -> Option<Node>;
     fn project(&self, id: &str) -> Option<Project>;
+    /// The `data` of a v1 setting.
     fn setting(&self, key: &str) -> Option<serde_json::Value>;
     /// Insertion order, as v1's table order.
     fn queued_steps(&self) -> Vec<Step>;
     fn running_steps(&self) -> Vec<Step>;
+    /// Runs whose status is not in v1's `TERMINAL`; a status this binary does not know counts as not terminal.
     fn nonterminal_runs(&self) -> Vec<Run>;
     fn messages_of_run(&self, run_id: &str) -> Vec<Message>;
     fn idem(&self, scope: &str, key: &str) -> Option<IdemReceipt>;
-    /// Any other entity kind.
+    /// Any entity kind, as its stored document. Implementations answer the kinds with typed methods too.
     fn entity(&self, kind: EntityKind, id: &str) -> Option<serde_json::Value>;
     /// Any index a family declares; no family adds a `View` method.
     fn query(&self, index: &str, args: &[IndexArg]) -> Vec<EntityDoc>;
@@ -37,4 +51,589 @@ pub trait View {
     fn worker_seen(&self, worker_id: &str) -> Option<TsUs>;
     /// Not journaled: throttle stamps and poll counters.
     fn volatile(&self, kind: EntityKind, id: &str, key: &str) -> Option<serde_json::Value>;
+}
+
+/// The stream an entity's events go to: `<kind>:<id>`.
+pub fn stream_of(kind: &EntityKind, id: &str) -> String {
+    format!("{}:{id}", kind.as_str())
+}
+
+/// The stream of a v1 event: its run, or `system` when it has none.
+pub fn v1_stream(run_id: Option<&str>) -> String {
+    match run_id {
+        Some(id) => stream_of(&run::KIND, id),
+        None => "system".to_string(),
+    }
+}
+
+/// A field change. The actor is left empty: `decide` fills it with the submitter.
+pub fn fields_set(kind: EntityKind, id: &str, set: Map<String, Value>, unset: Vec<String>) -> NewEvent {
+    NewEvent {
+        stream: stream_of(&kind, id),
+        event: Event::Fields(FieldsSet {
+            kind,
+            id: id.to_string(),
+            set,
+            unset,
+        }),
+        actor: String::new(),
+        cause: None,
+        corr: None,
+    }
+}
+
+/// A v1-visible event, as `store.event(kind, data, run_id)` writes it; `None` for a kind v1 does not have.
+pub fn v1_event(kind: &str, data: Map<String, Value>, run_id: Option<&str>) -> Option<NewEvent> {
+    let event = V1Event::from_v1(kind, run_id, data)?;
+    Some(NewEvent {
+        stream: v1_stream(run_id),
+        event: Event::V1(event),
+        actor: String::new(),
+        cause: None,
+        corr: None,
+    })
+}
+
+/// The field change that turns `before` into `after`, as v1's `store.put(table, row)` after mutating the dict:
+/// changed and new keys are set, removed keys are unset. `None` when nothing changed or `after` has no id.
+pub fn put<T: V1Entity>(before: Option<&T>, after: &T) -> Option<NewEvent> {
+    let id = after.doc_id()?;
+    let new = after.to_v1();
+    let old = before.map(V1Entity::to_v1).unwrap_or(Value::Object(Map::new()));
+    let (Value::Object(new), Value::Object(old)) = (new, old) else {
+        return None;
+    };
+    let set: Map<String, Value> = new
+        .iter()
+        .filter(|(key, value)| old.get(*key) != Some(*value))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let unset: Vec<String> = old.keys().filter(|key| !new.contains_key(*key)).cloned().collect();
+    if set.is_empty() && unset.is_empty() {
+        return None;
+    }
+    Some(fields_set(T::KIND, &id, set, unset))
+}
+
+fn typed<T: V1Entity>(doc: &EntityDoc) -> Option<T> {
+    T::from_v1(&doc.doc).ok()
+}
+
+fn text<'v>(doc: &'v Value, key: &str) -> Option<&'v str> {
+    doc.get(key).and_then(Value::as_str)
+}
+
+fn key_of(kind: &EntityKind, id: &str) -> (String, String) {
+    (kind.as_str().to_string(), id.to_string())
+}
+
+/// Reads a document of any kind from a view, through the typed method where the kind has one.
+pub fn doc_from_view(view: &dyn View, kind: &EntityKind, id: &str) -> Option<EntityDoc> {
+    let value = if *kind == run::KIND {
+        view.run(id).map(|e| e.to_v1())
+    } else if *kind == step::KIND {
+        view.step(id).map(|e| e.to_v1())
+    } else if *kind == card::KIND {
+        view.card(id).map(|e| e.to_v1())
+    } else if *kind == worker::KIND {
+        view.worker(id).map(|e| e.to_v1())
+    } else if *kind == node::KIND {
+        view.node(id).map(|e| e.to_v1())
+    } else if *kind == project::KIND {
+        view.project(id).map(|e| e.to_v1())
+    } else if *kind == settings::KIND {
+        view.setting(id).map(|data| settings::Setting::new(id, data).to_v1())
+    } else {
+        None
+    };
+    let value = value.or_else(|| view.entity(kind.clone(), id))?;
+    let status = text(&value, "status").map(str::to_string);
+    Some(EntityDoc {
+        kind: kind.clone(),
+        id: id.to_string(),
+        rev: 0,
+        status,
+        doc: value,
+    })
+}
+
+/// The indexes `engine::indexes` declares, by name.
+fn spec_named(name: &str) -> Option<IndexSpec> {
+    crate::engine::indexes().into_iter().find(|s| s.name == name)
+}
+
+/// A view with a decision's events folded in, over a base view that stays untouched.
+pub struct Overlay<'a> {
+    base: &'a dyn View,
+    docs: Vec<EntityDoc>,
+    at: BTreeMap<(String, String), usize>,
+}
+
+impl<'a> Overlay<'a> {
+    /// An overlay with nothing folded in yet.
+    pub fn new(base: &'a dyn View) -> Overlay<'a> {
+        Overlay {
+            base,
+            docs: Vec::new(),
+            at: BTreeMap::new(),
+        }
+    }
+
+    /// Folds events in, in order. An event whose stream or field change names no entity changes nothing.
+    pub fn apply_events(&mut self, events: &[NewEvent]) {
+        for event in events {
+            let Some((kind, id)) = crate::engine::subject(&event.stream, &event.event) else {
+                continue;
+            };
+            let mut doc = self.doc(&kind, &id).unwrap_or_else(|| EntityDoc {
+                kind: kind.clone(),
+                id: id.clone(),
+                rev: 0,
+                status: None,
+                doc: Value::Object(Map::new()),
+            });
+            crate::engine::apply(&mut doc, &event.event);
+            doc.rev += 1;
+            match self.at.get(&key_of(&kind, &id)) {
+                Some(&i) => self.docs[i] = doc,
+                None => {
+                    self.at.insert(key_of(&kind, &id), self.docs.len());
+                    self.docs.push(doc);
+                }
+            }
+        }
+    }
+
+    /// The documents events changed or created, in the order they were first touched.
+    pub fn touched(&self) -> &[EntityDoc] {
+        &self.docs
+    }
+
+    /// The document as it is after the folded events.
+    pub fn doc(&self, kind: &EntityKind, id: &str) -> Option<EntityDoc> {
+        match self.at.get(&key_of(kind, id)) {
+            Some(&i) => Some(self.docs[i].clone()),
+            None => doc_from_view(self.base, kind, id),
+        }
+    }
+
+    fn changed(&self, kind: &EntityKind, id: &str) -> Option<&EntityDoc> {
+        self.at.get(&key_of(kind, id)).map(|&i| &self.docs[i])
+    }
+
+    fn one<T: V1Entity>(&self, id: &str, base: impl FnOnce() -> Option<T>) -> Option<T> {
+        match self.changed(&T::KIND, id) {
+            Some(doc) => typed(doc),
+            None => base(),
+        }
+    }
+
+    /// A base list with changed members replaced (or dropped when they no longer match) and new matches appended.
+    fn list<T: V1Entity>(&self, base: Vec<T>, keep: impl Fn(&Value) -> bool) -> Vec<T> {
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        for item in base {
+            let id = item.doc_id().unwrap_or_default();
+            match self.changed(&T::KIND, &id) {
+                Some(doc) => {
+                    if keep(&doc.doc)
+                        && let Some(entity) = typed(doc)
+                    {
+                        out.push(entity);
+                    }
+                }
+                None => out.push(item),
+            }
+            seen.push(id);
+        }
+        for doc in self.docs.iter().filter(|d| d.kind == T::KIND && !seen.contains(&d.id)) {
+            if keep(&doc.doc)
+                && let Some(entity) = typed(doc)
+            {
+                out.push(entity);
+            }
+        }
+        out
+    }
+}
+
+impl View for Overlay<'_> {
+    fn run(&self, id: &str) -> Option<Run> {
+        self.one(id, || self.base.run(id))
+    }
+    fn step(&self, id: &str) -> Option<Step> {
+        self.one(id, || self.base.step(id))
+    }
+    fn steps_of_run(&self, run_id: &str) -> Vec<Step> {
+        self.list(self.base.steps_of_run(run_id), |d| text(d, "run_id") == Some(run_id))
+    }
+    fn card(&self, id: &str) -> Option<Card> {
+        self.one(id, || self.base.card(id))
+    }
+    fn worker(&self, id: &str) -> Option<Worker> {
+        self.one(id, || self.base.worker(id))
+    }
+    fn workers(&self) -> Vec<Worker> {
+        self.list(self.base.workers(), |_| true)
+    }
+    fn node(&self, id: &str) -> Option<Node> {
+        self.one(id, || self.base.node(id))
+    }
+    fn project(&self, id: &str) -> Option<Project> {
+        self.one(id, || self.base.project(id))
+    }
+    fn setting(&self, key: &str) -> Option<Value> {
+        match self.changed(&settings::KIND, key) {
+            Some(doc) => Some(doc.doc.get("data").cloned().unwrap_or(Value::Null)),
+            None => self.base.setting(key),
+        }
+    }
+    fn queued_steps(&self) -> Vec<Step> {
+        self.list(self.base.queued_steps(), |d| text(d, "status") == Some("queued"))
+    }
+    fn running_steps(&self) -> Vec<Step> {
+        self.list(self.base.running_steps(), |d| text(d, "status") == Some("running"))
+    }
+    fn nonterminal_runs(&self) -> Vec<Run> {
+        self.list(self.base.nonterminal_runs(), |d| !is_terminal_text(text(d, "status")))
+    }
+    fn messages_of_run(&self, run_id: &str) -> Vec<Message> {
+        self.list(self.base.messages_of_run(run_id), |d| text(d, "run_id") == Some(run_id))
+    }
+    fn idem(&self, scope: &str, key: &str) -> Option<IdemReceipt> {
+        self.base.idem(scope, key)
+    }
+    fn entity(&self, kind: EntityKind, id: &str) -> Option<Value> {
+        match self.changed(&kind, id) {
+            Some(doc) => Some(doc.doc.clone()),
+            None => self.base.entity(kind, id),
+        }
+    }
+    fn query(&self, index: &str, args: &[IndexArg]) -> Vec<EntityDoc> {
+        let base = self.base.query(index, args);
+        let Some(spec) = spec_named(index) else {
+            return base;
+        };
+        let matches = |doc: &EntityDoc| spec.key(&doc.doc).as_deref() == Some(args);
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        for doc in base {
+            match self.changed(&doc.kind, &doc.id) {
+                Some(changed) if matches(changed) => out.push(changed.clone()),
+                Some(_) => {}
+                None => out.push(doc.clone()),
+            }
+            seen.push(doc.id);
+        }
+        for doc in self
+            .docs
+            .iter()
+            .filter(|d| d.kind == spec.kind && !seen.contains(&d.id))
+        {
+            if matches(doc) {
+                out.push(doc.clone());
+            }
+        }
+        out
+    }
+    fn lease(&self, step_id: &str) -> Option<LeaseState> {
+        self.base.lease(step_id)
+    }
+    fn worker_seen(&self, worker_id: &str) -> Option<TsUs> {
+        self.base.worker_seen(worker_id)
+    }
+    fn volatile(&self, kind: EntityKind, id: &str, key: &str) -> Option<Value> {
+        self.base.volatile(kind, id, key)
+    }
+}
+
+/// An in-memory view: documents in insertion order, the non-journaled tables, and the declared indexes. For tests,
+/// tools and anything else that needs a `View` without a journal.
+#[derive(Debug, Clone, Default)]
+pub struct MemView {
+    docs: Vec<EntityDoc>,
+    at: BTreeMap<(String, String), usize>,
+    extra_indexes: Vec<IndexSpec>,
+    pub leases: BTreeMap<String, LeaseState>,
+    pub seen: BTreeMap<String, TsUs>,
+    pub volatile: BTreeMap<(String, String, String), Value>,
+    pub idem: BTreeMap<(String, String), IdemReceipt>,
+}
+
+impl MemView {
+    /// An empty view.
+    pub fn new() -> MemView {
+        MemView::default()
+    }
+
+    /// Stores a document, keeping its first insertion position.
+    pub fn put_doc(&mut self, doc: EntityDoc) {
+        match self.at.get(&key_of(&doc.kind, &doc.id)) {
+            Some(&i) => self.docs[i] = doc,
+            None => {
+                self.at.insert(key_of(&doc.kind, &doc.id), self.docs.len());
+                self.docs.push(doc);
+            }
+        }
+    }
+
+    /// Stores a typed document under its own id; a document without an id is ignored.
+    pub fn put<T: V1Entity>(&mut self, entity: &T) {
+        if let Some(id) = entity.doc_id() {
+            let rev = self.get_doc(&T::KIND, &id).map_or(1, |d| d.rev + 1);
+            self.put_doc(entity.to_doc(&id, rev));
+        }
+    }
+
+    /// Stores a v1 setting.
+    pub fn put_setting(&mut self, key: &str, data: Value) {
+        let rev = self.get_doc(&settings::KIND, key).map_or(1, |d| d.rev + 1);
+        self.put_doc(settings::Setting::new(key, data).to_doc(key, rev));
+    }
+
+    /// Declares an index beyond `engine::indexes()`, as a family added later would.
+    pub fn add_index(&mut self, spec: IndexSpec) {
+        self.extra_indexes.push(spec);
+    }
+
+    /// Folds committed events into the documents, as the writer does.
+    pub fn apply_events(&mut self, events: &[NewEvent]) {
+        for event in events {
+            let Some((kind, id)) = crate::engine::subject(&event.stream, &event.event) else {
+                continue;
+            };
+            let mut doc = self.get_doc(&kind, &id).cloned().unwrap_or_else(|| EntityDoc {
+                kind: kind.clone(),
+                id: id.clone(),
+                rev: 0,
+                status: None,
+                doc: Value::Object(Map::new()),
+            });
+            crate::engine::apply(&mut doc, &event.event);
+            doc.rev += 1;
+            self.put_doc(doc);
+        }
+    }
+
+    /// A stored document.
+    pub fn get_doc(&self, kind: &EntityKind, id: &str) -> Option<&EntityDoc> {
+        self.at.get(&key_of(kind, id)).map(|&i| &self.docs[i])
+    }
+
+    /// Every document of a kind, in insertion order.
+    pub fn docs_of(&self, kind: &EntityKind) -> impl Iterator<Item = &EntityDoc> {
+        self.docs.iter().filter(move |d| d.kind == *kind)
+    }
+
+    fn all<T: V1Entity>(&self, keep: impl Fn(&Value) -> bool) -> Vec<T> {
+        self.docs_of(&T::KIND)
+            .filter(|d| keep(&d.doc))
+            .filter_map(typed)
+            .collect()
+    }
+
+    fn one<T: V1Entity>(&self, id: &str) -> Option<T> {
+        self.get_doc(&T::KIND, id).and_then(typed)
+    }
+}
+
+impl View for MemView {
+    fn run(&self, id: &str) -> Option<Run> {
+        self.one(id)
+    }
+    fn step(&self, id: &str) -> Option<Step> {
+        self.one(id)
+    }
+    fn steps_of_run(&self, run_id: &str) -> Vec<Step> {
+        self.all(|d| text(d, "run_id") == Some(run_id))
+    }
+    fn card(&self, id: &str) -> Option<Card> {
+        self.one(id)
+    }
+    fn worker(&self, id: &str) -> Option<Worker> {
+        self.one(id)
+    }
+    fn workers(&self) -> Vec<Worker> {
+        self.all(|_| true)
+    }
+    fn node(&self, id: &str) -> Option<Node> {
+        self.one(id)
+    }
+    fn project(&self, id: &str) -> Option<Project> {
+        self.one(id)
+    }
+    fn setting(&self, key: &str) -> Option<Value> {
+        self.get_doc(&settings::KIND, key)
+            .map(|d| d.doc.get("data").cloned().unwrap_or(Value::Null))
+    }
+    fn queued_steps(&self) -> Vec<Step> {
+        self.all(|d| text(d, "status") == Some("queued"))
+    }
+    fn running_steps(&self) -> Vec<Step> {
+        self.all(|d| text(d, "status") == Some("running"))
+    }
+    fn nonterminal_runs(&self) -> Vec<Run> {
+        self.all(|d| !is_terminal_text(text(d, "status")))
+    }
+    fn messages_of_run(&self, run_id: &str) -> Vec<Message> {
+        self.docs_of(&message::KIND)
+            .filter(|d| text(&d.doc, "run_id") == Some(run_id))
+            .filter_map(typed)
+            .collect()
+    }
+    fn idem(&self, scope: &str, key: &str) -> Option<IdemReceipt> {
+        self.idem.get(&(scope.to_string(), key.to_string())).cloned()
+    }
+    fn entity(&self, kind: EntityKind, id: &str) -> Option<Value> {
+        self.get_doc(&kind, id).map(|d| d.doc.clone())
+    }
+    fn query(&self, index: &str, args: &[IndexArg]) -> Vec<EntityDoc> {
+        let spec = crate::engine::indexes()
+            .into_iter()
+            .chain(self.extra_indexes.iter().cloned())
+            .find(|s| s.name == index);
+        let Some(spec) = spec else {
+            return Vec::new();
+        };
+        self.docs_of(&spec.kind)
+            .filter(|d| spec.key(&d.doc).as_deref() == Some(args))
+            .cloned()
+            .collect()
+    }
+    fn lease(&self, step_id: &str) -> Option<LeaseState> {
+        self.leases.get(step_id).cloned()
+    }
+    fn worker_seen(&self, worker_id: &str) -> Option<TsUs> {
+        self.seen.get(worker_id).copied()
+    }
+    fn volatile(&self, kind: EntityKind, id: &str, key: &str) -> Option<Value> {
+        self.volatile
+            .get(&(kind.as_str().to_string(), id.to_string(), key.to_string()))
+            .cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn obj(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().unwrap_or_default()
+    }
+
+    fn step(id: &str, run: &str, status: &str) -> Step {
+        Step::from_v1(&json!({"id": id, "run_id": run, "status": status, "stage": "implement"})).unwrap()
+    }
+
+    fn base() -> MemView {
+        let mut view = MemView::new();
+        view.put(&Run::from_v1(&json!({"id": "run-1", "status": "running", "project": "demo"})).unwrap());
+        view.put(&step("job-1", "run-1", "queued"));
+        view.put(&step("job-2", "run-1", "running"));
+        view.put(&step("job-3", "run-1", "queued"));
+        view.put_setting("paused", json!(false));
+        view
+    }
+
+    #[test]
+    fn mem_view_keeps_insertion_order_and_filters() {
+        let view = base();
+        let queued: Vec<_> = view.queued_steps().iter().map(|s| s.id().to_string()).collect();
+        assert_eq!(queued, ["job-1", "job-3"]);
+        assert_eq!(view.running_steps().len(), 1);
+        assert_eq!(view.steps_of_run("run-1").len(), 3);
+        assert_eq!(view.nonterminal_runs().len(), 1);
+        assert_eq!(view.setting("paused"), Some(json!(false)));
+        assert_eq!(view.query("step_status", &[IndexArg::from("queued")]).len(), 2);
+        assert!(view.query("no_such_index", &[]).is_empty());
+        assert_eq!(
+            view.entity(run::KIND, "run-1").and_then(|d| d.get("project").cloned()),
+            Some(json!("demo"))
+        );
+    }
+
+    #[test]
+    fn overlay_sees_folded_events_and_leaves_the_base_alone() {
+        let view = base();
+        let mut overlay = Overlay::new(&view);
+        overlay.apply_events(&[
+            fields_set(
+                step::KIND,
+                "job-1",
+                obj(json!({"status": "running", "worker_id": "worker-1"})),
+                vec![],
+            ),
+            fields_set(
+                step::KIND,
+                "job-4",
+                obj(json!({"id": "job-4", "run_id": "run-1", "status": "queued"})),
+                vec![],
+            ),
+            fields_set(run::KIND, "run-1", obj(json!({"status": "blocked"})), vec![]),
+            settings::put("paused", json!(true)),
+        ]);
+        let queued: Vec<_> = overlay.queued_steps().iter().map(|s| s.id().to_string()).collect();
+        assert_eq!(queued, ["job-3", "job-4"]);
+        let running: Vec<_> = overlay.running_steps().iter().map(|s| s.id().to_string()).collect();
+        assert_eq!(running, ["job-2", "job-1"]);
+        assert_eq!(
+            overlay
+                .step("job-1")
+                .and_then(|s| s.worker_id.get().cloned())
+                .as_deref(),
+            Some("worker-1")
+        );
+        assert_eq!(overlay.steps_of_run("run-1").len(), 4);
+        assert!(overlay.nonterminal_runs().is_empty());
+        assert_eq!(overlay.setting("paused"), Some(json!(true)));
+        let by_status = overlay.query("step_status", &[IndexArg::from("queued")]);
+        assert_eq!(
+            by_status.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["job-3", "job-4"]
+        );
+        assert_eq!(overlay.touched().len(), 4);
+        assert_eq!(
+            overlay.doc(&step::KIND, "job-1").map(|d| d.status),
+            Some(Some("running".to_string()))
+        );
+        // The base is unchanged.
+        assert_eq!(view.queued_steps().len(), 2);
+        assert_eq!(view.setting("paused"), Some(json!(false)));
+    }
+
+    #[test]
+    fn put_emits_the_difference_as_a_field_change() {
+        let before = step("job-1", "run-1", "queued");
+        let mut after = before.clone();
+        after.status.set(crate::entities::step::StepStatus::Running);
+        after.attempt.set(1);
+        after.run_id.remove();
+        let event = put(Some(&before), &after).expect("changed");
+        let Event::Fields(fields) = &event.event else {
+            panic!("a field change")
+        };
+        assert_eq!(fields.set, obj(json!({"status": "running", "attempt": 1})));
+        assert_eq!(fields.unset, ["run_id"]);
+        assert_eq!(event.stream, "step:job-1");
+        assert!(put(Some(&before), &before).is_none());
+        let created = put(None, &before).expect("created");
+        let mut view = MemView::new();
+        view.apply_events(&[created]);
+        assert_eq!(view.step("job-1"), Some(before));
+    }
+
+    #[test]
+    fn v1_events_go_to_their_run_stream() {
+        let event = v1_event("job.queued", obj(json!({"job_id": "job-1"})), Some("run-1")).expect("a v1 kind");
+        assert_eq!(event.stream, "run:run-1");
+        assert_eq!(
+            v1_event("controller.paused", Map::new(), None)
+                .map(|e| e.stream)
+                .as_deref(),
+            Some("system")
+        );
+        assert!(v1_event("no.such_kind", Map::new(), None).is_none());
+    }
 }
