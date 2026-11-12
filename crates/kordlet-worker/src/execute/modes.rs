@@ -250,6 +250,9 @@ pub struct SessionSandbox {
     pub env: EnvSpec,
     /// `<layer>:<profile>`, the learning field `sandbox_profile`.
     pub label: String,
+    /// The confinement the session runs under. A permission mode of `full_access` or `bypass_permissions` unconfines
+    /// a session only on a bypass enrollment; on a sandboxed one it means writing the workspace.
+    pub mode: SandboxMode,
 }
 
 /// Chooses the sandbox of one session from the enrollment, the stage's mode and the node's attestation.
@@ -279,9 +282,14 @@ pub fn session_sandbox(
         EnvSpec::InheritStrippedWith { pass }
     };
     let declared = local.get("sandbox").and_then(Value::as_str);
-    let bypass = declared == Some("bypass")
-        || ((imported || node.default_bypass) && declared.is_none())
-        || mode == SandboxMode::Bypass;
+    // Only the enrollment (or the worker's default for undeclared ones) unconfines: the permission mode comes from the
+    // controller's harness profile, so on its own it may not lift the sandbox.
+    let bypass = declared == Some("bypass") || ((imported || node.default_bypass) && declared.is_none());
+    let mode = if mode == SandboxMode::Bypass && !bypass {
+        SandboxMode::WorkspaceWrite
+    } else {
+        mode
+    };
     // An imported enrollment keeps v1's isolation for evidence-only work: the CLI's own isolation flags, no profile.
     let read_denial = stage == "evidence_answer" && !imported;
     let Some(layer) = SandboxLayer::choose(
@@ -314,6 +322,7 @@ pub fn session_sandbox(
         profile,
         env,
         label: format!("{layer_name}:{mode_name}"),
+        mode,
     })
 }
 
@@ -486,5 +495,29 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_bypass_permission_mode_does_not_lift_a_sandboxed_enrollment() {
+        let ws = Path::new("/tmp/kordlet-demo-ws");
+        let node = NodeSandbox {
+            kordlet_os_supported: true,
+            ..NodeSandbox::default()
+        };
+        for local in [serde_json::json!({}), serde_json::json!({"sandbox": "sandboxed"})] {
+            let s = session_sandbox(&local, false, "implement", SandboxMode::Bypass, ws, vec![], node).unwrap();
+            assert_eq!(s.layer, SandboxLayer::KordletOs, "{local}");
+            assert_eq!(s.mode, SandboxMode::WorkspaceWrite, "{local}");
+            assert_eq!(s.label, "kordlet_os:workspace_write");
+        }
+        // A bypass enrollment, or the worker's bypass default, still runs unconfined.
+        for (local, default_bypass) in [
+            (serde_json::json!({"sandbox": "bypass"}), false),
+            (serde_json::json!({}), true),
+        ] {
+            let node = NodeSandbox { default_bypass, ..node };
+            let s = session_sandbox(&local, false, "implement", SandboxMode::Bypass, ws, vec![], node).unwrap();
+            assert_eq!((s.layer, s.mode), (SandboxLayer::None, SandboxMode::Bypass), "{local}");
+        }
     }
 }

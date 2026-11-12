@@ -822,6 +822,8 @@ mod tests {
         // A public host: Seatbelt counts the host's own interface addresses as local, so the target must be off-host.
         let target = "http://example.com/";
         let proxy = serve(loopback_listener(), Allowlist::new(), &test_grant()).unwrap();
+        // A host network filter may hold the first connection to a freshly built binary's listener for seconds.
+        let _ = std::net::TcpStream::connect(proxy.addr());
         let dir = tempfile::tempdir().unwrap();
         let profile = SandboxProfile::workspace_write(dir.path(), vec![]).with_loopback_port(proxy.addr().port());
         match support(&profile) {

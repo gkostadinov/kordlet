@@ -178,6 +178,13 @@ impl RustWorkerSut {
             .env("RUST_LOG", "warn")
             .env("GIT_CONFIG_GLOBAL", &git_config)
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            // Hermetic: the worker never sees the developer's home, their CLI configuration or the PATH entries
+            // where real claude and codex installs live, and only the configured fake binaries resolve.
+            .env("HOME", &dir)
+            .env("PATH", path_without_home())
+            .env(kordlet_exec::probe::STRICT_BINARY_ENV, "1")
+            .env_remove("CODEX_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
             .current_dir(&dir)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
@@ -268,4 +275,16 @@ impl Drop for RustWorkerSut {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// The developer's `PATH` without the entries inside their home directory, where per-user installs of the real
+/// claude and codex CLIs live (`~/.local/bin`, version managers). System tool order is kept, so the interpreter and
+/// git the scenarios expect are found as before.
+fn path_without_home() -> std::ffi::OsString {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let kept: Vec<std::path::PathBuf> = std::env::split_paths(&path)
+        .filter(|p| p.is_absolute() && home.as_ref().is_none_or(|h| !p.starts_with(h)))
+        .collect();
+    std::env::join_paths(kept).unwrap_or_default()
 }

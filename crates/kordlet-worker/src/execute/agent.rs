@@ -979,7 +979,7 @@ impl WorkerHost {
         spec.title = call.title.chars().take(240).collect();
         spec.model = config.model.clone();
         spec.effort = config.effort.clone();
-        spec.sandbox = mode;
+        spec.sandbox = sandbox.mode;
         spec.schema = call.schema;
         spec.secrets = self
             .secrets

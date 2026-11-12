@@ -109,11 +109,23 @@ fn known(paths: &[KnownPath], env: &Env) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Set by test harnesses: [`resolve_binary`] accepts only a configured absolute path to an executable, with no
+/// preferred install location and no `PATH` lookup.
+pub const STRICT_BINARY_ENV: &str = "KORDLET_STRICT_CLI_BINARY";
+
 /// The executable of a CLI (`adapters.resolve_binary`): a configured name or path; else a preferred install
 /// location of the spec; else the CLI's own name on `PATH`. When the configured one has moved, the name on `PATH`
 /// and then the known install locations are tried, so an update or a new installer does not strand an enrollment.
 pub fn resolve_binary(cli: &CliSpec, configured: Option<&str>, env: &Env) -> Result<PathBuf, ProbeFailure> {
     let configured = configured.filter(|c| !c.is_empty());
+    // Test harnesses set this so a missing fake fails the test instead of finding the developer's real CLI through a
+    // preferred install location or `PATH`.
+    if std::env::var_os(STRICT_BINARY_ENV).is_some() {
+        return configured
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && is_executable(p))
+            .ok_or_else(|| ProbeFailure::BinaryMissing(cli.harness.clone()));
+    }
     let mut chosen: Option<String> = configured.map(str::to_string);
     if chosen.is_none()
         && let Some(preferred) = known(&cli.preferred_paths, env).into_iter().find(|p| is_executable(p))
