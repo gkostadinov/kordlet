@@ -808,6 +808,49 @@ mod tests {
         assert!(matches!(Sidecar::start(opts, deps).await, Err(SidecarError::Usage(_))));
     }
 
+    #[tokio::test]
+    async fn a_bad_configuration_is_refused_before_the_journal_is_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let v1 = dir.path().join("controller.sqlite3");
+        std::fs::write(&v1, b"not a database").unwrap();
+        let data = dir.path().join("data");
+        let options = |v1_config: Option<PathBuf>| SidecarOpts {
+            v1_db: v1.clone(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data.clone(),
+            v1_config,
+            poll: DEFAULT_POLL,
+            pragmas: Pragmas::default(),
+        };
+        let deps = || Deps {
+            preflight: Box::new(|_, _, _| Ok(())),
+            clock: Arc::new(kordlet_proc::clock::SystemClock),
+        };
+        // A v1 controller.json that is not JSON.
+        let config = dir.path().join("controller.json");
+        std::fs::write(&config, "{not json").unwrap();
+        let error = Sidecar::start(options(Some(config)), deps())
+            .await
+            .err()
+            .expect("refused");
+        assert!(
+            matches!(&error, SidecarError::Config(text) if text.contains("not valid JSON")),
+            "{error}"
+        );
+        // A sidecar.toml with a threshold for the class that has none.
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join(CONFIG_FILE), "[thresholds]\nunexplained = 1\n").unwrap();
+        let error = Sidecar::start(options(None), deps()).await.err().expect("refused");
+        assert!(
+            matches!(&error, SidecarError::Config(text) if text.contains("unexplained")),
+            "{error}"
+        );
+        assert!(
+            !data.join("journal").exists(),
+            "a refused start must not create the journal"
+        );
+    }
+
     #[test]
     fn the_production_preflight_is_contained_while_it_is_not_built() {
         // P1-23 fills `admin::preflight::run`; until then it panics, and the sidecar must refuse, not crash.

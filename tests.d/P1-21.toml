@@ -5,5 +5,5 @@ package = "P1-21"
 kordlet-domain = 15
 kordlet-api = 27
 kordlet-compat-v1 = 19
-kordlet-cli = 17
+kordlet-cli = 18
 kordlet-testkit = 10
