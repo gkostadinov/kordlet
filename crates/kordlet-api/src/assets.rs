@@ -1,4 +1,122 @@
-//! Assets. Not built yet.
+//! The embedded web assets, served at v1's paths with v1's file-name and content-type rules
+//! (`swarmhub/server.py:314-330`).
+//!
+//! The files are compiled in from a list `build.rs` generates from `swarmhub/static/` (and `web/` once it exists),
+//! so nothing is read from disk at run time. Paths v1 serves:
+//!
+//! * `/`, `/index.html`, `/hub`, `/hub/`: `hub/index.html`;
+//! * `/hub/<name>`: a file of `hub/` whose name matches `[a-z0-9][a-z0-9_.-]{0,80}`, holds no `..` and has one of
+//!   v1's suffixes; anything else under `/hub/` is 404 `Unknown route`;
+//! * `/fonts/InterVariable.woff2`, `/fonts/OFL.txt`, `/manifest.webmanifest`, `/sw.js`, `/icon.svg`.
+
+use axum::Router;
+use axum::extract::Path;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use http::{HeaderValue, StatusCode};
+
+use crate::errors::ApiError;
+use crate::state::AppState;
+
+include!(concat!(env!("OUT_DIR"), "/assets.rs"));
+
+/// The directory v1 serves from, relative to the repository.
+pub const STATIC_ROOT: &str = "swarmhub/static";
+
+/// An embedded file by its path relative to the repository.
+pub fn file(path: &str) -> Option<&'static [u8]> {
+    ASSETS
+        .binary_search_by(|(p, _)| (*p).cmp(path))
+        .ok()
+        .map(|i| ASSETS[i].1)
+}
+
+/// v1's content types for files under `/hub/`, by suffix.
+pub fn hub_content_type(name: &str) -> Option<&'static str> {
+    let suffix = name.rfind('.').map(|i| &name[i..])?;
+    Some(match suffix {
+        ".html" => "text/html; charset=utf-8",
+        ".css" => "text/css; charset=utf-8",
+        ".js" => "text/javascript; charset=utf-8",
+        ".svg" => "image/svg+xml",
+        ".json" => "application/json; charset=utf-8",
+        ".png" => "image/png",
+        _ => return None,
+    })
+}
+
+fn valid_hub_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 81
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'))
+        && !name.contains("..")
+}
+
+/// What v1 serves for a GET of `path`: the bytes and content type, or `None` when the path names no servable file
+/// (for a path under `/hub/`, v1 then answers 404 `Unknown route`; [`is_asset_path`] tells the static paths apart).
+pub fn lookup(path: &str) -> Option<(&'static [u8], &'static str)> {
+    let fixed = match path {
+        "/fonts/InterVariable.woff2" => Some(("fonts/InterVariable.woff2", "font/woff2")),
+        "/fonts/OFL.txt" => Some(("fonts/OFL.txt", "text/plain; charset=utf-8")),
+        "/manifest.webmanifest" => Some(("manifest.webmanifest", "application/manifest+json")),
+        "/sw.js" => Some(("sw.js", "text/javascript; charset=utf-8")),
+        "/icon.svg" => Some(("icon.svg", "image/svg+xml")),
+        _ => None,
+    };
+    if let Some((name, kind)) = fixed {
+        return file(&format!("{STATIC_ROOT}/{name}")).map(|b| (b, kind));
+    }
+    let name = match path {
+        "/" | "/index.html" | "/hub" | "/hub/" => "index.html",
+        _ => path.strip_prefix("/hub/")?,
+    };
+    if !valid_hub_name(name) {
+        return None;
+    }
+    let kind = hub_content_type(name)?;
+    file(&format!("{STATIC_ROOT}/hub/{name}")).map(|b| (b, kind))
+}
+
+/// Whether v1 treats `path` as a static path (served without authentication).
+pub fn is_asset_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/" | "/index.html"
+            | "/hub"
+            | "/hub/"
+            | "/fonts/InterVariable.woff2"
+            | "/fonts/OFL.txt"
+            | "/manifest.webmanifest"
+            | "/sw.js"
+            | "/icon.svg"
+    ) || path.starts_with("/hub/")
+}
+
+/// The reply for a static path.
+pub fn serve(path: &str) -> Response {
+    match lookup(path) {
+        Some((bytes, kind)) => {
+            let mut response = (StatusCode::OK, bytes).into_response();
+            response
+                .headers_mut()
+                .insert(http::header::CONTENT_TYPE, HeaderValue::from_static(kind));
+            response
+        }
+        None => ApiError::UnknownRoute.into_response(),
+    }
+}
+
+async fn fixed(uri: http::Uri) -> Response {
+    serve(uri.path())
+}
+
+async fn hub_file(Path(name): Path<String>) -> Response {
+    serve(&format!("/hub/{name}"))
+}
 
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
@@ -11,6 +129,73 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 }
 
 /// Registration point: the routes this module serves.
-pub fn routes() -> axum::Router<crate::state::AppState> {
-    axum::Router::new()
+pub fn routes() -> Router<AppState> {
+    let mut router = Router::new();
+    for path in [
+        "/",
+        "/index.html",
+        "/hub",
+        "/hub/",
+        "/fonts/InterVariable.woff2",
+        "/fonts/OFL.txt",
+        "/manifest.webmanifest",
+        "/sw.js",
+        "/icon.svg",
+    ] {
+        router = router.route(path, get(fixed));
+    }
+    router.route("/hub/{*name}", get(hub_file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_is_sorted_and_unique() {
+        assert!(ASSETS.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(ASSETS.iter().all(|(p, _)| !p.contains('\\')));
+    }
+
+    #[test]
+    fn v1_paths_resolve_with_v1_types() {
+        let (index, kind) = lookup("/").unwrap();
+        assert_eq!(kind, "text/html; charset=utf-8");
+        assert_eq!(lookup("/hub/").unwrap().0, index);
+        assert_eq!(lookup("/hub/index.html").unwrap().0, index);
+        assert_eq!(lookup("/hub/app.js").unwrap().1, "text/javascript; charset=utf-8");
+        assert_eq!(lookup("/hub/hub.css").unwrap().1, "text/css; charset=utf-8");
+        assert_eq!(lookup("/fonts/InterVariable.woff2").unwrap().1, "font/woff2");
+        assert_eq!(lookup("/fonts/OFL.txt").unwrap().1, "text/plain; charset=utf-8");
+        assert_eq!(lookup("/manifest.webmanifest").unwrap().1, "application/manifest+json");
+        assert_eq!(lookup("/sw.js").unwrap().1, "text/javascript; charset=utf-8");
+        assert_eq!(lookup("/icon.svg").unwrap().1, "image/svg+xml");
+    }
+
+    #[test]
+    fn invalid_hub_names_are_unknown() {
+        for path in [
+            "/hub/../server.py",
+            "/hub/App.js",
+            "/hub/.hidden.js",
+            "/hub/missing.js",
+            "/hub/app",
+            "/hub/a..js",
+            "/hub/sub/app.js",
+            "/hub/app.py",
+            "/fonts/other.woff2",
+        ] {
+            assert!(lookup(path).is_none(), "{path}");
+        }
+        assert!(valid_hub_name(&format!("a{}", "b".repeat(80))));
+        assert!(!valid_hub_name(&format!("a{}", "b".repeat(81))));
+    }
+
+    #[test]
+    fn asset_paths_are_recognised() {
+        assert!(is_asset_path("/"));
+        assert!(is_asset_path("/hub/anything"));
+        assert!(!is_asset_path("/api/v1/snapshot"));
+        assert!(!is_asset_path("/health"));
+    }
 }

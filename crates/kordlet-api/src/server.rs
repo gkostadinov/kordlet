@@ -1,7 +1,25 @@
-//! Assembling the HTTP server from the route modules.
+//! Assembling and serving the HTTP application.
+//!
+//! [`routes`] merges every route module of this crate; [`app`] adds the routers the binary hands in (the v1 facade
+//! of the compatibility crate), v1's origin check on every request (`swarmhub/server.py:91-96`), v1's security
+//! headers on every reply, and v1's answer for anything unrouted: the caller must still authenticate, then gets 404
+//! `Unknown route` (`swarmhub/server.py:331-335`). [`serve`] runs it on the public listener and on the optional TLS
+//! worker listener; both come from `kordlet_net::listen`, so this crate binds nothing itself. [`V1Json`] reads a
+//! request body under v1's rules (`swarmhub/server.py:135-153`).
+
+use std::future::Future;
 
 use axum::Router;
+use axum::body::Body;
+use axum::extract::{FromRequest, Request, State};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use http::HeaderMap;
+use kordlet_net::listen::Listener;
+use serde_json::{Map, Value};
 
+use crate::auth::identity::Identity;
+use crate::errors::ApiError;
 use crate::state::AppState;
 
 /// Every route of the API: the v2 routes, MCP, authentication and the embedded assets.
@@ -13,6 +31,147 @@ pub fn routes() -> Router<AppState> {
         .merge(crate::assets::routes())
 }
 
+/// The answer for a path or method no route serves: authentication first, as v1 resolves the caller before routing
+/// any API path, then 404 `Unknown route`.
+async fn unrouted(_caller: Identity) -> ApiError {
+    ApiError::UnknownRoute
+}
+
+/// v1's origin check, before any route runs.
+async fn check_origin(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    if let Err(e) = state.auth.check_origin(request.headers()) {
+        return ApiError::from(e).into_response();
+    }
+    next.run(request).await
+}
+
+/// The whole application: this crate's routes, the routers the binary passes in, the origin check, the security
+/// headers and the unrouted answer.
+pub fn app(state: AppState, extra: Vec<Router<AppState>>) -> Router {
+    let mut router = crate::routes();
+    for r in extra {
+        router = router.merge(r);
+    }
+    router
+        .fallback(unrouted)
+        .method_not_allowed_fallback(unrouted)
+        .layer(middleware::from_fn_with_state(state.clone(), check_origin))
+        .layer(middleware::map_response(crate::headers::secure))
+        .with_state(state)
+}
+
+/// The listeners the binary obtained from `kordlet_net::listen`: the public one, and the optional TLS worker
+/// listener (`kordlet_net::listen::tls`, TLS 1.2 or newer).
+pub struct Listeners {
+    pub public: Listener,
+    pub worker: Option<Listener>,
+}
+
+/// Serves `app` on every listener until `shutdown` completes, then lets open requests finish. When one listener
+/// stops by itself (an accept error), the others are stopped too, so a supervisor sees the failure. Returns the
+/// first listener error.
+pub async fn serve<F>(app: Router, listeners: Listeners, shutdown: F) -> std::io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let (stop, watch) = tokio::sync::watch::channel(false);
+    let stop = std::sync::Arc::new(stop);
+    let on_shutdown = stop.clone();
+    tokio::spawn(async move {
+        shutdown.await;
+        let _ = on_shutdown.send(true);
+    });
+    let run = |listener: Listener, app: Router| {
+        let mut rx = watch.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let served = listener
+                .serve_with_shutdown(app, async move {
+                    let _ = rx.wait_for(|v| *v).await;
+                })
+                .await;
+            let _ = stop.send(true);
+            served
+        })
+    };
+    let mut tasks = vec![run(listeners.public, app.clone())];
+    if let Some(worker) = listeners.worker {
+        tasks.push(run(worker, app));
+    }
+    let mut result = Ok(());
+    for task in tasks {
+        let served = task.await.unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+        result = result.and(served);
+    }
+    result
+}
+
+/// The media type of a `Content-Type` header as Python's `get_content_type` gives it: lower case, parameters
+/// dropped, and `text/plain` when it is missing or malformed.
+fn content_type(headers: &HeaderMap) -> String {
+    let raw = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let media = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if media.split('/').count() == 2 && media.split('/').all(|p| !p.is_empty()) {
+        media
+    } else {
+        "text/plain".to_string()
+    }
+}
+
+/// Reads a JSON object body under v1's rules: no `Transfer-Encoding`, `Content-Type: application/json`, a
+/// `Content-Length` of at most `limit`, the whole body present, an object (an empty body is `{}`).
+pub async fn read_v1_json(headers: &HeaderMap, body: Body, limit: usize) -> Result<Map<String, Value>, ApiError> {
+    let bad = |m: &str| ApiError::BadRequest(m.to_string());
+    if headers.contains_key(http::header::TRANSFER_ENCODING) {
+        return Err(bad("Transfer-Encoding is not supported"));
+    }
+    if content_type(headers) != "application/json" {
+        return Err(bad("Content-Type must be application/json"));
+    }
+    let length = match headers.get(http::header::CONTENT_LENGTH) {
+        None => 0,
+        Some(v) => v
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .ok_or_else(|| bad("Invalid Content-Length"))?,
+    };
+    if length < 0 || usize::try_from(length).map_or(true, |l| l > limit) {
+        return Err(bad("Request body too large"));
+    }
+    let expected = usize::try_from(length).unwrap_or(0);
+    let raw = axum::body::to_bytes(body, expected)
+        .await
+        .map_err(|_| bad("Incomplete request"))?;
+    if raw.len() != expected {
+        return Err(bad("Incomplete request"));
+    }
+    if raw.is_empty() {
+        return Ok(Map::new());
+    }
+    match serde_json::from_slice::<Value>(&raw) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err(bad("Body must be a JSON object")),
+        Err(e) => Err(ApiError::BadRequest(e.to_string())),
+    }
+}
+
+/// A JSON object request body read under v1's rules with the configured limit (`ApiConfig::max_json`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct V1Json(pub Map<String, Value>);
+
+impl FromRequest<AppState> for V1Json {
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &AppState) -> Result<Self, Self::Rejection> {
+        let (parts, body) = request.into_parts();
+        Ok(V1Json(read_v1_json(&parts.headers, body, state.cfg.max_json).await?))
+    }
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -21,4 +180,70 @@ pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
 /// Registration point: the projections with their own database this module contributes.
 pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Pairs<'a> = &'a [(&'static str, &'a str)];
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(*k, v.parse().unwrap());
+        }
+        h
+    }
+
+    async fn read(pairs: &[(&'static str, &str)], body: &'static str) -> Result<Map<String, Value>, ApiError> {
+        read_v1_json(&headers(pairs), Body::from(body), 64).await
+    }
+
+    #[tokio::test]
+    async fn bodies_follow_v1_rules() {
+        let json = ("content-type", "application/json; charset=utf-8");
+        assert_eq!(
+            read(&[json, ("content-length", "7")], "{\"a\":1}").await.unwrap()["a"],
+            1
+        );
+        assert!(read(&[json], "").await.unwrap().is_empty());
+        let cases: [(Pairs<'_>, &'static str, &str); 6] = [
+            (
+                &[("content-length", "2")],
+                "{}",
+                "Content-Type must be application/json",
+            ),
+            (
+                &[json, ("transfer-encoding", "chunked")],
+                "{}",
+                "Transfer-Encoding is not supported",
+            ),
+            (&[json, ("content-length", "x")], "{}", "Invalid Content-Length"),
+            (&[json, ("content-length", "65")], "{}", "Request body too large"),
+            (&[json, ("content-length", "2")], "[]", "Body must be a JSON object"),
+            (&[json, ("content-length", "4")], "{}", "Incomplete request"),
+        ];
+        for (pairs, body, text) in cases {
+            assert_eq!(
+                read(pairs, body).await.unwrap_err(),
+                ApiError::BadRequest(text.into()),
+                "{text}"
+            );
+        }
+        assert!(matches!(
+            read(&[json, ("content-length", "3")], "{x}").await.unwrap_err(),
+            ApiError::BadRequest(_)
+        ));
+    }
+
+    #[test]
+    fn content_type_is_parsed_like_python() {
+        assert_eq!(
+            content_type(&headers(&[("content-type", "Application/JSON; x=1")])),
+            "application/json"
+        );
+        assert_eq!(content_type(&headers(&[])), "text/plain");
+        assert_eq!(content_type(&headers(&[("content-type", "garbage")])), "text/plain");
+    }
 }
