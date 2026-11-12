@@ -1,0 +1,78 @@
+# Example configuration for `kordlet controller --config kordlet.toml`. Copy it and change every value.
+#
+# Paths are resolved against the directory of this file. Secrets are files, never values in this file: each one is a
+# regular file that only its owner can read (mode 0600) and holds a single line of 20 to 8192 characters. The
+# controller refuses a file that is a symlink, readable by others or malformed. Unknown keys are errors; a key the
+# Rust controller does not read belongs under [passthrough], where it is kept and ignored.
+schema = 1
+
+[server]
+host = "127.0.0.1"
+port = 8787
+# The journal, the transcript database and the content-addressed store. It must be on a local disk.
+data_dir = "data"
+# The admin socket for `kordlet admin pause|resume|redact-event`. Defaults to <data_dir>/run.
+# run_dir = "run"
+# A plain listener serves loopback only; set this to bind another address (put TLS or a reverse proxy in front).
+listen_beyond_loopback = false
+# Peers whose X-Forwarded-For header the sign-in throttle may believe. Empty means the peer address is used.
+trusted_proxies = []
+
+# An optional second listener with TLS for workers on other machines.
+# [server.worker_listener]
+# host = "0.0.0.0"
+# port = 8788
+# cert_file = "tls/worker.crt"
+# key_file = "tls/worker.key"
+
+[secrets]
+admin_token_file = "keys/controller.key"
+# Signs the head of the event chain; 64 or more hex characters. Optional.
+# head_key_file = "keys/chain-head.key"
+
+# One table per worker that may call the controller. A worker without token_file authenticates as an enrolled node.
+[workers.worker-1]
+token_file = "keys/worker-1.key"
+projects = ["demo"]
+
+# A brain is an external planner with a token limited to scopes and projects.
+[brains.planner]
+token_file = "keys/planner.key"
+scopes = ["runs:read", "runs:create", "runs:message"]
+projects = ["demo"]
+
+[auth]
+enabled = true
+rp_id = "localhost"
+origin = "http://localhost:8787"
+rp_name = "Kordlet"
+session_days = 30
+
+[limits]
+# New work is refused below this much free space on the data directory.
+disk_floor_mib = 1024
+
+# The v1 controller keys the deciders read, with v1's names (session_history, hub_intake, router, ...).
+[policy]
+evidence_answer_workers = []
+
+[policy.router]
+provider = "deterministic"
+enabled = false
+
+[projects.demo]
+name = "Your enrolled project"
+authorization = "Replace this with the human-authorized project and deployment scope."
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_parallel = 2
+max_attempts = 2
+max_repairs = 2
+timeout_s = 1800
+test_commands = [["@python", "-m", "unittest", "discover", "-s", "tests"]]
+deploy_commands = []
+auto_deploy = false
+completion_action = "verify"
+
+[passthrough]
