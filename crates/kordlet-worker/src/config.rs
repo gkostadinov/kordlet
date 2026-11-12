@@ -1,1 +1,310 @@
-//! Config. Not built yet.
+//! Worker configuration: the worker's own TOML and a reader for v1's `worker.json`, with v1's admission checks
+//! (`swarmhub/worker.py:387-502`).
+//!
+//! Both formats use v1's key names. Keys this crate does not interpret yet (project details, harness settings, the
+//! hub, private history) are kept as JSON values for the packages that do.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde_json::Value;
+
+/// A configuration that cannot be used. The message names the key, never its value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct ConfigError(pub String);
+
+fn err<T>(msg: &str) -> Result<T, ConfigError> {
+    Err(ConfigError(msg.to_string()))
+}
+
+fn default_capacity() -> Value {
+    Value::from(1)
+}
+fn default_poll() -> f64 {
+    3.0
+}
+fn default_free_gb() -> Value {
+    Value::from(40)
+}
+fn default_true() -> Value {
+    Value::Bool(true)
+}
+
+/// The worker configuration (v1 `worker.json` keys).
+#[derive(Debug, Clone, Deserialize)]
+pub struct WorkerConfig {
+    pub id: String,
+    pub machine: String,
+    pub controller: String,
+    pub token_file: PathBuf,
+    pub state_dir: PathBuf,
+    #[serde(default = "default_capacity")]
+    pub capacity: Value,
+    #[serde(default = "default_poll")]
+    pub poll_s: f64,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    #[serde(default = "false_value")]
+    pub evidence_answers: Value,
+    #[serde(default = "default_true")]
+    pub interactive_lane: Value,
+    #[serde(default)]
+    pub worktree_dir: Option<Value>,
+    #[serde(default = "default_free_gb")]
+    pub min_free_disk_gb: Value,
+    #[serde(default)]
+    pub projects: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub managed_projects: Value,
+    #[serde(default)]
+    pub harnesses: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub hub: Value,
+    #[serde(default)]
+    pub private_history: Value,
+    #[serde(default)]
+    pub usage: Value,
+}
+
+fn false_value() -> Value {
+    Value::Bool(false)
+}
+
+/// v1 `config.identifier`: `[A-Za-z0-9][A-Za-z0-9_.-]{0,95}`.
+pub fn identifier_ok(value: &str) -> bool {
+    let b = value.as_bytes();
+    !b.is_empty()
+        && b.len() <= 96
+        && b[0].is_ascii_alphanumeric()
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+}
+
+impl WorkerConfig {
+    /// Parses the worker's own TOML.
+    pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
+        let cfg: WorkerConfig = toml::from_str(text).map_err(|_| ConfigError("Invalid worker configuration".into()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Parses a v1 `worker.json`.
+    pub fn from_v1_json(text: &str) -> Result<Self, ConfigError> {
+        let cfg: WorkerConfig =
+            serde_json::from_str(text).map_err(|_| ConfigError("Invalid worker configuration".into()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Reads a configuration file: `.json` is v1's format, anything else the worker's TOML.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text =
+            std::fs::read_to_string(path).map_err(|_| ConfigError("Worker configuration is unreadable".into()))?;
+        if path.extension().is_some_and(|e| e == "json") {
+            Self::from_v1_json(&text)
+        } else {
+            Self::from_toml(&text)
+        }
+    }
+
+    /// v1's admission checks.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !identifier_ok(&self.id) {
+            return err("Invalid worker id");
+        }
+        if !identifier_ok(&self.machine) {
+            return err("Invalid machine");
+        }
+        // Capacity must be 1 in v1-protocol mode.
+        if self.capacity.as_f64() != Some(1.0) || self.capacity.is_boolean() {
+            return err("This worker supports capacity 1; run separate worker processes for more capacity");
+        }
+        self.controller_url()?;
+        if !self.evidence_answers.is_boolean() {
+            return err("evidence_answers must be an explicit boolean");
+        }
+        if let Some(dir) = &self.worktree_dir {
+            match dir.as_str() {
+                Some(s) if !s.is_empty() && !s.contains('\0') => {
+                    if !Path::new(s).is_absolute() {
+                        return err("Enrolled worktree directory must be absolute");
+                    }
+                }
+                _ => return err("Invalid enrolled worktree directory"),
+            }
+        }
+        match self.min_free_disk_gb.as_f64() {
+            Some(gb) if !self.min_free_disk_gb.is_boolean() && (0.0..=100_000.0).contains(&gb) => {}
+            _ => return err("min_free_disk_gb must be between 0 and 100000"),
+        }
+        let managed = self.managed_projects == Value::Bool(true)
+            || self.managed_projects.get("enabled") == Some(&Value::Bool(true));
+        if self.projects.is_empty() && !self.evidence_answers() && !managed {
+            return err("Worker requires an enrolled project or explicit managed-project/evidence-answer opt-in");
+        }
+        for (name, project) in &self.projects {
+            if !identifier_ok(name) {
+                return err("Invalid project");
+            }
+            if !project.get("root").is_some_and(Value::is_string) {
+                return err("Enrolled project requires root");
+            }
+        }
+        if !self.harnesses.keys().all(|h| h == "codex" || h == "claude") {
+            return err("Unsupported worker harness");
+        }
+        Ok(())
+    }
+
+    /// The controller base URL without a trailing slash: http or https, a host, no credentials, query, fragment or
+    /// path; plain HTTP only to loopback unless `allow_insecure_http`.
+    pub fn controller_url(&self) -> Result<String, ConfigError> {
+        let base = self.controller.trim_end_matches('/');
+        let (scheme, rest) = match base.split_once("://") {
+            Some((s, r)) if s == "http" || s == "https" => (s, r),
+            _ => return err("Invalid controller URL"),
+        };
+        if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
+            return err("Invalid controller URL");
+        }
+        let host = if let Some(v6) = rest.strip_prefix('[') {
+            match v6.split_once(']') {
+                Some((h, _)) => h,
+                None => return err("Invalid controller URL"),
+            }
+        } else {
+            rest.rsplit_once(':').map_or(rest, |(h, _)| h)
+        };
+        if host.is_empty() {
+            return err("Invalid controller URL");
+        }
+        if scheme == "http" && !matches!(host, "localhost" | "127.0.0.1" | "::1") && !self.allow_insecure_http {
+            return err("Remote controller requires HTTPS or an SSH loopback tunnel");
+        }
+        Ok(base.to_string())
+    }
+
+    /// The idle poll interval, clamped to 1..60 s.
+    pub fn poll(&self) -> std::time::Duration {
+        let s = if self.poll_s.is_finite() { self.poll_s } else { 3.0 };
+        std::time::Duration::from_secs_f64(s.clamp(1.0, 60.0))
+    }
+
+    pub fn evidence_answers(&self) -> bool {
+        self.evidence_answers == Value::Bool(true)
+    }
+
+    /// The interactive lane serves only context-only answers, so it needs evidence answers.
+    pub fn interactive_lane(&self) -> bool {
+        self.evidence_answers() && self.interactive_lane != Value::Bool(false)
+    }
+
+    /// Free bytes below which no job is claimed.
+    pub fn min_free_bytes(&self) -> u64 {
+        (self.min_free_disk_gb.as_f64().unwrap_or(40.0) * 1024f64.powi(3)) as u64
+    }
+
+    /// Whether a hub is configured.
+    pub fn hub_configured(&self) -> bool {
+        !self.hub.is_null() && self.hub != Value::Bool(false)
+    }
+
+    /// Prepares the private state directory: an existing directory open to others is refused, as v1 does; a new one
+    /// is created private. Returns the resolved path.
+    pub fn prepare_state_dir(&self) -> Result<PathBuf, ConfigError> {
+        let dir = &self.state_dir;
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(dir) {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return err("Worker state directory must be private (chmod 700)");
+            }
+        }
+        kordlet_proc::private_dir(dir).map_err(|_| ConfigError("Worker state directory is unavailable".into()))?;
+        std::fs::canonicalize(dir).map_err(|_| ConfigError("Worker state directory is unavailable".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> serde_json::Map<String, Value> {
+        serde_json::json!({
+            "id": "worker-1", "machine": "host-a", "controller": "https://ctl.example.com/",
+            "token_file": "/tmp/token", "state_dir": "/tmp/state", "projects": {"demo": {"root": "/src/demo"}},
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    fn parse(m: serde_json::Map<String, Value>) -> Result<WorkerConfig, ConfigError> {
+        WorkerConfig::from_v1_json(&Value::Object(m).to_string())
+    }
+
+    #[test]
+    fn a_v1_json_and_the_toml_form_both_load() {
+        let cfg = parse(base()).unwrap();
+        assert_eq!(cfg.controller_url().unwrap(), "https://ctl.example.com");
+        assert_eq!(cfg.poll().as_secs(), 3);
+        let toml = "id = \"worker-1\"\nmachine = \"host-a\"\ncontroller = \"http://127.0.0.1:8080\"\n\
+                    token_file = \"/t\"\nstate_dir = \"/s\"\nevidence_answers = true\npoll_s = 0.2\n";
+        let cfg = WorkerConfig::from_toml(toml).unwrap();
+        assert!(cfg.interactive_lane());
+        assert_eq!(cfg.poll().as_secs(), 1);
+    }
+
+    #[test]
+    fn admission_refuses_what_v1_refuses() {
+        let cases: [(&str, Value, &str); 6] = [
+            ("capacity", Value::from(2), "capacity 1"),
+            ("controller", Value::from("http://ctl.example.com"), "requires HTTPS"),
+            (
+                "controller",
+                Value::from("https://u:p@ctl.example.com"),
+                "Invalid controller URL",
+            ),
+            ("id", Value::from("-x"), "Invalid worker id"),
+            ("evidence_answers", Value::from("yes"), "explicit boolean"),
+            (
+                "harnesses",
+                serde_json::json!({"other": {}}),
+                "Unsupported worker harness",
+            ),
+        ];
+        for (key, value, expect) in cases {
+            let mut m = base();
+            m.insert(key.into(), value);
+            let e = parse(m).unwrap_err();
+            assert!(e.0.contains(expect), "{key}: {e}");
+        }
+        let mut m = base();
+        m.remove("projects");
+        assert!(parse(m).unwrap_err().0.contains("requires an enrolled project"));
+        let mut m = base();
+        m.insert("controller".into(), Value::from("http://ctl.example.com"));
+        m.insert("allow_insecure_http".into(), Value::Bool(true));
+        assert!(parse(m).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_state_directory_open_to_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let mut m = base();
+        m.insert("state_dir".into(), Value::from(state.to_str().unwrap()));
+        let cfg = parse(m).unwrap();
+        cfg.prepare_state_dir().unwrap();
+        assert_eq!(std::fs::metadata(&state).unwrap().permissions().mode() & 0o777, 0o700);
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(cfg.prepare_state_dir().unwrap_err().0.contains("must be private"));
+    }
+}
