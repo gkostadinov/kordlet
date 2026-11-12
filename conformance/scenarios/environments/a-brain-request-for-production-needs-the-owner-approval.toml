@@ -1,0 +1,211 @@
+name = "a-brain-request-for-production-needs-the-owner-approval"
+area = "environments"
+description = """
+A scoped automation credential that may request deployments cannot deploy production by chat on its own: the request
+becomes a pending approval, nothing is leased, and the owner's rejection ends it. A credential without the deploy
+scope cannot even request a staging deploy."""
+guarantees = [3, 4]
+covers = [
+  "tests/test_environments.py::test_brain_request_for_production_needs_owner_approval",
+]
+
+[fixture.projects.demo]
+authorization = "Deployment environments fixture only"
+allowed_harnesses = ["codex"]
+planner_harness = "codex"
+test_commands = [["true"]]
+completion_action = "deploy"
+merge_commands = [["merge-fixture"]]
+merge_enabled = true
+merge_branches = ["main"]
+github_repo = "owner/repo"
+github_cli = "${workdir}/bin/codex"
+max_attempts = 1
+max_repairs = 0
+auto_deploy = true
+deploy_commands = [["deploy-fixture"]]
+health_url = "https://example.invalid/health"
+health_commit_field = "revision"
+environments = { staging = { auto = false, deploy_commands = [["./deploy", "staging"]], health_url = "https://staging.example.test/health", health_commit_field = "revision" }, production = { deploy_commands = [["./deploy", "production"]], health_url = "https://example.test/health", health_commit_field = "revision", deploy_worker = "alpha" } }
+
+[fixture.projects.idle]
+authorization = "Idle project for the worker that hosts the scripted GitHub reader"
+allowed_harnesses = ["codex"]
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "idle"
+files = { "check.py" = "print('ok')\n" }
+
+[[fixture.brains]]
+name = "deployer"
+scopes = ["runs:read", "runs:message", "runs:deploy"]
+projects = ["demo"]
+
+[[fixture.brains]]
+name = "reader"
+scopes = ["runs:read", "runs:message"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+harnesses = ["codex"]
+
+[[fixture.workers]]
+id = "idle"
+kind = "process"
+machine = "host-b"
+harnesses = ["codex"]
+projects = ["idle"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo/branches?per_page=100&page=1"]
+expect_argv = ["api", "--hostname", "github.com", "repos/owner/repo/branches?per_page=100&page=1"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["[{\"name\":\"main\",\"protected\":true}]"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo"]
+expect_argv = ["api", "--hostname", "github.com", "repos/owner/repo"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["{\"default_branch\":\"main\"}"]
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Verify completion behavior", autopilot = false, lane = "plan", target_branch = "main" }
+save = { card = "/id", run = "/run_id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "{\"summary\":\"Plan\",\"tasks\":[{\"id\":\"task\",\"title\":\"Task\",\"prompt\":\"Implement\",\"harness\":\"codex\",\"depends_on\":[]}]}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "implement" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Implemented", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "test" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Tests pass", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["true"], returncode = 0 }] } } }
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "review" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "{\"approved\":true,\"summary\":\"Exact source reviewed\"}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "done" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "merge" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Merged", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["merge-fixture"], returncode = 0 }], merge = { merged = true, target_branch = "main", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "deploy" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Deployed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["deploy-fixture"], returncode = 0 }], health = { ok = true, url = "https://example.invalid/health", revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/cards/${card}"
+method = "GET"
+expect = [{ pointer = "/lane", equals = "done" }, { pointer = "/completion/action", equals = "deploy" }]
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+as = "brain:deployer"
+body = { text = "deploy to production" }
+status = 200
+expect = [{ pointer = "/message/status", equals = "awaiting_approval" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+as = "brain:reader"
+body = { text = "deploy to staging" }
+status = 403
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { approval = "/approvals/-1/id" }
+
+[[step]]
+path = "/api/v1/runs/${run}/approvals/${approval}"
+body = { decision = "reject" }
+expect = [{ pointer = "/approval/status", equals = "rejected" }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]

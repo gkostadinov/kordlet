@@ -1,0 +1,454 @@
+# The v1 tests of the files this area converts, and what became of each: the scenarios that cover it, or why it has none.
+# A test of another area's file that a scenario here also covers is listed after them. The two tests of
+# `tests/test_github_api.py` that the destination scenarios cover are inventoried in `destination.toml`, where those
+# scenarios live.
+#
+# An entry that lists scenarios covers its v1 test, with one exception that a comment above it states: a line that
+# starts with `# Partial:` names the part of the v1 test that no HTTP step can reach and the package that pins it.
+# The schema has no field for that, so the comment is the record.
+
+area = "publication"
+
+[[test]]
+test = "tests/test_publication_integration.py::test_advanced_destination_keeps_newer_work_and_only_verified_delta"
+dropped = "worker-internal test of real Git handling (bundles, integration, checkpoints) with the model call replaced; no controller step is involved. P2-03 ports it as a Rust test of the worker's workspace"
+
+[[test]]
+test = "tests/test_publication_integration.py::test_tampered_or_cross_run_integration_never_invokes_model"
+dropped = "worker-internal test of real Git handling (bundles, integration, checkpoints) with the model call replaced; no controller step is involved. P2-03 ports it as a Rust test of the worker's workspace"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_deferred_zero_wait_writes_only_bounded_exact_pending_receipt"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_default_blocking_behavior_does_not_defer_pending"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_fresh_poll_reuses_existing_pr_and_reconciles_actual_merge_after_target_advanced"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_closed_wrong_identity_conflicted_draft_or_unknown_outcome_never_becomes_pending"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_destination_change_is_not_deferred"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_uncertain_or_unconfirmed_merge_write_is_never_deferred"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_resumed_poll_pins_original_pr_and_never_replaces_a_retargeted_or_missing_pr"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_resumed_pr_requires_actual_number_and_both_repository_identities_before_writes"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_failed_cancelled_or_action_required_checks_are_not_waiting"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_active_optional_checks_wait_even_when_pr_is_mergeable_and_empty_status_pending_is_not_proof"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_first_deferred_clean_pr_without_registered_checks_waits_then_anchored_poll_can_merge"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_check_pagination_is_bounded_and_second_page_failure_is_visible"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_cli_defer_flag_is_opt_in_and_forwarded_without_changing_wait"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_exact_pending_is_independently_read_and_returns_non_success_with_zero_command_receipt"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_malformed_or_wrong_scope_pending_is_rejected_before_remote_read"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_actual_closed_merged_or_wrong_remote_identity_never_returns_pending"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_changed_head_or_tracked_source_rejects_pending_before_remote_read"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_nonzero_command_or_process_error_never_adopts_old_pending_receipt"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_oversized_pending_receipt_is_refused"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_resumed_poll_uses_only_immutable_claimed_pr_and_rejects_changed_receipt"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_operator_reconciliation_anchor_uses_exact_pr_without_accepting_reconciling_output"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_publication_pending.py::test_wrong_anchor_stops_before_command_and_ambient_pr_is_never_authority"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_publication_policy.py::test_registration_stores_only_strict_bounded_metadata_and_replaces_revoked_scope"
+scenarios = ["a-worker-registers-only-strict-bounded-publication-metadata"]
+
+[[test]]
+test = "tests/test_publication_policy.py::test_global_capability_and_another_repository_never_authorize_new_project"
+scenarios = ["a-global-publication-capability-alone-never-authorizes-a-new-project", "a-scope-for-another-repository-never-authorizes-a-new-project"]
+
+[[test]]
+test = "tests/test_publication_policy.py::test_automatic_policy_infers_only_private_branch_intersection_and_keeps_commands_fixed"
+scenarios = ["automatic-publication-infers-the-private-branch-intersection-and-fixes-the-commands"]
+
+[[test]]
+test = "tests/test_publication_policy.py::test_explicit_unenrolled_branch_and_policy_mismatch_are_rejected"
+scenarios = ["explicit-publication-choices-outside-the-private-scope-are-refused"]
+
+# Partial: the stored `publication.protection` ("strict") is internal and appears in no HTTP response. The scenario pins
+# what it is derived from (the protected-PR policy the worker sees, an explicit `strict` request accepted and a
+# `repository` request refused, at creation and on edit). P1-10 pins the stored value on the Rust domain.
+[[test]]
+test = "tests/test_publication_policy.py::test_strict_private_policy_is_inferred_and_cannot_be_weakened_by_request"
+scenarios = ["a-strict-private-policy-is-inferred-and-cannot-be-weakened-by-the-request"]
+
+[[test]]
+test = "tests/test_publication_policy.py::test_publisher_selection_skips_global_only_or_wrong_repository_worker"
+scenarios = ["a-worker-without-the-repository-scope-is-skipped-when-choosing-the-publisher"]
+
+[[test]]
+test = "tests/test_publication_policy.py::test_stale_disabled_or_revoked_publisher_cannot_be_selected"
+scenarios = ["a-stale-disabled-or-revoked-publisher-cannot-be-selected"]
+
+[[test]]
+test = "tests/test_publication_policy.py::test_public_status_tracks_scope_policy_branch_freshness_and_revocation"
+scenarios = ["the-public-publication-status-follows-scope-policy-branches-freshness-and-revocation"]
+
+[[test]]
+test = "tests/test_publication_policy.py::test_verify_selection_withdraws_publication_and_unrelated_edit_preserves_policy"
+scenarios = ["choosing-verification-withdraws-publication-and-an-unrelated-edit-keeps-the-policy"]
+
+[[test]]
+test = "tests/test_publication_policy.py::test_direct_push_for_non_default_branches_is_an_owner_switch_allowed_mid_run"
+scenarios = ["choosing-verification-withdraws-publication-and-an-unrelated-edit-keeps-the-policy"]
+
+[[test]]
+test = "tests/test_publication_policy.py::test_private_command_paths_and_extra_fields_never_enter_registration"
+scenarios = ["a-worker-advertises-only-the-public-part-of-its-private-publication-enrollment"]
+
+[[test]]
+test = "tests/test_publication_policy.py::test_disabled_or_invalid_private_enrollment_is_not_advertised"
+scenarios = ["a-worker-advertises-only-the-public-part-of-its-private-publication-enrollment"]
+
+[[test]]
+test = "tests/test_publication_policy.py::test_unprotected_mode_still_pins_base_and_waits_for_normal_pr_rules"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_publication_reconcile.py::test_known_open_pr_uses_trusted_read_and_keeps_original_failed_command_evidence"
+dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created, while a fake CLI's script is fixed before it (the runner would have to write the variables a scenario saved beside each fake CLI and substitute them into its turns, or answer from the fake forge, whose model a step can patch once the run id is saved); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
+
+[[test]]
+test = "tests/test_publication_reconcile.py::test_changed_target_requires_integration_and_fresh_tests"
+dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created, while a fake CLI's script is fixed before it (the runner would have to write the variables a scenario saved beside each fake CLI and substitute them into its turns, or answer from the fake forge, whose model a step can patch once the run id is saved); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
+
+[[test]]
+test = "tests/test_publication_reconcile.py::test_retarged_fork_closed_and_unknown_pr_never_schedule_publication"
+scenarios = ["owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing"]
+
+[[test]]
+test = "tests/test_publication_reconcile.py::test_source_changes_while_reading_do_not_replay_publication"
+dropped = "depends on a store edit, an injected race or a patched internal seam of the Python controller, which has no HTTP-visible equivalent; the invariant is tested directly on the Rust domain by P1-07 and P1-08"
+
+[[test]]
+test = "tests/test_publication_reconcile.py::test_actual_merged_pr_queues_independent_tree_verification_without_claiming_done"
+dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created, while a fake CLI's script is fixed before it (the runner would have to write the variables a scenario saved beside each fake CLI and substitute them into its turns, or answer from the fake forge, whose model a step can patch once the run id is saved); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
+
+# Partial: the second half, a reconciliation that the current enrollment refuses, needs the enrolled project configuration to
+# change under a running controller, which no HTTP step can do (see the four entries dropped for that reason below).
+# P1-07 pins it on the Rust domain.
+[[test]]
+test = "tests/test_publication_reconcile.py::test_owner_cannot_supply_preflight_evidence_and_current_gates_remain_authoritative"
+scenarios = ["owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing"]
+
+[[test]]
+test = "tests/test_publication_reconcile_integration.py::test_failed_merge_reconcile_claim_and_exact_proof_complete_same_workflow"
+dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created, while a fake CLI's script is fixed before it (the runner would have to write the variables a scenario saved beside each fake CLI and substitute them into its turns, or answer from the fake forge, whose model a step can patch once the run id is saved); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
+
+[[test]]
+test = "tests/test_publication_reconcile_integration.py::test_already_merged_remote_read_still_requires_enrolled_worker_proof"
+dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created, while a fake CLI's script is fixed before it (the runner would have to write the variables a scenario saved beside each fake CLI and substitute them into its turns, or answer from the fake forge, whose model a step can patch once the run id is saved); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
+
+[[test]]
+test = "tests/test_publication_reconcile_integration.py::test_changed_current_test_command_refuses_reconciliation"
+dropped = "changes the enrolled project configuration of a running controller; a scenario's configuration is fixed when the controller starts and the runner has no step that rewrites it"
+
+[[test]]
+test = "tests/test_publication_reconcile_integration.py::test_current_verify_only_project_policy_cannot_resume_old_merge"
+dropped = "changes the enrolled project configuration of a running controller; a scenario's configuration is fixed when the controller starts and the runner has no step that rewrites it"
+
+[[test]]
+test = "tests/test_publication_reconcile_integration.py::test_nonapproved_review_refuses_reconciliation"
+dropped = "depends on a store edit, an injected race or a patched internal seam of the Python controller, which has no HTTP-visible equivalent; the invariant is tested directly on the Rust domain by P1-07 and P1-08"
+
+[[test]]
+test = "tests/test_publication_reconcile_integration.py::test_failed_test_receipt_refuses_reconciliation"
+dropped = "depends on a store edit, an injected race or a patched internal seam of the Python controller, which has no HTTP-visible equivalent; the invariant is tested directly on the Rust domain by P1-07 and P1-08"
+
+[[test]]
+test = "tests/test_publication_reconcile_integration.py::test_revoked_repository_scope_refuses_reconciliation"
+dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created, while a fake CLI's script is fixed before it (the runner would have to write the variables a scenario saved beside each fake CLI and substitute them into its turns, or answer from the fake forge, whose model a step can patch once the run id is saved); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
+
+[[test]]
+test = "tests/test_publication_reconcile_integration.py::test_revoked_target_and_moved_remote_base_cannot_resume"
+dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created, while a fake CLI's script is fixed before it (the runner would have to write the variables a scenario saved beside each fake CLI and substitute them into its turns, or answer from the fake forge, whose model a step can patch once the run id is saved); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
+
+[[test]]
+test = "tests/test_publication_reconcile_integration.py::test_scope_revoked_after_reconciliation_prevents_claim"
+dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created, while a fake CLI's script is fixed before it (the runner would have to write the variables a scenario saved beside each fake CLI and substitute them into its turns, or answer from the fake forge, whose model a step can patch once the run id is saved); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
+
+[[test]]
+test = "tests/test_publication_reconcile_integration.py::test_authority_revoked_between_claim_transactions_prevents_lease"
+dropped = "depends on a store edit, an injected race or a patched internal seam of the Python controller, which has no HTTP-visible equivalent; the invariant is tested directly on the Rust domain by P1-07 and P1-08"
+
+[[test]]
+test = "tests/test_publication_reconcile_integration.py::test_temporarily_offline_publisher_waits_without_losing_known_pr"
+dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created, while a fake CLI's script is fixed before it (the runner would have to write the variables a scenario saved beside each fake CLI and substitute them into its turns, or answer from the fake forge, whose model a step can patch once the run id is saved); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
+
+[[test]]
+test = "tests/test_publication_reconcile_integration.py::test_substituted_pr_or_unverified_success_never_marks_done"
+dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created, while a fake CLI's script is fixed before it (the runner would have to write the variables a scenario saved beside each fake CLI and substitute them into its turns, or answer from the fake forge, whose model a step can patch once the run id is saved); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
+
+[[test]]
+test = "tests/test_publication_reconcile_integration.py::test_missing_github_verification_never_marks_done"
+dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created, while a fake CLI's script is fixed before it (the runner would have to write the variables a scenario saved beside each fake CLI and substitute them into its turns, or answer from the fake forge, whose model a step can patch once the run id is saved); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
+
+[[test]]
+test = "tests/test_publication_reconcile_integration.py::test_merged_after_deadline_gets_one_bounded_verification_without_budget_reset"
+dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created, while a fake CLI's script is fixed before it (the runner would have to write the variables a scenario saved beside each fake CLI and substitute them into its turns, or answer from the fake forge, whose model a step can patch once the run id is saved); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
+
+[[test]]
+test = "tests/test_publication_reconcile_integration.py::test_one_verification_pending_result_cannot_restart_polling_or_renew_allowance"
+dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created, while a fake CLI's script is fixed before it (the runner would have to write the variables a scenario saved beside each fake CLI and substitute them into its turns, or answer from the fake forge, whose model a step can patch once the run id is saved); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
+
+[[test]]
+test = "tests/test_publication_reconcile_integration.py::test_exhausted_open_pr_cannot_start_an_owner_verification"
+dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created, while a fake CLI's script is fixed before it (the runner would have to write the variables a scenario saved beside each fake CLI and substitute them into its turns, or answer from the fake forge, whose model a step can patch once the run id is saved); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
+
+[[test]]
+test = "tests/test_publication_reconcile_integration.py::test_cap_only_verification_window_expires_before_original_deadline"
+dropped = "tells the 90-poll cap from the three-hour deadline by editing the stored poll budget (90 polls, a later deadline), which no HTTP step can do: polls are at least 120 seconds apart, so through HTTP the ninety-first poll and the deadline coincide. The combined limit, 90 polls of 120 seconds and then the owner's turn, is pinned by the scenario `the-ninety-poll-limit-stops-a-pending-publication-for-the-owner`; both limits are held by `Controller._publication_wait`, which is stateful, so the pure publication differential tests do not include it"
+
+[[test]]
+test = "tests/test_publication_wait.py::test_pending_requeues_same_job_and_duplicate_completion_is_durable"
+scenarios = ["pending-checks-requeue-the-same-merge-and-survive-duplicates"]
+
+[[test]]
+test = "tests/test_publication_wait.py::test_restart_resumes_original_pr_and_final_proof_must_match"
+scenarios = ["restart-resumes-the-original-pr-and-a-substituted-one-is-refused"]
+
+[[test]]
+test = "tests/test_publication_wait.py::test_matching_live_github_proof_completes_only_after_poll"
+scenarios = ["matching-github-proof-completes-the-run-only-after-the-poll"]
+
+[[test]]
+test = "tests/test_publication_wait.py::test_pending_with_wrong_source_is_blocked"
+scenarios = ["pending-for-another-source-blocks-the-run"]
+
+[[test]]
+test = "tests/test_publication_wait.py::test_pending_with_nonzero_command_is_blocked"
+scenarios = ["pending-after-a-failed-command-blocks-the-run"]
+
+[[test]]
+test = "tests/test_publication_wait.py::test_deadline_bounds_queued_poll_even_without_worker"
+scenarios = ["the-poll-deadline-blocks-a-queued-merge-even-without-a-worker"]
+
+# The v1 test forces the poll count to 90 with a store edit. Through HTTP the budget runs out in two ways, each pinned by
+# one scenario: the three-hour deadline (the first scenario) and the ninety polls of two minutes (the second).
+[[test]]
+test = "tests/test_publication_wait.py::test_poll_budget_is_not_reset_by_another_successful_pending_command"
+scenarios = ["another-pending-answer-never-resets-the-poll-budget", "the-ninety-poll-limit-stops-a-pending-publication-for-the-owner"]
+
+[[test]]
+test = "tests/test_publication_wait.py::test_substituted_pending_pr_and_worker_reconciliation_claim_are_rejected"
+scenarios = ["a-substituted-pending-pull-request-is-refused"]
+
+[[test]]
+test = "tests/test_publication_wait.py::test_worker_cannot_assert_owner_preflight"
+scenarios = ["a-worker-cannot-claim-the-owner-reconciliation"]
+
+[[test]]
+test = "tests/test_publication_wait.py::test_valid_pending_with_foreign_artifact_records_invalid_evidence_without_rollback"
+scenarios = ["a-pending-answer-with-a-foreign-artifact-fails-the-step-without-rollback"]
+
+[[test]]
+test = "tests/test_publication_wait.py::test_resumed_command_failure_stops_known_pr_without_stale_waiting_status"
+scenarios = ["a-failed-resumed-command-stops-the-known-pr-for-the-owner"]
+
+[[test]]
+test = "tests/test_publication_wait.py::test_same_body_on_new_lease_counts_as_new_poll_but_old_lease_only_acknowledges"
+scenarios = ["the-same-pending-body-on-a-new-lease-is-a-new-poll-an-old-lease-only-acknowledges"]
+
+[[test]]
+test = "tests/test_publication_wait.py::test_pause_and_cancel_never_reopen_pending_publication"
+scenarios = ["pause-and-cancel-never-reopen-a-pending-publication"]
+
+[[test]]
+test = "tests/test_publication_wait.py::test_operator_reconciliation_preserves_original_failed_command_receipt"
+dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created, while a fake CLI's script is fixed before it (the runner would have to write the variables a scenario saved beside each fake CLI and substitute them into its turns, or answer from the fake forge, whose model a step can patch once the run id is saved); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
+
+[[test]]
+test = "tests/test_protected_merge.py::test_protected_merge_requires_live_exact_pr_verification"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_protected_merge.py::test_pending_wrong_head_wrong_target_or_unavailable_pr_is_not_success"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_protected_merge.py::test_missing_pr_number_is_not_a_protected_merge_receipt"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_protected_merge.py::test_policy_mismatch_and_never_policy_stop_before_commands"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_protected_merge.py::test_deploy_health_enrollment_is_checked_before_side_effects"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_merge_helper.py::test_a_non_default_branch_takes_the_tested_head_directly_without_a_pull_request"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_merge_helper.py::test_direct_publication_never_applies_to_main_or_a_moved_destination"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_merge_helper.py::test_dry_run_checks_exact_head_base_and_protection_without_mutation"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_merge_helper.py::test_moved_target_or_weak_protection_stops_before_push"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_merge_helper.py::test_a_destination_that_moved_before_any_push_is_recorded_for_integration"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_merge_helper.py::test_success_requires_actual_merge_and_same_source_tree"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_merge_helper.py::test_pending_or_edited_pr_never_writes_success_receipt"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_merge_helper.py::test_normal_repository_policy_allows_unprotected_target_without_changing_rules"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_merge_helper.py::test_final_merge_response_cannot_change_source_or_destination"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_completion_actions.py::test_explicit_verify_completes_without_publication_rights_or_branch_discovery"
+scenarios = ["a-verify-only-card-completes-without-publication-rights-or-branch-discovery"]
+
+[[test]]
+test = "tests/test_completion_actions.py::test_auto_verify_finishes_immediately_after_exact_review"
+scenarios = ["an-automatic-verify-card-finishes-right-after-the-exact-review"]
+
+[[test]]
+test = "tests/test_completion_actions.py::test_missing_merge_enrollment_never_falls_back_to_verify"
+scenarios = ["a-card-never-falls-back-to-verify-when-merge-is-not-enrolled", "an-unreadable-repository-never-yields-a-made-up-destination-branch"]
+
+[[test]]
+test = "tests/test_completion_actions.py::test_merge_then_revision_bound_deploy_and_health_before_done"
+scenarios = ["a-merged-card-deploys-the-exact-head-and-is-done-only-after-the-health-check"]
+
+[[test]]
+test = "tests/test_completion_actions.py::test_wrong_deployed_revision_cannot_complete"
+scenarios = ["a-deployed-revision-other-than-the-merged-head-never-completes-the-card"]
+
+[[test]]
+test = "tests/test_completion_actions.py::test_unenrolled_or_unauthorized_deploy_is_blocked_before_merging"
+scenarios = ["a-deploy-policy-without-a-revision-bound-health-check-blocks-done", "a-deploy-the-card-was-never-authorized-for-is-blocked-before-merging"]
+
+[[test]]
+test = "tests/test_completion_actions.py::test_configuration_changes_cannot_escalate_a_card"
+dropped = "changes the enrolled project configuration of a running controller; a scenario's configuration is fixed when the controller starts and the runner has no step that rewrites it"
+
+[[test]]
+test = "tests/test_completion_actions.py::test_restricting_project_policy_blocks_prior_publish_card"
+dropped = "changes the enrolled project configuration of a running controller; a scenario's configuration is fixed when the controller starts and the runner has no step that rewrites it"
+
+[[test]]
+test = "tests/test_completion_actions.py::test_external_plan_lane_and_harness_survive_atomic_submission"
+scenarios = ["an-external-plan-keeps-its-lane-and-harness-through-the-atomic-submission"]
+
+[[test]]
+test = "tests/test_completion_actions.py::test_protected_policy_requires_controller_verifiable_receipt_shape"
+scenarios = ["a-protected-merge-receipt-without-github-verification-blocks-the-card"]
+
+[[test]]
+test = "tests/test_completion_actions.py::test_live_protected_receipt_can_complete_the_exact_merge"
+scenarios = ["a-github-verified-protected-merge-receipt-completes-the-exact-merge"]
+
+[[test]]
+test = "tests/test_completion_actions.py::test_protected_policy_without_enrolled_publisher_never_issues_a_lease"
+scenarios = ["a-protected-policy-without-an-enrolled-publisher-never-issues-a-lease"]
+
+[[test]]
+test = "tests/test_completion_actions.py::test_merge_receipt_with_another_head_never_reaches_done"
+scenarios = ["a-merge-receipt-for-another-head-never-reaches-done"]
+
+[[test]]
+test = "tests/test_github_api.py::test_worker_metadata_uses_fixed_github_host_and_real_default"
+dropped = "unit test of the GitHub adapter (`swarmhub/github_api.py`, `swarmhub/project_metadata.py`) with its subprocess or opener patched. The controller reads GitHub through the command its project names (`github_cli`), which the forge's `gh` can be, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved); the controller's own reads are exercised through scripted `gh` answers in the other scenarios. Until the runner has that, P2-09 ports this class as Rust tests of `forge/github.rs` against the fake forge"
+
+[[test]]
+test = "tests/test_github_api.py::test_worker_metadata_never_fabricates_protection_or_branch_refs"
+dropped = "unit test of the GitHub adapter (`swarmhub/github_api.py`, `swarmhub/project_metadata.py`) with its subprocess or opener patched. The controller reads GitHub through the command its project names (`github_cli`), which the forge's `gh` can be, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved); the controller's own reads are exercised through scripted `gh` answers in the other scenarios. Until the runner has that, P2-09 ports this class as Rust tests of `forge/github.rs` against the fake forge"
+
+[[test]]
+test = "tests/test_github_api.py::test_bad_worker_project_does_not_abort_other_enrolled_metadata"
+dropped = "unit test of the GitHub adapter (`swarmhub/github_api.py`, `swarmhub/project_metadata.py`) with its subprocess or opener patched. The controller reads GitHub through the command its project names (`github_cli`), which the forge's `gh` can be, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved); the controller's own reads are exercised through scripted `gh` answers in the other scenarios. Until the runner has that, P2-09 ports this class as Rust tests of `forge/github.rs` against the fake forge"
+
+[[test]]
+test = "tests/test_github_api.py::test_worker_api_failure_returns_no_private_stderr_or_synthetic_branch"
+dropped = "unit test of the GitHub adapter (`swarmhub/github_api.py`, `swarmhub/project_metadata.py`) with its subprocess or opener patched. The controller reads GitHub through the command its project names (`github_cli`), which the forge's `gh` can be, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved); the controller's own reads are exercised through scripted `gh` answers in the other scenarios. Until the runner has that, P2-09 ports this class as Rust tests of `forge/github.rs` against the fake forge"
+
+[[test]]
+test = "tests/test_github_api.py::test_branch_names_are_git_refs_not_commands_or_paths"
+scenarios = ["a-destination-branch-name-that-is-not-a-git-ref-is-refused-before-any-card-is-stored"]
+
+[[test]]
+test = "tests/test_github_api.py::test_direct_api_uses_private_token_and_fixed_https_host"
+dropped = "unit test of the token path of the GitHub adapter with the HTTP opener patched; the token path opens `https://api.github.com` itself, which neither the forge's `gh` nor a git setting can redirect. P2-09 ports it as a Rust test of `forge/github.rs`"
+
+[[test]]
+test = "tests/test_github_api.py::test_missing_access_never_fabricates_main"
+scenarios = ["an-unreadable-repository-never-yields-a-made-up-destination-branch"]
+
+[[test]]
+test = "tests/test_github_api.py::test_merge_evidence_requires_real_merged_target_and_exact_head"
+dropped = "unit test of the GitHub adapter (`swarmhub/github_api.py`, `swarmhub/project_metadata.py`) with its subprocess or opener patched. The controller reads GitHub through the command its project names (`github_cli`), which the forge's `gh` can be, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved); the controller's own reads are exercised through scripted `gh` answers in the other scenarios. Until the runner has that, P2-09 ports this class as Rust tests of `forge/github.rs` against the fake forge"

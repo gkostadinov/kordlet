@@ -1,0 +1,107 @@
+name = "a-verify-only-card-completes-without-publication-rights-or-branch-discovery"
+area = "publication"
+description = """
+A card whose completion action is only to verify becomes Done after the exact source passed tests and independent
+review, without any merge or deploy step and without reading anything from GitHub (no GitHub reader is configured, so
+a read would fail the card)."""
+guarantees = [3, 4]
+covers = [
+  "tests/test_completion_actions.py::test_explicit_verify_completes_without_publication_rights_or_branch_discovery",
+]
+
+[fixture.projects.demo]
+authorization = "Local completion fixture only"
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["test-fixture"]]
+merge_commands = [["merge-fixture"]]
+merge_enabled = false
+merge_branches = ["main"]
+max_attempts = 1
+max_repairs = 0
+completion_action = "verify"
+github_repo = "owner/repo"
+merge_policy = "never"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Verify completion behavior", autopilot = false, lane = "plan", target_branch = "main" }
+save = { card = "/id", run = "/run_id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "{\"summary\":\"Plan\",\"tasks\":[{\"id\":\"task\",\"title\":\"Task\",\"prompt\":\"Implement\",\"harness\":\"claude\",\"depends_on\":[]}]}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "implement" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Finished", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "test" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Finished", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["test-fixture"], returncode = 0 }] } } }
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "review" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "{\"approved\":true,\"summary\":\"Exact source reviewed\"}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/cards/${card}"
+method = "GET"
+expect = [{ pointer = "/status", equals = "verified" }]
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "done" }
+expect = [{ pointer = "/lane", equals = "done" }, { pointer = "/completion/action", equals = "verify" }, { pointer = "/completion/head", equals = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }]
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [{ pointer = "/jobs/[stage=merge]", len = 0 }, { pointer = "/jobs/[stage=deploy]", len = 0 }]

@@ -1,0 +1,49 @@
+name = "an-external-plan-keeps-its-lane-and-harness-through-the-atomic-submission"
+area = "publication"
+description = """
+A card created with a complete external plan starts in implementation with the planned harness, repeating the
+creation with its idempotency key returns the same card, and a manual card created with an external plan stays in the
+plan lane as planned."""
+guarantees = [3, 4]
+covers = [
+  "tests/test_completion_actions.py::test_external_plan_lane_and_harness_survive_atomic_submission",
+]
+
+[fixture.projects.demo]
+authorization = "Local completion fixture only"
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["test-fixture"]]
+merge_commands = [["merge-fixture"]]
+merge_enabled = true
+merge_branches = ["main"]
+max_attempts = 1
+max_repairs = 0
+completion_action = "merge"
+github_repo = "owner/repo"
+github_cli = "${workdir}/bin/codex"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "External plan", external_plan = { summary = "Plan", tasks = [{ id = "task", title = "Task", prompt = "Implement", harness = "claude", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", idempotency_key = "external-card" }
+save = { card = "/id" }
+expect = [{ pointer = "/lane", equals = "implement" }, { pointer = "/status", equals = "implementing" }]
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "External plan", external_plan = { summary = "Plan", tasks = [{ id = "task", title = "Task", prompt = "Implement", harness = "claude", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", idempotency_key = "external-card" }
+expect = [{ pointer = "/id", equals = "${card}" }]
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/harness", equals = "claude" }]
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Manual external plan", external_plan = { summary = "Plan", tasks = [{ id = "task", title = "Task", prompt = "Implement", harness = "claude", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", idempotency_key = "external-manual", autopilot = false, lane = "plan" }
+expect = [{ pointer = "/lane", equals = "plan" }, { pointer = "/status", equals = "planned" }]

@@ -1,0 +1,92 @@
+name = "a-worker-registers-only-strict-bounded-publication-metadata"
+area = "publication"
+description = """
+A worker's publication scopes are public authorization metadata only: repository, branches and policy, each bounded.
+Registration with a private command, a token path, a repository URL, a malformed policy, a wildcard branch, a
+duplicate repository or too many scopes or branches is refused and leaves the earlier scopes in place; an empty
+registration replaces the scopes and so revokes them."""
+guarantees = [3, 4]
+covers = [
+  "tests/test_publication_policy.py::test_registration_stores_only_strict_bounded_metadata_and_replaces_revoked_scope",
+]
+
+[fixture.controller]
+project_management = { github_cli = "${workdir}/bin/codex" }
+
+[fixture.projects.fixture]
+authorization = "Test only"
+
+[[fixture.workers]]
+id = "one"
+projects = ["fixture"]
+harnesses = ["codex"]
+extra = { capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["release"], policy = "pull_request" }] }
+
+[[step]]
+path = "/api/v1/nodes"
+method = "GET"
+expect = [{ pointer = "/nodes/[id=one]/0/publication_scopes", equals = [{ repo = "owner/repo", branches = ["release"], policy = "pull_request" }] }]
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:one"
+body = { id = "one", machine = "one", harnesses = ["codex"], projects = ["fixture"], capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["release"], policy = "pull_request", command = ["/private/helper"] }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:one"
+body = { id = "one", machine = "one", harnesses = ["codex"], projects = ["fixture"], capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["release"], policy = "pull_request", token_file = "/private/key" }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:one"
+body = { id = "one", machine = "one", harnesses = ["codex"], projects = ["fixture"], capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "https://github.com/owner/repo", branches = ["release"], policy = "pull_request" }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:one"
+body = { id = "one", machine = "one", harnesses = ["codex"], projects = ["fixture"], capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["release"], policy = [] }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:one"
+body = { id = "one", machine = "one", harnesses = ["codex"], projects = ["fixture"], capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["*"], policy = "pull_request" }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:one"
+body = { id = "one", machine = "one", harnesses = ["codex"], projects = ["fixture"], capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:one"
+body = { id = "one", machine = "one", harnesses = ["codex"], projects = ["fixture"], capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }, { repo = "owner/repo", branches = ["release"], policy = "pull_request" }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:one"
+body = { id = "one", machine = "one", harnesses = ["codex"], projects = ["fixture"], capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99", "100"], policy = "pull_request" }] }
+status = 400
+
+[[step]]
+path = "/api/v1/nodes"
+method = "GET"
+expect = [{ pointer = "/nodes/[id=one]/0/publication_scopes", equals = [{ repo = "owner/repo", branches = ["release"], policy = "pull_request" }] }]
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:one"
+body = { id = "one", machine = "one", harnesses = ["codex"], projects = ["fixture"], capabilities = ["github-pr-merge-v1"], publication_scopes = [] }
+status = 200
+
+[[step]]
+path = "/api/v1/nodes"
+method = "GET"
+expect = [{ pointer = "/nodes/[id=one]/0/publication_scopes", equals = [] }]

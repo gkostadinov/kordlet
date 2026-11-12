@@ -1,0 +1,43 @@
+# The v1 tests of the files this area converts, and what became of each: the scenarios that cover it, or why it has none.
+# A test of another area's file that a scenario here also covers is listed after them.
+#
+# An entry that lists scenarios covers its v1 test, with one exception that a comment above it states: a line that
+# starts with `# Partial:` names the part of the v1 test that no HTTP step can reach and the package that pins it.
+# The schema has no field for that, so the comment is the record.
+
+area = "environments"
+
+[[test]]
+test = "tests/test_environments.py::test_intent_parsing"
+scenarios = ["a-second-deploy-request-is-refused-while-one-is-in-progress-and-phrasings-are-recognised"]
+
+[[test]]
+test = "tests/test_environments.py::test_owner_chat_deploys_staging_then_production_waits_for_approval"
+scenarios = ["a-done-task-deploys-staging-and-production-waits-for-the-owner-approval", "the-owner-can-deploy-a-verified-task-by-chat-and-needs-no-approval"]
+
+[[test]]
+test = "tests/test_environments.py::test_brain_request_for_production_needs_owner_approval"
+scenarios = ["a-brain-request-for-production-needs-the-owner-approval"]
+
+[[test]]
+test = "tests/test_environments.py::test_failed_and_unverified_deploys_are_reported_not_replayed"
+scenarios = ["failed-and-unverified-deploys-are-reported-and-never-replayed"]
+
+[[test]]
+test = "tests/test_environments.py::test_blocked_reasons"
+scenarios = ["a-second-deploy-request-is-refused-while-one-is-in-progress-and-phrasings-are-recognised", "an-environment-the-project-never-enrolled-is-refused-with-the-enrolled-names"]
+
+# Partial: the second half of the v1 test, deciding an approval whose head differs from the run's raises a conflict, is not
+# covered. It plants the approval with a store edit and no HTTP step can do that. P1-08 pins it on the Rust domain
+# (an approval for one head cannot deploy another).
+[[test]]
+test = "tests/test_environments.py::test_board_completion_auto_deploys_staging"
+scenarios = ["a-done-task-deploys-staging-and-production-waits-for-the-owner-approval"]
+
+[[test]]
+test = "tests/test_worker_environments.py::test_environment_deploy_uses_its_own_enrollment"
+dropped = "runs a real worker through a deploy stage against a loopback health endpoint it serves itself; the runner has no scripted HTTP endpoint that a scenario can name as a health check. P2-09 ports it as a Rust test of the deploy stage with a loopback health endpoint of its own"
+
+[[test]]
+test = "tests/test_worker_environments.py::test_unenrolled_or_mismatched_environment_is_refused"
+dropped = "runs a real worker through a deploy stage against a loopback health endpoint it serves itself; the runner has no scripted HTTP endpoint that a scenario can name as a health check. P2-09 ports it as a Rust test of the deploy stage with a loopback health endpoint of its own"

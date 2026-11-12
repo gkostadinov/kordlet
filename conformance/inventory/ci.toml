@@ -1,0 +1,169 @@
+# The v1 tests of the files this area converts, and what became of each: the scenarios that cover it, or why it has none.
+# A test of another area's file that a scenario here also covers is listed after them.
+#
+# An entry that lists scenarios covers its v1 test, with one exception that a comment above it states: a line that
+# starts with `# Partial:` names the part of the v1 test that no HTTP step can reach and the package that pins it.
+# The schema has no field for that, so the comment is the record.
+
+area = "ci"
+
+[[test]]
+test = "tests/test_ci_helper.py::test_empty_annotations_use_bound_actions_log_windows_and_never_mutate"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_ci_helper.py::test_running_check_or_current_workflow_rerun_waits_before_old_gate_failure"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_ci_helper.py::test_job_id_is_from_canonical_url_and_bound_to_check_not_assumed_equal"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_ci_helper.py::test_current_target_can_advance_but_source_or_pr_identity_cannot_change"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_ci_helper.py::test_cancelled_check_or_external_status_failure_never_triggers_source_repair"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_ci_helper.py::test_excerpt_is_bounded_and_strips_headers_urls_and_environment_secrets"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+[[test]]
+test = "tests/test_ci_helper.py::test_real_log_subprocess_is_bounded_and_only_fixed_gh_job_endpoint_is_used"
+dropped = "unit test of the publication helper `scripts/merge_github_pr.py` with its internal `run` and `api` seams patched. The helper itself can be redirected: it starts a bare `gh` found on `PATH`, which the forge's `gh` replaces, and pushes to `https://github.com/<repo>.git`, which a git `url.<bare repository>.insteadOf` setting sends to a bare repository; but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 ports the test as a Rust test of the merge helper against the fake forge"
+
+# Partial: the last part of the v1 test, a verified-only follow-up task after the repair (its base commit, its continuation
+# source head and the run binding of the continuation bundle), is not covered. The v1 test first edits the project to
+# verification only; over HTTP the owner's follow-up on a merge project takes the merge follow-up path and a brain
+# without the merge scope may not create work on it. The same holds for the test's direct reads of the internal workspace
+# and of the verified source. P1-07 pins the continuation on the Rust domain.
+[[test]]
+test = "tests/test_ci_recovery.py::test_exact_failure_restarts_durably_and_only_completes_via_fresh_test_review_and_merge"
+scenarios = ["a-question-about-a-repaired-task-reads-the-repaired-source", "exact-ci-failure-restarts-durably-and-completes-only-through-fresh-test-review-and-merge"]
+
+[[test]]
+test = "tests/test_ci_recovery.py::test_optout_and_unactionable_diagnosis_do_not_start_repair"
+scenarios = ["a-card-that-opted-out-of-ci-repair-needs-the-owner-instead"]
+
+[[test]]
+test = "tests/test_ci_recovery.py::test_wrong_pr_or_unverified_evidence_never_queues_source_work"
+scenarios = ["ci-evidence-the-worker-did-not-verify-never-queues-source-work"]
+
+[[test]]
+test = "tests/test_ci_recovery.py::test_no_actionable_logs_stops_with_actual_reason"
+scenarios = ["a-ci-failure-without-actionable-logs-stops-with-the-actual-reason"]
+
+[[test]]
+test = "tests/test_ci_recovery.py::test_toggle_pauses_after_checkpoint_then_resumes_without_repeating_implementation"
+scenarios = ["switching-ci-repair-off-pauses-after-the-checkpoint-and-on-resumes-without-repeating-work"]
+
+[[test]]
+test = "tests/test_ci_recovery.py::test_original_task_trash_cancels_linked_repair_and_cannot_resurrect_from_question"
+scenarios = ["trashing-the-original-task-cancels-its-linked-repair-and-closes-the-question-path"]
+
+[[test]]
+test = "tests/test_ci_recovery.py::test_two_repairs_are_bounded_across_restarts_and_third_ci_failure_stops"
+scenarios = ["two-ci-repairs-are-bounded-across-restarts-and-a-third-failure-stops"]
+
+[[test]]
+test = "tests/test_ci_recovery.py::test_current_time_limit_fences_a_queued_stage"
+scenarios = ["the-72-hour-bound-fences-a-queued-repair-stage"]
+
+[[test]]
+test = "tests/test_ci_recovery.py::test_optout_or_policy_change_after_merge_lease_still_records_actual_done_without_new_work"
+scenarios = ["switching-ci-repair-off-after-the-merge-lease-still-records-the-actual-merge"]
+
+[[test]]
+test = "tests/test_ci_recovery.py::test_deleted_task_records_already_leased_merge_observation_without_resurrection"
+scenarios = ["a-deleted-task-records-the-merge-it-had-already-leased-without-resurrection"]
+
+[[test]]
+test = "tests/test_ci_recovery.py::test_publishing_dependent_card_uses_validated_delegated_merge_owner"
+dropped = "card dependencies exist only through an approved brainstorm plan; the test edits the stored card to add one, which no HTTP step can do. P1-06 tests the delegated merge owner on the Rust domain"
+
+[[test]]
+test = "tests/test_ci_recovery.py::test_ci_repair_preserves_hard_prerequisite_merge_ancestry"
+dropped = "depends on a store edit, an injected race or a patched internal seam of the Python controller, which has no HTTP-visible equivalent; the invariant is tested directly on the Rust domain by P1-07 and P1-08"
+
+[[test]]
+test = "tests/test_ci_recovery.py::test_fresh_observation_of_same_parent_ci_failure_does_not_create_parallel_repair"
+dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created, while a fake CLI's script is fixed before it (the runner would have to write the variables a scenario saved beside each fake CLI and substitute them into its turns, or answer from the fake forge, whose model a step can patch once the run id is saved); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
+
+[[test]]
+test = "tests/test_ci_recovery.py::test_legacy_direct_plan_is_visible_without_rewriting_history"
+dropped = "depends on a store edit, an injected race or a patched internal seam of the Python controller, which has no HTTP-visible equivalent; the invariant is tested directly on the Rust domain by P1-07 and P1-08"
+
+[[test]]
+test = "tests/test_ci_worker.py::test_zero_exit_command_and_fresh_independent_source_check_adopt_only_failed_ci_receipt"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_ci_worker.py::test_unknown_nonzero_or_timed_out_command_never_adopts_a_stale_ci_file"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_ci_worker.py::test_owner_and_local_opt_out_cannot_be_overridden_by_the_command_receipt"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_ci_worker.py::test_private_publisher_enrollment_and_terminal_policy_are_required_before_commands"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_ci_worker.py::test_known_pr_must_remain_open_unmerged_and_exact_in_both_repositories"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_ci_worker.py::test_receipt_scope_timestamp_or_pinned_pr_changes_are_rejected"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_ci_worker.py::test_current_source_target_and_check_job_identity_must_match"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_ci_worker.py::test_stale_failed_attempt_waits_only_on_the_same_reverified_open_pr"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_ci_worker.py::test_rerun_race_never_waits_on_retargeted_replaced_merged_or_new_base_source"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_ci_worker.py::test_command_cannot_change_the_tested_checkout_and_still_supply_a_failure_receipt"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_ci_worker.py::test_forged_merged_result_cannot_override_the_actual_open_failed_pr"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_ci_worker.py::test_current_nonrepairable_check_conclusions_require_attention_not_source_repair"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_ci_worker.py::test_external_statuses_are_independently_current_complete_and_successful"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
+
+[[test]]
+test = "tests/test_ci_worker.py::test_unchanged_source_stops_automatic_publication_and_retains_the_real_git_checkpoint"
+dropped = "worker-internal test of real Git handling (bundles, integration, checkpoints) with the model call replaced; no controller step is involved. P2-03 ports it as a Rust test of the worker's workspace"
+
+[[test]]
+test = "tests/test_ci_worker.py::test_genuine_feature_progress_retains_original_test_contract_and_bundle"
+dropped = "worker-internal test of real Git handling (bundles, integration, checkpoints) with the model call replaced; no controller step is involved. P2-03 ports it as a Rust test of the worker's workspace"
+
+[[test]]
+test = "tests/test_ci_worker.py::test_already_leased_exact_merge_remains_fact_after_ci_opt_out_and_deadline"
+scenarios = ["switching-ci-repair-off-after-the-merge-lease-still-records-the-actual-merge"]
+
+[[test]]
+test = "tests/test_ci_worker.py::test_policy_change_does_not_make_a_wrong_head_receipt_successful"
+scenarios = ["a-merge-receipt-for-another-head-never-completes-the-task-after-an-opt-out"]
+
+[[test]]
+test = "tests/test_ci_worker.py::test_original_chat_question_uses_repaired_source_and_own_artifact_namespace"
+scenarios = ["a-question-about-a-repaired-task-reads-the-repaired-source"]
