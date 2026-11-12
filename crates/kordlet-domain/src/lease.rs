@@ -2031,12 +2031,123 @@ pub fn clean_entries(
 }
 
 /// v1 `live.steer` (`swarmhub/live.py:169-196`): appends to the running step's `steering`, writes the owner's
-/// message and emits `job.steer`; idempotent on `idempotency_key`. Its block reason reads the live transcript
-/// (`transcript_tail`), which no `View` offers, so P1-19 (live feed and steering) fills it. Until then it answers
-/// as every stub family does, `BadRequest("not built")`, instead of panicking the writer.
+/// message and emits `job.steer`; idempotent on `idempotency_key`.
+///
+/// v1's block reason (`steer_block_reason`) ends with a read of the live transcript, which a `View` does not offer,
+/// so the route makes that check (and the rest of the reason, which it can make from the job document) before it
+/// submits this command, and a request that reaches here has passed it. The owner's bubble in the transcript leaves
+/// as one [`Outbound::Service`] item for [`TRANSCRIPT_SERVICE`]. The reply is `{"steer": <the item as the owner
+/// sees it>}`.
 pub fn steer(ctx: &mut Ctx<'_>, job_id: &str, body: &Map<String, Value>) -> Result<Decision, Rejection> {
-    let _ = (ctx, job_id, body);
-    Err(Rejection::BadRequest("not built".to_string()))
+    let bad = |m: &str| Err(Rejection::BadRequest(m.to_string()));
+    let steering_text = match body.get("text") {
+        Some(Value::String(t)) if (1..=8000).contains(&t.trim().chars().count()) => t.trim().to_string(),
+        _ => return bad("Steering text must contain 1\u{2013}8000 characters"),
+    };
+    let mode = match body.get("mode") {
+        None => "queue".to_string(),
+        Some(Value::String(m)) if m == "queue" || m == "interrupt" => m.clone(),
+        Some(_) => return bad("Steering mode must be queue or interrupt"),
+    };
+    let key = match body.get("idempotency_key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(k)) if (1..=160).contains(&k.chars().count()) => Some(k.clone()),
+        Some(_) => return bad("Invalid idempotency_key"),
+    };
+    let step = ctx.view.step(job_id).ok_or(Rejection::NotFound)?;
+    let mut job = dict(&step);
+    let public = |item: &Map<String, Value>| {
+        let picked: Map<String, Value> = ["id", "text", "mode", "status", "created_at", "applied_at", "reason"]
+            .iter()
+            .filter_map(|k| item.get(*k).map(|v| ((*k).to_string(), v.clone())))
+            .collect();
+        Value::Object(picked)
+    };
+    if let Some(key) = &key
+        && let Some(prior) = job
+            .get("steering")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .find(|s| s.get("key").and_then(Value::as_str) == Some(key.as_str()))
+    {
+        return Ok(Decision::reply(Reply::V1(Value::Object(obj([(
+            "steer",
+            public(prior),
+        )])))));
+    }
+    let now = ctx.now;
+    let steer_id = kordlet_types::new_id("steer", now, ctx.entropy);
+    let message_id = kordlet_types::new_id("msg", now, ctx.entropy);
+    let created = v1_now(now);
+    let item = obj([
+        ("id", Value::from(steer_id.as_str())),
+        ("text", Value::from(steering_text.as_str())),
+        ("mode", Value::from(mode.as_str())),
+        ("status", Value::from("pending")),
+        ("created_at", Value::from(created.as_str())),
+        ("key", key.map_or(Value::Null, Value::from)),
+    ]);
+    let mut steering = match job.remove("steering") {
+        Some(Value::Array(list)) => list,
+        _ => Vec::new(),
+    };
+    steering.push(Value::Object(item.clone()));
+    job.insert("steering".into(), Value::Array(steering));
+    let run_id = step.run_id().to_string();
+    let mut work = Work::new(ctx);
+    work.put::<Step>(step.id(), &job);
+    work.events.push(crate::view::fields_set(
+        crate::entities::message::KIND,
+        &message_id,
+        obj([
+            ("id", Value::from(message_id.as_str())),
+            ("run_id", Value::from(run_id.as_str())),
+            ("role", Value::from("user")),
+            ("text", Value::from(steering_text.as_str())),
+            ("created_at", Value::from(created.as_str())),
+            ("kind", Value::from("steer")),
+            ("job_id", Value::from(job_id)),
+            ("steer_id", Value::from(steer_id.as_str())),
+            ("mode", Value::from(mode.as_str())),
+        ]),
+        vec![],
+    ));
+    work.event(
+        "job.steer",
+        obj([
+            ("job_id", Value::from(job_id)),
+            ("steer_id", Value::from(steer_id.as_str())),
+            ("mode", Value::from(mode.as_str())),
+        ]),
+        Some(&run_id),
+    );
+    let outbox = vec![Outbound::Service {
+        service: TRANSCRIPT_SERVICE.to_string(),
+        payload: Value::Object(obj([
+            ("op", Value::from("upsert")),
+            ("job_id", Value::from(job_id)),
+            ("run_id", Value::from(run_id.as_str())),
+            (
+                "entries",
+                Value::Array(vec![Value::Object(obj([
+                    ("id", Value::from(format!("steer-{steer_id}"))),
+                    ("kind", Value::from("user")),
+                    ("ts", float(v1_time(now))),
+                    ("text", Value::from(steering_text.as_str())),
+                    ("steer_id", Value::from(steer_id.as_str())),
+                    ("status", Value::from("pending")),
+                    ("mode", Value::from(mode.as_str())),
+                    ("updated_at", Value::from(created.as_str())),
+                ]))]),
+            ),
+        ])),
+    }];
+    let mut decision = Decision::events(work.events);
+    decision.outbox = outbox;
+    decision.reply = Reply::V1(Value::Object(obj([("steer", public(&item))])));
+    Ok(decision)
 }
 
 // ---------------------------------------------------------------------------------------------------------------

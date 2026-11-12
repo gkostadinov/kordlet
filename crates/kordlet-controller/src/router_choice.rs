@@ -24,14 +24,15 @@
 //! fallback reasons. A ticket is never left waiting for a service that gave up, and an error text, a response body, a
 //! header or a path is never copied anywhere.
 //!
-//! **Time.** One choice has a ceiling of 15 s from its start to its end, across the first call, the wait before the one
-//! retry and the retry: the claim that asked is held no longer than that. The configured `timeout_s` (1 to 30 s) only
-//! lowers it. v1 allowed that timeout to each of two calls. The single retry is v1's: a 429, 503 or 529 answer is
+//! **Time.** Each call may take the configured `timeout_s` (1 to 30 s), as in v1, and one choice has a ceiling of 15 s
+//! from its start to its end, across the first call, the wait before the one retry and the retry: the claim that
+//! asked is held no longer than that. v1 had no ceiling. The single retry is v1's: a 429, 503 or 529 answer is
 //! retried once after `Retry-After` seconds (0 to 5, one when absent or unreadable); nothing else is retried.
 //!
-//! **Names.** No product, host or model is written here. The endpoint, the backend name, the model and the credential
-//! file come from the owner's private configuration (the `router` section; `endpoint_options` bind a credential and a
-//! model to one endpoint), as the design says (`ARCHITECTURE.md` section 9, the external route scorer).
+//! **Names.** No endpoint or host is written here. The endpoint and the credential file come from the owner's private
+//! configuration (the `router` section; `endpoint_options` bind a credential and a model to one endpoint), as the
+//! design says (`ARCHITECTURE.md` section 9, the external route scorer). The default backend, model and metric names
+//! are v1's wire values, which `route.selected` events carry (see [`defaults`]).
 
 use std::any::Any;
 use std::path::PathBuf;
@@ -70,15 +71,17 @@ pub const RETRYABLE: [u16; 3] = [429, 503, 529];
 /// The most choices asked at the same time.
 pub const MAX_CONCURRENT: usize = 8;
 
-/// What the configuration cannot say and the code must not: no default endpoint, host, model or backend name is
-/// built in. The names below are neutral placeholders that a configuration normally replaces.
+/// What the configuration does not say. No default endpoint or host is built in. The names are v1's wire values
+/// (`swarmhub/routing.py`): the backend name of the default endpoint and of any other one, the model that is asked
+/// for when the configuration names none, and the label of the confidence metric. They show in every `route.selected`
+/// event, which the board and the owner's clients read, so parity keeps them.
 pub fn defaults() -> RouterDefaults {
     RouterDefaults {
         endpoint: String::new(),
-        default_endpoint_backend: "scorer".to_string(),
-        other_endpoint_backend: "scorer".to_string(),
-        model: "default".to_string(),
-        confidence_metric: "choice_concentration".to_string(),
+        default_endpoint_backend: "jev".to_string(),
+        other_endpoint_backend: "systemone".to_string(),
+        model: "jev-1.14.0".to_string(),
+        confidence_metric: "jev_choice_concentration".to_string(),
     }
 }
 
@@ -112,6 +115,16 @@ impl RouterConfig {
     pub fn from_config(config: &DomainConfig) -> Result<RouterConfig, String> {
         let settings = RouterSettings::from_v1(config, &defaults())?;
         let endpoint = settings.endpoint.clone();
+        if endpoint.is_empty() && !settings.enabled {
+            // v1 validated its built-in endpoint here and then never called it. With none built in, a scorer that
+            // is off needs none: every choice is decided without a call, and says `<backend>_disabled`.
+            return Ok(RouterConfig {
+                settings,
+                endpoint,
+                allow_http: None,
+                key: KeyPolicy::NoKey,
+            });
+        }
         let bad = || "Router endpoint must be HTTPS or trusted loopback HTTP, without credentials or query".to_string();
         let request = Request::post(&endpoint).map_err(|_| bad())?;
         let url = &request.url;
@@ -159,11 +172,16 @@ impl RouterConfig {
         }
     }
 
-    /// The most time one choice may take: the configured timeout, at most [`CEILING`].
-    pub fn budget(&self) -> Duration {
+    /// The most time one call may take: the configured timeout (v1 gave each of its two calls that long).
+    pub fn per_call(&self) -> Duration {
         Duration::try_from_secs_f64(self.settings.timeout_s)
             .unwrap_or(CEILING)
             .min(CEILING)
+    }
+
+    /// The most time one choice may take: two calls and the longest wait between them, at most [`CEILING`].
+    pub fn budget(&self) -> Duration {
+        (self.per_call() * 2 + MAX_RETRY_WAIT).min(CEILING)
     }
 }
 
@@ -343,7 +361,13 @@ impl RouterService {
             let remaining = budget.checked_sub(spent).filter(|d| !d.is_zero())?;
             let answer = self
                 .transport
-                .post(&self.grant, &config.endpoint, bearer, body.clone(), remaining)
+                .post(
+                    &self.grant,
+                    &config.endpoint,
+                    bearer,
+                    body.clone(),
+                    remaining.min(config.per_call()),
+                )
                 .await
                 .ok()?;
             if (200..300).contains(&answer.status) {
@@ -751,21 +775,15 @@ mod tests {
         rig.service.choose(&request()).await;
         let timeouts: Vec<Duration> = rig.transport.posts().iter().map(|p| p.3).collect();
         assert_eq!(timeouts, vec![CEILING, CEILING - Duration::from_secs(5)]);
-        // A short configured timeout lowers the ceiling, and the wait counts against it.
+        // A short configured timeout is each call's limit, as in v1, and the wait counts against the ceiling.
         let mut short = loopback();
         short["timeout_s"] = json!(3);
-        let rig = self::rig(short, vec![status(429, Some(5))]);
+        let rig = self::rig(short, vec![status(429, Some(5)), status(429, Some(5))]);
         let route = rig.service.choose(&request()).await;
         assert_eq!(route["source"], json!("deterministic"));
-        assert_eq!(
-            rig.transport.posts().len(),
-            1,
-            "the wait would use up the budget, so there is no second call"
-        );
-        assert!(
-            rig.sleeper.waits.lock().unwrap().is_empty(),
-            "and nobody waits for nothing"
-        );
+        let timeouts: Vec<Duration> = rig.transport.posts().iter().map(|p| p.3).collect();
+        assert_eq!(timeouts, vec![Duration::from_secs(3), Duration::from_secs(3)]);
+        assert_eq!(*rig.sleeper.waits.lock().unwrap(), vec![MAX_RETRY_WAIT]);
     }
 
     #[tokio::test]
@@ -893,9 +911,9 @@ mod tests {
     fn the_names_the_domain_takes_come_from_the_configuration() {
         let config =
             RouterConfig::from_config(&domain(json!({"enabled": true, "endpoint": "http://127.0.0.1:1/x"}))).unwrap();
-        assert_eq!(config.settings.backend, "scorer");
-        assert_eq!(config.settings.model, "default");
-        assert_eq!(config.settings.confidence_metric, "choice_concentration");
+        assert_eq!(config.settings.backend, "systemone");
+        assert_eq!(config.settings.model, "jev-1.14.0");
+        assert_eq!(config.settings.confidence_metric, "jev_choice_concentration");
         assert!(!format!("{:?}", defaults()).contains("http"), "no endpoint is built in");
         let named = RouterConfig::from_config(&domain(json!({
             "enabled": true, "endpoint": "http://127.0.0.1:2/x",

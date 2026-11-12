@@ -118,27 +118,25 @@ impl Seams for Live {
         crate::environments::after_completion(ctx, run)
     }
 
-    /// DEVIATION until P1-12 (the owner of the call is P1-08, which this package does not depend on): no review is
-    /// ever carried over, so the review of a destination update runs again where v1 carries the approval of a change
-    /// that is line for line the one already approved. That is slower and never weaker.
-    ///
-    /// The change for P1-12, once P1-08 is merged: look the run up as a document and call
-    /// `destination::carried_review(view, &run.to_v1(), &ci_recovery::SEAMS)` (v1 `ci_recovery.carried_review`),
-    /// turning its `Ok(Some(step))` into the `Step` this returns and its `Err` into `None`.
-    fn carried_review(&self, _view: &dyn View, _config: &Config, _run: &Run) -> Option<Step> {
-        None
+    /// v1 `ci_recovery.carried_review`: the approval of an earlier copy of this exact change, when the destination
+    /// moved without touching it (`destination::carried_review`); an error is no carried review.
+    fn carried_review(&self, view: &dyn View, _config: &Config, run: &Run) -> Option<Step> {
+        crate::destination::carried_review(view, &run.to_v1(), &crate::ci_recovery::SEAMS)
+            .ok()
+            .flatten()
+            .and_then(|review| Step::from_v1(&review).ok())
     }
 
-    /// DEVIATION until P1-12 (same owner): a run whose completion was delegated to a CI repair run
-    /// (`completion.via_run_id`) is refused as a verified source, so follow-ups and dependent cards cannot start
-    /// from it (`followups.py:27-60`). It fails closed.
-    ///
-    /// The change for P1-12: call `ci_recovery::resolve_delegate(view, config, &run.to_v1())` (v1
-    /// `ci_recovery.resolve_delegate`) and return its `Ok(Some(run))`, `Ok(None)` and `Err` as they are.
-    fn resolve_delegate(&self, _view: &dyn View, _config: &Config, _run: &Run) -> Result<Option<Run>, Rejection> {
-        Err(Rejection::BadRequest(
-            "Delegated CI source authority is not available".to_string(),
-        ))
+    /// v1 `ci_recovery.resolve_delegate` (`ci_recovery::resolve_delegate`): the run whose verified source a run
+    /// completed through a CI repair delegates to, `None` for a run that delegates nothing, and v1's refusal for one
+    /// whose delegation is not on record.
+    fn resolve_delegate(&self, view: &dyn View, config: &Config, run: &Run) -> Result<Option<Run>, Rejection> {
+        match crate::ci_recovery::resolve_delegate(view, config, &run.to_v1())? {
+            Some(delegate) => Run::from_v1(&delegate)
+                .map(Some)
+                .map_err(|_| Rejection::BadRequest("Delegated CI source authority is not available".to_string())),
+            None => Ok(None),
+        }
     }
 }
 
@@ -1361,12 +1359,13 @@ mod tests {
     }
 
     #[test]
-    fn the_live_seams_refuse_what_their_owners_have_not_provided_yet() {
+    fn the_live_seams_answer_as_the_destination_and_ci_recovery_owners_do() {
         let w = World::new();
         let run = crate::entities::run::Run::from_v1(&json!({"id": "run-1"})).unwrap();
         assert!(Live.carried_review(&w.view, &w.config, &run).is_none());
         assert!(
-            matches!(Live.resolve_delegate(&w.view, &w.config, &run), Err(Rejection::BadRequest(m)) if m.contains("not available"))
+            matches!(Live.resolve_delegate(&w.view, &w.config, &run), Ok(None)),
+            "a run that delegates nothing has no delegate"
         );
         let _ = (doc_of(json!({})), run_entity::KIND, step_entity::KIND);
     }

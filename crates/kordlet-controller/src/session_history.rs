@@ -190,6 +190,11 @@ impl HistoryPoller {
         self.section.get("enabled") == Some(&Value::Bool(true))
     }
 
+    /// Lets the next pass start now (v1's `importer.next_poll = 0` after a catalog import or a directory mapping).
+    pub fn wake(&self) {
+        self.next_poll_us.store(0, Ordering::SeqCst);
+    }
+
     /// The monotonic time before which no pass starts, in microseconds.
     pub fn next_poll_us(&self) -> u64 {
         self.next_poll_us.load(Ordering::SeqCst)

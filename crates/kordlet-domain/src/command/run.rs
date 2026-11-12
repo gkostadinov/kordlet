@@ -54,6 +54,10 @@ pub enum Cmd {
         body: Map<String, Value>,
         context: ActionContext,
     },
+    /// The refresh of a run's linked actions that `GET /api/v1/runs/<id>` makes before it answers
+    /// (`followups.refresh_actions`, `swarmhub/controller.py:349-352`): each action follows its child run, and a
+    /// child that published the source records the publication on the parent.
+    Refresh { run_id: String },
 }
 
 /// Replies of the `run` family.
@@ -69,6 +73,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             lane_context,
         } => crate::pipeline::submit(ctx, &body, terminal_permissions.as_ref(), lane_context.as_ref()),
         Cmd::Message { run_id, body, context } => crate::answers::message(ctx, &run_id, &body, &context),
+        Cmd::Refresh { run_id } => Ok(Decision::events(crate::answers::refresh_actions(ctx.view, &run_id))),
     }
 }
 

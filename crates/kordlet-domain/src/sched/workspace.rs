@@ -66,12 +66,43 @@ pub fn workspace(
     }
 }
 
-/// [`workspace`] for a caller that holds only the step: the run is read from the view and no delegated CI source is
-/// offered ([`WithoutDelegation`]), so a delegated source or a source bundle is refused until the integration wires
-/// the real [`WorkspaceDeps`]. A step whose run is missing is refused with v1's text.
+/// The delegated CI source and the source bundle as the controller has them on record: CI recovery's
+/// `resolve_delegate` and the recorded metadata of the bundle (`publication::state::verify_bundle_metadata`). The
+/// bytes of a bundle are checked at claim time by the shell.
+struct Recorded<'a> {
+    config: &'a Config,
+}
+
+fn refusal_text(rejection: crate::engine::Rejection) -> String {
+    match rejection {
+        crate::engine::Rejection::BadRequest(text)
+        | crate::engine::Rejection::Forbidden(text)
+        | crate::engine::Rejection::Conflict(text) => text,
+        _ => "Delegated CI source authority is not available".to_string(),
+    }
+}
+
+impl WorkspaceDeps for Recorded<'_> {
+    fn resolve_delegate(&self, view: &dyn View, run: &Run) -> Result<Option<Run>, String> {
+        match crate::ci_recovery::resolve_delegate(view, self.config, &run.to_v1()).map_err(refusal_text)? {
+            Some(delegate) => Run::from_v1(&delegate)
+                .map(Some)
+                .map_err(|_| "Delegated CI source authority is not available".to_string()),
+            None => Ok(None),
+        }
+    }
+
+    fn verify_bundle(&self, view: &dyn View, run: &Run, owner: &Step, bundle: &Value) -> Result<(), String> {
+        crate::publication::state::verify_bundle_metadata(view, run, owner, Some(bundle)).map_err(refusal_text)
+    }
+}
+
+/// [`workspace`] for a caller that holds only the step: the run is read from the view, and a delegated CI source and
+/// a source bundle are checked against what the controller recorded ([`Recorded`]). A step whose run is missing is
+/// refused with v1's text.
 pub fn workspace_of(view: &dyn View, config: &Config, step: &Step) -> WorkspaceDecision {
     match view.run(step.run_id()) {
-        Some(run) => workspace(view, config, step, &run, &WithoutDelegation),
+        Some(run) => workspace(view, config, step, &run, &Recorded { config }),
         None => WorkspaceDecision::Refused("Run not found".to_string()),
     }
 }

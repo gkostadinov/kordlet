@@ -37,6 +37,8 @@ pub struct Pass {
 /// One pass: fire the due timers, then tick.
 pub async fn pass(handle: &Handle) -> Pass {
     let fired = fire_due(handle).await;
+    // v1's board tick reads the repository's branches itself; the decider reads what the forge service stored.
+    crate::github::refresh_board_branches(handle).await;
     let tick = Submission::new(Command::System(SystemCmd::Tick), Actor::system());
     let tick = handle.submit_detailed(tick).await.map(|_| ());
     Pass { fired, tick }

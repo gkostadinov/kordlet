@@ -83,10 +83,27 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         Cmd::ImportHistory { body } => crate::session_history::import(ctx, &body),
         Cmd::ImportHub { body } => crate::hub_intake::import(ctx, &body),
         Cmd::PollerSetting { key, data } => {
-            if !POLLER_SETTINGS.contains(&key.as_str()) {
+            // `github:<project>` is the branch list the controller's own forge read stored, in the shape of a
+            // worker's observation (`board::card::branches` checks it again before it uses it).
+            if !POLLER_SETTINGS.contains(&key.as_str()) && !key.starts_with("github:") {
                 return Err(Rejection::BadRequest(format!("{key} is not a poller setting")));
             }
-            Ok(Decision::events(vec![crate::entities::settings::put(&key, data)]))
+            let mut events = vec![crate::entities::settings::put(&key, data.clone())];
+            if key == "hub_intake:status" {
+                // v1 `HubIntake._record_status` records `hub_intake.<availability>` when the status changes
+                // (`swarmhub/hub_intake.py:174-175`).
+                let seen = |status: &Value, field: &str| status.get(field).cloned().unwrap_or(Value::Null);
+                let previous = ctx.view.setting(&key).unwrap_or(Value::Null);
+                if (seen(&data, "availability"), seen(&data, "reason"))
+                    != (seen(&previous, "availability"), seen(&previous, "reason"))
+                    && let Some(availability) = data.get("availability").and_then(Value::as_str)
+                {
+                    let mut fields = Map::new();
+                    fields.insert("reason".to_string(), seen(&data, "reason"));
+                    events.extend(v1_event(&format!("hub_intake.{availability}"), fields, None));
+                }
+            }
+            Ok(Decision::events(events))
         }
     }
 }

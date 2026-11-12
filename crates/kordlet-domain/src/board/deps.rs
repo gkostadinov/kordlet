@@ -1387,9 +1387,9 @@ mod tests {
         *w.fake.delegate.borrow_mut() = Some(delegate_run);
         let source = verified_source_with(&w.fake, &w.view, &w.config, &run).unwrap();
         assert_eq!(source.source_run_id.as_deref(), Some(run_id.as_str()));
-        // Without P1-08 the live seam fails closed.
+        // The live seam asks CI recovery's own records, which here have no completion receipt: it fails closed.
         let live = verified_source(&w.view, &w.config, &run);
-        assert!(matches!(live, Err(Rejection::BadRequest(m)) if m.contains("not available")));
+        assert!(matches!(live, Err(Rejection::BadRequest(m)) if m.contains("receipt")));
     }
 
     #[test]

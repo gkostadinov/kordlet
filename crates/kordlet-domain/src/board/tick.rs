@@ -87,6 +87,47 @@ pub fn tick(ctx: &mut Ctx<'_>) -> Decision {
     tick_with(&Live, ctx)
 }
 
+/// The projects whose branch list the next tick needs: those with an autopilot card that is verified, whose
+/// completion merges, in a project that auto-merges (`board.py:795-802`). The shell reads them from the forge and
+/// stores them before it ticks, because the tick itself does no I/O.
+pub fn branches_wanted(view: &dyn View, config: &Config, now: TsUs) -> Vec<String> {
+    let archived = match view.setting(board_card::ARCHIVED_PROJECTS) {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    let enrolled = effective_projects(view, config);
+    let mut projects: Vec<String> = Vec::new();
+    for card in all_cards(view, config) {
+        let project = text(&card, "project").unwrap_or_default().to_string();
+        if truthy_at(&card, "deleted_at")
+            || archived.contains_key(&project)
+            || !enrolled.contains_key(&project)
+            || truthy_at(&card, "managed_externally")
+            || !truthy_at(&card, "autopilot")
+            || projects.contains(&project)
+        {
+            continue;
+        }
+        let Ok(public) = public_pure_on(view, config, now, card.clone()) else {
+            continue;
+        };
+        if next_lane(text(&public, "status").unwrap_or_default()) != Some("done") {
+            continue;
+        }
+        let action = public
+            .get("completion_action")
+            .and_then(Value::as_str)
+            .unwrap_or("merge");
+        let auto_merge = enrolled
+            .get(&project)
+            .is_some_and(|p| p.get("auto_merge").is_some_and(crate::entities::run::truthy));
+        if action != "verify" && auto_merge {
+            projects.push(project);
+        }
+    }
+    projects
+}
+
 pub(crate) fn tick_with(seams: &dyn Seams, ctx: &mut Ctx<'_>) -> Decision {
     let now = ctx.now;
     let archived = match ctx.view.setting(board_card::ARCHIVED_PROJECTS) {

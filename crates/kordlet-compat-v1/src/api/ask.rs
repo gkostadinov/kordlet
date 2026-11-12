@@ -112,9 +112,23 @@ async fn ask(state: &AppState, identity: &Identity, body: &Map<String, Value>) -
         // v1's `workspace_run` asks the controller for the project's settings, which refuses an unknown one.
         return Err(ApiError::BadRequest("Project is not enrolled".to_string()));
     }
+    let mut submission = message_submission(identity, &project, body, &text);
+    let existing = {
+        use kordlet_domain::View;
+        state
+            .controller
+            .live()
+            .run(&workspace_run_id(&project))
+            .map(|run| run.to_v1())
+    };
+    if let Some(live) = live::live_slot(state, existing.as_ref(), &project, &text).await
+        && let Command::Run(RunCmd::Message { body, .. }) = &mut submission.command
+    {
+        body.insert(kordlet_domain::answers::LIVE_STATUS_KEY.to_string(), live);
+    }
     let reply = state
         .controller
-        .submit_detailed(message_submission(identity, &project, body, &text))
+        .submit_detailed(submission)
         .await
         .map_err(submit_error)?;
     let result = match reply {

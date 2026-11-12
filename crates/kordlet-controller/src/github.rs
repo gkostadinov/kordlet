@@ -646,6 +646,8 @@ pub struct GitHubService {
     grant: LiveGrant,
     io: Arc<ForgeIo>,
     branch_cache: Mutex<HashMap<String, (u64, Value)>>,
+    /// When a direct branch read of a project last failed, on the monotonic clock: no new one starts for 30 s.
+    branch_failed: Mutex<HashMap<String, u64>>,
 }
 
 fn epoch_seconds(ts: TsUs) -> f64 {
@@ -660,6 +662,7 @@ impl GitHubService {
             grant,
             io,
             branch_cache: Mutex::new(HashMap::new()),
+            branch_failed: Mutex::new(HashMap::new()),
         }
     }
 
@@ -728,6 +731,45 @@ impl GitHubService {
         Ok(listing)
     }
 
+    /// The branch list of a project as the controller's own forge read saw it, in the shape of a worker's
+    /// observation (the `github:<project>` setting, which `board::card::branches` reads), or `None` when a valid
+    /// observation is stored already or GitHub cannot be read. This is what v1's `BoardManager.branches` reads
+    /// directly under its lock when a card moves to Done; the caller stores the answer before it submits the move.
+    pub async fn branch_observation(&self, live: Arc<crate::live_state::LiveState>, project_id: &str) -> Option<Value> {
+        let policy = self.policy(&*live, project_id).ok()?;
+        let seen = kordlet_domain::board::card::branches(&*live, &self.config, project_id, self.clock.now()).ok()?;
+        if seen.get("available") == Some(&Value::Bool(true)) {
+            return None;
+        }
+        drop(live);
+        let backoff = BRANCH_CACHE_S * 1_000_000;
+        let recently = self
+            .branch_failed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(project_id)
+            .is_some_and(|at| self.clock.monotonic_us().saturating_sub(*at) < backoff);
+        if recently {
+            return None;
+        }
+        let listing = self.api(&policy).branches().await;
+        if listing.get("available") != Some(&Value::Bool(true)) {
+            self.branch_failed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(project_id.to_string(), self.clock.monotonic_us());
+            return None;
+        }
+        Some(json!({
+            "repo": policy.get("github_repo").cloned().unwrap_or(Value::Null),
+            "default_branch": listing.get("default_branch").cloned().unwrap_or(Value::Null),
+            "branches": listing.get("branches").cloned().unwrap_or_else(|| json!([])),
+            "observed_at": kordlet_types::rfc3339(self.clock.now()),
+            "source": "controller_github_api",
+            "truncated": listing.get("truncated") == Some(&Value::Bool(true)),
+        }))
+    }
+
     /// `projects.preview` over the owner's `gh` login: the repository's real name, default branch and branches, and a
     /// suggested test command, or why none can be had. `body` is exactly `{"github_repo": ...}`, as the domain's
     /// `preview_with` requires.
@@ -763,6 +805,31 @@ impl GitHubService {
         let api = self
             .project_api(view, project_id)
             .map_err(|_| ForgeError::unavailable(NOT_CONFIGURED))?;
+        self.reconcile_with(api, request).await
+    }
+
+    /// [`GitHubService::reconcile_observation`] for a request that names its run (`publication_reconcile_read`
+    /// carries `run_id`): the project is the run's, resolved before the first read, so no view is held across one.
+    /// This is the form a facade calls from a task that must be `Send`.
+    pub async fn reconcile_run_observation(
+        &self,
+        live: Arc<crate::live_state::LiveState>,
+        request: &Value,
+    ) -> Result<Map<String, Value>, ForgeError> {
+        let project = request
+            .get("run_id")
+            .and_then(Value::as_str)
+            .and_then(|id| live.run(id))
+            .map(|run| run.project().to_string())
+            .unwrap_or_default();
+        let api = self
+            .project_api(&*live, &project)
+            .map_err(|_| ForgeError::unavailable(NOT_CONFIGURED))?;
+        drop(live);
+        self.reconcile_with(api, request).await
+    }
+
+    async fn reconcile_with(&self, api: GitHubApi, request: &Value) -> Result<Map<String, Value>, ForgeError> {
         let path = |key: &str| {
             request
                 .get(key)
@@ -778,7 +845,11 @@ impl GitHubService {
             "expected".into(),
             request.get("expected").cloned().unwrap_or(Value::Null),
         );
-        if pull.get("merged") != Some(&Value::Bool(true)) {
+        // v1 reads the destination only for a pull request it has found to be exactly the known, open one
+        // (`publication.reconcile`, `publication.py:83-98`); a mismatching or closed one is refused first, and the
+        // read it would not make is not made. A request that names no run or number is read as before.
+        let named = request.get("run_id").is_some() && request.get("pr_number").is_some();
+        if pull.get("merged") != Some(&Value::Bool(true)) && (!named || open_pull_matches(request, &pull)) {
             observation.insert("branch".into(), api.read(&path("branch_path")?).await?);
         }
         observation.insert("pull".into(), pull);
@@ -798,6 +869,30 @@ impl GitHubService {
         let api = self
             .project_api(view, project_id)
             .map_err(|_| ForgeError::unavailable(NOT_CONFIGURED))?;
+        self.destination_with(api, reads).await
+    }
+
+    /// [`GitHubService::destination_observation`] for the run the reads belong to: the project is the run's,
+    /// resolved before the first read, so no view is held across one. This is the form a facade calls from a task
+    /// that must be `Send`.
+    pub async fn destination_run_observation(
+        &self,
+        live: Arc<crate::live_state::LiveState>,
+        run_id: &str,
+        reads: &Value,
+    ) -> Result<Value, ForgeError> {
+        let project = live
+            .run(run_id)
+            .map(|run| run.project().to_string())
+            .unwrap_or_default();
+        let api = self
+            .project_api(&*live, &project)
+            .map_err(|_| ForgeError::unavailable(NOT_CONFIGURED))?;
+        drop(live);
+        self.destination_with(api, reads).await
+    }
+
+    async fn destination_with(&self, api: GitHubApi, reads: &Value) -> Result<Value, ForgeError> {
         let path = |key: &str| {
             reads
                 .get("reads")
@@ -813,8 +908,29 @@ impl GitHubService {
             "checkpoint".into(),
             reads.get("checkpoint").cloned().unwrap_or(Value::Null),
         );
+        // v1 reads the comparison only after the destination is found to have moved and no open or merged pull
+        // request exists (`ci_recovery.start_destination_update`, `ci_recovery.py:471-481`); a read it would not make
+        // is not made, and the decider refuses on the first two before it looks for the third.
+        let moved = {
+            let target = reads.get("target_branch").and_then(Value::as_str);
+            let head = branch.get("commit").and_then(|c| c.get("sha")).and_then(Value::as_str);
+            branch.get("name").and_then(Value::as_str) == target
+                && head.is_some_and(sha40)
+                && head != reads.get("base_commit").and_then(Value::as_str)
+        };
+        let quiet = pulls.as_array().is_some_and(|rows| {
+            rows.iter().all(|row| {
+                row.is_object()
+                    && row.get("state").and_then(Value::as_str) == Some("closed")
+                    && !row.get("merged_at").is_some_and(truthy)
+            })
+        });
         observation.insert("branch".into(), branch);
         observation.insert("pulls".into(), pulls);
+        if !moved || !quiet {
+            observation.insert("compare_missing".into(), Value::Bool(true));
+            return Ok(Value::Object(observation));
+        }
         match api.read(&path("compare")?).await {
             Ok(compare) => {
                 observation.insert("compare".into(), compare);
@@ -841,6 +957,29 @@ impl GitHubService {
         let api = self
             .project_api(view, project_id)
             .map_err(|_| ForgeError::unavailable(NOT_CONFIGURED))?;
+        self.followup_with(api, read).await
+    }
+
+    /// [`GitHubService::followup_reads`] for the run that the request names (`PrepareRead::parent_id`): the project is
+    /// the run's, resolved before the first read, so no view is held across one. This is the form a facade calls from
+    /// a task that must be `Send`.
+    pub async fn followup_run_reads(
+        &self,
+        live: Arc<crate::live_state::LiveState>,
+        read: &PrepareRead,
+    ) -> Result<FollowupReads, ForgeError> {
+        let project = live
+            .run(&read.parent_id)
+            .map(|run| run.project().to_string())
+            .unwrap_or_default();
+        let api = self
+            .project_api(&*live, &project)
+            .map_err(|_| ForgeError::unavailable(NOT_CONFIGURED))?;
+        drop(live);
+        self.followup_with(api, read).await
+    }
+
+    async fn followup_with(&self, api: GitHubApi, read: &PrepareRead) -> Result<FollowupReads, ForgeError> {
         let branch = api.read(&read.branch_path()).await?;
         let compare = match read.compare_path(&branch) {
             Some(path) => Some(api.read(&path).await?),
@@ -851,6 +990,64 @@ impl GitHubService {
             compare,
             observed_at: epoch_seconds(self.clock.now()),
         })
+    }
+}
+
+/// Whether a pull request row is the exact open one a publication reconciliation asks about: the number, the
+/// canonical URL, the source branch of the run, the tested head, the destination and both repositories, not merged,
+/// open and not a draft (`swarmhub/publication.py:83-94`).
+fn open_pull_matches(request: &Value, pull: &Value) -> bool {
+    let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
+    let expected = request.get("expected").cloned().unwrap_or(Value::Null);
+    let (Some(repo), Some(run_id)) = (text(&expected, "repo"), text(request, "run_id")) else {
+        return false;
+    };
+    let number = request.get("pr_number").and_then(Value::as_i64);
+    let named = |side: &str| {
+        pull.get(side)
+            .and_then(|s| s.get("repo"))
+            .and_then(|r| text(r, "full_name"))
+            .is_some_and(|name| name.to_lowercase() == repo.to_lowercase())
+    };
+    number.is_some()
+        && pull.get("number").and_then(Value::as_i64) == number
+        && text(pull, "html_url").as_deref() == Some(&format!("https://github.com/{repo}/pull/{}", number.unwrap_or(0)))
+        && pull.get("head").and_then(|h| text(h, "sha")) == text(&expected, "head")
+        && pull.get("head").and_then(|h| text(h, "ref")).as_deref() == Some(&format!("codex/kordlet/{run_id}"))
+        && named("head")
+        && pull.get("base").and_then(|b| text(b, "ref")) == text(&expected, "target")
+        && named("base")
+        && pull.get("merged") == Some(&Value::Bool(false))
+        && text(pull, "state").as_deref() == Some("open")
+        && pull.get("draft") != Some(&Value::Bool(true))
+}
+
+/// What one pass of the clock does for the board tick before it ticks: v1's tick reads a project's branches itself
+/// (`BoardManager.tick`, `board.py:802`); the domain's tick reads what is stored, so the controller's own read of
+/// each project an autopilot card is about to merge in is stored first, as a worker's observation is. A read that
+/// fails is not repeated for 30 s.
+pub async fn refresh_board_branches(handle: &crate::startup::Handle) {
+    let Some(any) = handle.service_state(SERVICE) else {
+        return;
+    };
+    let Ok(service) = any.downcast::<GitHubService>() else {
+        return;
+    };
+    let live = handle.live();
+    let wanted = kordlet_domain::board::tick::branches_wanted(&*live, &service.config, service.clock.now());
+    for project in wanted {
+        let Some(record) = service.branch_observation(live.clone(), &project).await else {
+            continue;
+        };
+        let setting = kordlet_domain::command::system::Cmd::PollerSetting {
+            key: format!("github:{project}"),
+            data: record,
+        };
+        let submission = kordlet_domain::Submission::new(
+            kordlet_domain::Command::System(setting),
+            kordlet_domain::Actor::system(),
+        );
+        let _ = handle.submit_detailed(submission).await;
     }
 }
 
@@ -1571,12 +1768,13 @@ mod tests {
     #[tokio::test]
     async fn the_destination_read_takes_three_reads_and_marks_a_commit_github_never_saw() {
         let reads = json!({"checkpoint": {"job_id": "job-1", "attempt": 2, "base_commit": BASE},
+            "target_branch": "release", "base_commit": BASE,
             "reads": {"branch": "/branches/release", "pulls": "/pulls?state=all&head=owner%3Acodex%2Fkordlet%2Frun-1&base=release",
                 "compare": format!("/compare/{HEAD}...release")}});
         let seen = rig(
             vec![],
             vec![
-                printed(&json!({"name": "release", "commit": {"sha": BASE}})),
+                printed(&json!({"name": "release", "commit": {"sha": HEAD}})),
                 printed(&json!([])),
                 printed(&json!({"status": "diverged"})),
             ],
@@ -1595,7 +1793,7 @@ mod tests {
         let unseen = rig(
             vec![],
             vec![
-                printed(&json!({"name": "release"})),
+                printed(&json!({"name": "release", "commit": {"sha": HEAD}})),
                 printed(&json!([])),
                 refused(&json!({"message": "Not Found", "status": "404"})),
             ],
@@ -1607,7 +1805,7 @@ mod tests {
         let denied = rig(
             vec![],
             vec![
-                printed(&json!({})),
+                printed(&json!({"name": "release", "commit": {"sha": HEAD}})),
                 printed(&json!([])),
                 refused(&json!({"status": "401"})),
             ],

@@ -33,7 +33,16 @@ pub fn routes() -> Router<AppState> {
 
 /// The answer for a path or method no route serves: authentication first, as v1 resolves the caller before routing
 /// any API path, then 404 `Unknown route`.
-async fn unrouted(_caller: Identity) -> ApiError {
+async fn unrouted(caller: Identity, uri: http::Uri) -> ApiError {
+    // v1 sends a worker credential to the worker routes only; any other `/api/v1/` path is behind the controller gate,
+    // which refuses it before it looks for a route (`swarmhub/server.py:578`).
+    let path = uri.path();
+    if caller.role == crate::auth::identity::Role::Worker
+        && path.starts_with("/api/v1/")
+        && !path.starts_with("/api/v1/workers/")
+    {
+        return ApiError::Forbidden("Controller credential required".to_string());
+    }
     ApiError::UnknownRoute
 }
 

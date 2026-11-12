@@ -31,6 +31,9 @@ use crate::evidence_q::ordered::{Json, Obj};
 use crate::evidence_q::{current_jobs, run_facts, status_text};
 use crate::pipeline::StepOptions;
 use crate::prompts::{EvidenceAnswerVars, PromptKey, PromptVars};
+use crate::publication::followups::{
+    Prepare, finish_merge_followup, prepare_merge_followup, start_merge_followup, start_task_followup,
+};
 use crate::reply::Reply;
 use crate::view::{View, fields_set, v1_event};
 
@@ -697,8 +700,32 @@ pub fn message(ctx: &mut Ctx<'_>, run_id: &str, body: &Doc, context: &ActionCont
     message_with(&crate::evidence_q::Live, ctx, run_id, body, context)
 }
 
+/// The id of a project's workspace conversation (`run-workspace-` and the first 20 hex digits of the SHA-256 of the
+/// project id, v1 `live.workspace_run`).
+pub fn workspace_run_id(project: &str) -> String {
+    format!("run-workspace-{}", &to_hex(&sha256(project.as_bytes()))[..20])
+}
+
+/// v1 `live.workspace_run` (`swarmhub/live.py:506-516`): the project's one durable workspace conversation, created
+/// when the first question about the whole workspace arrives. The route names the project in the body of the
+/// question (`project`); the run is created only under the id that project's workspace has.
+fn create_workspace_run(ctx: &mut Ctx<'_>, run_id: &str, body: &Doc) -> Result<Vec<NewEvent>, Rejection> {
+    let Some(project) = body.get("project").and_then(Value::as_str) else {
+        return Ok(Vec::new());
+    };
+    if ctx.view.run(run_id).is_some() || workspace_run_id(project) != run_id {
+        return Ok(Vec::new());
+    }
+    let settings = crate::config::effective_project(ctx.view, ctx.config, project)?.to_v1();
+    let at = stamp(ctx.now);
+    let doc = json!({"id": run_id, "project": project, "idea": "Workspace conversation", "summary": "",
+        "status": "completed", "kind": "workspace", "source": "workspace", "created_at": at, "updated_at": at,
+        "cycle": 0, "brain_harness": settings.get("planner_harness").cloned().unwrap_or(json!("codex"))});
+    let run = Run::from_v1(&doc).map_err(|_| Rejection::BadRequest("Invalid workspace conversation".into()))?;
+    Ok(crate::view::put(None, &run).into_iter().collect())
+}
+
 /// [`message`] with the seams given.
-#[allow(clippy::too_many_lines)]
 pub fn message_with(
     host: &dyn Host,
     ctx: &mut Ctx<'_>,
@@ -706,6 +733,30 @@ pub fn message_with(
     body: &Doc,
     context: &ActionContext,
 ) -> Result<Decision, Rejection> {
+    let created = create_workspace_run(ctx, run_id, body)?;
+    if created.is_empty() {
+        return message_inner(host, ctx, run_id, body, context);
+    }
+    let mut decision = on_top(ctx, &created, |ctx| message_inner(host, ctx, run_id, body, context))?;
+    let mut events = created;
+    events.append(&mut decision.events);
+    decision.events = events;
+    Ok(decision)
+}
+
+#[allow(clippy::too_many_lines)]
+fn message_inner(
+    host: &dyn Host,
+    ctx: &mut Ctx<'_>,
+    run_id: &str,
+    body: &Doc,
+    context: &ActionContext,
+) -> Result<Decision, Rejection> {
+    // The shell's reading of the live feed, which a `View` has no way to see (see [`LIVE_STATUS_KEY`]).
+    let mut stripped = body.clone();
+    let live_status = stripped.remove(LIVE_STATUS_KEY);
+    let _live = crate::brainstorm::LiveSlot::hold(live_status.clone());
+    let body = &stripped;
     if let Some(saved) = ctx.view.run(run_id)
         && let Some(reason) = work_block_reason(ctx.view, ctx.config, &saved, ctx.now)
     {
@@ -807,11 +858,21 @@ pub fn message_with(
         || steps_now
             .iter()
             .any(|j| j.status() == Some(step::StepStatus::Running) && j.stage() != "answer");
-    let progress = host.is_progress_question(&text);
+    let progress = match &live_status {
+        Some(live) => live.get("progress") == Some(&Value::Bool(true)),
+        None => host.is_progress_question(&text),
+    };
     let normalized = normalized_question(&text);
     if progress && kind != "brainstorm" && (active || normalized != "status") {
         let body_text = if active {
-            host.run_status_text(ctx.view, &run)
+            match live_status
+                .as_ref()
+                .and_then(|live| live.get("text"))
+                .and_then(Value::as_str)
+            {
+                Some(live_text) => live_text.to_string(),
+                None => host.run_status_text(ctx.view, &run),
+            }
         } else {
             status_text(host, ctx.view, ctx.config, &run.to_v1(), false)
         };
@@ -998,9 +1059,33 @@ pub fn message_with(
         extra["dispatch_message"] = json!("This run's source is no longer enrolled for a new checkout.");
     }
     if let (Some(source), Some(delegated)) = (&delegated_source, &delegated_run) {
+        // v1 `_copy_bundle` (`followups.py:191-217`): the answer step gets a bundle of its own, a new artifact of the
+        // question's run and of this step that records where it came from. The bytes are in the content store by
+        // checksum, so only the metadata is new.
+        let mut bundle = source.get("bundle").cloned().unwrap_or(Value::Null);
+        if let Some(original) = bundle.get("id").and_then(Value::as_str).map(str::to_string) {
+            let origin = ctx
+                .view
+                .entity(crate::complete::ARTIFACT_KIND, &original)
+                .unwrap_or_else(|| json!({}));
+            let artifact_id = new_id("artifact", ctx.now, ctx.entropy);
+            let meta = json!({"id": artifact_id, "name": "continuation.bundle", "sha256": bundle.get("sha256"),
+                "size": origin.get("size"), "run_id": run.id(), "project": run.project(), "job_id": step.id(),
+                "kind": "git_bundle", "suffix": ".bundle", "mime": "application/octet-stream",
+                "created_at": stamp(ctx.now),
+                "provenance": {"source_run_id": origin.get("run_id"), "source_conversation_run_id": run.id(),
+                    "source_artifact_id": original}});
+            events.push(fields_set(
+                crate::complete::ARTIFACT_KIND,
+                &artifact_id,
+                obj_of(meta),
+                vec![],
+            ));
+            bundle["id"] = json!(artifact_id);
+        }
         extra["delegated_source"] = json!({"base_commit": source.get("base_commit"), "head": source.get("head"),
             "source_context": source.get("source_context"), "source_run_id": s(delegated, "id"),
-            "bundle": source.get("bundle")});
+            "bundle": bundle});
     }
     step_set(&mut events, step.id(), extra, &[]);
     // v1 raises from here when the worker list is invalid, which refuses the whole question.
@@ -1175,6 +1260,33 @@ fn evidence_of(host: &dyn Host, ctx: &Ctx<'_>, saved: &Value) -> Obj {
 
 /// The reason v1 records when the publication preparation of a merge follow-up fails (`followups.py:351`).
 pub const PREPARE_ERROR: &str = "The merge target or publication enrollment could not be prepared";
+/// The body slot in which the shell hands `followup_execute` its reads of the destination (see there).
+pub const FOLLOWUP_READS_KEY: &str = "publication_reads";
+/// The body slot in which the shell hands [`message_with`] what the live feed says about a question to a run:
+/// `{"progress": bool, "text": string, "activity": {job id: [line]}, "workspace": {...}}`, whether it is a progress
+/// question (v1 `live.is_progress_question`) and, for one, the status text of the run (`live.run_status_text`), the
+/// recent activity of the run's running steps (`live.live_activity`) and, for a workspace conversation, its facts
+/// (`live.workspace_facts`). All need the transcript, which the domain cannot read.
+/// The shell strips the slot from any client body first; without it no question is a progress question.
+pub const LIVE_STATUS_KEY: &str = "live_status";
+/// The request of the shell's reads as JSON (`parent_id`, `source_head`, `target_branch`, `integrated`).
+pub fn read_json(read: &crate::publication::followups::PrepareRead) -> Value {
+    json!({"parent_id": read.parent_id, "source_head": read.source_head,
+        "target_branch": read.target_branch, "integrated": read.integrated})
+}
+
+/// [`read_json`] read back.
+pub fn read_from_json(value: &Value) -> Option<crate::publication::followups::PrepareRead> {
+    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
+    Some(crate::publication::followups::PrepareRead {
+        parent_id: text("parent_id")?,
+        source_head: value.get("source_head").cloned().unwrap_or(Value::Null),
+        target_branch: text("target_branch")?,
+        integrated: text("integrated"),
+    })
+}
+/// The reply key under which `followup_execute` asks the shell for those reads.
+pub const FOLLOWUP_READ_REPLY: &str = "followup_read";
 
 fn context_value(context: &ActionContext) -> Value {
     json!({"task": context.task, "merge": context.merge, "deploy": context.deploy, "actor": context.actor})
@@ -1351,15 +1463,21 @@ pub fn followup_actions(
 /// v1 `followups.execute(c, run_id, body, context)` (`followups.py:318-400`): a task or merge request on a run.
 ///
 /// A merge, and a task that publishes, first read the destination on the forge (`prepare_merge_followup`). That read
-/// is I/O, which the domain does not do, and no facade carries its answer into this command yet, so here the
-/// preparation always takes v1's own failure path: the action is recorded as blocked with [`PREPARE_ERROR`]. A
-/// plain linked task starts as in v1.
+/// is I/O, which the domain does not do, so it is made in two passes, as the owner's reconciliation is. The first
+/// pass answers [`FOLLOWUP_READ_REPLY`] (the `PrepareRead` as JSON) beside the events of `refresh_actions`; the
+/// shell reads the destination and submits the same body again with its reads in the reserved slot
+/// [`FOLLOWUP_READS_KEY`] (`{"branch", "compare", "observed_at"}`, or `{"failed": true}` where v1 would have caught
+/// an error). The second pass finishes the preparation and starts the follow-up. The shell strips the slot from any
+/// client body first. A plain linked task starts as in v1 in one pass.
 pub fn followup_execute(
     ctx: &mut Ctx<'_>,
     run_id: &str,
     body: &Doc,
     context: &ActionContext,
 ) -> Result<Decision, Rejection> {
+    let mut body = body.clone();
+    let reads = body.remove(FOLLOWUP_READS_KEY);
+    let body = &body;
     let kind = request_kind(body)?;
     let text = body.get("text").and_then(Value::as_str);
     let Some(text) = text.filter(|t| (1..=12000).contains(&t.trim().chars().count())) else {
@@ -1414,10 +1532,46 @@ pub fn followup_execute(
     .get(&kind)
     .cloned()
     .unwrap_or_else(|| json!({}));
-    let prepare_error = (kind == "merge" || task_publication)
+    let needs_forge = (kind == "merge" || task_publication)
         && context.merge
         && !only_history
         && initial_ready.get("available").is_some_and(truthy);
+    // v1's `context["_publication_preflight"]`, or its `_publication_prepare_error` (any refusal of the preparation).
+    let mut preflight: Option<Value> = None;
+    let mut prepare_error = false;
+    if needs_forge {
+        let prepared = on_top(ctx, &events, |ctx| {
+            prepare_merge_followup(ctx.view, ctx.config, &parent, &request, &context_v, ctx.now)
+        });
+        match prepared {
+            Ok(Prepare::Ready(done)) => preflight = Some(done),
+            Ok(Prepare::Read(read)) => match &reads {
+                None => {
+                    let mut decision = Decision::events(events);
+                    decision.reply = Reply::V1(json!({FOLLOWUP_READ_REPLY: read_json(&read)}));
+                    return Ok(decision);
+                }
+                Some(reads) => {
+                    let observed_at = reads.get("observed_at").and_then(Value::as_f64);
+                    let finished = match (reads.get("branch"), observed_at) {
+                        (Some(branch), Some(observed_at)) => finish_merge_followup(
+                            &read,
+                            branch,
+                            reads.get("compare").filter(|c| !c.is_null()),
+                            observed_at,
+                        )
+                        .ok(),
+                        _ => None,
+                    };
+                    match finished {
+                        Some(done) => preflight = Some(done),
+                        None => prepare_error = true,
+                    }
+                }
+            },
+            Err(_) => prepare_error = true,
+        }
+    }
     let question = json!({"id": new_id("msg", ctx.now, ctx.entropy), "run_id": run_id, "role": "user", "text": text,
         "kind": kind, "created_at": stamp(ctx.now)});
     events.push(fields_set(
@@ -1440,17 +1594,35 @@ pub fn followup_execute(
     if readiness.get("available").is_some_and(truthy) {
         let started = if kind == "task" && !task_publication {
             on_top(ctx, &events, |ctx| start_linked_task(ctx, &parent, &request, context))
+                .map(|(started, more)| (started, more, json!("queued")))
         } else {
-            // A merge or a publishing task needs the forge preparation above; it never reaches here.
-            Err(Rejection::BadRequest(PREPARE_ERROR.into()))
+            let mut with_preflight = context_v.clone();
+            if let (Value::Object(c), Some(done)) = (&mut with_preflight, preflight.clone()) {
+                c.insert("_publication_preflight".into(), done);
+            }
+            on_top(ctx, &events, |ctx| {
+                if kind == "task" {
+                    start_task_followup(ctx, &parent, &request, &with_preflight)
+                } else {
+                    start_merge_followup(ctx, &parent, &request, &with_preflight)
+                }
+            })
+            .map(|decision| {
+                let started = match decision.reply {
+                    Reply::V1(value) => value,
+                    _ => Value::Null,
+                };
+                let status = started.get("status").cloned().unwrap_or_else(|| json!("queued"));
+                (started, decision.events, status)
+            })
         };
         match started {
-            Ok((started, more)) => {
+            Ok((started, more, status)) => {
                 events.extend(more);
                 if let (Value::Object(a), Value::Object(st)) = (&mut action, started) {
                     a.extend(st);
                 }
-                action["status"] = json!("queued");
+                action["status"] = status;
             }
             Err(_) => {
                 action["status"] = json!("blocked");

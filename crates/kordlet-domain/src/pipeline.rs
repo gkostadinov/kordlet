@@ -1122,11 +1122,8 @@ pub fn on_top_mut<R>(
 
 /// v1 `_public_run` (`controller.py:315-343`) over the view.
 ///
-/// `followup_actions` is v1's `followups.actions`, owned by the publication package; until that package exposes it
-/// to the pipeline the field carries v1's answer only where it does not need that package: the blocked form when
-/// the run's work is blocked, and `null` otherwise. This `null` is a known parity gap: v1 always returns the
-/// `{"task": {...}, "merge": {...}}` shape, which the UI and facade read as `run.followup_actions.task.available`.
-/// The integration adds a `publication::followups::actions` seam (P1-07) and calls it here.
+/// `followup_actions` is v1's `followups.actions(c, run)` (`answers::followup_actions`, with no caller context): the
+/// `{"task": {...}, "merge": {...}}` shape the UI and the facade read as `run.followup_actions.task.available`.
 pub fn public_run(view: &dyn View, config: &Config, run: &Run, now: TsUs) -> Value {
     let doc = run.to_v1();
     let map = doc.as_object().cloned().unwrap_or_default();
@@ -1134,7 +1131,7 @@ pub fn public_run(view: &dyn View, config: &Config, run: &Run, now: TsUs) -> Val
     let followups = match work_block_reason(view, config, &map, now) {
         Some(reason) => json!({"task": {"available": false, "reason": reason},
             "merge": {"available": false, "reason": reason}}),
-        None => Value::Null,
+        None => crate::answers::followup_actions(view, config, run, None, now),
     };
     let card = if py::truthy(g(&map, "card_id")) {
         raw_card(view, text(g(&map, "card_id")))
@@ -1195,10 +1192,36 @@ fn plan_display(view: &dyn View, run: &Map<String, Value>) -> Option<(Value, Val
     None
 }
 
-/// v1 `_public_job` (`controller.py:308-313`) over the view. An answer step's `dispatch` (v1's `_answer_dispatch`,
-/// owned by the answers package) is `null` here.
+/// What the read-only explanation of an answer step's dispatch needs of a [`Ctx`]: nothing but the view, the
+/// configuration and the time, so the prompts and the entropy it carries are never asked.
+struct NoDraw;
+
+impl crate::prompts::Prompts for NoDraw {
+    fn render(&self, _: PromptKey, _: &PromptVars) -> crate::prompts::Rendered {
+        crate::prompts::Rendered {
+            text: String::new(),
+            kit_hash: String::new(),
+        }
+    }
+    fn data(&self, _: &str) -> Option<&str> {
+        None
+    }
+    fn data_paths(&self, _: &str) -> Vec<&str> {
+        Vec::new()
+    }
+}
+
+impl kordlet_types::Entropy for NoDraw {
+    fn fill(&mut self, buf: &mut [u8]) {
+        buf.fill(0);
+    }
+}
+
+/// v1 `_public_job` (`controller.py:308-313`) over the view, with an answer step's `dispatch` (v1's
+/// `_answer_dispatch`, `answers::answer_dispatch`).
 pub fn public_step(view: &dyn View, config: &Config, step: &Step, now: TsUs) -> Value {
-    let retry = match view.run(step.run_id()) {
+    let run = view.run(step.run_id());
+    let retry = match &run {
         Some(run) => {
             let map = run.to_v1().as_object().cloned().unwrap_or_default();
             let job = step.to_v1().as_object().cloned().unwrap_or_default();
@@ -1206,7 +1229,45 @@ pub fn public_step(view: &dyn View, config: &Config, step: &Step, now: TsUs) -> 
         }
         None => json!({"available": false, "reason": "Run is unavailable"}),
     };
-    step.public_v1(retry, None)
+    let dispatch = match (&run, step.stage() == "answer") {
+        (Some(run), true) => {
+            let mut entropy = NoDraw;
+            let flags = kordlet_types::Flags::default();
+            let mut ctx = Ctx {
+                view,
+                now,
+                config,
+                flags: &flags,
+                prompts: &NoDraw,
+                entropy: &mut entropy,
+            };
+            Some(crate::answers::answer_dispatch(
+                &crate::evidence_q::Live,
+                &mut ctx,
+                &step.to_v1(),
+                run,
+            ))
+        }
+        _ => None,
+    };
+    let mut public = step.public_v1(retry, dispatch);
+    // v1 keeps the merge poll counters on the job document; here they are a volatile row (`publication::state`),
+    // which a v1 client still reads under the same key.
+    if let (Value::Object(map), Some(polling)) = (&mut public, crate::publication::state::polling(view, step)) {
+        map.insert(crate::publication::state::POLLING_KEY.to_string(), polling);
+    }
+    // A heartbeat renews a lease without an event, in the lease row; v1 renewed `lease_until` on the job document,
+    // which is what a client (and the conformance runner) reads to know how long a lease still lasts.
+    if step.status() == Some(step::StepStatus::Running)
+        && let (Value::Object(map), Some(lease)) = (
+            &mut public,
+            view.lease(step.id()).filter(|l| l.attempt == step.attempt()),
+        )
+        && let Some(until) = Number::from_f64(lease.lease_until_us as f64 / 1e6)
+    {
+        map.insert("lease_until".to_string(), Value::Number(until));
+    }
+    public
 }
 
 fn retry_advice_of(

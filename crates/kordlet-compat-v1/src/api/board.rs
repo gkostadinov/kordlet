@@ -15,10 +15,11 @@ use kordlet_api::state::AppState;
 use kordlet_domain::Command;
 use kordlet_domain::board::card::{BoardQuery, Doc};
 use kordlet_domain::command::card::Cmd;
+use kordlet_domain::command::system::Cmd as SystemCmd;
 use serde_json::{Map, Value, json};
 
 use crate::dto::board::{Frame, blocking, strict_query};
-use crate::dto::owner::{Caller, action_view, brain_auto, project_policy, truthy};
+use crate::dto::owner::{Caller, action_view, brain_auto, forge_reader, project_policy, truthy};
 use crate::dto::worker::{forbidden, json_body, ok, reply_response, submit};
 use crate::render::card::{board_view, card_view, drafts_view, trash_view};
 
@@ -213,6 +214,7 @@ async fn card_write(
     identity: Identity,
     id: String,
     request: Request,
+    refresh_branches: bool,
     make: impl FnOnce(String, Map<String, Value>) -> Cmd,
 ) -> Result<Response, ApiError> {
     let caller = Caller::of(&identity);
@@ -223,8 +225,32 @@ async fn card_write(
         let card = stored_card(&state, &id).await?;
         brain_card_check(&state, &caller, &body, Some(&card)).await?;
     }
+    if refresh_branches && body.get("lane").and_then(Value::as_str) == Some("done") {
+        store_branches(&state, &id).await;
+    }
     let command = Command::Card(make(id, body));
     reply_response(submit(&state, command, &caller.actor()).await?)
+}
+
+/// A move to Done verifies the destination through GitHub (`BoardManager.branches`). v1 reads the branch list on the
+/// spot; the decider reads what is stored, so the controller's own read is stored first, as a worker's observation is.
+async fn store_branches(state: &AppState, card_id: &str) {
+    let Ok(card) = stored_card(state, card_id).await else {
+        return;
+    };
+    let Some(project) = card.get("project").and_then(Value::as_str).map(str::to_string) else {
+        return;
+    };
+    let Some(reader) = forge_reader(state) else {
+        return;
+    };
+    if let Some(record) = reader.branches(project.clone()).await {
+        let command = Command::System(SystemCmd::PollerSetting {
+            key: format!("github:{project}"),
+            data: record,
+        });
+        let _ = submit(state, command, "system").await;
+    }
 }
 
 async fn card_update(
@@ -233,7 +259,7 @@ async fn card_update(
     Path(id): Path<String>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    card_write(state, identity, id, request, |card_id, body| Cmd::Update {
+    card_write(state, identity, id, request, false, |card_id, body| Cmd::Update {
         card_id,
         body,
     })
@@ -246,7 +272,7 @@ async fn card_move(
     Path(id): Path<String>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    card_write(state, identity, id, request, |card_id, body| Cmd::Move {
+    card_write(state, identity, id, request, true, |card_id, body| Cmd::Move {
         card_id,
         body,
     })

@@ -1912,7 +1912,11 @@ pub fn public(view: &dyn View, config: &Config, now: TsUs, project_id: &str, pro
 pub fn list(view: &dyn View, config: &Config, now: TsUs, archived: bool) -> Value {
     let hidden = archived_projects(view);
     let mut projects = Vec::new();
-    for (id, project) in config::effective_projects(view, config) {
+    // v1 lists the projects of the configuration file first and the ones the owner added after them. Both groups
+    // are in id order here, as a JSON object keeps no order of its own.
+    let mut ordered: Vec<(String, Value)> = config::effective_projects(view, config).into_iter().collect();
+    ordered.sort_by_key(|(id, _)| !config.projects.contains_key(id));
+    for (id, project) in ordered {
         if hidden.contains_key(&id) != archived {
             continue;
         }

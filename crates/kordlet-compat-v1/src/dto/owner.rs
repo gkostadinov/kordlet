@@ -18,8 +18,9 @@ use futures_util::future::BoxFuture;
 use kordlet_api::auth::identity::{Identity, Role};
 use kordlet_api::errors::ApiError;
 use kordlet_api::state::AppState;
+use kordlet_controller::github::GitHubService;
 use kordlet_domain::command::run::ActionContext;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::dto::worker::{brain_grants, brain_scope, forbidden};
 
@@ -233,12 +234,83 @@ pub trait PublicationRead: Send + Sync {
     /// Reads `request` (the domain's `publication_reconcile_read`): answers `{"pull": ..., "branch": ...}` rows as
     /// the forge returned them, or the refusal text.
     fn read(&self, request: Value) -> BoxFuture<'static, Result<Map<String, Value>, String>>;
+
+    /// Reads the destination of a merge follow-up (the domain's `followup_read` request: a `PrepareRead` as JSON):
+    /// answers `{"branch", "compare", "observed_at"}` as the forge returned them, or the refusal text.
+    fn followup(&self, request: Value) -> BoxFuture<'static, Result<Value, String>>;
+
+    /// Reads what the owner's "bring up to date" needs of the destination (the domain's `update_reads` answer for
+    /// `run_id`): answers the `github` observation, or the refusal text.
+    fn destination(&self, run_id: String, reads: Value) -> BoxFuture<'static, Result<Value, String>>;
+
+    /// The branch list of `project` as the controller's own forge read saw it, in the shape of a worker's
+    /// observation (the `github:<project>` setting), or `None` when one is stored already or none can be read.
+    fn branches(&self, project: String) -> BoxFuture<'static, Option<Value>>;
 }
 
-/// The forge reader the controller registered, if any.
+/// The forge reader the controller registered, if any: a service that registered one under [`FORGE_SERVICE`], else
+/// the controller's own forge service (`kordlet_controller::github`), which cannot implement this facade trait
+/// itself because the controller does not depend on this crate.
 pub fn forge_reader(state: &AppState) -> Option<Arc<dyn PublicationRead>> {
-    let any = state.controller.service_state(FORGE_SERVICE)?;
-    any.downcast_ref::<Arc<dyn PublicationRead>>().cloned()
+    if let Some(any) = state.controller.service_state(FORGE_SERVICE) {
+        return any.downcast_ref::<Arc<dyn PublicationRead>>().cloned();
+    }
+    let any = state.controller.service_state(kordlet_controller::github::SERVICE)?;
+    let service = any.downcast::<GitHubService>().ok()?;
+    Some(Arc::new(ForgeRead {
+        service,
+        controller: state.controller.clone(),
+    }))
+}
+
+/// [`PublicationRead`] over the controller's forge service.
+struct ForgeRead {
+    service: Arc<GitHubService>,
+    controller: kordlet_controller::Handle,
+}
+
+impl PublicationRead for ForgeRead {
+    fn read(&self, request: Value) -> BoxFuture<'static, Result<Map<String, Value>, String>> {
+        let service = self.service.clone();
+        let live = self.controller.live();
+        Box::pin(async move {
+            service
+                .reconcile_run_observation(live, &request)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn followup(&self, request: Value) -> BoxFuture<'static, Result<Value, String>> {
+        let service = self.service.clone();
+        let live = self.controller.live();
+        Box::pin(async move {
+            let read = kordlet_domain::answers::read_from_json(&request)
+                .ok_or_else(|| "Invalid follow-up read request".to_string())?;
+            let reads = service
+                .followup_run_reads(live, &read)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!({"branch": reads.branch, "compare": reads.compare, "observed_at": reads.observed_at}))
+        })
+    }
+
+    fn destination(&self, run_id: String, reads: Value) -> BoxFuture<'static, Result<Value, String>> {
+        let service = self.service.clone();
+        let live = self.controller.live();
+        Box::pin(async move {
+            service
+                .destination_run_observation(live, &run_id, &reads)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn branches(&self, project: String) -> BoxFuture<'static, Option<Value>> {
+        let service = self.service.clone();
+        let live = self.controller.live();
+        Box::pin(async move { service.branch_observation(live, &project).await })
+    }
 }
 
 /// A route that matched nothing it knows: v1's 404 for the owner, the credential refusal otherwise.
