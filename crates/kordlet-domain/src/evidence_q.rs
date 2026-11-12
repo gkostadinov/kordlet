@@ -18,7 +18,8 @@
 //! Redaction: v1 passes every text through `adapters.redact` here. The domain cannot name the redaction code (it
 //! lives in `kordlet-secrets`, and the domain depends only on `kordlet-types`), so the texts it reads were
 //! redacted at ingress before they reached the journal (`ARCHITECTURE.md` 10.1); this module removes control
-//! characters and clips, as v1 does after redacting.
+//! characters and clips, as v1 does after redacting. The ingress points that must redact, and every v1 site
+//! that did, are listed under "Flagged differences" in the documentation of `brainstorm`.
 
 use std::collections::BTreeMap;
 
@@ -1939,6 +1940,623 @@ mod tests {
         assert_eq!(Json::Obj(facts.clone()).dumps(false).chars().count(), 6669);
         assert_eq!(facts.str("idea").map(|s| s.chars().count()), Some(4000));
         assert_eq!(facts.str("summary").map(|s| s.chars().count()), Some(1200));
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // The behaviours of v1's `tests/test_question_evidence.py`: what a question may see, and what it may never see.
+    //
+    // Every planted marker (`PRIVATE_*_NEVER`) sits in a field v1's whitelists do not copy: private context
+    // references, token files, headers, diagnostics, raw events and leases. It must be absent from `run_facts`,
+    // from `status_text` and, in the flow tests, from the queued answer prompt. v1 also redacts credential-shaped
+    // text in each copied string (`question_evidence.py:15`); the domain cannot name the redaction code, so the
+    // texts it reads were redacted at ingress (see the module documentation) and the assertions about a planted
+    // `Authorization` value are made on fields the whitelist does not copy at all.
+
+    /// The records of v1's `QuestionEvidenceTests.setUp`: a completed parent, a running child that continues it,
+    /// the merge request that links them and the child's implementation step.
+    struct Q {
+        view: MemView,
+        config: Config,
+        parent: Value,
+        child: Value,
+    }
+
+    fn put_run(view: &mut MemView, doc: &Value) {
+        view.put(&Run::from_v1(doc).expect("a run"));
+    }
+
+    fn put_message(view: &mut MemView, doc: &Value) {
+        view.put(&crate::entities::message::Message::from_v1(doc).expect("a message"));
+    }
+
+    fn h(c: char) -> String {
+        c.to_string().repeat(40)
+    }
+
+    fn question_fixture() -> Q {
+        let mut view = MemView::new();
+        let parent = json!({"id": "run-parent", "project": "demo", "status": "completed", "cycle": 2,
+            "idea": "The original human feature", "summary": "Original source was verified; no publication was requested at that time.",
+            "brain_harness": "codex", "base_commit": h('a'), "verified_commit": h('b'), "target_branch": "release",
+            "source_context": {"github_repo": "owner/repo", "branch": "main"}, "completion_action": "verify",
+            "completion": {"action": "verify", "head": h('b')}});
+        let child = json!({"id": "run-child", "project": "demo", "status": "implementing", "cycle": 0,
+            "idea": "Merge the verified results", "summary": "Integrating onto the current target", "brain_harness": "codex",
+            "base_commit": h('c'), "target_branch": "release", "source_context": {"github_repo": "owner/repo", "branch": "release"},
+            "continuation": {"source_run_id": "run-parent", "source_head": h('b')}});
+        put_run(&mut view, &parent);
+        put_run(&mut view, &child);
+        put_message(
+            &mut view,
+            &json!({"id": "msg-merge-action", "run_id": "run-parent", "role": "assistant", "source": "controller_action",
+            "text": "Started a verified merge operation", "status": "queued",
+            // v1's fixture stores "queued" and `followups.refresh_actions` (P1-06, behind `Host`) moves the action to
+            // "running" before any question is answered; the records here are the refreshed ones.
+            "action": {"kind": "merge", "status": "running", "source_run_id": "run-parent", "run_id": "run-child",
+                "card_id": "card-child", "source_head": h('b'), "target_branch": "release"}}),
+        );
+        put_step(
+            &mut view,
+            json!({"id": "job-child-impl", "run_id": "run-child", "project": "demo", "stage": "implement", "status": "running",
+            "attempt": 1, "cycle": 0, "worker_id": "worker", "machine": "host-a", "harness": "codex", "lease_until": 9_999_999_999i64,
+            "result": {}}),
+        );
+        Q {
+            view,
+            config: Config::from_v1(&json!({"evidence_answer_workers": ["worker"], "projects": {"demo": {
+                "authorization": "Only this question evidence fixture", "allowed_harnesses": ["codex"],
+                "test_commands": [["@python", "check.py"]]}}})),
+            parent,
+            child,
+        }
+    }
+
+    impl Q {
+        fn facts(&self, run: &Value) -> Map<String, Value> {
+            to_map(&run_facts(&host(), &self.view, &self.config, run))
+        }
+
+        fn text(&self, run: &Value, detailed: bool) -> String {
+            status_text(&host(), &self.view, &self.config, run, detailed)
+        }
+
+        /// v1's `merged()`: the child's merge finished.
+        fn merged(&mut self) {
+            let mut child = self.child.clone();
+            child["status"] = json!("completed");
+            child["verified_commit"] = json!(h('d'));
+            child["merge_job_id"] = json!("job-child-merge");
+            child["completion"] = json!({"action": "merge", "head": h('d'), "target_branch": "release", "merge_job_id": "job-child-merge"});
+            put_run(&mut self.view, &child);
+            self.child = child;
+            let mut implement = self.view.step("job-child-impl").expect("step").to_v1();
+            implement["status"] = json!("succeeded");
+            put_step(&mut self.view, implement);
+            put_step(
+                &mut self.view,
+                json!({"id": "job-child-merge", "run_id": "run-child", "project": "demo", "stage": "merge", "status": "succeeded",
+                "cycle": 0, "result": {"ok": true, "data": {"merge": {"merged": true, "target_branch": "release", "head": h('d'),
+                    "pr_url": "https://github.com/owner/repo/pull/123"}}}}),
+            );
+        }
+
+        /// v1's `waiting()`: the child's publication waits on the checks of a pinned pull request.
+        fn waiting(&mut self) -> Value {
+            let commands: Vec<Value> = (0..6).map(|n| json!(["@python", format!("check{n}.py")])).collect();
+            let mut child = self.child.clone();
+            child["status"] = json!("merging");
+            child["summary"] = json!("Waiting for GitHub checks on the existing PR");
+            child["tested_commit"] = json!(h('d'));
+            child["verified_commit"] = json!(h('d'));
+            child["tested_job_id"] = json!("job-child-test");
+            child["review_job_id"] = json!("job-child-review");
+            child["publication_wait"] = json!({"status": "waiting", "job_id": "job-child-merge", "pr_number": 258,
+                "not_before": 9_999_999_999i64, "attempt": 6, "limit": 90, "summary": "Waiting for GitHub checks"});
+            put_run(&mut self.view, &child);
+            self.child = child.clone();
+            let mut implement = self.view.step("job-child-impl").expect("step").to_v1();
+            implement["status"] = json!("succeeded");
+            put_step(&mut self.view, implement);
+            for stage in ["test", "review"] {
+                let mut data = json!({"git": {"base_commit": h('c'), "head": h('d')}});
+                if stage == "test" {
+                    data["commands"] = Value::Array(
+                        commands
+                            .iter()
+                            .map(|argv| json!({"argv": argv, "returncode": 0}))
+                            .collect(),
+                    );
+                }
+                let summary = if stage == "review" {
+                    "{\"approved\":true,\"summary\":\"Exact source independently reviewed\"}"
+                } else {
+                    "Checks passed"
+                };
+                put_step(
+                    &mut self.view,
+                    json!({"id": format!("job-child-{stage}"), "run_id": "run-child", "project": "demo", "stage": stage,
+                    "status": "succeeded", "attempt": 1, "cycle": 0, "result": {"ok": true, "summary": summary, "data": data}}),
+                );
+            }
+            put_step(
+                &mut self.view,
+                json!({"id": "job-child-merge", "run_id": "run-child", "project": "demo", "stage": "merge", "status": "queued",
+                "attempt": 6, "cycle": 0, "publication_pending": {"pending": true, "pr_number": 258,
+                    "pr_url": "https://github.com/owner/repo/pull/258", "head": h('d'), "target_branch": "release", "phase": "waiting_checks"},
+                "publication_polling": {"polls": 6}, "result": {}}),
+            );
+            child
+        }
+    }
+
+    /// The text of everything a question may be shown, for the absence checks.
+    fn everything(q: &Q, run: &Value) -> String {
+        let facts = Json::Obj(run_facts(&host(), &q.view, &q.config, run)).dumps(false);
+        format!("{facts}\n{}\n{}", q.text(run, false), q.text(run, true))
+    }
+
+    #[test]
+    fn the_fact_whitelist_excludes_private_context_headers_and_unknown_metadata() {
+        let mut q = question_fixture();
+        let mut run = q.parent.clone();
+        run["private_context_ref"] = json!({"token": "PRIVATE_CONTEXT_NEVER"});
+        run["token_file"] = json!("/private/PRIVATE_CONTEXT_NEVER");
+        run["completion"]["headers"] = json!({"Authorization": "PRIVATE_CONTEXT_NEVER"});
+        let mut child = q.child.clone();
+        child["private_context_ref"] = json!({"body": "PRIVATE_CONTEXT_NEVER"});
+        put_run(&mut q.view, &child);
+        let encoded = everything(&q, &run);
+        assert!(!encoded.contains("PRIVATE_CONTEXT_NEVER"), "{encoded}");
+        assert!(!encoded.contains("private_context_ref"), "{encoded}");
+        assert!(!encoded.contains("token_file"), "{encoded}");
+    }
+
+    #[test]
+    fn a_pending_linked_merge_shows_the_source_and_destination_branches() {
+        let q = question_fixture();
+        let facts = q.facts(&q.parent);
+        assert_eq!(facts["source_context"]["branch"], "main");
+        assert_eq!(facts["target_branch"], "release");
+        assert_eq!(facts["completion"]["action"], "verify");
+        let linked = &facts["linked_actions"][0];
+        assert_eq!(linked["status"], "running");
+        assert_eq!(linked["child_status"], "implementing");
+        assert_eq!(linked["source_context"]["branch"], "release");
+        assert_eq!(linked["current_stage"]["machine"], "host-a");
+        assert_eq!(linked["current_stage"]["stage"], "implement");
+    }
+
+    #[test]
+    fn the_actual_child_merge_proof_is_what_the_summary_reports() {
+        // v1 refreshes the parent's publication from the child before answering (`followups.refresh_actions`, P1-06);
+        // what this module owns is reporting that recorded proof first and leaving the original receipt alone.
+        let mut q = question_fixture();
+        q.merged();
+        let mut parent = q.parent.clone();
+        parent["publication"] = json!({"status": "merged", "target_branch": "release", "integrated_head": h('d'),
+            "source_head": h('b'), "pr_url": "https://github.com/owner/repo/pull/123", "run_id": "run-child"});
+        let facts = q.facts(&parent);
+        assert_eq!(facts["publication"]["status"], "merged");
+        assert!(
+            facts["publication"]["pr_url"]
+                .as_str()
+                .is_some_and(|u| u.ends_with("/pull/123"))
+        );
+        let summary = q.text(&parent, false);
+        assert!(summary.starts_with("Merged into release."), "{summary}");
+        assert!(summary.contains(&h('d')), "{summary}");
+        assert!(summary.contains("historical receipt did not publish"), "{summary}");
+        assert_eq!(
+            parent["completion"], q.parent["completion"],
+            "the original completion is unchanged"
+        );
+    }
+
+    #[test]
+    fn details_omit_old_plan_dumps_and_show_current_checks_with_historical_counts() {
+        let mut q = question_fixture();
+        for n in 0..15 {
+            put_step(
+                &mut q.view,
+                json!({"id": format!("old-plan-{n}"), "run_id": "run-parent", "project": "demo", "stage": "plan", "status": "failed",
+                "cycle": 0, "result": {"summary": "OLD_PLAN_DUMP_NEVER ".repeat(1000)}}),
+            );
+        }
+        for stage in ["implement", "test", "review"] {
+            let mut data = json!({"git": {"head": h('b')}});
+            if stage == "test" {
+                data["commands"] = json!([{"argv": ["@python", "check.py"], "returncode": 0}]);
+            }
+            put_step(
+                &mut q.view,
+                json!({"id": format!("current-{stage}"), "run_id": "run-parent", "project": "demo", "stage": stage, "status": "succeeded",
+                "cycle": 2, "worker_id": "worker", "harness": "codex",
+                "result": {"summary": format!("CURRENT_CHECK_{stage}"), "data": data}}),
+            );
+        }
+        let answer = q.text(&q.parent, true);
+        assert!(!answer.contains("OLD_PLAN_DUMP_NEVER"), "{answer}");
+        assert!(answer.contains("CURRENT_CHECK_test"), "{answer}");
+        assert!(answer.contains("1 trusted commands; exits 0"), "{answer}");
+        assert!(answer.contains("Historical receipts omitted: 15 jobs"), "{answer}");
+        assert!(answer.contains("Current source cycle 2"), "{answer}");
+        assert!(answer.contains("Linked merge: running"), "{answer}");
+        assert!(answer.chars().count() < 5000, "{}", answer.chars().count());
+    }
+
+    #[test]
+    fn a_requeued_publication_has_its_attempts_pinned_pr_and_validated_checks() {
+        let mut q = question_fixture();
+        let child = q.waiting();
+        let facts = q.facts(&q.parent);
+        let linked = &facts["linked_actions"][0];
+        assert_eq!(linked["child_summary"], child["summary"]);
+        assert_eq!(linked["publication_wait"]["pr_number"], 258);
+        assert_eq!(linked["publication_wait"]["not_before"], 9_999_999_999i64);
+        let phase = &linked["current_stage"];
+        assert_eq!(
+            (phase["status"].clone(), phase["attempt"].clone()),
+            (json!("queued"), json!(6))
+        );
+        assert_eq!(phase["publication_pending"]["head"], json!(h('d')));
+        assert_eq!(phase["publication_polling"]["polls"], 6);
+        assert!(
+            phase["execution_state"]
+                .as_str()
+                .is_some_and(|s| s.contains("after_prior_publication_attempt"))
+        );
+        let checks = &linked["latest_checks"];
+        assert_eq!(
+            checks["test"]["commands"],
+            json!({"count": 6, "exit_codes": [0, 0, 0, 0, 0, 0]})
+        );
+        assert_eq!(checks["review"]["controller_validated"], true);
+        assert_eq!(checks["review"]["approved"], true);
+        let direct = q.facts(&child);
+        assert_eq!(direct["publication_wait"]["pr_number"], 258);
+        assert_eq!(direct["latest_checks"]["review"]["approved"], true);
+        let text = q.text(&q.parent, false);
+        for expected in [
+            "Waiting for GitHub checks on PR #258 after merge attempt 6",
+            "6 trusted commands passed",
+            "Verified Review: approved",
+            "Original source branch: main",
+            "Linked source branch: release",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+    }
+
+    #[test]
+    fn unvalidated_or_failed_checks_do_not_gain_approved_claims() {
+        let mut q = question_fixture();
+        q.waiting();
+        let mut review = q.view.step("job-child-review").expect("step").to_v1();
+        review["result"]["ok"] = json!(false);
+        put_step(&mut q.view, review);
+        let mut test = q.view.step("job-child-test").expect("step").to_v1();
+        test["result"]["data"]["commands"][0]["returncode"] = json!(1);
+        put_step(&mut q.view, test);
+        let facts = q.facts(&q.parent);
+        let checks = &facts["linked_actions"][0]["latest_checks"];
+        assert_eq!(checks["test"]["controller_validated"], false);
+        assert!(checks["test"].get("commands").is_none());
+        assert_eq!(checks["review"]["controller_validated"], false);
+        assert!(checks["review"].get("approved").is_none());
+    }
+
+    #[test]
+    fn the_latest_blocked_destination_failure_is_bounded_and_available() {
+        let mut q = question_fixture();
+        q.waiting();
+        let mut merge = q.view.step("job-child-merge").expect("step").to_v1();
+        merge["status"] = json!("blocked");
+        merge["result"] = json!({"ok": false, "summary": format!("Destination changed; integrate and retest. {}", "x".repeat(1000)),
+            "data": {"failure": {"category": "publication", "reason": "destination_changed", "headers": "PRIVATE_NEVER"}}});
+        put_step(&mut q.view, merge);
+        let facts = q.facts(&q.parent);
+        let latest = &facts["linked_actions"][0]["latest_failure"];
+        assert_eq!(
+            (latest["stage"].clone(), latest["reason"].clone()),
+            (json!("merge"), json!("destination_changed"))
+        );
+        assert!(
+            latest["summary"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("Destination changed"))
+        );
+        assert!(latest["summary"].as_str().is_some_and(|s| s.chars().count() <= 400));
+        assert!(!latest.to_string().contains("PRIVATE_NEVER"));
+    }
+
+    #[test]
+    fn duplicate_links_compact_metadata_without_private_fields_or_unbounded_facts() {
+        let mut q = question_fixture();
+        let mut child = q.waiting();
+        child["summary"] = json!("Safe bounded summary ".repeat(1000));
+        child["publication_wait"]["headers"] = json!("PRIVATE_NEVER");
+        child["publication_wait"]["token_file"] = json!("PRIVATE_NEVER");
+        put_run(&mut q.view, &child);
+        let mut merge = q.view.step("job-child-merge").expect("step").to_v1();
+        merge["publication_pending"]["private_context_ref"] = json!("PRIVATE_NEVER");
+        merge["publication_polling"]["lease_token"] = json!("PRIVATE_NEVER");
+        put_step(&mut q.view, merge);
+        let original = q.view.messages_of_run("run-parent")[0].to_v1();
+        for n in 0..20 {
+            let mut duplicate = original.clone();
+            duplicate["id"] = json!(format!("msg-duplicate-{n}"));
+            put_message(&mut q.view, &duplicate);
+        }
+        let facts = q.facts(&q.parent);
+        assert_eq!(facts["linked_actions"].as_array().map(Vec::len), Some(1));
+        assert_eq!(facts["linked_actions"][0]["request_count"], 21);
+        assert_eq!(
+            facts["linked_actions"][0]["child_summary"]
+                .as_str()
+                .map(|s| s.chars().count()),
+            Some(400)
+        );
+        let encoded = Json::Obj(run_facts(&host(), &q.view, &q.config, &q.parent)).dumps(false);
+        assert!(encoded.chars().count() <= 8000, "{}", encoded.chars().count());
+        for marker in ["PRIVATE_NEVER", "argv", "lease_token"] {
+            assert!(!everything(&q, &q.parent).contains(marker), "{marker}");
+        }
+    }
+
+    #[test]
+    fn ci_progress_is_first_bounded_and_does_not_repeat_old_helper_failures() {
+        let q = question_fixture();
+        let mut run = q.parent.clone();
+        run["status"] = json!("blocked");
+        run["ci_recovery"] = json!({"status": "waiting", "summary": "Waiting for the repair's trusted checks.", "attempt": 1,
+            "limit": 2, "reason_code": "ci_checks_waiting", "run_id": "run-child", "job_id": "job-child-test",
+            "requires_owner": false, "diagnostics": "PRIVATE_DIAGNOSTICS_NEVER",
+            "history": [{"text": "PRIVATE_TRANSCRIPT_NEVER"}], "headers": {"Authorization": "PRIVATE_SECRET_NEVER"}});
+        let facts = q.facts(&run);
+        let mut keys: Vec<&str> = facts["ci_recovery"]
+            .as_object()
+            .map(|o| o.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "attempt",
+                "job_id",
+                "limit",
+                "reason_code",
+                "requires_owner",
+                "run_id",
+                "status",
+                "summary"
+            ]
+        );
+        assert!(!everything(&q, &run).contains("PRIVATE_"));
+        let text = q.text(&run, false);
+        assert!(text.starts_with("CI repair waiting (attempt 1 of 2)."), "{text}");
+        assert!(text.contains("Repair run: run-child"), "{text}");
+        assert!(text.contains("No confirmed CI repair publication"), "{text}");
+        assert!(
+            !text.contains("Merge follow-up:") && !text.contains("Original result:"),
+            "{text}"
+        );
+        assert!(text.chars().count() < 700, "{}", text.chars().count());
+    }
+
+    #[test]
+    fn ci_fields_reject_invalid_types_and_bound_the_allowed_summary() {
+        let q = question_fixture();
+        let mut run = q.parent.clone();
+        // v1's `limit` here is `float("inf")`, which JSON cannot carry; an out-of-range integer is the same case.
+        run["ci_recovery"] = json!({"status": "running", "summary": format!("Authorization: Bearer abcdefghijk-secret\u{0} {}", "x".repeat(4000)),
+            "attempt": true, "limit": 1_000_001, "requires_owner": "yes", "reason_code": "known_reason",
+            "private_context_ref": {"body": "PRIVATE_NEVER"}, "raw_events": ["PRIVATE_NEVER"]});
+        let facts = q.facts(&run);
+        let value = &facts["ci_recovery"];
+        assert_eq!(value["status"], "running");
+        assert!(value["summary"].as_str().is_some_and(|s| s.chars().count() <= 400));
+        assert!(!value["summary"].as_str().unwrap_or_default().contains('\u{0}'));
+        for key in ["attempt", "limit", "requires_owner"] {
+            assert!(value.get(key).is_none(), "{key}");
+        }
+        assert!(!value.to_string().contains("PRIVATE_NEVER"));
+        run["ci_recovery"]["status"] = json!("invented_success");
+        assert_eq!(q.facts(&run)["ci_recovery"], json!({}));
+    }
+
+    #[test]
+    fn many_linked_ci_descriptions_remain_inside_the_fact_budget() {
+        let mut q = question_fixture();
+        q.waiting();
+        for n in 0..5 {
+            let mut child = q.child.clone();
+            child["id"] = json!(format!("run-linked-{n}"));
+            child["summary"] = json!("Long controller summary ".repeat(1000));
+            child["ci_recovery"] = json!({"status": "waiting", "summary": "Bounded repair status ".repeat(1000), "attempt": 1,
+                "limit": 2, "requires_owner": false, "run_id": child["id"], "diagnostics": vec!["PRIVATE_DIAGNOSTIC_NEVER"; 100]});
+            put_run(&mut q.view, &child);
+            for job in q.view.steps_of_run("run-child") {
+                let mut copy = job.to_v1();
+                copy["id"] = json!(format!("{}-{n}", job.id()));
+                copy["run_id"] = child["id"].clone();
+                put_step(&mut q.view, copy);
+            }
+            let mut message = q.view.messages_of_run("run-parent")[0].to_v1();
+            message["id"] = json!(format!("{}-{n}", message["id"].as_str().unwrap_or_default()));
+            message["action"]["run_id"] = child["id"].clone();
+            put_message(&mut q.view, &message);
+        }
+        let mut run = q.parent.clone();
+        run["ci_recovery"] =
+            json!({"status": "waiting", "summary": "Root repair status ".repeat(1000), "attempt": 1, "limit": 2});
+        let facts = run_facts(&host(), &q.view, &q.config, &run);
+        let encoded = Json::Obj(facts.clone()).dumps(false);
+        assert!(encoded.chars().count() <= 8000, "{}", encoded.chars().count());
+        let map = to_map(&facts);
+        assert_eq!(map["ci_recovery"]["status"], "waiting");
+        assert!(!encoded.contains("PRIVATE_DIAGNOSTIC_NEVER"));
+        assert!(map["omitted_linked_actions"].as_i64().is_some_and(|n| n > 0));
+    }
+
+    /// The records of v1's `CIQuestionEvidenceTests.repaired()`: the original run completed through a CI repair run,
+    /// each with its own verified test and review receipts.
+    fn repaired() -> (Q, Value, Value) {
+        let mut q = question_fixture();
+        let original = json!({"id": "run-parent", "project": "demo", "status": "completed", "cycle": 0, "idea": "The original human feature",
+            "summary": "Original source was verified", "brain_harness": "codex", "base_commit": h('a'), "tested_commit": h('b'),
+            "verified_commit": h('b'), "tested_job_id": "job-orig-test", "review_job_id": "job-orig-review", "target_branch": "release",
+            "source_context": {"github_repo": "owner/repo", "branch": "main"}, "completion_action": "merge",
+            "completion": {"action": "merge", "head": h('e'), "target_branch": "release", "via_run_id": "run-repair",
+                "source_head": h('b'), "reason": "ci_repair"},
+            "publication": {"status": "merged", "target_branch": "release", "integrated_head": h('e'), "run_id": "run-repair"}});
+        let repair = json!({"id": "run-repair", "project": "demo", "status": "completed", "cycle": 0, "base_commit": h('f'),
+            "tested_commit": h('e'), "verified_commit": h('e'), "tested_job_id": "job-rep-test", "review_job_id": "job-rep-review",
+            "target_branch": "release", "continuation": {"source_run_id": "run-parent", "source_head": h('b')}});
+        put_run(&mut q.view, &original);
+        put_run(&mut q.view, &repair);
+        for (run, base, head, test, review) in [
+            ("run-parent", h('a'), h('b'), "job-orig-test", "job-orig-review"),
+            ("run-repair", h('f'), h('e'), "job-rep-test", "job-rep-review"),
+        ] {
+            put_step(
+                &mut q.view,
+                json!({"id": test, "run_id": run, "project": "demo", "stage": "test", "status": "succeeded", "attempt": 1, "cycle": 0,
+                "result": {"ok": true, "data": {"git": {"base_commit": base, "head": head},
+                    "commands": [{"argv": ["@python", "check.py"], "returncode": 0}]}}}),
+            );
+            put_step(
+                &mut q.view,
+                json!({"id": review, "run_id": run, "project": "demo", "stage": "review", "status": "succeeded", "attempt": 1, "cycle": 0,
+                "result": {"ok": true, "summary": "{\"approved\": true}", "data": {"git": {"base_commit": base, "head": head}}}}),
+            );
+        }
+        (q, original, repair)
+    }
+
+    fn with_delegate(q: &Q, delegate: Option<Value>, evidence_ok: bool) -> Fake {
+        let _ = q;
+        Fake {
+            evidence_ok,
+            approved: true,
+            delegate,
+        }
+    }
+
+    #[test]
+    fn the_exact_child_publication_is_separate_from_the_immutable_original_checks() {
+        let (q, original, repair) = repaired();
+        let host = with_delegate(&q, Some(repair.clone()), true);
+        let facts = to_map(&run_facts(&host, &q.view, &q.config, &original));
+        let completion = &facts["completion"];
+        assert_eq!(completion["delegation_validated"], true);
+        assert_eq!(completion["via_run_id"], "run-repair");
+        assert_eq!(completion["source_head"], original["verified_commit"]);
+        assert_eq!(completion["head"], repair["verified_commit"]);
+        assert_ne!(completion["head"], original["verified_commit"]);
+        assert_eq!(completion["reason"], "ci_repair");
+        assert_eq!(facts["latest_checks"]["test"]["head"], original["verified_commit"]);
+        assert_eq!(facts["latest_checks"]["test"]["id"], "job-orig-test");
+        let delegated = &facts["delegated_run"]["latest_checks"];
+        assert_eq!(delegated["test"]["head"], repair["verified_commit"]);
+        assert_eq!(delegated["test"]["id"], repair["tested_job_id"]);
+        assert_eq!(delegated["test"]["controller_validated"], true);
+        assert_eq!(delegated["review"]["controller_validated"], true);
+        let text = status_text(&host, &q.view, &q.config, &original, false);
+        assert!(
+            text.starts_with("CI repair completed and merged into release."),
+            "{text}"
+        );
+        assert!(text.contains(&format!("Published source: {}", h('e'))), "{text}");
+        assert!(
+            text.contains(&format!("Original verified source (unchanged): {}", h('b'))),
+            "{text}"
+        );
+        assert!(text.contains("run-repair"), "{text}");
+        assert!(
+            !text.contains("No confirmed merge") && !text.contains("Original result:"),
+            "{text}"
+        );
+        assert!(text.chars().count() < 800, "{}", text.chars().count());
+        let detailed = status_text(&host, &q.view, &q.config, &original, true);
+        assert!(
+            detailed.contains(&format!(
+                "Repair run verification receipts for published source {}",
+                h('e')
+            )),
+            "{detailed}"
+        );
+        assert!(detailed.contains("Original run source cycle"), "{detailed}");
+        assert!(
+            detailed.contains("job-rep-test") && detailed.contains("job-rep-review"),
+            "{detailed}"
+        );
+    }
+
+    #[test]
+    fn a_delegated_id_or_claimed_publication_without_private_lineage_never_claims_success() {
+        let (q, original, _) = repaired();
+        // The completion names a repair run, but the controller cannot resolve its private completion receipt.
+        let host = with_delegate(&q, None, true);
+        let facts = to_map(&run_facts(&host, &q.view, &q.config, &original));
+        assert_eq!(facts["completion"]["delegation_validated"], false);
+        assert!(facts.get("delegated_run").is_none());
+        assert_eq!(facts["publication"], json!({}), "a claimed publication is dropped");
+        let text = status_text(&host, &q.view, &q.config, &original, false);
+        assert!(text.starts_with("CI repair completion needs verification"), "{text}");
+        assert!(
+            !text.contains("Published source:") && !text.contains("completed and merged"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn later_project_check_changes_do_not_erase_a_confirmed_historical_publication() {
+        let (q, original, repair) = repaired();
+        // The owner changed the project's trusted commands since: the live check no longer matches.
+        let host = with_delegate(&q, Some(repair.clone()), false);
+        let facts = to_map(&run_facts(&host, &q.view, &q.config, &original));
+        assert_eq!(facts["completion"]["delegation_validated"], true);
+        assert_eq!(
+            facts["delegated_run"]["latest_checks"]["test"]["validation_basis"],
+            "completed_controller_receipt"
+        );
+        assert!(
+            status_text(&host, &q.view, &q.config, &original, false).contains(&format!("Published source: {}", h('e')))
+        );
+        // The original run's own receipt is not a completed one: the changed checks do invalidate it.
+        assert_eq!(facts["latest_checks"]["test"]["controller_validated"], false);
+    }
+
+    #[test]
+    fn tampered_child_evidence_fails_closed_and_private_fields_do_not_enter_questions() {
+        let (mut q, mut original, repair) = repaired();
+        original["completion"]["headers"] = json!({"Authorization": "PRIVATE_NEVER"});
+        original["completion"]["diagnostics"] = json!("PRIVATE_NEVER");
+        original["ci_recovery"] = json!({"status": "recovered", "summary": "CI repaired. ".repeat(2000), "history": ["PRIVATE_NEVER"],
+            "private_context_ref": {"body": "PRIVATE_NEVER"}, "diagnostics": "PRIVATE_NEVER"});
+        original["idea"] = json!("An old idea ".repeat(2000));
+        original["summary"] = json!("An old summary ".repeat(2000));
+        let host = with_delegate(&q, Some(repair.clone()), true);
+        let before = run_facts(&host, &q.view, &q.config, &original);
+        let map = to_map(&before);
+        assert_eq!(map["completion"]["delegation_validated"], true);
+        let encoded = Json::Obj(before).dumps(false);
+        assert!(encoded.chars().count() <= 8000, "{}", encoded.chars().count());
+        assert!(!encoded.contains("PRIVATE_NEVER"));
+        let text = format!(
+            "{}{}",
+            status_text(&host, &q.view, &q.config, &original, false),
+            status_text(&host, &q.view, &q.config, &original, true)
+        );
+        assert!(!text.contains("PRIVATE_NEVER"), "{text}");
+        // One failed trusted command in the repair's test receipt: the delegation no longer validates.
+        let mut test = q.view.step("job-rep-test").expect("step").to_v1();
+        test["result"]["data"]["commands"][0]["returncode"] = json!(1);
+        put_step(&mut q.view, test);
+        let after = to_map(&run_facts(&host, &q.view, &q.config, &original));
+        assert_eq!(after["completion"]["delegation_validated"], false);
+        assert_eq!(after["publication"], json!({}));
+        assert!(after.get("delegated_run").is_none());
     }
 
     #[test]

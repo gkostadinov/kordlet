@@ -8,6 +8,11 @@
 //! own source is enrolled, and an answer that cannot be given is settled from the records instead of waiting
 //! forever. Everything is pure: time arrives in the context, and what other modules provide is behind
 //! [`crate::brainstorm::Host`].
+//!
+//! Redaction: v1 redacts each answer message it writes (`controller.py:2706`) and the stage summaries it quotes. The
+//! domain cannot name the redaction code, so the texts read here were redacted when worker results entered the
+//! journal; the answer text is copied as recorded and clipped. See "Flagged differences" in the documentation of
+//! [`crate::brainstorm`] for the ingress points that must redact.
 
 use kordlet_types::hash::{sha256, sha256_hex, to_hex};
 use kordlet_types::{NewEvent, TsUs, new_id, parse_rfc3339, rfc3339};
@@ -69,8 +74,10 @@ fn stage_is_answer(doc: &Value) -> bool {
 }
 
 /// v1 `_delegate_evidence_answer(job, run)`: moves an answer step to the context-only workers the owner enrolled,
-/// with the recorded evidence as its whole input and no checkout. `false` when no such worker is configured.
-pub fn delegate_evidence_answer(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> (bool, Vec<NewEvent>) {
+/// with the recorded evidence as its whole input and no checkout. `false` when no such worker is configured; a
+/// configured list that holds an invalid worker id is v1's `ValueError` from `identifier()` (a `BadRequest`), so a
+/// misconfiguration fails closed and is never read as "not configured".
+pub fn delegate_evidence_answer(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<(bool, Vec<NewEvent>), Rejection> {
     let history = run.kind.as_deref() == Some("session_history");
     let allowed = if history {
         ctx.config.get("session_history").and_then(|c| c.get("answer_workers"))
@@ -81,20 +88,18 @@ pub fn delegate_evidence_answer(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> (b
         .and_then(Value::as_array)
         .filter(|a| !a.is_empty() && a.len() <= 100)
     else {
-        return (false, Vec::new());
+        return Ok((false, Vec::new()));
     };
     let mut workers: Vec<String> = Vec::new();
     for worker in allowed {
-        if crate::brainstorm::identifier(Some(worker), "evidence answer worker").is_err() {
-            return (false, Vec::new());
-        }
-        let id = py_str(Some(worker));
+        let id =
+            crate::brainstorm::identifier(Some(worker), "evidence answer worker").map_err(Rejection::BadRequest)?;
         if !workers.contains(&id) {
             workers.push(id);
         }
     }
     if step.evidence_context_sha256.get().is_some_and(|h| !h.is_empty()) {
-        return (true, Vec::new());
+        return Ok((true, Vec::new()));
     }
     let original = step.prompt.as_deref().unwrap_or_default();
     let marker = "\nRun:\n";
@@ -128,7 +133,7 @@ pub fn delegate_evidence_answer(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> (b
         json!({"job_id": step.id(), "workers": workers, "context_sha256": digest, "checkout": false}),
         run.id(),
     ));
-    (true, events)
+    Ok((true, events))
 }
 
 /// The harness names an answer may run on, as v1 lists them (`controller.py:2625-2628`).
@@ -553,12 +558,31 @@ pub fn answer_message(
 
 /// v1 `_settle_unavailable_answers(only_job)`: a queued answer that no agent can give is answered from the
 /// controller's records, so a question never waits forever.
+///
+/// This is the tick's entry. An answer whose delegation fails on a misconfigured worker list (v1 raises, which
+/// stops the whole pass) is left queued and the others are still settled, so one bad setting never stops every
+/// question from being answered. The question path settles through [`settle_checked`] and refuses instead.
 pub fn settle_unavailable(ctx: &mut Ctx<'_>, only_step: Option<&str>) -> Vec<NewEvent> {
     settle_with(&crate::evidence_q::Live, ctx, only_step)
 }
 
 /// [`settle_unavailable`] with the seams given.
 pub fn settle_with(host: &dyn Host, ctx: &mut Ctx<'_>, only_step: Option<&str>) -> Vec<NewEvent> {
+    settle_each(host, ctx, only_step, false).unwrap_or_default()
+}
+
+/// [`settle_with`] that refuses, as v1 raises, when an answer cannot be delegated: the question that asked for it
+/// is then refused with nothing written.
+pub fn settle_checked(host: &dyn Host, ctx: &mut Ctx<'_>, only_step: Option<&str>) -> Result<Vec<NewEvent>, Rejection> {
+    settle_each(host, ctx, only_step, true)
+}
+
+fn settle_each(
+    host: &dyn Host,
+    ctx: &mut Ctx<'_>,
+    only_step: Option<&str>,
+    strict: bool,
+) -> Result<Vec<NewEvent>, Rejection> {
     let queued: Vec<Value> = ctx
         .view
         .queued_steps()
@@ -568,21 +592,24 @@ pub fn settle_with(host: &dyn Host, ctx: &mut Ctx<'_>, only_step: Option<&str>) 
         .collect();
     let mut events: Vec<NewEvent> = Vec::new();
     for listed in queued {
-        let settled = on_top(ctx, &events, |ctx| settle_one(host, ctx, &listed));
-        events.extend(settled);
+        match on_top(ctx, &events, |ctx| settle_one(host, ctx, &listed)) {
+            Ok(settled) => events.extend(settled),
+            Err(refusal) if strict => return Err(refusal),
+            Err(_) => {}
+        }
     }
-    events
+    Ok(events)
 }
 
-fn settle_one(host: &dyn Host, ctx: &mut Ctx<'_>, listed: &Value) -> Vec<NewEvent> {
+fn settle_one(host: &dyn Host, ctx: &mut Ctx<'_>, listed: &Value) -> Result<Vec<NewEvent>, Rejection> {
     let Some(step) = ctx.view.step(s(listed, "id")) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Some(run) = ctx.view.run(step.run_id()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut events = Vec::new();
-    let (_, delegation) = host.delegate_evidence_answer(ctx, &run, &step);
+    let (_, delegation) = host.delegate_evidence_answer(ctx, &run, &step)?;
     events.extend(delegation);
     let (job, dispatch) = on_top(ctx, &events, |ctx| {
         let job = ctx
@@ -596,7 +623,7 @@ fn settle_one(host: &dyn Host, ctx: &mut Ctx<'_>, listed: &Value) -> Vec<NewEven
     let paused = ctx.view.setting("paused").is_some_and(|v| truthy(&v));
     let evidence_context = job.get("evidence_context_sha256").is_some_and(truthy);
     if paused && evidence_context {
-        return events;
+        return Ok(events);
     }
     let reason = s(&dispatch, "reason").to_string();
     let age = parse_rfc3339(s(&job, "created_at")).map_or(ANSWER_QUEUE_SECONDS, |t| now_secs(ctx.now) - now_secs(t));
@@ -611,7 +638,7 @@ fn settle_one(host: &dyn Host, ctx: &mut Ctx<'_>, listed: &Value) -> Vec<NewEven
         age >= ANSWER_QUEUE_SECONDS && !matches!(reason.as_str(), "ready" | "controller_paused" | "workers_busy");
     let evidence_only = job.get("evidence_only").is_some_and(truthy);
     if !(immediate || expired || evidence_only && !evidence_context) {
-        return events;
+        return Ok(events);
     }
     let text = recorded_answer(host, ctx, &run, &job, &dispatch);
     step_set(
@@ -636,7 +663,7 @@ fn settle_one(host: &dyn Host, ctx: &mut Ctx<'_>, listed: &Value) -> Vec<NewEven
         json!({"job_id": blocked.id(), "stage": "answer", "reason": reason, "source": "controller_evidence"}),
         run.id(),
     ));
-    events
+    Ok(events)
 }
 
 /// v1 `followups.request_kind(body)`: `question` unless the body asks for a task or merge, or says "merge".
@@ -976,7 +1003,8 @@ pub fn message_with(
             "bundle": source.get("bundle")});
     }
     step_set(&mut events, step.id(), extra, &[]);
-    let settled = on_top(ctx, &events, |ctx| settle_with(host, ctx, Some(step.id())));
+    // v1 raises from here when the worker list is invalid, which refuses the whole question.
+    let settled = on_top(ctx, &events, |ctx| settle_checked(host, ctx, Some(step.id())))?;
     events.extend(settled);
     let (final_step, answer_msg, dispatch_now) = on_top(ctx, &events, |ctx| {
         let current = ctx.view.step(step.id()).unwrap_or_else(|| step.clone());

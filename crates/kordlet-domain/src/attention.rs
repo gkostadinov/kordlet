@@ -416,45 +416,54 @@ fn round_half_even(value: f64) -> i64 {
 /// `\bresets? (?:at |on )?([^.;·()\n]{1,40}?(?: ?\([^)\n]{1,40}\))?)(?=$|[.;·)\n]|\s+[A-Z])` ignoring case.
 pub fn resets(text: &str) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
-    let lower: Vec<char> = chars.iter().flat_map(|c| c.to_lowercase()).collect();
-    // `to_lowercase` can change the length for rare characters; fall back to the originals then.
-    let hay: &[char] = if lower.len() == chars.len() { &lower } else { &chars };
-    let n = hay.len();
+    let n = chars.len();
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    // Python's `re.I` compares character by character through the simple lowercase mapping, plus the letters
+    // that case-fold together (`s`/`ſ`, `i`/`ı`), so a length-changing full mapping elsewhere in the text does
+    // not stop "Resets" from matching.
+    let fold = |c: char| -> char {
+        match c.to_lowercase().next().unwrap_or(c) {
+            'ſ' => 's',
+            'ı' => 'i',
+            lower => lower,
+        }
+    };
     let literal = |at: usize, word: &str| -> bool {
         let w: Vec<char> = word.chars().collect();
-        at + w.len() <= n && hay[at..at + w.len()] == w[..]
+        at + w.len() <= n && chars[at..at + w.len()].iter().zip(&w).all(|(c, l)| fold(*c) == *l)
     };
     let excluded = |c: char| matches!(c, '.' | ';' | '·' | '(' | ')' | '\n');
+    // `[A-Z]` under `re.I` on a str: the 52 ASCII letters and `İ`, `ı`, `ſ` and the Kelvin sign, no other letters.
+    let upper_class = |c: char| c.is_ascii_alphabetic() || matches!(c, '\u{130}' | '\u{131}' | '\u{17f}' | '\u{212a}');
     let lookahead = |at: usize| -> bool {
         if at >= n {
             return true;
         }
-        let c = hay[at];
+        let c = chars[at];
         if matches!(c, '.' | ';' | '·' | ')' | '\n') {
             return true;
         }
         if is_space(c) {
             let mut j = at;
-            while j < n && is_space(hay[j]) {
+            while j < n && is_space(chars[j]) {
                 j += 1;
             }
-            return j < n && hay[j].is_alphabetic();
+            return j < n && upper_class(chars[j]);
         }
         false
     };
     for start in 0..n {
-        if !literal(start, "reset") || (start > 0 && is_word(hay[start - 1])) {
+        if !literal(start, "reset") || (start > 0 && is_word(chars[start - 1])) {
             continue;
         }
         let mut after_word = start + 5;
-        if after_word < n && hay[after_word] == 's' {
+        if after_word < n && fold(chars[after_word]) == 's' {
             // `resets?` is greedy: try with the `s` first, then without.
-            if after_word + 1 < n && hay[after_word + 1] == ' ' {
+            if after_word + 1 < n && chars[after_word + 1] == ' ' {
                 after_word += 1;
             }
         }
-        if after_word >= n || hay[after_word] != ' ' {
+        if after_word >= n || chars[after_word] != ' ' {
             continue;
         }
         let body = after_word + 1;
@@ -470,32 +479,31 @@ pub fn resets(text: &str) -> Option<String> {
         }
         for begin in bodies {
             for len in 1..=40usize {
-                if begin + len > n || excluded(hay[begin + len - 1]) {
+                if begin + len > n || excluded(chars[begin + len - 1]) {
                     break;
                 }
                 let end = begin + len;
                 // Greedy optional ` ?\([^)\n]{1,40}\)`: with it first, then without it.
                 let mut options = Vec::new();
                 let mut p = end;
-                if p < n && hay[p] == ' ' {
+                if p < n && chars[p] == ' ' {
                     p += 1;
                 }
-                if p < n && hay[p] == '(' {
+                if p < n && chars[p] == '(' {
                     let mut q = p + 1;
                     let mut inner = 0;
-                    while q < n && hay[q] != ')' && hay[q] != '\n' && inner < 40 {
+                    while q < n && chars[q] != ')' && chars[q] != '\n' && inner < 40 {
                         q += 1;
                         inner += 1;
                     }
-                    if inner >= 1 && q < n && hay[q] == ')' {
+                    if inner >= 1 && q < n && chars[q] == ')' {
                         options.push(q + 1);
                     }
                 }
                 options.push(end);
                 for stop in options {
                     if lookahead(stop) {
-                        let original: String = text.chars().collect::<Vec<_>>()[begin..stop].iter().collect();
-                        return Some(original);
+                        return Some(chars[begin..stop].iter().collect());
                     }
                 }
             }
@@ -647,6 +655,18 @@ fn step_machine(step: &Step) -> String {
         .find(|s| !s.is_empty())
         .unwrap_or_default()
         .to_string()
+}
+
+/// v1's `job.get("machine") or job.get("worker_id")` as a value: the first truthy one, else the last operand as the
+/// document holds it, which is `null` for a step with neither (a missing or `null` worker id).
+fn step_machine_value(step: &Step) -> Value {
+    match step.machine.as_deref().filter(|s| !s.is_empty()) {
+        Some(machine) => json!(machine),
+        None => match &step.worker_id {
+            crate::entities::run::Field::Value(worker) => json!(worker),
+            _ => Value::Null,
+        },
+    }
 }
 
 /// Technical details: what each stopped step reported and what recovery decided (v1 `_detail`).
@@ -1113,8 +1133,10 @@ pub fn for_card(
     actions.push(client(action("edit", "Edit task"), "edit-task"));
     let unavailable = !advice.get("available").is_some_and(truthy);
     if unavailable && !moved {
-        let reason = text(&advice, "reason").trim_end_matches('.').to_string();
-        if !reason.is_empty() {
+        // v1 tests the reason's truthiness before it strips the full stop, so a reason of "." still says so.
+        let raw_reason = text(&advice, "reason");
+        let reason = raw_reason.trim_end_matches('.').to_string();
+        if !raw_reason.is_empty() {
             if reason == "Wait for active jobs to finish" {
                 explanation.push_str(" Retry becomes available when the running steps finish.");
             } else {
@@ -1167,7 +1189,7 @@ pub fn for_card(
         let items: Vec<Value> = causes
             .iter()
             .map(|(c, job)| {
-                json!({"job_id": job.id(), "stage": job.stage(), "step": step_title(job), "machine": step_machine(job),
+                json!({"job_id": job.id(), "stage": job.stage(), "step": step_title(job), "machine": step_machine_value(job),
                     "title": c.title, "text": c.text})
             })
             .collect();
@@ -1426,6 +1448,22 @@ mod tests {
         assert_eq!(resets("presets 3pm"), None, "a word boundary is required before reset");
     }
 
+    /// Where Python's `re.I` and Rust's Unicode helpers differ (values produced by v1's own pattern).
+    #[test]
+    fn reset_phrases_match_pythons_ignore_case_rules() {
+        // `[A-Z]` under `re.I` is the ASCII letters and four more; "ü" and "É" do not start a new sentence.
+        assert_eq!(resets("resets 3pm über. x"), Some("3pm über".into()));
+        assert_eq!(resets("resets 3pm Éclair. x"), Some("3pm Éclair".into()));
+        assert_eq!(resets("resets 3pm İx alles."), Some("3pm".into()));
+        assert_eq!(resets("resets 3pm ıx alles."), Some("3pm".into()));
+        assert_eq!(resets("resets 3pm ſx alles."), Some("3pm".into()));
+        assert_eq!(resets("resets 3pm \u{212a}x alles."), Some("3pm".into()));
+        // A character whose full lowercase mapping is longer elsewhere in the text does not stop "Resets" matching.
+        assert_eq!(resets("İstanbul limit Resets 3pm. later"), Some("3pm".into()));
+        assert_eq!(resets("RESETS 5pm."), Some("5pm".into()));
+        assert_eq!(resets("reſets 3pm. later"), Some("3pm".into()), "ſ folds to s");
+    }
+
     #[test]
     fn compatibility_rows_read_steps_imported_without_a_typed_reason() {
         let c = cause(Some(&failed(
@@ -1654,6 +1692,52 @@ mod tests {
             json!({"total": 4, "stopped": 2, "finished": 1, "running": 0, "waiting": 1})
         );
         assert_eq!(attention["causes"].as_array().map(Vec::len), Some(2));
+    }
+
+    /// v1 gives `machine: None` for a step with neither a machine nor a worker, and says "Retry isn't available: ."
+    /// for a reason that is only a full stop (it tests the reason before it strips the stop).
+    #[test]
+    fn a_cause_without_a_machine_is_null_and_a_lone_full_stop_reason_is_still_said() {
+        let mut view = base_view();
+        for (id, at) in [("job-1", "01"), ("job-2", "02")] {
+            view.put(&step(
+                json!({"id": id, "run_id": "run-1", "stage": "implement", "status": "failed", "attempt": 1, "cycle": 0,
+                "harness": "claude", "completed_at": format!("2026-01-01T00:00:{at}Z"), "worker_id": null,
+                "result": {"summary": "boom", "data": {"failure": {"category": "network"}}}}),
+            ));
+        }
+        let run = view.run("run-1").expect("run");
+        let card = json!({"id": "card-1", "lane": "implement"});
+        let dot = |_: &dyn View, _: &Config, _: &Run, _: TsUs| json!({"available": false, "reason": "."});
+        let attention = for_card(&view, &Config::default(), &card, Some(&run), TsUs(0), &dot).expect("attention");
+        for cause in attention["causes"].as_array().expect("causes") {
+            assert!(cause["machine"].is_null(), "{cause}");
+        }
+        assert!(
+            attention["explanation"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with(" Retry isn't available: ."),
+            "{}",
+            attention["explanation"]
+        );
+        // A named worker still names the cause, and a machine wins over it.
+        view.put(&step(
+            json!({"id": "job-1", "run_id": "run-1", "stage": "implement", "status": "failed", "attempt": 1, "cycle": 0,
+            "harness": "claude", "completed_at": "2026-01-01T00:00:01Z", "worker_id": "worker-1",
+            "result": {"summary": "boom", "data": {"failure": {"category": "network"}}}}),
+        ));
+        let attention = for_card(&view, &Config::default(), &card, Some(&run), TsUs(0), &dot).expect("attention");
+        let machines: Vec<Value> = attention["causes"]
+            .as_array()
+            .expect("causes")
+            .iter()
+            .map(|c| c["machine"].clone())
+            .collect();
+        assert!(
+            machines.contains(&json!("worker-1")) && machines.contains(&Value::Null),
+            "{machines:?}"
+        );
     }
 
     /// A card with one step cut off while its siblings still run: the cause is the worker's, not the agent's last
