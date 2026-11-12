@@ -1,0 +1,173 @@
+name = "the-public-publication-status-follows-scope-policy-branches-freshness-and-revocation"
+area = "publication"
+description = """
+The publication status of a project is ready only while its publisher is fresh, advertises the project, and still holds
+a private scope for the repository, the policy and the destination branches; revoking or changing any of these, a
+stale publisher, a disabled node or a removed node turns it back to needing a worker."""
+guarantees = [3, 4]
+covers = [
+  "tests/test_publication_policy.py::test_public_status_tracks_scope_policy_branch_freshness_and_revocation",
+]
+
+[fixture.controller]
+project_management = { github_cli = "${workdir}/bin/codex" }
+
+[fixture.projects.fixture]
+authorization = "Test only"
+
+[fixture.projects.idle]
+authorization = "Idle project for the worker that hosts the scripted GitHub reader"
+allowed_harnesses = ["codex"]
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "idle"
+files = { "check.py" = "print('ok')\n" }
+
+[[fixture.workers]]
+id = "one"
+projects = ["fixture"]
+harnesses = ["codex"]
+extra = { capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["release"], policy = "pull_request" }] }
+
+[[fixture.workers]]
+id = "idle"
+kind = "process"
+machine = "host-b"
+harnesses = ["codex"]
+projects = ["idle"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo"]
+expect_argv = ["api", "--hostname", "github.com", "repos/owner/repo"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["{\"full_name\":\"owner/repo\",\"name\":\"repo\",\"default_branch\":\"main\"}"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo/branches?per_page=100&page=1"]
+expect_argv = ["api", "--hostname", "github.com", "repos/owner/repo/branches?per_page=100&page=1"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["[{\"name\":\"main\",\"protected\":true},{\"name\":\"release\",\"protected\":false}]"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo/contents/?ref=main"]
+expect_argv = ["api", "--hostname", "github.com"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["[]"]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "create-once", worker_ids = ["one"], test_command = "npm test", publication = { mode = "auto_merge" } }
+status = 200
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:one"
+body = { id = "one", machine = "one", harnesses = ["codex"], projects = ["fixture", "repo-owner-repo-65e817ee"], capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["release"], policy = "pull_request" }] }
+status = 200
+
+[[step]]
+path = "/api/v1/projects"
+method = "GET"
+expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/publication/status", equals = "ready" }]
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:one"
+body = { id = "one", machine = "one", harnesses = ["codex"], projects = ["fixture", "repo-owner-repo-65e817ee"], capabilities = ["github-pr-merge-v1"], publication_scopes = [] }
+status = 200
+
+[[step]]
+path = "/api/v1/projects"
+method = "GET"
+expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/publication/status", equals = "needs_worker" }, { pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/publication/reason", contains = "authorized" }]
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:one"
+body = { id = "one", machine = "one", harnesses = ["codex"], projects = ["fixture", "repo-owner-repo-65e817ee"], capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "other/repo", branches = ["release"], policy = "pull_request" }] }
+status = 200
+
+[[step]]
+path = "/api/v1/projects"
+method = "GET"
+expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/publication/status", equals = "needs_worker" }, { pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/publication/reason", contains = "authorized" }]
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:one"
+body = { id = "one", machine = "one", harnesses = ["codex"], projects = ["fixture", "repo-owner-repo-65e817ee"], capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["release"], policy = "protected_pr" }] }
+status = 200
+
+[[step]]
+path = "/api/v1/projects"
+method = "GET"
+expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/publication/status", equals = "needs_worker" }, { pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/publication/reason", contains = "authorized" }]
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:one"
+body = { id = "one", machine = "one", harnesses = ["codex"], projects = ["fixture", "repo-owner-repo-65e817ee"], capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["main"], policy = "pull_request" }] }
+status = 200
+
+[[step]]
+path = "/api/v1/projects"
+method = "GET"
+expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/publication/status", equals = "needs_worker" }, { pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/publication/reason", contains = "authorized" }]
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:one"
+body = { id = "one", machine = "one", harnesses = ["codex"], projects = ["fixture"], capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["release"], policy = "pull_request" }] }
+status = 200
+
+[[step]]
+path = "/api/v1/projects"
+method = "GET"
+expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/publication/status", equals = "needs_worker" }]
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:one"
+body = { id = "one", machine = "one", harnesses = ["codex"], projects = ["fixture", "repo-owner-repo-65e817ee"], capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["release"], policy = "pull_request" }] }
+status = 200
+
+[[step]]
+path = "/api/v1/projects"
+method = "GET"
+expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/publication/status", equals = "ready" }]
+
+[[step]]
+path = "/api/v1/nodes/one"
+body = { enabled = false }
+
+[[step]]
+path = "/api/v1/projects"
+method = "GET"
+expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/publication/status", equals = "needs_worker" }]
+
+[[step]]
+path = "/api/v1/nodes/one"
+body = { enabled = true }
+
+[[step]]
+path = "/api/v1/projects"
+method = "GET"
+expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/publication/status", equals = "ready" }]
+
+[[step]]
+advance_clock = "60s"
+
+[[step]]
+path = "/api/v1/projects"
+method = "GET"
+expect = [{ pointer = "/projects/[id=repo-owner-repo-65e817ee]/0/publication/status", equals = "needs_worker" }]

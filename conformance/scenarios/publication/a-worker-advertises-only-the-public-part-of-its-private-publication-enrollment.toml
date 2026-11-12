@@ -1,0 +1,105 @@
+name = "a-worker-advertises-only-the-public-part-of-its-private-publication-enrollment"
+area = "publication"
+description = """
+A worker with a private publication enrollment tells the controller the repository, the branches and the policy and
+that it can publish; its command path, reader token path and any extra field never leave the machine. A disabled
+enrollment, a wildcard branch and an enrollment without a command are not advertised at all."""
+guarantees = [6]
+covers = [
+  "tests/test_publication_policy.py::test_private_command_paths_and_extra_fields_never_enter_registration",
+  "tests/test_publication_policy.py::test_disabled_or_invalid_private_enrollment_is_not_advertised",
+]
+forbidden_strings = ["/private/secret-marker-helper", "/private/reader.key", "secret-marker-word"]
+
+[fixture.projects.idle]
+authorization = "Idle project for workers that only advertise"
+allowed_harnesses = ["codex"]
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "idle"
+files = { "check.py" = "print('ok')\n" }
+
+[[fixture.workers]]
+id = "publisher"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex"]
+projects = ["idle"]
+extra = { managed_projects = { enabled = true, publication = { "Owner/Repo" = { branches = ["release"], policy = "pull_request", command = ["/private/secret-marker-helper", "--allow-unprotected"], token_file = "/private/reader.key", note = "secret-marker-word" } } } }
+
+[[fixture.workers]]
+id = "disabled"
+kind = "process"
+machine = "host-b"
+harnesses = ["codex"]
+projects = ["idle"]
+extra = { managed_projects = { enabled = false, publication = { "Owner/Repo" = { branches = ["release"], policy = "pull_request", command = ["/private/secret-marker-helper", "--allow-unprotected"], token_file = "/private/reader.key", note = "secret-marker-word" } } } }
+
+[[fixture.workers]]
+id = "wildcard"
+kind = "process"
+machine = "host-c"
+harnesses = ["codex"]
+projects = ["idle"]
+extra = { managed_projects = { enabled = true, publication = { "Owner/Repo" = { branches = ["*"], policy = "pull_request", command = ["/private/secret-marker-helper", "--allow-unprotected"], token_file = "/private/reader.key", note = "secret-marker-word" } } } }
+
+[[fixture.workers]]
+id = "without-command"
+kind = "process"
+machine = "host-d"
+harnesses = ["codex"]
+projects = ["idle"]
+extra = { managed_projects = { enabled = true, publication = { "Owner/Repo" = { branches = ["release"], policy = "pull_request", token_file = "/private/reader.key", note = "secret-marker-word" } } } }
+
+[[step]]
+wait = { get = "/api/v1/nodes", timeout = "60s", until = [{ pointer = "/nodes/[id=publisher]/0/online", equals = true }] }
+
+[[step]]
+wait = { get = "/api/v1/nodes", timeout = "60s", until = [{ pointer = "/nodes/[id=disabled]/0/online", equals = true }] }
+
+[[step]]
+wait = { get = "/api/v1/nodes", timeout = "60s", until = [{ pointer = "/nodes/[id=wildcard]/0/online", equals = true }] }
+
+[[step]]
+wait = { get = "/api/v1/nodes", timeout = "60s", until = [{ pointer = "/nodes/[id=without-command]/0/online", equals = true }] }
+
+[[step]]
+path = "/api/v1/nodes"
+method = "GET"
+expect = [{ pointer = "/nodes/[id=publisher]/0/publication_scopes", equals = [{ repo = "owner/repo", branches = ["release"], policy = "pull_request" }] }]
+
+[[step]]
+path = "/api/v1/snapshot"
+method = "GET"
+expect = [{ pointer = "/workers/[id=publisher]/0/capabilities", contains = "github-pr-merge-v1" }, { pointer = "/workers/[id=publisher]/0/capabilities", exists = true }]
+
+[[step]]
+path = "/api/v1/nodes"
+method = "GET"
+expect = [{ pointer = "/nodes/[id=disabled]/0/publication_scopes", equals = [] }]
+
+[[step]]
+path = "/api/v1/snapshot"
+method = "GET"
+expect = [{ pointer = "/workers/[id=disabled]/0/capabilities", not_contains = "github-pr-merge-v1" }, { pointer = "/workers/[id=disabled]/0/capabilities", exists = true }]
+
+[[step]]
+path = "/api/v1/nodes"
+method = "GET"
+expect = [{ pointer = "/nodes/[id=wildcard]/0/publication_scopes", equals = [] }]
+
+[[step]]
+path = "/api/v1/snapshot"
+method = "GET"
+expect = [{ pointer = "/workers/[id=wildcard]/0/capabilities", not_contains = "github-pr-merge-v1" }, { pointer = "/workers/[id=wildcard]/0/capabilities", exists = true }]
+
+[[step]]
+path = "/api/v1/nodes"
+method = "GET"
+expect = [{ pointer = "/nodes/[id=without-command]/0/publication_scopes", equals = [] }]
+
+[[step]]
+path = "/api/v1/snapshot"
+method = "GET"
+expect = [{ pointer = "/workers/[id=without-command]/0/capabilities", not_contains = "github-pr-merge-v1" }, { pointer = "/workers/[id=without-command]/0/capabilities", exists = true }]

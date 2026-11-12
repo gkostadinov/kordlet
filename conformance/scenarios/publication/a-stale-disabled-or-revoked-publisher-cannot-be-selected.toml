@@ -1,0 +1,154 @@
+name = "a-stale-disabled-or-revoked-publisher-cannot-be-selected"
+area = "publication"
+description = """
+A publisher that has not been heard from for a minute, one the owner disabled, and one the owner revoked are each
+refused when creating a project that needs a fresh, authorized publisher; once restored the creation works."""
+guarantees = [3, 4]
+covers = [
+  "tests/test_publication_policy.py::test_stale_disabled_or_revoked_publisher_cannot_be_selected",
+]
+
+[fixture.controller]
+project_management = { github_cli = "${workdir}/bin/codex" }
+
+[fixture.projects.fixture]
+authorization = "Test only"
+
+[fixture.projects.idle]
+authorization = "Idle project for the worker that hosts the scripted GitHub reader"
+allowed_harnesses = ["codex"]
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "idle"
+files = { "check.py" = "print('ok')\n" }
+
+[[fixture.workers]]
+id = "one"
+projects = ["fixture"]
+harnesses = ["codex"]
+extra = { capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["release"], policy = "pull_request" }] }
+
+[[fixture.workers]]
+id = "idle"
+kind = "process"
+machine = "host-b"
+harnesses = ["codex"]
+projects = ["idle"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo"]
+expect_argv = ["api", "--hostname", "github.com", "repos/owner/repo"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["{\"full_name\":\"owner/repo\",\"name\":\"repo\",\"default_branch\":\"main\"}"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo/branches?per_page=100&page=1"]
+expect_argv = ["api", "--hostname", "github.com", "repos/owner/repo/branches?per_page=100&page=1"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["[{\"name\":\"main\",\"protected\":true},{\"name\":\"release\",\"protected\":false}]"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo/contents/?ref=main"]
+expect_argv = ["api", "--hostname", "github.com"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["[]"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo"]
+expect_argv = ["api", "--hostname", "github.com", "repos/owner/repo"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["{\"full_name\":\"owner/repo\",\"name\":\"repo\",\"default_branch\":\"main\"}"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo/branches?per_page=100&page=1"]
+expect_argv = ["api", "--hostname", "github.com", "repos/owner/repo/branches?per_page=100&page=1"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["[{\"name\":\"main\",\"protected\":true},{\"name\":\"release\",\"protected\":false}]"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo/contents/?ref=main"]
+expect_argv = ["api", "--hostname", "github.com"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["[]"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo"]
+expect_argv = ["api", "--hostname", "github.com", "repos/owner/repo"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["{\"full_name\":\"owner/repo\",\"name\":\"repo\",\"default_branch\":\"main\"}"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo/branches?per_page=100&page=1"]
+expect_argv = ["api", "--hostname", "github.com", "repos/owner/repo/branches?per_page=100&page=1"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["[{\"name\":\"main\",\"protected\":true},{\"name\":\"release\",\"protected\":false}]"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/owner/repo/contents/?ref=main"]
+expect_argv = ["api", "--hostname", "github.com"]
+forbid_argv = ["--method", "--input"]
+times = 1
+lines = ["[]"]
+
+[[step]]
+advance_clock = "60s"
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "stale", worker_ids = ["one"], test_command = "npm test", publication = { mode = "auto_merge" } }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:one"
+body = { id = "one", machine = "one", harnesses = ["codex"], projects = ["fixture"], capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["release"], policy = "pull_request" }] }
+status = 200
+
+[[step]]
+path = "/api/v1/nodes/one"
+body = { enabled = false }
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "disabled", worker_ids = ["one"], test_command = "npm test", publication = { mode = "auto_merge" } }
+status = 400
+
+[[step]]
+path = "/api/v1/nodes/one"
+body = { enabled = true }
+
+[[step]]
+path = "/api/v1/nodes/one"
+method = "DELETE"
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/repo", idempotency_key = "revoked", worker_ids = ["one"], test_command = "npm test", publication = { mode = "auto_merge" } }
+status = 400

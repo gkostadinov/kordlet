@@ -1,1 +1,885 @@
-//! Fake endpoint. Not built yet.
+//! The fake forge: a loopback endpoint that answers the GitHub REST calls Kordlet's publication code makes, and the
+//! `gh` command that reaches it.
+//!
+//! Publication reads and writes GitHub through the REST API (`repos/<owner>/<repo>/...`): branches and their
+//! protection, pull requests and their merge, the comparison of two revisions, check runs, commit statuses, Actions runs
+//! and jobs with their logs. The real service cannot be used in tests, and v1 reaches it only through the `gh` command
+//! (`gh api --hostname github.com ...`), so the test kit offers both halves:
+//!
+//! * [`ForgeServer`] holds a small model of a few repositories (branches with a commit graph, pull requests, check
+//!   data) and serves it over loopback. A pull request created through it, merged through it, then compared answers
+//!   as GitHub does: the merge moves the base branch to a merge commit that has both heads as parents. A scripted
+//!   response list overrides any route, in order, to produce the races the model alone cannot (a check that flips, a
+//!   pull request edited between two reads, an outage).
+//! * [`install_gh`] writes a `gh` executable beside a file that names the forge; it understands `gh api` (read,
+//!   `--method`, `--input -`) and `gh auth git-credential`, and prints what the real command prints: the response body
+//!   on success, and on an HTTP error the error body (which carries `"status"`) with exit code 1.
+//!
+//! Every request is logged with its method, path, body and answer, so a test can assert that nothing mutated.
+//! Rule R7 lets only `kordlet-net` bind sockets, and its listeners are not built yet, so the endpoint is a child
+//! process (see [`crate::trap`]); Rust never opens a connection to it either, tests talk to it through the `gh`
+//! command like the code under test does. A bare repository stands in for the remote of `git push`; the forge only
+//! models what GitHub's API says about the branches.
+//!
+//! Model (the JSON a spec holds, per repository name `owner/repo`):
+//!
+//! | Key | Meaning |
+//! |---|---|
+//! | `default_branch` | The default branch name |
+//! | `branches` | Branch name to `{sha, protected, protection}`; `protection` is the body of the protection route |
+//! | `commits` | Revision to `{parents: [revision], tree}`; used by comparisons and merges |
+//! | `pulls` | Pull request rows exactly as the API returns them |
+//! | `pull_defaults` | Fields given to a pull request created through the API (default: mergeable and clean) |
+//! | `checks`, `statuses` | Revision to its check runs, or to `{state, statuses}` |
+//! | `check_runs`, `annotations`, `workflow_runs`, `jobs`, `logs` | Rows by id; a job's log is plain text |
+//!
+//! `script` (beside `repos`) is a list of `{match, responses}`: `match` is `"<METHOD> <path>"` (a trailing `*` matches
+//! a prefix) and `responses` are `{status, body}` answers used in order, the last one repeating.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::scenario::python_executable;
+use crate::trap::PythonServer;
+
+const FORGE_SERVER: &str = r##"
+import hashlib, json, re, sys, threading, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+spec = json.load(open(sys.argv[1], encoding="utf-8"))
+log_path, state_path = sys.argv[2], sys.argv[3]
+lock = threading.Lock()
+repos = spec.get("repos", {})
+script = spec.get("script", [])
+used = [0] * len(script)
+
+
+def sha_of(*parts):
+    return hashlib.sha1("|".join(parts).encode()).hexdigest()
+
+
+def error(status, message):
+    return status, {"message": message, "status": str(status)}
+
+
+def deep_merge(dst, src):
+    for key, value in src.items():
+        if value is None:
+            dst.pop(key, None)
+        elif isinstance(value, dict) and isinstance(dst.get(key), dict):
+            deep_merge(dst[key], value)
+        else:
+            dst[key] = value
+
+
+def ancestors(repo, sha):
+    seen, todo = set(), [sha]
+    while todo:
+        item = todo.pop()
+        if item in seen:
+            continue
+        seen.add(item)
+        todo.extend(repo.get("commits", {}).get(item, {}).get("parents", []))
+    return seen
+
+
+def resolve(repo, ref):
+    if ref in repo.get("branches", {}):
+        return repo["branches"][ref]["sha"]
+    known = set(repo.get("commits", {})) | {b["sha"] for b in repo.get("branches", {}).values()}
+    return ref if ref in known else None
+
+
+def compare(repo, base, head):
+    sa, sb = resolve(repo, base), resolve(repo, head)
+    if sa is None or sb is None:
+        return error(404, "Not Found")
+    a, b = ancestors(repo, sa), ancestors(repo, sb)
+    ahead, behind = len(b - a), len(a - b)
+    status = "identical" if sa == sb else "ahead" if behind == 0 else "behind" if ahead == 0 else "diverged"
+    common = sorted(a & b, key=lambda item: (-len(ancestors(repo, item)), item))
+    return 200, {"status": status, "ahead_by": ahead, "behind_by": behind, "base_commit": {"sha": sa}, "merge_base_commit": {"sha": common[0] if common else sa}}
+
+
+def paged(items, query):
+    per = max(1, min(100, int(query.get("per_page", ["30"])[0])))
+    page = max(1, int(query.get("page", ["1"])[0]))
+    return items[(page - 1) * per:page * per]
+
+
+def find_pull(repo, number):
+    return next((row for row in repo.get("pulls", []) if row.get("number") == number), None)
+
+
+def create_pull(name, repo, body):
+    head, base = body.get("head"), body.get("base")
+    if head not in repo.get("branches", {}) or base not in repo.get("branches", {}):
+        return 422, {"message": "Validation Failed", "errors": [{"resource": "PullRequest", "code": "invalid"}]}
+    if any(row["head"]["ref"] == head and row["base"]["ref"] == base and row.get("state") == "open" for row in repo.get("pulls", [])):
+        return 422, {"message": "Validation Failed", "errors": [{"message": "A pull request already exists"}]}
+    number = max([row["number"] for row in repo.get("pulls", [])] + [0]) + 1
+    row = {"number": number, "html_url": "https://github.com/" + name + "/pull/" + str(number), "state": "open", "merged": False, "draft": False,
+           "title": body.get("title", ""), "body": body.get("body", ""), "mergeable": True, "mergeable_state": "clean",
+           "head": {"sha": repo["branches"][head]["sha"], "ref": head, "repo": {"full_name": name}},
+           "base": {"sha": repo["branches"][base]["sha"], "ref": base, "repo": {"full_name": name}}}
+    row.update(repo.get("pull_defaults", {}))
+    repo.setdefault("pulls", []).append(row)
+    return 201, row
+
+
+def merge_pull(repo, row, body):
+    if row.get("merged") or row.get("state") != "open" or row.get("mergeable") is not True or row.get("mergeable_state") != "clean":
+        return error(405, "Pull Request is not mergeable")
+    if body.get("sha") != row["head"]["sha"]:
+        return error(409, "Head branch was modified. Review and try the merge again.")
+    base = repo["branches"][row["base"]["ref"]]
+    merge = sha_of("merge", base["sha"], row["head"]["sha"])
+    head_commit = repo.get("commits", {}).get(row["head"]["sha"], {})
+    repo.setdefault("commits", {})[merge] = {"parents": [base["sha"], row["head"]["sha"]], "tree": head_commit.get("tree", sha_of("tree", row["head"]["sha"]))}
+    base["sha"] = merge
+    row.update(merged=True, state="closed", merge_commit_sha=merge)
+    return 200, {"merged": True, "sha": merge, "message": "Pull Request successfully merged"}
+
+
+def route(method, path, query, body):
+    if path == "/__control/patch" and method == "POST":
+        deep_merge(spec, body)
+        return 200, {"ok": True}
+    match = re.fullmatch(r"/repos/([^/]+/[^/]+)(/.*)?", path)
+    if not match:
+        return error(404, "Not Found")
+    name, rest = match.group(1), match.group(2) or ""
+    repo = repos.get(name)
+    if repo is None:
+        return error(404, "Not Found")
+    parts = [urllib.parse.unquote(p) for p in rest.split("/")[1:]] if rest else []
+    if method == "GET":
+        if not parts:
+            return 200, {"full_name": name, "name": name.split("/")[1], "default_branch": repo.get("default_branch", "main")}
+        if parts == ["branches"]:
+            rows = [{"name": b, "protected": bool(v.get("protected"))} for b, v in repo.get("branches", {}).items()]
+            return 200, paged(rows, query)
+        if parts[0] == "branches" and len(parts) == 2:
+            branch = repo.get("branches", {}).get(parts[1])
+            if branch is None:
+                return error(404, "Branch not found")
+            return 200, {"name": parts[1], "protected": bool(branch.get("protected")), "commit": {"sha": branch["sha"]}}
+        if parts[0] == "branches" and len(parts) == 3 and parts[2] == "protection":
+            protection = repo.get("branches", {}).get(parts[1], {}).get("protection")
+            return (200, protection) if protection is not None else error(404, "Branch not protected")
+        if parts == ["pulls"]:
+            wanted_state = query.get("state", ["open"])[0]
+            head = query.get("head", [None])[0]
+            base = query.get("base", [None])[0]
+            rows = [row for row in repo.get("pulls", []) if wanted_state in ("all", row.get("state"))
+                    and (head is None or head == name.split("/")[0] + ":" + row["head"]["ref"]) and (base is None or base == row["base"]["ref"])]
+            return 200, paged(rows, query)
+        if parts[0] == "pulls" and len(parts) == 2:
+            row = find_pull(repo, int(parts[1])) if parts[1].isdigit() else None
+            return (200, row) if row else error(404, "Not Found")
+        if parts[:2] == ["git", "ref"] and parts[2:3] == ["heads"] and len(parts) >= 4:
+            branch = repo.get("branches", {}).get("/".join(parts[3:]))
+            return (200, {"ref": "refs/heads/" + "/".join(parts[3:]), "object": {"sha": branch["sha"]}}) if branch else error(404, "Not Found")
+        if parts[:2] == ["git", "commits"] and len(parts) == 3:
+            commit = repo.get("commits", {}).get(parts[2])
+            return (200, {"sha": parts[2], "tree": {"sha": commit.get("tree", sha_of("tree", parts[2]))}}) if commit else error(404, "Not Found")
+        if parts[0] == "compare" and len(parts) == 2 and "..." in parts[1]:
+            base, head = parts[1].split("...", 1)
+            return compare(repo, base, head)
+        if parts[0] == "commits" and len(parts) == 3 and parts[2] == "check-runs":
+            rows = repo.get("checks", {}).get(parts[1], [])
+            return 200, {"total_count": len(rows), "check_runs": paged(rows, query)}
+        if parts[0] == "commits" and len(parts) == 3 and parts[2] == "status":
+            data = repo.get("statuses", {}).get(parts[1], {"state": "pending", "statuses": []})
+            return 200, {"sha": parts[1], "state": data.get("state", "pending"), "total_count": len(data.get("statuses", [])), "statuses": paged(data.get("statuses", []), query)}
+        if parts[0] == "check-runs" and len(parts) == 2:
+            row = repo.get("check_runs", {}).get(parts[1])
+            if row is None:
+                row = next((c for rows in repo.get("checks", {}).values() for c in rows if str(c.get("id")) == parts[1]), None)
+            return (200, row) if row else error(404, "Not Found")
+        if parts[0] == "check-runs" and len(parts) == 3 and parts[2] == "annotations":
+            return 200, repo.get("annotations", {}).get(parts[1], [])
+        if parts[:2] == ["actions", "runs"] and len(parts) == 3:
+            row = repo.get("workflow_runs", {}).get(parts[2])
+            return (200, row) if row else error(404, "Not Found")
+        if parts[:2] == ["actions", "jobs"] and len(parts) == 3:
+            row = repo.get("jobs", {}).get(parts[2])
+            return (200, row) if row else error(404, "Not Found")
+        if parts[:2] == ["actions", "jobs"] and len(parts) == 4 and parts[3] == "logs":
+            text = repo.get("logs", {}).get(parts[2])
+            return (200, text) if text is not None else error(404, "Not Found")
+        return error(404, "Not Found")
+    if method == "POST" and parts == ["pulls"]:
+        return create_pull(name, repo, body)
+    if method == "PUT" and len(parts) == 3 and parts[0] == "pulls" and parts[2] == "merge":
+        row = find_pull(repo, int(parts[1])) if parts[1].isdigit() else None
+        return merge_pull(repo, row, body) if row else error(404, "Not Found")
+    return error(405, "Method Not Allowed")
+
+
+def scripted(method, path):
+    key = method + " " + path
+    for index, entry in enumerate(script):
+        pattern = entry["match"]
+        if pattern == key or pattern.endswith("*") and key.startswith(pattern[:-1]):
+            answers = entry["responses"]
+            answer = answers[min(used[index], len(answers) - 1)]
+            used[index] += 1
+            return answer.get("status", 200), answer.get("body", {})
+    return None
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        return
+
+    def handle_any(self, method):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b""
+        parsed = urllib.parse.urlsplit(self.path)
+        query = urllib.parse.parse_qs(parsed.query)
+        try:
+            body = json.loads(raw) if raw else None
+        except ValueError:
+            body = raw.decode("utf-8", "replace")
+        with lock:
+            answer = scripted(method, self.path.split("#")[0]) if not parsed.path.startswith("/__control/") else None
+            was_scripted = answer is not None
+            if answer is None:
+                try:
+                    answer = route(method, parsed.path, query, body if isinstance(body, dict) else {})
+                except Exception as exc:  # a model error is a test authoring error, never a silent success
+                    answer = (500, {"message": "forge model error: " + type(exc).__name__, "status": "500"})
+            status, payload = answer
+            with open(log_path, "a", encoding="utf-8") as out:
+                out.write(json.dumps({"method": method, "path": self.path, "body": body, "status": status, "scripted": was_scripted}) + "\n")
+            with open(state_path, "w", encoding="utf-8") as out:
+                json.dump(spec, out)
+        data = payload.encode() if isinstance(payload, str) else json.dumps(payload).encode()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain" if isinstance(payload, str) else "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError:
+            pass
+
+    def do_GET(self):
+        self.handle_any("GET")
+
+    def do_POST(self):
+        self.handle_any("POST")
+
+    def do_PUT(self):
+        self.handle_any("PUT")
+
+    def do_PATCH(self):
+        self.handle_any("PATCH")
+
+    def do_DELETE(self):
+        self.handle_any("DELETE")
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+server.daemon_threads = True
+print(json.dumps({"port": server.server_address[1]}), flush=True)
+server.serve_forever()
+"##;
+
+const GH_SHIM: &str = r##"#!/usr/bin/env python3
+"""A stand-in for the GitHub command: `gh api [--hostname H] [--method M] [--input -] <path>` against the fake forge."""
+import json, os, sys, urllib.error, urllib.request
+
+here = os.path.dirname(os.path.abspath(__file__))
+base = open(os.path.join(here, "gh.forge"), encoding="utf-8").read().strip()
+argv = sys.argv[1:]
+if argv[:2] == ["auth", "git-credential"]:
+    sys.exit(0)
+if not argv or argv[0] != "api":
+    sys.stderr.write("fake gh: only `api` and `auth git-credential` are supported\n")
+    sys.exit(2)
+method, host, source, path = None, "github.com", None, None
+index = 1
+while index < len(argv):
+    arg = argv[index]
+    if arg in ("--hostname", "--method", "--input", "-X", "-H", "--header"):
+        value = argv[index + 1] if index + 1 < len(argv) else ""
+        if arg == "--hostname":
+            host = value
+        elif arg in ("--method", "-X"):
+            method = value.upper()
+        elif arg == "--input":
+            source = value
+        index += 2
+        continue
+    if arg.startswith("-"):
+        sys.stderr.write("fake gh: unsupported flag " + arg + "\n")
+        sys.exit(2)
+    path = arg
+    index += 1
+if host != "github.com" or path is None:
+    sys.stderr.write("fake gh: the host must be github.com and a path is required\n")
+    sys.exit(2)
+data = sys.stdin.buffer.read() if source == "-" else None
+method = method or ("POST" if data is not None else "GET")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+request = urllib.request.Request(base + "/" + path.lstrip("/"), data=data, method=method)
+if data is not None:
+    request.add_header("Content-Type", "application/json")
+try:
+    with urllib.request.build_opener(NoRedirect).open(request, timeout=10) as response:
+        sys.stdout.buffer.write(response.read())
+except urllib.error.HTTPError as error:
+    body = error.read()
+    try:
+        value = json.loads(body)
+        if isinstance(value, dict):
+            value.setdefault("status", str(error.code))
+            body = json.dumps(value).encode()
+    except ValueError:
+        body = json.dumps({"message": body.decode("utf-8", "replace")[:200], "status": str(error.code)}).encode()
+    sys.stdout.buffer.write(body)
+    sys.stderr.write("gh: HTTP " + str(error.code) + "\n")
+    sys.exit(1)
+"##;
+
+/// One request the forge received.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct ForgeRequest {
+    pub method: String,
+    /// The path with its query string.
+    pub path: String,
+    /// The JSON body, the text of a body that is not JSON, or null.
+    pub body: Value,
+    pub status: u16,
+    /// Whether a scripted answer replaced the model's.
+    pub scripted: bool,
+}
+
+impl ForgeRequest {
+    /// Whether the request could change anything on the forge.
+    pub fn is_mutation(&self) -> bool {
+        self.method != "GET" && !self.path.starts_with("/__control/")
+    }
+}
+
+/// What a run of the `gh` command printed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GhOutput {
+    pub stdout: String,
+    pub code: i32,
+}
+
+impl GhOutput {
+    /// The standard output as JSON.
+    pub fn json(&self) -> Value {
+        serde_json::from_str(&self.stdout).unwrap_or(Value::Null)
+    }
+}
+
+/// A repository with one protected default branch whose single commit is `head`, ready to extend with more branches,
+/// commits and pull requests. Returns the whole spec (`{"repos": {<name>: ...}}`).
+pub fn basic_spec(repo: &str, default_branch: &str, head: &str) -> Value {
+    json!({"repos": {repo: {
+        "default_branch": default_branch,
+        "branches": {default_branch: {"sha": head, "protected": true}},
+        "commits": {head: {"parents": [], "tree": tree_of(head)}},
+        "pulls": []}}})
+}
+
+fn tree_of(commit: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(format!("tree|{commit}").as_bytes()))[..40].to_string()
+}
+
+/// Writes a `gh` executable into `dir` that forwards `gh api` to the forge at `forge_url`, and returns its path.
+pub fn install_gh(dir: &Path, forge_url: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("gh");
+    let shebang = python_executable();
+    let script = GH_SHIM.replacen("#!/usr/bin/env python3", &format!("#!{}", shell_safe(&shebang)), 1);
+    std::fs::write(&path, script)?;
+    std::fs::write(dir.join("gh.forge"), forge_url)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(path)
+}
+
+/// A bare interpreter name needs `env` to be found; an absolute path is used as it is.
+fn shell_safe(interpreter: &str) -> String {
+    if interpreter.contains('/') {
+        interpreter.to_string()
+    } else {
+        format!("/usr/bin/env {interpreter}")
+    }
+}
+
+/// A running fake forge.
+pub struct ForgeServer {
+    server: PythonServer,
+    dir: PathBuf,
+    gh: PathBuf,
+}
+
+impl ForgeServer {
+    /// Starts the forge for a spec (see the module documentation); its files and its `gh` live in `dir`.
+    pub fn start(dir: &Path, spec: &Value) -> Result<ForgeServer, String> {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let spec_path = dir.join("forge-spec.json");
+        let log = dir.join("forge-requests.jsonl");
+        let state = dir.join("forge-state.json");
+        std::fs::write(&spec_path, serde_json::to_vec(spec).unwrap_or_default()).map_err(|e| e.to_string())?;
+        std::fs::write(&log, "").map_err(|e| e.to_string())?;
+        std::fs::write(&state, serde_json::to_vec(spec).unwrap_or_default()).map_err(|e| e.to_string())?;
+        let server = PythonServer::start(
+            dir,
+            "forge",
+            FORGE_SERVER,
+            &[
+                &spec_path.to_string_lossy(),
+                &log.to_string_lossy(),
+                &state.to_string_lossy(),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let url = format!("http://127.0.0.1:{}", server.port());
+        let gh = install_gh(&dir.join("bin"), &url).map_err(|e| e.to_string())?;
+        Ok(ForgeServer {
+            server,
+            dir: dir.to_path_buf(),
+            gh,
+        })
+    }
+
+    /// The base URL of the forge.
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.server.port())
+    }
+
+    /// The `gh` command that reaches this forge.
+    pub fn gh(&self) -> &Path {
+        &self.gh
+    }
+
+    /// Runs `gh api <args>` against the forge, with `stdin` as the request body when given.
+    pub fn api(&self, args: &[&str], stdin: Option<&str>) -> GhOutput {
+        let mut cmd = Command::new(&self.gh);
+        cmd.arg("api")
+            .args(args)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let Ok(mut child) = cmd.spawn() else {
+            return GhOutput {
+                stdout: String::new(),
+                code: 127,
+            };
+        };
+        if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
+            use std::io::Write;
+            let _ = pipe.write_all(text.as_bytes());
+        }
+        match child.wait_with_output() {
+            Ok(out) => GhOutput {
+                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                code: out.status.code().unwrap_or(-1),
+            },
+            Err(_) => GhOutput {
+                stdout: String::new(),
+                code: 127,
+            },
+        }
+    }
+
+    /// Merges a JSON patch into the forge's model (and script); a null value removes a key.
+    pub fn patch(&self, patch: &Value) -> Result<(), String> {
+        let out = self.api(
+            &[
+                "--hostname",
+                "github.com",
+                "--method",
+                "POST",
+                "--input",
+                "-",
+                "__control/patch",
+            ],
+            Some(&patch.to_string()),
+        );
+        if out.code == 0 {
+            Ok(())
+        } else {
+            Err(format!("the forge refused the patch: {}", out.stdout))
+        }
+    }
+
+    /// Every request received so far, in order.
+    pub fn requests(&self) -> Vec<ForgeRequest> {
+        std::fs::read_to_string(self.dir.join("forge-requests.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    }
+
+    /// The requests that could have changed something: everything but reads and the test kit's own control calls.
+    pub fn mutations(&self) -> Vec<ForgeRequest> {
+        self.requests().into_iter().filter(ForgeRequest::is_mutation).collect()
+    }
+
+    /// The model as it is now (`{"repos": ...}`).
+    pub fn state(&self) -> Value {
+        std::fs::read_to_string(self.dir.join("forge-state.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEAD: &str = "1111111111111111111111111111111111111111";
+    const SIDE: &str = "2222222222222222222222222222222222222222";
+
+    /// A forge with a default branch and a source branch one commit ahead of it, or none when Python is missing.
+    fn forge(dir: &Path, mutate: impl FnOnce(&mut Value)) -> Option<ForgeServer> {
+        let mut spec = basic_spec("owner/repo", "main", HEAD);
+        {
+            let repo = &mut spec["repos"]["owner/repo"];
+            repo["branches"]["codex/kordlet/run-1"] = json!({"sha": SIDE, "protected": false});
+            repo["commits"][SIDE] = json!({"parents": [HEAD], "tree": "3333333333333333333333333333333333333333"});
+        }
+        mutate(&mut spec);
+        match ForgeServer::start(dir, &spec) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                eprintln!("python3 is not available ({e}); skipping");
+                None
+            }
+        }
+    }
+
+    fn get(f: &ForgeServer, path: &str) -> GhOutput {
+        f.api(&["--hostname", "github.com", path], None)
+    }
+
+    #[test]
+    fn the_model_answers_repository_branch_and_comparison_reads() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let Some(f) = forge(dir.path(), |_| {}) else { return };
+        let repo = get(&f, "repos/owner/repo");
+        assert_eq!((repo.code, repo.json()["default_branch"].clone()), (0, json!("main")));
+        let mut branches = get(&f, "repos/owner/repo/branches?per_page=100&page=1")
+            .json()
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        branches.sort_by_key(|b| b["name"].as_str().unwrap_or_default().to_string());
+        assert_eq!(
+            branches,
+            vec![
+                json!({"name": "codex/kordlet/run-1", "protected": false}),
+                json!({"name": "main", "protected": true})
+            ]
+        );
+        let encoded = get(&f, "repos/owner/repo/branches/codex%2Fkordlet%2Frun-1").json();
+        assert_eq!(encoded["commit"]["sha"], SIDE);
+        assert_eq!(
+            get(&f, "repos/owner/repo/branches/main/protection").code,
+            1,
+            "no protection is modelled"
+        );
+        let ahead = get(
+            &f,
+            &format!("repos/owner/repo/compare/{HEAD}...codex%2Fkordlet%2Frun-1"),
+        )
+        .json();
+        assert_eq!(
+            (
+                ahead["status"].clone(),
+                ahead["ahead_by"].clone(),
+                ahead["behind_by"].clone()
+            ),
+            (json!("ahead"), json!(1), json!(0))
+        );
+        let behind = get(&f, &format!("repos/owner/repo/compare/{SIDE}...main")).json();
+        assert_eq!(behind["status"], "behind");
+        assert!(f.mutations().is_empty(), "reads never mutate");
+    }
+
+    #[test]
+    fn errors_print_their_body_with_a_status_and_exit_nonzero_like_gh() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let Some(f) = forge(dir.path(), |_| {}) else { return };
+        let missing = get(&f, "repos/owner/repo/branches/absent");
+        assert_eq!(missing.code, 1);
+        assert_eq!(missing.json()["status"], "404");
+        let unknown = get(&f, &format!("repos/owner/repo/compare/{HEAD}...{}", "9".repeat(40)));
+        assert_eq!((unknown.code, unknown.json()["status"].clone()), (1, json!("404")));
+        let other_repo = get(&f, "repos/other/repo");
+        assert_eq!(other_repo.code, 1);
+    }
+
+    #[test]
+    fn a_pull_request_is_created_refused_while_blocked_and_merged_into_a_merge_commit() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let Some(f) = forge(dir.path(), |_| {}) else { return };
+        let body =
+            json!({"title": "Change", "body": "text", "head": "codex/kordlet/run-1", "base": "main"}).to_string();
+        let created = f.api(
+            &[
+                "--hostname",
+                "github.com",
+                "--method",
+                "POST",
+                "--input",
+                "-",
+                "repos/owner/repo/pulls",
+            ],
+            Some(&body),
+        );
+        assert_eq!(created.code, 0);
+        let number = created.json()["number"].clone();
+        assert_eq!(number, 1);
+        let again = f.api(
+            &[
+                "--hostname",
+                "github.com",
+                "--method",
+                "POST",
+                "--input",
+                "-",
+                "repos/owner/repo/pulls",
+            ],
+            Some(&body),
+        );
+        assert_eq!(
+            again.code, 1,
+            "a second open pull request for the same branches is refused"
+        );
+        let listed = get(
+            &f,
+            "repos/owner/repo/pulls?state=all&head=owner:codex/kordlet/run-1&base=main",
+        )
+        .json();
+        assert_eq!(listed.as_array().map(Vec::len), Some(1));
+        let merge = |sha: &str| {
+            f.api(
+                &[
+                    "--hostname",
+                    "github.com",
+                    "--method",
+                    "PUT",
+                    "--input",
+                    "-",
+                    "repos/owner/repo/pulls/1/merge",
+                ],
+                Some(&json!({"sha": sha, "merge_method": "merge"}).to_string()),
+            )
+        };
+        assert_eq!(
+            merge(HEAD).code,
+            1,
+            "a merge names the head it expects, and 409 answers another one"
+        );
+        f.patch(&json!({"repos": {"owner/repo": {"pulls": [{"number": 1, "html_url": "https://github.com/owner/repo/pull/1", "state": "open", "merged": false,
+            "draft": false, "mergeable": false, "mergeable_state": "blocked",
+            "head": {"sha": SIDE, "ref": "codex/kordlet/run-1", "repo": {"full_name": "owner/repo"}}, "base": {"sha": HEAD, "ref": "main", "repo": {"full_name": "owner/repo"}}}]}}}))
+            .expect("patch");
+        assert_eq!(merge(SIDE).code, 1, "a blocked pull request is not mergeable");
+        f.patch(&json!({"repos": {"owner/repo": {"pulls": [{"number": 1, "html_url": "https://github.com/owner/repo/pull/1", "state": "open", "merged": false,
+            "draft": false, "mergeable": true, "mergeable_state": "clean",
+            "head": {"sha": SIDE, "ref": "codex/kordlet/run-1", "repo": {"full_name": "owner/repo"}}, "base": {"sha": HEAD, "ref": "main", "repo": {"full_name": "owner/repo"}}}]}}}))
+            .expect("patch");
+        let merged = merge(SIDE);
+        assert_eq!((merged.code, merged.json()["merged"].clone()), (0, json!(true)));
+        let merge_commit = merged.json()["sha"].as_str().expect("merge sha").to_string();
+        let row = get(&f, "repos/owner/repo/pulls/1").json();
+        assert_eq!(
+            (
+                row["merged"].clone(),
+                row["state"].clone(),
+                row["merge_commit_sha"].clone()
+            ),
+            (json!(true), json!("closed"), json!(merge_commit))
+        );
+        assert_eq!(
+            get(&f, "repos/owner/repo/branches/main").json()["commit"]["sha"],
+            merge_commit.as_str()
+        );
+        let contained = get(&f, &format!("repos/owner/repo/compare/{SIDE}...main")).json();
+        assert_eq!(
+            (contained["status"].clone(), contained["behind_by"].clone()),
+            (json!("ahead"), json!(0))
+        );
+        assert_eq!(
+            get(&f, &format!("repos/owner/repo/git/commits/{merge_commit}")).json()["tree"]["sha"],
+            "3333333333333333333333333333333333333333"
+        );
+        assert_eq!(
+            f.mutations().len(),
+            5,
+            "two creations, three merge attempts and nothing else (the patches are control calls)"
+        );
+    }
+
+    #[test]
+    fn diverged_branches_are_compared_by_their_commit_graph() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let Some(f) = forge(dir.path(), |spec| {
+            let repo = &mut spec["repos"]["owner/repo"];
+            repo["branches"]["main"]["sha"] = json!("4444444444444444444444444444444444444444");
+            repo["commits"]["4444444444444444444444444444444444444444"] =
+                json!({"parents": [HEAD], "tree": "5555555555555555555555555555555555555555"});
+        }) else {
+            return;
+        };
+        let diverged = get(&f, &format!("repos/owner/repo/compare/{SIDE}...main")).json();
+        assert_eq!(diverged["status"], "diverged");
+        assert_eq!(
+            (diverged["ahead_by"].clone(), diverged["behind_by"].clone()),
+            (json!(1), json!(1))
+        );
+        assert_eq!(diverged["merge_base_commit"]["sha"], HEAD);
+    }
+
+    #[test]
+    fn check_runs_statuses_and_actions_data_are_served_by_revision_and_id() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let check = json!({"id": 71, "name": "Engine tests", "head_sha": SIDE, "status": "completed", "conclusion": "failure",
+            "details_url": "https://github.com/owner/repo/actions/runs/90/job/800"});
+        let Some(f) = forge(dir.path(), |spec| {
+            let repo = &mut spec["repos"]["owner/repo"];
+            repo["checks"] = json!({SIDE: [check.clone()]});
+            repo["statuses"] = json!({SIDE: {"state": "success", "statuses": [{"state": "success"}]}});
+            repo["annotations"] = json!({"71": [{"message": "Process completed with exit code 1"}]});
+            repo["workflow_runs"] =
+                json!({"90": {"id": 90, "head_sha": SIDE, "status": "completed", "conclusion": "failure"}});
+            repo["jobs"] = json!({"800": {"id": 800, "run_id": 90, "head_sha": SIDE, "status": "completed", "conclusion": "failure"}});
+            repo["logs"] = json!({"800": "FAILED frame_fixture\nassertion failed: expected LF, got CRLF\n"});
+        }) else {
+            return;
+        };
+        let runs = get(
+            &f,
+            &format!("repos/owner/repo/commits/{SIDE}/check-runs?filter=latest&per_page=100&page=1"),
+        )
+        .json();
+        assert_eq!(
+            (runs["total_count"].clone(), runs["check_runs"][0]["id"].clone()),
+            (json!(1), json!(71))
+        );
+        let status = get(
+            &f,
+            &format!("repos/owner/repo/commits/{SIDE}/status?per_page=100&page=1"),
+        )
+        .json();
+        assert_eq!(
+            (status["state"].clone(), status["total_count"].clone()),
+            (json!("success"), json!(1))
+        );
+        assert_eq!(
+            get(&f, "repos/owner/repo/check-runs/71").json()["conclusion"],
+            "failure"
+        );
+        assert_eq!(
+            get(&f, "repos/owner/repo/check-runs/71/annotations?per_page=20&page=1").json()[0]["message"],
+            "Process completed with exit code 1"
+        );
+        assert_eq!(get(&f, "repos/owner/repo/actions/runs/90").json()["head_sha"], SIDE);
+        assert_eq!(get(&f, "repos/owner/repo/actions/jobs/800").json()["run_id"], 90);
+        let log = get(&f, "repos/owner/repo/actions/jobs/800/logs");
+        assert_eq!(log.code, 0);
+        assert!(
+            log.stdout.starts_with("FAILED frame_fixture\n"),
+            "a job log is plain text, not JSON: {}",
+            log.stdout
+        );
+        assert_eq!(get(&f, "repos/owner/repo/actions/jobs/801/logs").code, 1);
+    }
+
+    #[test]
+    fn scripted_answers_replace_the_model_in_order_and_the_last_one_repeats() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let script = json!([{"match": "GET /repos/owner/repo/pulls/7", "responses": [
+            {"status": 200, "body": {"number": 7, "merged": false, "mergeable": null}},
+            {"status": 200, "body": {"number": 7, "merged": true, "merge_commit_sha": "6666666666666666666666666666666666666666"}},
+            {"status": 502, "body": {"message": "Bad gateway"}}]},
+            {"match": "GET /repos/owner/repo/commits/*", "responses": [{"status": 500, "body": {"message": "outage"}}]}]);
+        let Some(f) = forge(dir.path(), |spec| spec["script"] = script) else {
+            return;
+        };
+        let first = get(&f, "repos/owner/repo/pulls/7");
+        assert_eq!((first.code, first.json()["merged"].clone()), (0, json!(false)));
+        assert_eq!(get(&f, "repos/owner/repo/pulls/7").json()["merged"], true);
+        for _ in 0..2 {
+            let failed = get(&f, "repos/owner/repo/pulls/7");
+            assert_eq!((failed.code, failed.json()["status"].clone()), (1, json!("502")));
+        }
+        assert_eq!(
+            get(&f, &format!("repos/owner/repo/commits/{SIDE}/status")).json()["status"],
+            "500"
+        );
+        let requests = f.requests();
+        assert_eq!(requests.len(), 5);
+        assert!(requests.iter().all(|r| r.scripted));
+        assert_eq!(
+            get(&f, "repos/owner/repo/pulls/1").code,
+            1,
+            "an unscripted route is still served by the model"
+        );
+        assert!(!f.requests().last().expect("logged").scripted);
+    }
+
+    #[test]
+    fn the_log_records_bodies_and_the_shim_refuses_another_host_without_a_request() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let Some(f) = forge(dir.path(), |_| {}) else { return };
+        let body = json!({"title": "Change", "head": "codex/kordlet/run-1", "base": "main"});
+        let created = f.api(
+            &[
+                "--hostname",
+                "github.com",
+                "--method",
+                "POST",
+                "--input",
+                "-",
+                "repos/owner/repo/pulls",
+            ],
+            Some(&body.to_string()),
+        );
+        assert_eq!(created.code, 0);
+        let refused = f.api(&["--hostname", "ghe.example.com", "repos/owner/repo"], None);
+        assert_eq!(refused.code, 2);
+        let write = f.mutations();
+        assert_eq!(write.len(), 1);
+        assert_eq!(
+            (write[0].method.as_str(), write[0].path.as_str(), write[0].status),
+            ("POST", "/repos/owner/repo/pulls", 201)
+        );
+        assert_eq!(write[0].body["head"], "codex/kordlet/run-1");
+        assert_eq!(f.requests().len(), 1, "the refused call never reached the forge");
+        assert_eq!(f.state()["repos"]["owner/repo"]["pulls"][0]["number"], 1);
+        let credential = Command::new(f.gh())
+            .args(["auth", "git-credential", "get"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("runs");
+        assert!(credential.status.success() && credential.stdout.is_empty());
+    }
+}

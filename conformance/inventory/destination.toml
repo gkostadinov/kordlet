@@ -1,0 +1,76 @@
+# The v1 tests of the files this area converts, and what became of each: the scenarios that cover it, or why it has none.
+# A test of another area's file that a scenario here also covers is listed after them.
+
+area = "destination"
+
+[[test]]
+test = "tests/test_destination_update.py::test_moved_destination_is_integrated_retested_and_merged_without_the_owner"
+scenarios = ["a-moved-destination-is-integrated-retested-and-merged-without-the-owner"]
+
+[[test]]
+test = "tests/test_destination_update.py::test_a_merge_a_stopping_worker_never_started_is_queued_again_not_left_merging"
+scenarios = ["a-merge-a-stopping-worker-never-started-is-queued-again-not-left-merging"]
+
+[[test]]
+test = "tests/test_destination_update.py::test_an_earlier_linked_task_that_merges_after_a_ci_rerun_completes_the_original"
+dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created and so cannot appear in a scripted GitHub answer (runner extension D3 of the P0-11 report); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
+
+[[test]]
+test = "tests/test_destination_update.py::test_a_release_branch_completes_from_a_direct_push_only_when_enrolled_and_never_for_main"
+scenarios = ["a-direct-push-receipt-completes-an-enrolled-non-default-branch", "a-direct-push-receipt-is-refused-for-the-default-branch", "a-direct-push-receipt-is-refused-when-direct-push-is-not-enrolled"]
+
+[[test]]
+test = "tests/test_destination_update.py::test_a_repair_carried_forward_by_a_newer_update_shows_that_update_as_moving"
+scenarios = ["a-repair-carried-forward-by-a-newer-update-shows-that-update-as-moving"]
+
+[[test]]
+test = "tests/test_destination_update.py::test_a_stopped_update_task_is_one_entry_on_its_own_card_not_a_second_one_on_the_original"
+dropped = "depends on a store edit, an injected race or a patched internal seam of the Python controller, which has no HTTP-visible equivalent; the invariant is tested directly on the Rust domain by P1-07 and P1-08"
+
+[[test]]
+test = "tests/test_destination_update.py::test_unverified_or_unmoved_receipts_never_start_work"
+scenarios = ["a-destination-receipt-for-another-branch-starts-no-work", "a-destination-receipt-that-names-the-tested-base-starts-no-work", "a-destination-receipt-the-worker-did-not-verify-starts-no-work", "a-stale-destination-receipt-starts-no-work"]
+
+[[test]]
+test = "tests/test_destination_update.py::test_repeated_moves_stop_at_the_update_limit_and_say_why"
+scenarios = ["repeated-moves-stop-at-the-update-limit-and-say-why"]
+
+[[test]]
+test = "tests/test_destination_update.py::test_a_clean_update_only_reruns_tests_and_merges_with_the_earlier_approval"
+scenarios = ["a-clean-update-only-reruns-tests-and-merges-with-the-earlier-approval"]
+
+[[test]]
+test = "tests/test_destination_update.py::test_an_update_whose_lines_changed_is_reviewed_again_for_its_integration"
+scenarios = ["an-update-whose-lines-changed-is-reviewed-again-for-its-integration"]
+
+[[test]]
+test = "tests/test_destination_update.py::test_clean_updates_keep_catching_a_busy_branch_until_their_own_limit_and_the_owner_renews_it"
+scenarios = ["clean-updates-keep-catching-a-busy-branch-until-their-own-limit"]
+
+[[test]]
+test = "tests/test_destination_update.py::test_a_merge_stopped_before_the_worker_reported_moves_can_be_brought_up_to_date"
+scenarios = ["a-merge-stopped-before-the-worker-reported-moves-can-be-brought-up-to-date"]
+
+[[test]]
+test = "tests/test_destination_update.py::test_the_owner_can_update_a_change_whose_tested_head_github_never_saw"
+scenarios = ["the-owner-can-update-a-change-whose-tested-head-github-never-saw"]
+
+[[test]]
+test = "tests/test_destination_update.py::test_github_confirmed_move_without_a_pull_request_is_reported_with_the_newest_head"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks; a worker process reads GitHub back through the fixed host and the answer must carry the real run id and head, which no scripted answer can hold before the run exists (runner extension D3 of the P0-11 report). P2-09 and P2-10 port it against the fake forge"
+
+[[test]]
+test = "tests/test_destination_update.py::test_an_enrolled_release_branch_is_pushed_directly_and_verified_on_github"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks; a worker process reads GitHub back through the fixed host and the answer must carry the real run id and head, which no scripted answer can hold before the run exists (runner extension D3 of the P0-11 report). P2-09 and P2-10 port it against the fake forge"
+
+[[test]]
+test = "tests/test_destination_update.py::test_an_existing_pull_request_or_unmoved_branch_is_never_reported_as_unpublished"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks; a worker process reads GitHub back through the fixed host and the answer must carry the real run id and head, which no scripted answer can hold before the run exists (runner extension D3 of the P0-11 report). P2-09 and P2-10 port it against the fake forge"
+
+[[test]]
+test = "tests/test_github_api.py::test_a_commit_github_never_saw_reads_as_not_found_not_as_lost_access"
+scenarios = ["the-owner-can-update-a-change-whose-tested-head-github-never-saw"]
+
+[[test]]
+test = "tests/test_github_api.py::test_cli_fallback_is_read_only_argv_without_token_export"
+scenarios = ["a-merge-stopped-before-the-worker-reported-moves-can-be-brought-up-to-date"]
