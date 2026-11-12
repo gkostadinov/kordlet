@@ -1,17 +1,1104 @@
-//! Execution defaults and per-node permission profiles. Not built yet: P1-10 fills the bodies.
+//! Durable owner execution defaults and explicit per-node overrides (`swarmhub/execution_settings.py`, with the
+//! permission modes of `swarmhub/worker_modes.py`).
+//!
+//! A missing node field inherits the workspace default. An explicit `null` model or effort means "use the worker's
+//! private local default", even when the workspace has a value. Nothing here changes a native harness profile, a
+//! credential or an active lease: a change applies to the next job.
+//!
+//! Reading the Codex model cache (`models_cache.json`) is file I/O and belongs to the shell. [`catalog_from_cache`]
+//! turns the parsed file into the whitelisted catalog v1 shows, and [`defaults_response`] takes that catalog. The
+//! deciders cannot read the file, so their replies carry [`empty_catalog`]; the facade replaces it with its own read
+//! ([`with_catalog`]) before it answers.
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::engine::{Ctx, Decision, Rejection};
+use crate::entities::run::truthy;
+use crate::projects::support::{Draft, Init, casefold, identifier, invalid, py_dumps, sha256_str, v1_timestamp};
+use crate::reply::Reply;
+use crate::view::View;
 
-/// `execution_settings.set_defaults`.
-pub fn set_defaults(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, Rejection> {
-    let _ = (ctx, body);
-    todo!("P1-10: exec_settings::set_defaults")
+/// The two harnesses.
+pub const HARNESS_NAMES: [&str; 2] = ["codex", "claude"];
+/// The setting that holds the workspace defaults.
+pub const DEFAULTS_KEY: &str = "execution_defaults";
+const PROFILE_KEYS: [&str; 3] = ["permission_mode", "model", "reasoning_effort"];
+/// The largest model cache v1 reads, in bytes. The shell checks it before it parses.
+pub const MAX_MODEL_CACHE: u64 = 10 * 1024 * 1024;
+
+/// The efforts each harness accepts (the values the installed Claude CLI's `--effort` help advertises for Claude).
+pub fn reasoning_efforts(harness: &str) -> &'static [&'static str] {
+    match harness {
+        "codex" => &["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+        _ => &["low", "medium", "high", "xhigh", "max"],
+    }
 }
 
-/// `execution_settings.set_node_profile`.
+/// `worker_modes.DEFAULT_PERMISSION_MODES`.
+pub fn default_permission_mode(harness: &str) -> &'static str {
+    if harness == "codex" {
+        "full_access"
+    } else {
+        "bypass_permissions"
+    }
+}
+
+/// `worker_modes._MODES`: id, label and description of each mode.
+fn mode_table(harness: &str) -> &'static [(&'static str, &'static str, &'static str)] {
+    match harness {
+        "codex" => &[
+            (
+                "full_access",
+                "Full access",
+                "Run coding commands without the Codex sandbox or approval prompts.",
+            ),
+            (
+                "workspace_write",
+                "Workspace write",
+                "Allow coding changes within the assigned workspace, without approval prompts.",
+            ),
+            (
+                "read_only",
+                "Read only",
+                "Keep coding sessions in the Codex read-only sandbox.",
+            ),
+        ],
+        _ => &[
+            (
+                "bypass_permissions",
+                "Bypass permissions",
+                "Run coding sessions without Claude permission checks.",
+            ),
+            (
+                "accept_edits",
+                "Accept edits",
+                "Accept source edits using Claude's acceptEdits mode.",
+            ),
+            (
+                "default",
+                "CLI default",
+                "Use the installed Claude CLI's default permission behavior.",
+            ),
+        ],
+    }
+}
+
+/// `worker_modes.permission_modes()`.
+pub fn permission_modes() -> Value {
+    let mut out = Map::new();
+    for harness in HARNESS_NAMES {
+        let options: Vec<Value> = mode_table(harness)
+            .iter()
+            .map(|(id, label, description)| json!({"id": id, "label": label, "description": description}))
+            .collect();
+        out.insert(
+            harness.to_string(),
+            json!({"default": default_permission_mode(harness), "options": options}),
+        );
+    }
+    Value::Object(out)
+}
+
+fn is_harness(harness: &str) -> bool {
+    HARNESS_NAMES.contains(&harness)
+}
+
+/// `worker_modes.validate_permission_mode`: `None` or `null` means the harness's default.
+pub fn validate_permission_mode(harness: &str, value: Option<&Value>) -> Result<String, Rejection> {
+    if !is_harness(harness) {
+        return Err(invalid("Unsupported permission harness"));
+    }
+    let table = mode_table(harness);
+    match value {
+        None | Some(Value::Null) => Ok(default_permission_mode(harness).to_string()),
+        Some(Value::String(mode)) if table.iter().any(|(id, ..)| id == mode) => Ok(mode.clone()),
+        Some(_) => {
+            let ids: Vec<&str> = table.iter().map(|(id, ..)| *id).collect();
+            Err(invalid(format!(
+                "Invalid {harness} permission mode; choose {}",
+                ids.join(", ")
+            )))
+        }
+    }
+}
+
+fn check_harness(harness: &str) -> Result<(), Rejection> {
+    if is_harness(harness) {
+        Ok(())
+    } else {
+        Err(invalid("Unsupported execution harness"))
+    }
+}
+
+/// `execution_settings.validate_model`: a bounded model id, never a flag, a URL or shell syntax. `null` stays `null`.
+pub fn validate_model(model: &Value) -> Result<Value, Rejection> {
+    if model.is_null() {
+        return Ok(Value::Null);
+    }
+    let bad = || invalid("Model must be a bounded model ID without flags, URLs or shell syntax");
+    let Some(text) = model.as_str() else {
+        return Err(bad());
+    };
+    let mut chars = text.chars();
+    let shape = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && text.chars().count() <= 160
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'));
+    if !shape || text.contains("://") || text.contains("//") || text.split('/').any(|part| part == "." || part == "..")
+    {
+        return Err(bad());
+    }
+    Ok(model.clone())
+}
+
+/// `execution_settings.validate_reasoning_effort`: one of the harness's efforts, or `null`.
+pub fn validate_reasoning_effort(harness: &str, value: &Value) -> Result<Value, Rejection> {
+    check_harness(harness)?;
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    match value.as_str() {
+        Some(effort) if reasoning_efforts(harness).contains(&effort) => Ok(value.clone()),
+        _ => Err(invalid(format!("Unsupported {harness} reasoning effort"))),
+    }
+}
+
+/// `execution_settings.validate_profile`: only the owner-controlled keys, as a detached safe profile.
+pub fn validate_profile(harness: &str, profile: &Value) -> Result<Map<String, Value>, Rejection> {
+    check_harness(harness)?;
+    let Some(map) = profile
+        .as_object()
+        .filter(|m| m.keys().all(|k| PROFILE_KEYS.contains(&k.as_str())))
+    else {
+        return Err(invalid(
+            "Execution profile accepts only permission_mode, model and reasoning_effort",
+        ));
+    };
+    let mut clean = Map::new();
+    for (field, value) in map {
+        let checked = match field.as_str() {
+            "permission_mode" => Value::String(validate_permission_mode(harness, Some(value))?),
+            "model" => validate_model(value)?,
+            _ => validate_reasoning_effort(harness, value)?,
+        };
+        clean.insert(field.clone(), checked);
+    }
+    Ok(clean)
+}
+
+/// `execution_settings._defaults`: the built-in defaults with the owner's stored changes.
+fn defaults(view: &dyn View) -> Result<Map<String, Value>, Rejection> {
+    let mut out = Map::new();
+    for harness in HARNESS_NAMES {
+        out.insert(
+            harness.to_string(),
+            json!({"permission_mode": default_permission_mode(harness), "model": null, "reasoning_effort": null}),
+        );
+    }
+    let stored = match view.setting(DEFAULTS_KEY) {
+        None => Map::new(),
+        Some(Value::Object(map)) if map.keys().all(|k| is_harness(k)) => map,
+        Some(_) => return Err(invalid("Stored execution defaults are invalid")),
+    };
+    for (harness, profile) in stored {
+        let clean = validate_profile(&harness, &profile)?;
+        if let Some(Value::Object(slot)) = out.get_mut(&harness) {
+            slot.extend(clean);
+        }
+    }
+    Ok(out)
+}
+
+/// The catalog v1 shows when it cannot read a model cache.
+pub fn empty_catalog() -> Value {
+    json!({"available": false, "source": "codex_local_cache", "cached": true, "fetched_at": null, "models": [],
+        "reason": "No readable local model cache is available; enter a model ID or use the worker default."})
+}
+
+/// Python's `str.isprintable()`: no control, format, private-use or separator character other than the ASCII space.
+/// The one difference is a code point nobody has assigned yet, which counts as printable here.
+fn printable(text: &str) -> bool {
+    /// The format characters (`Cf`), as Python 3.15 knows them (Unicode 17).
+    const FORMAT: [(u32, u32); 21] = [
+        (0xad, 0xad),
+        (0x600, 0x605),
+        (0x61c, 0x61c),
+        (0x6dd, 0x6dd),
+        (0x70f, 0x70f),
+        (0x890, 0x891),
+        (0x8e2, 0x8e2),
+        (0x180e, 0x180e),
+        (0x200b, 0x200f),
+        (0x202a, 0x202e),
+        (0x2060, 0x2064),
+        (0x2066, 0x206f),
+        (0xfeff, 0xfeff),
+        (0xfff9, 0xfffb),
+        (0x110bd, 0x110bd),
+        (0x110cd, 0x110cd),
+        (0x13430, 0x1343f),
+        (0x1bca0, 0x1bca3),
+        (0x1d173, 0x1d17a),
+        (0xe0001, 0xe0001),
+        (0xe0020, 0xe007f),
+    ];
+    text.chars().all(|c| {
+        let code = c as u32;
+        c == ' '
+            || !(c.is_control()
+                || c.is_whitespace()
+                || (0xe000..=0xf8ff).contains(&code)
+                || code >= 0xf0000
+                || FORMAT.iter().any(|(low, high)| (*low..=*high).contains(&code)))
+    })
+}
+
+/// `execution_settings.read_local_model_catalog`, from the parsed cache file: only whitelisted metadata. Identity,
+/// instructions and every other provider field are omitted. The shell reads the file (a regular file, not a
+/// symlink, at most [`MAX_MODEL_CACHE`] bytes, under an absolute Codex home) and passes `None` when it cannot.
+pub fn catalog_from_cache(cache: Option<&Value>) -> Value {
+    let Some(rows) = cache
+        .and_then(|v| v.get("models"))
+        .and_then(Value::as_array)
+        .filter(|r| r.len() <= 256)
+    else {
+        return empty_catalog();
+    };
+    let cache = cache.unwrap_or(&Value::Null);
+    let mut models: Vec<Value> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for item in rows {
+        if !item.is_object() {
+            continue;
+        }
+        let Ok(Value::String(model)) = validate_model(item.get("slug").unwrap_or(&Value::Null)) else {
+            continue;
+        };
+        if seen.contains(&casefold(&model)) {
+            continue;
+        }
+        let label = item
+            .get("display_name")
+            .and_then(Value::as_str)
+            .filter(|l| (1..=160).contains(&l.chars().count()) && printable(l))
+            .unwrap_or(&model)
+            .to_string();
+        let mut efforts: Vec<String> = Vec::new();
+        if let Some(levels) = item.get("supported_reasoning_levels").and_then(Value::as_array) {
+            for level in levels.iter().take(32) {
+                if let Some(effort) = level.get("effort").and_then(Value::as_str)
+                    && reasoning_efforts("codex").contains(&effort)
+                    && !efforts.iter().any(|e| e == effort)
+                {
+                    efforts.push(effort.to_string());
+                }
+            }
+        }
+        let default = item
+            .get("default_reasoning_level")
+            .and_then(Value::as_str)
+            .filter(|d| efforts.iter().any(|e| e == d));
+        let mut entry = json!({"id": model, "label": label, "reasoning_efforts": efforts,
+            "default_reasoning_effort": default});
+        if let Some(visibility) = item
+            .get("visibility")
+            .and_then(Value::as_str)
+            .filter(|v| matches!(*v, "list" | "hide"))
+            && let Value::Object(map) = &mut entry
+        {
+            map.insert("visibility".to_string(), json!(visibility));
+        }
+        models.push(entry);
+        seen.push(casefold(&model));
+    }
+    let fetched = cache
+        .get("fetched_at")
+        .and_then(Value::as_str)
+        .filter(|f| (1..=80).contains(&f.chars().count()) && printable(f));
+    json!({"available": !models.is_empty(), "source": "codex_local_cache", "cached": true, "fetched_at": fetched,
+        "models": models,
+        "reason": "Cached model metadata; availability and effort support depend on the worker and may change."})
+}
+
+/// `execution_settings.get_defaults`: the workspace defaults, the options the owner may pick, and the model catalog.
+pub fn defaults_response(view: &dyn View, catalog: &Value) -> Result<Value, Rejection> {
+    let defaults = defaults(view)?;
+    let mut options = permission_modes();
+    if let Value::Object(by_harness) = &mut options {
+        for harness in HARNESS_NAMES {
+            if let Some(Value::Object(entry)) = by_harness.get_mut(harness) {
+                entry.insert("reasoning_efforts".to_string(), json!(reasoning_efforts(harness)));
+                entry.insert("models".to_string(), json!([]));
+                entry.insert(
+                    "reasoning_note".to_string(),
+                    json!("Supported effort levels depend on the selected model and installed worker CLI."),
+                );
+            }
+        }
+        if let Some(Value::Object(entry)) = by_harness.get_mut("codex") {
+            entry.insert(
+                "models".to_string(),
+                catalog.get("models").cloned().unwrap_or_else(|| json!([])),
+            );
+        }
+    }
+    Ok(json!({"defaults": defaults, "options": options, "model_catalog": catalog}))
+}
+
+/// A decider's `get_defaults`-shaped reply with the facade's own catalog in place of [`empty_catalog`].
+pub fn with_catalog(mut response: Value, catalog: &Value) -> Value {
+    if let Value::Object(map) = &mut response {
+        if let Some(Value::Object(options)) = map.get_mut("options")
+            && let Some(Value::Object(codex)) = options.get_mut("codex")
+        {
+            codex.insert(
+                "models".to_string(),
+                catalog.get("models").cloned().unwrap_or_else(|| json!([])),
+            );
+        }
+        map.insert("model_catalog".to_string(), catalog.clone());
+    }
+    response
+}
+
+/// `execution_settings._overrides`: a node's stored profiles, validated.
+fn overrides(node: &Value) -> Result<Map<String, Value>, Rejection> {
+    let bad = || invalid("Stored node execution profiles are invalid");
+    let stored = match node.get("execution_profiles") {
+        None => Map::new(),
+        Some(Value::Object(map)) if map.keys().all(|k| is_harness(k)) => map.clone(),
+        Some(_) => return Err(bad()),
+    };
+    let mut out = Map::new();
+    for (harness, profile) in stored {
+        out.insert(harness.clone(), Value::Object(validate_profile(&harness, &profile)?));
+    }
+    Ok(out)
+}
+
+fn node_value(view: &dyn View, worker_id: &str) -> Value {
+    view.node(worker_id).map(|n| n.to_v1()).unwrap_or_else(|| json!({}))
+}
+
+/// `execution_settings.effective_profile`: what a job on this worker and harness runs with. A field that is `null`
+/// is left out, so the worker's private model and provider effort stay in force.
+pub fn effective_profile(view: &dyn View, worker_id: &str, harness: &str) -> Result<Map<String, Value>, Rejection> {
+    identifier(Some(&json!(worker_id)), "worker id")?;
+    check_harness(harness)?;
+    let mut profile = match defaults(view)?.remove(harness) {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    let node = node_value(view, worker_id);
+    if let Some(Value::Object(over)) = overrides(&node)?.remove(harness) {
+        profile.extend(over);
+    }
+    profile.retain(|_, v| !v.is_null());
+    Ok(profile)
+}
+
+/// `execution_settings.node_profiles`: the safe fields the node listing adds; overrides and effective values differ.
+pub fn node_profiles(view: &dyn View, worker_id: &str) -> Result<Map<String, Value>, Rejection> {
+    identifier(Some(&json!(worker_id)), "worker id")?;
+    let node = node_value(view, worker_id);
+    let mut effective = Map::new();
+    let mut modes = Map::new();
+    for harness in HARNESS_NAMES {
+        let profile = effective_profile(view, worker_id, harness)?;
+        modes.insert(
+            harness.to_string(),
+            profile.get("permission_mode").cloned().unwrap_or(Value::Null),
+        );
+        effective.insert(harness.to_string(), Value::Object(profile));
+    }
+    let mut out = Map::new();
+    out.insert("execution_profiles".to_string(), Value::Object(overrides(&node)?));
+    out.insert("effective_profiles".to_string(), Value::Object(effective));
+    out.insert("permission_modes".to_string(), Value::Object(modes));
+    out.insert(
+        "execution_profile_updated_at".to_string(),
+        node.get("execution_profile_updated_at").cloned().unwrap_or(Value::Null),
+    );
+    Ok(out)
+}
+
+/// `execution_settings._request`: the receipt key and digest of an idempotent request, and what it answered before.
+/// A key used for other values is a 409.
+fn request(
+    draft: &Draft<'_>,
+    namespace: &str,
+    key: Option<&Value>,
+    body: &Value,
+) -> Result<Option<(String, String, Option<Value>)>, Rejection> {
+    let Some(key) = key.filter(|k| !k.is_null()) else {
+        return Ok(None);
+    };
+    let valid = key
+        .as_str()
+        .filter(|k| (1..=160).contains(&k.trim().chars().count()) && !k.chars().any(|c| (c as u32) < 32));
+    let Some(key) = valid else {
+        return Err(invalid("Invalid execution settings idempotency key"));
+    };
+    let receipt_key = format!("execution_request:{namespace}:{}", sha256_str(key));
+    let digest = sha256_str(&py_dumps(body));
+    let prior = draft.setting(&receipt_key).filter(truthy);
+    if let Some(prior) = &prior
+        && prior.get("digest").and_then(Value::as_str) != Some(digest.as_str())
+    {
+        return Err(Rejection::Conflict(
+            "Execution settings idempotency key was already used for different values".to_string(),
+        ));
+    }
+    Ok(Some((receipt_key, digest, prior)))
+}
+
+fn answer(draft: Draft<'_>, value: Value) -> Decision {
+    Decision {
+        events: draft.into_events(),
+        reply: Reply::V1(value),
+        ..Decision::empty()
+    }
+}
+
+/// `execution_settings.set_defaults` (`POST /api/v1/execution/defaults`): the workspace defaults for the next job.
+pub fn set_defaults(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, Rejection> {
+    if body.keys().any(|k| k != "defaults" && k != "idempotency_key") {
+        return Err(invalid(
+            "Execution defaults accepts defaults and optional idempotency_key",
+        ));
+    }
+    let values = body
+        .get("defaults")
+        .and_then(Value::as_object)
+        .filter(|v| !v.is_empty() && v.keys().all(|k| is_harness(k)));
+    let Some(values) = values else {
+        return Err(invalid("Select Codex or Claude execution defaults"));
+    };
+    let mut clean = Map::new();
+    for (harness, profile) in values {
+        clean.insert(harness.clone(), Value::Object(validate_profile(harness, profile)?));
+    }
+    let mut d = Draft::new(ctx, Init::File);
+    let receipt = request(
+        &d,
+        "defaults",
+        body.get("idempotency_key"),
+        &Value::Object(clean.clone()),
+    )?;
+    if let Some((_, _, Some(prior))) = &receipt {
+        return Ok(answer(d, prior.get("response").cloned().unwrap_or(Value::Null)));
+    }
+    let mut merged = defaults(d.view())?;
+    for (harness, profile) in &clean {
+        if let (Some(Value::Object(slot)), Value::Object(update)) = (merged.get_mut(harness), profile) {
+            slot.extend(update.clone());
+        }
+    }
+    d.set_setting(DEFAULTS_KEY, Value::Object(merged));
+    let mut harnesses: Vec<&String> = clean.keys().collect();
+    harnesses.sort();
+    d.event(
+        "execution.defaults_updated",
+        json!({"harnesses": harnesses, "applies_to": "next_job"})
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+        None,
+    );
+    let response = defaults_response(d.view(), &empty_catalog())?;
+    if let Some((receipt_key, digest, _)) = receipt {
+        d.set_setting(&receipt_key, json!({"digest": digest, "response": response}));
+    }
+    Ok(answer(d, response))
+}
+
+/// `execution_settings.set_node_profile` (`POST /api/v1/nodes/<id>/permissions`): a node's permission modes and its
+/// model and effort overrides. An override replaces the node's earlier model and effort whole; a mode or a profile
+/// of `null` returns that part to the workspace default.
 pub fn set_node_profile(ctx: &mut Ctx<'_>, node_id: &str, body: &Map<String, Value>) -> Result<Decision, Rejection> {
-    let _ = (ctx, node_id, body);
-    todo!("P1-10: exec_settings::set_node_profile")
+    identifier(Some(&json!(node_id)), "worker id")?;
+    let keys_ok = body
+        .keys()
+        .all(|k| matches!(k.as_str(), "modes" | "profiles" | "idempotency_key"))
+        && (body.contains_key("modes") || body.contains_key("profiles"));
+    if !keys_ok {
+        return Err(invalid(
+            "Node execution settings accepts modes, profiles and optional idempotency_key",
+        ));
+    }
+    let empty = json!({});
+    let modes = body.get("modes").unwrap_or(&empty);
+    let profiles = body.get("profiles").unwrap_or(&empty);
+    for values in [modes, profiles] {
+        if !values.as_object().is_some_and(|m| m.keys().all(|k| is_harness(k))) {
+            return Err(invalid("Node execution settings must select Codex or Claude"));
+        }
+    }
+    let mut clean_modes = Map::new();
+    for (harness, value) in modes.as_object().into_iter().flatten() {
+        let mode = if value.is_null() {
+            Value::Null
+        } else {
+            Value::String(validate_permission_mode(harness, Some(value))?)
+        };
+        clean_modes.insert(harness.clone(), mode);
+    }
+    let mut clean_profiles = Map::new();
+    for (harness, profile) in profiles.as_object().into_iter().flatten() {
+        if !profile.is_null()
+            && !profile
+                .as_object()
+                .is_some_and(|p| p.keys().all(|k| k == "model" || k == "reasoning_effort"))
+        {
+            return Err(invalid("Node profile accepts only model and reasoning_effort"));
+        }
+        let checked = if profile.is_null() {
+            Value::Null
+        } else {
+            Value::Object(validate_profile(harness, profile)?)
+        };
+        clean_profiles.insert(harness.clone(), checked);
+    }
+    let mut d = Draft::new(ctx, Init::File);
+    let stamp = v1_timestamp(ctx.now);
+    let stored = d.node_map(node_id);
+    let worker = d.worker_map(node_id).unwrap_or_default();
+    let mut node = match stored {
+        Some(node) => node,
+        None if !worker.is_empty() || crate::projects::worker_token_ids(ctx.config).contains(node_id) => {
+            json!({"id": node_id, "created_at": stamp})
+                .as_object()
+                .cloned()
+                .unwrap_or_default()
+        }
+        None => return Err(Rejection::NotFound),
+    };
+    if node.get("revoked").is_some_and(truthy) {
+        return Err(Rejection::Forbidden(
+            "Revoked node execution settings cannot be changed".to_string(),
+        ));
+    }
+    let digest_body = json!({"modes": clean_modes, "profiles": clean_profiles});
+    let receipt = request(
+        &d,
+        &format!("node:{node_id}"),
+        body.get("idempotency_key"),
+        &digest_body,
+    )?;
+    if let Some((_, _, Some(prior))) = &receipt {
+        return Ok(answer(d, prior.get("response").cloned().unwrap_or(Value::Null)));
+    }
+    let mut changed = overrides(&Value::Object(node.clone()))?;
+    for (harness, profile) in &clean_profiles {
+        if let Some(entry) = changed
+            .entry(harness.clone())
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+        {
+            entry.remove("model");
+            entry.remove("reasoning_effort");
+            if let Value::Object(update) = profile {
+                entry.extend(update.clone());
+            }
+        }
+    }
+    for (harness, mode) in &clean_modes {
+        if let Some(Value::Object(entry)) = Some(changed.entry(harness.clone()).or_insert_with(|| json!({}))) {
+            if mode.is_null() {
+                entry.remove("permission_mode");
+            } else {
+                entry.insert("permission_mode".to_string(), mode.clone());
+            }
+        }
+    }
+    changed.retain(|_, profile| truthy(profile));
+    node.insert("execution_profiles".to_string(), Value::Object(changed));
+    node.insert("execution_profile_updated_at".to_string(), json!(stamp));
+    d.put_node(node.clone());
+    let mut touched: Vec<&String> = clean_modes.keys().chain(clean_profiles.keys()).collect();
+    touched.sort();
+    touched.dedup();
+    d.event(
+        "node.execution_updated",
+        json!({"node_id": node_id, "harnesses": touched, "applies_to": "next_job"})
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+        None,
+    );
+    let projects = match node.get("projects") {
+        Some(projects) => projects.clone(),
+        None => {
+            let allowlists = crate::projects::effective_worker_projects(ctx.view, ctx.config, ctx.now);
+            match allowlists.get(node_id) {
+                Some(list) => crate::projects::support::string_array(list.clone()),
+                None => worker.get("projects").cloned().unwrap_or_else(|| json!([])),
+            }
+        }
+    };
+    let enabled = node.get("enabled").is_none_or(truthy);
+    let public = {
+        let mut public = Map::new();
+        public.insert("id".to_string(), json!(node_id));
+        public.insert(
+            "machine".to_string(),
+            worker
+                .get("machine")
+                .or_else(|| node.get("machine"))
+                .cloned()
+                .unwrap_or_else(|| json!(node_id)),
+        );
+        public.insert("enabled".to_string(), json!(node.get("enabled").is_none_or(truthy)));
+        public.insert(
+            "online".to_string(),
+            json!(crate::projects::is_fresh(ctx.view, ctx.config, ctx.now, node_id)),
+        );
+        let status = if node.get("enabled") == Some(&Value::Bool(false)) {
+            "disabled"
+        } else if !worker.is_empty() {
+            "enabled"
+        } else {
+            "pending"
+        };
+        public.insert("status".to_string(), json!(status));
+        public.insert("projects".to_string(), projects);
+        public.insert(
+            "harnesses".to_string(),
+            worker.get("harnesses").cloned().unwrap_or_else(|| json!([])),
+        );
+        public.extend(node_profiles(d.view(), node_id)?);
+        Value::Object(public)
+    };
+    let _ = enabled;
+    let response = json!({"node": public});
+    if let Some((receipt_key, digest, _)) = receipt {
+        d.set_setting(&receipt_key, json!({"digest": digest, "response": response}));
+    }
+    Ok(answer(d, response))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::command::operator::Cmd;
+    use crate::engine::Command;
+    use crate::entities::step::Step;
+    use crate::projects::testing::{World, obj};
+
+    fn world() -> World {
+        let mut world = World::new(json!({"projects": {"demo": {"authorization": "Fixture"}},
+            "worker_tokens": {"one": "p"}, "worker_projects": {"one": ["demo"]}}));
+        world.node(
+            json!({"id": "one", "machine": "fixture-node", "projects": ["demo"], "enabled": false,
+            "revoked": false, "credential_hash": "PRIVATE_NEVER_RETURN"}),
+        );
+        world
+    }
+
+    fn set_defaults(world: &mut World, body: Value) -> Result<Value, Rejection> {
+        world.answer(Command::Operator(Cmd::SetExecutionDefaults { body: obj(body) }))
+    }
+
+    fn set_node(world: &mut World, id: &str, body: Value) -> Result<Value, Rejection> {
+        world.answer(Command::Operator(Cmd::SetNodeProfile {
+            node_id: id.to_string(),
+            body: obj(body),
+        }))
+    }
+
+    fn effective(world: &World, harness: &str) -> Value {
+        Value::Object(effective_profile(&world.view, "one", harness).expect("a profile"))
+    }
+
+    fn shown(world: &World) -> Value {
+        defaults_response(&world.view, &empty_catalog()).expect("defaults")
+    }
+
+    #[test]
+    fn fresh_defaults_options_and_an_unavailable_catalog_are_truthful() {
+        let world = world();
+        let value = shown(&world);
+        assert_eq!(
+            value["defaults"],
+            json!({"codex": {"permission_mode": "full_access", "model": null, "reasoning_effort": null},
+                "claude": {"permission_mode": "bypass_permissions", "model": null, "reasoning_effort": null}})
+        );
+        assert!(
+            value["options"]["codex"]["reasoning_efforts"]
+                .as_array()
+                .is_some_and(|a| a.contains(&json!("high")))
+        );
+        assert!(
+            value["options"]["claude"]["reasoning_efforts"]
+                .as_array()
+                .is_some_and(|a| a.contains(&json!("xhigh")))
+        );
+        assert_eq!(value["options"]["codex"]["default"], json!("full_access"));
+        assert_eq!(value["options"]["claude"]["options"][2]["id"], json!("default"));
+        assert_eq!(value["model_catalog"]["available"], json!(false));
+        assert_eq!(effective(&world, "codex"), json!({"permission_mode": "full_access"}));
+    }
+
+    #[test]
+    fn a_workspace_patch_is_durable_idempotent_and_keeps_the_unedited_provider() {
+        let mut world = world();
+        let body = json!({"defaults": {"codex": {"permission_mode": "workspace_write", "model": "owner/model-v2",
+            "reasoning_effort": "high"}}, "idempotency_key": "defaults"});
+        let first = set_defaults(&mut world, body.clone()).expect("set");
+        assert_eq!(set_defaults(&mut world, body), Ok(first.clone()));
+        assert_eq!(first["defaults"]["claude"]["model"], json!(null));
+        assert_eq!(first["defaults"]["codex"]["model"], json!("owner/model-v2"));
+        assert_eq!(shown(&world)["defaults"], first["defaults"]);
+        assert_eq!(
+            effective(&world, "codex"),
+            json!({"permission_mode": "workspace_write", "model": "owner/model-v2", "reasoning_effort": "high"})
+        );
+        assert_eq!(
+            set_defaults(
+                &mut world,
+                json!({"defaults": {"codex": {"model": "different-model"}}, "idempotency_key": "defaults"})
+            ),
+            Err(Rejection::Conflict(
+                "Execution settings idempotency key was already used for different values".into()
+            ))
+        );
+        // One v1-visible event per change; a replay writes nothing.
+        let again = world
+            .run(Command::Operator(Cmd::SetExecutionDefaults {
+                body: obj(
+                    json!({"defaults": {"codex": {"permission_mode": "workspace_write", "model": "owner/model-v2",
+                    "reasoning_effort": "high"}}, "idempotency_key": "defaults"}),
+                ),
+            }))
+            .expect("replayed");
+        assert!(again.events.is_empty());
+    }
+
+    #[test]
+    fn a_node_null_means_the_local_default_and_absent_means_workspace_inheritance() {
+        let mut world = world();
+        set_defaults(
+            &mut world,
+            json!({"defaults": {"codex": {"model": "global-model", "reasoning_effort": "high"}}}),
+        )
+        .expect("set");
+        let body = json!({"modes": {"codex": "read_only"}, "profiles": {"codex": {"model": null, "reasoning_effort": "low"}},
+            "idempotency_key": "node-profile"});
+        let first = set_node(&mut world, "one", body.clone()).expect("set");
+        assert_eq!(
+            first["node"]["execution_profiles"]["codex"],
+            json!({"permission_mode": "read_only", "model": null, "reasoning_effort": "low"})
+        );
+        assert_eq!(
+            first["node"]["effective_profiles"]["codex"],
+            json!({"permission_mode": "read_only", "reasoning_effort": "low"})
+        );
+        assert_eq!(first["node"]["permission_modes"]["codex"], json!("read_only"));
+        assert_eq!(set_node(&mut world, "one", body), Ok(first));
+        // A profile replaces the node's earlier model and effort whole; an explicit null effort drops the workspace one.
+        set_node(
+            &mut world,
+            "one",
+            json!({"profiles": {"codex": {"reasoning_effort": null}}}),
+        )
+        .expect("set");
+        assert_eq!(
+            effective(&world, "codex"),
+            json!({"permission_mode": "read_only", "model": "global-model"})
+        );
+        set_node(
+            &mut world,
+            "one",
+            json!({"modes": {"codex": null}, "profiles": {"codex": null}}),
+        )
+        .expect("set");
+        assert_eq!(
+            node_profiles(&world.view, "one").expect("profiles")["execution_profiles"],
+            json!({})
+        );
+        assert_eq!(
+            effective(&world, "codex"),
+            json!({"permission_mode": "full_access", "model": "global-model", "reasoning_effort": "high"})
+        );
+    }
+
+    #[test]
+    fn node_scope_credentials_the_disabled_state_and_an_active_job_are_preserved() {
+        let mut world = world();
+        let before = world.view.node("one").expect("a node").to_v1();
+        let job = Step::from_v1(
+            &json!({"id": "active-job", "run_id": "run-fixture", "project": "demo", "status": "running",
+            "worker_id": "one", "harness_profile": {"permission_mode": "workspace_write", "model": "captured-model"}}),
+        )
+        .expect("a step");
+        world.view.put(&job);
+        let response = set_node(
+            &mut world,
+            "one",
+            json!({"profiles": {"codex": {"model": "new-model"}}}),
+        )
+        .expect("set");
+        let after = world.view.node("one").expect("a node").to_v1();
+        for (key, value) in before.as_object().cloned().unwrap_or_default() {
+            assert_eq!(after[&key], value, "{key}");
+        }
+        assert_eq!(world.view.step("active-job"), Some(job));
+        assert_eq!(response["node"]["enabled"], json!(false));
+        assert_eq!(response["node"]["status"], json!("disabled"));
+        assert_eq!(response["node"]["projects"], json!(["demo"]));
+        assert!(!response.to_string().contains("PRIVATE_NEVER_RETURN"));
+        assert_eq!(effective(&world, "codex")["model"], json!("new-model"));
+        assert!(after["execution_profile_updated_at"].is_string());
+    }
+
+    #[test]
+    fn unknown_and_revoked_nodes_and_unsupported_fields_are_rejected() {
+        let mut world = world();
+        assert_eq!(
+            set_node(&mut world, "unknown", json!({"modes": {"codex": "read_only"}})),
+            Err(Rejection::NotFound)
+        );
+        for body in [
+            json!({"defaults": {"codex": {"args": ["--danger"]}}}),
+            json!({"defaults": {"other": {}}}),
+            json!({"defaults": {"claude": {"reasoning_effort": "ultra"}}}),
+            json!({"defaults": {"codex": {"binary": "/private/executable"}}}),
+            json!({"defaults": {}}),
+            json!({"defaults": {"codex": {"permission_mode": "root"}}}),
+            json!({"defaults": {"codex": {"model": "--model=x"}}}),
+            json!({"idempotency_key": "k"}),
+            json!({"defaults": {"codex": {}}, "extra": 1}),
+        ] {
+            assert!(
+                matches!(set_defaults(&mut world, body.clone()), Err(Rejection::BadRequest(_))),
+                "{body}"
+            );
+        }
+        for body in [
+            json!({"profiles": {"codex": {"permission_mode": "full_access"}}}),
+            json!({"modes": {"other": "read_only"}}),
+            json!({"shell": "run"}),
+            json!({}),
+            json!({"idempotency_key": "k"}),
+            json!({"modes": ["codex"]}),
+            json!({"profiles": {"codex": "gpt"}}),
+        ] {
+            assert!(
+                matches!(set_node(&mut world, "one", body.clone()), Err(Rejection::BadRequest(_))),
+                "{body}"
+            );
+        }
+        world.node(json!({"id": "one", "projects": ["demo"], "revoked": true, "enabled": false}));
+        assert_eq!(
+            set_node(&mut world, "one", json!({"profiles": {"codex": {"model": "model"}}})),
+            Err(Rejection::Forbidden(
+                "Revoked node execution settings cannot be changed".into()
+            ))
+        );
+        // A worker with only a configured token gets a row when its settings are set.
+        let mut fresh = World::new(json!({"projects": {}, "worker_tokens": {"tok": "p"}}));
+        let shown = set_node(&mut fresh, "tok", json!({"modes": {"claude": "accept_edits"}})).expect("set");
+        assert_eq!(shown["node"]["permission_modes"]["claude"], json!("accept_edits"));
+        assert_eq!(shown["node"]["status"], json!("pending"));
+        assert!(fresh.view.node("tok").is_some());
+    }
+
+    #[test]
+    fn validation_allows_model_ids_but_never_flags_urls_or_shell_strings() {
+        for model in [
+            "gpt-6.1-sol",
+            "claude-opus-4-6",
+            "owner/model",
+            "us.anthropic.claude-v1:0",
+        ] {
+            assert_eq!(validate_model(&json!(model)), Ok(json!(model)));
+        }
+        for model in [
+            json!("--model=other"),
+            json!("a b"),
+            json!("a;run"),
+            json!("$(command)"),
+            json!("`command`"),
+            json!("https://user:password@example.invalid/model"),
+            json!("owner/../secret"),
+            json!("x".repeat(161)),
+            json!({}),
+            json!("a//b"),
+            json!("./a"),
+        ] {
+            assert!(validate_model(&model).is_err(), "{model}");
+        }
+        assert_eq!(validate_model(&Value::Null), Ok(Value::Null));
+        assert_eq!(
+            validate_profile("claude", &json!({"model": null, "reasoning_effort": "max"})).map(Value::Object),
+            Ok(json!({"model": null, "reasoning_effort": "max"}))
+        );
+        assert!(validate_reasoning_effort("codex", &json!(false)).is_err());
+        assert_eq!(validate_reasoning_effort("codex", &json!("ultra")), Ok(json!("ultra")));
+        assert!(validate_reasoning_effort("claude", &json!("ultra")).is_err());
+        assert_eq!(validate_reasoning_effort("claude", &Value::Null), Ok(Value::Null));
+        assert_eq!(
+            validate_profile("other", &json!({})),
+            Err(Rejection::BadRequest("Unsupported execution harness".into()))
+        );
+    }
+
+    #[test]
+    fn printable_follows_python_isprintable() {
+        for text in ["", "GPT 5", "é ü", "日本語", "a b"] {
+            assert!(printable(text), "{text:?}");
+        }
+        for text in [
+            "a\tb",
+            "a\nb",
+            "a\u{a0}b",
+            "a\u{200b}b",
+            "a\u{feff}",
+            "a\u{e000}",
+            "a\u{2028}",
+            "a\u{f0000}",
+            "\u{7f}",
+        ] {
+            assert!(!printable(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn permission_modes_are_validated_with_v1s_texts() {
+        assert_eq!(validate_permission_mode("codex", None), Ok("full_access".to_string()));
+        assert_eq!(
+            validate_permission_mode("claude", Some(&Value::Null)),
+            Ok("bypass_permissions".to_string())
+        );
+        assert_eq!(
+            validate_permission_mode("claude", Some(&json!("accept_edits"))),
+            Ok("accept_edits".to_string())
+        );
+        assert_eq!(
+            validate_permission_mode("codex", Some(&json!("root"))),
+            Err(Rejection::BadRequest(
+                "Invalid codex permission mode; choose full_access, workspace_write, read_only".into()
+            ))
+        );
+        assert_eq!(
+            validate_permission_mode("gemini", None),
+            Err(Rejection::BadRequest("Unsupported permission harness".into()))
+        );
+        let modes = permission_modes();
+        assert_eq!(modes["codex"]["options"].as_array().map(Vec::len), Some(3));
+        assert_eq!(modes["claude"]["default"], json!("bypass_permissions"));
+    }
+
+    #[test]
+    fn stored_defaults_that_are_not_valid_are_refused_not_guessed() {
+        let mut world = world();
+        world.view.put_setting(DEFAULTS_KEY, json!({"codex": {"model": "--x"}}));
+        assert_eq!(
+            defaults_response(&world.view, &empty_catalog()),
+            Err(Rejection::BadRequest(
+                "Model must be a bounded model ID without flags, URLs or shell syntax".into()
+            ))
+        );
+        world.view.put_setting(DEFAULTS_KEY, json!({"other": {}}));
+        assert_eq!(
+            defaults_response(&world.view, &empty_catalog()),
+            Err(Rejection::BadRequest("Stored execution defaults are invalid".into()))
+        );
+        world.view.put_setting(DEFAULTS_KEY, json!([]));
+        assert!(defaults_response(&world.view, &empty_catalog()).is_err());
+        world.view.put_setting(DEFAULTS_KEY, json!({}));
+        world.node(json!({"id": "one", "execution_profiles": {"codex": "x"}}));
+        assert!(node_profiles(&world.view, "one").is_err());
+        world.node(json!({"id": "one", "execution_profiles": {"other": {}}}));
+        assert_eq!(
+            node_profiles(&world.view, "one"),
+            Err(Rejection::BadRequest(
+                "Stored node execution profiles are invalid".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn an_idempotency_key_is_bounded_text() {
+        let mut world = world();
+        for key in [
+            json!(""),
+            json!("   "),
+            json!("a\u{1}b"),
+            json!("k".repeat(161)),
+            json!(7),
+        ] {
+            let result = set_defaults(
+                &mut world,
+                json!({"defaults": {"codex": {"model": "m"}}, "idempotency_key": key.clone()}),
+            );
+            assert_eq!(
+                result,
+                Err(Rejection::BadRequest(
+                    "Invalid execution settings idempotency key".into()
+                )),
+                "{key}"
+            );
+        }
+        let fine = set_defaults(
+            &mut world,
+            json!({"defaults": {"codex": {"model": "m"}}, "idempotency_key": "k".repeat(160)}),
+        );
+        assert!(fine.is_ok());
+        let null_key = set_defaults(
+            &mut world,
+            json!({"defaults": {"codex": {"model": "m2"}}, "idempotency_key": null}),
+        );
+        assert!(null_key.is_ok(), "a null key is no key");
+    }
+
+    #[test]
+    fn the_model_catalog_whitelists_cached_metadata_and_never_identity_or_instructions() {
+        let cache = json!({"fetched_at": "2026-10-24T10:00:00Z", "identity": "PRIVATE_IDENTITY_SENTINEL",
+            "etag": "PRIVATE_ETAG_SENTINEL",
+            "models": [{"slug": "gpt-fixture", "display_name": "Fixture model", "visibility": "list",
+                "default_reasoning_level": "high",
+                "supported_reasoning_levels": [{"effort": "low", "description": "PRIVATE_DESCRIPTION_SENTINEL"},
+                    {"effort": "high"}, {"effort": "unknown-effort"}, {"effort": "high"}],
+                "base_instructions": "PRIVATE_INSTRUCTIONS_SENTINEL", "other_field": "PRIVATE_OTHER_SENTINEL"},
+                {"slug": "--override"}, {"slug": "GPT-FIXTURE"}]});
+        let catalog = catalog_from_cache(Some(&cache));
+        assert_eq!(catalog["available"], json!(true));
+        assert_eq!(catalog["cached"], json!(true));
+        assert_eq!(catalog["fetched_at"], json!("2026-10-24T10:00:00Z"));
+        assert_eq!(
+            catalog["models"],
+            json!([{"id": "gpt-fixture", "label": "Fixture model", "visibility": "list",
+                "reasoning_efforts": ["low", "high"], "default_reasoning_effort": "high"}])
+        );
+        assert!(!catalog.to_string().contains("PRIVATE_"));
+        let world = world();
+        let response = with_catalog(shown(&world), &catalog);
+        assert_eq!(response["options"]["codex"]["models"], catalog["models"]);
+        assert_eq!(response["options"]["claude"]["models"], json!([]));
+        assert_eq!(response["model_catalog"]["available"], json!(true));
+        assert_eq!(defaults_response(&world.view, &catalog).expect("defaults"), response);
+    }
+
+    #[test]
+    fn a_missing_invalid_or_malformed_cache_is_unavailable() {
+        assert_eq!(catalog_from_cache(None), empty_catalog());
+        for cache in [
+            json!("not-json"),
+            json!({"identity": "PRIVATE_SENTINEL", "models": {}}),
+            json!({"models": vec![json!({"slug": "m"}); 257]}),
+            json!([]),
+        ] {
+            let result = catalog_from_cache(Some(&cache));
+            assert_eq!(result["available"], json!(false), "{cache}");
+            assert!(!result.to_string().contains("PRIVATE_SENTINEL"));
+        }
+        let no_valid = json!({"models": [{"slug": "--bad"}, 3]});
+        assert_eq!(catalog_from_cache(Some(&no_valid))["available"], json!(false));
+        let long_label = json!({"models": [{"slug": "m", "display_name": "x".repeat(161)}], "fetched_at": "a\nb"});
+        let catalog = catalog_from_cache(Some(&long_label));
+        assert_eq!(catalog["models"][0]["label"], json!("m"));
+        assert_eq!(catalog["fetched_at"], json!(null));
+    }
 }
