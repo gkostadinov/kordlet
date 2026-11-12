@@ -1,0 +1,7 @@
+# Rust tests added by work package P2-12, per crate. See docs/v2/README.md.
+# The same count on every platform: the sandbox test of the proxy returns early where it cannot run.
+package = "P2-12"
+
+[added]
+kordlet-net = 4
+kordlet-worker = 4
