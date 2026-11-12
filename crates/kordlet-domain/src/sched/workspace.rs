@@ -66,6 +66,16 @@ pub fn workspace(
     }
 }
 
+/// [`workspace`] for a caller that holds only the step: the run is read from the view and no delegated CI source is
+/// offered ([`WithoutDelegation`]), so a delegated source or a source bundle is refused until the integration wires
+/// the real [`WorkspaceDeps`]. A step whose run is missing is refused with v1's text.
+pub fn workspace_of(view: &dyn View, config: &Config, step: &Step) -> WorkspaceDecision {
+    match view.run(step.run_id()) {
+        Some(run) => workspace(view, config, step, &run, &WithoutDelegation),
+        None => WorkspaceDecision::Refused("Run not found".to_string()),
+    }
+}
+
 /// `result.get("data", {}).get("git", {}).get(key)`.
 fn git_of<'a>(job: &'a Value, key: &str) -> &'a Value {
     let result = map_of(field(job, "result"));

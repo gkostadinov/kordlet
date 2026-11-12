@@ -27,7 +27,6 @@ use serde_json::{Map, Value, json};
 use crate::config::effective_project;
 use crate::engine::{Ctx, Decision, Rejection};
 use crate::entities::settings;
-use crate::entities::worker::Worker;
 use crate::publication::pending::{WaitOutcome, wait_with};
 use crate::publication::state::{
     DomainSeams, MAX_PR_NUMBER, OBSERVATION_FRESH_SECONDS, SOURCE_BRANCH_PREFIX, Seams, bad, casefold, conflict, get,
@@ -239,7 +238,7 @@ fn checkpoint(
     {
         return Err(conflict("Only an inactive failed publication can be reconciled"));
     }
-    let workspace = match seams.workspace(view, &step, &Worker::default()) {
+    let workspace = match seams.workspace(view, config, &step) {
         WorkspaceDecision::Ready(w) => w,
         WorkspaceDecision::Refused(reason) => return Err(Rejection::BadRequest(reason)),
     };

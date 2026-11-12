@@ -262,7 +262,7 @@ fn scan(
             continue;
         }
         if !is_set(&job, "evidence_only") {
-            let decision = work.with(|c| seams.workspace(c.view, &step, caller));
+            let decision = work.with(|c| seams.workspace(c.view, c.config, &step));
             if let WorkspaceDecision::Refused(message) = decision {
                 block_dispatch(work, &run, &step, &message, seams);
                 continue;
@@ -485,7 +485,7 @@ fn grant(
         Value::Object(Map::new())
     } else {
         let typed: Step = crate::lease::typed(&job);
-        match work.with(|c| seams.workspace(c.view, &typed, &valid)) {
+        match work.with(|c| seams.workspace(c.view, c.config, &typed)) {
             WorkspaceDecision::Ready(workspace) => workspace,
             WorkspaceDecision::Refused(message) => {
                 // Enrollment may change while the router runs outside the writer.

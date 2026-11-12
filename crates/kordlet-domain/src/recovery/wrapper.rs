@@ -51,7 +51,7 @@ pub struct Seams {
     /// `count_running` false, as v1's call with no jobs (capacity and parallel caps ignored).
     pub eligible: fn(&dyn View, &Config, &Step, bool, TsUs) -> Vec<Worker>,
     /// v1 `_workspace(step, run)`; `Err` is its `ValueError` text.
-    pub workspace: fn(&dyn View, &Step) -> Result<Value, String>,
+    pub workspace: fn(&dyn View, &Config, &Step) -> Result<Value, String>,
     /// v1 `_artifact_meta(id)`: an artifact's metadata document.
     pub artifact: fn(&dyn View, &str) -> Option<Value>,
     /// v1 `_retry(run, step, reason)`.
@@ -90,9 +90,9 @@ fn artifact_metadata(view: &dyn View, id: &str) -> Option<Value> {
     view.entity(ARTIFACT_KIND, id)
 }
 
-/// v1's `_workspace` does not depend on a worker; the seam takes one, so recovery passes an empty worker.
-fn dispatch_workspace(view: &dyn View, step: &Step) -> Result<Value, String> {
-    match crate::sched::workspace::workspace(view, step, &Worker::default()) {
+/// v1's `_workspace` does not depend on a worker, so the seam takes none.
+fn dispatch_workspace(view: &dyn View, config: &Config, step: &Step) -> Result<Value, String> {
+    match crate::sched::workspace::workspace_of(view, config, step) {
         WorkspaceDecision::Ready(value) => Ok(value),
         WorkspaceDecision::Refused(text) => Err(text),
     }
@@ -746,7 +746,7 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default(),
-                None => (seams.workspace)(ctx.view, step)
+                None => (seams.workspace)(ctx.view, ctx.config, step)
                     .ok()
                     .and_then(|w| w.get("bundles").and_then(Value::as_array).cloned())
                     .unwrap_or_default(),
@@ -1029,7 +1029,7 @@ fn gather(
         None if evidence_only => json!({}),
         None => {
             let step = Step::from_v1(job).map_err(|e| Fault(e.message))?;
-            (seams.workspace)(view, &step)?
+            (seams.workspace)(view, ctx.config, &step)?
         }
     };
     let bundles = workspace
@@ -1560,7 +1560,7 @@ mod tests {
         view.workers()
     }
 
-    fn fake_workspace(_: &dyn View, step: &Step) -> Result<Value, String> {
+    fn fake_workspace(_: &dyn View, _: &Config, step: &Step) -> Result<Value, String> {
         Ok(step
             .dispatch_workspace
             .get()

@@ -123,7 +123,7 @@ mod publication {
                     .get()
                     .is_some_and(|p| p.iter().any(|x| Some(x.as_str()) == step.to_v1()["project"].as_str()))
         }
-        fn workspace(&self, _: &dyn View, _: &Step, _: &Worker) -> WorkspaceDecision {
+        fn workspace(&self, _: &dyn View, _: &Config, _: &Step) -> WorkspaceDecision {
             WorkspaceDecision::Ready(json!({"expected_commit": self.expected_commit.borrow().clone()}))
         }
         fn structured(&self, result: &Map<String, Value>) -> Result<Map<String, Value>, Rejection> {

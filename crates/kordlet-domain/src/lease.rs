@@ -1100,9 +1100,9 @@ pub trait Seams {
     fn eligible(&self, view: &dyn View, step: &Step, worker: &Worker, config: &Config, now: TsUs) -> Eligibility {
         crate::sched::eligible::eligible(view, step, worker, config, now)
     }
-    /// P1-05 `sched::workspace::workspace` (v1 `_workspace(job, run)`; `worker` is the claiming worker).
-    fn workspace(&self, view: &dyn View, step: &Step, worker: &Worker) -> WorkspaceDecision {
-        crate::sched::workspace::workspace(view, step, worker)
+    /// P1-05 `sched::workspace::workspace` (v1 `_workspace(job, run)`; it does not depend on a worker).
+    fn workspace(&self, view: &dyn View, config: &Config, step: &Step) -> WorkspaceDecision {
+        crate::sched::workspace::workspace_of(view, config, step)
     }
     /// P1-05: v1 `_fallback_unavailable_harness` (`controller.py:551-589`). Not exported yet.
     fn fallback_harness(&self, ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Vec<NewEvent> {
@@ -2245,7 +2245,7 @@ pub(crate) mod testing {
                 Eligibility::Ineligible { reason: "fake".into() }
             }
         }
-        fn workspace(&self, _: &dyn View, step: &Step, _: &Worker) -> WorkspaceDecision {
+        fn workspace(&self, _: &dyn View, _: &Config, step: &Step) -> WorkspaceDecision {
             self.log(&format!("workspace:{}", step.id()));
             if self.refuse_workspace {
                 WorkspaceDecision::Refused("Recovery source differs from its original dispatch".into())

@@ -370,7 +370,7 @@ pub trait Seams {
     /// on a view whose run, worker liveness and running steps the caller has already arranged.
     fn eligible(&self, view: &dyn View, step: &Step, worker: &Worker, config: &Config, now: TsUs) -> bool;
     /// v1 `_workspace(job, run)` (`controller.py:591-683`).
-    fn workspace(&self, view: &dyn View, step: &Step, worker: &Worker) -> WorkspaceDecision;
+    fn workspace(&self, view: &dyn View, config: &Config, step: &Step) -> WorkspaceDecision;
     /// v1 `structured(result)` (`controller.py:50-66`).
     fn structured(&self, result: &Map<String, Value>) -> Result<Map<String, Value>, Rejection>;
     /// v1 `_check_evidence(job, result)` (`controller.py:1061-1107`).
@@ -442,8 +442,8 @@ impl Seams for DomainSeams {
         )
     }
 
-    fn workspace(&self, view: &dyn View, step: &Step, worker: &Worker) -> WorkspaceDecision {
-        crate::sched::workspace::workspace(view, step, worker)
+    fn workspace(&self, view: &dyn View, config: &Config, step: &Step) -> WorkspaceDecision {
+        crate::sched::workspace::workspace_of(view, config, step)
     }
 
     fn structured(&self, result: &Map<String, Value>) -> Result<Map<String, Value>, Rejection> {

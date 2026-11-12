@@ -416,7 +416,7 @@ pub fn authority_with(
     } else {
         None
     };
-    match seams.workspace(view, step, worker.as_ref().unwrap_or(&Worker::default())) {
+    match seams.workspace(view, config, step) {
         WorkspaceDecision::Ready(workspace) => {
             if !py_eq_opt(get(&workspace, "expected_commit"), Some(&head)) {
                 return Err(bad("Publication source no longer matches the verified snapshot"));
