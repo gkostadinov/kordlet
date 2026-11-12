@@ -1,43 +1,486 @@
 //! The HTTP client.
+//!
+//! Every send takes a [`LiveGrant`], so code that was never handed one cannot open a connection:
+//!
+//! ```compile_fail,E0061
+//! async fn without_a_grant(client: &kordlet_net::Client, req: kordlet_net::Request) {
+//!     let _ = client.send(req).await;
+//! }
+//! ```
+//!
+//! while code that holds one compiles:
+//!
+//! ```no_run
+//! async fn with_a_grant(client: &kordlet_net::Client, g: &kordlet_net::LiveGrant, req: kordlet_net::Request) {
+//!     let _ = client.send(g, req).await;
+//! }
+//! ```
+//!
+//! The client follows its [`NetPolicy`]: it checks every URL before connecting, never follows a redirect (a 3xx answer
+//! is an error), uses no proxy unless the policy names one (environment variables are ignored), reads bodies up to a
+//! bound and checks content types exactly. Error messages name what went wrong, never the URL, a header or a body.
 
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::StreamExt;
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
+use http::{HeaderMap, Method, StatusCode};
+use url::Url;
+
+use crate::body::{self, Bounded};
 use crate::grant::LiveGrant;
 use crate::policy::NetPolicy;
-use crate::sse::SseStream;
+use crate::sse::{SseError, SseParser, SseStream};
 
-/// Why a request failed. Messages never carry URLs with credentials.
+/// Which policy rule refused a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PolicyViolation {
+    #[error("only http and https URLs are allowed")]
+    Scheme,
+    #[error("the URL has no host")]
+    NoHost,
+    #[error("credentials in a URL are not allowed")]
+    Credentials,
+    #[error("a URL fragment is not allowed")]
+    Fragment,
+    #[error("plain HTTP is allowed only to loopback or to an endpoint that allows it")]
+    PlainHttp,
+    #[error("a proxy URL must be a bare scheme, host and port")]
+    Proxy,
+    #[error("a plain listener may bind only a loopback address")]
+    Listen,
+}
+
+/// Why a request failed. Messages never carry URLs, credentials, headers or bodies.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum NetError {
-    /// The operation is a stub.
-    #[error("not built yet")]
-    NotBuilt,
+    /// The URL could not be parsed.
+    #[error("the URL is not valid")]
+    InvalidUrl,
+    /// A header name or value is not valid.
+    #[error("a request header is not valid")]
+    InvalidHeader,
+    /// The policy refused the request before any connection was made.
+    #[error("the network policy refused the request: {0}")]
+    Policy(PolicyViolation),
+    /// The server answered with a redirect, which is never followed.
+    #[error("the server answered with a redirect ({status}), which is not followed")]
+    Redirect { status: u16 },
+    /// The server answered with a status the call does not accept.
+    #[error("the server answered with status {status}")]
+    Status { status: u16 },
+    /// The body is larger than the limit.
+    #[error("the response body exceeds its limit of {limit} bytes")]
+    BodyTooLarge { limit: usize },
+    /// The response has another content type than the one required.
+    #[error("the response is not {expected}")]
+    ContentType { expected: String },
+    /// The body is not valid for its declared format.
+    #[error("the response body could not be decoded")]
+    Decode,
+    /// The request took longer than its deadline.
+    #[error("the request timed out")]
+    Timeout,
+    /// No connection could be made.
+    #[error("the connection could not be made")]
+    Connect,
+    /// The connection failed after it was made.
+    #[error("the connection failed")]
+    Transport,
+    /// An event stream could not be parsed.
+    #[error("the event stream is not valid: {0}")]
+    Sse(SseError),
+    /// The client could not be built (for example a CA certificate in the policy is not valid).
+    #[error("the HTTP client could not be built")]
+    Setup,
+    /// The operation is not available on this operating system.
+    #[error("not supported on this operating system")]
+    Unsupported,
+}
+
+impl NetError {
+    fn from_reqwest(e: &reqwest::Error) -> Self {
+        if e.is_timeout() {
+            NetError::Timeout
+        } else if e.is_connect() {
+            NetError::Connect
+        } else if e.is_redirect() {
+            NetError::Redirect {
+                status: e.status().map_or(0, |s| s.as_u16()),
+            }
+        } else if e.is_decode() {
+            NetError::Decode
+        } else if e.is_builder() {
+            NetError::InvalidHeader
+        } else {
+            NetError::Transport
+        }
+    }
+}
+
+/// Installs rustls's ring provider as the process default, once. aws-lc-rs is denied (`deny.toml`), and the
+/// explicit install keeps a second provider in the graph from making rustls guess.
+pub fn install_crypto_provider() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        // An error means a provider is installed already, which is what we want.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
 }
 
 /// A request.
-#[derive(Debug, Clone)]
-pub struct Request;
+#[derive(Clone)]
+pub struct Request {
+    pub method: Method,
+    pub url: Url,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+    /// The deadline of the whole request; the policy's when `None`.
+    pub timeout: Option<Duration>,
+    /// The body limit; the policy's when `None`.
+    pub max_body: Option<usize>,
+    /// The media type a successful response must have.
+    pub expect_content_type: Option<String>,
+    /// Return a body cut at the limit (with `Response::truncated` set) instead of failing.
+    pub allow_truncated: bool,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("scheme", &self.url.scheme())
+            .field("headers", &self.headers.len())
+            .field("body", &self.body.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Request {
+    /// A request with no headers and no body.
+    pub fn new(method: Method, url: &str) -> Result<Self, NetError> {
+        Ok(Request {
+            method,
+            url: Url::parse(url).map_err(|_| NetError::InvalidUrl)?,
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+            timeout: None,
+            max_body: None,
+            expect_content_type: None,
+            allow_truncated: false,
+        })
+    }
+
+    pub fn get(url: &str) -> Result<Self, NetError> {
+        Self::new(Method::GET, url)
+    }
+
+    pub fn post(url: &str) -> Result<Self, NetError> {
+        Self::new(Method::POST, url)
+    }
+
+    /// Adds a header.
+    pub fn header(mut self, name: &str, value: &str) -> Result<Self, NetError> {
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| NetError::InvalidHeader)?;
+        let value = HeaderValue::from_str(value).map_err(|_| NetError::InvalidHeader)?;
+        self.headers.append(name, value);
+        Ok(self)
+    }
+
+    /// Sets `Authorization: Bearer <token>`, marked sensitive so it is never logged.
+    pub fn bearer(mut self, token: &str) -> Result<Self, NetError> {
+        let mut value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| NetError::InvalidHeader)?;
+        value.set_sensitive(true);
+        self.headers.insert(AUTHORIZATION, value);
+        Ok(self)
+    }
+
+    /// Sets a JSON body (`Content-Type: application/json`) and asks for JSON back.
+    pub fn json(mut self, value: &serde_json::Value) -> Self {
+        self.body = Bytes::from(serde_json::to_vec(value).unwrap_or_default());
+        self.headers
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        self.headers
+            .insert(ACCEPT, HeaderValue::from_static("application/json"));
+        self
+    }
+
+    /// Sets a raw body.
+    pub fn body(mut self, body: impl Into<Bytes>) -> Self {
+        self.body = body.into();
+        self
+    }
+
+    pub fn timeout(mut self, d: Duration) -> Self {
+        self.timeout = Some(d);
+        self
+    }
+
+    pub fn max_body(mut self, bytes: usize) -> Self {
+        self.max_body = Some(bytes);
+        self
+    }
+
+    /// Requires a successful response to have exactly this media type.
+    pub fn expect(mut self, media_type: &str) -> Self {
+        self.expect_content_type = Some(media_type.to_ascii_lowercase());
+        self
+    }
+
+    /// Accepts a body cut at the limit instead of failing.
+    pub fn allow_truncated(mut self) -> Self {
+        self.allow_truncated = true;
+        self
+    }
+
+    /// Sets `Last-Event-ID` for resuming an event stream. An id that is not a valid header value is dropped.
+    pub fn last_event_id(mut self, id: &str) -> Self {
+        if let Ok(value) = HeaderValue::from_str(id) {
+            self.headers.insert(HeaderName::from_static("last-event-id"), value);
+        }
+        self
+    }
+}
 
 /// A response with a bounded body.
-#[derive(Debug, Clone)]
-pub struct Response;
+#[derive(Clone)]
+pub struct Response {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+    /// The body was cut at the limit (only with `Request::allow_truncated`).
+    pub truncated: bool,
+}
+
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("body", &self.body.len())
+            .field("truncated", &self.truncated)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Response {
+    pub fn is_success(&self) -> bool {
+        self.status.is_success()
+    }
+
+    /// Fails with [`NetError::Status`] unless the status is 2xx.
+    pub fn error_for_status(self) -> Result<Self, NetError> {
+        if self.is_success() {
+            Ok(self)
+        } else {
+            Err(NetError::Status {
+                status: self.status.as_u16(),
+            })
+        }
+    }
+
+    /// Decodes the body as JSON.
+    pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, NetError> {
+        serde_json::from_slice(&self.body).map_err(|_| NetError::Decode)
+    }
+}
 
 /// The HTTP client; every send needs a grant.
 #[derive(Clone)]
-pub struct Client;
+pub struct Client {
+    inner: Option<reqwest::Client>,
+    policy: Arc<NetPolicy>,
+}
 
-#[allow(unused)]
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Client {
-    /// A client that follows the policy.
+    /// A client that follows the policy. Building it opens no connection. A policy the TLS stack cannot use (an
+    /// invalid CA certificate) yields a client whose every send fails with [`NetError::Setup`].
     pub fn new(policy: NetPolicy) -> Self {
-        todo!()
+        install_crypto_provider();
+        let inner = build(&policy)
+            .inspect_err(|_| tracing::warn!("the HTTP client could not be built from its policy"))
+            .ok();
+        Client {
+            inner,
+            policy: Arc::new(policy),
+        }
     }
 
-    /// Sends one request.
+    pub fn policy(&self) -> &NetPolicy {
+        &self.policy
+    }
+
+    /// Sends one request and reads its body up to the limit. Redirects are errors; other statuses are returned.
     pub async fn send(&self, g: &LiveGrant, req: Request) -> Result<Response, NetError> {
-        todo!()
+        let limit = req.max_body.unwrap_or(self.policy.max_body());
+        let allow_truncated = req.allow_truncated;
+        let expect = req.expect_content_type.clone();
+        let resp = self.start(g, req).await?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if status.is_success()
+            && let Some(expected) = &expect
+            && !body::content_type_is(&headers, expected)
+        {
+            return Err(NetError::ContentType {
+                expected: expected.clone(),
+            });
+        }
+        if let Some(declared) = body::declared_length(&headers) {
+            match declared {
+                None => return Err(NetError::Decode),
+                Some(n) if n > limit as u64 && !allow_truncated => return Err(NetError::BodyTooLarge { limit }),
+                Some(_) => {}
+            }
+        }
+        let stream = resp.bytes_stream().map(|r| r.map_err(|e| NetError::from_reqwest(&e)));
+        let Bounded { bytes, truncated } = body::read_bounded(stream, limit).await?;
+        if truncated && !allow_truncated {
+            return Err(NetError::BodyTooLarge { limit });
+        }
+        Ok(Response {
+            status,
+            headers,
+            body: bytes,
+            truncated,
+        })
     }
 
-    /// Sends one request and reads the response as server-sent events.
+    /// Sends one request and reads the response as server-sent events. The status must be 200 and the content type
+    /// `text/event-stream`. To resume, pass the request through [`SseStream::resume`].
     pub async fn sse(&self, g: &LiveGrant, req: Request) -> Result<SseStream, NetError> {
-        todo!()
+        let resume_from = req
+            .headers
+            .get("last-event-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let mut req = req;
+        req.headers
+            .insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        let resp = self.start(g, req).await?;
+        if resp.status() != StatusCode::OK {
+            return Err(NetError::Status {
+                status: resp.status().as_u16(),
+            });
+        }
+        if !body::content_type_is(resp.headers(), "text/event-stream") {
+            return Err(NetError::ContentType {
+                expected: "text/event-stream".to_string(),
+            });
+        }
+        let stream = resp.bytes_stream().map(|r| r.map_err(|e| NetError::from_reqwest(&e)));
+        Ok(SseStream::from_bytes(stream, SseParser::resuming(&resume_from)))
+    }
+
+    /// Checks the policy, sends, and refuses redirects. Everything before `execute` is free of I/O, so a refused
+    /// request never opens a connection.
+    async fn start(&self, _g: &LiveGrant, req: Request) -> Result<reqwest::Response, NetError> {
+        self.policy.check_url(&req.url)?;
+        let inner = self.inner.as_ref().ok_or(NetError::Setup)?;
+        let mut builder = inner
+            .request(req.method, req.url)
+            .headers(req.headers)
+            .timeout(req.timeout.unwrap_or(self.policy.timeout()));
+        if !req.body.is_empty() {
+            builder = builder.body(req.body);
+        }
+        let resp = builder.send().await.map_err(|e| NetError::from_reqwest(&e))?;
+        let status = resp.status();
+        if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
+            return Err(NetError::Redirect {
+                status: status.as_u16(),
+            });
+        }
+        Ok(resp)
+    }
+}
+
+fn build(policy: &NetPolicy) -> Result<reqwest::Client, NetError> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(policy.connect_timeout())
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        .user_agent(policy.user_agent())
+        .referer(false);
+    builder = match policy.proxy() {
+        None => builder.no_proxy(),
+        Some(url) => builder.proxy(reqwest::Proxy::all(url.as_str()).map_err(|_| NetError::Setup)?),
+    };
+    for pem in policy.ca_pem() {
+        use rustls::pki_types::CertificateDer;
+        use rustls::pki_types::pem::PemObject;
+        let certs = CertificateDer::pem_slice_iter(pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| NetError::Setup)?;
+        if certs.is_empty() {
+            return Err(NetError::Setup);
+        }
+        for der in certs {
+            let cert = reqwest::Certificate::from_der(der.as_ref()).map_err(|_| NetError::Setup)?;
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder.build().map_err(|_| NetError::Setup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_never_prints_its_url_or_headers() {
+        let req = Request::get("https://api.example.com/private?token=abc")
+            .expect("url")
+            .bearer("canary-token-1234567890")
+            .expect("header");
+        let text = format!("{req:?}");
+        assert!(!text.contains("canary-token"));
+        assert!(!text.contains("api.example.com"));
+        assert!(!text.contains("token=abc"));
+        assert!(req.headers[AUTHORIZATION].is_sensitive());
+    }
+
+    #[test]
+    fn invalid_input_is_reported_without_the_input() {
+        assert!(matches!(Request::get("not a url"), Err(NetError::InvalidUrl)));
+        let bad = Request::get("https://api.example.com/")
+            .expect("url")
+            .header("x", "line\nbreak");
+        assert!(matches!(bad, Err(NetError::InvalidHeader)));
+    }
+
+    #[test]
+    fn an_invalid_ca_makes_every_send_fail_with_setup() {
+        let client = Client::new(NetPolicy::new().with_ca_pem(b"not a certificate".to_vec()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let g = crate::grant::test_grant();
+        let result = rt.block_on(client.send(&g, Request::get("https://127.0.0.1:9/").expect("url")));
+        assert!(matches!(result, Err(NetError::Setup)));
+    }
+
+    #[test]
+    fn a_policy_refusal_happens_before_setup() {
+        let client = Client::new(NetPolicy::new());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let g = crate::grant::test_grant();
+        let result = rt.block_on(client.send(&g, Request::get("http://api.example.com/").expect("url")));
+        assert!(matches!(result, Err(NetError::Policy(PolicyViolation::PlainHttp))));
     }
 }
