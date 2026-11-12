@@ -24,7 +24,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
 /// Registration point: folds one event of the `SystemEvent` family into an entity document.
 pub(crate) fn apply(doc: &mut EntityDoc, event: &SystemEvent) {
     let _ = doc;
-    match *event {}
+    let _ = event;
 }
 
 /// Registration point: submissions this family reacts with after events were applied.

@@ -80,8 +80,9 @@ pub trait EventFamily: Sized {
     fn decode(kind: &str, ver: u32, payload: &Value) -> Result<Self, DecodeError>;
 }
 
-/// Implements [`EventFamily`] for a family that has no events yet (an empty enum). A package that fills the family
-/// removes its name from the list at the end of this file and implements the trait in the family's own file.
+/// Implements [`EventFamily`] for a family that has no events yet (an empty enum). Each empty family calls it in its
+/// own file (`crate::empty_event_family!(WaitEvent);`); the package that fills the family replaces that line with
+/// its own `impl EventFamily`, so filling a family never edits this file.
 #[macro_export]
 macro_rules! empty_event_family {
     ($($family:ty),+ $(,)?) => {$(
@@ -392,26 +393,6 @@ impl Envelope {
         Event::decode(&self.kind, self.ver, &self.payload)
     }
 }
-
-empty_event_family!(
-    StepEvent,
-    RunEvent,
-    CardEvent,
-    NodeEvent,
-    WaitEvent,
-    EffectEvent,
-    ApprovalEvent,
-    LandingEvent,
-    AccountEvent,
-    ResourceEvent,
-    SessionEvent,
-    KitEvent,
-    EvalEvent,
-    MemoryEvent,
-    HubEvent,
-    ReleaseEvent,
-    SpanEvent,
-);
 
 #[cfg(test)]
 mod tests {

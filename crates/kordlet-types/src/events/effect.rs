@@ -11,3 +11,5 @@ pub struct Expect;
 /// What a read-back probe found.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Observation;
+
+crate::empty_event_family!(EffectEvent);
