@@ -4,7 +4,10 @@ description = """
 When the only machine that can take over a failed step is offline, recovery waits without charging anything. The wait
 is still there after the controller restarted; when the machine is back, the step moves to it as its second attempt."""
 guarantees = [5]
-covers = ["tests/test_controller_recovery.py::test_first_wait_survives_restart_and_remains_free_until_worker_returns"]
+covers = [
+  "tests/test_controller_recovery.py::test_first_wait_survives_restart_and_remains_free_until_worker_returns",
+  "tests/test_recovery.py::test_deferred_wait_is_reconsidered_without_consuming_budget",
+]
 
 [fixture.projects.demo]
 authorization = "Only this isolated recovery fixture"

@@ -1,0 +1,85 @@
+name = "a-step-the-worker-cancelled-itself-is-retried-but-an-owner-cancel-is-not"
+area = "recovery"
+description = """
+A worker that stops its own step reports it as cancelled, and recovery queues the step again as a lost worker. A run the
+owner cancels ends as cancelled, the worker's late report is only acknowledged, and nothing is queued."""
+guarantees = [1, 5]
+covers = ["tests/test_recovery.py::test_a_step_the_worker_cancelled_itself_is_retried_but_an_owner_cancel_is_not"]
+
+[fixture.projects.demo]
+authorization = "Only this isolated recovery fixture"
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 2
+completion_action = "verify"
+test_commands = [["@python", "-m", "unittest"]]
+recovery = { enabled = true, retry_after_s = 0 }
+
+[[fixture.workers]]
+id = "a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "b"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement and verify a bounded feature", idempotency_key = "owner-cancel", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { owner = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { o_job = "/job/id", o_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+path = "/api/v1/runs/${owner}/cancel"
+body = {}
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${o_job}", lease_token = "${o_token}", result = { ok = false, summary = "Job cancelled; any local changes are retained for inspection.", error = "cancelled" } }
+expect = [{ pointer = "/cancelled", equals = true }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${owner}"
+expect = [{ pointer = "/status", equals = "cancelled" }, { pointer = "/recovery", exists = false }]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement and verify a bounded feature", idempotency_key = "worker-stop", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] }, base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+save = { worker = "/id" }
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/claim"
+body = {}
+save = { w_job = "/job/id", w_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:a"
+path = "/api/v1/workers/a/complete"
+body = { job_id = "${w_job}", lease_token = "${w_token}", result = { ok = false, summary = "Job cancelled; any local changes are retained for inspection.", error = "cancelled" } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${worker}"
+expect = [{ pointer = "/recovery/status", equals = "queued" }, { pointer = "/status", equals = "running" }]
+
+[[step]]
+as = "worker:b"
+path = "/api/v1/workers/b/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/id", equals = "${w_job}" }, { pointer = "/job/attempt", equals = 2 }]

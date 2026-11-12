@@ -5,7 +5,10 @@ An implementation whose worker could not confirm its cleanup may have changed th
 outcome to be reconciled, without spending a retry, and stops for the owner after five minutes; the step is never replayed
 in the meantime."""
 guarantees = [2, 5]
-covers = ["tests/test_controller_recovery.py::test_uncertain_implementation_and_vanished_queued_target_both_stop_boundedly"]
+covers = [
+  "tests/test_controller_recovery.py::test_uncertain_implementation_and_vanished_queued_target_both_stop_boundedly",
+  "tests/test_recovery.py::test_uncertain_implementation_timeout_and_cleanup_failure_require_reconciliation",
+]
 
 [fixture.projects.demo]
 authorization = "Only this isolated recovery fixture"

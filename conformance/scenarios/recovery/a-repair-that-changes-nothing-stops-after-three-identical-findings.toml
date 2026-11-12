@@ -4,7 +4,11 @@ description = """
 Review findings that repeat on a source that did not change are not repaired for ever: after three automatic repairs
 of the same finding on the same source the controller stops, also when the controller restarted in between, and says so."""
 guarantees = [5]
-covers = ["tests/test_recovery.py::test_repeated_fingerprint_and_source_without_progress_escalates_across_restart"]
+covers = [
+  "tests/test_recovery.py::test_repeated_fingerprint_and_source_without_progress_escalates_across_restart",
+  "tests/test_recovery.py::test_repair_cannot_duplicate_after_restart_or_changed_polling_metadata",
+  "tests/test_recovery.py::test_lease_reconciliation_wait_is_bounded_and_unchanged_pinned_base_needs_no_bundle",
+]
 
 [fixture.projects.demo]
 authorization = "Only this isolated recovery fixture"
@@ -66,7 +70,7 @@ body = { job_id = "${r0}", lease_token = "${r0_token}", result = { ok = true, su
 [[step]]
 method = "GET"
 path = "/api/v1/runs/${run}"
-expect = [{ pointer = "/cycle", equals = 1 }]
+expect = [{ pointer = "/cycle", equals = 1 }, { pointer = "/jobs/[stage=implement]", len = 2 }]
 
 [[step]]
 as = "worker:a"
@@ -107,10 +111,21 @@ body = { job_id = "${r1}", lease_token = "${r1_token}", result = { ok = true, su
 [[step]]
 method = "GET"
 path = "/api/v1/runs/${run}"
-expect = [{ pointer = "/cycle", equals = 2 }]
+expect = [{ pointer = "/cycle", equals = 2 }, { pointer = "/jobs/[stage=implement]", len = 3 }]
 
 [[step]]
 restart_controller = true
+
+[[step]]
+tick = true
+
+[[step]]
+tick = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/cycle", equals = 2 }, { pointer = "/jobs/[stage=implement]", len = 3 }]
 
 [[step]]
 as = "worker:a"
@@ -151,7 +166,7 @@ body = { job_id = "${r2}", lease_token = "${r2_token}", result = { ok = true, su
 [[step]]
 method = "GET"
 path = "/api/v1/runs/${run}"
-expect = [{ pointer = "/cycle", equals = 3 }]
+expect = [{ pointer = "/cycle", equals = 3 }, { pointer = "/jobs/[stage=implement]", len = 4 }]
 
 [[step]]
 as = "worker:a"

@@ -1,0 +1,49 @@
+name = "a-claude-session-limit-is-reported-as-a-quota-failure"
+area = "recovery"
+description = """
+When the Claude CLI answers that the account hit its session limit, the worker reports the failure as a quota failure,
+not as an agent finding, so that recovery and the board treat it as an account problem."""
+guarantees = [5, 6]
+covers = ["tests/test_failure_causes.py::test_claude_session_limit_is_a_quota_failure"]
+
+[fixture.projects.demo]
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "print('ok')\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[provider_script]]
+cli = "claude"
+stage = "plan"
+when_stdin = ["Plan this human request"]
+times = 0
+lines = [
+  "{\"type\": \"system\", \"subtype\": \"init\", \"model\": \"fake-claude\", \"tools\": [\"Write\"], \"session_id\": \"${session_id}\"}",
+  "{\"type\": \"result\", \"subtype\": \"success\", \"session_id\": \"${session_id}\", \"result\": \"You've hit your session limit \\u00b7 resets 4:50am (UTC)\", \"usage\": {}, \"is_error\": true}",
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Plan something", idempotency_key = "session-limit" }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["failed", "blocked"] }] }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/jobs/[stage=plan]/0/result/data/failure/category", equals = "quota" }]

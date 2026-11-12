@@ -24,6 +24,18 @@ test = "tests/test_retry.py::test_lane_retry_restores_current_stage_without_crea
 scenarios = ["a-retry-in-a-card-lane-restores-the-current-stage-in-the-same-run"]
 
 [[test]]
+test = "tests/test_recovery.py::test_normalized_failures_separate_infrastructure_code_authority_and_integrity"
+dropped = "A pure policy function; the differential property test `recovery` (P1-04) compares its decisions with v1 on generated inputs. It is the failure classification table."
+
+[[test]]
+test = "tests/test_recovery.py::test_auto_code_repair_reuses_exact_test_checkpoint_and_never_publishes"
+dropped = "A pure policy function; the differential property test `recovery` (P1-04) compares its decisions with v1 on generated inputs. The decision it checks is not visible through the controller's routes."
+
+[[test]]
+test = "tests/test_recovery.py::test_repair_cannot_duplicate_after_restart_or_changed_polling_metadata"
+scenarios = ["a-repair-that-changes-nothing-stops-after-three-identical-findings"]
+
+[[test]]
 test = "tests/test_recovery.py::test_a_subscription_cost_estimate_is_not_spend"
 scenarios = ["a-subscription-cost-estimate-is-never-counted-as-spend"]
 
@@ -36,16 +48,96 @@ test = "tests/test_recovery.py::test_parallel_steps_that_conflict_get_a_combinin
 scenarios = ["parallel-steps-that-conflict-are-combined-by-a-new-step-and-tested-again"]
 
 [[test]]
+test = "tests/test_recovery.py::test_a_step_the_worker_cancelled_itself_is_retried_but_an_owner_cancel_is_not"
+scenarios = ["a-step-the-worker-cancelled-itself-is-retried-but-an-owner-cancel-is-not"]
+
+[[test]]
+test = "tests/test_recovery.py::test_deferred_wait_is_reconsidered_without_consuming_budget"
+scenarios = ["a-first-wait-survives-a-restart-and-is-free-until-a-machine-returns"]
+
+[[test]]
+test = "tests/test_recovery.py::test_infrastructure_never_spends_or_resets_existing_code_repair_budget"
+scenarios = ["an-infrastructure-failure-neither-spends-nor-resets-the-repair-budget"]
+
+[[test]]
 test = "tests/test_recovery.py::test_repeated_fingerprint_and_source_without_progress_escalates_across_restart"
 scenarios = ["a-repair-that-changes-nothing-stops-after-three-identical-findings"]
+
+[[test]]
+test = "tests/test_recovery.py::test_bad_cross_run_cycle_head_missing_or_unverified_checkpoints_stop_repair"
+dropped = "A pure policy function; the differential property test `recovery` (P1-04) compares its decisions with v1 on generated inputs. It is the checkpoint check."
 
 [[test]]
 test = "tests/test_recovery.py::test_manual_retries_infrastructure_in_current_lane_but_never_repairs_code"
 scenarios = ["a-manual-review-finding-stops-for-an-owner-repair-in-the-implementation-lane"]
 
 [[test]]
+test = "tests/test_recovery.py::test_authentication_and_quota_prefer_authorized_healthy_alternatives"
+scenarios = ["a-quota-failure-goes-to-an-authorized-healthy-alternative-only"]
+
+[[test]]
+test = "tests/test_recovery.py::test_pins_capabilities_harness_policy_and_busy_workers_do_not_expand_scope"
+dropped = "A pure policy function; the differential property test `recovery` (P1-04) compares its decisions with v1 on generated inputs. It is the fleet candidate selection."
+
+[[test]]
+test = "tests/test_recovery.py::test_publication_integrity_and_authority_never_auto_repeat_or_weaken_checks"
+dropped = "A pure policy function; the differential property test `recovery` (P1-04) compares its decisions with v1 on generated inputs. Its merge and deploy cases belong to the publication area."
+
+[[test]]
+test = "tests/test_recovery.py::test_expired_lease_requires_fence_and_source_outcome_reconciliation"
+scenarios = ["an-expired-implementation-lease-waits-for-reconciliation-for-five-minutes-and-then-stops", "an-expired-review-lease-is-recovered-once-the-lease-is-fenced"]
+
+[[test]]
+test = "tests/test_recovery.py::test_transient_integrity_failures_are_rechecked_twice_then_stop"
+scenarios = ["a-transient-integrity-failure-is-rechecked-twice-and-then-stops"]
+
+[[test]]
+test = "tests/test_recovery.py::test_elapsed_observed_cost_and_wait_bounds_are_finite_without_invented_cost"
+scenarios = ["recovery-stops-after-seventy-two-hours"]
+
+[[test]]
+test = "tests/test_recovery.py::test_plan_replans_are_bounded_and_history_never_gets_execution_authority"
+scenarios = ["a-second-invalid-plan-is-not-replanned"]
+
+[[test]]
+test = "tests/test_recovery.py::test_inputs_and_private_failure_material_are_not_mutated_or_published"
+dropped = "A pure policy function; the differential property test `recovery` (P1-04) compares its decisions with v1 on generated inputs. It checks that the inputs stay unchanged and that the decision carries no private text."
+
+[[test]]
+test = "tests/test_recovery.py::test_unknown_diagnostic_fields_are_not_exposed_as_reason_or_provider_code"
+scenarios = ["unknown-diagnostic-fields-are-not-shown-as-the-reason-or-provider-code"]
+
+[[test]]
 test = "tests/test_recovery.py::test_completed_and_imported_history_questions_can_only_retry_the_answer_stage"
 scenarios = ["a-failed-answer-on-a-finished-run-is-retried-as-an-answer-and-never-gains-source-authority"]
+
+[[test]]
+test = "tests/test_recovery.py::test_uncertain_implementation_timeout_and_cleanup_failure_require_reconciliation"
+scenarios = ["a-timeout-whose-agent-may-still-run-waits-for-reconciliation", "an-uncertain-implementation-waits-a-bounded-time-and-then-stops-for-the-owner"]
+
+[[test]]
+test = "tests/test_recovery.py::test_new_history_questions_have_independent_elapsed_retry_and_cost_bounds"
+dropped = "A pure policy function; the differential property test `recovery` (P1-04) compares its decisions with v1 on generated inputs. Imported history belongs to the history area."
+
+[[test]]
+test = "tests/test_recovery.py::test_old_cycles_and_completed_workflows_cannot_repair_historical_failures"
+dropped = "A pure policy function; the differential property test `recovery` (P1-04) compares its decisions with v1 on generated inputs. Its stale-failure cases cannot be reached through the controller's routes."
+
+[[test]]
+test = "tests/test_recovery.py::test_distinct_healthy_fleet_alternative_is_tried_before_no_progress_stop"
+dropped = "A pure policy function; the differential property test `recovery` (P1-04) compares its decisions with v1 on generated inputs. It is the fleet candidate ordering."
+
+[[test]]
+test = "tests/test_recovery.py::test_infrastructure_budget_and_observed_attempt_costs_survive_restart_without_duplicate_counting"
+dropped = "A pure policy function; the differential property test `recovery` (P1-04) compares its decisions with v1 on generated inputs. It is the budget and cost accounting from a saved history."
+
+[[test]]
+test = "tests/test_recovery.py::test_generic_review_executor_error_and_test_integrity_error_cannot_spend_code_budget"
+scenarios = ["a-generic-review-error-and-a-test-integrity-error-never-spend-the-repair-budget"]
+
+[[test]]
+test = "tests/test_recovery.py::test_lease_reconciliation_wait_is_bounded_and_unchanged_pinned_base_needs_no_bundle"
+scenarios = ["a-repair-that-changes-nothing-stops-after-three-identical-findings", "an-expired-implementation-lease-waits-for-reconciliation-for-five-minutes-and-then-stops"]
 
 [[test]]
 test = "tests/test_controller_recovery.py::test_a_review_answer_without_a_readable_verdict_is_reviewed_again"
@@ -174,6 +266,50 @@ scenarios = ["an-owner-repair-clears-the-recovery-notice-and-queues-the-owner-re
 [[test]]
 test = "tests/test_controller_recovery.py::test_owner_retry_clears_stale_notice_and_routing_but_keeps_other_attention_and_budgets"
 scenarios = ["an-owner-retry-clears-a-stale-recovery-notice-and-routing-and-resumes-the-step"]
+
+[[test]]
+test = "tests/test_recovery_wait.py::test_running_sibling_steps_keep_the_wait_open"
+scenarios = ["running-sibling-steps-keep-the-wait-for-a-machine-open"]
+
+[[test]]
+test = "tests/test_recovery_wait.py::test_a_busy_target_is_swapped_for_a_machine_that_is_free"
+scenarios = ["a-busy-target-is-swapped-for-a-machine-that-is-free"]
+
+[[test]]
+test = "tests/test_recovery_wait.py::test_a_real_stop_cancels_unstarted_steps_and_retry_resumes_them"
+scenarios = ["a-real-stop-cancels-unstarted-steps-and-an-owner-retry-resumes-them"]
+
+[[test]]
+test = "tests/test_recovery_wait.py::test_a_task_stopped_with_queued_and_running_steps_can_still_be_retried"
+dropped = "Reproduces a state an earlier version left behind, a stopped task whose sibling still runs and whose unstarted steps are still queued; the current controller cannot reach it, so only an edit of the stored rows can."
+
+[[test]]
+test = "tests/test_recovery_end_to_end.py::test_quota_failover_code_repair_and_restart_complete_without_operator_retry"
+scenarios = ["a-quota-failure-fails-over-and-a-failed-test-is-repaired-from-its-checkpoint-without-the-owner"]
+
+[[test]]
+test = "tests/test_recovery_end_to_end.py::test_review_transport_outage_retries_exact_test_head_without_code_repair"
+dropped = "Needs the controller's artifact read route to fail once, which a scenario cannot inject; the retry of a read-only review without a repair cycle is shown by the expired-review and verdict scenarios."
+
+[[test]]
+test = "tests/test_recovery_end_to_end.py::test_evidence_integrity_failure_is_rechecked_twice_then_never_retries_or_repairs_after_restart"
+dropped = "Needs the controller's artifact read route to return altered bytes, which a scenario cannot inject; the two rechecks of an integrity failure are shown by the transient-integrity scenario."
+
+[[test]]
+test = "tests/test_recovery_end_to_end.py::test_implementation_code_repair_preserves_same_task_and_queued_dag_dependents"
+scenarios = ["an-implementation-that-fails-the-worker-evidence-is-repaired-in-place-and-its-dependent-step-still-runs"]
+
+[[test]]
+test = "tests/test_failure_causes.py::test_claude_session_limit_is_a_quota_failure"
+scenarios = ["a-claude-session-limit-is-reported-as-a-quota-failure"]
+
+[[test]]
+test = "tests/test_failure_causes.py::test_full_disk_during_git_is_a_runtime_failure"
+dropped = "Needs git to fail with no space left on the device; a scenario cannot make the worker's file system full."
+
+[[test]]
+test = "tests/test_failure_causes.py::test_full_disk_os_error_is_a_runtime_failure"
+dropped = "Needs an operating system error from the worker's own file system; a scenario cannot inject one."
 
 [[test]]
 test = "tests/test_controller_recovery.py::test_invalid_policy_stops_visibly_without_rolling_back_result"

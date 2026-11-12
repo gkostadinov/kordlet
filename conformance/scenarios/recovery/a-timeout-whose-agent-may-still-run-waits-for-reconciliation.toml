@@ -4,7 +4,10 @@ description = """
 A step that ran out of time without the worker confirming that it stopped the agent might still be running. Recovery
 records that it must reconcile the source outcome first, and no machine is offered the step meanwhile."""
 guarantees = [2, 5]
-covers = ["tests/test_controller_recovery.py::test_a_timeout_whose_agent_may_still_run_still_waits_for_reconciliation"]
+covers = [
+  "tests/test_controller_recovery.py::test_a_timeout_whose_agent_may_still_run_still_waits_for_reconciliation",
+  "tests/test_recovery.py::test_uncertain_implementation_timeout_and_cleanup_failure_require_reconciliation",
+]
 
 [fixture.projects.demo]
 authorization = "Only this isolated recovery fixture"
