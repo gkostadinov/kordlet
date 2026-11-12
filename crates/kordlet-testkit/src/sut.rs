@@ -259,3 +259,9 @@ mod tests {
         assert!(clock.now_us() >= real_now_us() + 29_000_000);
     }
 }
+
+/// A network grant for tests, so tests of other crates can exercise code that takes a [`kordlet_net::LiveGrant`].
+/// Only the test kit and the CLI role entry points may issue grants (rule R7).
+pub fn test_grant() -> kordlet_net::LiveGrant {
+    kordlet_net::LiveGrant::issue("test")
+}
