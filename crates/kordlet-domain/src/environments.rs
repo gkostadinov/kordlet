@@ -588,6 +588,10 @@ pub fn decide_with(
 
 /// v1 `environments.after_completion` (`swarmhub/environments.py:143-153`): verified work deploys to the project's
 /// automatic environment (normally staging) as soon as its task is Done.
+///
+/// Caller contract: the run is read from `ctx.view` first, and the argument is only a fallback when the view has no
+/// such document. The caller must therefore pass a view that already holds the completion (layer its own events
+/// with `engine::on_top` before calling), or the run is read with its old status and verified commit.
 pub fn after_completion(ctx: &mut Ctx<'_>, run: &Run) -> Vec<NewEvent> {
     after_completion_with(ctx, run, &SEAMS)
 }
@@ -640,6 +644,11 @@ fn rejection_text(error: &Rejection) -> String {
 /// v1 `environments.finished` (`environments.py:156-175`): a deploy step reported success; only exact
 /// revision-bound health evidence makes it healthy. A healthy deploy to the automatic environment asks for
 /// production next, when production is enrolled and the run may go there.
+///
+/// Caller contract: the run and step are read from `ctx.view` first, and the arguments are only a fallback when the
+/// view has no such document. The caller must therefore pass a view that already holds the step's result and the
+/// run's latest state (layer its own events with `engine::on_top` before calling), or a step that has just
+/// succeeded is read with its old status and empty result.
 pub fn finished(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Vec<NewEvent> {
     finished_with(ctx, run, step, &SEAMS)
 }
@@ -767,6 +776,11 @@ fn finished_in(work: &mut Work<'_, '_>, seams: &Seams, run: &Run, step: &Step) -
 
 /// v1 `environments.failed` (`environments.py:178-186`): a deploy step failed, or its lease was lost. Nothing is
 /// retried: an unknown outcome is reported as unknown.
+///
+/// Caller contract: the run and step are read from `ctx.view` first, and the arguments are only a fallback when the
+/// view has no such document. The caller must therefore pass a view that already holds the step's result and the
+/// run's latest state (layer its own events with `engine::on_top` before calling), or a step that has just
+/// succeeded is read with its old status and empty result.
 pub fn failed(ctx: &mut Ctx<'_>, run: &Run, step: &Step, lost: bool) -> Vec<NewEvent> {
     let mut work = Work::new(ctx);
     let run_id = run.id().to_string();

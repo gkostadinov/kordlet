@@ -785,12 +785,22 @@ pub(crate) fn validate_context(project: &Value, context: &Value) -> Result<(), R
             "Invalid target branch"
         }));
     }
-    let fits = exact_keys(context, &["github_repo", "branch"])
-        && valid_repo(g(context, "github_repo")).is_some_and(|r| r.to_lowercase() == repo.to_lowercase())
-        && valid_branch(g(context, "branch"))
-        && branches.contains(g(context, "branch"));
-    if !fits {
-        return Err(value_error("Requested source is outside this worker's enrollment"));
+    // v1 evaluates `_repo` and `branch_name` on the context in order, so an invalid repository or branch keeps
+    // its own error text; only a well-formed but unlisted source is "outside this worker's enrollment".
+    let outside = || value_error("Requested source is outside this worker's enrollment");
+    if !exact_keys(context, &["github_repo", "branch"]) {
+        return Err(outside());
+    }
+    let context_repo = valid_repo(g(context, "github_repo"))
+        .ok_or_else(|| value_error("Source synchronization requires a trusted github_repo"))?;
+    if context_repo.to_lowercase() != repo.to_lowercase() {
+        return Err(outside());
+    }
+    if !valid_branch(g(context, "branch")) {
+        return Err(value_error("Invalid target branch"));
+    }
+    if !branches.contains(g(context, "branch")) {
+        return Err(outside());
     }
     Ok(())
 }
@@ -1414,8 +1424,8 @@ pub fn run_block_reason(view: &dyn View, config: &Config, run: &Value, now: TsUs
             "The original card now has a different workflow; the historical CI repair is paused".into(),
         ));
     }
-    let enabled = autofix(view, config, &root, &card)?;
-    if gs(run, "recovery_kind") != Some("destination_update") && !is_true(&enabled) {
+    // v1 short-circuits on the recovery kind, so a destination update never reads the project's ci_autofix.
+    if gs(run, "recovery_kind") != Some("destination_update") && !is_true(&autofix(view, config, &root, &card)?) {
         return Ok(Some(
             "CI auto-fix is disabled for the original task; the saved repair checkpoint is paused".into(),
         ));
@@ -1464,26 +1474,55 @@ pub(crate) fn public(work: &mut Work<'_, '_>, root: &Value, state: &Value, p: Pu
     }
     let root_id = gs(root, "id").unwrap_or_default();
     let mut current_root = work.run(root_id).unwrap_or_else(|| root.clone());
-    update(&mut current_root, json!({"ci_recovery": value}));
-    work.put(RUN, &current_root);
+    // The root's own stamp is kept when nothing but the time would change, so the value returned (and mirrored)
+    // is the one the root actually holds.
+    if same_progress(g(&current_root, "ci_recovery"), &value) {
+        value = g(&current_root, "ci_recovery").clone();
+    }
+    show_progress(work, &mut current_root, &value);
     if let Some(child) = child {
         let child_id = gs(child, "id").unwrap_or_default();
         if child_id != root_id {
             let mut current_child = work.run(child_id).unwrap_or_else(|| child.clone());
-            update(&mut current_child, json!({"ci_recovery": value}));
-            work.put(RUN, &current_child);
+            show_progress(work, &mut current_child, &value);
             let source_id = gs(g(&current_child, "continuation"), "source_run_id").unwrap_or_default();
             if let Some(mut source) = (!source_id.is_empty()).then(|| work.run(source_id)).flatten()
                 && source_id != root_id
                 && source_id != child_id
                 && matches!(gs(&source, "status"), Some("blocked" | "failed"))
             {
-                update(&mut source, json!({"ci_recovery": value}));
-                work.put(RUN, &source);
+                show_progress(work, &mut source, &value);
             }
         }
     }
     value
+}
+
+/// Whether two progress values differ only in `updated_at`.
+///
+/// v1 rewrites the progress on every claim and every tick, which only moves its timestamp when nothing else
+/// changed. In the journal each rewrite would be a chained event, so an unchanged progress keeps its old stamp and
+/// is not written again (ARCHITECTURE 3.4 journals no periodic state).
+fn same_progress(old: &Value, new: &Value) -> bool {
+    let (Some(old), Some(new)) = (old.as_object(), new.as_object()) else {
+        return false;
+    };
+    let strip = |m: &Map<String, Value>| {
+        m.iter()
+            .filter(|(k, _)| k.as_str() != "updated_at")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<Map<String, Value>>()
+    };
+    strip(old) == strip(new)
+}
+
+/// Writes the progress onto one run, unless the run already shows it (apart from the time).
+fn show_progress(work: &mut Work<'_, '_>, run: &mut Value, value: &Value) {
+    if same_progress(g(run, "ci_recovery"), value) {
+        return;
+    }
+    update(run, json!({"ci_recovery": value}));
+    work.put(RUN, run);
 }
 
 /// Sets a run blocked with a summary (`run.update(status="blocked", summary=..., updated_at=now())`).
@@ -3531,6 +3570,106 @@ mod tests {
         );
     }
 
+    /// A linked repair with a queued implement step and the given recovery state.
+    fn queued_repair(state: Value) -> World {
+        let mut world = World::new();
+        world.put(
+            "run",
+            json!({"id": "run-c", "project": "demo", "status": "running", "ci_recovery_root_run_id": "run-root",
+                                "ci_recovery_root_card_id": "card-root", "target_branch": "release"}),
+        );
+        world.put(
+            "step",
+            json!({"id": "job-c-impl", "run_id": "run-c", "stage": "implement", "status": "queued"}),
+        );
+        world.setting("ci_recovery:run-root", state);
+        world
+    }
+
+    /// After the first tick settles, later ticks 2 s apart journal nothing.
+    fn assert_quiet(world: &mut World, case: &str) {
+        tick_world(world);
+        let stamp = world.run("run-root")["ci_recovery"]["updated_at"].clone();
+        assert!(stamp.is_string(), "{case}: the progress is shown");
+        for _ in 0..3 {
+            world.now = TsUs(world.now.0 + 2_000_000);
+            let events = tick_world(world);
+            assert!(
+                events.is_empty(),
+                "{case}: an idle tick journals nothing, got {events:?}"
+            );
+        }
+        assert_eq!(world.run("run-root")["ci_recovery"]["updated_at"], stamp, "{case}");
+    }
+
+    #[test]
+    fn an_unchanged_lineage_journals_nothing_on_later_ticks() {
+        let mut world = queued_repair(
+            json!({"attempts": 1, "first_failure_at": NOW_S, "entries": [{"run_id": "run-c"}], "active_run_id": "run-c"}),
+        );
+        assert_quiet(&mut world, "queued");
+        // A real change still moves the stamp.
+        world.patch("step", "job-c-impl", json!({"status": "running"}));
+        world.now = TsUs(world.now.0 + 2_000_000);
+        tick_world(&mut world);
+        let public = world.run("run-root")["ci_recovery"].clone();
+        assert_eq!(public["status"], json!("running"));
+        assert_eq!(public["updated_at"], json!(rfc3339(world.now)));
+        assert_eq!(world.run("run-c")["ci_recovery"], public);
+
+        let mut world = queued_repair(
+            json!({"attempts": 1, "first_failure_at": NOW_S, "entries": [{"run_id": "run-c"}], "active_run_id": "run-c"}),
+        );
+        world.patch("card", "card-root", json!({"ci_autofix": false}));
+        assert_quiet(&mut world, "paused");
+        assert_eq!(
+            world.run("run-root")["ci_recovery"]["reason_code"],
+            json!("ci_recovery_paused")
+        );
+
+        let mut world = queued_repair(json!({"attempts": 1, "first_failure_at": NOW_S - WINDOW - 1.0,
+            "entries": [{"run_id": "run-c"}], "active_run_id": "run-c"}));
+        world.setting("paused", json!(false));
+        assert_quiet(&mut world, "past the 72-hour bound");
+        assert!(
+            world.run("run-root")["ci_recovery"]["summary"]
+                .as_str()
+                .unwrap()
+                .contains("72-hour bound")
+        );
+    }
+
+    #[test]
+    fn a_stopped_task_carried_forward_shows_the_lineage_progress() {
+        for (source, status, mirrored) in [
+            ("run-old", "blocked", true),
+            ("run-old", "failed", true),
+            ("run-old", "running", false),
+            ("run-old", "completed", false),
+            ("run-root", "blocked", false),
+            ("run-c", "blocked", false),
+        ] {
+            let mut world = queued_repair(
+                json!({"attempts": 1, "first_failure_at": NOW_S, "entries": [{"run_id": "run-c"}], "active_run_id": "run-c"}),
+            );
+            world.patch("run", "run-c", json!({"continuation": {"source_run_id": source}}));
+            world.put(
+                "run",
+                json!({"id": "run-old", "project": "demo", "status": status, "ci_recovery_root_run_id": "run-root"}),
+            );
+            tick_world(&mut world);
+            let public = world.run("run-root")["ci_recovery"].clone();
+            assert_eq!(public["status"], json!("queued"));
+            assert_eq!(world.run("run-c")["ci_recovery"], public);
+            let shown = world.run("run-old").get("ci_recovery").cloned();
+            if mirrored {
+                assert_eq!(shown, Some(public), "{source} {status}");
+            } else {
+                assert_eq!(shown, None, "{source} {status}");
+            }
+        }
+    }
+
     #[test]
     fn switching_ci_repair_off_holds_and_switching_it_on_resumes_without_repeating_work() {
         let mut world = World::new();
@@ -3671,7 +3810,30 @@ mod tests {
     fn source_context_and_branch_names_follow_enrollment() {
         let project = project();
         assert!(validate_context(&project, &json!({"github_repo": "Owner/Repo", "branch": "release"})).is_ok());
-        assert!(validate_context(&project, &json!({"github_repo": "owner/repo", "branch": "other"})).is_err());
+        let text = |context: Value| match validate_context(&project, &context) {
+            Err(Rejection::BadRequest(message)) => message,
+            other => panic!("expected a 400, got {other:?}"),
+        };
+        assert_eq!(
+            text(json!({"github_repo": "owner/repo", "branch": "other"})),
+            "Requested source is outside this worker's enrollment"
+        );
+        assert_eq!(
+            text(json!({"github_repo": "other/repo", "branch": "release"})),
+            "Requested source is outside this worker's enrollment"
+        );
+        assert_eq!(
+            text(json!({"github_repo": "owner/repo"})),
+            "Requested source is outside this worker's enrollment"
+        );
+        assert_eq!(
+            text(json!({"github_repo": "not a repo", "branch": "release"})),
+            "Source synchronization requires a trusted github_repo"
+        );
+        assert_eq!(
+            text(json!({"github_repo": "owner/repo", "branch": "a..b"})),
+            "Invalid target branch"
+        );
         assert!(
             validate_context(
                 &project,
