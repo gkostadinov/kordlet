@@ -1,37 +1,281 @@
 //! The canonical event vocabulary of an executor session.
+//!
+//! v1's nine entry kinds and six statuses (`swarmhub/live.py:15`, `docs/live.md`) plus the events of section 3.5:
+//! `delta`, `usage`, `rate_limit`, `approval_request`, `child`. Every string that leaves this module has been
+//! clipped on a bounded window and redacted through `kordlet-secrets`, so a driver that builds its entries here
+//! cannot leak a planted secret by truncating in the middle of it (rule R6). The helpers are ports of
+//! `swarmhub/adapters.py:685-887`: `clip`, `one_line`, `entry_id`, `usage_fields`, the tool titles and the open-tool
+//! memory a stream mapper needs.
 
+use std::collections::{BTreeMap, VecDeque};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use kordlet_secrets::redact::redact_with;
 use kordlet_types::{FailureCode, SessionStart};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use tokio::sync::mpsc;
 
-/// One entry of a transcript, in v1's nine kinds and six statuses.
-#[derive(Debug, Clone)]
-pub struct TranscriptEntry;
+/// Bound of a text entry, in characters (`adapters.TEXT_CHARS`).
+pub const TEXT_CHARS: usize = 16_000;
+/// Bound of a tool output (`adapters.OUTPUT_CHARS`).
+pub const OUTPUT_CHARS: usize = 8_000;
+/// Bound of a tool input (`adapters.INPUT_CHARS`).
+pub const INPUT_CHARS: usize = 4_000;
+/// Bound of a title (`adapters.TITLE_CHARS`).
+pub const TITLE_CHARS: usize = 240;
+/// Bound of a list in an entry (`adapters.LIST_ITEMS`).
+pub const LIST_ITEMS: usize = 100;
+/// Entries of the open-tool memory (`adapters._remember`).
+pub const MEMORY_ENTRIES: usize = 512;
+/// The longest entry id (`adapters.entry_id`).
+pub const ENTRY_ID_CHARS: usize = 160;
 
-/// An incremental piece of output.
-#[derive(Debug, Clone)]
-pub struct Delta;
+/// The nine kinds of a transcript entry (`live.KINDS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    Message,
+    Reasoning,
+    Tool,
+    Todo,
+    Command,
+    User,
+    System,
+    Result,
+    Error,
+}
 
-/// A usage report increment.
-#[derive(Debug, Clone)]
-pub struct UsageDelta;
+impl EntryKind {
+    /// Every kind.
+    pub const ALL: [EntryKind; 9] = [
+        EntryKind::Message,
+        EntryKind::Reasoning,
+        EntryKind::Tool,
+        EntryKind::Todo,
+        EntryKind::Command,
+        EntryKind::User,
+        EntryKind::System,
+        EntryKind::Result,
+        EntryKind::Error,
+    ];
 
-/// A rate-limit signal.
-#[derive(Debug, Clone)]
-pub struct RateLimit;
+    /// The wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            EntryKind::Message => "message",
+            EntryKind::Reasoning => "reasoning",
+            EntryKind::Tool => "tool",
+            EntryKind::Todo => "todo",
+            EntryKind::Command => "command",
+            EntryKind::User => "user",
+            EntryKind::System => "system",
+            EntryKind::Result => "result",
+            EntryKind::Error => "error",
+        }
+    }
 
-/// A request for a permission.
-#[derive(Debug, Clone)]
-pub struct PermissionRequest;
+    /// The kind of a wire name.
+    pub fn parse(name: &str) -> Option<EntryKind> {
+        EntryKind::ALL.into_iter().find(|k| k.as_str() == name)
+    }
+}
 
-/// A child session started by the session.
-#[derive(Debug, Clone)]
-pub struct ChildSession;
+/// The six statuses of a transcript entry (`live.normalize` accepts exactly these).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryStatus {
+    Running,
+    Ok,
+    Error,
+    Pending,
+    Applied,
+    Rejected,
+}
+
+impl EntryStatus {
+    /// Every status.
+    pub const ALL: [EntryStatus; 6] = [
+        EntryStatus::Running,
+        EntryStatus::Ok,
+        EntryStatus::Error,
+        EntryStatus::Pending,
+        EntryStatus::Applied,
+        EntryStatus::Rejected,
+    ];
+
+    /// The wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            EntryStatus::Running => "running",
+            EntryStatus::Ok => "ok",
+            EntryStatus::Error => "error",
+            EntryStatus::Pending => "pending",
+            EntryStatus::Applied => "applied",
+            EntryStatus::Rejected => "rejected",
+        }
+    }
+}
+
+/// The tool a `tool` entry reports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolInfo {
+    pub name: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub input: String,
+}
+
+/// A file a tool touched.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileChange {
+    pub path: String,
+    /// `add`, `update` or `delete`.
+    pub change: String,
+}
+
+/// One item of a `todo` entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TodoItem {
+    pub text: String,
+    pub done: bool,
+}
+
+/// One entry of a transcript, in v1's nine kinds and six statuses. Entries are upserted by `id`: a tool that later
+/// completes is one entry whose `status` changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptEntry {
+    /// Stable within the session; see [`entry_id`].
+    pub id: String,
+    pub kind: EntryKind,
+    /// Seconds since the epoch, rounded to milliseconds.
+    pub ts: f64,
+    pub turn: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<EntryStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<ToolInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<TodoItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub usage: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+impl TranscriptEntry {
+    /// An entry with nothing but its identity.
+    pub fn new(kind: EntryKind, id: impl Into<String>, ts: f64, turn: u32) -> Self {
+        TranscriptEntry {
+            id: id.into(),
+            kind,
+            ts: round_ms(ts),
+            turn,
+            status: None,
+            text: None,
+            output: None,
+            tool: None,
+            files: Vec::new(),
+            items: Vec::new(),
+            exit_code: None,
+            usage: BTreeMap::new(),
+            steer_id: None,
+            session_id: None,
+        }
+    }
+
+    /// The v1 wire shape (`_entry`: empty fields are left out).
+    pub fn to_json(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+
+    /// Whether the entry has a valid id and kind-specific bounds: what a consumer such as the live feed accepts.
+    pub fn is_valid(&self) -> bool {
+        valid_entry_id(&self.id)
+            && self.text.as_ref().is_none_or(|t| t.chars().count() <= TEXT_CHARS)
+            && self.output.as_ref().is_none_or(|t| t.chars().count() <= OUTPUT_CHARS)
+            && self.files.len() <= LIST_ITEMS
+            && self.items.len() <= LIST_ITEMS
+    }
+}
+
+/// An incremental piece of output of a message or a reasoning entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Delta {
+    /// The id of the entry the text belongs to.
+    pub entry_id: String,
+    pub kind: EntryKind,
+    pub text: String,
+}
+
+/// A usage increment: numeric counters only (see [`usage_fields`]), and the billed cost when it is real.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageDelta {
+    pub fields: BTreeMap<String, f64>,
+}
+
+/// A rate-limit signal of the provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RateLimit {
+    /// The window the provider names (`five_hour`, `weekly`, ...), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    /// `allowed`, `warning` or `rejected`, as the provider says.
+    pub status: String,
+    /// Fraction used, when the provider reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utilization: Option<f64>,
+    /// Seconds since the epoch when the window resets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<f64>,
+}
+
+/// A request for a permission. A driver in parity mode declines every one and says so in the transcript.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionRequest {
+    pub request_id: String,
+    pub tool: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub input: String,
+}
+
+/// A child session (a subagent) started by the session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChildSession {
+    pub session_id: String,
+    /// The id of the tool entry that started it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_entry: Option<String>,
+    pub title: String,
+}
 
 /// The result of a turn.
-#[derive(Debug, Clone)]
-pub struct TurnResult;
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnResult {
+    /// The final text, clipped to [`TEXT_CHARS`].
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub is_error: bool,
+    pub turn: u32,
+    pub usage: UsageDelta,
+}
 
 /// Everything an executor session emits.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum ExecEvent {
     Entry(TranscriptEntry),
@@ -45,5 +289,717 @@ pub enum ExecEvent {
     Failure(FailureCode),
 }
 
-/// A stream of executor events.
-pub struct ExecEventStream;
+impl ExecEvent {
+    /// Whether this event ends a turn.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, ExecEvent::Result(_) | ExecEvent::Failure(_))
+    }
+}
+
+/// A stream of executor events. It is bounded: a driver that outruns its consumer waits in [`ExecEventSender::send`].
+pub struct ExecEventStream {
+    rx: mpsc::Receiver<ExecEvent>,
+}
+
+/// The sending half of an [`ExecEventStream`].
+#[derive(Clone)]
+pub struct ExecEventSender {
+    tx: mpsc::Sender<ExecEvent>,
+}
+
+impl ExecEventStream {
+    /// A bounded channel of `capacity` events (at least one).
+    pub fn channel(capacity: usize) -> (ExecEventSender, ExecEventStream) {
+        let (tx, rx) = mpsc::channel(capacity.max(1));
+        (ExecEventSender { tx }, ExecEventStream { rx })
+    }
+
+    /// The next event, or `None` once every sender is gone and the buffer is drained.
+    pub async fn recv(&mut self) -> Option<ExecEvent> {
+        self.rx.recv().await
+    }
+
+    /// An event that is already buffered.
+    pub fn try_recv(&mut self) -> Option<ExecEvent> {
+        self.rx.try_recv().ok()
+    }
+}
+
+impl futures_util::Stream for ExecEventStream {
+    type Item = ExecEvent;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<ExecEvent>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+impl ExecEventSender {
+    /// Sends an event; `false` when the consumer is gone.
+    pub async fn send(&self, event: ExecEvent) -> bool {
+        self.tx.send(event).await.is_ok()
+    }
+
+    /// Sends without waiting; `false` when the buffer is full or the consumer is gone.
+    pub fn try_send(&self, event: ExecEvent) -> bool {
+        self.tx.try_send(event).is_ok()
+    }
+}
+
+fn round_ms(ts: f64) -> f64 {
+    if ts.is_finite() {
+        (ts * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    }
+}
+
+/// The text of `value`, redacted on a bounded window and cut to `limit` characters (`adapters.clip`). The window is
+/// redacted before it is cut, so a cut never splits a secret into a shape the patterns miss. `tail` keeps the end
+/// (tool output) instead of the start.
+pub fn clip(value: &str, limit: usize, secrets: &[&str], tail: bool) -> String {
+    let window_chars = limit + 2048;
+    let total = value.chars().count();
+    let window: &str = if total <= window_chars {
+        value
+    } else if tail {
+        let skip = total - window_chars;
+        let at = value.char_indices().nth(skip).map_or(0, |(i, _)| i);
+        &value[at..]
+    } else {
+        let at = value.char_indices().nth(window_chars).map_or(value.len(), |(i, _)| i);
+        &value[..at]
+    };
+    let redacted = redact_with(window, secrets);
+    let count = redacted.chars().count();
+    if count <= limit {
+        return redacted.into_owned();
+    }
+    let keep = limit.saturating_sub(1);
+    if tail {
+        let skip = count - keep;
+        let at = redacted.char_indices().nth(skip).map_or(redacted.len(), |(i, _)| i);
+        format!("…{}", &redacted[at..])
+    } else {
+        let at = redacted.char_indices().nth(keep).map_or(redacted.len(), |(i, _)| i);
+        format!("{}…", &redacted[..at])
+    }
+}
+
+/// [`clip`] for a value that may not be text: a string is used as it is, null is empty, anything else is its JSON.
+pub fn clip_value(value: &Value, limit: usize, secrets: &[&str], tail: bool) -> String {
+    match value {
+        Value::String(s) => clip(s, limit, secrets, tail),
+        Value::Null => String::new(),
+        other => clip(&other.to_string(), limit, secrets, tail),
+    }
+}
+
+/// The text on one line: whitespace runs become one space, then [`clip`] (`adapters.one_line`).
+pub fn one_line(value: &str, secrets: &[&str], limit: usize) -> String {
+    let head: String = value.chars().take(limit * 4).collect();
+    let joined = head.split_whitespace().collect::<Vec<_>>().join(" ");
+    clip(&joined, limit, secrets, false)
+}
+
+/// Whether `id` is a valid entry id: `[A-Za-z0-9_.:-]{1,160}`.
+pub fn valid_entry_id(id: &str) -> bool {
+    let n = id.chars().count();
+    (1..=ENTRY_ID_CHARS).contains(&n) && id.chars().all(entry_id_char)
+}
+
+fn entry_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-')
+}
+
+/// A stable entry id from a provider's id (`adapters.entry_id`): any other character becomes `_`, at most 160
+/// characters. A string or an integer is accepted; anything else, and an empty result, is `None`.
+pub fn entry_id(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) if n.is_i64() || n.is_u64() => n.to_string(),
+        _ => return None,
+    };
+    entry_id_str(&text)
+}
+
+/// [`entry_id`] of a string.
+pub fn entry_id_str(text: &str) -> Option<String> {
+    let id: String = text
+        .chars()
+        .map(|c| if entry_id_char(c) { c } else { '_' })
+        .take(ENTRY_ID_CHARS)
+        .collect();
+    (!id.is_empty()).then_some(id)
+}
+
+/// Numeric usage counters only (`adapters.usage_fields`): names of `[A-Za-z0-9_]{1,64}`, finite numbers in
+/// `[0, 1e15)`, at most 16 of them; provider metadata stays out of the transcript. A billed `cost` is added as
+/// `total_cost_usd` when it is finite and in `[0, 1e9)`.
+pub fn usage_fields(value: &Value, cost: Option<f64>) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    if let Value::Object(map) = value {
+        for (key, number) in map {
+            if out.len() >= 16 {
+                break;
+            }
+            let ok_key =
+                (1..=64).contains(&key.chars().count()) && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if let (true, Value::Number(n)) = (ok_key, number)
+                && let Some(f) = n.as_f64()
+                && f.is_finite()
+                && (0.0..1e15).contains(&f)
+            {
+                out.insert(key.clone(), f);
+            }
+        }
+    }
+    if let Some(c) = cost
+        && c.is_finite()
+        && (0.0..1e9).contains(&c)
+    {
+        out.insert("total_cost_usd".to_string(), c);
+    }
+    out
+}
+
+/// Adds two usage maps key by key (`adapters._sum_usage`).
+pub fn sum_usage(total: &BTreeMap<String, f64>, turn: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
+    let mut out = total.clone();
+    for (key, value) in turn {
+        *out.entry(key.clone()).or_insert(0.0) += value;
+    }
+    out
+}
+
+/// A map that forgets its oldest entry past a bound (`adapters._remember`).
+#[derive(Debug, Clone)]
+pub struct Memory<V> {
+    map: BTreeMap<String, V>,
+    order: VecDeque<String>,
+    limit: usize,
+}
+
+impl<V> Memory<V> {
+    /// An empty memory of at most `limit` entries.
+    pub fn new(limit: usize) -> Self {
+        Memory {
+            map: BTreeMap::new(),
+            order: VecDeque::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    /// Stores `value`, making `key` the newest, and forgets the oldest entries past the bound.
+    pub fn remember(&mut self, key: &str, value: V) {
+        if self.map.insert(key.to_string(), value).is_some() {
+            self.order.retain(|k| k != key);
+        }
+        self.order.push_back(key.to_string());
+        while self.order.len() > self.limit {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+    }
+
+    /// The value of `key`.
+    pub fn get(&self, key: &str) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    /// Entries held.
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Whether nothing is held.
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
+/// Bounded per-session memory of a stream mapper (`adapters.transcript_state`): open tools, per-message block
+/// counts, a serial for ids it has to make up, the turn number and the time stamped on new entries. The time is
+/// set by the driver (`set_time`) so a mapper does not read a clock itself.
+#[derive(Debug, Clone)]
+pub struct TranscriptState {
+    pub turn: u32,
+    secrets: Vec<String>,
+    cwd: Option<String>,
+    pub tools: Memory<TranscriptEntry>,
+    pub blocks: Memory<u32>,
+    pub last_text: String,
+    serial: u32,
+    now: f64,
+}
+
+impl TranscriptState {
+    /// A state for a session in `cwd`, redacting `secrets` (values of at least six characters) besides the patterns.
+    pub fn new(secrets: &[String], cwd: Option<&str>, turn: u32) -> Self {
+        TranscriptState {
+            turn,
+            secrets: secrets.to_vec(),
+            cwd: cwd.map(str::to_string),
+            tools: Memory::new(MEMORY_ENTRIES),
+            blocks: Memory::new(MEMORY_ENTRIES),
+            last_text: String::new(),
+            serial: 0,
+            now: 0.0,
+        }
+    }
+
+    /// Sets the time stamped on entries made from now on, in seconds since the epoch.
+    pub fn set_time(&mut self, now: f64) {
+        self.now = now;
+    }
+
+    /// The explicit secrets, as the slice [`clip`] takes.
+    pub fn secrets(&self) -> Vec<&str> {
+        self.secrets.iter().map(String::as_str).collect()
+    }
+
+    /// [`clip`] with this state's secrets.
+    pub fn clip(&self, value: &str, limit: usize, tail: bool) -> String {
+        clip(value, limit, &self.secrets(), tail)
+    }
+
+    /// [`one_line`] with this state's secrets.
+    pub fn one_line(&self, value: &str, limit: usize) -> String {
+        one_line(value, &self.secrets(), limit)
+    }
+
+    /// A bare entry of this turn (`adapters._entry`).
+    pub fn entry(&self, kind: EntryKind, id: &str) -> TranscriptEntry {
+        TranscriptEntry::new(kind, id, self.now, self.turn)
+    }
+
+    /// An id for something the provider gave no id: `<prefix>-<turn>-<serial>`.
+    pub fn serial(&mut self, prefix: &str) -> String {
+        self.serial += 1;
+        format!("{prefix}-{}-{}", self.turn, self.serial)
+    }
+
+    /// `path` relative to the session's directory when it lies inside it (`adapters._relative`).
+    pub fn relative(&self, path: &str) -> String {
+        if let Some(root) = &self.cwd {
+            let trimmed = root.trim_end_matches(['/', '\\']);
+            let sep = if root.contains('\\') { '\\' } else { '/' };
+            if let Some(rest) = path.strip_prefix(&format!("{trimmed}{sep}")) {
+                return rest.to_string();
+            }
+        }
+        path.to_string()
+    }
+
+    /// The title of a tool call (`adapters._tool_title`).
+    pub fn tool_title(&self, name: &str, payload: &Value) -> String {
+        let mut value: Option<String> = None;
+        match payload {
+            Value::Object(map) => {
+                let low = name.to_lowercase();
+                let get = |k: &str| map.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+                if matches!(
+                    low.as_str(),
+                    "bash" | "shell" | "exec_command" | "local_shell" | "bashoutput"
+                ) {
+                    value = shell_title(map.get("command").or_else(|| map.get("cmd")));
+                } else if matches!(
+                    name,
+                    "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "NotebookRead"
+                ) {
+                    value = get("file_path")
+                        .or_else(|| get("notebook_path"))
+                        .or_else(|| get("path"))
+                        .map(|p| self.relative(p));
+                } else if matches!(low.as_str(), "grep" | "glob") {
+                    value = get("pattern").map(str::to_string);
+                } else if matches!(low.as_str(), "webfetch" | "websearch" | "web_search") {
+                    value = get("url").or_else(|| get("query")).map(str::to_string);
+                } else if matches!(name, "Task" | "Agent") {
+                    value = get("description").or_else(|| get("subagent_type")).map(str::to_string);
+                }
+                if value.as_ref().is_none_or(|v| v.trim().is_empty()) {
+                    value = map
+                        .values()
+                        .take(32)
+                        .filter_map(Value::as_str)
+                        .find(|s| {
+                            let n = s.trim().chars().count();
+                            n > 0 && s.chars().count() <= 200
+                        })
+                        .map(str::to_string);
+                }
+            }
+            Value::String(s) => value = Some(s.clone()),
+            _ => {}
+        }
+        let text = value.filter(|v| !v.is_empty()).unwrap_or_else(|| name.to_string());
+        self.one_line(&text, TITLE_CHARS)
+    }
+
+    /// The entries of a changed-files list (`adapters._files`).
+    pub fn files(&self, changes: &Value) -> Vec<FileChange> {
+        let mut out = Vec::new();
+        for change in changes.as_array().into_iter().flatten().take(LIST_ITEMS) {
+            let Some(path) = change.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let kind = change.get("kind").or_else(|| change.get("change"));
+            let kind = match kind {
+                Some(Value::Object(o)) => o.get("type").and_then(Value::as_str),
+                Some(Value::String(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            let kind = kind
+                .filter(|k| matches!(*k, "add" | "update" | "delete"))
+                .unwrap_or("update");
+            out.push(FileChange {
+                path: self.clip(&self.relative(path), 1000, false),
+                change: kind.to_string(),
+            });
+        }
+        out
+    }
+
+    /// The `tool` (or `todo`) entry of a tool call that starts (`adapters._tool_start`); the entry is remembered so
+    /// [`TranscriptState::tool_finish`] can complete it.
+    pub fn tool_start(&mut self, id: &str, name: &str, payload: &Value, status: EntryStatus) -> TranscriptEntry {
+        let name = match self.one_line(name, 80) {
+            n if n.is_empty() => "tool".to_string(),
+            n => n,
+        };
+        let input = self.clip(&json_text(payload), INPUT_CHARS, false);
+        let title = self.tool_title(&name, payload);
+        let mut entry = self.entry(EntryKind::Tool, id);
+        entry.status = Some(status);
+        entry.tool = Some(ToolInfo {
+            name: name.clone(),
+            title,
+            input,
+        });
+        if let Value::Object(map) = payload {
+            let path = map
+                .get("file_path")
+                .or_else(|| map.get("notebook_path"))
+                .and_then(Value::as_str);
+            if let (true, Some(path)) = (
+                matches!(name.as_str(), "Edit" | "Write" | "MultiEdit" | "NotebookEdit"),
+                path,
+            ) {
+                let kind = if name == "Write" { "add" } else { "update" };
+                entry.files = self.files(&serde_json::json!([{"path": path, "kind": kind}]));
+            }
+            if let Some(Value::Array(todos)) = map.get("todos") {
+                entry.kind = EntryKind::Todo;
+                entry.items = todos
+                    .iter()
+                    .take(LIST_ITEMS)
+                    .filter_map(Value::as_object)
+                    .map(|item| {
+                        let text = item.get("content").or_else(|| item.get("text")).and_then(Value::as_str);
+                        TodoItem {
+                            text: self.one_line(text.unwrap_or(""), 500),
+                            done: item.get("status").and_then(Value::as_str) == Some("completed")
+                                || item.get("completed") == Some(&Value::Bool(true)),
+                        }
+                    })
+                    .collect();
+                let done = entry.items.iter().filter(|i| i.done).count();
+                if let Some(tool) = entry.tool.as_mut() {
+                    tool.title = format!("{done}/{} todos done", entry.items.len());
+                }
+            }
+        }
+        self.tools.remember(id, entry.clone());
+        entry
+    }
+
+    /// The entry of a tool call that finishes (`adapters._tool_finish`): the remembered entry with its output and a
+    /// status of `ok` or `error`. `detail_type` is the provider's `create` or `update` file detail, if any.
+    pub fn tool_finish(&mut self, id: &str, output: &str, error: bool, detail_type: Option<&str>) -> TranscriptEntry {
+        let mut entry = match self.tools.get(id) {
+            Some(prior) => prior.clone(),
+            None => {
+                let mut e = self.entry(EntryKind::Tool, id);
+                e.tool = Some(ToolInfo {
+                    name: "tool".into(),
+                    title: "tool".into(),
+                    input: String::new(),
+                });
+                e
+            }
+        };
+        entry.ts = round_ms(self.now);
+        entry.status = Some(if error { EntryStatus::Error } else { EntryStatus::Ok });
+        let text = self.clip(output, OUTPUT_CHARS, true);
+        if !text.is_empty() {
+            entry.output = Some(text);
+        }
+        if let Some(kind) = detail_type.filter(|k| matches!(*k, "create" | "update")) {
+            let change = if kind == "create" { "add" } else { "update" };
+            for file in &mut entry.files {
+                file.change = change.to_string();
+            }
+        }
+        self.tools.remember(id, entry.clone());
+        entry
+    }
+}
+
+/// A tool payload or result as text (`adapters._json_text`): a string as it is, anything else as JSON, bounded.
+pub fn json_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string().chars().take(INPUT_CHARS + 4096).collect(),
+    }
+}
+
+/// The text of a tool result's content blocks (`adapters._result_text`).
+pub fn result_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Object(_) => result_text(&Value::Array(vec![content.clone()])),
+        Value::Array(items) => items
+            .iter()
+            .take(64)
+            .filter_map(|item| match item {
+                Value::Object(o) if o.get("text").is_some_and(Value::is_string) => {
+                    o.get("text").and_then(Value::as_str).map(str::to_string)
+                }
+                Value::Object(o) if o.get("type").and_then(Value::as_str) == Some("image") => Some("[image]".into()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// The script of a shell tool call (`adapters._shell_title`): Codex wraps commands as `/bin/zsh -lc '<script>'`,
+/// and the script is what to show.
+pub fn shell_title(command: Option<&Value>) -> Option<String> {
+    let text = match command? {
+        Value::Array(parts) => parts.iter().take(64).map(value_text).collect::<Vec<_>>().join(" "),
+        Value::String(s) => s.clone(),
+        _ => return None,
+    };
+    let bounded: String = text.chars().take(8000).collect();
+    match shell_split(&bounded) {
+        Some(argv) if argv.len() == 3 => {
+            let shell = argv[0].rsplit('/').next().unwrap_or("");
+            if matches!(shell, "bash" | "zsh" | "sh") && matches!(argv[1].as_str(), "-lc" | "-c") {
+                return Some(argv[2].clone());
+            }
+            Some(text)
+        }
+        _ => Some(text),
+    }
+}
+
+fn value_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// `shlex.split` in POSIX mode; `None` for an unbalanced quote.
+pub fn shell_split(text: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if in_word {
+                    out.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        other => cur.push(other),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            e @ ('"' | '\\') => cur.push(e),
+                            other => {
+                                cur.push('\\');
+                                cur.push(other);
+                            }
+                        },
+                        other => cur.push(other),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                cur.push(chars.next()?);
+            }
+            other => {
+                in_word = true;
+                cur.push(other);
+            }
+        }
+    }
+    if in_word {
+        out.push(cur);
+    }
+    Some(out)
+}
+
+/// A mapper from one provider's parsed stream event to transcript entries; the driver supplies it.
+pub trait EventMapper {
+    /// The entries of one parsed event. A malformed event yields none; the mapper never panics.
+    fn entries(&self, event: &Map<String, Value>, state: &mut TranscriptState) -> Vec<TranscriptEntry>;
+}
+
+/// Maps one parsed event with `mapper` (`adapters.transcript_entries`): a value that is not an object yields no
+/// entries, and a mapper that panics on a hostile event is contained, so the stream goes on.
+pub fn transcript_entries(
+    mapper: &dyn EventMapper,
+    event: &Value,
+    state: &mut TranscriptState,
+) -> Vec<TranscriptEntry> {
+    let Some(map) = event.as_object() else {
+        return Vec::new();
+    };
+    let mut scratch = state.clone();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mapper.entries(map, &mut scratch))) {
+        Ok(entries) => {
+            *state = scratch;
+            entries
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn clip_redacts_before_it_cuts() {
+        let key = format!("sk-{}", "a".repeat(40));
+        let text = format!("{}{key}", "x".repeat(10));
+        // A cut inside the key would leave "sk-aaa" under the pattern's length; redaction runs first.
+        let out = clip(&text, 14, &[], false);
+        assert!(!out.contains("sk-a"), "{out}");
+        assert!(out.chars().count() <= 14);
+    }
+
+    #[test]
+    fn clip_keeps_the_tail_and_counts_characters() {
+        let out = clip("0123456789", 5, &[], true);
+        assert_eq!(out, "…6789");
+        assert_eq!(clip("ééééé", 3, &[], false), "éé…");
+    }
+
+    #[test]
+    fn entry_ids_are_sanitised_and_bounded() {
+        assert_eq!(entry_id(&json!("toolu 01/a")), Some("toolu_01_a".into()));
+        assert_eq!(entry_id(&json!(7)), Some("7".into()));
+        assert_eq!(entry_id(&json!(true)), None);
+        assert_eq!(entry_id(&json!("")), None);
+        assert_eq!(entry_id_str(&"a".repeat(300)).map(|s| s.len()), Some(160));
+    }
+
+    #[test]
+    fn usage_fields_keep_numbers_only() {
+        let value =
+            json!({"input_tokens": 5, "bad key": 1, "flag": true, "text": "x", "neg": -1, "output_tokens": 2.5});
+        let out = usage_fields(&value, Some(0.25));
+        assert_eq!(out.len(), 3);
+        assert_eq!(out["input_tokens"], 5.0);
+        assert_eq!(out["total_cost_usd"], 0.25);
+        assert!(!usage_fields(&value, Some(f64::NAN)).contains_key("total_cost_usd"));
+    }
+
+    #[test]
+    fn tool_start_and_finish_make_one_upserted_entry() {
+        let mut state = TranscriptState::new(&[], Some("/work/demo"), 1);
+        state.set_time(10.0004);
+        let start = state.tool_start(
+            "t1",
+            "Read",
+            &json!({"file_path": "/work/demo/src/lib.rs"}),
+            EntryStatus::Running,
+        );
+        assert_eq!(start.tool.as_ref().map(|t| t.title.as_str()), Some("src/lib.rs"));
+        assert_eq!(start.ts, 10.0);
+        let done = state.tool_finish("t1", "ok", false, None);
+        assert_eq!(done.id, "t1");
+        assert_eq!(done.status, Some(EntryStatus::Ok));
+        assert_eq!(done.output.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn todo_payloads_become_todo_entries() {
+        let mut state = TranscriptState::new(&[], None, 0);
+        let e = state.tool_start(
+            "t",
+            "TodoWrite",
+            &json!({"todos": [{"content": "a", "status": "completed"}, {"content": "b"}]}),
+            EntryStatus::Running,
+        );
+        assert_eq!(e.kind, EntryKind::Todo);
+        assert_eq!(e.tool.map(|t| t.title), Some("1/2 todos done".into()));
+    }
+
+    #[test]
+    fn shell_titles_unwrap_the_login_shell() {
+        let v = json!("/bin/zsh -lc 'cargo test -q'");
+        assert_eq!(shell_title(Some(&v)).as_deref(), Some("cargo test -q"));
+        assert_eq!(shell_title(Some(&json!(["ls", "-la"]))).as_deref(), Some("ls -la"));
+        assert_eq!(shell_split("a 'b"), None);
+    }
+
+    struct Panics;
+    impl EventMapper for Panics {
+        fn entries(&self, _: &Map<String, Value>, _: &mut TranscriptState) -> Vec<TranscriptEntry> {
+            panic!("hostile event");
+        }
+    }
+
+    #[test]
+    fn a_panicking_mapper_is_contained() {
+        let mut state = TranscriptState::new(&[], None, 0);
+        assert!(transcript_entries(&Panics, &json!({"type": "x"}), &mut state).is_empty());
+        assert!(transcript_entries(&Panics, &json!([1]), &mut state).is_empty());
+    }
+
+    #[test]
+    fn entries_serialise_to_the_v1_shape() {
+        let mut e = TranscriptEntry::new(EntryKind::Message, "m1", 1.5, 2);
+        e.text = Some("hi".into());
+        assert_eq!(
+            e.to_json(),
+            json!({"id": "m1", "kind": "message", "ts": 1.5, "turn": 2, "text": "hi"})
+        );
+        assert!(e.is_valid());
+    }
+
+    #[test]
+    fn the_stream_is_bounded_and_ends() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) = ExecEventStream::channel(1);
+            assert!(tx.try_send(ExecEvent::Failure(FailureCode::unclassified())));
+            assert!(!tx.try_send(ExecEvent::Failure(FailureCode::unclassified())));
+            assert!(rx.recv().await.is_some_and(|e| e.is_terminal()));
+            drop(tx);
+            assert!(rx.recv().await.is_none());
+        });
+    }
+}
