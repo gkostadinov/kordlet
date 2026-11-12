@@ -1,0 +1,48 @@
+# The release targets that `cargo xtask dist` builds, in order. Read by xtask/src/dist.rs.
+#
+# builder: `cargo` builds with the installed rustup target and the host linker; `zigbuild` builds through
+# `cargo zigbuild` (zig as the C compiler and linker); `xwin` builds through `cargo xwin` on an MSVC target.
+# static: the artifact must be a statically linked ELF file (no interpreter, no needed shared libraries); `dist`
+# fails otherwise.
+# fallback: the triple and builder that `--fallback` uses instead of the primary one. The zig build of the Windows GNU
+# target works (platform spike, P0-03), so the fallback is kept only in case a later dependency breaks it.
+
+# What a release build produces: one package, built with `-p` (never `--workspace`, so test-only features such as
+# `test-clock` are never unified in) and its one binary.
+package = "kordlet-cli"
+binary = "kordlet"
+
+# The platform spike, built by `cargo xtask dist --spike` from its own manifest.
+spike_manifest = "packaging/spike/Cargo.toml"
+spike_binary = "kordlet-spike"
+
+[[target]]
+triple = "aarch64-apple-darwin"
+builder = "cargo"
+static = false
+used_by = "macOS on Apple silicon"
+
+[[target]]
+triple = "x86_64-apple-darwin"
+builder = "cargo"
+static = false
+used_by = "macOS on Intel, and macOS virtual machines"
+
+[[target]]
+triple = "x86_64-unknown-linux-musl"
+builder = "zigbuild"
+static = true
+used_by = "Linux on x86_64: servers, virtual machines and hypervisor hosts"
+
+[[target]]
+triple = "aarch64-unknown-linux-musl"
+builder = "zigbuild"
+static = true
+used_by = "Linux on arm64"
+
+[[target]]
+triple = "x86_64-pc-windows-gnu"
+builder = "zigbuild"
+static = false
+used_by = "Windows on x86_64"
+fallback = { triple = "x86_64-pc-windows-msvc", builder = "xwin" }
