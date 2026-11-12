@@ -6,9 +6,11 @@
 //! turns the signature into a [`Classified`]:
 //!
 //! * a successful step is no failure; a successful review or test step is the gate result `pass`;
-//! * a review with `ok: false`, no `error` key and a parseable `approved: false` is the gate result `findings`: the
-//!   gate ran and judged the work, so it is excluded from failure rates and labels (`ARCHITECTURE.md` 11.3). The same
-//!   review without a readable verdict is `model.output_invalid` (v1's `review_verdict_unreadable`);
+//! * a review v1 stopped because the reviewer asked for changes is the gate result `findings`: the gate ran and
+//!   judged the work, so it is excluded from failure rates and labels (`ARCHITECTURE.md` 11.3). v1 stores such a
+//!   review as `ok: false` with no `error`, no `data.failure` and the verdict's summary in place of the answer (see
+//!   `review_rejection`). An unreadable verdict (v1's `review_verdict_unreadable`) is `model.output_invalid`, and a
+//!   review whose evidence v1 rejected (`Invalid worker evidence:`) is an integrity failure;
 //! * every other signature maps through `kordlet_types::failure` (v1 reasons, then v1 provider codes), and a reason
 //!   with no better code is refined from the diagnostic texts the way v1's `attention.cause`
 //!   (`swarmhub/attention.py:25-96`) and the adapters' diagnostic categories (`swarmhub/adapters.py:67-105`) read
@@ -653,22 +655,44 @@ fn unclassified(code: &FailureCode) -> bool {
     code.class == FailureClass::Internal && code.code == "unclassified"
 }
 
-/// Classifies a v1 job (its `result`, `stage`, `status` and `dispatch_blocked`).
-pub fn classify_v1_job(job: &Value) -> Classified {
-    let stage = job.get("stage").and_then(Value::as_str).unwrap_or_default();
-    let result = obj(job.get("result"));
-    if stage == "review" && result.get("ok") == Some(&Value::Bool(false)) && !result.contains_key("error") {
-        let verdict = structured(&Value::Object(result.clone()));
-        return match verdict.as_ref().ok().and_then(|v| v.get("approved")) {
-            Some(Value::Bool(false)) => Classified {
-                failure: None,
-                gate: Some(GateResult::Findings),
-            },
+/// A review step v1 stopped because its reviewer asked for changes.
+///
+/// v1 overwrites a rejected review's result with `{ok: false, summary: <the verdict's summary>}` and keeps the other
+/// fields (`swarmhub/controller.py:1402-1403`): no `error`, no verdict object, no `data.failure`. An unreadable verdict
+/// always carries `error: review_verdict_unreadable` (`controller.py:1398-1400`), a worker's own failure carries an
+/// `error` or a `data.failure`, and evidence v1 rejected has a summary starting `Invalid worker evidence:`
+/// (`controller.py:1411-1413`), which [`v1_signature`] reads as integrity. v1's `attention.cause` reads every other
+/// stopped review as findings (`swarmhub/attention.py:90-93`). A result still holding a verdict object (one v1 had not
+/// processed) is findings only when the verdict is `approved: false`.
+fn review_rejection(stage: &str, result: &Map<String, Value>) -> Option<Classified> {
+    if stage != "review" || result.get("ok") != Some(&Value::Bool(false)) || result.contains_key("error") {
+        return None;
+    }
+    if obj(result.get("data")).contains_key("failure") || starts(result.get("summary"), "Invalid worker evidence:") {
+        return None;
+    }
+    let findings = Classified {
+        failure: None,
+        gate: Some(GateResult::Findings),
+    };
+    match structured(&Value::Object(result.clone())) {
+        Ok(verdict) if verdict.contains_key("approved") => Some(match verdict.get("approved") {
+            Some(Value::Bool(false)) => findings,
             _ => Classified {
                 failure: Some(from_v1_reason("review_verdict_unreadable").with_phase(stage)),
                 gate: None,
             },
-        };
+        }),
+        _ => Some(findings),
+    }
+}
+
+/// Classifies a v1 job (its `result`, `stage`, `status` and `dispatch_blocked`).
+pub fn classify_v1_job(job: &Value) -> Classified {
+    let stage = job.get("stage").and_then(Value::as_str).unwrap_or_default();
+    let result = obj(job.get("result"));
+    if let Some(gate) = review_rejection(stage, &result) {
+        return gate;
     }
     let signature = match v1_signature(job) {
         Ok(s) => s,
@@ -777,14 +801,57 @@ mod tests {
     }
 
     #[test]
+    fn a_rejection_as_v1_stores_it_is_findings() {
+        // controller.py:1402-1403: the verdict's summary replaces the result's summary; no error, no verdict object.
+        let stored = json!({"ok": false, "summary": "Handle the empty list",
+                            "data": {"git": {"base_commit": "a", "head": "a"}}});
+        assert_eq!(
+            classify_v1(&stored, "review"),
+            Classified {
+                failure: None,
+                gate: Some(GateResult::Findings)
+            }
+        );
+        let bare = json!({"ok": false, "summary": "I could not decide"});
+        assert_eq!(classify_v1(&bare, "review").gate, Some(GateResult::Findings));
+    }
+
+    #[test]
     fn an_unreadable_verdict_is_invalid_model_output() {
-        let c = classify_v1(&json!({"ok": false, "summary": "I could not decide"}), "review");
-        assert_eq!(full(&c).as_deref(), Some("model.output_invalid"));
         let c = classify_v1(
-            &json!({"ok": false, "error": "review_verdict_unreadable", "summary": "x"}),
+            &json!({"ok": false, "error": "review_verdict_unreadable", "summary": "x",
+                    "data": {"failure": {"category": "response_format", "reason": "review_verdict_unreadable"}}}),
             "review",
         );
         assert_eq!(full(&c).as_deref(), Some("model.output_invalid"));
+        assert_eq!(c.gate, None);
+        let unprocessed = json!({"ok": false, "summary": "{\"approved\": \"maybe\"}"});
+        assert_eq!(
+            full(&classify_v1(&unprocessed, "review")).as_deref(),
+            Some("model.output_invalid")
+        );
+    }
+
+    #[test]
+    fn invalid_worker_evidence_in_a_review_is_integrity() {
+        let c = classify_v1(
+            &json!({"ok": false, "summary": "Invalid worker evidence: Expected a JSON object from the agent"}),
+            "review",
+        );
+        let f = c.failure.expect("a failure, not findings");
+        assert_eq!(f.class, FailureClass::Integrity, "{}", f.full_code());
+        assert_eq!(c.gate, None);
+    }
+
+    #[test]
+    fn a_review_worker_failure_is_not_findings() {
+        let c = classify_v1(
+            &json!({"ok": false, "summary": "Stopped",
+                    "data": {"failure": {"category": "network", "message": "stream disconnected"}}}),
+            "review",
+        );
+        assert!(c.failure.is_some());
+        assert_ne!(c.gate, Some(GateResult::Findings));
     }
 
     #[test]

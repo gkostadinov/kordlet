@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import secrets
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -41,9 +42,6 @@ def _controller(data_dir):
 FAILURES = [
     ("test", "failed", {"ok": False, "error": "command_failed", "summary": "2 tests failed",
                         "data": {"commands": [{"returncode": 1}, {"returncode": 0}]}}),
-    ("review", "failed", {"ok": False, "summary": json.dumps({"approved": False, "summary": "Handle the empty list"})}),
-    ("review", "succeeded", {"ok": True, "summary": json.dumps({"approved": True, "summary": "Looks right"})}),
-    ("review", "failed", {"ok": False, "error": "review_verdict_unreadable", "summary": "No verdict"}),
     ("implement", "failed", {"ok": False, "error": "timeout", "summary": "Timed out", "data": {"duration_s": 3600.5}}),
     ("implement", "failed", {"ok": False, "error": "lease_expired", "summary": "Lease expired"}),
     ("implement", "failed", {"ok": False, "error": "agent_failed", "summary": "Stopped",
@@ -75,12 +73,64 @@ FAILURES = [
 ]
 
 
+class _FirstRouter:
+    def choose(self, job, workers):
+        return {"worker_id": sorted(w["id"] for w in workers)[0], "harness": job["harness"], "source": "test",
+                "reason": "fixture", "usage": {}}
+
+
+def _oracle_review(ok, summary):
+    """The (status, result) v1's own Controller.complete stores for a review the worker reported as (ok, summary).
+
+    Drives a scratch controller through plan, implement, test and review, the way tests/test_attention.py does, so the
+    stored review shapes (a rejection overwrites the summary and drops the verdict) come from v1, not from this file.
+    """
+    with tempfile.TemporaryDirectory() as scratch:
+        c = controller.Controller({"data_dir": scratch, "projects": {"demo": {
+            "authorization": "fixture", "allowed_harnesses": ["codex"], "planner_harness": "codex",
+            "completion_action": "verify", "test_commands": [["true"]], "max_repairs": 0, "max_attempts": 1}}},
+            router=_FirstRouter())
+        try:
+            c.register_worker({"id": "w", "machine": "host-a", "projects": ["demo"], "harnesses": ["codex"]}, "w")
+
+            def report(job, ok, summary, **data):
+                c.complete("w", {"job_id": job["id"], "lease_token": job["lease_token"], "result": {
+                    "ok": ok, "summary": summary,
+                    "data": {"git": {"base_commit": "a" * 40, "head": "a" * 40}, **data}}})
+
+            board.get_board(c).create_card({"project": "demo", "description": "Add CSV export", "autopilot": True,
+                                            "start_immediately": True})
+            plan = c.claim("w")["job"]
+            report(plan, True, json.dumps({"summary": "CSV", "tasks": [
+                {"id": "a", "title": "CSV", "prompt": "Implement", "harness": "codex", "depends_on": []}]}))
+            report(c.claim("w")["job"], True, "Implemented")
+            report(c.claim("w")["job"], True, "passed", commands=[{"argv": ["true"], "returncode": 0}])
+            review = c.claim("w")["job"]
+            assert review["stage"] == "review", review["stage"]
+            report(review, ok, summary)
+            stored = c.store.get("jobs", review["id"])
+            return ("review", stored["status"], stored["result"])
+        finally:
+            c.store.close()
+
+
+def _oracle_reviews():
+    """A rejection, an approval, an unreadable verdict and a worker's invalid evidence, as v1 stores them."""
+    return [
+        _oracle_review(True, json.dumps({"approved": False, "summary": "Handle the empty list"})),
+        _oracle_review(True, json.dumps({"approved": True, "summary": "Looks right"})),
+        _oracle_review(True, "I could not decide"),
+        _oracle_review(False, "Invalid worker evidence: Expected a JSON object from the agent"),
+    ]
+
+
 def build(data_dir, secret=None, running=True):
     data = Path(data_dir)
     c = _controller(str(data))
     s = c.store
     stamp = time.time()
     info = {"jobs": 0, "events": 0}
+    failures = FAILURES + _oracle_reviews()
     with s.transaction():
         run_id = uid("run")
         done_id = uid("run")
@@ -116,7 +166,7 @@ def build(data_dir, secret=None, running=True):
             s.event("job.started", {"job_id": live_id, "worker_id": "worker-1"}, run_id)
             info["running_job"] = live_id
             info["jobs"] += 1
-        for stage, status, result in FAILURES:
+        for stage, status, result in failures:
             job_id = uid("job")
             s.put("jobs", {"id": job_id, "run_id": done_id, "project": "acme/demo", "stage": stage, "title": stage,
                            "prompt": "p", "harness": "codex", "status": status, "depends_on": [], "attempt": 1,
