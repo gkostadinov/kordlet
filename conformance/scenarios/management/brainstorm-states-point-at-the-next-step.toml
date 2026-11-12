@@ -1,0 +1,50 @@
+name = "brainstorm-states-point-at-the-next-step"
+area = "management"
+description = """
+A planning round tells the owner what is happening and what to do: while the lead agent works it says so, and when
+the lead asks a question the first action is to answer it, with the number of questions."""
+guarantees = [6, 15]
+covers = ["tests/test_attention.py::test_brainstorm_states_point_at_the_next_step"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["true"]]
+max_repairs = 0
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+allowed_harnesses = ["codex"]
+test_commands = [["true"]]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "w"
+projects = ["demo", "other"]
+machine = "win"
+
+[[step]]
+path = "/api/v1/brainstorms"
+body = { project = "demo", idea = "Custom metrics", idempotency_key = "d" }
+expect = [{ pointer = "/attention/title", equals = "The lead agent is working on this round" }]
+save = { draft = "/id" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "brainstorm" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Done", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, brainstorm = { summary = "Q", questions = [{ id = "scope", prompt = "Which?", type = "single_choice", required = true, options = [{ id = "a", label = "A" }, { id = "b", label = "B" }] }], plan = { summary = "Two", tasks = [{ id = "x", title = "X", prompt = "Do X", depends_on = [] }] } } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/brainstorms/${draft}"
+expect = [{ pointer = "/attention/actions/0", equals = { id = "answer", label = "Answer 1 question", primary = true, client = "scroll-questions" } }]

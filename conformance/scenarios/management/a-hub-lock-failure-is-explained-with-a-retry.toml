@@ -1,0 +1,68 @@
+name = "a-hub-lock-failure-is-explained-with-a-retry"
+area = "management"
+description = """
+When a step stops because the agent hub refused its command, the card says so in plain words, names the project
+lock, offers the retry of that step as its primary action, and always offers deleting the task."""
+guarantees = [6, 15]
+covers = ["tests/test_attention.py::test_hub_lock_failure_is_explained_with_a_retry"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["true"]]
+max_repairs = 0
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+allowed_harnesses = ["codex"]
+test_commands = [["true"]]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "w"
+projects = ["demo", "other"]
+machine = "win"
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Add CSV export", autopilot = true, start_immediately = true }
+save = { card = "/id", run = "/run_id" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Plan ready", "tasks": [{"id": "a", "title": "CSV", "prompt": "Implement", "harness": "codex", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Hub command rejected; no automatic mutation retry. Inspect hub state before retrying.", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, failure = { category = "configuration", reason = "authority_required" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/attention/level", equals = "error" },
+  { pointer = "/attention/explanation", contains = "project lock" },
+  { pointer = "/attention/actions/[id=retry]/0/primary", equals = true },
+  { pointer = "/attention/actions/[id=retry]/0/method", equals = "POST" },
+  { pointer = "/attention/actions/[id=retry]/0/body", equals = { job_id = "${job}" } },
+  { pointer = "/attention/actions", contains = { id = "delete", label = "Delete task", client = "delete-task", danger = true } },
+]

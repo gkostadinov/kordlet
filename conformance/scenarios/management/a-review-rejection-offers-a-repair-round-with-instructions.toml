@@ -1,0 +1,96 @@
+name = "a-review-rejection-offers-a-repair-round-with-instructions"
+area = "management"
+description = """
+When the reviewer asks for changes, the card quotes the reviewer's finding without the boilerplate, offers a repair
+round that takes the owner's instructions, and makes that the only primary action, because running the same review
+again would only repeat its findings. The reviewer was told what blocks approval."""
+guarantees = [6, 15]
+covers = ["tests/test_attention.py::test_review_rejection_offers_a_repair_round_with_instructions"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["true"]]
+max_repairs = 0
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+allowed_harnesses = ["codex"]
+test_commands = [["true"]]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "w"
+projects = ["demo", "other"]
+machine = "win"
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Add CSV export", autopilot = true, start_immediately = true }
+save = { card = "/id", run = "/run_id" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Plan ready", "tasks": [{"id": "a", "title": "CSV", "prompt": "Implement", "harness": "codex", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Implemented", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "test" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "passed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["true"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "review" },
+  { pointer = "/job/prompt", contains = "[P2]/[P3] findings (rare edge cases" },
+  { pointer = "/job/prompt", not_contains = "Earlier reviews" },
+]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"approved": false, "summary": "Reviewed exact tested head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa. The export ignores filters."}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/attention/explanation", contains = "The export ignores filters." },
+  { pointer = "/attention/explanation", not_contains = "Reviewed exact" },
+  { pointer = "/attention/actions/[id=repair]/0/path", equals = "/api/v1/runs/${run}/repair" },
+  { pointer = "/attention/actions/[id=repair]/0/input/name", equals = "instructions" },
+  { pointer = "/attention/actions/[primary=true]/*/id", equals = ["repair"] },
+]

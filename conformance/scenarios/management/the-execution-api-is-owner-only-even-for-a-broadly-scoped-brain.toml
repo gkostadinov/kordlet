@@ -1,0 +1,125 @@
+name = "the-execution-api-is-owner-only-even-for-a-broadly-scoped-brain"
+area = "management"
+description = """
+The execution defaults and the node profiles are the owner's: an anonymous caller, a brain with every scope and
+both workers are refused with a 403 on reading and on writing, and nothing changes. A brain still lists the nodes of its
+own projects."""
+guarantees = [8, 15]
+covers = ["tests/test_execution_settings_api.py::test_execution_api_is_owner_only_even_for_broadly_scoped_brain"]
+
+[fixture.projects.demo]
+planner_harness = "codex"
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+planner_harness = "codex"
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+execution_settings = { codex_home = "${workdir}/empty-codex-home" }
+worker_projects = { one = ["demo"], two = ["other"] }
+
+[[fixture.workers]]
+id = "one"
+projects = ["demo"]
+harnesses = ["codex"]
+
+[[fixture.workers]]
+id = "two"
+projects = ["other"]
+harnesses = ["codex"]
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:create", "runs:read", "runs:message", "nodes:manage", "usage:read", "cards:merge", "runs:deploy"]
+projects = ["demo"]
+
+[[step]]
+as = "none"
+method = "GET"
+path = "/api/v1/execution/defaults"
+status = 403
+
+[[step]]
+as = "none"
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "unauthorized" } } }
+status = 403
+
+[[step]]
+as = "none"
+path = "/api/v1/nodes/one/permissions"
+body = { modes = { codex = "full_access" } }
+status = 403
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/execution/defaults"
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "unauthorized" } } }
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/nodes/one/permissions"
+body = { modes = { codex = "full_access" } }
+status = 403
+
+[[step]]
+as = "worker:one"
+method = "GET"
+path = "/api/v1/execution/defaults"
+status = 403
+
+[[step]]
+as = "worker:one"
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "unauthorized" } } }
+status = 403
+
+[[step]]
+as = "worker:one"
+path = "/api/v1/nodes/one/permissions"
+body = { modes = { codex = "full_access" } }
+status = 403
+
+[[step]]
+as = "worker:two"
+method = "GET"
+path = "/api/v1/execution/defaults"
+status = 403
+
+[[step]]
+as = "worker:two"
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "unauthorized" } } }
+status = 403
+
+[[step]]
+as = "worker:two"
+path = "/api/v1/nodes/one/permissions"
+body = { modes = { codex = "full_access" } }
+status = 403
+
+[[step]]
+method = "GET"
+path = "/api/v1/execution/defaults"
+expect = [
+  { pointer = "/defaults/codex/permission_mode", equals = "full_access" },
+  { pointer = "/defaults/codex/model", exists = false },
+  { pointer = "/defaults/codex/reasoning_effort", exists = false },
+  { pointer = "/defaults/claude/permission_mode", equals = "bypass_permissions" },
+  { pointer = "/defaults/claude/model", exists = false },
+  { pointer = "/defaults/claude/reasoning_effort", exists = false },
+]
+
+[[step]]
+as = "brain:brain"
+method = "GET"
+path = "/api/v1/nodes"
+expect = [{ pointer = "/nodes/*/id", equals = ["one"] }]

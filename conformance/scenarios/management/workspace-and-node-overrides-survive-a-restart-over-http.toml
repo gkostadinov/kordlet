@@ -1,0 +1,86 @@
+name = "workspace-and-node-overrides-survive-a-restart-over-http"
+area = "management"
+description = """
+The owner's workspace defaults and a node's overrides are saved durably: they replay under their keys, are still
+the node's effective profile after a restart, change no project grant, and an override under a used key with another
+mode is a 409."""
+guarantees = [15]
+covers = ["tests/test_execution_settings_api.py::test_workspace_and_per_node_overrides_survive_controller_restart_over_http"]
+
+[fixture.projects.demo]
+planner_harness = "codex"
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+planner_harness = "codex"
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+execution_settings = { codex_home = "${workdir}/empty-codex-home" }
+worker_projects = { one = ["demo"], two = ["other"] }
+
+[[fixture.workers]]
+id = "one"
+projects = ["demo"]
+harnesses = ["codex"]
+
+[[fixture.workers]]
+id = "two"
+projects = ["other"]
+harnesses = ["codex"]
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:create", "runs:read", "runs:message", "nodes:manage", "usage:read", "cards:merge", "runs:deploy"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { permission_mode = "workspace_write", model = "global-owner-model", reasoning_effort = "high" } }, idempotency_key = "global" }
+expect = [{ pointer = "/defaults/codex/model", equals = "global-owner-model" }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { permission_mode = "workspace_write", model = "global-owner-model", reasoning_effort = "high" } }, idempotency_key = "global" }
+expect = [{ pointer = "/defaults/codex/model", equals = "global-owner-model" }]
+
+[[step]]
+method = "POST"
+path = "/api/v1/nodes/one/permissions"
+raw_body = '{"modes": {"codex": "read_only"}, "profiles": {"codex": {"model": null, "reasoning_effort": "medium"}}, "idempotency_key": "override"}'
+headers = { Content-Type = "application/json" }
+expect = [{ pointer = "/node/effective_profiles/codex/permission_mode", equals = "read_only" }]
+
+[[step]]
+method = "POST"
+path = "/api/v1/nodes/one/permissions"
+raw_body = '{"modes": {"codex": "read_only"}, "profiles": {"codex": {"model": null, "reasoning_effort": "medium"}}, "idempotency_key": "override"}'
+headers = { Content-Type = "application/json" }
+expect = [{ pointer = "/node/effective_profiles/codex/reasoning_effort", equals = "medium" }]
+
+[[step]]
+restart_controller = true
+
+[[step]]
+method = "GET"
+path = "/api/v1/execution/defaults"
+expect = [{ pointer = "/defaults/codex", equals = { permission_mode = "workspace_write", model = "global-owner-model", reasoning_effort = "high" } }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/nodes"
+expect = [
+  { pointer = "/nodes/[id=one]/0/execution_profiles/codex/permission_mode", equals = "read_only" },
+  { pointer = "/nodes/[id=one]/0/execution_profiles/codex/model", exists = false },
+  { pointer = "/nodes/[id=one]/0/execution_profiles/codex/reasoning_effort", equals = "medium" },
+  { pointer = "/nodes/[id=one]/0/effective_profiles/codex", equals = { permission_mode = "read_only", reasoning_effort = "medium" } },
+  { pointer = "/nodes/[id=one]/0/projects", equals = ["demo"] },
+  { pointer = "/nodes/[id=two]/0/projects", equals = ["other"] },
+]
+
+[[step]]
+method = "POST"
+path = "/api/v1/nodes/one/permissions"
+raw_body = '{"modes": {"codex": "full_access"}, "profiles": {"codex": {"model": null, "reasoning_effort": "medium"}}, "idempotency_key": "override"}'
+headers = { Content-Type = "application/json" }
+status = 409

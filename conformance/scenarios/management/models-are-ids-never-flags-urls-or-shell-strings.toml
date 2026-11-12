@@ -1,0 +1,151 @@
+name = "models-are-ids-never-flags-urls-or-shell-strings"
+area = "management"
+description = """
+A model is a plain identifier of up to 160 characters, possibly with slashes, dots, dashes and colons. A flag, a
+word with spaces, shell syntax, a URL with credentials, a path that climbs out and anything that is not text are
+refused; an effort that is not text is refused too, and a refused value changes nothing."""
+guarantees = [15]
+covers = ["tests/test_execution_settings.py::test_validation_allows_model_ids_but_never_flags_urls_or_shell_strings"]
+
+[fixture.projects.demo]
+planner_harness = "codex"
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+planner_harness = "codex"
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+execution_settings = { codex_home = "${workdir}/empty-codex-home" }
+worker_projects = { one = ["demo"], two = ["other"] }
+
+[[fixture.workers]]
+id = "one"
+projects = ["demo"]
+harnesses = ["codex"]
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:create", "runs:read", "runs:message", "nodes:manage", "usage:read", "cards:merge", "runs:deploy"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "gpt-6.1-sol" } } }
+expect = [{ pointer = "/defaults/codex/model", equals = "gpt-6.1-sol" }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "claude-opus-4-6" } } }
+expect = [{ pointer = "/defaults/codex/model", equals = "claude-opus-4-6" }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "owner/model" } } }
+expect = [{ pointer = "/defaults/codex/model", equals = "owner/model" }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "us.anthropic.claude-v1:0" } } }
+expect = [{ pointer = "/defaults/codex/model", equals = "us.anthropic.claude-v1:0" }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "--model=other" } } }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "a b" } } }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "a;run" } } }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "$(command)" } } }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "`command`" } } }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "https://user:password@example.invalid/model" } } }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "owner/../secret" } } }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" } } }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = {} } } }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = 5 } } }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = true } } }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+method = "POST"
+path = "/api/v1/execution/defaults"
+raw_body = '{"defaults": {"claude": {"model": null, "reasoning_effort": "max"}}}'
+headers = { Content-Type = "application/json" }
+expect = [{ pointer = "/defaults/claude/reasoning_effort", equals = "max" }]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { reasoning_effort = false } } }
+status = 400
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { reasoning_effort = 5 } } }
+status = 400
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { reasoning_effort = "high;command" } } }
+status = 400
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { reasoning_effort = ["high"] } } }
+status = 400
+
+[[step]]
+method = "GET"
+path = "/api/v1/execution/defaults"
+expect = [
+  { pointer = "/defaults/codex/model", equals = "us.anthropic.claude-v1:0" },
+  { pointer = "/defaults/claude/reasoning_effort", equals = "max" },
+]

@@ -1,0 +1,139 @@
+name = "several-stopped-steps-are-listed-and-retried-together"
+area = "management"
+description = """
+When several parallel steps stop for the same reason, one card entry counts them, names each step and its machine,
+says how many finished and are kept, offers one retry for all of them, and that retry resumes exactly the stopped steps
+while the finished one stays finished."""
+guarantees = [6, 15]
+covers = ["tests/test_attention.py::test_several_stopped_steps_are_listed_and_retried_together"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["true"]]
+max_repairs = 0
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+allowed_harnesses = ["codex"]
+test_commands = [["true"]]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "w"
+projects = ["demo", "other"]
+machine = "win"
+
+[[fixture.workers]]
+id = "x"
+projects = ["demo"]
+harnesses = ["claude"]
+machine = "mac"
+
+[[fixture.workers]]
+id = "y"
+projects = ["demo"]
+harnesses = ["claude"]
+machine = "linux"
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Add exports", autopilot = true, start_immediately = true }
+save = { card = "/id", run = "/run_id" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Plan ready", "tasks": [{"id": "one", "title": "one", "prompt": "Implement one", "harness": "claude", "depends_on": []}, {"id": "two", "title": "two", "prompt": "Implement two", "harness": "claude", "depends_on": []}, {"id": "three", "title": "three", "prompt": "Implement three", "harness": "claude", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { first = "/job/id", first_token = "/job/lease_token" }
+
+[[step]]
+as = "worker:x"
+path = "/api/v1/workers/x/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { second = "/job/id", second_token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${first}", lease_token = "${first_token}", result = { ok = true, summary = "Implemented", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { third = "/job/id", third_token = "/job/lease_token" }
+
+[[step]]
+as = "worker:x"
+path = "/api/v1/workers/x/complete"
+body = { job_id = "${second}", lease_token = "${second_token}", result = { ok = false, summary = "Agent failed (provider): You've hit your session limit \u00b7 resets 4:50am", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, failure = { category = "quota", message = "You've hit your session limit \u00b7 resets 4:50am" } } } }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${third}", lease_token = "${third_token}", result = { ok = false, summary = "Agent failed (provider): You've hit your session limit \u00b7 resets 4:50am", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, failure = { category = "quota", message = "You've hit your session limit \u00b7 resets 4:50am" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/attention/title", equals = "Claude hit its usage limit" },
+  { pointer = "/attention/explanation", starts_with = "2 of 3 implementation steps stopped. 1 finished and is kept." },
+  { pointer = "/attention/causes", len = 2 },
+  { pointer = "/attention/causes/*/step", contains = "two" },
+  { pointer = "/attention/causes/*/step", contains = "three" },
+  { pointer = "/attention/causes/[step=two]/0/machine", equals = "mac" },
+  { pointer = "/attention/causes/[step=three]/0/machine", equals = "win" },
+  { pointer = "/attention/actions/[id=retry]/0/label", equals = "Retry 2 stopped steps" },
+  { pointer = "/attention/actions/[id=retry]/0/primary", equals = true },
+  { pointer = "/attention/actions/[id=retry]/0/body", equals = { job_id = "${third}" } },
+  { pointer = "/attention/progress", equals = { total = 3, stopped = 2, finished = 1, running = 0, waiting = 0 } },
+]
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${third}", idempotency_key = "retry-both" }
+expect = [
+  { pointer = "/resumed_jobs", len = 2 },
+  { pointer = "/resumed_jobs", contains = "${second}" },
+  { pointer = "/resumed_jobs", contains = "${third}" },
+]
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+
+[[step]]
+as = "worker:x"
+path = "/api/v1/workers/x/claim"
+body = {}
+
+[[step]]
+as = "worker:y"
+path = "/api/v1/workers/y/claim"
+body = {}
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/jobs/[stage=implement]/*/status", equals = ["succeeded", "running", "running"] }]

@@ -1,0 +1,89 @@
+name = "explicit-retry-is-owner-only-and-idempotent"
+area = "management"
+description = """
+After a stage failed, only the owner can ask for it to be retried: a brain and a worker are refused with a 403.
+The owner's retry names the next attempt and resumes the failed job, and asking again with the same key returns the same
+answer without a third attempt."""
+guarantees = [1, 8]
+covers = ["tests/test_management.py::test_explicit_retry_requires_admin_and_is_idempotent_over_http"]
+
+[fixture.projects.alpha]
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "static"
+projects = ["alpha"]
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:create", "runs:read", "runs:message", "nodes:manage", "usage:read"]
+projects = ["alpha"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "alpha", idea = "Recover a stage", idempotency_key = "retry-fixture" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Startup failed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/status", equals = "failed" }]
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${job}", idempotency_key = "http-retry" }
+status = 403
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${job}", idempotency_key = "http-retry" }
+status = 403
+
+[[step]]
+as = "none"
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${job}", idempotency_key = "http-retry" }
+status = 403
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${job}", idempotency_key = "http-retry" }
+expect = [
+  { pointer = "/ok", equals = true },
+  { pointer = "/run_id", equals = "${run}" },
+  { pointer = "/next_attempt", equals = 2 },
+  { pointer = "/status", equals = "running" },
+  { pointer = "/resumed_jobs", equals = ["${job}"] },
+]
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${job}", idempotency_key = "http-retry" }
+expect = [
+  { pointer = "/next_attempt", equals = 2 },
+  { pointer = "/resumed_jobs", equals = ["${job}"] },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [
+  { pointer = "/jobs", len = 1 },
+  { pointer = "/jobs/0/status", equals = "queued" },
+]

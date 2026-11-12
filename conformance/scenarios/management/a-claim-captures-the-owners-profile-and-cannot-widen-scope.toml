@@ -1,0 +1,111 @@
+name = "a-claim-captures-the-owners-profile-and-cannot-widen-scope"
+area = "management"
+description = """
+When a worker claims a step, the owner's profile for that node is captured into the job: a node override wins,
+local settings the owner left null stay local, and a node with no right to the project is offered nothing. Changing the
+owner's settings afterwards never alters a job already claimed; the next job takes the new settings."""
+guarantees = [8, 15]
+covers = ["tests/test_execution_settings_api.py::test_claim_captures_owner_profile_keeps_local_defaults_and_cannot_widen_scope"]
+
+[fixture.projects.demo]
+planner_harness = "codex"
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+planner_harness = "codex"
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+execution_settings = { codex_home = "${workdir}/empty-codex-home" }
+worker_projects = { one = ["demo"], two = ["other"] }
+
+[[fixture.workers]]
+id = "one"
+projects = ["demo"]
+harnesses = ["codex"]
+
+[[fixture.workers]]
+id = "two"
+projects = ["other"]
+harnesses = ["codex"]
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:create", "runs:read", "runs:message", "nodes:manage", "usage:read", "cards:merge", "runs:deploy"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { permission_mode = "workspace_write", model = "global-v1", reasoning_effort = "high" } } }
+
+[[step]]
+method = "POST"
+path = "/api/v1/nodes/one/permissions"
+raw_body = '{"modes": {"codex": "read_only"}, "profiles": {"codex": {"model": null, "reasoning_effort": null}}}'
+headers = { Content-Type = "application/json" }
+
+[[step]]
+path = "/api/v1/nodes/two/permissions"
+body = { modes = { codex = "full_access" } }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Test claim profile only", idempotency_key = "first" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:two"
+path = "/api/v1/workers/two/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+as = "worker:one"
+path = "/api/v1/workers/one/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "plan" },
+  { pointer = "/job/harness_profile", equals = { permission_mode = "read_only" } },
+]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "global-v2" } } }
+
+[[step]]
+method = "POST"
+path = "/api/v1/nodes/one/permissions"
+raw_body = '{"modes": {"codex": null}, "profiles": {"codex": null}}'
+headers = { Content-Type = "application/json" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/jobs/0/harness_profile", equals = { permission_mode = "read_only" } }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/nodes"
+expect = [
+  { pointer = "/nodes/[id=one]/0/projects", equals = ["demo"] },
+  { pointer = "/nodes/[id=two]/0/projects", equals = ["other"] },
+]
+
+[[step]]
+path = "/api/v1/runs/${run}/cancel"
+body = {}
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Test claim profile only", idempotency_key = "second" }
+
+[[step]]
+as = "worker:one"
+path = "/api/v1/workers/one/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "plan" },
+  { pointer = "/job/harness_profile", equals = { permission_mode = "workspace_write", model = "global-v2", reasoning_effort = "high" } },
+]
+save = { job = "/job/id", token = "/job/lease_token" }

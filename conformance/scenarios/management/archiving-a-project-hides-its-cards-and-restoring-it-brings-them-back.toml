@@ -1,0 +1,95 @@
+name = "archiving-a-project-hides-its-cards-and-restoring-it-brings-them-back"
+area = "management"
+description = """
+A project with a running step cannot be archived. An idle project can: it leaves the project list, shows among the
+archived projects, and its cards leave the board and accept no new card until it is restored."""
+guarantees = [6, 15]
+covers = ["tests/test_attention.py::test_projects_archive_hides_everything_and_restores"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["true"]]
+max_repairs = 0
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+allowed_harnesses = ["codex"]
+test_commands = [["true"]]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "w"
+projects = ["demo", "other"]
+machine = "win"
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Add CSV export", autopilot = true, start_immediately = true }
+save = { card = "/id", run = "/run_id" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Plan ready", "tasks": [{"id": "a", "title": "CSV", "prompt": "Implement", "harness": "codex", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+path = "/api/v1/projects/demo/delete"
+body = {}
+status = 409
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "other", description = "Idle task", autopilot = false, start_immediately = false }
+
+[[step]]
+path = "/api/v1/projects/other/delete"
+body = {}
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects"
+expect = [{ pointer = "/projects/*/id", equals = ["demo"] }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/projects?archived=1"
+expect = [{ pointer = "/projects/*/id", equals = ["other"] }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/cards/*/project", not_contains = "other" }]
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "other", description = "New" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/projects/other/restore"
+body = {}
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/cards/*/project", contains = "other" }]

@@ -1,0 +1,70 @@
+name = "a-node-override-inherits-when-absent-and-uses-local-defaults-when-null"
+area = "management"
+description = """
+For a node, an absent field inherits the workspace default and an explicit null means the node's own local
+default. Replacing a node's profile clears whatever the new one omits back to inheritance, and clearing the override
+returns the node to the workspace defaults. A replay under the same key returns the same record."""
+guarantees = [15]
+covers = ["tests/test_execution_settings.py::test_node_null_means_local_default_and_absent_means_workspace_inheritance"]
+
+[fixture.projects.demo]
+planner_harness = "codex"
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+planner_harness = "codex"
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+execution_settings = { codex_home = "${workdir}/empty-codex-home" }
+worker_projects = { one = ["demo"], two = ["other"] }
+
+[[fixture.workers]]
+id = "one"
+projects = ["demo"]
+harnesses = ["codex"]
+
+[[fixture.brains]]
+name = "brain"
+scopes = ["runs:create", "runs:read", "runs:message", "nodes:manage", "usage:read", "cards:merge", "runs:deploy"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { codex = { model = "global-model", reasoning_effort = "high" } } }
+
+[[step]]
+method = "POST"
+path = "/api/v1/nodes/one/permissions"
+raw_body = '{"modes": {"codex": "read_only"}, "profiles": {"codex": {"model": null, "reasoning_effort": "low"}}, "idempotency_key": "node-profile"}'
+headers = { Content-Type = "application/json" }
+expect = [
+  { pointer = "/node/execution_profiles/codex/permission_mode", equals = "read_only" },
+  { pointer = "/node/execution_profiles/codex/model", exists = false },
+  { pointer = "/node/execution_profiles/codex/reasoning_effort", equals = "low" },
+  { pointer = "/node/effective_profiles/codex", equals = { permission_mode = "read_only", reasoning_effort = "low" } },
+]
+
+[[step]]
+method = "POST"
+path = "/api/v1/nodes/one/permissions"
+raw_body = '{"modes": {"codex": "read_only"}, "profiles": {"codex": {"model": null, "reasoning_effort": "low"}}, "idempotency_key": "node-profile"}'
+headers = { Content-Type = "application/json" }
+expect = [{ pointer = "/node/effective_profiles/codex/reasoning_effort", equals = "low" }]
+
+[[step]]
+method = "POST"
+path = "/api/v1/nodes/one/permissions"
+raw_body = '{"profiles": {"codex": {"reasoning_effort": null}}}'
+headers = { Content-Type = "application/json" }
+expect = [{ pointer = "/node/effective_profiles/codex", equals = { permission_mode = "read_only", model = "global-model" } }]
+
+[[step]]
+method = "POST"
+path = "/api/v1/nodes/one/permissions"
+raw_body = '{"modes": {"codex": null}, "profiles": {"codex": null}}'
+headers = { Content-Type = "application/json" }
+expect = [
+  { pointer = "/node/execution_profiles", equals = {} },
+  { pointer = "/node/effective_profiles/codex", equals = { permission_mode = "full_access", model = "global-model", reasoning_effort = "high" } },
+]

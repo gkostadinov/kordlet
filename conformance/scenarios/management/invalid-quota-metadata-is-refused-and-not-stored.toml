@@ -1,0 +1,100 @@
+name = "invalid-quota-metadata-is-refused-and-not-stored"
+area = "management"
+description = """
+A quota window must carry a real percentage and bounded numbers: a boolean, a negative or out-of-range percentage, a
+reset time that is not a number and a window length that is text or negative are all refused with a 400, and nothing of
+the refused report reaches the usage view."""
+guarantees = [15]
+covers = ["tests/test_management.py::test_invalid_quota_metadata_is_not_persisted"]
+
+[fixture.projects.alpha]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "static"
+projects = ["alpha"]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "codex", availability = "available", limits = [{ name = "week", used_percent = true, reset_at = 1800000000, window_minutes = 10080 }] }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "codex", availability = "available", limits = [{ name = "week", used_percent = -1, reset_at = 1800000000, window_minutes = 10080 }] }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "codex", availability = "available", limits = [{ name = "week", used_percent = 101, reset_at = 1800000000, window_minutes = 10080 }] }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "codex", availability = "available", limits = [{ name = "week", used_percent = "half", reset_at = 1800000000, window_minutes = 10080 }] }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "codex", availability = "available", limits = [{ name = "week", used_percent = 25, reset_at = { private = "raw" }, window_minutes = 10080 }] }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "codex", availability = "available", limits = [{ name = "week", used_percent = 25, reset_at = true, window_minutes = 10080 }] }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "codex", availability = "available", limits = [{ name = "week", used_percent = 25, reset_at = 1800000000, window_minutes = "unbounded text" }] }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "codex", availability = "available", limits = [{ name = "week", used_percent = 25, reset_at = 1800000000, window_minutes = -10 }] }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "codex", availability = "available", limits = [{ name = "week", used_percent = 25, reset_at = 1800000000, window_minutes = 0 }] }] }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/usage"
+expect = [
+  { pointer = "/accounts/*/availability", equals = ["unavailable", "unavailable"] },
+  { pointer = "/accounts/0/limits", equals = [] },
+  { pointer = "/accounts/1/limits", equals = [] },
+]
+
+[[step]]
+as = "worker:static"
+path = "/api/v1/workers/static/heartbeat"
+body = { accounts = [{ provider = "codex", availability = "available", limits = [{ name = "week", used_percent = 25, reset_at = 1800000000, window_minutes = 10080 }] }] }
+
+[[step]]
+method = "GET"
+path = "/api/v1/usage"
+expect = [
+  { pointer = "/accounts/[provider=codex]/0/limits/0/used_percent", equals = 25 },
+  { pointer = "/accounts/[provider=codex]/0/availability", equals = "available" },
+]

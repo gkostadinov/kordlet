@@ -1,0 +1,106 @@
+name = "one-stopped-step-beside-running-ones-says-what-happens-next"
+area = "management"
+description = """
+When one of several parallel steps is cut off while its siblings still run, the card names the agent and the machine,
+gives the real cause and not the agent's last words, counts the steps that run and those still waiting, makes retrying
+that step the primary action, and a sibling that kept running still counts when it finishes."""
+guarantees = [6, 15]
+covers = ["tests/test_attention.py::test_one_stopped_step_beside_running_ones_says_what_happens_next"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["true"]]
+max_repairs = 0
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+allowed_harnesses = ["codex"]
+test_commands = [["true"]]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "w"
+projects = ["demo", "other"]
+machine = "win"
+
+[[fixture.workers]]
+id = "x"
+projects = ["demo"]
+harnesses = ["claude"]
+machine = "mac"
+
+[[fixture.workers]]
+id = "y"
+projects = ["demo"]
+harnesses = ["claude"]
+machine = "linux"
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Add exports", autopilot = true, start_immediately = true }
+save = { card = "/id", run = "/run_id" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Plan ready", "tasks": [{"id": "clip", "title": "clip", "prompt": "Implement clip", "harness": "claude", "depends_on": []}, {"id": "wire", "title": "wire", "prompt": "Implement wire", "harness": "claude", "depends_on": []}, {"id": "engine", "title": "engine", "prompt": "Implement engine", "harness": "claude", "depends_on": []}, {"id": "docs", "title": "docs", "prompt": "Implement docs", "harness": "claude", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { clip = "/job/id", clip_token = "/job/lease_token" }
+
+[[step]]
+as = "worker:x"
+path = "/api/v1/workers/x/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { wire = "/job/id", wire_token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${clip}", lease_token = "${clip_token}", result = { ok = false, summary = "I'll inspect the current tests, then send the parent exact test cases.", error = "output_limit", data = { duration_s = 72.8, git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/attention/title", equals = "Claude was cut off on win" },
+  { pointer = "/attention/explanation", starts_with = "\u201cclip\u201d stopped. The worker on win stopped Claude after 73 s" },
+  { pointer = "/attention/explanation", not_contains = "send the parent" },
+  { pointer = "/attention/explanation", contains = "1 other step is still running" },
+  { pointer = "/attention/explanation", contains = "2 steps haven't started yet and start when you retry" },
+  { pointer = "/attention/progress", equals = { total = 4, stopped = 1, finished = 0, running = 1, waiting = 2 } },
+  { pointer = "/attention/actions/[id=retry]/0/label", equals = "Retry this step" },
+  { pointer = "/attention/actions/[id=retry]/0/primary", equals = true },
+  { pointer = "/attention/actions/[id=restart]/0/primary", exists = false },
+  { pointer = "/attention/detail", contains = "clip: output_limit (win, claude, attempt 1)" },
+]
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${clip}", idempotency_key = "retry-clip" }
+
+[[step]]
+as = "worker:x"
+path = "/api/v1/workers/x/complete"
+body = { job_id = "${wire}", lease_token = "${wire_token}", result = { ok = true, summary = "Implemented", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${run}"
+expect = [{ pointer = "/jobs/[id=${wire}]/0/status", equals = "succeeded" }]

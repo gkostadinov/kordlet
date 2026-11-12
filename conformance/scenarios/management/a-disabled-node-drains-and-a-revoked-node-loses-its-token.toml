@@ -1,0 +1,74 @@
+name = "a-disabled-node-drains-and-a-revoked-node-loses-its-token"
+area = "management"
+description = """
+Disabling a node lets its running job finish but gives it no new one; revoking it is refused while a job runs and
+allowed afterwards, and from then on every call the node's credential makes is refused."""
+guarantees = [1, 8]
+covers = ["tests/test_management.py::test_disabled_node_drains_but_revocation_invalidates_its_existing_token"]
+
+[fixture.projects.alpha]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "dynamic"
+projects = ["alpha"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "alpha", idea = "Test drain", idempotency_key = "drain" }
+
+[[step]]
+as = "worker:dynamic"
+path = "/api/v1/workers/dynamic/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+path = "/api/v1/nodes/dynamic"
+body = { enabled = false }
+expect = [{ pointer = "/enabled", equals = false }]
+
+[[step]]
+as = "worker:dynamic"
+path = "/api/v1/workers/dynamic/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+method = "DELETE"
+path = "/api/v1/nodes/dynamic"
+status = 409
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+as = "worker:dynamic"
+path = "/api/v1/workers/dynamic/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Stopped for test", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "DELETE"
+path = "/api/v1/nodes/dynamic"
+expect = [{ pointer = "/revoked", equals = true }]
+
+[[step]]
+as = "worker:dynamic"
+path = "/api/v1/workers/dynamic/heartbeat"
+body = {}
+status = 403
+
+[[step]]
+as = "worker:dynamic"
+path = "/api/v1/workers/dynamic/claim"
+body = {}
+status = 403
+
+[[step]]
+path = "/api/v1/nodes/dynamic"
+body = { enabled = true }
+status = 400
+
+[[step]]
+method = "GET"
+path = "/api/v1/nodes"
+expect = [{ pointer = "/nodes/[id=dynamic]/0/status", equals = "revoked" }]

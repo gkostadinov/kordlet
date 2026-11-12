@@ -1,0 +1,154 @@
+# Every test of test_management.py, test_execution_settings.py, test_execution_settings_api.py and test_attention.py.
+# The attention tests pin the plain-language explanation and the actions a card offers for each stop, which are product
+# copy the Rust controller has to reproduce. Execution profiles that arrive at a worker as command-line arguments belong
+# to the adapters.
+
+area = "management"
+
+[[test]]
+test = "tests/test_management.py::test_explicit_retry_requires_admin_and_is_idempotent_over_http"
+scenarios = ["explicit-retry-is-owner-only-and-idempotent"]
+
+[[test]]
+test = "tests/test_management.py::test_genuine_account_source_survives_partial_completion_and_unavailable_poll"
+scenarios = ["account-observations-keep-their-genuine-source"]
+
+[[test]]
+test = "tests/test_management.py::test_dynamic_node_enrollment_returns_private_path_and_respects_projects"
+dropped = "the enrolled node's token is written to a private file that a scenario cannot read, so the node cannot be played; run as a Rust test of node enrollment in P1-17. The brain's own enrollment is covered by the `brain` area"
+
+[[test]]
+test = "tests/test_management.py::test_project_scoped_brain_cannot_toggle_an_unrelated_or_shared_node"
+scenarios = ["a-project-scoped-brain-cannot-touch-nodes-outside-its-projects"]
+
+[[test]]
+test = "tests/test_management.py::test_project_scoped_brain_cannot_revoke_unrelated_node"
+scenarios = ["a-project-scoped-brain-cannot-touch-nodes-outside-its-projects"]
+
+[[test]]
+test = "tests/test_management.py::test_project_scoped_node_discovery_does_not_reveal_unrelated_projects"
+scenarios = ["a-project-scoped-brain-cannot-touch-nodes-outside-its-projects"]
+
+[[test]]
+test = "tests/test_management.py::test_brain_run_scope_and_operator_control_are_enforced"
+scenarios = ["a-brain-cannot-submit-read-or-control-outside-its-projects"]
+
+[[test]]
+test = "tests/test_management.py::test_disabled_node_drains_but_revocation_invalidates_its_existing_token"
+scenarios = ["a-disabled-node-drains-and-a-revoked-node-loses-its-token"]
+
+[[test]]
+test = "tests/test_management.py::test_invalid_quota_metadata_is_not_persisted"
+scenarios = ["invalid-quota-metadata-is-refused-and-not-stored"]
+
+[[test]]
+test = "tests/test_management.py::test_backup_preserves_dynamic_credentials_and_endpoint_specific_keys"
+dropped = "an offline command of the command line, not an HTTP route; ported with the Rust backup in P1-23. The server's portable archive is covered by the `portability` area"
+
+[[test]]
+test = "tests/test_execution_settings.py::test_fresh_defaults_options_and_unavailable_catalog_are_truthful"
+scenarios = ["fresh-execution-defaults-name-their-options-and-an-unavailable-catalog"]
+
+[[test]]
+test = "tests/test_execution_settings.py::test_workspace_patch_is_durable_idempotent_and_keeps_unedited_provider"
+scenarios = ["workspace-defaults-are-durable-idempotent-and-keep-the-unedited-provider"]
+
+[[test]]
+test = "tests/test_execution_settings.py::test_node_null_means_local_default_and_absent_means_workspace_inheritance"
+scenarios = ["a-node-override-inherits-when-absent-and-uses-local-defaults-when-null"]
+
+[[test]]
+test = "tests/test_execution_settings.py::test_node_scope_credentials_disabled_state_and_active_job_are_preserved"
+scenarios = ["a-node-override-changes-no-credential-grant-or-running-job"]
+
+[[test]]
+test = "tests/test_execution_settings.py::test_unknown_revoked_nodes_and_unsupported_profile_fields_are_rejected"
+scenarios = ["unknown-or-revoked-nodes-and-unsupported-profile-fields-are-refused"]
+
+[[test]]
+test = "tests/test_execution_settings.py::test_validation_allows_model_ids_but_never_flags_urls_or_shell_strings"
+scenarios = ["models-are-ids-never-flags-urls-or-shell-strings"]
+
+[[test]]
+test = "tests/test_execution_settings.py::test_local_catalog_whitelists_cached_metadata_and_never_identity_or_instructions"
+scenarios = ["the-local-model-catalog-lists-only-whitelisted-cache-fields"]
+
+[[test]]
+test = "tests/test_execution_settings.py::test_local_catalog_missing_invalid_oversize_and_relative_home_are_unavailable"
+scenarios = ["a-damaged-model-cache-leaves-the-catalog-unavailable", "a-relative-codex-home-leaves-the-catalog-unavailable"]
+
+[[test]]
+test = "tests/test_execution_settings.py::test_model_and_effort_use_trusted_argv_without_permission_conflicts"
+dropped = "a unit test of the command line the v1 adapters build for a provider, not of the controller; it belongs to the `adapters` area"
+
+[[test]]
+test = "tests/test_execution_settings.py::test_evidence_uses_model_effort_but_keeps_no_tools_and_ephemeral"
+dropped = "a unit test of the command line the v1 adapters build for a provider, not of the controller; it belongs to the `adapters` area"
+
+[[test]]
+test = "tests/test_execution_settings.py::test_legacy_override_arguments_cannot_stack_over_owner_model_or_effort"
+dropped = "a unit test of the command line the v1 adapters build for a provider, not of the controller; it belongs to the `adapters` area"
+
+[[test]]
+test = "tests/test_execution_settings.py::test_metadata_distinguishes_requested_alias_and_returned_model"
+dropped = "a unit test of the command line the v1 adapters build for a provider, not of the controller; it belongs to the `adapters` area"
+
+[[test]]
+test = "tests/test_execution_settings_api.py::test_execution_api_is_owner_only_even_for_broadly_scoped_brain"
+scenarios = ["the-execution-api-is-owner-only-even-for-a-broadly-scoped-brain"]
+
+[[test]]
+test = "tests/test_execution_settings_api.py::test_workspace_and_per_node_overrides_survive_controller_restart_over_http"
+scenarios = ["workspace-and-node-overrides-survive-a-restart-over-http"]
+
+[[test]]
+test = "tests/test_execution_settings_api.py::test_claim_captures_owner_profile_keeps_local_defaults_and_cannot_widen_scope"
+scenarios = ["a-claim-captures-the-owners-profile-and-cannot-widen-scope"]
+
+[[test]]
+test = "tests/test_execution_settings_api.py::test_rejected_input_and_revoked_node_do_not_mutate_profiles_or_grants"
+scenarios = ["a-revoked-node-keeps-its-profile-and-grants-and-claims-nothing"]
+
+[[test]]
+test = "tests/test_execution_settings_api.py::test_effort_override_args_cannot_outrank_a_captured_owner_profile"
+dropped = "a unit test of the command line the v1 adapters build for a provider, not of the controller; it belongs to the `adapters` area"
+
+[[test]]
+test = "tests/test_attention.py::test_hub_lock_failure_is_explained_with_a_retry"
+scenarios = ["a-hub-lock-failure-is-explained-with-a-retry"]
+
+[[test]]
+test = "tests/test_attention.py::test_usage_limit_names_the_agent_and_reset_time"
+scenarios = ["a-usage-limit-names-the-agent-and-the-reset-time"]
+
+[[test]]
+test = "tests/test_attention.py::test_full_disk_during_review_is_not_reported_as_review_findings"
+scenarios = ["a-full-disk-during-review-is-not-reported-as-review-findings"]
+
+[[test]]
+test = "tests/test_attention.py::test_an_unreadable_review_verdict_is_not_reported_as_findings"
+scenarios = ["an-unreadable-review-verdict-is-not-reported-as-findings"]
+
+[[test]]
+test = "tests/test_attention.py::test_several_stopped_steps_are_listed_and_retried_together"
+scenarios = ["several-stopped-steps-are-listed-and-retried-together"]
+
+[[test]]
+test = "tests/test_attention.py::test_one_stopped_step_beside_running_ones_says_what_happens_next"
+scenarios = ["one-stopped-step-beside-running-ones-says-what-happens-next"]
+
+[[test]]
+test = "tests/test_attention.py::test_review_rejection_offers_a_repair_round_with_instructions"
+scenarios = ["a-review-rejection-offers-a-repair-round-with-instructions"]
+
+[[test]]
+test = "tests/test_attention.py::test_brainstorm_states_point_at_the_next_step"
+scenarios = ["brainstorm-states-point-at-the-next-step"]
+
+[[test]]
+test = "tests/test_attention.py::test_plan_ready_offers_commit_and_brainstorms_delete_and_restore"
+scenarios = ["a-ready-plan-offers-the-commit-and-brainstorms-can-be-deleted-and-restored"]
+
+[[test]]
+test = "tests/test_attention.py::test_projects_archive_hides_everything_and_restores"
+scenarios = ["archiving-a-project-hides-its-cards-and-restoring-it-brings-them-back"]

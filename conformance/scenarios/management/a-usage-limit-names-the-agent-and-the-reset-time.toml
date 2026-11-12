@@ -1,0 +1,67 @@
+name = "a-usage-limit-names-the-agent-and-the-reset-time"
+area = "management"
+description = """
+A provider's usage limit is reported as exactly that: the card names the agent, repeats when the limit resets,
+says nothing is wrong with the code, and makes retrying the primary action over starting again."""
+guarantees = [6, 15]
+covers = ["tests/test_attention.py::test_usage_limit_names_the_agent_and_reset_time"]
+
+[fixture.projects.demo]
+parallel_steps = true
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+completion_action = "verify"
+test_commands = [["true"]]
+max_repairs = 0
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[fixture.projects.other]
+allowed_harnesses = ["codex"]
+test_commands = [["true"]]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "w"
+projects = ["demo", "other"]
+machine = "win"
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Add CSV export", autopilot = true, start_immediately = true }
+save = { card = "/id", run = "/run_id" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Plan ready", "tasks": [{"id": "a", "title": "CSV", "prompt": "Implement", "harness": "codex", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:w"
+path = "/api/v1/workers/w/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Agent failed (provider): You've hit your session limit \u00b7 resets 4:50am (Europe/Sofia)", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, failure = { category = "provider", message = "You've hit your session limit \u00b7 resets 4:50am (Europe/Sofia)" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/attention/title", equals = "Codex hit its usage limit" },
+  { pointer = "/attention/explanation", contains = "resets 4:50am (Europe/Sofia)" },
+  { pointer = "/attention/explanation", contains = "Nothing is wrong with the code" },
+  { pointer = "/attention/actions/[id=retry]/0/primary", equals = true },
+  { pointer = "/attention/actions/[id=restart]/0/primary", exists = false },
+]
