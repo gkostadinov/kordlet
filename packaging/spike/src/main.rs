@@ -13,14 +13,20 @@
 //! The first line describes the build (`check: "target"`); the last line (`check: "summary"`) says whether every check
 //! passed. The exit code is 0 when they all passed, 1 otherwise.
 //!
+//! The lines go to stdout and, with `--receipt <file>` (or the environment variable `KORDLET_SPIKE_RECEIPT`), also to
+//! that file, so a run whose stdout is lost (a headless console on Windows, a service, a container) still leaves its
+//! receipt behind to copy back.
+//!
 //! ```text
-//! kordlet-spike                  run every check
+//! kordlet-spike [--receipt <f>]  run every check
 //! kordlet-spike tree-child <f>   internal: start a grandchild, write its process id to <f>, wait
 //! kordlet-spike tree-grandchild  internal: wait until killed
 //! ```
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -36,12 +42,49 @@ fn main() -> ExitCode {
             std::thread::sleep(HELPER_LIFETIME);
             ExitCode::SUCCESS
         }
-        None => run_all(),
-        Some(other) => {
-            eprintln!("kordlet-spike: unknown argument `{other}`");
-            ExitCode::from(2)
+        _ => match parse_receipt(&args) {
+            Ok(receipt) => {
+                if let Some(path) = receipt {
+                    match std::fs::File::create(&path) {
+                        Ok(file) => {
+                            let _ = RECEIPT.set(Mutex::new(file));
+                        }
+                        Err(err) => {
+                            eprintln!("kordlet-spike: cannot create the receipt {}: {err}", path.display());
+                            return ExitCode::from(2);
+                        }
+                    }
+                }
+                run_all()
+            }
+            Err(err) => {
+                eprintln!("kordlet-spike: {err}");
+                ExitCode::from(2)
+            }
+        },
+    }
+}
+
+/// The receipt file, when one was asked for.
+static RECEIPT: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+
+/// The receipt path from `--receipt <file>`, or else from `KORDLET_SPIKE_RECEIPT`.
+fn parse_receipt(args: &[String]) -> Result<Option<PathBuf>, String> {
+    let mut receipt = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--receipt" => {
+                receipt = Some(PathBuf::from(iter.next().ok_or("--receipt needs a file")?));
+            }
+            other => return Err(format!("unknown argument `{other}`")),
         }
     }
+    Ok(receipt.or_else(|| {
+        std::env::var_os("KORDLET_SPIKE_RECEIPT")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }))
 }
 
 /// One check: its JSON detail, or why it failed.
@@ -91,6 +134,13 @@ fn run_all() -> ExitCode {
 
 fn emit(line: Value) {
     println!("{line}");
+    if let Some(file) = RECEIPT.get() {
+        let mut file = file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Flushed per line, so a crash later in the run still leaves the earlier lines.
+        if writeln!(file, "{line}").and_then(|()| file.flush()).is_err() {
+            eprintln!("kordlet-spike: cannot write the receipt");
+        }
+    }
 }
 
 fn target_env() -> &'static str {
@@ -273,9 +323,8 @@ fn check_host_facts() -> Result<Value, String> {
     if system.total_memory() == 0 {
         return Err("total memory reads as 0".to_string());
     }
-    if disk_facts.is_empty() {
-        return Err("no disks listed".to_string());
-    }
+    // No disk listed is reported, not failed: a minimal container can show none, and that says nothing about the
+    // target.
     // Mount points and disk names are left out on purpose: they can carry user or machine names.
     Ok(json!({
         "memory_total_bytes": system.total_memory(),
@@ -341,17 +390,32 @@ fn read_pid_file(path: &Path, deadline: Duration) -> Result<u32, String> {
     }
 }
 
-fn scratch_dir() -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("kordlet-spike-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|err| format!("scratch dir: {err}"))?;
-    Ok(dir)
+/// A scratch directory removed when dropped, on every path out of a check.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new() -> Result<ScratchDir, String> {
+        let dir = std::env::temp_dir().join(format!("kordlet-spike-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|err| format!("scratch dir: {err}"))?;
+        Ok(ScratchDir(dir))
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 #[cfg(unix)]
 fn check_process_tree() -> Result<Value, String> {
     use std::os::unix::process::CommandExt;
 
-    let dir = scratch_dir()?;
+    let dir = ScratchDir::new()?;
     let pid_file = dir.join("grandchild.pid");
     let exe = std::env::current_exe().map_err(|err| format!("current_exe: {err}"))?;
     let mut child = std::process::Command::new(exe)
@@ -376,14 +440,25 @@ fn check_process_tree() -> Result<Value, String> {
     // SAFETY: signals the process group whose leader is our own child, created above with `process_group(0)`.
     let rc = unsafe { libc::killpg(child_pid as libc::pid_t, libc::SIGKILL) };
     if rc != 0 {
-        return Err(format!("killpg: {}", std::io::Error::last_os_error()));
+        let err = std::io::Error::last_os_error();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("killpg: {err}"));
     }
     let status = child.wait().map_err(|err| format!("wait child: {err}"))?;
+    if !same_group {
+        // The group kill proved nothing about the grandchild: it was not in the group (or had already exited, so
+        // getpgid failed). Kill it directly so nothing is left behind, and fail the check rather than pass vacuously.
+        // SAFETY: plain libc call with integer arguments.
+        unsafe { libc::kill(grandchild_pid as libc::pid_t, libc::SIGKILL) };
+        return Err(format!(
+            "the grandchild was not in the child's process group (getpgid returned {grandchild_pgid})"
+        ));
+    }
     let gone_after_ms = wait_gone_posix(grandchild_pid, Duration::from_secs(5))?;
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(json!({
         "method": "process_group",
-        "grandchild_in_child_group": same_group,
+        "grandchild_in_child_group": true,
         "child_signal": std::os::unix::process::ExitStatusExt::signal(&status),
         "grandchild_gone_after_ms": gone_after_ms,
     }))
@@ -431,7 +506,8 @@ fn check_process_tree() -> Result<Value, String> {
     };
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, OpenProcess, PROCESS_INFORMATION,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, STARTUPINFOW, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, ResumeThread, STARTUPINFOW,
+        WaitForSingleObject,
     };
 
     struct Owned(HANDLE);
@@ -445,7 +521,7 @@ fn check_process_tree() -> Result<Value, String> {
     }
     let last = || std::io::Error::last_os_error().to_string();
 
-    let dir = scratch_dir()?;
+    let dir = ScratchDir::new()?;
     let pid_file = dir.join("grandchild.pid");
     let exe = std::env::current_exe().map_err(|err| format!("current_exe: {err}"))?;
 
@@ -527,10 +603,10 @@ fn check_process_tree() -> Result<Value, String> {
             return Err(err);
         }
     };
-    // SAFETY: opens a handle to the grandchild for waiting and querying only.
+    // SAFETY: opens a handle to the grandchild for waiting, querying and a cleanup kill.
     let grandchild = Owned(unsafe {
         OpenProcess(
-            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
             FALSE,
             grandchild_pid,
         )
@@ -541,7 +617,16 @@ fn check_process_tree() -> Result<Value, String> {
     }
     let mut in_job = 0;
     // SAFETY: live handles and a pointer to a local.
-    unsafe { IsProcessInJob(grandchild.0, job.0, &mut in_job) };
+    let queried = unsafe { IsProcessInJob(grandchild.0, job.0, &mut in_job) } != 0;
+    if !queried || in_job == 0 {
+        let err = if queried { "no".to_string() } else { last() };
+        // SAFETY: the job handle is live; the grandchild is killed directly since the job may not hold it.
+        unsafe {
+            TerminateJobObject(job.0, 1);
+            windows_sys::Win32::System::Threading::TerminateProcess(grandchild.0, 1);
+        }
+        return Err(format!("the grandchild is not in the job (IsProcessInJob: {err})"));
+    }
 
     let started = Instant::now();
     // SAFETY: the job handle is live.
@@ -552,7 +637,6 @@ fn check_process_tree() -> Result<Value, String> {
     let child_done = unsafe { WaitForSingleObject(process.0, 5000) } == WAIT_OBJECT_0;
     let grandchild_done = unsafe { WaitForSingleObject(grandchild.0, 5000) } == WAIT_OBJECT_0;
     let gone_after_ms = started.elapsed().as_millis() as u64;
-    let _ = std::fs::remove_dir_all(&dir);
     if !child_done || !grandchild_done {
         return Err(format!(
             "tree still alive: child_done={child_done} grandchild_done={grandchild_done}"
@@ -561,7 +645,7 @@ fn check_process_tree() -> Result<Value, String> {
     Ok(json!({
         "method": "job_object",
         "created_suspended": true,
-        "grandchild_in_job": in_job != 0,
+        "grandchild_in_job": true,
         "grandchild_gone_after_ms": gone_after_ms,
     }))
 }

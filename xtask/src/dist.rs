@@ -5,20 +5,40 @@
 //! cargo xtask dist --check-static <file>...
 //! ```
 //!
+//! A triple in `--targets` is either a primary triple of the target file or a target's fallback triple, which selects
+//! that fallback build; `--fallback` switches every selected target that has a fallback. Before building, `dist`
+//! checks that each needed rustup target and build tool is installed and names the command that installs it.
+//!
 //! For each target it builds the release package (`-p kordlet-cli`, never `--workspace`) or, with `--spike`, the
 //! platform spike from its own manifest; copies the binary to `<out>/<binary>-<triple>[.exe]`; requires the targets
 //! marked `static` to be statically linked ELF files; and writes `SHA256SUMS` over the artifacts, sorted by name.
 //! `--dry-run` prints the artifacts and the commands that would build them and builds nothing. `--check-static` checks
 //! ELF files that already exist and exits 1 when one is not static.
 //!
-//! The output directory defaults to `target/dist` (`target/dist/spike` with `--spike`).
+//! Cargo writes into `$CARGO_TARGET_DIR` when it is set, otherwise `target/` (with `spike/` below it for the spike).
+//! The output directory defaults to `<that>/dist` (`<that>/dist/spike` with `--spike`). Artifacts of earlier runs
+//! that this run did not build are removed from it, so `SHA256SUMS` always covers exactly the files beside it.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use sha2::{Digest, Sha256};
 
-use crate::{cargo, repo_root, run_inherit};
+use crate::{cargo, repo_root, run_capture, run_inherit};
+
+/// The usage text printed by `--help`.
+pub const USAGE: &str = "\
+usage: cargo xtask dist [--targets all|<triple>[,<triple>...]] [--spike] [--fallback] [--dry-run] [--out <dir>]
+       cargo xtask dist --check-static <file>...
+
+  --targets       the targets to build (default: all five of packaging/build/targets.toml); a fallback triple
+                  selects that target's fallback build
+  --spike         build the platform spike from its own manifest instead of the release package
+  --fallback      use the fallback triple and builder of every selected target that has one
+  --dry-run       print the artifacts and the build commands, build nothing
+  --out <dir>     where the artifacts and SHA256SUMS go (default: <target dir>/dist[/spike])
+  --check-static  check that existing files are statically linked ELF files; exit 1 when one is not
+";
 
 /// Where the target list lives, relative to the repository root.
 pub const TARGETS_FILE: &str = "packaging/build/targets.toml";
@@ -150,6 +170,8 @@ pub struct Options {
     pub out: Option<PathBuf>,
     /// Files to check with `--check-static`; when set, nothing is built.
     pub check_static: Vec<PathBuf>,
+    /// `--help`: print the usage and do nothing else.
+    pub help: bool,
 }
 
 /// Parses the arguments after `dist`.
@@ -175,6 +197,13 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                     if list.is_empty() {
                         return Err("--targets needs at least one triple".to_string());
                     }
+                    let mut unique: Vec<String> = Vec::with_capacity(list.len());
+                    for triple in list {
+                        if !unique.contains(&triple) {
+                            unique.push(triple);
+                        }
+                    }
+                    let list = unique;
                     Some(list)
                 };
             }
@@ -183,6 +212,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--dry-run" => options.dry_run = true,
             "--out" => options.out = Some(PathBuf::from(iter.next().ok_or("--out needs a directory")?)),
             "--check-static" => checking = true,
+            "--help" | "-h" => options.help = true,
             other if checking && !other.starts_with("--") => options.check_static.push(PathBuf::from(other)),
             other => return Err(format!("unknown argument `{other}`")),
         }
@@ -207,25 +237,54 @@ pub struct Plan {
     pub artifact: String,
 }
 
-/// Plans the builds for the selected targets.
-pub fn plan(root: &Path, targets: &Targets, options: &Options) -> Result<Vec<Plan>, String> {
-    let selected: Vec<&Target> = match &options.targets {
-        None => targets.targets.iter().collect(),
-        Some(list) => list
-            .iter()
-            .map(|triple| {
-                targets
+/// The cargo target directory: `$CARGO_TARGET_DIR` when set, otherwise `<root>/target`.
+pub fn cargo_target_dir(root: &Path) -> PathBuf {
+    match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) if !dir.is_empty() => {
+            let dir = PathBuf::from(dir);
+            if dir.is_absolute() { dir } else { root.join(dir) }
+        }
+        _ => root.join("target"),
+    }
+}
+
+/// Plans the builds for the selected targets. `cargo_target` is the cargo target directory (see `cargo_target_dir`).
+pub fn plan(root: &Path, cargo_target: &Path, targets: &Targets, options: &Options) -> Result<Vec<Plan>, String> {
+    // Each selected target with the build it gets: the primary one, or its fallback when the fallback triple was
+    // asked for by name or `--fallback` was given.
+    let mut selected: Vec<(&Target, bool)> = Vec::new();
+    match &options.targets {
+        None => selected.extend(targets.targets.iter().map(|t| (t, options.fallback))),
+        Some(list) => {
+            for triple in list {
+                let (target, by_fallback) = targets
                     .targets
                     .iter()
-                    .find(|t| &t.triple == triple || t.fallback.as_ref().is_some_and(|(f, _)| f == triple))
-                    .ok_or_else(|| format!("`{triple}` is not a target in {TARGETS_FILE}"))
-            })
-            .collect::<Result<_, _>>()?,
-    };
+                    .find_map(|t| {
+                        if &t.triple == triple {
+                            Some((t, false))
+                        } else if t.fallback.as_ref().is_some_and(|(f, _)| f == triple) {
+                            Some((t, true))
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| format!("`{triple}` is not a target in {TARGETS_FILE}"))?;
+                let use_fallback = by_fallback || options.fallback;
+                if selected
+                    .iter()
+                    .any(|(t, f)| t.triple == target.triple && *f == use_fallback)
+                {
+                    continue;
+                }
+                selected.push((target, use_fallback));
+            }
+        }
+    }
     let target_dir = if options.spike {
-        root.join("target").join("spike")
+        cargo_target.join("spike")
     } else {
-        root.join("target")
+        cargo_target.to_path_buf()
     };
     let binary = if options.spike {
         &targets.spike_binary
@@ -233,8 +292,8 @@ pub fn plan(root: &Path, targets: &Targets, options: &Options) -> Result<Vec<Pla
         &targets.binary
     };
     let mut plans = Vec::new();
-    for target in selected {
-        let (triple, builder) = match (&target.fallback, options.fallback) {
+    for (target, use_fallback) in selected {
+        let (triple, builder) = match (&target.fallback, use_fallback) {
             (Some((triple, builder)), true) => (triple.clone(), *builder),
             _ => (target.triple.clone(), target.builder),
         };
@@ -278,6 +337,10 @@ pub fn run(args: &[String]) -> ExitCode {
 
 fn run_inner(args: &[String]) -> Result<(), String> {
     let options = parse_args(args)?;
+    if options.help {
+        print!("{USAGE}");
+        return Ok(());
+    }
     if !options.check_static.is_empty() {
         return check_static_files(&options.check_static);
     }
@@ -285,16 +348,23 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     let text =
         std::fs::read_to_string(root.join(TARGETS_FILE)).map_err(|e| format!("cannot read {TARGETS_FILE}: {e}"))?;
     let targets = parse_targets(&text)?;
-    let plans = plan(&root, &targets, &options)?;
+    let cargo_target = cargo_target_dir(&root);
+    let plans = plan(&root, &cargo_target, &targets, &options)?;
     let out = match &options.out {
         Some(out) => out.clone(),
-        None if options.spike => root.join("target").join("dist").join("spike"),
-        None => root.join("target").join("dist"),
+        None if options.spike => cargo_target.join("dist").join("spike"),
+        None => cargo_target.join("dist"),
     };
+    let host = host_triple();
+    let missing = missing_prerequisites(&plans, &target_installed, &tool_installed);
     if options.dry_run {
         for p in &plans {
-            let kind = if p.static_elf { "static ELF" } else { "native" };
-            println!("{}  ({kind}, built by {:?})", p.artifact, p.builder);
+            println!(
+                "{}  ({}, built by {:?})",
+                p.artifact,
+                build_kind(p, host.as_deref()),
+                p.builder
+            );
             println!("    $ cargo {}", p.args.join(" "));
         }
         println!(
@@ -302,7 +372,13 @@ fn run_inner(args: &[String]) -> Result<(), String> {
             plans.len(),
             out.display()
         );
+        for line in &missing {
+            println!("dist: missing before a real build: {line}");
+        }
         return Ok(());
+    }
+    if !missing.is_empty() {
+        return Err(format!("missing before building anything:\n  {}", missing.join("\n  ")));
     }
     std::fs::create_dir_all(&out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
     let mut sums = Vec::new();
@@ -326,10 +402,141 @@ fn run_inner(args: &[String]) -> Result<(), String> {
         make_executable(&dest)?;
         sums.push((p.artifact.clone(), sha256_hex(&bytes)));
     }
+    remove_stale_artifacts(&out, &targets, &options, &plans)?;
     let sums_path = out.join("SHA256SUMS");
     std::fs::write(&sums_path, sha256sums(&sums)).map_err(|e| format!("cannot write {}: {e}", sums_path.display()))?;
     println!("\ndist: {} artifacts and SHA256SUMS in {}", plans.len(), out.display());
     Ok(())
+}
+
+/// The host triple from `rustc -vV`, if it can be read.
+fn host_triple() -> Option<String> {
+    let text = run_capture(Command::new("rustc").arg("-vV")).ok()?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("host: "))
+        .map(|h| h.trim().to_string())
+}
+
+/// How an artifact is built, for the dry-run listing: `native` on the host triple, `cross` otherwise, and whether the
+/// result must be a static ELF file.
+pub fn build_kind(plan: &Plan, host: Option<&str>) -> String {
+    let base = if host == Some(plan.triple.as_str()) {
+        "native"
+    } else {
+        "cross"
+    };
+    if plan.static_elf {
+        format!("{base}, static ELF")
+    } else {
+        base.to_string()
+    }
+}
+
+/// Whether rustup has the standard library of `triple` installed.
+fn target_installed(triple: &str) -> bool {
+    run_capture(Command::new("rustc").args(["--print", "target-libdir", "--target", triple]))
+        .is_ok_and(|dir| Path::new(dir.trim()).is_dir())
+}
+
+/// Whether a build tool answers its version flag.
+fn tool_installed(tool: &str) -> bool {
+    let mut command = if tool == "zig" {
+        let mut c = Command::new("zig");
+        c.arg("version");
+        c
+    } else {
+        // `cargo zigbuild --version` is refused; the plugin binary answers it.
+        let mut c = Command::new(format!("cargo-{tool}"));
+        c.arg("--version");
+        c
+    };
+    run_capture(&mut command).is_ok()
+}
+
+/// What the planned builds need that is not installed, each with the command that installs it. Checked before any
+/// build starts, so a missing target fails at once instead of partway through.
+pub fn missing_prerequisites(
+    plans: &[Plan],
+    target_installed: &dyn Fn(&str) -> bool,
+    tool_installed: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    let mut tools: Vec<(&str, &str)> = Vec::new();
+    for p in plans {
+        match p.builder {
+            Builder::Cargo => {}
+            Builder::Zigbuild => {
+                tools.push(("zig", "brew install zig (or see ziglang.org/download)"));
+                tools.push(("zigbuild", "cargo install --locked cargo-zigbuild"));
+            }
+            Builder::Xwin => tools.push(("xwin", "cargo install --locked cargo-xwin")),
+        }
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for (tool, hint) in tools {
+        if seen.contains(&tool) {
+            continue;
+        }
+        seen.push(tool);
+        if !tool_installed(tool) {
+            let name = if tool == "zig" {
+                "zig".to_string()
+            } else {
+                format!("cargo-{tool}")
+            };
+            missing.push(format!("{name} is not installed (try `{hint}`)"));
+        }
+    }
+    for p in plans {
+        if !target_installed(&p.triple) {
+            missing.push(format!(
+                "the rust target {0} is not installed (try `rustup target add {0}`)",
+                p.triple
+            ));
+        }
+    }
+    missing
+}
+
+/// Every artifact name `dist` can write for this kind of build (release or spike), whichever targets are selected.
+fn known_artifact_names(targets: &Targets, options: &Options) -> Vec<String> {
+    let binary = if options.spike {
+        &targets.spike_binary
+    } else {
+        &targets.binary
+    };
+    let mut names = Vec::new();
+    for t in &targets.targets {
+        let mut triples = vec![t.triple.as_str()];
+        if let Some((f, _)) = &t.fallback {
+            triples.push(f.as_str());
+        }
+        for triple in triples {
+            let exe = if triple.contains("windows") { ".exe" } else { "" };
+            names.push(format!("{binary}-{triple}{exe}"));
+        }
+    }
+    names
+}
+
+/// Removes artifacts of earlier runs that this run did not build. Only names `dist` itself writes are touched.
+fn remove_stale_artifacts(out: &Path, targets: &Targets, options: &Options, plans: &[Plan]) -> Result<(), String> {
+    for name in stale_artifacts(targets, options, plans) {
+        let path = out.join(&name);
+        if path.is_file() {
+            std::fs::remove_file(&path).map_err(|e| format!("cannot remove the stale {}: {e}", path.display()))?;
+            println!("    removed the stale artifact {name}");
+        }
+    }
+    Ok(())
+}
+
+/// The artifact names `dist` can write that this run's plans do not.
+pub fn stale_artifacts(targets: &Targets, options: &Options, plans: &[Plan]) -> Vec<String> {
+    known_artifact_names(targets, options)
+        .into_iter()
+        .filter(|name| !plans.iter().any(|p| &p.artifact == name))
+        .collect()
 }
 
 #[cfg(unix)]
@@ -471,7 +678,10 @@ fn count_needed(r: &Reader<'_>, offset: u64, size: u64, wide: bool) -> Result<us
     let size = usize::try_from(size).map_err(|_| "dynamic section size overflows")?;
     let mut needed = 0;
     for i in 0..size / entry {
-        let at = start + i * entry;
+        let at = i
+            .checked_mul(entry)
+            .and_then(|delta| start.checked_add(delta))
+            .ok_or("dynamic section offset overflows")?;
         let tag = if wide { r.u64(at)? } else { r.u32(at)? as u64 };
         match tag {
             DT_NULL => break,
@@ -669,21 +879,257 @@ mod tests {
         );
     }
 
+    fn read_toml(path: &Path) -> toml::Table {
+        std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+            .parse()
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
     #[test]
     fn the_spike_manifest_exists_and_is_outside_the_workspace() {
         let root = repo_root().unwrap();
         let targets = repository_targets();
-        let manifest = std::fs::read_to_string(root.join(&targets.spike_manifest)).unwrap();
-        assert!(manifest.contains(&format!("name = \"{}\"", targets.spike_binary)));
-        let workspace = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
-        assert!(workspace.contains("exclude = [\"packaging/spike\"]"));
+        let manifest = read_toml(&root.join(&targets.spike_manifest));
+        let bins = manifest["bin"].as_array().unwrap();
+        assert!(
+            bins.iter()
+                .any(|b| b["name"].as_str() == Some(targets.spike_binary.as_str()))
+        );
+        let workspace = read_toml(&root.join("Cargo.toml"));
+        let exclude = workspace["workspace"]["exclude"].as_array().unwrap();
+        assert!(exclude.iter().any(|e| e.as_str() == Some("packaging/spike")));
         assert!(root.join("packaging/spike/Cargo.lock").is_file());
+    }
+
+    /// The version requirement of a dependency entry: a string, or a table with `version`.
+    fn requirement(value: &toml::Value) -> Option<&str> {
+        value
+            .as_str()
+            .or_else(|| value.get("version").and_then(toml::Value::as_str))
+    }
+
+    /// The versions of a crate in a lock file.
+    fn locked_versions(lock: &toml::Table, name: &str) -> Vec<String> {
+        lock["package"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["name"].as_str() == Some(name))
+            .map(|p| p["version"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_spike_pins_and_locks_the_workspace_versions() {
+        let root = repo_root().unwrap();
+        let spike = read_toml(&root.join("packaging/spike/Cargo.toml"));
+        let spike_lock = read_toml(&root.join("packaging/spike/Cargo.lock"));
+        let workspace = read_toml(&root.join("Cargo.toml"));
+        let workspace_lock = read_toml(&root.join("Cargo.lock"));
+        let pins = workspace["workspace"]["dependencies"].as_table().unwrap();
+        let mut tables: Vec<&toml::Table> = vec![spike["dependencies"].as_table().unwrap()];
+        if let Some(per_target) = spike.get("target").and_then(toml::Value::as_table) {
+            for cfg in per_target.values() {
+                if let Some(deps) = cfg.get("dependencies").and_then(toml::Value::as_table) {
+                    tables.push(deps);
+                }
+            }
+        }
+        let mut checked = 0;
+        for deps in tables {
+            for (name, value) in deps {
+                let wanted = requirement(value).unwrap_or_else(|| panic!("spike dependency {name} has no version"));
+                let pinned = pins
+                    .get(name)
+                    .and_then(requirement)
+                    .unwrap_or_else(|| panic!("spike dependency {name} is not a workspace dependency"));
+                assert_eq!(
+                    wanted, pinned,
+                    "the spike's pin of {name} differs from the workspace pin"
+                );
+                let exact = wanted
+                    .strip_prefix('=')
+                    .unwrap_or_else(|| panic!("the spike's {name} is not an exact `=` pin"));
+                assert!(
+                    locked_versions(&spike_lock, name).iter().any(|v| v == exact),
+                    "packaging/spike/Cargo.lock does not lock {name} {exact}"
+                );
+                assert!(
+                    locked_versions(&workspace_lock, name).iter().any(|v| v == exact),
+                    "Cargo.lock does not lock {name} {exact}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 5, "only {checked} spike dependencies were checked");
+    }
+
+    #[test]
+    fn a_fallback_triple_by_name_plans_the_fallback_build() {
+        let options = Options {
+            targets: Some(vec!["x86_64-pc-windows-msvc".to_string()]),
+            ..Options::default()
+        };
+        let plans = plan(
+            Path::new("/repo"),
+            Path::new("/repo/target"),
+            &repository_targets(),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].triple, "x86_64-pc-windows-msvc");
+        assert_eq!(plans[0].builder, Builder::Xwin);
+        assert_eq!(plans[0].artifact, "kordlet-x86_64-pc-windows-msvc.exe");
+        // Both builds of one target can be asked for together; each is planned once.
+        let options = Options {
+            targets: Some(vec![
+                "x86_64-pc-windows-gnu".to_string(),
+                "x86_64-pc-windows-msvc".to_string(),
+                "x86_64-pc-windows-msvc".to_string(),
+            ]),
+            ..Options::default()
+        };
+        let plans = plan(
+            Path::new("/repo"),
+            Path::new("/repo/target"),
+            &repository_targets(),
+            &options,
+        )
+        .unwrap();
+        let triples: Vec<&str> = plans.iter().map(|p| p.triple.as_str()).collect();
+        assert_eq!(triples, ["x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc"]);
+    }
+
+    #[test]
+    fn repeated_targets_are_built_once() {
+        let args = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        let parsed = parse_args(&args("--targets aarch64-apple-darwin,aarch64-apple-darwin --dry-run")).unwrap();
+        assert_eq!(parsed.targets, Some(vec!["aarch64-apple-darwin".to_string()]));
+        let plans = plan(
+            Path::new("/repo"),
+            Path::new("/repo/target"),
+            &repository_targets(),
+            &parsed,
+        )
+        .unwrap();
+        assert_eq!(plans.len(), 1);
+        assert!(parse_args(&args("--help")).unwrap().help);
+        assert!(USAGE.contains("--check-static"));
+    }
+
+    #[test]
+    fn the_cargo_target_directory_is_honoured() {
+        let options = Options {
+            targets: Some(vec!["aarch64-apple-darwin".to_string()]),
+            ..Options::default()
+        };
+        let plans = plan(
+            Path::new("/repo"),
+            Path::new("/elsewhere/t"),
+            &repository_targets(),
+            &options,
+        )
+        .unwrap();
+        assert!(plans[0].built.starts_with("/elsewhere/t/aarch64-apple-darwin/release"));
+        assert!(plans[0].args.windows(2).any(|w| w == ["--target-dir", "/elsewhere/t"]));
+    }
+
+    #[test]
+    fn build_kinds_name_native_and_cross_builds() {
+        let plans = plan(
+            Path::new("/repo"),
+            Path::new("/repo/target"),
+            &repository_targets(),
+            &Options::default(),
+        )
+        .unwrap();
+        let host = Some("aarch64-apple-darwin");
+        let kinds: Vec<String> = plans.iter().map(|p| build_kind(p, host)).collect();
+        assert_eq!(
+            kinds,
+            ["native", "cross", "cross, static ELF", "cross, static ELF", "cross"]
+        );
+        assert_eq!(
+            build_kind(&plans[2], Some("x86_64-unknown-linux-musl")),
+            "native, static ELF"
+        );
+        assert_eq!(build_kind(&plans[0], None), "cross");
+    }
+
+    #[test]
+    fn missing_targets_and_tools_are_named_with_their_install_command() {
+        let plans = plan(
+            Path::new("/repo"),
+            Path::new("/repo/target"),
+            &repository_targets(),
+            &Options::default(),
+        )
+        .unwrap();
+        assert!(missing_prerequisites(&plans, &|_| true, &|_| true).is_empty());
+        let missing = missing_prerequisites(&plans, &|t| t != "aarch64-unknown-linux-musl", &|tool| {
+            tool != "zigbuild"
+        });
+        assert_eq!(missing.len(), 2, "{missing:?}");
+        assert!(
+            missing
+                .iter()
+                .any(|m| m.contains("cargo install --locked cargo-zigbuild"))
+        );
+        assert!(
+            missing
+                .iter()
+                .any(|m| m.contains("rustup target add aarch64-unknown-linux-musl"))
+        );
+        // A native-only selection needs no zig.
+        let native = &plans[..1];
+        assert!(missing_prerequisites(native, &|_| true, &|_| false).is_empty());
+    }
+
+    #[test]
+    fn stale_artifacts_are_the_known_names_this_run_did_not_build() {
+        let targets = repository_targets();
+        let options = Options {
+            targets: Some(vec!["aarch64-apple-darwin".to_string()]),
+            ..Options::default()
+        };
+        let plans = plan(Path::new("/repo"), Path::new("/repo/target"), &targets, &options).unwrap();
+        let stale = stale_artifacts(&targets, &options, &plans);
+        assert_eq!(stale.len(), 5, "{stale:?}");
+        assert!(!stale.contains(&"kordlet-aarch64-apple-darwin".to_string()));
+        assert!(stale.contains(&"kordlet-x86_64-pc-windows-msvc.exe".to_string()));
+
+        let dir = crate::TempDir::new("dist-stale");
+        for name in [
+            "kordlet-x86_64-apple-darwin",
+            "kordlet-aarch64-apple-darwin",
+            "notes.txt",
+        ] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        remove_stale_artifacts(dir.path(), &targets, &options, &plans).unwrap();
+        assert!(!dir.path().join("kordlet-x86_64-apple-darwin").exists());
+        assert!(dir.path().join("kordlet-aarch64-apple-darwin").exists());
+        assert!(
+            dir.path().join("notes.txt").exists(),
+            "files dist did not write are left alone"
+        );
+    }
+
+    #[test]
+    fn a_dynamic_section_offset_near_the_end_of_memory_is_an_error() {
+        let mut file = elf64(&[(PT_DYNAMIC, &[(DT_NULL, 0)])]);
+        let at = 0x40;
+        file[at + 0x08..at + 0x10].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
+        file[at + 0x20..at + 0x28].copy_from_slice(&64u64.to_le_bytes());
+        assert!(elf_link_report(&file).is_err());
     }
 
     #[test]
     fn a_dry_run_plan_has_five_artifacts_built_with_the_package_flag() {
         let root = Path::new("/repo");
-        let plans = plan(root, &repository_targets(), &Options::default()).unwrap();
+        let plans = plan(root, &root.join("target"), &repository_targets(), &Options::default()).unwrap();
         let artifacts: Vec<&str> = plans.iter().map(|p| p.artifact.as_str()).collect();
         assert_eq!(
             artifacts,
@@ -723,7 +1169,13 @@ mod tests {
             targets: Some(vec!["x86_64-unknown-linux-musl".to_string()]),
             ..Options::default()
         };
-        let plans = plan(Path::new("/repo"), &repository_targets(), &options).unwrap();
+        let plans = plan(
+            Path::new("/repo"),
+            Path::new("/repo/target"),
+            &repository_targets(),
+            &options,
+        )
+        .unwrap();
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].artifact, "kordlet-spike-x86_64-unknown-linux-musl");
         assert!(plans[0].args.iter().any(|a| a.ends_with("packaging/spike/Cargo.toml")));
@@ -738,7 +1190,13 @@ mod tests {
             targets: Some(vec!["x86_64-pc-windows-gnu".to_string()]),
             ..Options::default()
         };
-        let plans = plan(Path::new("/repo"), &repository_targets(), &options).unwrap();
+        let plans = plan(
+            Path::new("/repo"),
+            Path::new("/repo/target"),
+            &repository_targets(),
+            &options,
+        )
+        .unwrap();
         assert_eq!(plans[0].triple, "x86_64-pc-windows-msvc");
         assert_eq!(plans[0].builder, Builder::Xwin);
         assert_eq!(&plans[0].args[..2], ["xwin", "build"]);
@@ -751,7 +1209,15 @@ mod tests {
             targets: Some(vec!["riscv64gc-unknown-linux-gnu".to_string()]),
             ..Options::default()
         };
-        assert!(plan(Path::new("/repo"), &repository_targets(), &options).is_err());
+        assert!(
+            plan(
+                Path::new("/repo"),
+                Path::new("/repo/target"),
+                &repository_targets(),
+                &options
+            )
+            .is_err()
+        );
     }
 
     #[test]
