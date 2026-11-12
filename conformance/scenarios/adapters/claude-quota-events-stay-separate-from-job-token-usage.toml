@@ -1,0 +1,123 @@
+name = "claude-quota-events-stay-separate-from-job-token-usage"
+area = "adapters"
+description = """
+Rate-limit events in a Claude stream are account observations, not job usage: the job's usage holds only the token
+counts of its result, the account reading keeps a genuine fraction and its known window (a later event without a
+fraction does not replace it), the raw provider payload is published nowhere, and the usage view lists the account
+reading beside the per-harness token totals."""
+guarantees = [6]
+covers = ["tests/test_adapters.py::test_claude_quota_events_are_separate_from_job_token_usage", "tests/test_usage.py::test_claude_stream_uses_only_genuine_fraction_and_known_window"]
+forbidden_strings = ["NEVER_PUBLISH_AUTH0001"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "import pathlib, sys\nprint('checking fixture')\nprint('all good')\nsys.exit(0 if pathlib.Path('alpha.txt').exists() else 1)\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Looks right\"}", "usage": {}, "structured_output": {"approved": true, "summary": "Looks right"}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["Create alpha.txt"]
+write_files = { "alpha.txt" = "alpha" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "rate_limit_event", "session_id": "${session_id}", "rate_limit_info": {"status": "allowed_warning", "rateLimitType": "seven_day", "utilization": 0.75, "resetsAt": 1900000000}, "raw_auth": "NEVER_PUBLISH_AUTH0001"}',
+  '{"type": "rate_limit_event", "session_id": "${session_id}", "rate_limit_info": {"status": "allowed", "rateLimitType": "five_hour", "resetsAt": 1900000000}}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "done", "usage": {"input_tokens": 42}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Create alpha.txt", idempotency_key = "req", base_commit = "${head.demo}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "a", title = "Write alpha", prompt = "Create alpha.txt", harness = "claude" }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+id = "done"
+
+[[step]]
+wait = { get = "/api/v1/usage", timeout = "60s", until = [{ pointer = "/accounts/[provider=claude]/0/availability", equals = "available" }] }
+
+[[step]]
+path = "/api/v1/usage"
+method = "GET"
+id = "usage"
+
+[[expect]]
+step = "done"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/usage"
+equals = { input_tokens = 42 }
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/account_observations/0/source"
+equals = "harness_stream"
+
+[[expect]]
+step = "usage"
+pointer = "/accounts/[provider=claude]/0/source"
+equals = "harness_stream"
+
+[[expect]]
+step = "usage"
+pointer = "/accounts/[provider=claude]/0/limits/0/name"
+equals = "seven_day"
+
+[[expect]]
+step = "usage"
+pointer = "/accounts/[provider=claude]/0/limits/0/used_percent"
+equals = 75
+
+[[expect]]
+step = "usage"
+pointer = "/accounts/[provider=claude]/0/limits/0/window_minutes"
+equals = 10080
+
+[[expect]]
+step = "usage"
+pointer = "/accounts/[provider=claude]/0/limits"
+len = 1
+
+[[expect]]
+step = "usage"
+pointer = "/accounts/[provider=claude]/0/fresh_until"
+exists = true
+
+[[expect]]
+step = "usage"
+pointer = "/totals/[harness=claude]/0/input_tokens"
+equals = 42

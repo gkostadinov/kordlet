@@ -1,0 +1,11 @@
+cli = codex
+version = codex-cli 0.153.4
+probed = codex --version; codex exec --help; codex exec resume --help; codex app-server --help
+shape = `codex exec --json` events and `codex app-server` JSON-RPC notifications
+shapes_from = codex-cli 0.164, the version v1's mappers were recorded against; the lines were not re-recorded, so this directory is named for the installed CLI whose help was probed (0.153.4), not for the version that produced the shapes
+note = the installed codex-cli 0.153.4 is older than the 0.164 that v1 cites (swarmhub/adapters.py:387, tests/test_native_sessions.py:3); its `exec --help` still lists every flag v1 passes
+open_item = a recorded harmless session of the installed CLI, to be supplied by the orchestrator, replaces these lines; the fixtures must then be re-checked against the app-server notifications of the installed version
+help_lists = exec: --json, --ephemeral, --sandbox, --output-schema, --cd, --color, --model, --skip-git-repo-check, --ignore-user-config, --ignore-rules, --strict-config, --disable, --dangerously-bypass-approvals-and-sandbox; `exec resume [SESSION_ID] [PROMPT]`; `app-server [OPTIONS] [COMMAND]`; every flag v1's adapter passes or probes for
+recorded = no live session was available when these were refreshed; the lines are the recorded turns the conformance scenarios replay, with the session id and working directory written as ${session_id} and ${cwd}, which the fake CLI fills in
+contains = no private text; every credential-shaped value is a planted canary that the scenarios require to be redacted
+files = appserver-implement-with-helper-thread.jsonl, appserver-plan.jsonl, appserver-review-approved.jsonl, exec-implement-with-credentials.jsonl, exec-items-first-turn.jsonl, exec-resumed-turn.jsonl, exec-review-approved.jsonl, exec-turn-failed.jsonl

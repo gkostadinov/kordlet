@@ -1,0 +1,10 @@
+cli = claude
+version = 2.1.312 (Claude Code)
+probed = claude --version; claude --help
+shape = stream-json (`-p --output-format stream-json`), one JSON object per line
+shapes_from = Claude Code 2.1.310, the version v1's mappers were recorded against; the lines were not re-recorded, so this directory is named for the installed CLI whose help was probed (2.1.312), not for the version that produced the shapes
+open_item = a recorded harmless session of the installed CLI, to be supplied by the orchestrator, replaces these lines; until then the help probe only confirms that every flag v1 passes still exists
+help_lists = --output-format, --input-format, --include-partial-messages, --session-id, --replay-user-messages, --json-schema, --no-session-persistence, --resume, --tools, --allowedTools, --verbose, --permission-mode, --safe-mode, --restricted, --no-chrome, --strict-mcp-config, --mcp-config, --disable-slash-commands, -n/--name, --effort, --model; every flag v1's adapter passes or probes for
+recorded = no live session was available when these were refreshed; the lines are the recorded turns the conformance scenarios replay, with the session id and working directory written as ${session_id} and ${cwd}, which the fake CLI fills in
+contains = no private text; every credential-shaped value is a planted canary that the scenarios require to be redacted
+files = stream-auth-failure-duplicate-init.jsonl, stream-rate-limit-events-and-usage.jsonl, stream-result-with-cost.jsonl, stream-resumed-guidance.jsonl, stream-structured-plan.jsonl, stream-structured-review.jsonl, stream-subscription-login-with-cost.jsonl, stream-tools-todo-malformed-events-and-result.jsonl

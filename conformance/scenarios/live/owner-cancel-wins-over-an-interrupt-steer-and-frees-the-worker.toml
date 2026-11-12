@@ -1,0 +1,114 @@
+name = "owner-cancel-wins-over-an-interrupt-steer-and-frees-the-worker"
+area = "live"
+description = """
+Cancelling a task whose agent has an interrupt steer waiting is a cancellation, not an interrupt: the provider session
+is not resumed, the provider process is stopped, and the worker takes the next task at once instead of waiting out the
+long turn."""
+guarantees = [13]
+covers = ["tests/test_live_worker.py::test_transcript_cancellation_flag_cancels_the_job", "tests/test_live_worker.py::test_owner_cancellation_is_not_mistaken_for_an_interrupt", "tests/test_adapters.py::test_timeout_and_cancel_terminate_process"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "import pathlib, sys\nprint('checking fixture')\nprint('all good')\nsys.exit(0 if pathlib.Path('alpha.txt').exists() else 1)\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Looks right\"}", "usage": {}, "structured_output": {"approved": true, "summary": "Looks right"}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["Quick work"]
+times = 1
+write_files = { "alpha.txt" = "alpha" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "quick", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["Long work"]
+times = 1
+delay_ms = 120000
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_1", "role": "assistant", "content": [{"type": "text", "text": "Working"}]}}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "never reached", "usage": {}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Long work", idempotency_key = "long", base_commit = "${head.demo}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "a", title = "Long", prompt = "Long work", harness = "claude" }] } }
+save = { long = "/id" }
+
+[[step]]
+path = "/api/v1/runs/${long}"
+method = "GET"
+save = { impl = "/jobs/[stage=implement]/0/id" }
+
+[[step]]
+wait = { get = "/api/v1/jobs/${impl}/transcript", timeout = "60s", until = [{ pointer = "/job/steerable", equals = true }] }
+
+[[step]]
+path = "/api/v1/jobs/${impl}/steer"
+body = { text = "Redo it differently", mode = "interrupt" }
+save = { steer = "/steer/id" }
+
+[[step]]
+path = "/api/v1/runs/${long}/cancel"
+body = {}
+
+[[step]]
+wait = { get = "/api/v1/runs/${long}", timeout = "30s", until = [{ pointer = "/status", one_of = ["cancelled"] }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Quick work", idempotency_key = "quick", base_commit = "${head.demo}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "a", title = "Quick", prompt = "Quick work", harness = "claude" }] } }
+save = { quick = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${quick}", timeout = "90s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${quick}"
+method = "GET"
+id = "quick_done"
+
+[[step]]
+path = "/api/v1/jobs/${impl}/transcript"
+method = "GET"
+id = "feed"
+
+[[expect]]
+step = "quick_done"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+step = "feed"
+pointer = "/job/status"
+equals = "cancelled"

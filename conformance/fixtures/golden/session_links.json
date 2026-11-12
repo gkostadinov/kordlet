@@ -1,0 +1,895 @@
+{
+ "consumer": "P2-02",
+ "covers": [
+  "tests/test_session_links.py::test_rejects_unbounded_ids_relative_paths_controls_and_platform_mismatch",
+  "tests/test_session_links.py::test_actual_invocation_not_stage_assumption_controls_persistence"
+ ],
+ "groups": [
+  {
+   "cases": [
+    {
+     "expect": {
+      "value": {
+       "copy_command": "cd -- /worktrees/task && codex resume 019abc-def",
+       "cwd": "/worktrees/task",
+       "desktop_hint": "Resume this saved session on linux-node using the same local user and Codex history. Its worktree belongs to that machine; it is not automatically a chat on another device.",
+       "documentation_url": "https://learn.chatgpt.com/docs/developer-commands?surface=cli",
+       "harness": "codex",
+       "id": "019abc-def",
+       "machine": "linux-node",
+       "persistent": true,
+       "resumable": true,
+       "resume_argv": [
+        "codex",
+        "resume",
+        "019abc-def"
+       ],
+       "session_id": "019abc-def",
+       "shell": "posix",
+       "stage": "implement",
+       "worker_id": "worker-one"
+      }
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "a persistent Codex session on a POSIX worktree"
+    },
+    {
+     "expect": {
+      "value": {
+       "copy_command": "cd -- '/worktrees/task '\"'\"'quotes'\"'\"' $(touch /tmp/never); x' && codex resume 019abc-def",
+       "cwd": "/worktrees/task 'quotes' $(touch /tmp/never); x",
+       "desktop_hint": "Resume this saved session on linux-node using the same local user and Codex history. Its worktree belongs to that machine; it is not automatically a chat on another device.",
+       "documentation_url": "https://learn.chatgpt.com/docs/developer-commands?surface=cli",
+       "harness": "codex",
+       "id": "019abc-def",
+       "machine": "linux-node",
+       "persistent": true,
+       "resumable": true,
+       "resume_argv": [
+        "codex",
+        "resume",
+        "019abc-def"
+       ],
+       "session_id": "019abc-def",
+       "shell": "posix",
+       "stage": "implement",
+       "worker_id": "worker-one"
+      }
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task 'quotes' $(touch /tmp/never); x",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "a POSIX path with quotes, a substitution and a separator is quoted as one word"
+    },
+    {
+     "expect": {
+      "value": {
+       "copy_command": "Set-Location -LiteralPath 'C:\\Worktrees\\task''s [1] & $thing'; if ($?) { & 'claude' '--resume' '019abc-def' }",
+       "cwd": "C:\\Worktrees\\task's [1] & $thing",
+       "desktop_hint": "Resume on windows-node as the same local user. Claude CLI and Desktop keep separate lists; a supported local Desktop can import the saved CLI session with /resume.",
+       "documentation_url": "https://code.claude.com/docs/en/desktop#coming-from-the-cli",
+       "harness": "claude",
+       "id": "019abc-def",
+       "machine": "windows-node",
+       "persistent": true,
+       "resumable": true,
+       "resume_argv": [
+        "claude",
+        "--resume",
+        "019abc-def"
+       ],
+       "session_id": "019abc-def",
+       "shell": "powershell",
+       "stage": "implement",
+       "worker_id": "worker-one"
+      }
+     },
+     "kwargs": {
+      "cwd": "C:\\Worktrees\\task's [1] & $thing",
+      "harness": "claude",
+      "machine": "windows-node",
+      "persistent": true,
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "a Claude session on a Windows worktree gets a PowerShell literal command"
+    },
+    {
+     "expect": {
+      "value": {
+       "copy_command": null,
+       "cwd": "/worktrees/task",
+       "desktop_hint": "This harness invocation disabled saved sessions; no resume command is available.",
+       "harness": "codex",
+       "id": "019abc-def",
+       "machine": "linux-node",
+       "persistent": false,
+       "resumable": false,
+       "resume_argv": [],
+       "session_id": "019abc-def",
+       "shell": "posix",
+       "stage": "implement",
+       "worker_id": "worker-one"
+      }
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": false,
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "a session that disabled persistence has no resume command"
+    },
+    {
+     "expect": {
+      "value": {
+       "copy_command": null,
+       "cwd": "/worktrees/task",
+       "desktop_hint": "This context-only session was not saved for resuming.",
+       "harness": "codex",
+       "id": "019abc-def",
+       "machine": "linux-node",
+       "persistent": false,
+       "resumable": false,
+       "resume_argv": [],
+       "session_id": "019abc-def",
+       "shell": "posix",
+       "stage": "evidence_answer",
+       "worker_id": "worker-one"
+      }
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": false,
+      "session_id": "019abc-def",
+      "stage": "evidence_answer",
+      "worker": "worker-one"
+     },
+     "name": "a context-only session has no resume command"
+    },
+    {
+     "expect": {
+      "value": {
+       "copy_command": null,
+       "cwd": "/worktrees/task",
+       "desktop_hint": "This context-only session was not saved for resuming.",
+       "harness": "codex",
+       "id": "019abc-def",
+       "machine": "linux-node",
+       "persistent": true,
+       "resumable": false,
+       "resume_argv": [],
+       "session_id": "019abc-def",
+       "shell": "posix",
+       "stage": "evidence_answer",
+       "worker_id": "worker-one"
+      }
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "session_id": "019abc-def",
+      "stage": "evidence_answer",
+      "worker": "worker-one"
+     },
+     "name": "a context-only session is not resumable even when persistent"
+    },
+    {
+     "expect": {
+      "value": {
+       "copy_command": "cd -- /worktrees/task && codex resume 019abc-def",
+       "cwd": "/worktrees/task",
+       "desktop_hint": "Resume this saved session on linux-node using the same local user and Codex history. Its worktree belongs to that machine; it is not automatically a chat on another device.",
+       "documentation_url": "https://learn.chatgpt.com/docs/developer-commands?surface=cli",
+       "harness": "codex",
+       "id": "019abc-def",
+       "machine": "linux-node",
+       "persistent": true,
+       "resumable": true,
+       "resume_argv": [
+        "codex",
+        "resume",
+        "019abc-def"
+       ],
+       "session_id": "019abc-def",
+       "shell": "posix",
+       "stage": "implement",
+       "worker_id": "worker-one"
+      }
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "platform": "posix",
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "an explicit POSIX platform on a POSIX path"
+    },
+    {
+     "expect": {
+      "value": {
+       "copy_command": "cd -- /worktrees/task && codex resume 019abc-def",
+       "cwd": "/worktrees/task",
+       "desktop_hint": "Resume this saved session on linux-node using the same local user and Codex history. Its worktree belongs to that machine; it is not automatically a chat on another device.",
+       "documentation_url": "https://learn.chatgpt.com/docs/developer-commands?surface=cli",
+       "harness": "codex",
+       "id": "019abc-def",
+       "machine": "linux-node",
+       "persistent": true,
+       "resumable": true,
+       "resume_argv": [
+        "codex",
+        "resume",
+        "019abc-def"
+       ],
+       "session_id": "019abc-def",
+       "shell": "posix",
+       "stage": "implement",
+       "worker_id": "worker-one"
+      }
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "platform": "macos",
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "an explicit macOS platform on a POSIX path"
+    },
+    {
+     "expect": {
+      "value": {
+       "copy_command": "Set-Location -LiteralPath 'D:\\work\\task'; if ($?) { & 'codex' 'resume' '019abc-def' }",
+       "cwd": "D:\\work\\task",
+       "desktop_hint": "Resume this saved session on linux-node using the same local user and Codex history. Its worktree belongs to that machine; it is not automatically a chat on another device.",
+       "documentation_url": "https://learn.chatgpt.com/docs/developer-commands?surface=cli",
+       "harness": "codex",
+       "id": "019abc-def",
+       "machine": "linux-node",
+       "persistent": true,
+       "resumable": true,
+       "resume_argv": [
+        "codex",
+        "resume",
+        "019abc-def"
+       ],
+       "session_id": "019abc-def",
+       "shell": "powershell",
+       "stage": "implement",
+       "worker_id": "worker-one"
+      }
+     },
+     "kwargs": {
+      "cwd": "D:\\work\\task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "platform": "windows",
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "an explicit Windows platform on a Windows path"
+    },
+    {
+     "expect": {
+      "raises": "ValueError"
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "platform": "windows",
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "a Windows platform on a POSIX path is refused"
+    },
+    {
+     "expect": {
+      "raises": "ValueError"
+     },
+     "kwargs": {
+      "cwd": "D:\\work\\task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "platform": "linux",
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "a POSIX platform on a Windows path is refused"
+    },
+    {
+     "expect": {
+      "raises": "ValueError"
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "platform": "plan9",
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "an unknown platform is refused"
+    },
+    {
+     "expect": {
+      "raises": "ValueError"
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "session_id": "--last",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "a session id that is an option is refused"
+    },
+    {
+     "expect": {
+      "raises": "ValueError"
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "session_id": "x;echo secret",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "a session id with a shell separator is refused"
+    },
+    {
+     "expect": {
+      "raises": "ValueError"
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "session_id": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "a session id of 161 characters is refused"
+    },
+    {
+     "expect": {
+      "value": {
+       "copy_command": "cd -- /worktrees/task && codex resume xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+       "cwd": "/worktrees/task",
+       "desktop_hint": "Resume this saved session on linux-node using the same local user and Codex history. Its worktree belongs to that machine; it is not automatically a chat on another device.",
+       "documentation_url": "https://learn.chatgpt.com/docs/developer-commands?surface=cli",
+       "harness": "codex",
+       "id": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+       "machine": "linux-node",
+       "persistent": true,
+       "resumable": true,
+       "resume_argv": [
+        "codex",
+        "resume",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+       ],
+       "session_id": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+       "shell": "posix",
+       "stage": "implement",
+       "worker_id": "worker-one"
+      }
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "session_id": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "a session id of 160 characters is accepted"
+    },
+    {
+     "expect": {
+      "raises": "ValueError"
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "session_id": "",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "an empty session id is refused"
+    },
+    {
+     "expect": {
+      "value": {
+       "copy_command": "cd -- /worktrees/task && codex resume a1.b:c-d_e",
+       "cwd": "/worktrees/task",
+       "desktop_hint": "Resume this saved session on linux-node using the same local user and Codex history. Its worktree belongs to that machine; it is not automatically a chat on another device.",
+       "documentation_url": "https://learn.chatgpt.com/docs/developer-commands?surface=cli",
+       "harness": "codex",
+       "id": "a1.b:c-d_e",
+       "machine": "linux-node",
+       "persistent": true,
+       "resumable": true,
+       "resume_argv": [
+        "codex",
+        "resume",
+        "a1.b:c-d_e"
+       ],
+       "session_id": "a1.b:c-d_e",
+       "shell": "posix",
+       "stage": "implement",
+       "worker_id": "worker-one"
+      }
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "session_id": "a1.b:c-d_e",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "a session id may contain dots, colons and hyphens after its first character"
+    },
+    {
+     "expect": {
+      "raises": "ValueError"
+     },
+     "kwargs": {
+      "cwd": "relative/worktree",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "a relative working directory is refused"
+    },
+    {
+     "expect": {
+      "raises": "ValueError"
+     },
+     "kwargs": {
+      "cwd": "/work\ncommand",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "a working directory with a newline is refused"
+    },
+    {
+     "expect": {
+      "raises": "ValueError"
+     },
+     "kwargs": {
+      "cwd": "/workdir",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "a working directory with a delete character is refused"
+    },
+    {
+     "expect": {
+      "value": {
+       "copy_command": "cd -- /ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd && codex resume 019abc-def",
+       "cwd": "/ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+       "desktop_hint": "Resume this saved session on linux-node using the same local user and Codex history. Its worktree belongs to that machine; it is not automatically a chat on another device.",
+       "documentation_url": "https://learn.chatgpt.com/docs/developer-commands?surface=cli",
+       "harness": "codex",
+       "id": "019abc-def",
+       "machine": "linux-node",
+       "persistent": true,
+       "resumable": true,
+       "resume_argv": [
+        "codex",
+        "resume",
+        "019abc-def"
+       ],
+       "session_id": "019abc-def",
+       "shell": "posix",
+       "stage": "implement",
+       "worker_id": "worker-one"
+      }
+     },
+     "kwargs": {
+      "cwd": "/ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "a working directory of 4096 characters is accepted"
+    },
+    {
+     "expect": {
+      "raises": "ValueError"
+     },
+     "kwargs": {
+      "cwd": "/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "a working directory of 4097 characters is refused"
+    },
+    {
+     "expect": {
+      "raises": "ValueError"
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": 1,
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "persistence must be a boolean"
+    },
+    {
+     "expect": {
+      "raises": "ConfigError"
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "codex",
+      "machine": "user@host:22",
+      "persistent": true,
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "a machine that looks like an address is refused"
+    },
+    {
+     "expect": {
+      "raises": "ConfigError"
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "a/b"
+     },
+     "name": "a worker with a path separator is refused"
+    },
+    {
+     "expect": {
+      "raises": "ConfigError"
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "codex",
+      "machine": "linux-node",
+      "persistent": true,
+      "session_id": "019abc-def",
+      "stage": "evidence answer",
+      "worker": "worker-one"
+     },
+     "name": "a stage with a space is refused"
+    },
+    {
+     "expect": {
+      "raises": "ValueError"
+     },
+     "kwargs": {
+      "cwd": "/worktrees/task",
+      "harness": "other",
+      "machine": "linux-node",
+      "persistent": true,
+      "session_id": "019abc-def",
+      "stage": "implement",
+      "worker": "worker-one"
+     },
+     "name": "an unknown harness is refused"
+    }
+   ],
+   "function": "swarmhub.session_links.session_record"
+  },
+  {
+   "cases": [
+    {
+     "args": [
+      "codex",
+      [
+       "/bin/codex",
+       "exec",
+       "--json",
+       "-"
+      ]
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "Codex run without the flag"
+    },
+    {
+     "args": [
+      "codex",
+      [
+       "/bin/codex",
+       "exec",
+       "--ephemeral",
+       "-"
+      ]
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "Codex run with the ephemeral flag"
+    },
+    {
+     "args": [
+      "codex",
+      [
+       "/bin/codex",
+       "exec",
+       "--ephemeral=true",
+       "-"
+      ]
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "Codex run with the ephemeral flag and a value"
+    },
+    {
+     "args": [
+      "codex",
+      [
+       "--ephemeral",
+       "exec"
+      ]
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "the flag as the program name is not a flag"
+    },
+    {
+     "args": [
+      "claude",
+      [
+       "/bin/claude",
+       "-p"
+      ]
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "Claude run without the flag"
+    },
+    {
+     "args": [
+      "claude",
+      [
+       "/bin/claude",
+       "-p",
+       "--no-session-persistence"
+      ]
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "Claude run that disabled persistence"
+    },
+    {
+     "args": [
+      "claude",
+      [
+       "/bin/claude",
+       "--ephemeral"
+      ]
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "Claude does not read the Codex flag"
+    },
+    {
+     "args": [
+      "other",
+      [
+       "/bin/other"
+      ]
+     ],
+     "expect": {
+      "raises": "ValueError"
+     },
+     "name": "an unknown harness is refused"
+    },
+    {
+     "args": [
+      "codex",
+      []
+     ],
+     "expect": {
+      "raises": "ValueError"
+     },
+     "name": "an empty argument vector is refused"
+    },
+    {
+     "args": [
+      "codex",
+      [
+       "/bin/codex",
+       7
+      ]
+     ],
+     "expect": {
+      "raises": "ValueError"
+     },
+     "name": "a non-text argument is refused"
+    }
+   ],
+   "function": "swarmhub.session_links.command_persistent"
+  },
+  {
+   "cases": [
+    {
+     "args": [
+      "019abc-def"
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "a typical id"
+    },
+    {
+     "args": [
+      "a"
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "one character"
+    },
+    {
+     "args": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     ],
+     "expect": {
+      "value": true
+     },
+     "name": "160 characters"
+    },
+    {
+     "args": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "161 characters"
+    },
+    {
+     "args": [
+      "-a"
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "a leading hyphen"
+    },
+    {
+     "args": [
+      ".a"
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "a leading dot"
+    },
+    {
+     "args": [
+      "a b"
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "a space"
+    },
+    {
+     "args": [
+      "a/b"
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "a slash"
+    },
+    {
+     "args": [
+      7
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "a number"
+    },
+    {
+     "args": [
+      null
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "none"
+    },
+    {
+     "args": [
+      "abc\n"
+     ],
+     "expect": {
+      "value": false
+     },
+     "name": "a newline at the end"
+    }
+   ],
+   "function": "swarmhub.session_links.valid_session_id"
+  }
+ ]
+}

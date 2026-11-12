@@ -1,0 +1,100 @@
+name = "a-context-receipt-that-does-not-match-its-lease-is-rejected"
+area = "evidence"
+description = """
+A context-only answer whose receipt names another digest than the lease's is not accepted: the step fails and the
+reply says the worker's evidence was invalid."""
+guarantees = [9]
+covers = ["tests/test_worker_evidence.py::test_context_receipt_mismatch_is_rejected"]
+
+[fixture.controller]
+evidence_answer_workers = ["evidence-node"]
+
+[fixture.projects.history]
+authorization = "Historical fixture only"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "claude"
+test_commands = [["python3", "-m", "unittest"]]
+completion_action = "verify"
+max_attempts = 1
+
+[fixture.projects.current]
+authorization = "Different project"
+
+[[fixture.workers]]
+id = "builder"
+machine = "build-os"
+projects = ["history"]
+
+[[fixture.workers]]
+id = "evidence-node"
+machine = "current-os"
+harnesses = ["codex"]
+projects = ["current"]
+extra = { evidence_answers = true, evidence_harnesses = ["codex"] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "history", idea = "Historical implementation", idempotency_key = "history", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "code", title = "Code", prompt = "Implement", harness = "codex" }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/workers/builder/claim"
+as = "worker:builder"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+path = "/api/v1/workers/builder/complete"
+as = "worker:builder"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Implemented on Windows", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/workers/builder/claim"
+as = "worker:builder"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+path = "/api/v1/workers/builder/complete"
+as = "worker:builder"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Verified on Ubuntu", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["python3", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+path = "/api/v1/workers/builder/claim"
+as = "worker:builder"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }]
+
+[[step]]
+path = "/api/v1/workers/builder/complete"
+as = "worker:builder"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "{\"approved\":true,\"summary\":\"Looks complete\"}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { orig = "/summary" }
+expect = [{ pointer = "/status", equals = "completed" }]
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "how was it done?" }
+
+[[step]]
+path = "/api/v1/workers/evidence-node/claim"
+as = "worker:evidence-node"
+body = {}
+save = { answer = "/job/id", answer_token = "/job/lease_token", sha = "/job/evidence_context_sha256" }
+
+[[step]]
+path = "/api/v1/workers/evidence-node/complete"
+as = "worker:evidence-node"
+body = { job_id = "${answer}", lease_token = "${answer_token}", result = { ok = true, summary = "An unbound answer", data = { answer = { source = "agent_evidence", checkout = false, tool_policy = "context_only", context_sha256 = "bad" } } } }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [{ pointer = "/jobs/[stage=answer]/0/status", equals = "failed" }, { pointer = "/messages/-1/text", contains = "Invalid worker evidence" }]

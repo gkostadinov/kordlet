@@ -1,0 +1,14 @@
+{"method": "turn/started", "params": {"threadId": "${session_id}", "turn": {"id": "turn-1", "status": "inProgress"}}}
+{"id": "srv-1", "method": "item/commandExecution/requestApproval", "params": {"threadId": "${session_id}"}}
+{"method": "item/started", "params": {"threadId": "${session_id}", "turnId": "turn-1", "item": {"type": "commandExecution", "id": "exec-1", "command": "/bin/zsh -lc 'npm test'", "status": "inProgress", "aggregatedOutput": null, "exitCode": null}}}
+{"method": "item/commandExecution/outputDelta", "params": {"threadId": "${session_id}", "turnId": "turn-1", "itemId": "exec-1", "delta": "running 3 tests\n"}}
+{"method": "turn/plan/updated", "params": {"threadId": "${session_id}", "turnId": "turn-1", "plan": [{"step": "Run tests", "status": "completed"}, {"step": "Report", "status": "inProgress"}]}}
+{"method": "turn/started", "params": {"threadId": "helper-thread", "turn": {"id": "helper-turn", "status": "inProgress"}}}
+{"method": "item/completed", "params": {"threadId": "helper-thread", "turnId": "helper-turn", "item": {"type": "agentMessage", "id": "helper-msg", "text": "Helper review: not approved"}}}
+{"method": "thread/tokenUsage/updated", "params": {"threadId": "helper-thread", "turnId": "helper-turn", "tokenUsage": {"total": {"inputTokens": 9999, "cachedInputTokens": 0, "outputTokens": 9999, "reasoningOutputTokens": 0, "totalTokens": 19998}, "last": {}}}}
+{"method": "turn/completed", "params": {"threadId": "helper-thread", "turn": {"id": "helper-turn", "status": "completed", "items": []}}}
+{"method": "item/completed", "params": {"threadId": "${session_id}", "turnId": "turn-1", "item": {"type": "commandExecution", "id": "exec-1", "command": "/bin/zsh -lc 'npm test'", "status": "completed", "aggregatedOutput": "3 passing\n", "exitCode": 0}}}
+{"method": "item/agentMessage/delta", "params": {"threadId": "${session_id}", "turnId": "turn-1", "itemId": "msg-1", "delta": "fir"}}
+{"method": "item/completed", "params": {"threadId": "${session_id}", "turnId": "turn-1", "item": {"type": "agentMessage", "id": "msg-1", "text": "first answer", "phase": "final_answer"}}}
+{"method": "thread/tokenUsage/updated", "params": {"threadId": "${session_id}", "turnId": "turn-1", "tokenUsage": {"total": {"inputTokens": 100, "cachedInputTokens": 10, "outputTokens": 5, "reasoningOutputTokens": 0, "totalTokens": 105}, "last": {}}}}
+{"method": "turn/completed", "params": {"threadId": "${session_id}", "turn": {"id": "turn-1", "status": "completed", "items": []}}}

@@ -1,0 +1,4 @@
+{"method": "turn/started", "params": {"threadId": "${session_id}", "turn": {"id": "turn-1", "status": "inProgress"}}}
+{"method": "item/completed", "params": {"threadId": "${session_id}", "turnId": "turn-1", "item": {"type": "agentMessage", "id": "msg-1", "text": "{\"summary\": \"One change\", \"tasks\": [{\"id\": \"a\", \"title\": \"Write alpha\", \"prompt\": \"Create alpha.txt\", \"harness\": \"codex\", \"depends_on\": [], \"requirements\": null}]}", "phase": "final_answer"}}}
+{"method": "thread/tokenUsage/updated", "params": {"threadId": "${session_id}", "turnId": "turn-1", "tokenUsage": {"total": {"inputTokens": 100, "cachedInputTokens": 10, "outputTokens": 5, "reasoningOutputTokens": 0, "totalTokens": 105}, "last": {}}}}
+{"method": "turn/completed", "params": {"threadId": "${session_id}", "turn": {"id": "turn-1", "status": "completed", "items": []}}}

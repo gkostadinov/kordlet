@@ -1,0 +1,104 @@
+name = "observed-workspace-paths-become-bindings-only-for-a-unique-repository-in-scope"
+area = "private_history"
+description = """
+A private-history worker reports at most 32 workspace directories on its heartbeat, each exactly a path and a
+credential-free GitHub repository. A directory of a repository that matches one project in the worker's scope becomes
+a history binding of that project, whatever the case of the repository name; one that matches no project, or a
+repository URL with a credential, never does. Malformed observations refuse the heartbeat."""
+guarantees = [10]
+covers = ["tests/test_private_history.py::test_path_discovery_reads_only_local_git_metadata_caches_no_session_text_and_rotates", "tests/test_private_history.py::test_path_discovery_does_not_publish_credential_urls", "tests/test_worker_private_history.py::test_registration_and_heartbeat_report_opt_in_and_bounded_paths_only"]
+
+[fixture.controller]
+session_history = { answer_workers = ["reader"], worker_nodes = { reader = "node-a" } }
+history_worker_projects = { reader = ["demo"] }
+
+[fixture.projects.demo]
+authorization = "Private question fixture"
+history_only = true
+allowed_harnesses = ["codex"]
+github_repo = "owner/demo"
+history_directories = [{ machine = "node-a", path = "/approved/Demo", subtree = false }]
+
+[[fixture.workers]]
+id = "reader"
+machine = "operational-machine"
+harnesses = ["codex"]
+extra = { evidence_answers = true, evidence_harnesses = ["codex"], private_history = true, private_history_node = "node-a" }
+
+[[fixture.workers]]
+id = "other"
+machine = "other-machine"
+harnesses = ["codex"]
+
+[[step]]
+path = "/api/v1/workers/register"
+as = "worker:reader"
+body = { id = "reader", machine = "operational-machine", harnesses = ["codex"], projects = [], evidence_answers = true, evidence_harnesses = ["codex"], private_history = true, private_history_node = "node-a" }
+
+[[step]]
+path = "/api/v1/workers/reader/heartbeat"
+as = "worker:reader"
+body = { history_paths = [{ path = "/work/Demo-clone", github_repo = "Owner/Demo" }] }
+
+[[step]]
+path = "/api/v1/workers/reader/history-grants"
+method = "GET"
+as = "worker:reader"
+expect = [{ pointer = "/bindings/*/path", equals = ["/approved/Demo", "/work/Demo-clone"] }]
+
+[[step]]
+path = "/api/v1/workers/reader/heartbeat"
+as = "worker:reader"
+body = { history_paths = [{ path = "/work/Elsewhere", github_repo = "owner/elsewhere" }] }
+
+[[step]]
+path = "/api/v1/workers/reader/history-grants"
+method = "GET"
+as = "worker:reader"
+expect = [{ pointer = "/bindings/*/path", equals = ["/approved/Demo", "/work/Demo-clone"] }]
+
+[[step]]
+path = "/api/v1/workers/reader/heartbeat"
+as = "worker:reader"
+body = { history_paths = [{ path = "/work/Credentialed", github_repo = "https://secret@github.com/owner/demo.git" }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/reader/heartbeat"
+as = "worker:reader"
+body = { history_paths = [{ path = "/work/Extra", github_repo = "owner/demo", token = "x" }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/reader/heartbeat"
+as = "worker:reader"
+body = { history_paths = [{ path = "/work/Missing" }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/reader/heartbeat"
+as = "worker:reader"
+body = { history_paths = [{ path = "relative/path", github_repo = "owner/demo" }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/reader/heartbeat"
+as = "worker:reader"
+body = { history_paths = [{ path = "/work/many-0", github_repo = "owner/elsewhere" }, { path = "/work/many-1", github_repo = "owner/elsewhere" }, { path = "/work/many-2", github_repo = "owner/elsewhere" }, { path = "/work/many-3", github_repo = "owner/elsewhere" }, { path = "/work/many-4", github_repo = "owner/elsewhere" }, { path = "/work/many-5", github_repo = "owner/elsewhere" }, { path = "/work/many-6", github_repo = "owner/elsewhere" }, { path = "/work/many-7", github_repo = "owner/elsewhere" }, { path = "/work/many-8", github_repo = "owner/elsewhere" }, { path = "/work/many-9", github_repo = "owner/elsewhere" }, { path = "/work/many-10", github_repo = "owner/elsewhere" }, { path = "/work/many-11", github_repo = "owner/elsewhere" }, { path = "/work/many-12", github_repo = "owner/elsewhere" }, { path = "/work/many-13", github_repo = "owner/elsewhere" }, { path = "/work/many-14", github_repo = "owner/elsewhere" }, { path = "/work/many-15", github_repo = "owner/elsewhere" }, { path = "/work/many-16", github_repo = "owner/elsewhere" }, { path = "/work/many-17", github_repo = "owner/elsewhere" }, { path = "/work/many-18", github_repo = "owner/elsewhere" }, { path = "/work/many-19", github_repo = "owner/elsewhere" }, { path = "/work/many-20", github_repo = "owner/elsewhere" }, { path = "/work/many-21", github_repo = "owner/elsewhere" }, { path = "/work/many-22", github_repo = "owner/elsewhere" }, { path = "/work/many-23", github_repo = "owner/elsewhere" }, { path = "/work/many-24", github_repo = "owner/elsewhere" }, { path = "/work/many-25", github_repo = "owner/elsewhere" }, { path = "/work/many-26", github_repo = "owner/elsewhere" }, { path = "/work/many-27", github_repo = "owner/elsewhere" }, { path = "/work/many-28", github_repo = "owner/elsewhere" }, { path = "/work/many-29", github_repo = "owner/elsewhere" }, { path = "/work/many-30", github_repo = "owner/elsewhere" }, { path = "/work/many-31", github_repo = "owner/elsewhere" }, { path = "/work/many-32", github_repo = "owner/elsewhere" }] }
+status = 400
+
+[[step]]
+path = "/api/v1/workers/reader/heartbeat"
+as = "worker:reader"
+body = { history_paths = [{ path = "/work/many-0", github_repo = "owner/elsewhere" }, { path = "/work/many-1", github_repo = "owner/elsewhere" }, { path = "/work/many-2", github_repo = "owner/elsewhere" }, { path = "/work/many-3", github_repo = "owner/elsewhere" }, { path = "/work/many-4", github_repo = "owner/elsewhere" }, { path = "/work/many-5", github_repo = "owner/elsewhere" }, { path = "/work/many-6", github_repo = "owner/elsewhere" }, { path = "/work/many-7", github_repo = "owner/elsewhere" }, { path = "/work/many-8", github_repo = "owner/elsewhere" }, { path = "/work/many-9", github_repo = "owner/elsewhere" }, { path = "/work/many-10", github_repo = "owner/elsewhere" }, { path = "/work/many-11", github_repo = "owner/elsewhere" }, { path = "/work/many-12", github_repo = "owner/elsewhere" }, { path = "/work/many-13", github_repo = "owner/elsewhere" }, { path = "/work/many-14", github_repo = "owner/elsewhere" }, { path = "/work/many-15", github_repo = "owner/elsewhere" }, { path = "/work/many-16", github_repo = "owner/elsewhere" }, { path = "/work/many-17", github_repo = "owner/elsewhere" }, { path = "/work/many-18", github_repo = "owner/elsewhere" }, { path = "/work/many-19", github_repo = "owner/elsewhere" }, { path = "/work/many-20", github_repo = "owner/elsewhere" }, { path = "/work/many-21", github_repo = "owner/elsewhere" }, { path = "/work/many-22", github_repo = "owner/elsewhere" }, { path = "/work/many-23", github_repo = "owner/elsewhere" }, { path = "/work/many-24", github_repo = "owner/elsewhere" }, { path = "/work/many-25", github_repo = "owner/elsewhere" }, { path = "/work/many-26", github_repo = "owner/elsewhere" }, { path = "/work/many-27", github_repo = "owner/elsewhere" }, { path = "/work/many-28", github_repo = "owner/elsewhere" }, { path = "/work/many-29", github_repo = "owner/elsewhere" }, { path = "/work/many-30", github_repo = "owner/elsewhere" }, { path = "/work/many-31", github_repo = "owner/elsewhere" }] }
+
+[[step]]
+path = "/api/v1/workers/other/heartbeat"
+as = "worker:other"
+body = { history_paths = [{ path = "/work/Other-clone", github_repo = "owner/demo" }] }
+
+[[step]]
+path = "/api/v1/workers/reader/history-grants"
+method = "GET"
+as = "worker:reader"
+expect = [{ pointer = "/bindings/*/path", equals = ["/approved/Demo", "/work/Demo-clone"] }]

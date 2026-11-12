@@ -1,0 +1,314 @@
+name = "claude-stream-maps-to-bounded-redacted-upsertable-transcript-entries"
+area = "live"
+description = """
+A recorded Claude Code stream reaches the live transcript as one entry per thinking block, message, tool call, todo
+list and result; malformed events in the stream are ignored and each tool's title follows its input. A tool call is
+one entry that its result replaces (running, then ok), its title comes from the tool's input, a credential in a
+command line is redacted, an oversized output is cut to its end, created files are listed relative to the worktree,
+and the result carries the token usage and cost. The trusted test step publishes its command as one entry with its
+exit code and output. The event log gets only coarse progress events, the first and the terminal event of each step,
+whatever the stream length."""
+guarantees = [6, 12]
+covers = [
+  "tests/test_live_worker.py::test_claude_stream_json_maps_to_upsertable_bounded_redacted_entries",
+  "tests/test_live_worker.py::test_titles_follow_tool_input_and_malformed_events_are_ignored",
+  "tests/test_live_worker.py::test_trusted_test_stage_emits_command_entries",
+  "tests/test_live_worker.py::test_transcript_streams_every_event_while_progress_is_throttled",
+]
+forbidden_strings = ["supersecret-local-value-123"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "import pathlib, sys\nprint('checking fixture')\nprint('all good')\nsys.exit(0 if pathlib.Path('alpha.txt').exists() else 1)\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Looks right\"}", "usage": {}, "structured_output": {"approved": true, "summary": "Looks right"}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["Create alpha.txt"]
+write_files = { "alpha.txt" = "alpha" }
+lines = [
+  '{"type": "system", "subtype": "init", "session_id": "${session_id}", "model": "claude-opus-5-5", "permissionMode": "bypassPermissions", "tools": ["Bash", "Edit"], "claude_code_version": "2.1.312"}',
+  '{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_01A", "role": "assistant", "content": [{"type": "thinking", "thinking": "Inspect the failing test first", "signature": "sig"}]}}',
+  "{\"type\": \"assistant\", \"session_id\": \"${session_id}\", \"message\": {\"id\": \"msg_01A\", \"role\": \"assistant\", \"content\": [{\"type\": \"text\", \"text\": \"I'll run the tests.\"}]}}",
+  '{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_01A", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01", "name": "Bash", "input": {"command": "npm test -- --token=supersecret-local-value-123", "description": "Run tests"}}]}}',
+  '{"type": "user", "session_id": "${session_id}", "message": {"role": "user", "content": [{"tool_use_id": "toolu_01", "type": "tool_result", "is_error": false, "content": [{"type": "text", "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n12 passing"}]}]}, "tool_use_result": {"stdout": "12 passing", "stderr": "", "interrupted": false}}',
+  '{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_01B", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_02", "name": "Write", "input": {"file_path": "${cwd}/src/new.ts", "content": "export const a = 1\n"}}]}}',
+  '{"type": "user", "session_id": "${session_id}", "message": {"role": "user", "content": [{"tool_use_id": "toolu_02", "type": "tool_result", "content": "File created successfully"}]}, "tool_use_result": {"type": "create", "filePath": "${cwd}/src/new.ts"}}',
+  '{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_01C", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_03", "name": "TodoWrite", "input": {"todos": [{"content": "Write tests", "status": "completed", "activeForm": "Writing tests"}, {"content": "Ship it", "status": "in_progress", "activeForm": "Shipping"}]}}]}}',
+  '{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_t0", "content": [{"type": "tool_use", "id": "toolu_t0", "name": "Grep", "input": {"pattern": "def run_", "path": "${cwd}"}}]}}',
+  '{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_t1", "content": [{"type": "tool_use", "id": "toolu_t1", "name": "Glob", "input": {"pattern": "**/*.py"}}]}}',
+  '{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_t2", "content": [{"type": "tool_use", "id": "toolu_t2", "name": "Read", "input": {"file_path": "/elsewhere/a.py"}}]}}',
+  '{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_t3", "content": [{"type": "tool_use", "id": "toolu_t3", "name": "WebFetch", "input": {"url": "https://example.com/doc", "prompt": "summarize"}}]}}',
+  '{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_t4", "content": [{"type": "tool_use", "id": "toolu_t4", "name": "WebSearch", "input": {"query": "python 3.15"}}]}}',
+  '{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_t5", "content": [{"type": "tool_use", "id": "toolu_t5", "name": "Task", "input": {"description": "Audit adapters", "prompt": "long"}}]}}',
+  '{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_t6", "content": [{"type": "tool_use", "id": "toolu_t6", "name": "mcp__docs__fetch", "input": {"limit": 3, "doc": "contract"}}]}}',
+  '{"type": "assistant", "message": "x"}',
+  '{"type": "user", "message": {"content": [null, 3]}}',
+  '{"type": "item.completed", "item": []}',
+  '{"type": "result", "subtype": "success", "is_error": false, "result": "Done", "session_id": "${session_id}", "usage": {"input_tokens": 100, "output_tokens": 20, "service_tier": "standard", "server_tool_use": {"web_search_requests": 0}}, "total_cost_usd": 0.25}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Create alpha.txt", idempotency_key = "req", base_commit = "${head.demo}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "a", title = "Write alpha", prompt = "Create alpha.txt", harness = "claude" }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { impl = "/jobs/[stage=implement]/0/id", tests = "/jobs/[stage=test]/0/id" }
+id = "done"
+
+[[step]]
+path = "/api/v1/jobs/${impl}/transcript"
+method = "GET"
+id = "feed"
+
+[[step]]
+path = "/api/v1/jobs/${tests}/transcript"
+method = "GET"
+id = "commands"
+
+[[step]]
+path = "/api/v1/events?after=0&run_id=${run}"
+method = "GET"
+id = "events"
+
+[[expect]]
+step = "done"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=init-0]/0/kind"
+equals = "system"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=init-0]/0/text"
+contains = "claude-opus-5-5"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=msg_01A:0]/0/kind"
+equals = "reasoning"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=msg_01A:1]/0/kind"
+equals = "message"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=msg_01A:1]/0/text"
+equals = "I'll run the tests."
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=toolu_01]/0/kind"
+equals = "tool"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=toolu_01]/0/status"
+equals = "ok"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=toolu_01]/0/tool/name"
+equals = "Bash"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=toolu_01]/0/tool/title"
+equals = "npm test -- --token=[redacted]"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=toolu_01]/0/output"
+contains = "12 passing"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=toolu_01]/0/output"
+len = 8000
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=toolu_01]"
+len = 1
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=toolu_02]/0/tool/title"
+equals = "src/new.ts"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=toolu_02]/0/files"
+equals = [{ path = "src/new.ts", change = "add" }]
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=toolu_03]/0/kind"
+equals = "todo"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=toolu_03]/0/items"
+equals = [{ text = "Write tests", done = true }, { text = "Ship it", done = false }]
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=result-0]/0/kind"
+equals = "result"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=result-0]/0/status"
+equals = "ok"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=result-0]/0/text"
+equals = "Done"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=result-0]/0/usage/input_tokens"
+equals = 100
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=result-0]/0/usage/output_tokens"
+equals = 20
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=result-0]/0/usage/total_cost_usd"
+equals = 0.25
+
+[[expect]]
+step = "feed"
+pointer = "/job/counts/tools"
+equals = 9
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=toolu_t0]/0/tool/title"
+equals = "def run_"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=toolu_t1]/0/tool/title"
+equals = "**/*.py"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=toolu_t2]/0/tool/title"
+equals = "/elsewhere/a.py"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=toolu_t3]/0/tool/title"
+equals = "https://example.com/doc"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=toolu_t4]/0/tool/title"
+equals = "python 3.15"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=toolu_t5]/0/tool/title"
+equals = "Audit adapters"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=toolu_t6]/0/tool/title"
+equals = "contract"
+
+[[expect]]
+step = "commands"
+pointer = "/entries/[kind=command]"
+len = 1
+
+[[expect]]
+step = "commands"
+pointer = "/entries/[kind=command]/0/status"
+equals = "ok"
+
+[[expect]]
+step = "commands"
+pointer = "/entries/[kind=command]/0/exit_code"
+equals = 0
+
+[[expect]]
+step = "commands"
+pointer = "/entries/[kind=command]/0/tool/name"
+equals = "test"
+
+[[expect]]
+step = "commands"
+pointer = "/entries/[kind=command]/0/tool/title"
+contains = "check.py"
+
+[[expect]]
+step = "commands"
+pointer = "/entries/[kind=command]/0/output"
+contains = "all good"
+
+[[expect]]
+step = "events"
+pointer = "/events/[kind=worker.command.completed]"
+len = 1
+
+[[expect]]
+step = "events"
+pointer = "/events/[kind=worker.progress]/*/data/event_type"
+contains = "system"
+
+[[expect]]
+step = "events"
+pointer = "/events/[kind=worker.progress]/*/data/event_type"
+contains = "result"
+
+[[expect]]
+step = "events"
+pointer = "/events/[kind=worker.progress]/*/data/event_type"
+not_contains = "assistant"
+
+[[expect]]
+step = "events"
+pointer = "/events/[kind=worker.progress]/*/data/event_type"
+not_contains = "user"

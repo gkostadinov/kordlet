@@ -1,0 +1,91 @@
+name = "status-and-details-questions-are-answered-from-recorded-receipts"
+area = "evidence"
+description = """
+A status question about a finished task is answered at once by the controller from its recorded result, without an
+agent step; a details question adds the receipts of the current source cycle, each step with its harness and head, and
+says how many historical receipts were left out."""
+guarantees = []
+covers = ["tests/test_question_evidence.py::test_details_omit_old_plan_dumps_and_show_current_checks_with_historical_counts"]
+
+[fixture.controller]
+evidence_answer_workers = ["evidence-node"]
+
+[fixture.projects.history]
+authorization = "Historical fixture only"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "claude"
+test_commands = [["python3", "-m", "unittest"]]
+completion_action = "verify"
+max_attempts = 1
+
+[fixture.projects.current]
+authorization = "Different project"
+
+[[fixture.workers]]
+id = "builder"
+machine = "build-os"
+projects = ["history"]
+
+[[fixture.workers]]
+id = "evidence-node"
+machine = "current-os"
+harnesses = ["codex"]
+projects = ["current"]
+extra = { evidence_answers = true, evidence_harnesses = ["codex"] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "history", idea = "Historical implementation", idempotency_key = "history", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "code", title = "Code", prompt = "Implement", harness = "codex" }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/workers/builder/claim"
+as = "worker:builder"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+path = "/api/v1/workers/builder/complete"
+as = "worker:builder"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Implemented on Windows", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/workers/builder/claim"
+as = "worker:builder"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+path = "/api/v1/workers/builder/complete"
+as = "worker:builder"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Verified on Ubuntu", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["python3", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+path = "/api/v1/workers/builder/claim"
+as = "worker:builder"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }]
+
+[[step]]
+path = "/api/v1/workers/builder/complete"
+as = "worker:builder"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "{\"approved\":true,\"summary\":\"Looks complete\"}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { orig = "/summary" }
+expect = [{ pointer = "/status", equals = "completed" }]
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "status", kind = "question" }
+expect = [{ pointer = "/message/text", starts_with = "Original workflow status: completed" }, { pointer = "/job", exists = false }]
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "details", kind = "question" }
+expect = [{ pointer = "/message/text", contains = "Current source cycle 0 receipts:" }, { pointer = "/message/text", contains = "- implement: succeeded" }, { pointer = "/message/text", contains = "Historical receipts omitted: 0 jobs" }]

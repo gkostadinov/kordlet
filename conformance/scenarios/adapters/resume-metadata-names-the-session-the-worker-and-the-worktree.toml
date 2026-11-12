@@ -1,0 +1,126 @@
+name = "resume-metadata-names-the-session-the-worker-and-the-worktree"
+area = "adapters"
+description = """
+A persistent session's result carries what the owner needs to resume it on that machine: the provider, the session id,
+the machine and worker, the worktree path, the resume argument vector and a copy command whose path is quoted for a
+POSIX shell, with a hint that says the session lives on that machine."""
+guarantees = []
+covers = ["tests/test_session_links.py::test_posix_resume_quoting_preserves_actual_path_and_machine"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "import pathlib, sys\nprint('checking fixture')\nprint('all good')\nsys.exit(0 if pathlib.Path('alpha.txt').exists() else 1)\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Looks right\"}", "usage": {}, "structured_output": {"approved": true, "summary": "Looks right"}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["Create alpha.txt"]
+write_files = { "alpha.txt" = "alpha" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "done", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Create alpha.txt", idempotency_key = "req", base_commit = "${head.demo}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "a", title = "Write alpha", prompt = "Create alpha.txt", harness = "claude" }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+id = "done"
+
+[[expect]]
+step = "done"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/session_persistent"
+equals = true
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/session/harness"
+equals = "claude"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/session/machine"
+equals = "host-a"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/session/worker_id"
+equals = "worker-1"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/session/stage"
+equals = "implement"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/session/shell"
+equals = "posix"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/session/resumable"
+equals = true
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/session/resume_argv/0"
+equals = "claude"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/session/resume_argv/1"
+equals = "--resume"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/session/copy_command"
+starts_with = "cd -- "
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/session/copy_command"
+contains = " && claude --resume "
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/session/desktop_hint"
+contains = "Claude CLI and Desktop keep separate lists"

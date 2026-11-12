@@ -1,0 +1,151 @@
+name = "codex-app-server-session-maps-turns-tools-plan-and-usage"
+area = "adapters"
+description = """
+When the Codex CLI offers an app server, the worker runs the plan, the implementation and the review as native
+sessions. The structured plan drops the null optional fields the strict schema forces, helper threads on the same
+connection neither end the session nor supply its answer nor add to its token usage, approval requests from the server
+are declined without stopping the turn, tool calls reach the transcript and token usage is the thread's cumulative
+total counted once. This scenario does not steer: the fake app server replays a turn at once, so there is no turn to
+steer."""
+guarantees = [7]
+covers = [
+  "tests/test_native_sessions.py::test_codex_app_server_queue_steer_is_native_turn_steer",
+  "tests/test_native_sessions.py::test_codex_helper_threads_never_end_the_session_or_supply_its_answer",
+  "tests/test_native_sessions.py::test_codex_plan_uses_strict_output_schema_and_drops_nulls",
+  "tests/test_native_sessions.py::test_codex_server_requests_are_declined_never_approved",
+]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["codex"]
+planner_harness = "codex"
+review_harness = "codex"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "import pathlib, sys\nprint('checking fixture')\nprint('all good')\nsys.exit(0 if pathlib.Path('alpha.txt').exists() else 1)\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex"]
+projects = ["demo"]
+extra = { harnesses = { codex = { binary = "${workdir}/bin/codex" } } }
+
+[[provider_script]]
+cli = "codex"
+stage = "plan"
+when_argv = ["app-server"]
+when_stdin = ["Plan this human request"]
+expect_argv = ["app-server"]
+lines = [
+  '{"method": "turn/started", "params": {"threadId": "${session_id}", "turn": {"id": "turn-1", "status": "inProgress"}}}',
+  '{"method": "item/completed", "params": {"threadId": "${session_id}", "turnId": "turn-1", "item": {"type": "agentMessage", "id": "msg-1", "text": "{\"summary\": \"One change\", \"tasks\": [{\"id\": \"a\", \"title\": \"Write alpha\", \"prompt\": \"Create alpha.txt\", \"harness\": \"codex\", \"depends_on\": [], \"requirements\": null}]}", "phase": "final_answer"}}}',
+  '{"method": "thread/tokenUsage/updated", "params": {"threadId": "${session_id}", "turnId": "turn-1", "tokenUsage": {"total": {"inputTokens": 100, "cachedInputTokens": 10, "outputTokens": 5, "reasoningOutputTokens": 0, "totalTokens": 105}, "last": {}}}}',
+  '{"method": "turn/completed", "params": {"threadId": "${session_id}", "turn": {"id": "turn-1", "status": "completed", "items": []}}}',
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "review"
+when_argv = ["app-server"]
+when_stdin = ["Independently review"]
+expect_argv = ["app-server"]
+lines = [
+  '{"method": "turn/started", "params": {"threadId": "${session_id}", "turn": {"id": "turn-1", "status": "inProgress"}}}',
+  '{"method": "item/completed", "params": {"threadId": "${session_id}", "turnId": "turn-1", "item": {"type": "agentMessage", "id": "msg-1", "text": "{\"approved\": true, \"summary\": \"Looks right\"}", "phase": "final_answer"}}}',
+  '{"method": "thread/tokenUsage/updated", "params": {"threadId": "${session_id}", "turnId": "turn-1", "tokenUsage": {"total": {"inputTokens": 100, "cachedInputTokens": 10, "outputTokens": 5, "reasoningOutputTokens": 0, "totalTokens": 105}, "last": {}}}}',
+  '{"method": "turn/completed", "params": {"threadId": "${session_id}", "turn": {"id": "turn-1", "status": "completed", "items": []}}}',
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "implement"
+when_argv = ["app-server"]
+when_stdin = ["Create alpha.txt"]
+expect_argv = ["app-server"]
+write_files = { "alpha.txt" = "alpha" }
+lines = [
+  '{"method": "turn/started", "params": {"threadId": "${session_id}", "turn": {"id": "turn-1", "status": "inProgress"}}}',
+  '{"id": "srv-1", "method": "item/commandExecution/requestApproval", "params": {"threadId": "${session_id}"}}',
+  "{\"method\": \"item/started\", \"params\": {\"threadId\": \"${session_id}\", \"turnId\": \"turn-1\", \"item\": {\"type\": \"commandExecution\", \"id\": \"exec-1\", \"command\": \"/bin/zsh -lc 'npm test'\", \"status\": \"inProgress\", \"aggregatedOutput\": null, \"exitCode\": null}}}",
+  '{"method": "item/commandExecution/outputDelta", "params": {"threadId": "${session_id}", "turnId": "turn-1", "itemId": "exec-1", "delta": "running 3 tests\n"}}',
+  '{"method": "turn/plan/updated", "params": {"threadId": "${session_id}", "turnId": "turn-1", "plan": [{"step": "Run tests", "status": "completed"}, {"step": "Report", "status": "inProgress"}]}}',
+  '{"method": "turn/started", "params": {"threadId": "helper-thread", "turn": {"id": "helper-turn", "status": "inProgress"}}}',
+  '{"method": "item/completed", "params": {"threadId": "helper-thread", "turnId": "helper-turn", "item": {"type": "agentMessage", "id": "helper-msg", "text": "Helper review: not approved"}}}',
+  '{"method": "thread/tokenUsage/updated", "params": {"threadId": "helper-thread", "turnId": "helper-turn", "tokenUsage": {"total": {"inputTokens": 9999, "cachedInputTokens": 0, "outputTokens": 9999, "reasoningOutputTokens": 0, "totalTokens": 19998}, "last": {}}}}',
+  '{"method": "turn/completed", "params": {"threadId": "helper-thread", "turn": {"id": "helper-turn", "status": "completed", "items": []}}}',
+  "{\"method\": \"item/completed\", \"params\": {\"threadId\": \"${session_id}\", \"turnId\": \"turn-1\", \"item\": {\"type\": \"commandExecution\", \"id\": \"exec-1\", \"command\": \"/bin/zsh -lc 'npm test'\", \"status\": \"completed\", \"aggregatedOutput\": \"3 passing\\n\", \"exitCode\": 0}}}",
+  '{"method": "item/agentMessage/delta", "params": {"threadId": "${session_id}", "turnId": "turn-1", "itemId": "msg-1", "delta": "fir"}}',
+  '{"method": "item/completed", "params": {"threadId": "${session_id}", "turnId": "turn-1", "item": {"type": "agentMessage", "id": "msg-1", "text": "first answer", "phase": "final_answer"}}}',
+  '{"method": "thread/tokenUsage/updated", "params": {"threadId": "${session_id}", "turnId": "turn-1", "tokenUsage": {"total": {"inputTokens": 100, "cachedInputTokens": 10, "outputTokens": 5, "reasoningOutputTokens": 0, "totalTokens": 105}, "last": {}}}}',
+  '{"method": "turn/completed", "params": {"threadId": "${session_id}", "turn": {"id": "turn-1", "status": "completed", "items": []}}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Create alpha.txt", idempotency_key = "appserver" }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { impl = "/jobs/[stage=implement]/0/id" }
+id = "done"
+
+[[step]]
+path = "/api/v1/jobs/${impl}/transcript"
+method = "GET"
+id = "feed"
+
+[[expect]]
+step = "done"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=plan]/0/result/data/tasks"
+equals = [{ id = "a", title = "Write alpha", prompt = "Create alpha.txt", harness = "codex", depends_on = [] }]
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/summary"
+equals = "first answer"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/transport"
+equals = "app-server"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/usage"
+equals = { input_tokens = 100, cached_input_tokens = 10, output_tokens = 5, reasoning_output_tokens = 0, total_tokens = 105 }
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/session_id"
+exists = true
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=review]/0/result/data/permission_mode"
+equals = "read_only"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=exec-1]/*/status"
+contains = "ok"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/*/id"
+not_contains = "helper-msg"

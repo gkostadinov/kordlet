@@ -1,0 +1,95 @@
+name = "directory-mappings-are-owner-only-and-take-exactly-a-machine-and-an-absolute-path"
+area = "private_history"
+description = """
+The owner maps an approved source directory of a machine to a project: exactly a machine name and an absolute POSIX or
+Windows path, no relative components, URLs or device paths, repeated mappings stored once, and the mapping reaches the
+grants of the selected workers at once. Workers cannot change mappings."""
+guarantees = [8, 10]
+covers = ["tests/test_private_history.py::test_windows_cwd_parent_move_accepts_two_exact_approved_bindings"]
+
+[fixture.controller]
+session_history = { answer_workers = ["reader"], worker_nodes = { reader = "node-a" } }
+history_worker_projects = { reader = ["demo"] }
+
+[fixture.projects.demo]
+authorization = "Private question fixture"
+history_only = true
+allowed_harnesses = ["codex"]
+github_repo = "owner/demo"
+history_directories = []
+
+[[fixture.workers]]
+id = "reader"
+machine = "operational-machine"
+harnesses = ["codex"]
+extra = { evidence_answers = true, evidence_harnesses = ["codex"], private_history = true, private_history_node = "node-a" }
+
+[[fixture.workers]]
+id = "other"
+machine = "other-machine"
+harnesses = ["codex"]
+
+[[step]]
+path = "/api/v1/workers/reader/history-grants"
+method = "GET"
+as = "worker:reader"
+expect = [{ pointer = "/bindings", equals = [] }]
+
+[[step]]
+path = "/api/v1/projects/demo/directories"
+body = { machine = "node-a", path = "/approved/Demo" }
+
+[[step]]
+path = "/api/v1/projects/demo/directories"
+body = { machine = "node-a", path = "/approved/Demo" }
+
+[[step]]
+path = "/api/v1/projects/demo/directories"
+body = { machine = "windows-pc", path = "C:\\Users\\Person\\Demo\\build\\qa" }
+
+[[step]]
+path = "/api/v1/projects/demo/directories"
+method = "GET"
+expect = [{ pointer = "/bindings", len = 2 }]
+
+[[step]]
+path = "/api/v1/workers/reader/history-grants"
+method = "GET"
+as = "worker:reader"
+expect = [{ pointer = "/bindings/*/path", equals = ["/approved/Demo", "C:\\Users\\Person\\Demo\\build\\qa"] }]
+
+[[step]]
+path = "/api/v1/projects/demo/directories"
+body = { machine = "node-a", path = "relative/path" }
+status = 400
+
+[[step]]
+path = "/api/v1/projects/demo/directories"
+body = { machine = "node-a", path = "/approved/../secret" }
+status = 400
+
+[[step]]
+path = "/api/v1/projects/demo/directories"
+body = { machine = "node-a", path = "https://example.com/approved" }
+status = 400
+
+[[step]]
+path = "/api/v1/projects/demo/directories"
+body = { machine = "node-a", path = "\\\\?\\C:\\device" }
+status = 400
+
+[[step]]
+path = "/api/v1/projects/demo/directories"
+body = { machine = "Studio PC", path = "/approved/Demo" }
+status = 400
+
+[[step]]
+path = "/api/v1/projects/demo/directories"
+body = { machine = "node-a", path = "/approved/Demo", subtree = true }
+status = 400
+
+[[step]]
+path = "/api/v1/projects/demo/directories"
+as = "worker:reader"
+body = { machine = "node-a", path = "/approved/Demo" }
+status = 403

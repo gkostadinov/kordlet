@@ -1,0 +1,51 @@
+name = "transcript-exports-as-markdown-for-a-job-and-for-a-task"
+area = "live"
+description = """
+A job's transcript and a whole task's transcript export as Markdown with the task title, the tool line, its output and
+the agent's messages."""
+guarantees = []
+covers = ["tests/test_live_api.py::test_markdown_export"]
+
+[fixture.controller]
+evidence_answer_workers = ["alpha"]
+
+[fixture.projects.demo]
+authorization = "Implement the local test fixture"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+test_commands = [["python3", "-m", "unittest"]]
+max_parallel = 2
+max_attempts = 1
+
+[[fixture.workers]]
+id = "alpha"
+machine = "mac"
+projects = ["demo"]
+extra = { evidence_answers = true, evidence_harnesses = ["codex", "claude"], interactive_lane = true }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export\nKeep filters", idempotency_key = "one" }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/workers/alpha/claim"
+as = "worker:alpha"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+
+[[step]]
+path = "/api/v1/workers/alpha/transcript"
+as = "worker:alpha"
+body = { job_id = "${job}", lease_token = "${token}", entries = [{ id = "t1", kind = "tool", ts = 1000.0, tool = { name = "Bash", title = "npm test", input = "{}" }, status = "ok", output = "3 passed" }, { id = "m1", kind = "message", ts = 1000.0, text = "All green." }] }
+
+[[step]]
+path = "/api/v1/runs/${run}/transcript?format=md"
+method = "GET"
+expect = [{ pointer = "", contains = "# Add CSV export" }, { pointer = "", contains = "**Bash** npm test" }, { pointer = "", contains = "3 passed" }]
+
+[[step]]
+path = "/api/v1/jobs/${job}/transcript?format=md"
+method = "GET"
+expect = [{ pointer = "", contains = "All green." }]

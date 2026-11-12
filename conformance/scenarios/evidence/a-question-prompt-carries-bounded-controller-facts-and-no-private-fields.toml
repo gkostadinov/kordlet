@@ -1,0 +1,87 @@
+name = "a-question-prompt-carries-bounded-controller-facts-and-no-private-fields"
+area = "evidence"
+description = """
+The prompt of a context-only answer holds the task's controller facts (its status, the latest test and review receipts
+with their heads, linked actions and counts of historical receipts), the controller evidence of each step, the
+conversation and the question, and nothing the controller keeps private: no lease token, no worker credential, no
+command line."""
+guarantees = [6, 9]
+covers = ["tests/test_question_evidence.py::test_fact_whitelist_excludes_private_context_headers_and_unknown_metadata", "tests/test_question_evidence.py::test_pending_linked_merge_and_source_destination_are_in_readonly_question_prompt"]
+
+[fixture.controller]
+evidence_answer_workers = ["evidence-node"]
+
+[fixture.projects.history]
+authorization = "Historical fixture only"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "claude"
+test_commands = [["python3", "-m", "unittest"]]
+completion_action = "verify"
+max_attempts = 1
+
+[fixture.projects.current]
+authorization = "Different project"
+
+[[fixture.workers]]
+id = "builder"
+machine = "build-os"
+projects = ["history"]
+
+[[fixture.workers]]
+id = "evidence-node"
+machine = "current-os"
+harnesses = ["codex"]
+projects = ["current"]
+extra = { evidence_answers = true, evidence_harnesses = ["codex"] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "history", idea = "Historical implementation", idempotency_key = "history", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "code", title = "Code", prompt = "Implement", harness = "codex" }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/workers/builder/claim"
+as = "worker:builder"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+path = "/api/v1/workers/builder/complete"
+as = "worker:builder"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Implemented on Windows", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/workers/builder/claim"
+as = "worker:builder"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+path = "/api/v1/workers/builder/complete"
+as = "worker:builder"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Verified on Ubuntu", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["python3", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+path = "/api/v1/workers/builder/claim"
+as = "worker:builder"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }]
+
+[[step]]
+path = "/api/v1/workers/builder/complete"
+as = "worker:builder"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "{\"approved\":true,\"summary\":\"Looks complete\"}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { orig = "/summary" }
+expect = [{ pointer = "/status", equals = "completed" }]
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Which branch is this using, and is the merge finished?", kind = "question" }
+expect = [{ pointer = "/job/prompt", contains = "Run:\n{" }, { pointer = "/job/prompt", contains = "\nController evidence:\n{" }, { pointer = "/job/prompt", contains = "\nConversation:\n[" }, { pointer = "/job/prompt", contains = "\nQuestion:\nWhich branch is this using, and is the merge finished?" }, { pointer = "/job/prompt", contains = "\"latest_checks\": {\"test\": {\"id\": " }, { pointer = "/job/prompt", contains = "\"linked_actions\": []" }, { pointer = "/job/prompt", contains = "\"historical_counts\": {\"jobs\": 0" }, { pointer = "/job/prompt", not_contains = "lease_token" }, { pointer = "/job/prompt", not_contains = "argv" }, { pointer = "/job/prompt", not_contains = "token_file" }, { pointer = "/job/evidence_only", equals = true }, { pointer = "/job/stage", equals = "answer" }]

@@ -1,0 +1,121 @@
+name = "steering-is-idempotent-delivered-on-heartbeat-and-settled"
+area = "live"
+description = """
+Steering needs a live session the worker already reported. An idempotency key makes a repeat return the same steer,
+the worker receives pending steers on its heartbeat, the transcript acknowledgement marks one applied (and a repeat
+leaves it applied), a worker error rejects one with its reason and keeps the owner's text, and a steer still pending
+when the job completes is rejected as undelivered."""
+guarantees = [15]
+covers = ["tests/test_live_api.py::test_steering_lifecycle"]
+
+[fixture.controller]
+evidence_answer_workers = ["alpha"]
+
+[fixture.projects.demo]
+authorization = "Implement the local test fixture"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+test_commands = [["python3", "-m", "unittest"]]
+max_parallel = 2
+max_attempts = 1
+
+[[fixture.workers]]
+id = "alpha"
+machine = "mac"
+projects = ["demo"]
+extra = { evidence_answers = true, evidence_harnesses = ["codex", "claude"], interactive_lane = true }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export\nKeep filters", idempotency_key = "one" }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/workers/alpha/claim"
+as = "worker:alpha"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+
+[[step]]
+path = "/api/v1/jobs/${job}/steer"
+body = { text = "Focus on the API first" }
+status = 409
+expect = [{ pointer = "/error", contains = "not reported a live session" }]
+
+[[step]]
+path = "/api/v1/workers/alpha/transcript"
+as = "worker:alpha"
+body = { job_id = "${job}", lease_token = "${token}", entries = [{ id = "init-0", kind = "system", ts = 1000.0, text = "Session started" }] }
+
+[[step]]
+path = "/api/v1/jobs/${job}/steer"
+body = { text = "Focus on the API first", mode = "interrupt", idempotency_key = "k1" }
+save = { steer = "/steer/id" }
+
+[[step]]
+path = "/api/v1/jobs/${job}/steer"
+body = { text = "Focus on the API first", mode = "interrupt", idempotency_key = "k1" }
+expect = [{ pointer = "/steer/id", equals = "${steer}" }]
+
+[[step]]
+path = "/api/v1/workers/alpha/heartbeat"
+as = "worker:alpha"
+body = { job_id = "${job}", lease_token = "${token}" }
+expect = [{ pointer = "/steer/*/id", equals = ["${steer}"] }, { pointer = "/steer/0/mode", equals = "interrupt" }]
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [{ pointer = "/messages/[kind=steer]", len = 1 }]
+
+[[step]]
+path = "/api/v1/workers/alpha/transcript"
+as = "worker:alpha"
+body = { job_id = "${job}", lease_token = "${token}", entries = [{ id = "steer-${steer}", kind = "user", ts = 1000.0, steer_id = "${steer}", text = "Focus on the API first", turn = 1 }] }
+expect = [{ pointer = "/steer", equals = [] }]
+
+[[step]]
+path = "/api/v1/jobs/${job}/transcript"
+method = "GET"
+expect = [{ pointer = "/job/steering/0/status", equals = "applied" }, { pointer = "/entries/[id=steer-${steer}]/0/status", equals = "applied" }]
+
+[[step]]
+path = "/api/v1/workers/alpha/transcript"
+as = "worker:alpha"
+body = { job_id = "${job}", lease_token = "${token}", entries = [{ id = "again", kind = "user", ts = 1000.0, steer_id = "${steer}", text = "Focus on the API first" }] }
+
+[[step]]
+path = "/api/v1/jobs/${job}/transcript"
+method = "GET"
+expect = [{ pointer = "/entries/[id=steer-${steer}]/0/status", equals = "applied" }]
+
+[[step]]
+path = "/api/v1/jobs/${job}/steer"
+body = { text = "Second" }
+save = { rejected = "/steer/id" }
+
+[[step]]
+path = "/api/v1/workers/alpha/transcript"
+as = "worker:alpha"
+body = { job_id = "${job}", lease_token = "${token}", entries = [{ id = "x", kind = "system", ts = 1000.0, steer_id = "${rejected}", status = "error", text = "Steering unavailable: no session" }] }
+
+[[step]]
+path = "/api/v1/jobs/${job}/transcript"
+method = "GET"
+expect = [{ pointer = "/entries/[id=steer-${rejected}]/0/kind", equals = "user" }, { pointer = "/entries/[id=steer-${rejected}]/0/status", equals = "rejected" }, { pointer = "/entries/[id=steer-${rejected}]/0/text", equals = "Second" }, { pointer = "/entries/[id=steer-${rejected}]/0/reason", contains = "no session" }]
+
+[[step]]
+path = "/api/v1/jobs/${job}/steer"
+body = { text = "Too late" }
+save = { late = "/steer/id" }
+
+[[step]]
+path = "/api/v1/workers/alpha/complete"
+as = "worker:alpha"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "stopped" } }
+
+[[step]]
+path = "/api/v1/jobs/${job}/transcript"
+method = "GET"
+expect = [{ pointer = "/job/steering/[id=${late}]/0/status", equals = "rejected" }, { pointer = "/job/steering/[id=${late}]/0/reason", contains = "finished before" }]

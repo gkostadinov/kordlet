@@ -1,0 +1,132 @@
+name = "steering-is-refused-when-it-cannot-reach-an-agent"
+area = "live"
+description = """
+The controller refuses steering for a trusted command step, for a context-only answer, for a job that is no longer
+running, and beyond ten steering messages for one agent; each refusal is a conflict that says why and leaves the job
+untouched. A running agent step reports it is steerable; a command step reports it is not."""
+guarantees = [12]
+covers = ["tests/test_live_worker.py::test_ten_turn_cap_dedupe_and_rejections", "tests/test_live_worker.py::test_unsteerable_stages_and_missing_session_reject_without_resuming", "tests/test_live_worker.py::test_steering_reaches_run_harness_only_for_steerable_agent_stages"]
+
+[fixture.controller]
+evidence_answer_workers = ["alpha"]
+
+[fixture.projects.demo]
+authorization = "Implement the local test fixture"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+test_commands = [["python3", "-m", "unittest"]]
+max_parallel = 2
+max_attempts = 1
+
+[[fixture.workers]]
+id = "alpha"
+machine = "mac"
+projects = ["demo"]
+extra = { evidence_answers = true, evidence_harnesses = ["codex", "claude"], interactive_lane = true }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement the export", idempotency_key = "cap", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "code", title = "Code", prompt = "Implement", harness = "codex" }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/workers/alpha/claim"
+as = "worker:alpha"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+path = "/api/v1/workers/alpha/transcript"
+as = "worker:alpha"
+body = { job_id = "${job}", lease_token = "${token}", entries = [{ id = "m", kind = "message", ts = 1000.0, text = "Working" }] }
+
+[[step]]
+path = "/api/v1/jobs/${job}/transcript"
+method = "GET"
+expect = [{ pointer = "/job/steerable", equals = true }]
+
+[[step]]
+path = "/api/v1/jobs/${job}/steer"
+body = { text = "Guidance 1" }
+
+[[step]]
+path = "/api/v1/jobs/${job}/steer"
+body = { text = "Guidance 2" }
+
+[[step]]
+path = "/api/v1/jobs/${job}/steer"
+body = { text = "Guidance 3" }
+
+[[step]]
+path = "/api/v1/jobs/${job}/steer"
+body = { text = "Guidance 4" }
+
+[[step]]
+path = "/api/v1/jobs/${job}/steer"
+body = { text = "Guidance 5" }
+
+[[step]]
+path = "/api/v1/jobs/${job}/steer"
+body = { text = "Guidance 6" }
+
+[[step]]
+path = "/api/v1/jobs/${job}/steer"
+body = { text = "Guidance 7" }
+
+[[step]]
+path = "/api/v1/jobs/${job}/steer"
+body = { text = "Guidance 8" }
+
+[[step]]
+path = "/api/v1/jobs/${job}/steer"
+body = { text = "Guidance 9" }
+
+[[step]]
+path = "/api/v1/jobs/${job}/steer"
+body = { text = "Guidance 10" }
+
+[[step]]
+path = "/api/v1/jobs/${job}/steer"
+body = { text = "One too many" }
+status = 409
+expect = [{ pointer = "/error", contains = "maximum of 10" }]
+
+[[step]]
+path = "/api/v1/jobs/${job}/transcript"
+method = "GET"
+expect = [{ pointer = "/job/steering", len = 10 }, { pointer = "/job/steerable", equals = false }]
+
+[[step]]
+path = "/api/v1/workers/alpha/complete"
+as = "worker:alpha"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Implemented", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/jobs/${job}/steer"
+body = { text = "After the end" }
+status = 409
+expect = [{ pointer = "/error", contains = "not running" }]
+
+[[step]]
+path = "/api/v1/workers/alpha/claim"
+as = "worker:alpha"
+body = {}
+save = { tests = "/job/id", tests_token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+path = "/api/v1/workers/alpha/transcript"
+as = "worker:alpha"
+body = { job_id = "${tests}", lease_token = "${tests_token}", entries = [{ id = "cmd", kind = "command", ts = 1000.0, tool = { name = "test", title = "python3 -m unittest" }, status = "running" }] }
+
+[[step]]
+path = "/api/v1/jobs/${tests}/transcript"
+method = "GET"
+expect = [{ pointer = "/job/steerable", equals = false }]
+
+[[step]]
+path = "/api/v1/jobs/${tests}/steer"
+body = { text = "Skip the slow case" }
+status = 409
+expect = [{ pointer = "/error", contains = "Trusted command stages cannot be steered" }]

@@ -1,0 +1,175 @@
+name = "a-failed-context-answer-is-retried-as-the-same-step-and-reply"
+area = "evidence"
+description = """
+The owner can retry a failed context-only answer. The retry is idempotent by its key and a different job under the
+same key is a conflict, the question keeps its reply message and its place in the conversation, the finished task's
+status and summary do not change, the retried step is claimed again as attempt 2 with the same evidence scope and
+still no checkout (a second retry while that step waits is a conflict), and the new answer replaces the reply's text
+while the failed attempt stays in the step's history. A succeeded implementation step cannot be retried through this
+route."""
+guarantees = [9, 15]
+covers = [
+  "tests/test_answer_retry.py::test_retry_keeps_question_reply_identity_and_completed_summary",
+  "tests/test_answer_retry.py::test_retried_question_receipt_survives_restart_and_conflicting_key_rejected",
+  "tests/test_answer_retry.py::test_read_only_answer_can_retry_after_publication_but_cannot_replay_it",
+  "tests/test_answer_retry.py::test_attempt_limit_and_active_job_reject_without_duplicate_question",
+]
+
+[fixture.controller]
+evidence_answer_workers = ["evidence-node"]
+
+[fixture.projects.history]
+authorization = "Historical fixture only"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "claude"
+test_commands = [["python3", "-m", "unittest"]]
+completion_action = "verify"
+max_attempts = 3
+
+[fixture.projects.current]
+authorization = "Different project"
+
+[[fixture.workers]]
+id = "builder"
+machine = "build-os"
+projects = ["history"]
+
+[[fixture.workers]]
+id = "evidence-node"
+machine = "current-os"
+harnesses = ["codex"]
+projects = ["current"]
+extra = { evidence_answers = true, evidence_harnesses = ["codex"] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "history", idea = "Historical implementation", idempotency_key = "history", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "code", title = "Code", prompt = "Implement", harness = "codex" }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/workers/builder/claim"
+as = "worker:builder"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+path = "/api/v1/workers/builder/complete"
+as = "worker:builder"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Implemented on Windows", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/workers/builder/claim"
+as = "worker:builder"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+path = "/api/v1/workers/builder/complete"
+as = "worker:builder"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Verified on Ubuntu", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["python3", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+path = "/api/v1/workers/builder/claim"
+as = "worker:builder"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }]
+
+[[step]]
+path = "/api/v1/workers/builder/complete"
+as = "worker:builder"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "{\"approved\":true,\"summary\":\"Looks complete\"}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { orig = "/summary" }
+expect = [{ pointer = "/status", equals = "completed" }]
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { impl = "/jobs/[stage=implement]/0/id" }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Why this decision?", idempotency_key = "question" }
+
+[[step]]
+path = "/api/v1/workers/evidence-node/claim"
+as = "worker:evidence-node"
+body = {}
+save = { answer = "/job/id", answer_token = "/job/lease_token", sha = "/job/evidence_context_sha256" }
+
+[[step]]
+path = "/api/v1/workers/evidence-node/complete"
+as = "worker:evidence-node"
+body = { job_id = "${answer}", lease_token = "${answer_token}", result = { ok = false, summary = "Context unavailable", data = { failure = { category = "context", transient = false } } } }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { user_id = "/messages/2/id", reply_id = "/messages/3/id" }
+expect = [{ pointer = "/messages", len = 4 }]
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [{ pointer = "/messages/-1/in_reply_to", equals = "${user_id}" }]
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${answer}", idempotency_key = "retry" }
+save = { retry = "" }
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${answer}", idempotency_key = "retry" }
+expect = [{ pointer = "", equals = "${retry}" }]
+
+[[step]]
+restart_controller = true
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${answer}", idempotency_key = "retry" }
+expect = [{ pointer = "", equals = "${retry}" }]
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "other-job", idempotency_key = "retry" }
+status = 409
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${answer}", idempotency_key = "again" }
+status = 409
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [{ pointer = "/messages/-1/id", equals = "${reply_id}" }, { pointer = "/messages/-1/in_reply_to", equals = "${user_id}" }, { pointer = "/status", equals = "completed" }, { pointer = "/summary", equals = "${orig}" }, { pointer = "/messages", len = 4 }]
+
+[[step]]
+path = "/api/v1/workers/evidence-node/claim"
+as = "worker:evidence-node"
+body = {}
+save = { answer = "/job/id", answer_token = "/job/lease_token", sha = "/job/evidence_context_sha256" }
+expect = [{ pointer = "/job/attempt", equals = 2 }, { pointer = "/job/workspace", equals = {} }, { pointer = "/job/evidence_only", equals = true }]
+
+[[step]]
+path = "/api/v1/workers/evidence-node/complete"
+as = "worker:evidence-node"
+body = { job_id = "${answer}", lease_token = "${answer_token}", result = { ok = true, summary = "A scoped answer.", data = { answer = { source = "agent_evidence", checkout = false, tool_policy = "context_only", context_sha256 = "${sha}" } } } }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [{ pointer = "/messages", len = 4 }, { pointer = "/messages/-1/text", equals = "A scoped answer." }, { pointer = "/messages/-1/id", equals = "${reply_id}" }, { pointer = "/summary", equals = "${orig}" }, { pointer = "/jobs/[stage=answer]/0/attempt_history/-1/result/ok", equals = false }]
+
+[[step]]
+path = "/api/v1/runs/${run}/retry"
+body = { job_id = "${impl}", idempotency_key = "implementation-retry" }
+status = 409

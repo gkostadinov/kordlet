@@ -1,0 +1,11 @@
+{"type": "thread.started", "thread_id": "${session_id}"}
+{"type": "turn.started"}
+{"type": "item.started", "item": {"id": "item_0", "type": "command_execution", "command": "/bin/zsh -lc 'npm test'", "aggregated_output": "", "exit_code": null, "status": "in_progress"}}
+{"type": "item.completed", "item": {"id": "item_0", "type": "command_execution", "command": "/bin/zsh -lc 'npm test'", "aggregated_output": "1 failing\n", "exit_code": 1, "status": "failed"}}
+{"type": "item.completed", "item": {"id": "item_1", "type": "file_change", "status": "completed", "changes": [{"path": "${cwd}/src/a.ts", "kind": "update"}, {"path": "${cwd}/old.ts", "kind": "delete"}]}}
+{"type": "item.updated", "item": {"id": "item_2", "type": "todo_list", "items": [{"text": "Fix test", "completed": true}, {"text": "Rerun", "completed": false}]}}
+{"type": "item.completed", "item": {"id": "item_3", "type": "mcp_tool_call", "server": "docs", "tool": "search", "arguments": {"query": "live feed"}, "result": {"content": [{"type": "text", "text": "3 hits"}]}, "status": "completed"}}
+{"type": "item.completed", "item": {"id": "item_4", "type": "web_search", "query": "codex resume flags"}}
+{"type": "item.completed", "item": {"id": "item_5", "type": "reasoning", "text": "Thinking about it"}}
+{"type": "item.completed", "item": {"id": "item_9", "type": "agent_message", "text": "turn one"}}
+{"type": "turn.completed", "usage": {"input_tokens": 50, "cached_input_tokens": 10, "output_tokens": 5}}

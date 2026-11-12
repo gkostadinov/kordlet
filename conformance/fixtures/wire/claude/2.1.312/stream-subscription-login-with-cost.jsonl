@@ -1,0 +1,2 @@
+{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}", "apiKeySource": "none"}
+{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "done", "usage": {"input_tokens": 42}, "total_cost_usd": 0.02}

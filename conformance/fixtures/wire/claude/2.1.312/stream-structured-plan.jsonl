@@ -1,0 +1,2 @@
+{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}
+{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "", "usage": {}, "structured_output": {"summary": "One change", "tasks": [{"id": "a", "title": "Write alpha", "prompt": "Create alpha.txt", "harness": "claude", "depends_on": []}]}}
