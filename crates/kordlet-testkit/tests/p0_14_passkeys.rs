@@ -10,13 +10,17 @@
 //!
 //! The system comes from [`make_sut`], the same factory shape as `p0_05_conformance`, so the Rust controller joins
 //! by adding its arm there and these checks then run against its verifier unchanged. Against the Python oracle
-//! (v1 installed with its optional `passkeys` extra, `webauthn==3.0.1`) they are the `auth` area's ceremonies:
-//! `cargo xtask conformance --sut python --area auth` runs them after the scenarios of the area (`passkeys` in
-//! `xtask/src/conformance.rs`).
+//! (v1 installed with its optional `passkeys` extra, `webauthn==3.0.1`) they are the `auth` area's ceremonies.
 //!
-//! The tests run only when `KORDLET_CONFORMANCE_SUT` is set. Against the oracle they then fail loudly when the
-//! interpreter named by `KORDLET_PYTHON` (default `python3`) lacks the extra, so a missing dependency can never pass
-//! for a green run:
+//! The tests run only when `KORDLET_CONFORMANCE_SUT` is set, and they are not run by anything else yet:
+//! `cargo xtask conformance --sut python --area auth` runs the TOML scenarios of the area through
+//! `p0_05_conformance` and does not know this file, so `cargo test --workspace` and `cargo xtask ci` skip every test
+//! below (each says so on standard error) and the counter, user-verification and origin rules are checked only when
+//! someone runs the command below. The change that closes this is `scenarios()` in `xtask/src/conformance.rs`
+//! (work package P0-05), which has to run this file with `KORDLET_CONFORMANCE_SUT` and `KORDLET_PYTHON` set when the
+//! area is `auth`; until it does, run the tests by hand. Against the oracle they fail loudly when the interpreter
+//! named by `KORDLET_PYTHON` (default `python3`) lacks the extra, so a missing dependency can never pass for a green
+//! run:
 //!
 //! ```text
 //! python3 -m venv .venv && .venv/bin/pip install 'webauthn==3.0.1'

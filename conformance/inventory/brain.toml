@@ -3,6 +3,13 @@
 # listed with their reason; the controller behaviour the bridge's tools lead to is pinned by the scenarios of this
 # area. tests/test_brain_scope.py, the other brain test file, belongs to the `core` inventory: its scenarios are among
 # the first forty.
+#
+# HAND-OFF to P10-07. No oracle pins the dropped tests until the bridge is rebuilt in Rust. Until then the bridge is
+# unmodified v1 code, still the one brains run through the controller flip, and v1's own test file keeps pinning it. Several
+# dropped tests hold security rules of the bridge: tools map only to fixed controller routes, invalid arguments cannot
+# build a path or a shell command, secret-shaped strings are redacted, and oversized input stops before later text is
+# executed. P10-07 rebuilds the bridge and has to port every dropped test below by name, not only the file; this list is
+# that handover, and the work package's test list has to name the same functions.
 
 area = "brain"
 

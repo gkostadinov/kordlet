@@ -1,13 +1,18 @@
 # Every test of tests/test_auth.py. Passkey ceremonies need a WebAuthn authenticator, which a TOML step cannot be: the
 # response must be signed over a challenge the controller chose a moment ago. Those tests are run by
 # crates/kordlet-testkit/tests/p0_14_passkeys.rs against the same system under test, with the software authenticator
-# of crates/kordlet-testkit/src/soft_passkey.rs, and listed here with the reason.
+# of crates/kordlet-testkit/src/soft_passkey.rs, and listed here with the reason. They run only when
+# KORDLET_CONFORMANCE_SUT names a system and only by hand (see the header of that file for the command), because
+# `cargo xtask conformance --area auth` runs the TOML scenarios alone until it is changed to run that file too.
 #
 # NOT COVERED: that a session cookie authenticates later requests, and that logout ends a session. v1 checks both
 # (`session_identity(cookie)` and `logout(cookie)` in the two tests below), but the oracle's HTTP relay returns no
-# response headers, so the `Set-Cookie` of a ceremony is never seen. Until work package P0-05 returns the headers of
-# an `HttpResponse` and lets a step send a saved cookie, sessions are read through the owner's device list only, and
-# only the malformed-or-unknown-cookie half of the cookie rules has a scenario.
+# response headers, so the `Set-Cookie` of a ceremony is never seen. The change belongs to work package P0-05: add
+# `headers: Vec<(String, String)>` to `sut::HttpResponse` (filled by `conformance/python/sut_shim.py`, which returns only
+# the content type today, and by `python_sut.rs`) and let a step's `save` read one header. A step can already send a
+# `Cookie` request header, so nothing else is missing; the passkey test file then gets a cookie-authentication and a
+# logout check. Until then sessions are read through the owner's device list only, and only the malformed-or-unknown-cookie
+# half of the cookie rules has a scenario.
 
 area = "auth"
 
