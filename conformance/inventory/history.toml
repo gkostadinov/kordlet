@@ -1,0 +1,66 @@
+# Every test of tests/test_session_history.py. The importer reads the private archive through a reader that v1 reaches at a
+# fixed address; the tests of imported conversations therefore need a fake reader that the scenario runner cannot provide, and
+# are listed with that reason. What a controller does with a history-only project, and how it reports the importer, is
+# pinned by the scenarios.
+
+area = "history"
+
+[[test]]
+test = "tests/test_session_history.py::test_import_is_metadata_only_done_without_execution"
+dropped = "it needs the private archive reader, which v1 reaches at the fixed loopback address 127.0.0.1:8785 with a credential file; a scenario cannot stand up a server at a fixed address that several scenarios share. Run as a Rust test of the history importer with a fake reader in P1-20"
+
+[[test]]
+test = "tests/test_session_history.py::test_history_pages_keep_live_cards_and_scope_counts_without_skipping"
+dropped = "it needs the private archive reader, which v1 reaches at the fixed loopback address 127.0.0.1:8785 with a credential file; a scenario cannot stand up a server at a fixed address that several scenarios share. Run as a Rust test of the history importer with a fake reader in P1-20"
+
+[[test]]
+test = "tests/test_session_history.py::test_duplicate_and_updated_scan_preserve_questions"
+dropped = "it needs the private archive reader, which v1 reaches at the fixed loopback address 127.0.0.1:8785 with a credential file; a scenario cannot stand up a server at a fixed address that several scenarios share. Run as a Rust test of the history importer with a fake reader in P1-20"
+
+[[test]]
+test = "tests/test_session_history.py::test_catalog_cannot_start_code_jobs"
+scenarios = ["a-history-only-project-cannot-start-code-or-automatic-cards"]
+
+[[test]]
+test = "tests/test_session_history.py::test_active_subagent_wrong_directory_and_provider_are_not_imported"
+dropped = "it needs the private archive reader, which v1 reaches at the fixed loopback address 127.0.0.1:8785 with a credential file; a scenario cannot stand up a server at a fixed address that several scenarios share. Run as a Rust test of the history importer with a fake reader in P1-20"
+
+[[test]]
+test = "tests/test_session_history.py::test_question_claims_private_context_without_checkout_or_public_reference"
+dropped = "it needs the private archive reader, which v1 reaches at the fixed loopback address 127.0.0.1:8785 with a credential file; a scenario cannot stand up a server at a fixed address that several scenarios share. Run as a Rust test of the history importer with a fake reader in P1-20"
+
+[[test]]
+test = "tests/test_session_history.py::test_scope_removed_does_not_fall_back_to_regular_repository"
+dropped = "it needs the private archive reader, which v1 reaches at the fixed loopback address 127.0.0.1:8785 with a credential file; a scenario cannot stand up a server at a fixed address that several scenarios share. Run as a Rust test of the history importer with a fake reader in P1-20"
+
+[[test]]
+test = "tests/test_session_history.py::test_reader_outage_preserves_imported_records"
+scenarios = ["an-unreachable-private-archive-is-reported-unavailable-without-its-details"]
+
+[[test]]
+test = "tests/test_session_history.py::test_known_kordlet_session_is_not_duplicated"
+dropped = "it needs the private archive reader, which v1 reaches at the fixed loopback address 127.0.0.1:8785 with a credential file; a scenario cannot stand up a server at a fixed address that several scenarios share. Run as a Rust test of the history importer with a fake reader in P1-20"
+
+[[test]]
+test = "tests/test_session_history.py::test_exact_hub_card_is_linked_without_moving_active_lane"
+dropped = "it needs the private archive reader, which v1 reaches at the fixed loopback address 127.0.0.1:8785 with a credential file; a scenario cannot stand up a server at a fixed address that several scenarios share. Run as a Rust test of the history importer with a fake reader in P1-20"
+
+[[test]]
+test = "tests/test_session_history.py::test_pinned_archive_key_rejects_source_header_rewrites_and_preserves_questions"
+dropped = "it needs the private archive reader, which v1 reaches at the fixed loopback address 127.0.0.1:8785 with a credential file; a scenario cannot stand up a server at a fixed address that several scenarios share. Run as a Rust test of the history importer with a fake reader in P1-20"
+
+[[test]]
+test = "tests/test_session_history.py::test_directory_can_change_only_within_the_same_approved_project"
+dropped = "it needs the private archive reader, which v1 reaches at the fixed loopback address 127.0.0.1:8785 with a credential file; a scenario cannot stand up a server at a fixed address that several scenarios share. Run as a Rust test of the history importer with a fake reader in P1-20"
+
+[[test]]
+test = "tests/test_session_history.py::test_same_source_identity_key_rotation_rebinds_one_durable_card_and_run"
+dropped = "it needs the private archive reader, which v1 reaches at the fixed loopback address 127.0.0.1:8785 with a credential file; a scenario cannot stand up a server at a fixed address that several scenarios share. Run as a Rust test of the history importer with a fake reader in P1-20"
+
+[[test]]
+test = "tests/test_session_history.py::test_history_followup_survives_original_hub_card_rebuild"
+dropped = "it needs the private archive reader, which v1 reaches at the fixed loopback address 127.0.0.1:8785 with a credential file; a scenario cannot stand up a server at a fixed address that several scenarios share. Run as a Rust test of the history importer with a fake reader in P1-20"
+
+[[test]]
+test = "tests/test_session_history.py::test_history_controller_allowlist_is_separate_but_local_isolation_optin_required"
+dropped = "it needs the private archive reader, which v1 reaches at the fixed loopback address 127.0.0.1:8785 with a credential file; a scenario cannot stand up a server at a fixed address that several scenarios share. Run as a Rust test of the history importer with a fake reader in P1-20"

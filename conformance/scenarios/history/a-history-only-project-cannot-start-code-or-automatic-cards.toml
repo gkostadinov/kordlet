@@ -1,0 +1,58 @@
+name = "a-history-only-project-cannot-start-code-or-automatic-cards"
+area = "history"
+description = """
+A project that exists only to hold imported conversation history refuses to start a run, refuses a card that would start
+automatically, and offers a manual draft card no transition and no autopilot."""
+guarantees = [9, 15]
+covers = ["tests/test_session_history.py::test_catalog_cannot_start_code_jobs"]
+
+[fixture.projects.demo]
+history_only = true
+allowed_harnesses = ["codex", "claude"]
+completion_action = "verify"
+authorization = "History questions only"
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement", idempotency_key = "run" }
+status = 400
+expect = [{ pointer = "/error", contains = "history" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [
+  { pointer = "/queue", equals = { queued = 0, running = 0, blocked = 0 } },
+  { pointer = "/runs", equals = [] },
+]
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", title = "Future work" }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", title = "Future work", autopilot = false, start_immediately = false }
+expect = [
+  { pointer = "/available_transitions", equals = [] },
+  { pointer = "/run_id", exists = false },
+]
+save = { card = "/id" }
+
+[[step]]
+path = "/api/v1/cards/${card}"
+body = { autopilot = true }
+status = 400
+expect = [{ pointer = "/error", exists = true }]
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "plan" }
+status = 409
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/queue", equals = { queued = 0, running = 0, blocked = 0 } }]

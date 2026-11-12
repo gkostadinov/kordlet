@@ -1,0 +1,15 @@
+name = "the-history-importer-reports-itself-disabled-until-it-is-configured"
+area = "history"
+description = """
+Without a session-history section the controller reads no archive and says so in its overview: the history status is
+disabled."""
+guarantees = [9, 15]
+covers = ["swarmhub/session_history.py::SessionHistory.refresh"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[[step]]
+method = "GET"
+path = "/api/v1/snapshot"
+expect = [{ pointer = "/history/availability", equals = "disabled" }]
