@@ -9,6 +9,12 @@
 //! turns the parsed file into the whitelisted catalog v1 shows, and [`defaults_response`] takes that catalog. The
 //! deciders cannot read the file, so their replies carry [`empty_catalog`]; the facade replaces it with its own read
 //! ([`with_catalog`]) before it answers.
+//!
+//! That holds for every answer of `set_defaults`, a replay of an idempotent request included: the receipt stores the
+//! response as the decider made it, with [`empty_catalog`], so a facade that applies [`with_catalog`] only to a fresh
+//! answer shows a replay "No readable local model cache" over a cache that is there. (v1 stores the catalog it read
+//! for the first answer and replays that; the facade's replay shows the cache as it reads now.) A node profile's
+//! reply holds no catalog.
 
 use serde_json::{Map, Value, json};
 
@@ -460,6 +466,8 @@ fn answer(draft: Draft<'_>, value: Value) -> Decision {
 }
 
 /// `execution_settings.set_defaults` (`POST /api/v1/execution/defaults`): the workspace defaults for the next job.
+/// The reply, and the one an idempotent replay answers from its receipt, carry [`empty_catalog`] for the facade to
+/// replace with [`with_catalog`] (see the module documentation).
 pub fn set_defaults(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, Rejection> {
     if body.keys().any(|k| k != "defaults" && k != "idempotency_key") {
         return Err(invalid(
@@ -773,6 +781,25 @@ mod tests {
             }))
             .expect("replayed");
         assert!(again.events.is_empty());
+    }
+
+    #[test]
+    fn a_replay_answers_with_the_placeholder_catalog_that_the_facade_replaces_like_a_fresh_answer() {
+        let mut world = world();
+        let body = json!({"defaults": {"codex": {"model": "owner/model-v2"}}, "idempotency_key": "defaults"});
+        let first = set_defaults(&mut world, body.clone()).expect("set");
+        let replay = set_defaults(&mut world, body).expect("replayed");
+        // Both come from the decider with the catalog it cannot read ...
+        assert_eq!(first["model_catalog"], empty_catalog());
+        assert_eq!(replay["model_catalog"], empty_catalog());
+        assert_eq!(replay["options"]["codex"]["models"], json!([]));
+        // ... and the facade's one read makes them the same answer.
+        let cache = json!({"fetched_at": "2026-10-24T10:00:00Z", "models": [{"slug": "gpt-fixture"}]});
+        let catalog = catalog_from_cache(Some(&cache));
+        let fresh = with_catalog(first, &catalog);
+        assert_eq!(with_catalog(replay, &catalog), fresh);
+        assert_eq!(fresh["model_catalog"]["available"], json!(true));
+        assert_eq!(fresh["options"]["codex"]["models"][0]["id"], json!("gpt-fixture"));
     }
 
     #[test]

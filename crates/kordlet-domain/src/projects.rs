@@ -11,7 +11,9 @@
 //!   forge service, a fake in a test) and answers v1's preview document.
 //! * `create` and `preview` take that document under the reserved body key [`GITHUB_PREVIEW_KEY`]. The facade
 //!   overwrites the key with its own read ([`with_github_preview`]) before it submits, so a client can never supply
-//!   metadata; a client body that names the key is stripped first, as v1 would reject it as an unknown field.
+//!   metadata; a client body that names the key is stripped first, as v1 would reject it as an unknown field. `create`
+//!   does not take the document on trust either: it re-checks it as v1's `preview` does (the repository must be the
+//!   one requested, every branch name valid, the default branch listed) and records only what passed.
 //!
 //! Each decider works on a [`support::Draft`]: v1's in-place mutations of settings, node rows and the policy dict,
 //! with every write collected as an event, so a refusal anywhere discards the whole command as v1's rolled-back
@@ -1631,6 +1633,65 @@ fn supplied_preview(repo: &str, supplied: Option<Value>) -> Result<Value, Reject
     }
 }
 
+/// The GitHub read `create` records, after the checks v1's `preview` makes on its own read.
+struct Checked {
+    /// The repository as GitHub names it now.
+    repo: String,
+    /// The repository's own name, or the fallback of v1's preview when the read carries none.
+    name: String,
+    default_branch: String,
+    /// `{name, protected}` rows only, at most 500, as v1's preview lists them.
+    listed: Vec<Value>,
+}
+
+/// What v1's `preview` guarantees about the document `create` records, checked again here: v1 computes it inside
+/// `create` from the requested repository, while this port is handed it by the shell, so the domain does not rely on
+/// the shell having asked for the right repository or having read well. The refusal texts are v1's: the identity
+/// refusal of `preview` (a different repository than the one requested), the invalid-metadata texts for a branch name
+/// git would not accept or a row without a boolean `protected`, and the absent default branch.
+fn checked_preview(requested: &str, metadata: &Value) -> Result<Checked, Rejection> {
+    let unreadable = || invalid("GitHub returned invalid repository metadata");
+    let branch_rows = || invalid("GitHub returned invalid branch metadata");
+    let repo = normalize_repo(metadata.get("github_repo").unwrap_or(&Value::Null)).map_err(|_| unreadable())?;
+    if casefold(&repo) != casefold(requested) {
+        return Err(invalid(
+            "GitHub repository identity changed; use its current owner/repository",
+        ));
+    }
+    let default_branch =
+        branch_name(metadata.get("default_branch").unwrap_or(&Value::Null)).map_err(|_| unreadable())?;
+    let Some(rows) = metadata.get("branches").and_then(Value::as_array) else {
+        return Err(branch_rows());
+    };
+    let mut listed = Vec::with_capacity(rows.len().min(500));
+    for row in rows {
+        let protected = row.get("protected").filter(|p| p.is_boolean());
+        if !row.is_object() || protected.is_none() {
+            return Err(branch_rows());
+        }
+        let name = branch_name(row.get("name").unwrap_or(&Value::Null)).map_err(|_| unreadable())?;
+        listed.push(json!({"name": name, "protected": protected}));
+    }
+    if !listed
+        .iter()
+        .any(|b| b["name"] == Value::String(default_branch.clone()))
+    {
+        return Err(invalid(
+            "Repository default branch is absent or empty; create its first commit before connecting",
+        ));
+    }
+    listed.truncate(500);
+    let fallback = Value::String(repo.split('/').nth(1).unwrap_or_default().to_string());
+    let name = bounded_text(Some(metadata.get("name").unwrap_or(&fallback)), "repository name", 120)
+        .map_err(|_| unreadable())?;
+    Ok(Checked {
+        repo,
+        name,
+        default_branch,
+        listed,
+    })
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The public shapes.
 // ---------------------------------------------------------------------------------------------------------------
@@ -2252,7 +2313,8 @@ pub fn preview(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision,
 }
 
 /// `projects.create` (`POST /api/v1/projects`): connects a GitHub repository for implementation and verification
-/// only. The GitHub read arrives under [`GITHUB_PREVIEW_KEY`]; an idempotent replay answers without looking at it.
+/// only. The GitHub read arrives under [`GITHUB_PREVIEW_KEY`] and is re-checked as `preview` checks it; an idempotent
+/// replay answers without looking at it.
 pub fn create(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, Rejection> {
     let (body, supplied) = take_preview(body);
     if body.keys().any(|k| !CREATE_KEYS.contains(&k.as_str())) || !body.contains_key("github_repo") {
@@ -2284,28 +2346,13 @@ pub fn create(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, 
             .unwrap_or(Unavailable::READ_FAILED);
         return Err(invalid(reason));
     }
-    let malformed = || invalid("GitHub preview is malformed");
-    let repo = metadata
-        .get("github_repo")
-        .and_then(Value::as_str)
-        .ok_or_else(malformed)?
-        .to_string();
-    let default_branch = metadata
-        .get("default_branch")
-        .and_then(Value::as_str)
-        .ok_or_else(malformed)?
-        .to_string();
-    let listed: Vec<Value> = match metadata.get("branches") {
-        Some(Value::Array(items)) => items.clone(),
-        _ => return Err(malformed()),
-    };
-    let default_name = Value::String(
-        metadata
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-    );
+    let Checked {
+        repo,
+        name: default_name,
+        default_branch,
+        listed,
+    } = checked_preview(&repo, &metadata)?;
+    let default_name = Value::String(default_name);
     let name = bounded_text(Some(body.get("name").unwrap_or(&default_name)), "project name", 120)?;
     let planner = match body.get("planner_harness") {
         None => "codex".to_string(),
@@ -3225,6 +3272,83 @@ mod tests {
         // The helper replaces whatever a client sent.
         let forged = obj(json!({"github_repo": "owner/repo", "github_preview": {"available": true}}));
         assert_eq!(with_github_preview(forged, meta())["github_preview"], meta());
+    }
+
+    #[test]
+    fn create_checks_the_github_read_as_preview_does() {
+        let identity = "GitHub repository identity changed; use its current owner/repository";
+        let repository = "GitHub returned invalid repository metadata";
+        let branches = "GitHub returned invalid branch metadata";
+        let default = "Repository default branch is absent or empty; create its first commit before connecting";
+        let with = |key: &str, value: Value| {
+            let mut shown = meta();
+            shown[key] = value;
+            shown
+        };
+        for (shown, text) in [
+            (with("github_repo", json!("other/thing")), identity),
+            (with("github_repo", json!("owner/repo-two")), identity),
+            (with("github_repo", json!(7)), repository),
+            (with("github_repo", json!("not a repository")), repository),
+            (with("default_branch", json!("-main")), repository),
+            (with("default_branch", Value::Null), repository),
+            (with("default_branch", json!("dev")), default),
+            (
+                with("branches", json!([{"name": "bad..name", "protected": false}])),
+                repository,
+            ),
+            (with("branches", json!([{"name": "main"}])), branches),
+            (
+                with("branches", json!([{"name": "main", "protected": "yes"}])),
+                branches,
+            ),
+            (with("branches", json!(["main"])), branches),
+            (with("branches", json!("main")), branches),
+            (with("branches", json!([])), default),
+            (with("name", json!("n".repeat(121))), repository),
+            (with("name", json!(7)), repository),
+        ] {
+            let mut world = world();
+            let body = with_github_preview(create_body(json!({})), shown.clone());
+            let refused = world.answer(Command::Project(Cmd::Create { body }));
+            assert_eq!(refused, Err(bad(text)), "{shown}");
+            assert_eq!(world.setting(MANAGED_PROJECTS), None, "{shown}");
+        }
+    }
+
+    #[test]
+    fn create_records_the_checked_read_not_what_the_shell_sent() {
+        let mut world = world();
+        // GitHub's own casing wins, as in v1; branch rows keep their two fields; the list is bounded.
+        let mut rows: Vec<Value> = (0..520)
+            .map(|i| json!({"name": format!("branch{i}"), "protected": false, "extra": "ignored"}))
+            .collect();
+        rows.insert(
+            0,
+            json!({"name": "main", "protected": true, "commit": {"sha": "ignored"}}),
+        );
+        let mut shown = meta();
+        shown["github_repo"] = json!("Owner/Repo");
+        shown["branches"] = Value::Array(rows);
+        let body = with_github_preview(create_body(json!({})), shown);
+        let response = world.answer(Command::Project(Cmd::Create { body })).expect("created");
+        let id = project_id_for("Owner/Repo");
+        assert_eq!(response["project"]["id"], json!(id));
+        let saved = world.setting(&format!("github:{id}")).expect("saved branch pickers");
+        assert_eq!(saved["repo"], json!("Owner/Repo"));
+        let listed = saved["branches"].as_array().cloned().unwrap_or_default();
+        assert_eq!(listed.len(), 500);
+        assert_eq!(listed[0], json!({"name": "main", "protected": true}));
+        assert_eq!(listed[1], json!({"name": "branch0", "protected": false}));
+        // Without a name of its own in the read, v1's preview falls back to the repository part.
+        let mut other = self::world();
+        let mut shown = meta();
+        if let Some(map) = shown.as_object_mut() {
+            map.remove("name");
+        }
+        let body = with_github_preview(create_body(json!({})), shown);
+        let response = other.answer(Command::Project(Cmd::Create { body })).expect("created");
+        assert_eq!(response["project"]["name"], json!("repo"));
     }
 
     #[test]

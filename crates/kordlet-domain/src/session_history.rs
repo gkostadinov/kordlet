@@ -8,8 +8,9 @@
 //!
 //! v1's `session_history_imports` rows are entities of kind [`IMPORT_KIND`], keyed by the run the import created
 //! (the one thing that outlives a rotation of the archive's session key), with v1's columns as the document. The two
-//! indexes below serve v1's two unique keys; both must be registered with the engine's index list (a serialized
-//! orchestrator change). An import refuses to run without them, rather than risk a duplicate card.
+//! indexes below serve v1's two unique keys; both must be registered by `engine::indexes()`, as
+//! `all.extend(crate::session_history::indexes())` (a serialized orchestrator change: `engine.rs` is not this
+//! module's file). An import refuses to run without them, rather than risk a duplicate card.
 //!
 //! An import creates a card in `done` with status `imported_history`, a run of kind `session_history` that is already
 //! `completed`, and the settings that tie them together. It never creates a job, a message or a lease.
@@ -279,15 +280,41 @@ pub fn grants(view: &dyn View, config: &Config, worker_id: &str) -> Value {
     json!({"bindings": bindings})
 }
 
+/// `session_history.record_paths` for a caller that cannot keep the bindings of a refused list: the history paths a
+/// worker reports on register and heartbeat, all or nothing. A malformed list changes nothing and answers the refusal.
+///
+/// This is not v1: v1 commits each binding as it goes, so a malformed observation late in the list keeps the earlier
+/// bindings. [`record_paths_partial`] is v1's behaviour; a caller that can commit events and still answer a refusal
+/// (the register and heartbeat decider answers `Reply::RejectedAfterCommit` for exactly this) calls it instead, and
+/// this function then has no caller. It stays because the decider's seam is `Result<Vec<NewEvent>, Rejection>`, a
+/// signature frozen for the package that integrates the domain.
+pub fn record_paths(ctx: &mut Ctx<'_>, worker_id: &str, paths: &Value) -> Result<Vec<NewEvent>, Rejection> {
+    match record_paths_partial(ctx, worker_id, paths) {
+        (events, None) => Ok(events),
+        (_, Some(refusal)) => Err(refusal),
+    }
+}
+
 /// `session_history.record_paths`: the history paths a worker reports on register and heartbeat. A reported
 /// workspace becomes a binding only when its repository names exactly one project in the worker's history scope and
 /// no saved binding already covers it. A full binding list never rejects the heartbeat.
 ///
-/// Differs from v1 in one edge: v1 commits each binding as it goes, so a malformed observation late in the list
-/// keeps the earlier bindings; here a malformed list changes nothing.
-pub fn record_paths(ctx: &mut Ctx<'_>, worker_id: &str, paths: &Value) -> Result<Vec<NewEvent>, Rejection> {
+/// Exactly v1's partial commit: observations are handled in order and each binding is kept as it is made, so a
+/// malformed observation stops the list with the bindings before it recorded. The answer is the events of those
+/// bindings and, when the list was malformed or the node is revoked, the refusal v1 raised (a revoked node and a list
+/// that is not a list of at most 32 raise before any binding, so they come with no events).
+pub fn record_paths_partial(ctx: &mut Ctx<'_>, worker_id: &str, paths: &Value) -> (Vec<NewEvent>, Option<Rejection>) {
+    match bind_paths(ctx, worker_id, paths) {
+        Ok(events) => (events, None),
+        Err((events, refusal)) => (events, Some(refusal)),
+    }
+}
+
+/// The body of [`record_paths_partial`]: `Err` carries the bindings made before the refusal.
+fn bind_paths(ctx: &mut Ctx<'_>, worker_id: &str, paths: &Value) -> Result<Vec<NewEvent>, (Vec<NewEvent>, Rejection)> {
+    let nothing = |refusal: Rejection| (Vec::new(), refusal);
     let Some(observations) = paths.as_array().filter(|p| p.len() <= 32) else {
-        return Err(invalid("Invalid history directory observations"));
+        return Err(nothing(invalid("Invalid history directory observations")));
     };
     let worker = ctx
         .view
@@ -312,7 +339,7 @@ pub fn record_paths(ctx: &mut Ctx<'_>, worker_id: &str, paths: &Value) -> Result
     if d.node_map(worker_id)
         .is_some_and(|n| n.get("revoked").is_some_and(truthy))
     {
-        return Err(Rejection::Forbidden("Node is revoked".to_string()));
+        return Err(nothing(Rejection::Forbidden("Node is revoked".to_string())));
     }
     let scope: BTreeSet<String> = d
         .history_scopes
@@ -323,14 +350,19 @@ pub fn record_paths(ctx: &mut Ctx<'_>, worker_id: &str, paths: &Value) -> Result
         .collect();
     let bad = || invalid("Invalid history directory observation");
     for item in observations {
-        let Some(map) = item
-            .as_object()
-            .filter(|m| m.len() == 2 && m.contains_key("path") && m.contains_key("github_repo"))
-        else {
-            return Err(bad());
+        // An observation that v1 raises on stops the list; the bindings made so far stay.
+        let checked = (|| {
+            let map = item
+                .as_object()
+                .filter(|m| m.len() == 2 && m.contains_key("path") && m.contains_key("github_repo"))
+                .ok_or_else(bad)?;
+            path_key(&map["path"])?;
+            Ok::<_, Rejection>((map, casefold(&normalize_repo(&map["github_repo"])?)))
+        })();
+        let (map, repo) = match checked {
+            Ok(parts) => parts,
+            Err(refusal) => return Err((d.into_events(), refusal)),
         };
-        path_key(&map["path"])?;
-        let repo = casefold(&normalize_repo(&map["github_repo"])?);
         let path = map["path"].as_str().unwrap_or_default();
         // Exact saved UI bindings win; ambiguous repository workspaces stay unmatched.
         if match_project(&d.projects, &machine, path).is_some() {
@@ -666,15 +698,15 @@ mod tests {
 
     const DIR: &str = "/home/user/project";
 
-    fn world() -> World {
+    /// The fixture on a view that serves only the indexes `engine::indexes()` declares.
+    fn engine_world() -> World {
         let mut world = World::new(json!({
             "projects": {"demo": {"authorization": "History questions only", "history_only": true,
                 "allowed_harnesses": ["codex", "claude"], "completion_action": "verify",
                 "history_directories": [{"machine": "host-a", "path": DIR, "subtree": false}]}},
             "worker_tokens": {"reader": "p"}, "evidence_answer_workers": ["reader"],
             "session_history": {"enabled": true, "answer_workers": ["reader"], "worker_nodes": {"reader": "host-a"}},
-            "history_worker_projects": {"reader": ["demo"]}}))
-        .with_history_indexes();
+            "history_worker_projects": {"reader": ["demo"]}}));
         world.node(json!({"id": "reader", "machine": "host-a", "projects": [], "enabled": true}));
         let reader = crate::entities::worker::Worker::from_v1(&json!({"id": "reader", "machine": "host-a",
             "projects": [], "capacity": 1, "harnesses": ["codex"], "evidence_answers": true,
@@ -682,6 +714,11 @@ mod tests {
         .expect("a worker");
         world.view.put(&reader);
         world
+    }
+
+    /// The fixture with the history indexes added by hand, whatever the engine registers.
+    fn world() -> World {
+        engine_world().with_history_indexes()
     }
 
     fn item() -> Value {
@@ -1082,14 +1119,139 @@ mod tests {
         assert_eq!(world.setting(&format!("history_followup:{id}")), Some(followup));
     }
 
+    /// The production configuration: no index but what `engine::indexes()` declares. The history indexes belong in
+    /// that list; until `engine::indexes()` calls `session_history::indexes()` (an orchestrator change, `engine.rs`
+    /// being outside this module) every import on such a view is refused, and the test pins that refusal. Once the
+    /// registration is there the same test requires the import to work, and not to import twice.
+    #[test]
+    fn a_view_with_only_the_engines_indexes_imports_history_once_the_engine_registers_them() {
+        let declared = crate::engine::indexes();
+        let registered = indexes()
+            .iter()
+            .all(|spec| declared.iter().any(|d| d.name == spec.name && d.kind == spec.kind));
+        let mut world = engine_world();
+        let first = submit(&mut world, &item());
+        if !registered {
+            assert_eq!(
+                first.map(|_| ()),
+                Err(Rejection::BadRequest(
+                    "Session history indexes are not registered".into()
+                )),
+                "engine::indexes() must call session_history::indexes()"
+            );
+            return;
+        }
+        assert_eq!(
+            answer(first.expect("imported")),
+            json!({"matched": true, "imported": true})
+        );
+        assert_eq!(cards(&world).len(), 1);
+        let again = submit(&mut world, &item()).expect("seen");
+        assert!(again.events.is_empty(), "the second scan must find the first import");
+        assert_eq!(cards(&world).len(), 1);
+    }
+
+    /// A view that does not serve the history indexes, whether or not the engine registers them.
+    struct Blind<'v>(&'v crate::view::MemView);
+
+    fn hidden(index: &str) -> bool {
+        index == INDEX_BY_KEY || index == INDEX_BY_IDENTITY
+    }
+
+    impl View for Blind<'_> {
+        fn run(&self, id: &str) -> Option<Run> {
+            self.0.run(id)
+        }
+        fn step(&self, id: &str) -> Option<Step> {
+            self.0.step(id)
+        }
+        fn steps_of_run(&self, run_id: &str) -> Vec<Step> {
+            self.0.steps_of_run(run_id)
+        }
+        fn card(&self, id: &str) -> Option<Card> {
+            self.0.card(id)
+        }
+        fn worker(&self, id: &str) -> Option<crate::entities::worker::Worker> {
+            self.0.worker(id)
+        }
+        fn workers(&self) -> Vec<crate::entities::worker::Worker> {
+            self.0.workers()
+        }
+        fn node(&self, id: &str) -> Option<crate::entities::node::Node> {
+            self.0.node(id)
+        }
+        fn project(&self, id: &str) -> Option<crate::entities::project::Project> {
+            self.0.project(id)
+        }
+        fn setting(&self, key: &str) -> Option<Value> {
+            self.0.setting(key)
+        }
+        fn queued_steps(&self) -> Vec<Step> {
+            self.0.queued_steps()
+        }
+        fn running_steps(&self) -> Vec<Step> {
+            self.0.running_steps()
+        }
+        fn nonterminal_runs(&self) -> Vec<Run> {
+            self.0.nonterminal_runs()
+        }
+        fn messages_of_run(&self, run_id: &str) -> Vec<crate::entities::message::Message> {
+            self.0.messages_of_run(run_id)
+        }
+        fn idem(&self, scope: &str, key: &str) -> Option<kordlet_types::IdemReceipt> {
+            self.0.idem(scope, key)
+        }
+        fn entity(&self, kind: EntityKind, id: &str) -> Option<Value> {
+            self.0.entity(kind, id)
+        }
+        fn query(&self, index: &str, args: &[IndexArg]) -> Vec<kordlet_types::EntityDoc> {
+            if hidden(index) {
+                Vec::new()
+            } else {
+                self.0.query(index, args)
+            }
+        }
+        fn lease(&self, step_id: &str) -> Option<kordlet_types::LeaseState> {
+            self.0.lease(step_id)
+        }
+        fn worker_seen(&self, worker_id: &str) -> Option<kordlet_types::TsUs> {
+            self.0.worker_seen(worker_id)
+        }
+        fn volatile(&self, kind: EntityKind, id: &str, key: &str) -> Option<Value> {
+            self.0.volatile(kind, id, key)
+        }
+        fn ordinal(&self, kind: &EntityKind, id: &str) -> Option<u64> {
+            self.0.ordinal(kind, id)
+        }
+        fn index_spec(&self, name: &str) -> Option<IndexSpec> {
+            if hidden(name) { None } else { self.0.index_spec(name) }
+        }
+    }
+
     #[test]
     fn an_import_refuses_to_run_without_its_indexes() {
         let mut world = world();
-        world.view = crate::view::MemView::new();
         let meta = metadata(&item()).expect("listable");
-        let refused = world.run(Command::System(Cmd::ImportHistory {
-            body: obj(json!({"meta": meta})),
-        }));
+        let blind = Blind(&world.view);
+        let refused = {
+            let mut ctx = Ctx {
+                view: &blind,
+                now: world.now,
+                config: &world.config,
+                flags: &world.flags,
+                prompts: &crate::projects::testing::NoKit,
+                entropy: &mut world.entropy,
+            };
+            crate::engine::decide(
+                &mut ctx,
+                crate::engine::Submission::new(
+                    Command::System(Cmd::ImportHistory {
+                        body: obj(json!({"meta": meta})),
+                    }),
+                    crate::engine::Actor::new("owner"),
+                ),
+            )
+        };
         assert_eq!(
             refused.map(|_| ()),
             Err(Rejection::BadRequest(
@@ -1298,6 +1460,76 @@ mod tests {
             record(&mut world, "reader", paths("/home/user/nowhere", "owner/unknown")),
             Ok(0)
         );
+    }
+
+    fn twin_paths(world: &World) -> Vec<Value> {
+        effective_project(&world.view, &world.config, "twin")
+            .expect("enrolled")
+            .to_v1()
+            .get("history_directories")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_malformed_observation_stops_the_list_and_keeps_the_bindings_before_it_as_v1_does() {
+        let bad = Rejection::BadRequest("Invalid history directory observation".into());
+        let list = json!([
+            {"path": "/home/user/second", "github_repo": "owner/twin"},
+            {"path": "/home/user/bad"},
+            {"path": "/home/user/third", "github_repo": "owner/twin"},
+        ]);
+        let mut world = recording_world();
+        let (events, refusal) = {
+            let mut ctx = world.ctx();
+            record_paths_partial(&mut ctx, "reader", &list)
+        };
+        assert_eq!(refusal, Some(bad.clone()));
+        assert!(!events.is_empty(), "the binding made before the bad item is kept");
+        world.view.apply_events(&events);
+        assert_eq!(
+            twin_paths(&world),
+            [json!({"machine": "host-a", "path": "/home/user/second", "subtree": false})],
+            "the item after the bad one is never reached"
+        );
+        // A bad first item, or a list that is not a list, binds nothing and says why.
+        for (case, text) in [
+            (
+                json!([{"path": "relative", "github_repo": "owner/twin"}]),
+                "Project directory must be absolute",
+            ),
+            (
+                json!([["not", "an", "object"]]),
+                "Invalid history directory observation",
+            ),
+            (json!({}), "Invalid history directory observations"),
+        ] {
+            let mut ctx = world.ctx();
+            assert_eq!(
+                record_paths_partial(&mut ctx, "reader", &case),
+                (Vec::new(), Some(Rejection::BadRequest(text.into())))
+            );
+        }
+        // A good list answers its events and no refusal.
+        let good = json!([{"path": "/home/user/fourth", "github_repo": "owner/twin"}]);
+        let (events, refusal) = {
+            let mut ctx = world.ctx();
+            record_paths_partial(&mut ctx, "reader", &good)
+        };
+        assert_eq!((events.is_empty(), refusal), (false, None));
+        // A revoked node raises before any binding.
+        world.node(json!({"id": "reader", "projects": [], "revoked": true}));
+        let mut ctx = world.ctx();
+        assert_eq!(
+            record_paths_partial(&mut ctx, "reader", &list),
+            (Vec::new(), Some(Rejection::Forbidden("Node is revoked".into())))
+        );
+        // The all-or-nothing seam answers the same refusals and drops the events.
+        let mut fresh = recording_world();
+        let mut ctx = fresh.ctx();
+        assert_eq!(record_paths(&mut ctx, "reader", &list), Err(bad));
+        assert!(twin_paths(&fresh).is_empty());
     }
 
     #[test]

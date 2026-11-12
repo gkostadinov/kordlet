@@ -164,6 +164,48 @@ pub fn merge_account_observations_for(previous: &Value, incoming: &Value, now: T
         .collect()
 }
 
+/// `int(value)` of a reported token count: a non-negative finite number (a bool is not one), a float cut toward zero.
+/// A count past `i64` is clamped to its largest value; Python's integers do not end, and no job reports that many.
+fn token_count(value: &Value) -> Option<i64> {
+    let number = value.as_number()?;
+    if let Some(n) = number.as_i64() {
+        return (n >= 0).then_some(n);
+    }
+    let float = number.as_f64().filter(|f| f.is_finite() && *f >= 0.0)?;
+    Some(if float >= i64::MAX as f64 {
+        i64::MAX
+    } else {
+        float as i64
+    })
+}
+
+/// The running sum of reported costs as Python keeps it: `total.get("cost_usd", 0) + cost` stays an `int` while every
+/// cost was one (`3`, not `3.0`) and becomes a `float` with the first float. An integer sum that would leave `i64`
+/// continues as a float, where Python would grow its integer.
+#[derive(Debug, Clone, Copy)]
+enum Cost {
+    Int(i64),
+    Float(f64),
+}
+
+impl Cost {
+    fn plus(self, cost: &serde_json::Number) -> Cost {
+        let as_float = cost.as_f64().unwrap_or(0.0);
+        match (self, cost.as_i64()) {
+            (Cost::Int(sum), Some(n)) => sum.checked_add(n).map_or(Cost::Float(sum as f64 + n as f64), Cost::Int),
+            (Cost::Int(sum), None) => Cost::Float(sum as f64 + as_float),
+            (Cost::Float(sum), _) => Cost::Float(sum + as_float),
+        }
+    }
+
+    fn to_value(self) -> Value {
+        match self {
+            Cost::Int(n) => json!(n),
+            Cost::Float(f) => json!(f),
+        }
+    }
+}
+
 /// `Management.usage(projects)`: the owner's account observations per worker, and task token totals per harness.
 ///
 /// `projects` limits the answer to workers and jobs of those projects (a brain's scope). `completions` is the `data`
@@ -208,7 +250,7 @@ pub fn usage(
         }
         accounts.extend(merged);
     }
-    let mut totals: Vec<(String, Map<String, Value>, bool, f64)> = PROVIDERS
+    let mut totals: Vec<(String, Map<String, Value>, Option<Cost>)> = PROVIDERS
         .iter()
         .map(|h| {
             let mut m = Map::new();
@@ -216,7 +258,7 @@ pub fn usage(
             for key in ["input_tokens", "output_tokens", "jobs", "observed_jobs"] {
                 m.insert(key.to_string(), json!(0));
             }
-            (h.to_string(), m, false, 0.0)
+            (h.to_string(), m, None)
         })
         .collect();
     for event in completions {
@@ -227,18 +269,20 @@ pub fn usage(
                 continue;
             }
         }
-        let harness = event
-            .get("harness")
-            .filter(|h| crate::entities::run::truthy(h))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| job.as_ref().and_then(|j| j.harness.as_deref().map(str::to_string)));
+        // v1: `event.get("harness") or job.get("harness")`. A truthy event harness is the one used, and an event whose
+        // harness is not a name in the totals is skipped; the job's harness is not a fallback for it.
+        let harness = match event.get("harness").filter(|h| crate::entities::run::truthy(h)) {
+            Some(Value::String(name)) => Some(name.clone()),
+            Some(_) => None,
+            None => job.as_ref().and_then(|j| j.harness.as_deref().map(str::to_string)),
+        };
         let Some(slot) = harness.and_then(|h| totals.iter_mut().find(|(name, ..)| *name == h)) else {
             continue;
         };
+        // Counts do not wrap: a total past `i64` stays at its largest value.
         let bump = |m: &mut Map<String, Value>, key: &str, by: i64| {
             let now = m.get(key).and_then(Value::as_i64).unwrap_or(0);
-            m.insert(key.to_string(), json!(now + by));
+            m.insert(key.to_string(), json!(now.saturating_add(by)));
         };
         bump(&mut slot.1, "jobs", 1);
         let Some(usage) = event.get("usage").and_then(Value::as_object) else {
@@ -247,29 +291,24 @@ pub fn usage(
         if usage.contains_key("input_tokens") || usage.contains_key("output_tokens") {
             bump(&mut slot.1, "observed_jobs", 1);
             for key in ["input_tokens", "output_tokens"] {
-                let value = usage.get(key).unwrap_or(&json!(0)).clone();
-                if !value.is_boolean()
-                    && let Some(n) = is_number(&value).filter(|n| *n >= 0.0)
-                {
-                    bump(&mut slot.1, key, n as i64);
+                if let Some(n) = usage.get(key).and_then(token_count) {
+                    bump(&mut slot.1, key, n);
                 }
             }
             if let Some(cost) = usage
                 .get("cost_usd")
-                .filter(|c| !c.is_boolean())
-                .and_then(is_number)
-                .filter(|c| *c >= 0.0)
+                .and_then(Value::as_number)
+                .filter(|n| n.as_f64().is_some_and(|f| f.is_finite() && f >= 0.0))
             {
-                slot.3 += cost;
-                slot.2 = true;
+                slot.2 = Some(slot.2.unwrap_or(Cost::Int(0)).plus(cost));
             }
         }
     }
     let totals: Vec<Value> = totals
         .into_iter()
-        .map(|(_, mut m, has_cost, cost)| {
-            if has_cost {
-                m.insert("cost_usd".to_string(), json!(cost));
+        .map(|(_, mut m, cost)| {
+            if let Some(cost) = cost {
+                m.insert("cost_usd".to_string(), cost.to_value());
             }
             Value::Object(m)
         })
@@ -368,6 +407,79 @@ mod tests {
             merge_account_observations(&json!(null), &json!(null), at(0)),
             Vec::<Value>::new()
         );
+    }
+
+    fn totals_of(completions: &[Map<String, Value>]) -> Vec<Value> {
+        let mut world = World::new(json!({"projects": {}}));
+        let step = Step::from_v1(
+            &json!({"id": "j1", "run_id": "r", "project": "demo", "harness": "codex", "status": "succeeded"}),
+        )
+        .expect("a step");
+        world.view.put(&step);
+        usage(&world.view, &world.config, world.now, None, completions)["totals"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_cost_total_is_an_integer_until_a_cost_is_a_float_as_python_sums_it() {
+        let cost = |c: Value| obj(json!({"job_id": "j1", "usage": {"input_tokens": 1, "cost_usd": c}}));
+        let first = totals_of(&[cost(json!(1)), cost(json!(2))]);
+        assert_eq!(first[0]["cost_usd"].to_string(), "3");
+        let mixed = totals_of(&[cost(json!(1)), cost(json!(0.5)), cost(json!(2))]);
+        assert_eq!(mixed[0]["cost_usd"].to_string(), "3.5");
+        // A float with no fraction is still a float.
+        let whole = totals_of(&[cost(json!(1.0)), cost(json!(2))]);
+        assert_eq!(whole[0]["cost_usd"].to_string(), "3.0");
+        // A zero cost still reports the key; a refused one (negative, bool, text) does not.
+        assert_eq!(totals_of(&[cost(json!(0))])[0]["cost_usd"].to_string(), "0");
+        for refused in [json!(-1), json!(true), json!("1"), json!(null)] {
+            assert_eq!(
+                totals_of(&[cost(refused.clone())])[0].get("cost_usd"),
+                None,
+                "{refused}"
+            );
+        }
+        // An integer sum that would leave i64 goes on as a float rather than wrapping.
+        let huge = totals_of(&[cost(json!(i64::MAX)), cost(json!(i64::MAX))]);
+        assert!(huge[0]["cost_usd"].as_f64().is_some_and(|f| f > 1.0e19));
+    }
+
+    #[test]
+    fn an_event_harness_that_is_set_is_the_one_used_and_never_falls_back_to_the_job() {
+        let event = |harness: Value| obj(json!({"job_id": "j1", "harness": harness, "usage": {"input_tokens": 5}}));
+        // The job ran as codex. A truthy harness that is not a name in the totals skips the event, as v1 does.
+        for skipped in [
+            json!(7),
+            json!(["codex"]),
+            json!({"codex": 1}),
+            json!("Codex"),
+            json!("gemini"),
+        ] {
+            let totals = totals_of(&[event(skipped.clone())]);
+            assert_eq!(
+                (totals[0]["jobs"].clone(), totals[1]["jobs"].clone()),
+                (json!(0), json!(0)),
+                "{skipped}"
+            );
+        }
+        // A falsy one, or none, takes the job's.
+        for unset in [json!(null), json!(""), json!(0), json!(false)] {
+            assert_eq!(totals_of(&[event(unset.clone())])[0]["jobs"], json!(1), "{unset}");
+        }
+        assert_eq!(totals_of(&[event(json!("claude"))])[1]["jobs"], json!(1));
+    }
+
+    #[test]
+    fn huge_token_counts_clamp_instead_of_wrapping() {
+        let big = |n: Value| obj(json!({"job_id": "j1", "usage": {"input_tokens": n, "output_tokens": 1}}));
+        let totals = totals_of(&[big(json!(u64::MAX)), big(json!(1.0e30)), big(json!(5))]);
+        assert_eq!(totals[0]["input_tokens"], json!(i64::MAX));
+        assert_eq!(totals[0]["output_tokens"], json!(3));
+        // Exact below the float limit: an integer count keeps every digit, a float is cut toward zero.
+        let exact = totals_of(&[big(json!(9_007_199_254_740_993_i64)), big(json!(2.9))]);
+        assert_eq!(exact[0]["input_tokens"], json!(9_007_199_254_740_995_i64));
     }
 
     #[test]
