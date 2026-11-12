@@ -1,0 +1,165 @@
+# Worktrees and source: retention of job checkouts, history folders, source synchronization, managed and app projects.
+# Every v1 test function of the files this area draws from is listed, with the scenarios that cover its behaviour
+# or the reason it has none here. A reason that names a runner gap is a capability the P0-05 runner lacks.
+
+area = "worktrees"
+
+[[test]]
+test = "tests/test_job_worktree_retention.py::test_finished_worktree_is_removed_after_retention_and_its_branch_kept"
+dropped = "runner gap (worker timers): the worker's own sweeps run on real time (the retention sweep every ten minutes, the pressure sweep once a minute) and do not follow the shared test clock; the removal happens in the sweep after the 72 hour window; the kept checkout, its registry entry and its branch are asserted by `finished-agent-worktrees-are-kept-for-retention-but-command-stage-checkouts-are-not`, and removal at job end by `zero-retention-removes-agent-worktrees-at-job-end-and-keeps-their-branch`"
+
+[[test]]
+test = "tests/test_job_worktree_retention.py::test_uncommitted_work_is_kept_for_inspection"
+scenarios = ["a-checkout-with-uncommitted-work-is-kept-even-with-zero-retention"]
+
+[[test]]
+test = "tests/test_job_worktree_retention.py::test_installed_dependencies_do_not_keep_a_checkout"
+dropped = "runner gap (worker timers): the worker's own sweeps run on real time (the retention sweep every ten minutes, the pressure sweep once a minute) and do not follow the shared test clock; the removal happens in the sweep after the retention window, with installed dependency folders in a finished checkout"
+
+[[test]]
+test = "tests/test_job_worktree_retention.py::test_checkouts_from_before_the_registry_count_from_creation"
+dropped = "runner gap (worker state): the scenario needs files in the worker's private state before it starts, and that directory must be created private by the worker itself; the checkouts predate the registry, and their age is faked with file times"
+
+[[test]]
+test = "tests/test_job_worktree_retention.py::test_zero_retention_removes_the_worktree_when_the_job_ends"
+scenarios = ["zero-retention-removes-agent-worktrees-at-job-end-and-keeps-their-branch"]
+
+[[test]]
+test = "tests/test_job_worktree_retention.py::test_retention_must_be_a_bounded_number_of_hours"
+scenarios = ["worktree-retention-and-disk-floor-must-be-bounded-numbers"]
+
+[[test]]
+test = "tests/test_job_worktree_retention.py::test_command_stage_checkouts_are_removed_when_the_job_ends"
+scenarios = ["finished-agent-worktrees-are-kept-for-retention-but-command-stage-checkouts-are-not"]
+
+[[test]]
+test = "tests/test_job_worktree_retention.py::test_disk_pressure_removes_the_oldest_finished_checkouts_first"
+dropped = "runner gap (worker timers): the worker's own sweeps run on real time (the retention sweep every ten minutes, the pressure sweep once a minute) and do not follow the shared test clock; runner gap (free space): the scenario needs a controllable free-space reading of the worker's disk; "
+
+[[test]]
+test = "tests/test_job_worktree_retention.py::test_a_finished_agent_checkout_keeps_its_source_but_drops_ignored_build_output"
+scenarios = ["a-finished-agent-checkout-keeps-its-source-but-drops-ignored-build-output"]
+
+[[test]]
+test = "tests/test_job_worktree_retention.py::test_no_work_is_claimed_while_another_checkout_would_not_fit"
+dropped = "runner gap (free space): the scenario needs a controllable free-space reading of the worker's disk; the claim floor is a fixed 5 GiB"
+
+[[test]]
+test = "tests/test_history_worktrees.py::test_job_worktrees_and_state_are_recognized"
+scenarios = ["kordlet-worktrees-are-never-bound-as-history-folders"]
+
+[[test]]
+test = "tests/test_history_worktrees.py::test_full_or_worktree_bindings_never_reject_a_heartbeat_and_old_ones_are_cleaned"
+scenarios = ["kordlet-worktrees-are-never-bound-as-history-folders"]
+
+[[test]]
+test = "tests/test_source_sync.py::test_only_enrolled_branches_and_canonical_github_remotes_are_accepted"
+scenarios = ["the-planning-source-branch-comes-only-from-the-enrolled-allowlist-and-is-frozen"]
+
+[[test]]
+test = "tests/test_source_sync.py::test_controller_preserves_source_when_merge_destination_changes"
+scenarios = ["the-planning-source-branch-comes-only-from-the-enrolled-allowlist-and-is-frozen"]
+
+[[test]]
+test = "tests/test_source_sync.py::test_card_target_branch_becomes_the_frozen_planning_source"
+scenarios = ["the-planning-source-branch-comes-only-from-the-enrolled-allowlist-and-is-frozen"]
+
+[[test]]
+test = "tests/test_source_sync.py::test_planner_uses_selected_fetched_branch_preserving_primary_working_tree"
+dropped = "runner gap (fixture remote): fixture repositories only have a local origin, while this needs a remote that identifies as a canonical GitHub repository and still fetches offline; the worker fetches a selected branch into a checkout of its own"
+
+[[test]]
+test = "tests/test_source_sync.py::test_missing_pinned_commit_is_imported_without_changing_it_to_local_head"
+dropped = "runner gap (fixture remote): fixture repositories only have a local origin, while this needs a remote that identifies as a canonical GitHub repository and still fetches offline; the pinned commit is fetched from the remote"
+
+[[test]]
+test = "tests/test_source_sync.py::test_remote_advancement_does_not_replace_the_pinned_run_commit"
+dropped = "runner gap (fixture remote): fixture repositories only have a local origin, while this needs a remote that identifies as a canonical GitHub repository and still fetches offline; the remote's branch moves after the run was pinned"
+
+[[test]]
+test = "tests/test_source_sync.py::test_shallow_worker_fetches_allowed_history_to_recover_pinned_ancestor"
+dropped = "runner gap (fixture remote): fixture repositories only have a local origin, while this needs a remote that identifies as a canonical GitHub repository and still fetches offline; the worker's checkout is shallow"
+
+[[test]]
+test = "tests/test_source_sync.py::test_unrelated_commit_and_unenrolled_remote_fail_closed_before_worktree"
+scenarios = ["source-sync-fails-closed-before-any-worktree-exists"]
+
+[[test]]
+test = "tests/test_source_sync.py::test_existing_unrelated_commit_is_rejected_by_ancestry"
+dropped = "runner gap (fixture remote): fixture repositories only have a local origin, while this needs a remote that identifies as a canonical GitHub repository and still fetches offline; an unrelated commit is already in the worker's object store"
+
+[[test]]
+test = "tests/test_source_sync.py::test_controller_cannot_add_sync_to_an_unenrolled_local_project"
+scenarios = ["source-sync-fails-closed-before-any-worktree-exists"]
+
+[[test]]
+test = "tests/test_managed_worker_projects.py::test_no_enrollment_without_operator_opt_in"
+dropped = "runner gap (controller request log): the test asserts that the worker makes no request to the controller, which no read route shows"
+
+[[test]]
+test = "tests/test_managed_worker_projects.py::test_manifest_cannot_redirect_local_source_or_enable_publication"
+dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; the manifest is served by the controller to the worker"
+
+[[test]]
+test = "tests/test_managed_worker_projects.py::test_controller_publication_needs_matching_private_repository_branch_and_policy"
+dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; publication policy and the private adapter registry are part of the manifest"
+
+[[test]]
+test = "tests/test_managed_worker_projects.py::test_refuses_unowned_existing_directory"
+dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; the worker clones the repository with gh into its managed source directory"
+
+[[test]]
+test = "tests/test_managed_worker_projects.py::test_private_evidence_default_survives_enrollment_and_rejects_custom_paths"
+dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; evidence patterns travel in the manifest"
+
+[[test]]
+test = "tests/test_managed_worker_projects.py::test_clone_pins_github_and_does_not_checkout_personal_branch"
+dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; the clone command line is the subject"
+
+[[test]]
+test = "tests/test_managed_worker_projects.py::test_failure_status_does_not_expose_provider_output"
+dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; the failing step is the managed clone"
+
+[[test]]
+test = "tests/test_managed_worker_projects.py::test_revocation_removes_advertisement_without_deleting_owned_source"
+dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; revocation is a change of the manifest"
+
+[[test]]
+test = "tests/test_managed_worker_projects.py::test_failed_existing_enrollment_withdraws_advertisement_without_deleting_source"
+dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; the enrollment is a managed one"
+
+[[test]]
+test = "tests/test_managed_worker_projects.py::test_symlinked_git_directory_cannot_satisfy_owned_source_marker"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; the managed source directory holds a symlinked .git"
+
+[[test]]
+test = "tests/test_managed_worker_projects.py::test_rejects_symlinked_source_root"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; the managed source root is a symlink"
+
+[[test]]
+test = "tests/test_app_projects.py::test_remote_urls_normalize_to_host_owner_repo"
+dropped = "pure function (`repo_identity`) with a table of inputs; the differential harness is the place for it, not a scenario"
+
+[[test]]
+test = "tests/test_app_projects.py::test_candidates_come_from_codex_and_claude_desktop_state"
+dropped = "unit test of `app_project_candidates` over desktop application state files in a home directory; runner gap (worker state): the scenario needs files in the worker's private state before it starts, and that directory must be created private by the worker itself and the owner's home directory"
+
+[[test]]
+test = "tests/test_app_projects.py::test_discovery_matches_origin_and_respects_overrides"
+dropped = "runner gap (fixture remote): fixture repositories only have a local origin, while this needs a remote that identifies as a canonical GitHub repository and still fetches offline; the owner's checkout must have a GitHub-shaped origin for the worker to recognise it"
+
+[[test]]
+test = "tests/test_app_projects.py::test_claude_agent_job_runs_in_a_locked_detached_worktree_of_the_owner_checkout"
+dropped = "runner gap (fixture remote): fixture repositories only have a local origin, while this needs a remote that identifies as a canonical GitHub repository and still fetches offline; the owner's checkout must be recognised as the project's own"
+
+[[test]]
+test = "tests/test_app_projects.py::test_zero_retention_removes_the_owner_worktree_when_the_job_ends"
+dropped = "runner gap (fixture remote): fixture repositories only have a local origin, while this needs a remote that identifies as a canonical GitHub repository and still fetches offline; the owner's checkout must be recognised as the project's own"
+
+[[test]]
+test = "tests/test_app_projects.py::test_other_jobs_keep_the_workers_own_worktrees"
+dropped = "runner gap (fixture remote): fixture repositories only have a local origin, while this needs a remote that identifies as a canonical GitHub repository and still fetches offline; the owner's checkout must be recognised as the project's own"
+
+[[test]]
+test = "tests/test_app_projects.py::test_codex_app_server_thread_joins_the_existing_project"
+dropped = "needs the Codex app-server protocol of area `adapters` (test_native_sessions) with a project list and an owner checkout; runner gap (fixture remote): fixture repositories only have a local origin, while this needs a remote that identifies as a canonical GitHub repository and still fetches offline"

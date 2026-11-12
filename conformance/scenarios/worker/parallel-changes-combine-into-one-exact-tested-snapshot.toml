@@ -1,0 +1,108 @@
+name = "parallel-changes-combine-into-one-exact-tested-snapshot"
+area = "worker"
+description = """
+Two independent implementation steps each change their own file in their own checkout. The worker transfers both
+changes as bundles, the test step runs on one combined snapshot that merges both heads, and the reviewer sees exactly
+that head. The owner's checkout is never touched: no status change and neither new file in it."""
+guarantees = [3]
+covers = [
+  "tests/test_worker.py::test_parallel_changes_transfer_between_clones_and_tested_snapshot_is_exact",
+  "tests/test_worker.py::test_real_http_controller_worker_pipeline_completes_all_gates",
+]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_parallel = 2
+parallel_steps = true
+test_commands = [["@python", "check.py", "${repo.demo}"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = '''
+import pathlib
+import subprocess
+import sys
+
+owner = pathlib.Path(sys.argv[1])
+assert pathlib.Path("a.txt").read_text() == "alpha"
+assert pathlib.Path("b.txt").read_text() == "beta"
+line = subprocess.run(["git", "rev-list", "--parents", "-n", "1", "HEAD"], capture_output=True, text=True, check=True).stdout.split()
+assert len(line) == 3, "the tested snapshot merges both changes: " + str(line)
+status = subprocess.run(["git", "-C", str(owner), "status", "--porcelain"], capture_output=True, text=True, check=True).stdout
+assert status == "", "the owner checkout is untouched: " + status
+assert not (owner / "a.txt").exists() and not (owner / "b.txt").exists()
+'''
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+
+# The review prompt repeats the request, so the review turn is listed first.
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["-p", "--tools", "Read,Grep,Glob"]
+forbid_argv = ["dangerously"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Exact snapshot reviewed\"}", "structured_output": {"approved": true, "summary": "Exact snapshot reviewed"}, "usage": {}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["create the alpha file\n\nPrior task evidence"]
+write_files = { "a.txt" = "alpha" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Implemented alpha", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["create the beta file\n\nPrior task evidence"]
+write_files = { "b.txt" = "beta" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Implemented beta", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add independent alpha and beta files", idempotency_key = "parallel", base_commit = "${head.demo}", external_plan = { summary = "Two parallel changes", tasks = [{ id = "a", title = "Alpha", prompt = "create the alpha file", harness = "claude", depends_on = [] }, { id = "b", title = "Beta", prompt = "create the beta file", harness = "claude", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+id = "done"
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [
+  { pointer = "/status", equals = "completed" },
+  { pointer = "/jobs/*/stage", equals = ["plan", "implement", "implement", "test", "review"] },
+  { pointer = "/jobs/[stage=test]/0/result/data/commands/0/returncode", equals = 0 },
+]
+save = { tested = "/jobs/[stage=test]/0/result/data/git/head" }
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=review]/0/result/data/git/head"
+equals = "${tested}"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/*/result/data/git/head"
+not_contains = "${tested}"

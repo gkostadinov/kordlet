@@ -1,0 +1,64 @@
+name = "a-missing-trusted-executable-has-an-explicit-dependency-diagnostic"
+area = "deps"
+description = """
+The enrolled test command names a program that is not installed on the worker. The test step does not report a code
+failure: it fails with the error dependency_tool_missing, records exit code 127 for the command and files the failure
+under the category dependency, so recovery treats it as a setup problem and not as a defect of the change."""
+guarantees = [14]
+covers = ["tests/test_worker_dependencies.py::test_missing_trusted_executable_has_explicit_dependency_diagnostic"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["kordlet-fixture-missing-executable"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["add a note\n\nPrior task evidence"]
+write_files = { "note.txt" = "note" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Added the note", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add a note", idempotency_key = "missing-tool", base_commit = "${head.demo}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Note", prompt = "add a note", harness = "claude", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/jobs/[stage=test]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/result/error"
+equals = "dependency_tool_missing"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/result/data/commands/0/returncode"
+equals = 127
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/result/data/failure/category"
+equals = "dependency"

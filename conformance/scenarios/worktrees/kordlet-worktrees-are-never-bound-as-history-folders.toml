@@ -1,0 +1,50 @@
+name = "kordlet-worktrees-are-never-bound-as-history-folders"
+area = "worktrees"
+description = """
+A worker with private history reports the folders its archive found, and some of them are Kordlet's own job
+worktrees, worker state and managed sources. The heartbeat is accepted, only the owner's real workspaces become
+directory bindings of the project, and none of Kordlet's own folders does, so archived agent sessions of the worker's
+jobs never turn into owner history."""
+guarantees = [10]
+covers = [
+  "tests/test_history_worktrees.py::test_job_worktrees_and_state_are_recognized",
+  "tests/test_history_worktrees.py::test_full_or_worktree_bindings_never_reject_a_heartbeat_and_old_ones_are_cleaned",
+]
+
+[fixture.controller]
+session_history = { worker_nodes = { worker-a = "host-a" }, answer_workers = ["worker-a"] }
+history_worker_projects = { worker-a = ["demo"] }
+
+[fixture.projects.demo]
+authorization = "Local fixture only"
+allowed_harnesses = ["codex"]
+test_commands = [["true"]]
+github_repo = "owner/demo"
+
+[[fixture.workers]]
+id = "worker-a"
+projects = ["demo"]
+extra = { private_history = true, private_history_node = "host-a" }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/heartbeat"
+body = { history_paths = [
+  { path = "/home/user/work/demo", github_repo = "owner/demo" },
+  { path = "/home/user/.config/kordlet/worker-state/worktrees/demo/run-1/job-2-attempt-1", github_repo = "owner/demo" },
+  { path = "C:\\Users\\user\\Development\\KordletWorktrees\\acceptance\\run-1\\job-2-attempt-1", github_repo = "owner/demo" },
+  { path = "/home/user/.config/kordlet/worker-state/managed-sources/repo", github_repo = "owner/demo" },
+  { path = "/home/user/Development/demo-second-clone", github_repo = "owner/demo" },
+] }
+
+[[step]]
+path = "/api/v1/projects/demo/directories"
+method = "GET"
+expect = [
+  { pointer = "/bindings/*/path", equals = ["/home/user/work/demo", "/home/user/Development/demo-second-clone"] },
+]
+
+[[expect]]
+get = "/api/v1/projects/demo/directories"
+pointer = "/bindings"
+len = 2

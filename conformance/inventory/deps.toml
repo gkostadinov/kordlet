@@ -1,0 +1,85 @@
+# Dependencies: automatic dependency setup, its policy and its failure handling.
+# Every v1 test function of the files this area draws from is listed, with the scenarios that cover its behaviour
+# or the reason it has none here. A reason that names a runner gap is a capability the P0-05 runner lacks.
+
+area = "deps"
+
+[[test]]
+test = "tests/test_worker_dependencies.py::test_actual_npm_ci_then_trusted_check_passes_with_original_untouched_and_hooks_disabled"
+scenarios = ["declared-npm-dependencies-install-offline-with-hooks-off-and-never-reach-the-source"]
+
+[[test]]
+test = "tests/test_worker_dependencies.py::test_implementation_receives_dependencies_but_never_commits_generated_node_modules"
+scenarios = ["declared-npm-dependencies-install-offline-with-hooks-off-and-never-reach-the-source"]
+
+[[test]]
+test = "tests/test_worker_dependencies.py::test_plan_review_and_answers_never_bootstrap_dependencies"
+scenarios = ["declared-dependencies-that-break-the-install-policy-fail-before-anything-runs"]
+
+[[test]]
+test = "tests/test_worker_dependencies.py::test_missing_trusted_executable_has_explicit_dependency_diagnostic"
+scenarios = ["a-missing-trusted-executable-has-an-explicit-dependency-diagnostic"]
+
+[[test]]
+test = "tests/test_worker_dependencies.py::test_controller_flag_cannot_override_missing_local_opt_in"
+scenarios = ["the-controller-flag-cannot-override-a-missing-local-opt-in"]
+
+[[test]]
+test = "tests/test_dependencies.py::test_installs_declared_prefix_with_dev_dependencies_no_lifecycle_or_global_mutation"
+scenarios = ["declared-npm-dependencies-install-offline-with-hooks-off-and-never-reach-the-source"]
+
+[[test]]
+test = "tests/test_dependencies.py::test_cache_requires_same_manifest_digest_and_runtime_directory"
+dropped = "needs two installs in one checkout with a manifest change between them; every job gets a checkout of its own, so only the installer function reaches it (runner gap (cli step))"
+
+[[test]]
+test = "tests/test_dependencies.py::test_lock_changes_or_missing_lock_fail_without_source_acceptance"
+scenarios = ["declared-dependencies-that-break-the-install-policy-fail-before-anything-runs"]
+
+[[test]]
+test = "tests/test_dependencies.py::test_primary_checkout_outside_prefix_and_local_dependency_escape_are_rejected"
+scenarios = ["declared-dependencies-that-break-the-install-policy-fail-before-anything-runs"]
+
+[[test]]
+test = "tests/test_dependencies.py::test_external_runtime_symlink_is_never_reused_or_overwritten"
+dropped = "runner gap (fixture executables): fixture files are plain files, so installed Node binaries, executable scripts and symlinks cannot be planted; node_modules has to be a symlink to a directory outside the checkout"
+
+[[test]]
+test = "tests/test_dependencies.py::test_cancelled_or_failed_installs_have_bounded_redacted_diagnostics"
+dropped = "needs an install that fails with a secret in its output, or a cancellation at the install; npm cannot be made to fail without network access, and the runner cannot cancel one step of a worker"
+
+[[test]]
+test = "tests/test_dependencies.py::test_pinned_corepack_manager_is_selected_and_unpinned_manager_rejected"
+scenarios = ["declared-dependencies-that-break-the-install-policy-fail-before-anything-runs"]
+
+[[test]]
+test = "tests/test_dependencies.py::test_windows_npm_uses_installed_node_cli_without_cmd_shell"
+dropped = "needs-real-windows: resolves the Windows npm shim to node and its CLI script and never to a command shell; P3-09 checks it on the real machine"
+
+[[test]]
+test = "tests/test_dependencies.py::test_python_pinned_requirements_use_worktree_venv_and_reject_options"
+scenarios = ["declared-dependencies-that-break-the-install-policy-fail-before-anything-runs"]
+
+[[test]]
+test = "tests/test_dependency_policy_integration.py::test_default_enabled_policy_survives_create_restart_manifest_and_actual_claim"
+dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; the dependency flag of configured projects is asserted by the scenarios of this area through the job's project_config"
+
+[[test]]
+test = "tests/test_dependency_policy_integration.py::test_explicit_disabled_and_later_edits_survive_restart_and_claim"
+dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; the dependency flag of configured projects is asserted by the scenarios of this area through the job's project_config"
+
+[[test]]
+test = "tests/test_dependency_policy_integration.py::test_legacy_managed_project_migrates_missing_policy_to_enabled_durably"
+dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; the migration is of a stored managed-project definition"
+
+[[test]]
+test = "tests/test_dependency_policy_integration.py::test_nonboolean_owner_policy_is_rejected_without_overwriting_saved_value"
+dropped = "needs a managed project, which is created from GitHub metadata and the gh program; area `projects` (P0-14) owns that flow; the policy is edited through the project update of a managed project"
+
+[[test]]
+test = "tests/test_dependency_policy_integration.py::test_dependency_test_failure_retries_infrastructure_without_code_repair"
+scenarios = ["a-dependency-setup-failure-is-retried-as-infrastructure-without-code-repair"]
+
+[[test]]
+test = "tests/test_dependency_policy_integration.py::test_missing_dependency_tool_waits_for_healthy_alternative_without_model_replay"
+scenarios = ["a-missing-dependency-tool-waits-for-a-healthy-worker-without-replaying-the-model"]

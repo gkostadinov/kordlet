@@ -1,0 +1,73 @@
+name = "the-planning-source-branch-comes-only-from-the-enrolled-allowlist-and-is-frozen"
+area = "worktrees"
+description = """
+A project with source synchronization lets a board card pick its planning source only from the enrolled branch list,
+and a run uses the default branch when none is picked. The choice is frozen on the run and on its first job as the
+repository and branch. A branch outside the list, and branch names that are option or refspec syntax, are refused
+before any run exists."""
+guarantees = [3, 7]
+covers = [
+  "tests/test_source_sync.py::test_controller_preserves_source_when_merge_destination_changes",
+  "tests/test_source_sync.py::test_card_target_branch_becomes_the_frozen_planning_source",
+  "tests/test_source_sync.py::test_only_enrolled_branches_and_canonical_github_remotes_are_accepted",
+]
+
+[fixture.projects.demo]
+authorization = "Local branch fixture"
+allowed_harnesses = ["codex", "claude"]
+github_repo = "owner/repository"
+source_sync = { remote = "origin", branches = ["main", "preview"], default_branch = "main" }
+
+[[fixture.workers]]
+id = "worker-a"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Approved feature", idempotency_key = "default" }
+save = { default = "/id" }
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Work on preview", target_branch = "preview" }
+save = { card_run = "/run_id" }
+
+[[step]]
+path = "/api/v1/cards"
+status = 400
+body = { project = "demo", description = "Work on secret", target_branch = "secret" }
+
+[[step]]
+path = "/api/v1/cards"
+status = 400
+body = { project = "demo", description = "Work on option", target_branch = "--upload-pack=payload" }
+
+[[step]]
+path = "/api/v1/cards"
+status = 400
+body = { project = "demo", description = "Work on refspec", target_branch = "main:evil" }
+
+[[step]]
+path = "/api/v1/cards"
+status = 400
+body = { project = "demo", description = "Work on traversal", target_branch = "../main" }
+
+[[expect]]
+get = "/api/v1/runs/${default}"
+pointer = "/source_context"
+equals = { github_repo = "owner/repository", branch = "main" }
+
+[[expect]]
+get = "/api/v1/runs/${default}"
+pointer = "/jobs/[stage=plan]/0/source_context"
+equals = { github_repo = "owner/repository", branch = "main" }
+
+[[expect]]
+get = "/api/v1/runs/${card_run}"
+pointer = "/source_context/branch"
+equals = "preview"
+
+[[expect]]
+get = "/api/v1/runs/${card_run}"
+pointer = "/jobs/[stage=plan]/0/source_context/branch"
+equals = "preview"

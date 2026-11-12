@@ -1,0 +1,75 @@
+name = "an-agent-cannot-redirect-worker-git-operations-to-another-checkout"
+area = "worker"
+description = """
+An implementation turn overwrites the .git file of its worktree to point at another repository. The worker notices
+that the worktree metadata changed, accepts no source operation from that turn, reports the integrity failure
+source_mismatch and never records a commit or a bundle for it."""
+guarantees = [7, 3]
+covers = ["tests/test_worker.py::test_agent_cannot_redirect_worker_git_operations_to_another_checkout"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["add a note\n\nPrior task evidence"]
+write_files = { ".git" = "gitdir: /nonexistent/another-checkout/.git\n", "untrusted.txt" = "Do not stage this in the original checkout" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Attempted a metadata redirect", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add a note", idempotency_key = "redirect", base_commit = "${head.demo}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Note", prompt = "add a note", harness = "claude", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/jobs/[stage=implement]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/result/ok"
+equals = false
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/result/summary"
+contains = "worktree metadata"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/result/data/failure/category"
+equals = "integrity"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/result/data/git"
+exists = false
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]"
+len = 0

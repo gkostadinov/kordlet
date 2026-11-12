@@ -1,0 +1,97 @@
+name = "a-compatible-runtime-is-selected-and-the-receipt-names-no-local-path"
+area = "runtime"
+description = """
+The project requires a Python version that the worker's configured interpreter satisfies, and its trusted test
+command is a local adapter that expands to a command using the portable interpreter marker. The worker reads the
+requirement from the expanded command, selects the interpreter, runs the check and reports the receipt with the
+interpreter's version and tool names, ready, with the logical adapter name as the command and no path of the worker's
+machine anywhere in it."""
+guarantees = [14, 6]
+covers = [
+  "tests/test_worker_runtime.py::test_local_adapter_is_expanded_before_runtime_requirement_read",
+  "tests/test_runtime_preflight.py::test_pyproject_requires_python_does_not_execute_project_code",
+]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+test_commands = [["@adapter:check"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "import sys\nassert sys.version_info >= (3, 10)\nprint('checked')\n"
+"pyproject.toml" = '''
+[project]
+name = "fixture"
+requires-python = ">=3.10"
+[build-system]
+requires = []
+'''
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { runtime_preflight = { enabled = true }, projects = { demo = { root = "${repo.demo}", test_commands = [["@adapter:check"]], command_adapters = { check = ["@python", "check.py"] } } } }
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["-p", "--tools", "Read,Grep,Glob"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Fine\"}", "structured_output": {"approved": true, "summary": "Fine"}, "usage": {}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["add a note\n\nPrior task evidence"]
+write_files = { "note.txt" = "note" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Added the note", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add a note", idempotency_key = "compatible", base_commit = "${head.demo}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Note", prompt = "add a note", harness = "claude", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/result/data/commands/0/argv"
+equals = ["@adapter:check"]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/result/data/runtime/ready"
+equals = true
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/result/data/runtime/tools"
+contains = "python"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/result/data/runtime/versions/python"
+starts_with = "3."

@@ -1,0 +1,109 @@
+name = "reservation-rejection-stops-before-creating-a-worktree"
+area = "worker"
+description = """
+A project whose local enrollment has a machine reservation command that exits with an error. The job fails with a
+message about the reservation before any checkout is made: after a second, unreserved project has run its test step,
+the worker's state holds no worktree for the reserved one. The agent never ran for the refused job."""
+guarantees = [7]
+covers = ["tests/test_worker.py::test_reservation_rejection_stops_before_creating_worktree"]
+
+[fixture.projects.reserved]
+name = "reserved"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["@python", "check.py"]]
+
+[fixture.projects.open]
+name = "open"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["@python", "check.py", "${workdir}/state-w1"]]
+
+[[fixture.repos]]
+name = "reserved"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+
+[[fixture.repos]]
+name = "open"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = '''
+import pathlib
+import sys
+
+state = pathlib.Path(sys.argv[1])
+assert not (state / "worktrees" / "reserved").exists(), "the refused job never got a checkout"
+assert (state / "worktrees" / "open").is_dir()
+'''
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["reserved", "open"]
+extra = { state_dir = "${workdir}/state-w1", projects = { reserved = { root = "${repo.reserved}", test_commands = [["@python", "check.py"]], reservation_command = ["${python}", "-c", "raise SystemExit(3)"], release_command = ["${python}", "-c", "pass"] }, open = { root = "${repo.open}", test_commands = [["@python", "check.py", "${workdir}/state-w1"]] } } }
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["-p", "--tools", "Read,Grep,Glob"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Fine\"}", "structured_output": {"approved": true, "summary": "Fine"}, "usage": {}}',
+]
+
+# Only the unreserved project's agent ever runs.
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["write the open file\n\nPrior task evidence"]
+write_files = { "a.txt" = "alpha" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Wrote it", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "reserved", idea = "Reserved work", idempotency_key = "reserved", base_commit = "${head.reserved}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Alpha", prompt = "write the reserved file", harness = "claude", depends_on = [] }] } }
+save = { reserved = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${reserved}", timeout = "120s", until = [{ pointer = "/jobs/[stage=implement]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "open", idea = "Open work", idempotency_key = "open", base_commit = "${head.open}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Alpha", prompt = "write the open file", harness = "claude", depends_on = [] }] } }
+save = { open = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${open}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${reserved}"
+pointer = "/jobs/[stage=implement]/0/result/ok"
+equals = false
+
+[[expect]]
+get = "/api/v1/runs/${reserved}"
+pointer = "/jobs/[stage=implement]/0/result/summary"
+contains = "reservation"
+
+[[expect]]
+get = "/api/v1/runs/${open}"
+pointer = "/status"
+equals = "completed"

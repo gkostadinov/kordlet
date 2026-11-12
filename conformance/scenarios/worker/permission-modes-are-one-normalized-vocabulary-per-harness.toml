@@ -1,0 +1,74 @@
+name = "permission-modes-are-one-normalized-vocabulary-per-harness"
+area = "worker"
+description = """
+The owner API publishes one permission vocabulary per harness: Codex defaults to full access, Claude defaults to
+bypassing permissions, each with its fixed list of choices. A mode of the other harness, an unknown mode and a
+non-string mode are refused for the defaults and for a node, and a refused request changes nothing."""
+guarantees = [7]
+covers = ["tests/test_worker_modes.py::test_defaults_and_labels_are_normalized_and_copies_cannot_change_policy"]
+
+[fixture.projects.demo]
+authorization = "Local fixture only"
+allowed_harnesses = ["codex", "claude"]
+
+[[fixture.workers]]
+id = "worker-a"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+method = "GET"
+expect = [
+  { pointer = "/options/codex/default", equals = "full_access" },
+  { pointer = "/options/codex/options/*/id", equals = ["full_access", "workspace_write", "read_only"] },
+  { pointer = "/options/claude/default", equals = "bypass_permissions" },
+  { pointer = "/options/claude/options/*/id", equals = ["bypass_permissions", "accept_edits", "default"] },
+  { pointer = "/defaults/codex/permission_mode", equals = "full_access" },
+  { pointer = "/defaults/claude/permission_mode", equals = "bypass_permissions" },
+]
+
+[[step]]
+path = "/api/v1/execution/defaults"
+status = 400
+body = { defaults = { codex = { permission_mode = "bypass_permissions" } } }
+
+[[step]]
+path = "/api/v1/execution/defaults"
+status = 400
+body = { defaults = { claude = { permission_mode = "full_access" } } }
+
+[[step]]
+path = "/api/v1/execution/defaults"
+status = 400
+body = { defaults = { claude = { permission_mode = { untrusted = "value" } } } }
+
+[[step]]
+path = "/api/v1/execution/defaults"
+status = 400
+body = { defaults = { unsupported = { permission_mode = "default" } } }
+
+[[step]]
+path = "/api/v1/nodes/worker-a/permissions"
+status = 400
+body = { modes = { codex = "bypass_permissions" } }
+
+[[step]]
+path = "/api/v1/nodes/worker-a/permissions"
+status = 400
+body = { profiles = { claude = { args = ["--dangerously-skip-permissions"] } } }
+
+# A valid node override is reported separately from the workspace default, which stays as it was.
+[[step]]
+path = "/api/v1/nodes/worker-a/permissions"
+body = { modes = { codex = "read_only" } }
+expect = [{ pointer = "/node/effective_profiles/codex/permission_mode", equals = "read_only" }]
+
+[[expect]]
+get = "/api/v1/execution/defaults"
+pointer = "/defaults/codex/permission_mode"
+equals = "full_access"
+
+[[expect]]
+get = "/api/v1/nodes"
+pointer = "/nodes/[id=worker-a]/0/permission_modes"
+equals = { codex = "read_only", claude = "bypass_permissions" }

@@ -1,0 +1,90 @@
+name = "zero-retention-removes-agent-worktrees-at-job-end-and-keeps-their-branch"
+area = "worktrees"
+description = """
+A worker enrolled with a retention of zero hours removes the checkout of an agent step as soon as the job ends, and
+forgets it in its registry. The step's commits stay reachable on its branch in the enrolled repository, and the
+next step still receives them as a verified bundle."""
+guarantees = [12, 3]
+covers = ["tests/test_job_worktree_retention.py::test_zero_retention_removes_the_worktree_when_the_job_ends"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+test_commands = [["@python", "check.py", "${workdir}/state-w1", "${repo.demo}"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = '''
+import json
+import pathlib
+import subprocess
+import sys
+
+state = pathlib.Path(sys.argv[1]).resolve()
+owner = pathlib.Path(sys.argv[2])
+here = pathlib.Path.cwd().resolve()
+assert open("note.txt").read() == "note", "the test still received the implementation as a bundle"
+left = [p for p in (state / "worktrees").glob("demo/*/*-attempt-*") if p.resolve() != here]
+assert not left, "the finished agent checkout was removed: " + str(left)
+registry = json.loads((state / "job-worktrees.json").read_text())
+assert all(pathlib.Path(p).resolve() == here for p in registry), "the registry forgot it: " + str(list(registry))
+current = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+branches = subprocess.run(["git", "-C", str(owner), "branch", "--list", "--format=%(refname:short)", "codex/swarm-worker-1-*"], capture_output=True, text=True, check=True).stdout.split()
+kept = [b for b in branches if b != current]
+assert len(kept) == 1, "the implementation branch stays: " + str(branches)
+tips = [subprocess.run(["git", "-C", str(owner), "show", b + ":note.txt"], capture_output=True, text=True).stdout for b in kept]
+assert tips == ["note"], "the implementation branch keeps the step's commit: " + str(tips)
+'''
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { state_dir = "${workdir}/state-w1", job_worktree_retention_hours = 0 }
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["-p", "--tools", "Read,Grep,Glob"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Fine\"}", "structured_output": {"approved": true, "summary": "Fine"}, "usage": {}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["add a note\n\nPrior task evidence"]
+write_files = { "note.txt" = "note" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Added the note", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add a note", idempotency_key = "zero", base_commit = "${head.demo}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Note", prompt = "add a note", harness = "claude", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/result/data/commands/0/returncode"
+equals = 0

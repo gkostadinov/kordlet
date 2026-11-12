@@ -1,0 +1,103 @@
+name = "claude-stages-keep-their-permission-policy"
+area = "worker"
+description = """
+With the default owner settings the planner and the reviewer run Claude in plan mode with read-only tools and none of
+the bypass flags, while the implementation step runs with the owner's default of bypassing permissions. Each result
+reports both the mode that was requested and the mode that was in effect, so a read-only stage never records the
+owner's wider coding permission as its own."""
+guarantees = [9, 7]
+covers = [
+  "tests/test_worker_modes.py::test_claude_modes_use_actual_cli_flag_and_default_is_inherited",
+  "tests/test_worker_modes.py::test_plan_review_and_source_answers_preserve_read_only_stage_policy",
+  "tests/test_worker_modes.py::test_adapter_reports_effective_policy_without_mutating_job_settings",
+]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[provider_script]]
+cli = "claude"
+stage = "plan"
+when_stdin = ["Plan this human request"]
+expect_argv = ["-p", "--permission-mode", "plan", "--tools", "Read,Grep,Glob"]
+forbid_argv = ["bypass", "dangerously", "acceptEdits"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"summary\": \"One change\", \"tasks\": [{\"id\": \"a\", \"title\": \"Note\", \"prompt\": \"add a note\", \"harness\": \"claude\", \"depends_on\": []}]}", "structured_output": {"summary": "One change", "tasks": [{"id": "a", "title": "Note", "prompt": "add a note", "harness": "claude", "depends_on": []}]}, "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["-p", "--permission-mode", "plan", "--tools", "Read,Grep,Glob"]
+forbid_argv = ["bypass", "dangerously", "acceptEdits"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Fine\"}", "structured_output": {"approved": true, "summary": "Fine"}, "usage": {}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["add a note\n\nPrior task evidence"]
+expect_argv = ["-p", "--permission-mode", "bypassPermissions"]
+forbid_argv = ["--tools", "--dangerously-skip-permissions"]
+write_files = { "note.txt" = "note" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Added the note", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add a note", idempotency_key = "claude-modes" }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=plan]/0/result/data/permission_mode"
+equals = "plan"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=plan]/0/result/data/requested_permission_mode"
+equals = "bypass_permissions"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/result/data/permission_mode"
+equals = "bypass_permissions"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=review]/0/result/data/permission_mode"
+equals = "plan"

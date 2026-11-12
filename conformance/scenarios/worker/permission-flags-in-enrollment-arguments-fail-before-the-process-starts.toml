@@ -1,0 +1,63 @@
+name = "permission-flags-in-enrollment-arguments-fail-before-the-process-starts"
+area = "worker"
+description = """
+A worker's harness enrollment carries an argument that sets a permission policy of its own. Kordlet's managed
+permission settings would conflict with it, so the implementation step fails with a message that points to the
+permission_mode field, and the provider process is never started."""
+guarantees = [7]
+covers = ["tests/test_worker_modes.py::test_permission_flags_in_enrollment_args_fail_before_process_without_stacking"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { harnesses = { claude = { binary = "${workdir}/bin/claude", transport = "exec", args = ["--dangerously-skip-permissions"] } } }
+
+# No turn is scripted: a provider process that starts at all fails the scenario.
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add a note", idempotency_key = "args", base_commit = "${head.demo}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Note", prompt = "add a note", harness = "claude", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/jobs/[stage=implement]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/result/ok"
+equals = false
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/result/error"
+equals = "process_start_failed"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/result/data/failure/message"
+contains = "permission_mode"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]"
+len = 0

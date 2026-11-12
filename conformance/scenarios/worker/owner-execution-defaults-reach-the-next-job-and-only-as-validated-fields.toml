@@ -1,0 +1,137 @@
+name = "owner-execution-defaults-reach-the-next-job-and-only-as-validated-fields"
+area = "worker"
+description = """
+The owner sets Claude defaults for accepting edits, a model and an effort. The next implementation step runs with the
+matching command-line flags and the read-only reviewer keeps its plan mode while using the same model. After the owner
+switches the permission mode to the CLI default, the following job carries no permission flag at all. The owner API
+accepts only permission mode, model and effort, and no mode of the other harness."""
+guarantees = [7, 9]
+covers = [
+  "tests/test_worker_modes.py::test_claude_modes_use_actual_cli_flag_and_default_is_inherited",
+  "tests/test_worker_profiles.py::test_coding_profile_is_detached_and_only_validated_owner_fields_are_merged",
+  "tests/test_worker_profiles.py::test_profile_cannot_change_binary_args_or_environment_and_registration_is_metadata_only",
+]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+
+# The first job runs with the owner's accept-edits profile.
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["add the first note\n\nPrior task evidence"]
+expect_argv = ["-p", "--permission-mode", "acceptEdits", "--model", "owner-model", "--effort", "high"]
+forbid_argv = ["bypassPermissions"]
+write_files = { "first.txt" = "first" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Added the first note", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+# The second job runs after the owner chose the CLI default: no permission flag, the model stays.
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["add the second note\n\nPrior task evidence"]
+expect_argv = ["-p", "--model", "owner-model"]
+forbid_argv = ["--permission-mode", "bypassPermissions", "acceptEdits", "dangerously"]
+write_files = { "second.txt" = "second" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Added the second note", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+# Reviews are read-only whatever the owner chose, and still use the owner's model.
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["-p", "--permission-mode", "plan", "--tools", "Read,Grep,Glob", "--model", "owner-model"]
+forbid_argv = ["acceptEdits", "bypassPermissions", "dangerously"]
+times = 0
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Fine\"}", "structured_output": {"approved": true, "summary": "Fine"}, "usage": {}}',
+]
+
+# Only the three owner fields are accepted, and only values of the right harness.
+[[step]]
+path = "/api/v1/execution/defaults"
+status = 400
+body = { defaults = { claude = { binary = "/tmp/untrusted" } } }
+
+[[step]]
+path = "/api/v1/execution/defaults"
+status = 400
+body = { defaults = { claude = { args = ["--dangerously-skip-permissions"] } } }
+
+[[step]]
+path = "/api/v1/execution/defaults"
+status = 400
+body = { defaults = { claude = { permission_mode = "full_access" } } }
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { claude = { permission_mode = "accept_edits", model = "owner-model", reasoning_effort = "high" } } }
+expect = [{ pointer = "/defaults/claude/permission_mode", equals = "accept_edits" }]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add the first note", idempotency_key = "first", base_commit = "${head.demo}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "First", prompt = "add the first note", harness = "claude", depends_on = [] }] } }
+save = { first = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${first}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/execution/defaults"
+body = { defaults = { claude = { permission_mode = "default" } } }
+expect = [{ pointer = "/defaults/claude/permission_mode", equals = "default" }]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add the second note", idempotency_key = "second", base_commit = "${head.demo}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Second", prompt = "add the second note", harness = "claude", depends_on = [] }] } }
+save = { second = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${second}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${first}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "/api/v1/runs/${first}"
+pointer = "/jobs/[stage=implement]/0/result/data/permission_mode"
+equals = "accept_edits"
+
+[[expect]]
+get = "/api/v1/runs/${second}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "/api/v1/runs/${second}"
+pointer = "/jobs/[stage=implement]/0/result/data/permission_mode"
+equals = "default"

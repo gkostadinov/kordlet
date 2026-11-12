@@ -1,0 +1,115 @@
+name = "a-checkout-with-uncommitted-work-is-kept-even-with-zero-retention"
+area = "worktrees"
+description = """
+With a retention of zero hours every clean agent checkout disappears at job end. The first attempt of a combining
+step leaves its merge unresolved, so its checkout holds uncommitted work: the worker marks it retained and keeps it
+for inspection, while the clean checkouts of the other steps and of the successful second attempt are removed."""
+guarantees = [12]
+covers = ["tests/test_job_worktree_retention.py::test_uncommitted_work_is_kept_for_inspection"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+parallel_steps = true
+max_attempts = 2
+max_repairs = 0
+test_commands = [["@python", "check.py", "${workdir}/state-w1"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = '''
+import json
+import pathlib
+import sys
+
+state = pathlib.Path(sys.argv[1]).resolve()
+here = pathlib.Path.cwd().resolve()
+left = [p for p in (state / "worktrees").glob("demo/*/*-attempt-*") if p.resolve() != here]
+assert len(left) == 1 and left[0].name.endswith("-attempt-1"), "only the dirty first attempt stays: " + str(left)
+assert (left[0] / "notes.txt").read_text() == "did something else"
+registry = json.loads((state / "job-worktrees.json").read_text())
+assert registry[str(left[0])]["retained"] is True, registry
+'''
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { state_dir = "${workdir}/state-w1", job_worktree_retention_hours = 0 }
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["-p", "--tools", "Read,Grep,Glob"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Combined\"}", "structured_output": {"approved": true, "summary": "Combined"}, "usage": {}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["combine both versions\n\nPrior task evidence"]
+times = 1
+write_files = { "notes.txt" = "did something else" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Done", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["combine both versions\n\nPrior task evidence"]
+times = 1
+write_files = { "same.txt" = "one and two" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Resolved", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["write the first version\n\nPrior task evidence"]
+write_files = { "same.txt" = "one" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Wrote one", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["write the second version\n\nPrior task evidence"]
+write_files = { "same.txt" = "two" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Wrote two", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Write same.txt twice and combine", idempotency_key = "dirty", base_commit = "${head.demo}", external_plan = { summary = "Two changes and a combination", tasks = [{ id = "a", title = "First", prompt = "write the first version", harness = "claude", depends_on = [] }, { id = "b", title = "Second", prompt = "write the second version", harness = "claude", depends_on = [] }, { id = "c", title = "Combine", prompt = "combine both versions", harness = "claude", depends_on = ["a", "b"] }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "180s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/result/data/commands/0/returncode"
+equals = 0

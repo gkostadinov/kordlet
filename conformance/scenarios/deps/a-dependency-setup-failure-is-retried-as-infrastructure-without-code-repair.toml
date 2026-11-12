@@ -1,0 +1,97 @@
+name = "a-dependency-setup-failure-is-retried-as-infrastructure-without-code-repair"
+area = "deps"
+description = """
+A project that allows automatic dependency setup hands that flag to every implementation and test job. When the test
+step reports a dependency setup failure, the controller queues the same test step again as an infrastructure retry:
+the repair cycle count stays at zero, no repair step or repair event exists, only the one implementation step ever
+ran, and the retry is held back for a delay instead of being claimable at once."""
+guarantees = [5, 14]
+covers = ["tests/test_dependency_policy_integration.py::test_dependency_test_failure_retries_infrastructure_without_code_repair"]
+
+[fixture.projects.demo]
+authorization = "Local fixture only"
+allowed_harnesses = ["codex", "claude"]
+auto_install_dependencies = true
+test_commands = [["npm", "--prefix", "apps/desktop", "run", "check"]]
+max_attempts = 2
+recovery = { enabled = true }
+
+[[fixture.workers]]
+id = "worker-a"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement approved dependency fixture", idempotency_key = "setup", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Implement approved fixture", tasks = [{ id = "implement", title = "Fixture", prompt = "Implement approved fixture", harness = "codex", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/stage", equals = "implement" },
+  { pointer = "/job/project_config/auto_install_dependencies", equals = true },
+]
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Implementation checkpoint", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [
+  { pointer = "/job/stage", equals = "test" },
+  { pointer = "/job/project_config/auto_install_dependencies", equals = true },
+]
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = false, summary = "Declared dependency setup could not finish", error = "dependency_install_failed", data = { failure = { category = "dependency", reason = "dependency_install_failed" } } } }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/cycle"
+equals = 0
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/recovery/status"
+equals = "queued"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/recovery/stage"
+equals = "test"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/recovery/requires_owner"
+equals = false
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]"
+len = 1
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/status"
+equals = "queued"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/events/[kind=repair.queued]"
+len = 0

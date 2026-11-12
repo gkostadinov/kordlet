@@ -1,0 +1,89 @@
+name = "extra-evidence-files-are-skipped-instead-of-discarding-the-step"
+area = "worker"
+description = """
+A trusted evidence command writes fifteen screenshots into the job's private evidence directory, and the enrollment
+asks for every png. The worker uploads the first twelve by name and only counts the other three, so the step still
+succeeds, with its source checkpoint, instead of being discarded for having too much evidence."""
+guarantees = [12]
+covers = ["tests/test_worker.py::test_extra_evidence_files_are_skipped_instead_of_discarding_the_step"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+"shots.py" = '''
+import os
+import pathlib
+
+out = pathlib.Path(os.environ["KORDLET_EVIDENCE_DIR"])
+for index in range(15):
+    (out / ("shot-%02d.png" % index)).write_bytes(b"\x89PNG\r\n\x1a\n" + bytes([index]))
+'''
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { projects = { demo = { root = "${repo.demo}", test_commands = [["@python", "check.py"]], evidence_commands = [["@python", "shots.py"]], evidence_globs = ["*.png"] } } }
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["-p", "--tools", "Read,Grep,Glob"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Fine\"}", "structured_output": {"approved": true, "summary": "Fine"}, "usage": {}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["write the alpha file\n\nPrior task evidence"]
+write_files = { "a.txt" = "alpha" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Implemented with screenshots", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Write alpha", idempotency_key = "shots", base_commit = "${head.demo}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Alpha", prompt = "write the alpha file", harness = "claude", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/jobs/[stage=implement]/0/status", one_of = ["succeeded", "failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/status"
+equals = "succeeded"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/result/artifacts"
+len = 12
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/result/data/skipped_evidence_artifacts"
+equals = 3
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/result/data/git/bundle"
+exists = true

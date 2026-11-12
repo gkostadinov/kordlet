@@ -1,0 +1,104 @@
+name = "declared-npm-dependencies-install-offline-with-hooks-off-and-never-reach-the-source"
+area = "deps"
+description = """
+Needs node and npm on the path of the worker. A project declares a local npm dependency with a lockfile and a
+postinstall hook that would leave a file behind. Both enrollments allow automatic dependency setup, so the worker
+runs npm ci offline in the job's isolated checkout with lifecycle scripts disabled, the enrolled npm check passes with
+the installed tool, the step's commit never contains node_modules, the receipt reports the package as installed, and
+the owner's checkout gets neither node_modules nor any change."""
+guarantees = [14, 3]
+covers = [
+  "tests/test_worker_dependencies.py::test_actual_npm_ci_then_trusted_check_passes_with_original_untouched_and_hooks_disabled",
+  "tests/test_worker_dependencies.py::test_implementation_receives_dependencies_but_never_commits_generated_node_modules",
+  "tests/test_dependencies.py::test_installs_declared_prefix_with_dev_dependencies_no_lifecycle_or_global_mutation",
+]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+auto_install_dependencies = true
+test_commands = [["npm", "--prefix", "apps/desktop", "run", "check"], ["@python", "verify.py", "${repo.demo}"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"verify.py" = '''
+import pathlib
+import subprocess
+import sys
+
+owner = pathlib.Path(sys.argv[1])
+assert pathlib.Path("apps/desktop/node_modules/kordlet-local-checker").exists(), "the declared dependency is installed"
+assert not pathlib.Path("apps/desktop/HOOK_RAN.txt").exists(), "lifecycle hooks stay disabled"
+tracked = subprocess.run(["git", "ls-files"], capture_output=True, text=True, check=True).stdout
+assert "node_modules" not in tracked, "generated dependencies are never committed"
+status = subprocess.run(["git", "-C", str(owner), "status", "--porcelain"], capture_output=True, text=True, check=True).stdout
+assert status == "", "the owner checkout is untouched: " + status
+assert not (owner / "apps/desktop/node_modules").exists()
+'''
+"apps/desktop/package.json" = '''{"name": "offline-fixture", "version": "1.0.0", "devDependencies": {"kordlet-local-checker": "file:tools/fixture"}, "scripts": {"check": "kordlet-local-checker", "postinstall": "node -e \"require('fs').writeFileSync('HOOK_RAN.txt', 'bad')\""}}'''
+"apps/desktop/package-lock.json" = '''{"name": "offline-fixture", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": {"": {"name": "offline-fixture", "version": "1.0.0", "devDependencies": {"kordlet-local-checker": "file:tools/fixture"}}, "node_modules/kordlet-local-checker": {"resolved": "tools/fixture", "link": true}, "tools/fixture": {"name": "kordlet-local-checker", "version": "1.0.0", "dev": true, "bin": {"kordlet-local-checker": "check.js"}}}}'''
+"apps/desktop/tools/fixture/package.json" = '''{"name": "kordlet-local-checker", "version": "1.0.0", "bin": {"kordlet-local-checker": "check.js"}, "scripts": {"postinstall": "node -e \"require('fs').writeFileSync('HOOK_RAN.txt', 'bad')\""}}'''
+"apps/desktop/tools/fixture/check.js" = "#!/usr/bin/env node\nconsole.log('LOCAL_DECLARED_DEPENDENCIES_READY')\n"
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { projects = { demo = { root = "${repo.demo}", auto_install_dependencies = true, test_commands = [["npm", "--prefix", "apps/desktop", "run", "check"], ["@python", "verify.py", "${repo.demo}"]] } } }
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["-p", "--tools", "Read,Grep,Glob"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Fine\"}", "structured_output": {"approved": true, "summary": "Fine"}, "usage": {}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["add a note\n\nPrior task evidence"]
+write_files = { "note.txt" = "note" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Added the note", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add a note", idempotency_key = "npm", base_commit = "${head.demo}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Note", prompt = "add a note", harness = "claude", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "240s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/result/data/commands/*/returncode"
+equals = [0, 0]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0/result/data/dependencies/packages/0/status"
+equals = "installed"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/result/data/dependencies/packages/0/status"
+equals = "installed"

@@ -1,0 +1,37 @@
+# Release: the published release, its bundle and the worker's self-update.
+# Every v1 test function of the files this area draws from is listed, with the scenarios that cover its behaviour
+# or the reason it has none here. A reason that names a runner gap is a capability the P0-05 runner lacks.
+
+area = "release"
+
+[[test]]
+test = "tests/test_release.py::test_version_and_bundle_are_reproducible"
+scenarios = ["the-controller-publishes-one-reproducible-release-to-workers-and-the-owner-only"]
+
+[[test]]
+test = "tests/test_release.py::test_install_swaps_code_keeps_local_state_and_previous_copy"
+dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; the install function swaps code directories in a temporary install; after the port it is the release service test of P3-02"
+
+[[test]]
+test = "tests/test_release.py::test_tampered_or_unsafe_bundles_are_refused_and_nothing_changes"
+dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; the install function is given tampered and hostile bundles; after the port it is a release service test of P3-02"
+
+[[test]]
+test = "tests/test_release.py::test_only_recent_previous_installs_are_kept"
+dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; the prune function works on a directory of previous installs; after the port it is a release service test of P3-02"
+
+[[test]]
+test = "tests/test_release.py::test_git_checkouts_never_self_update"
+dropped = "runner gap (second code version): the controller and its workers run the same code from one checkout, so the controller can never publish a different release for the worker to refuse"
+
+[[test]]
+test = "tests/test_release.py::test_new_release_installs_and_requests_restart"
+dropped = "runner gap (second code version): a worker only updates when the controller publishes other code than it runs"
+
+[[test]]
+test = "tests/test_release.py::test_same_version_opt_out_and_failures_do_not_loop"
+scenarios = ["a-real-worker-reports-the-release-it-runs-and-a-failed-update-is-bounded"]
+
+[[test]]
+test = "tests/test_release.py::test_heartbeat_advertises_and_workers_download_the_release"
+scenarios = ["a-real-worker-reports-the-release-it-runs-and-a-failed-update-is-bounded", "the-controller-publishes-one-reproducible-release-to-workers-and-the-owner-only"]

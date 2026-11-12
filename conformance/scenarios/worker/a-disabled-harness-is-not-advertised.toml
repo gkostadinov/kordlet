@@ -1,0 +1,40 @@
+name = "a-disabled-harness-is-not-advertised"
+area = "worker"
+description = """
+A worker enrolls two harnesses and marks one of them disabled because its login is missing. The worker registers
+only the enabled harness, so the controller never routes work for the disabled one to it."""
+guarantees = [8]
+covers = ["tests/test_worker.py::test_disabled_harness_is_not_advertised_but_login_status_remains_observable"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex", "claude"]
+projects = ["demo"]
+extra = { harnesses = { codex = { binary = "${workdir}/bin/codex", transport = "exec" }, claude = { binary = "${workdir}/bin/claude", transport = "exec", enabled = false, unavailable_reason = "login_required" } } }
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/[id=worker-1]", len = 1 }] }
+
+[[expect]]
+get = "/api/v1/snapshot"
+pointer = "/workers/[id=worker-1]/0/harnesses"
+equals = ["codex"]
+
+[[expect]]
+get = "/api/v1/snapshot"
+pointer = "/workers/[id=worker-1]/0/local_harness_profiles/claude/permission_mode"
+equals = "bypass_permissions"

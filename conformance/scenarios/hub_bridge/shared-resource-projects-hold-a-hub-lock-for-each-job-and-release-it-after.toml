@@ -1,0 +1,194 @@
+name = "shared-resource-projects-hold-a-hub-lock-for-each-job-and-release-it-after"
+area = "hub_bridge"
+description = """
+A worker with a reachable agent hub registers exactly one hub session, says that the hub is ready and advertises both
+its projects. Each job of the project that needs a hub resource takes that resource's lock before its checkout and
+holds it while the job runs, and releases it when the job ends: while the test step runs, the hub has one more
+acquisition than releases. A project without a hub resource never touches the hub for its jobs, and once the shared
+project's run is finished every acquisition has been released. The hub is a stand-in launcher that logs every command
+and is never given a command line with a shell."""
+guarantees = [11, 7]
+covers = [
+  "tests/test_hub.py::test_fixed_argv_never_uses_shell",
+  "tests/test_hub.py::test_registration_is_unique_and_cannot_be_repeated",
+]
+
+[fixture.projects.shared]
+name = "shared"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+test_commands = [["@python", "check.py", "${repo.hub}/ledger.jsonl"]]
+
+[fixture.projects.independent]
+name = "independent"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+test_commands = [["@python", "check.py", "${repo.hub}/ledger.jsonl"]]
+
+[[fixture.repos]]
+name = "shared"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = '''
+import json
+import sys
+
+entries = [json.loads(line) for line in open(sys.argv[1])]
+resource = "fixture:worker-1:shared"
+acquired = [e for e in entries if e["verb"] == "resource-acquire" and e["resource"] == resource]
+released = [e for e in entries if e["verb"] == "resource-release"]
+assert len(acquired) == 2, "the implementation step and this test step took the lock: " + str(len(acquired))
+assert len(released) == 1, "only the implementation step has released it: " + str(len(released))
+registrations = [e for e in entries if e["verb"] == "register"]
+assert len(registrations) == 1, "one hub session per worker: " + str(len(registrations))
+agents = {e["agent"] for e in entries if e["verb"] in ("register", "resource-acquire", "resource-release", "heartbeat")}
+assert len(agents) == 1 and next(iter(agents)).startswith("kordlet-"), agents
+agent = next(iter(agents))
+for entry in acquired:
+    assert entry["argv"] == ["resource-acquire", "--agent", agent, "--resource", resource], entry["argv"]
+for entry in released:
+    assert entry["argv"] == ["resource-release", "--agent", agent, "--resource", resource], entry["argv"]
+register = registrations[0]["argv"]
+assert register[:5] == ["register", "--agent", agent, "--tool", "swarmhub"] and register[5:7] == ["--project", "SwarmHub"], register
+'''
+
+[[fixture.repos]]
+name = "independent"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = '''
+import json
+import sys
+
+entries = [json.loads(line) for line in open(sys.argv[1])]
+shared = [e for e in entries if e.get("resource") == "fixture:worker-1:shared"]
+acquired = [e for e in shared if e["verb"] == "resource-acquire"]
+released = [e for e in shared if e["verb"] == "resource-release"]
+assert len(acquired) == 3 and len(released) == 3, "every job of the shared run took and released its lock: " + str((len(acquired), len(released)))
+assert not [e for e in entries if e.get("resource") and "independent" in e["resource"]], "no lock for a project without a hub resource"
+'''
+
+[[fixture.repos]]
+name = "hub"
+[fixture.repos.files]
+"launcher.py" = '''
+import json
+import os
+import sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+verb = args[0] if args else ""
+
+
+def opt(name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+with open(os.path.join(here, "ledger.jsonl"), "a") as stream:
+    stream.write(json.dumps({"verb": verb, "resource": opt("--resource"), "agent": opt("--agent"), "argv": args}) + "\n")
+registry = os.path.join(here, "agents.json")
+agents = json.load(open(registry)) if os.path.exists(registry) else []
+if verb == "protocol":
+    print(json.dumps({"protocol": "fixture"}))
+elif verb == "agents":
+    print(json.dumps(agents))
+elif verb == "register":
+    row = {"id": opt("--agent"), "project": opt("--project"), "thread": opt("--thread"), "tool": "swarmhub"}
+    json.dump(agents + [row], open(registry, "w"))
+    print(json.dumps(row))
+elif verb == "heartbeat":
+    print(json.dumps({"agent": opt("--agent")}))
+elif verb == "resource-acquire":
+    print(json.dumps({"resource": opt("--resource"), "agent": opt("--agent")}))
+elif verb == "resource-release":
+    print(json.dumps({"released": opt("--resource")}))
+else:
+    sys.exit(92)
+'''
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["shared", "independent"]
+extra = { hub = { launcher = "${repo.hub}/launcher.py" }, projects = { shared = { root = "${repo.shared}", hub_resource = "fixture:{worker_id}:{project_id}", test_commands = [["@python", "check.py", "${repo.hub}/ledger.jsonl"]] }, independent = { root = "${repo.independent}", test_commands = [["@python", "check.py", "${repo.hub}/ledger.jsonl"]] } } }
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["-p", "--tools", "Read,Grep,Glob"]
+times = 0
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Fine\"}", "structured_output": {"approved": true, "summary": "Fine"}, "usage": {}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["add the shared note\n\nPrior task evidence"]
+write_files = { "note.txt" = "shared" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Added the shared note", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["add the independent note\n\nPrior task evidence"]
+write_files = { "note.txt" = "independent" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Added the independent note", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/[id=worker-1]/0/capabilities", contains = "hub-ready" }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "shared", idea = "Add the shared note", idempotency_key = "shared", base_commit = "${head.shared}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Note", prompt = "add the shared note", harness = "claude", depends_on = [] }] } }
+save = { shared = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${shared}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "independent", idea = "Add the independent note", idempotency_key = "independent", base_commit = "${head.independent}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Note", prompt = "add the independent note", harness = "claude", depends_on = [] }] } }
+save = { independent = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${independent}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${shared}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "/api/v1/runs/${independent}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "/api/v1/snapshot"
+pointer = "/workers/[id=worker-1]/0/projects"
+equals = ["independent", "shared"]
+
+[[expect]]
+get = "/api/v1/snapshot"
+pointer = "/workers/[id=worker-1]/0/capabilities"
+not_contains = "hub-unavailable"

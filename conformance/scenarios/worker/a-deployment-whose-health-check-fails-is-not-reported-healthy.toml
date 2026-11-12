@@ -1,0 +1,95 @@
+name = "a-deployment-whose-health-check-fails-is-not-reported-healthy"
+area = "worker"
+description = """
+The worker enrolls deployment locally, runs the enrolled deploy command on the tested snapshot and then asks the
+enrolled health URL, which nothing answers. The deploy step reports the command it ran with its exit code and a
+health record that is not ok and names no response, and it is not a success, so the run does not complete."""
+guarantees = [2, 4]
+covers = ["tests/test_worker.py::test_deployment_requires_local_authorization_and_records_health_evidence"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement and deploy this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["@python", "check.py"]]
+deploy_commands = [["@python", "deploy.py"]]
+health_url = "http://127.0.0.1:9/health"
+auto_deploy = true
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+"deploy.py" = "print('deployed')\n"
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { projects = { demo = { root = "${repo.demo}", test_commands = [["@python", "check.py"]], deploy_commands = [["@python", "deploy.py"]], health_url = "http://127.0.0.1:9/health", auto_deploy = true } } }
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["-p", "--tools", "Read,Grep,Glob"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Fine\"}", "structured_output": {"approved": true, "summary": "Fine"}, "usage": {}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["add a note\n\nPrior task evidence"]
+write_files = { "note.txt" = "note" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Added the note", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add a note", idempotency_key = "deploy-unhealthy", base_commit = "${head.demo}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Note", prompt = "add a note", harness = "claude", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/jobs/[stage=deploy]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=deploy]/0/result/data/commands/0/argv"
+equals = ["@python", "deploy.py"]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=deploy]/0/result/data/commands/0/returncode"
+equals = 0
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=deploy]/0/result/data/health/ok"
+equals = false
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=deploy]/0/result/data/health/url"
+equals = "http://127.0.0.1:9/health"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=deploy]/0/result/data/health/status"
+exists = false
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+not_equals = "completed"

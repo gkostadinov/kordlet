@@ -1,0 +1,97 @@
+# Services: service definitions, the worker startup lock and Windows console behaviour.
+# Every v1 test function of the files this area draws from is listed, with the scenarios that cover its behaviour
+# or the reason it has none here. A reason that names a runner gap is a capability the P0-05 runner lacks.
+
+area = "services"
+
+[[test]]
+test = "tests/test_service_install.py::test_macos_plist_preserves_arguments_and_restarts_without_shell"
+dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; the service definition is the output of the install script's dry run"
+
+[[test]]
+test = "tests/test_service_install.py::test_systemd_escapes_specifiers_dollar_and_quotes"
+dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; the service definition is the output of the install script's dry run"
+
+[[test]]
+test = "tests/test_service_install.py::test_windows_task_uses_interactive_least_privilege_and_quoted_argv"
+dropped = "needs-real-windows: runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; the Windows task definition is the output of the install script's dry run; P3-09 compares it with the real Task Scheduler"
+
+[[test]]
+test = "tests/test_service_install.py::test_windows_identity_uses_actual_sid_instead_of_ssh_workgroup_environment"
+dropped = "needs-real-windows: reads the account SID of the machine the script runs on"
+
+[[test]]
+test = "tests/test_service_install.py::test_dry_run_does_not_read_configs_or_mutate_service_manager"
+dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; a dry run is a command-line flag of the install script"
+
+[[test]]
+test = "tests/test_service_install.py::test_install_remove_private_files_and_refuse_changed_definition"
+dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; install and remove act on files and the service manager of the machine"
+
+[[test]]
+test = "tests/test_service_install.py::test_new_macos_install_does_not_bootout_an_unowned_label"
+dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; install drives launchctl, which the test replaces by a recorder"
+
+[[test]]
+test = "tests/test_service_install.py::test_failed_macos_activation_never_grants_ownership_of_loaded_label"
+dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; install drives launchctl, which the test replaces by a recorder"
+
+[[test]]
+test = "tests/test_service_install.py::test_generated_runner_compiles_with_quoted_paths_and_controller_lock"
+dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; the generated runner program is the output of the install script"
+
+[[test]]
+test = "tests/test_service_install.py::test_runner_keeps_log_descriptor_and_replaces_missing_windows_streams"
+dropped = "needs-real-windows: runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; runs the generated runner with its standard streams closed"
+
+[[test]]
+test = "tests/test_service_install.py::test_runner_logs_with_all_inherited_standard_descriptors_closed"
+dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; runs the generated runner with its standard streams closed"
+
+[[test]]
+test = "tests/test_service_install.py::test_linux_runner_owns_cwd_and_keeps_venv_interpreter_path"
+dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; the generated runner program is the output of the install script"
+
+[[test]]
+test = "tests/test_service_install.py::test_tunnel_uses_loopback_and_verified_noninteractive_ssh"
+dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; the tunnel command line is the output of the install script"
+
+[[test]]
+test = "tests/test_service_install.py::test_controls_and_relative_paths_are_rejected"
+dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; the install script refuses its arguments before doing anything"
+
+[[test]]
+test = "tests/test_service_install.py::test_worker_runner_reloads_new_code_after_exit_75"
+dropped = "runner gap (cli step): the behaviour is only reachable through a command line or a library call of the system under test, and the runner can only make HTTP requests; runs the generated runner around a worker that exits with the restart code"
+
+[[test]]
+test = "tests/test_windows_console.py::test_every_process_spawn_hides_its_console"
+dropped = "needs-real-windows: a static scan of every subprocess call of the v1 sources; there is no black-box surface, and P3-09 checks the Rust worker by watching for top-level windows on the real machine"
+
+[[test]]
+test = "tests/test_windows_console.py::test_shared_runner_combines_process_group_and_no_window"
+dropped = "needs-real-windows: a static check of one line of the v1 adapter source; P3-09 checks the Rust worker on the real machine"
+
+[[test]]
+test = "tests/test_windows_console.py::test_python_children_start_with_the_console_interpreter"
+dropped = "needs-real-windows: chooses between two interpreter files of a Windows install; P3-09 checks it on the real machine"
+
+[[test]]
+test = "tests/test_worker_startup_lock.py::test_held_lock_released_briefly_then_waiter_acquires_same_file"
+dropped = "runner gap (restart worker): the owner of the state has to be killed while the other worker waits for it, and which of two workers started together owns the state is not deterministic, so a scenario could only assert the outcome that holds either way"
+
+[[test]]
+test = "tests/test_worker_startup_lock.py::test_held_past_deadline_fails_bounded_and_immediate_default_is_preserved"
+scenarios = ["a-second-worker-on-the-same-private-state-never-registers"]
+
+[[test]]
+test = "tests/test_worker_startup_lock.py::test_stop_during_run_grace_prevents_registration_and_restores_signal_handlers"
+dropped = "needs the worker process to be told to stop while it waits for the lock, and its signal handlers to be read afterwards; the runner can only kill a worker (runner gap (restart worker): graceful stop)"
+
+[[test]]
+test = "tests/test_worker_startup_lock.py::test_explicit_stop_before_start_never_registers_or_opens_lock"
+dropped = "needs the stop flag of a worker object set before it starts; a process worker cannot be stopped before it starts"
+
+[[test]]
+test = "tests/test_worker_startup_lock.py::test_noncontention_error_is_not_retried"
+dropped = "needs the operating system to refuse the lock with a permission error; a unit test with an injected error"

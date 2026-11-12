@@ -1,0 +1,87 @@
+name = "the-controller-publishes-one-reproducible-release-to-workers-and-the-owner-only"
+area = "release"
+description = """
+The controller publishes the code it runs as a release: a version, the SHA-256 of a bundle and its size. Reading
+it twice gives the same answer, because the bundle is reproducible. A worker and the owner may read the release
+and download its bundle; a brain credential and an unauthenticated caller may not."""
+guarantees = [16]
+covers = [
+  "tests/test_release.py::test_version_and_bundle_are_reproducible",
+  "tests/test_release.py::test_heartbeat_advertises_and_workers_download_the_release",
+]
+
+[fixture.projects.demo]
+authorization = "Local fixture only"
+allowed_harnesses = ["codex"]
+test_commands = [["true"]]
+
+[[fixture.workers]]
+id = "worker-a"
+projects = ["demo"]
+
+[[fixture.brains]]
+name = "brain-a"
+scopes = ["runs:read"]
+projects = ["demo"]
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/release"
+method = "GET"
+id = "first"
+expect = [
+  { pointer = "/version", len = 64 },
+  { pointer = "/bundle_sha256", len = 64 },
+  { pointer = "/size", gte = 1 },
+]
+save = { version = "/version", digest = "/bundle_sha256", size = "/size" }
+
+[[step]]
+as = "admin"
+path = "/api/v1/release"
+method = "GET"
+id = "second"
+expect = [
+  { pointer = "/version", equals = "${version}" },
+  { pointer = "/bundle_sha256", equals = "${digest}" },
+  { pointer = "/size", equals = "${size}" },
+]
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/release/bundle"
+method = "GET"
+
+[[step]]
+as = "admin"
+path = "/api/v1/release/bundle"
+method = "GET"
+
+[[step]]
+as = "brain:brain-a"
+path = "/api/v1/release"
+method = "GET"
+status = 403
+
+[[step]]
+as = "brain:brain-a"
+path = "/api/v1/release/bundle"
+method = "GET"
+status = 403
+
+[[step]]
+as = "none"
+path = "/api/v1/release"
+method = "GET"
+status = 403
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/heartbeat"
+body = {}
+expect = [{ pointer = "/release", equals = "${version}" }]
+
+[[expect]]
+step = "first"
+pointer = "/bundle_sha256"
+equals = "${digest}"
