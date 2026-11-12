@@ -3,12 +3,24 @@
 //! v1 events are appended one by one with their v1 time (`created_at`), so the journal's `v1_cursor` is the v1
 //! `events.id` as long as every v1 event is journaled in order: v1 never deletes events and its ids come from
 //! `AUTOINCREMENT`. A kind this binary does not know is kept verbatim as a passthrough row instead, and every id whose
-//! cursor differs is reported. `created_at` is re-rendered from the event time the way Python's
+//! cursor differs is reported.
+//!
+//! Known gap: the plan wraps an unknown kind as a v1-visible `v1.event` with the payload verbatim. `kordlet-types`
+//! has no v1-visible event for an arbitrary kind (`Event::Opaque` is not v1-visible) and the journal assigns
+//! `v1_cursor` as the highest plus one, so an unknown-kind row in the middle of the history shifts the cursor of
+//! every later event; it is reported in `cursor_mismatches` and needs a v1-visible generic event or a cursor
+//! override on append before the flip.
+//!
+//! `worker.registered` rows are counted into liveness buckets and kept in a compressed blob, and, unlike the plan's
+//! "not journaled", also journaled as v1 events: skipping them would leave gaps in `v1_cursor` that the journal
+//! cannot represent. `created_at` is re-rendered from the event time the way Python's
 //! `datetime.isoformat()` writes it; a value that does not round-trip that way is kept in the setting
 //! [`CREATED_AT_KEY`].
 //!
 //! The redaction patterns (`kordlet_secrets::redact`, by layer) and the canary marker scan run over every string of
 //! every copied event; a hit is reported by journal sequence, v1 id and rule, never by text.
+
+use std::collections::BTreeSet;
 
 use kordlet_domain::view::{stream_of, v1_event};
 use kordlet_journal::Journal;
@@ -28,6 +40,9 @@ pub const ACTOR: &str = "system";
 pub const CAUSE: &str = "v1-import";
 /// The setting with the `created_at` texts that Python's `isoformat()` of the event time does not reproduce.
 pub const CREATED_AT_KEY: &str = "v1.import.created_at";
+/// The setting with the redaction-pattern and canary hits of every copied event, counted per rule:
+/// `{rule: count}`. It commits with the events it counts.
+pub const REDACTION_HITS_KEY: &str = "v1.import.redaction_hits";
 
 /// One journal operation of the importer.
 #[derive(Debug, Clone, PartialEq)]
@@ -72,6 +87,9 @@ pub struct Applied {
 
 /// Operations per writer job.
 const OPS_PER_JOB: usize = 512;
+/// Event rows per writer job: each row is one operation, and the cursor, `created_at` and bucket settings are
+/// three more, so a chunk and the cursor that covers it always commit together whatever batch a caller reads.
+const EVENT_ROWS_PER_JOB: usize = OPS_PER_JOB - 8;
 
 /// Applies operations in order, in writer jobs of at most [`OPS_PER_JOB`] operations each. Field changes are folded
 /// into the entity documents with the domain's `apply`, in the same transaction.
@@ -305,8 +323,9 @@ pub struct EventSync {
     pub appended: usize,
     pub secret_hits: Vec<SecretHit>,
     pub cursor_mismatches: Vec<i64>,
-    /// The copied rows, for callers that re-read the rows they name.
-    pub rows: Vec<V1Row>,
+    /// The rows the copied events name (only for a copier made with [`EventCopier::naming`]), for callers that
+    /// re-read them; the rows themselves are not kept.
+    pub named: BTreeSet<(&'static str, &'static str, String)>,
     /// The highest v1 id copied.
     pub last_id: i64,
 }
@@ -367,8 +386,10 @@ pub fn event_ops(row: &V1Row, last_ts: &mut TsUs, created: &mut Map<String, Valu
 /// Copies v1 event rows into the journal batch by batch, carrying what the batches share.
 pub struct EventCopier {
     created: Map<String, Value>,
+    hits: Map<String, Value>,
     last_ts: TsUs,
     liveness: crate::import::nodes::Liveness,
+    keep_named: bool,
     out: EventSync,
 }
 
@@ -381,14 +402,20 @@ impl EventCopier {
             .setting(CREATED_AT_KEY)?
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
+        let hits = read
+            .setting(REDACTION_HITS_KEY)?
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
         let last_ts = read
             .events_after_v1(after.saturating_sub(1), 1)?
             .first()
             .map_or(TsUs(0), |e| e.ts);
         Ok(EventCopier {
             created,
+            hits,
             last_ts,
             liveness: crate::import::nodes::Liveness::load(journal)?,
+            keep_named: false,
             out: EventSync {
                 last_id: after,
                 ..EventSync::default()
@@ -396,23 +423,60 @@ impl EventCopier {
         })
     }
 
+    /// A copier that also collects the rows the copied events name (the tailer re-reads them).
+    pub fn naming(journal: &Journal) -> Result<Self, ImportError> {
+        let mut copier = EventCopier::new(journal)?;
+        copier.keep_named = true;
+        Ok(copier)
+    }
+
     /// The last v1 id copied: read rows after it.
     pub fn after(&self) -> i64 {
         self.out.last_id
     }
 
-    /// Copies one batch of rows (with their rowids, which are the v1 ids), in one writer job per
-    /// [`OPS_PER_JOB`] operations, and moves the stored cursor with them.
+    /// Copies one batch of rows (with their rowids, which are the v1 ids) in writer jobs of at most
+    /// `EVENT_ROWS_PER_JOB` rows; each job also moves the stored cursor to its last row, so a crash between jobs
+    /// never separates rows from the cursor that covers them.
     pub fn copy(&mut self, journal: &Journal, rows: Vec<(i64, V1Row)>) -> Result<(), ImportError> {
+        let mut rows = rows;
+        while !rows.is_empty() {
+            let rest = rows.split_off(rows.len().min(EVENT_ROWS_PER_JOB));
+            self.copy_chunk(journal, rows)?;
+            rows = rest;
+        }
+        Ok(())
+    }
+
+    fn copy_chunk(&mut self, journal: &Journal, rows: Vec<(i64, V1Row)>) -> Result<(), ImportError> {
         let Some((last, _)) = rows.last() else {
             return Ok(());
         };
         let last = *last;
         let created_before = self.created.len();
-        let mut ops = Vec::with_capacity(rows.len() + 3);
+        let mut ops = Vec::with_capacity(rows.len() + 4);
+        // Rules per v1 event, in order; they are counted before the append so the counts commit with the events.
+        let mut v1_rules: Vec<Vec<&'static str>> = Vec::new();
+        let mut hits_changed = false;
         for (_, row) in &rows {
             self.liveness.observe(row);
-            ops.extend(event_ops(row, &mut self.last_ts, &mut self.created));
+            for op in event_ops(row, &mut self.last_ts, &mut self.created) {
+                let rules = match &op {
+                    Op::V1 { event, .. } => {
+                        let rules = secret_rules(&event.event.payload());
+                        v1_rules.push(rules.clone());
+                        rules
+                    }
+                    Op::Doc { doc, .. } => secret_rules(&Value::Object(doc.clone())),
+                    _ => Vec::new(),
+                };
+                for rule in rules {
+                    let count = self.hits.get(rule).and_then(Value::as_u64).unwrap_or(0) + 1;
+                    self.hits.insert(rule.to_string(), json!(count));
+                    hits_changed = true;
+                }
+                ops.push(op);
+            }
         }
         ops.push(Op::Setting {
             key: CURSOR_KEY.to_string(),
@@ -424,10 +488,19 @@ impl EventCopier {
                 value: Value::Object(self.created.clone()),
             });
         }
+        if hits_changed {
+            ops.push(Op::Setting {
+                key: REDACTION_HITS_KEY.to_string(),
+                value: Value::Object(self.hits.clone()),
+            });
+        }
         ops.extend(self.liveness.bucket_ops());
         let applied = apply_ops(journal, ops, self.last_ts)?;
-        for env in &applied.envelopes {
-            for rule in secret_rules(&env.payload) {
+        let v1_envelopes = applied.envelopes.iter().filter(|e| e.v1_cursor.is_some());
+        let mut pre = v1_rules.into_iter();
+        for env in v1_envelopes {
+            let rules = pre.next().unwrap_or_else(|| secret_rules(&env.payload));
+            for rule in rules {
                 self.out.secret_hits.push(SecretHit {
                     seq: env.seq,
                     v1_id: env.v1_cursor,
@@ -435,10 +508,23 @@ impl EventCopier {
                 });
             }
         }
+        // Field changes of event rows kept verbatim (an unknown kind) are scanned as journaled.
+        for env in applied.envelopes.iter().filter(|e| e.v1_cursor.is_none()) {
+            for rule in secret_rules(&env.payload) {
+                self.out.secret_hits.push(SecretHit {
+                    seq: env.seq,
+                    v1_id: None,
+                    rule: rule.to_string(),
+                });
+            }
+        }
         self.out.appended += applied.appended;
         self.out.cursor_mismatches.extend(applied.cursor_mismatches);
         self.out.v1_events += rows.len();
-        self.out.rows.extend(rows.into_iter().map(|(_, r)| r));
+        if self.keep_named {
+            let copied: Vec<V1Row> = rows.into_iter().map(|(_, r)| r).collect();
+            self.out.named.extend(crate::manifest::named_rows(&copied));
+        }
         self.out.last_id = last;
         Ok(())
     }

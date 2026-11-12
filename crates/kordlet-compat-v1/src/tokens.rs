@@ -107,6 +107,18 @@ impl TokenVault {
         })
     }
 
+    /// Removes every token of `job` except the one of `keep` (all of them when `keep` is `None`); returns how many
+    /// were removed. The importer calls it when a lease ends or moves to a new attempt.
+    pub fn retain(&self, job: &str, keep: Option<i64>) -> Result<usize, JournalError> {
+        self.with(|c| match keep {
+            Some(attempt) => c.execute(
+                "DELETE FROM lease_tokens WHERE job = ?1 AND attempt <> ?2",
+                params![job, attempt],
+            ),
+            None => c.execute("DELETE FROM lease_tokens WHERE job = ?1", params![job]),
+        })
+    }
+
     /// The number of stored tokens.
     pub fn len(&self) -> Result<usize, JournalError> {
         self.with(|c| c.query_row("SELECT COUNT(*) FROM lease_tokens", [], |r| r.get::<_, i64>(0)))
@@ -173,6 +185,12 @@ mod tests {
         assert_eq!(v.len().unwrap(), 2);
         assert!(v.drop("job-1", 1).unwrap());
         assert!(!v.drop("job-1", 1).unwrap());
+        v.put("job-3", 1, "tok-d").unwrap();
+        v.put("job-3", 2, "tok-e").unwrap();
+        assert_eq!(v.retain("job-3", Some(2)).unwrap(), 1);
+        assert_eq!(v.get("job-3", 2).unwrap().as_deref(), Some("tok-e"));
+        assert_eq!(v.retain("job-3", None).unwrap(), 1);
+        assert_eq!(v.get("job-3", 2).unwrap(), None);
         assert_eq!(v.wipe().unwrap(), 1);
         assert!(v.is_empty().unwrap());
         assert!(!format!("{v:?}").contains("tok-"));

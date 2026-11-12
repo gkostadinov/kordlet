@@ -14,7 +14,14 @@
 //! semantic JSON, not over the bytes Python wrote (`", "` separators, `\u` escapes). A table's hash root is SHA-256
 //! over the lines `canonical(primary key) LF hex(row hash) LF` in primary-key order. The manifest's
 //! `snapshot_sha256` is SHA-256 over the canonical JSON of its table list, so a manifest rebuilt from the journal
-//! ([`from_journal`]) has the same digest exactly when every table matches.
+//! ([`from_journal`]) has the same digest exactly when every table matches. It identifies the snapshot's content,
+//! not the bytes of the snapshot file (which change with page layout while the rows do not).
+//!
+//! # The manifest event
+//!
+//! Each import journals one `system.import_manifest` event ([`journal_manifest`]) carrying that digest, every table's
+//! row count and hash root, the highest v1 event id copied and the per-rule redaction and canary hit counts. It is
+//! appended only when the payload differs from the last one journaled, so a repeated import appends nothing.
 //!
 //! # Homes
 //!
@@ -30,7 +37,8 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use kordlet_journal::db::{self, Mode, Pragmas};
 use kordlet_journal::{Journal, JournalError, TxError};
-use kordlet_types::{EntityKind, TsUs, canonical_json, sha256};
+use kordlet_types::events::system::{ImportManifest as ImportManifestEvent, ImportTable, SystemEvent};
+use kordlet_types::{EntityKind, Event, NewEvent, TsUs, canonical_json, sha256};
 use rusqlite::Connection;
 use rusqlite::types::ValueRef;
 use serde::{Deserialize, Serialize};
@@ -54,6 +62,11 @@ pub const TRANSCRIPT_CURSOR_KEY: &str = "v1.import.transcript_seq";
 pub const TABLES_KEY: &str = "v1.import.tables";
 /// The journal setting that holds the manifest of the last import.
 pub const MANIFEST_KEY: &str = "v1.import.manifest";
+/// The journal setting that holds the payload of the last `system.import_manifest` event, so an import whose
+/// manifest did not change appends none.
+pub const MANIFEST_EVENT_KEY: &str = "v1.import.manifest_event";
+/// The stream of the importer's `system.import_manifest` events.
+pub const MANIFEST_STREAM: &str = "system:v1-import";
 
 /// Why an import or a tail pass failed.
 #[derive(Debug, thiserror::Error)]
@@ -193,8 +206,8 @@ pub struct TableInfo {
     pub known: bool,
 }
 
-/// One v1 row.
-#[derive(Debug, Clone, PartialEq)]
+/// One v1 row. `Debug` shows a job's `lease_token` as `<redacted>`, never the plaintext.
+#[derive(Clone, PartialEq)]
 pub struct V1Row {
     pub table: String,
     /// The primary-key values, in key order.
@@ -203,6 +216,24 @@ pub struct V1Row {
     pub columns: Map<String, Value>,
     /// The row held a `NaN` or an infinity.
     pub nonfinite: bool,
+}
+
+impl std::fmt::Debug for V1Row {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut columns = self.columns.clone();
+        if let Some(Value::Object(data)) = columns.get_mut("data")
+            && let Some(token) = data.get_mut("lease_token")
+            && token.is_string()
+        {
+            *token = Value::String("<redacted>".into());
+        }
+        f.debug_struct("V1Row")
+            .field("table", &self.table)
+            .field("key", &self.key)
+            .field("columns", &columns)
+            .field("nonfinite", &self.nonfinite)
+            .finish()
+    }
 }
 
 impl V1Row {
@@ -432,8 +463,24 @@ pub fn read_where(
     value: &str,
     limit: usize,
 ) -> Result<Vec<V1Row>, ImportError> {
+    Ok(read_where_after(conn, table, column, value, 0, limit)?
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect())
+}
+
+/// Reads up to `limit` rows whose `column` equals `value` and whose rowid is above `after`, in rowid order, with
+/// their rowids, so a caller can page through them in short reads.
+pub fn read_where_after(
+    conn: &Connection,
+    table: &TableInfo,
+    column: &str,
+    value: &str,
+    after: i64,
+    limit: usize,
+) -> Result<Vec<(i64, V1Row)>, ImportError> {
     let sql = format!(
-        "SELECT rowid, * FROM {} WHERE {} = ?1 ORDER BY rowid LIMIT ?2",
+        "SELECT rowid, * FROM {} WHERE {} = ?1 AND rowid > ?2 ORDER BY rowid LIMIT ?3",
         quote(&table.name),
         quote(column)
     );
@@ -441,7 +488,9 @@ pub fn read_where(
     let names: Vec<String> = stmt.column_names().skip(1).map(|s| s.to_string()).collect();
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let rows = stmt
-        .query_map(rusqlite::params![value, limit], |r| row_from(table, &names, r, 1))?
+        .query_map(rusqlite::params![value, after, limit], |r| {
+            Ok((r.get::<_, i64>(0)?, row_from(table, &names, r, 1)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -632,12 +681,40 @@ pub fn join(spec: &Typed, id: &str, doc: &Map<String, Value>, volatile: &Map<Str
     Value::Object(row)
 }
 
-/// What one v1 row becomes.
-#[derive(Debug, Default)]
+/// What one v1 row becomes. `Debug` counts the tokens and never shows them.
+#[derive(Default)]
 pub struct RowOps {
     pub ops: Vec<Op>,
-    /// Plaintext lease tokens of live leases: `(job, attempt, token)`. They go to the token vault, never the journal.
+    /// Plaintext lease tokens of live leases: `(job, attempt, token)`. They go to the token vault, never the journal;
+    /// any other attempt of the same job is dropped from the vault.
     pub tokens: Vec<(String, i64, String)>,
+    /// Jobs whose lease ended: every token of theirs is dropped from the vault.
+    pub vault_clear: Vec<String>,
+}
+
+impl std::fmt::Debug for RowOps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RowOps")
+            .field("ops", &self.ops)
+            .field("tokens", &self.tokens.len())
+            .field("vault_clear", &self.vault_clear)
+            .finish()
+    }
+}
+
+impl RowOps {
+    /// Brings the token vault in line with this row: stores its live token and drops the job's other tokens.
+    /// Returns the number of tokens stored.
+    pub fn store_tokens(&self, vault: &crate::tokens::TokenVault) -> Result<usize, ImportError> {
+        for (job, attempt, token) in &self.tokens {
+            vault.put(job, *attempt, token)?;
+            vault.retain(job, Some(*attempt))?;
+        }
+        for job in &self.vault_clear {
+            vault.retain(job, None)?;
+        }
+        Ok(self.tokens.len())
+    }
 }
 
 /// The journal operations of one row of a table other than `events` and `transcript`.
@@ -801,8 +878,11 @@ pub struct ImportReport {
     pub transcript_rows: usize,
     /// Artifacts linked into the content-addressed store.
     pub artifacts: usize,
-    /// Node execution profiles that bypass permission prompts, as explicit enrollments.
+    /// Node execution profiles that bypass permission prompts, as explicit enrollments. They are also stored in
+    /// the journal setting [`import::nodes::BYPASS_KEY`].
     pub bypass_enrollments: Vec<import::nodes::BypassEnrollment>,
+    /// Whether this run journaled a `system.import_manifest` event (false when the manifest did not change).
+    pub manifest_journaled: bool,
 }
 
 /// The token vault of a journal, as the importer opens it.
@@ -818,22 +898,35 @@ pub fn vault_path(journal: &Journal, opts: &ImportOpts) -> PathBuf {
 /// WAL are included); the copy is read and removed. The import is deterministic and idempotent: v1 events after
 /// the stored cursor are appended with their v1 time, documents are written as field changes only where they differ,
 /// and a second import of the same database appends nothing.
+///
+/// The snapshot copy (which holds v1's plaintext lease tokens) is removed on every exit path, failures included.
 pub fn import(v1_db: &Path, journal: &Journal, opts: &ImportOpts) -> Result<ImportReport, ImportError> {
     let work = journal.dir().join("v1-import");
     db::private_dir(&work)?;
     let snapshot_path = work.join("snapshot.sqlite3");
     remove_db_files(&snapshot_path);
     let mut report = {
+        let _guard = RemoveOnDrop(snapshot_path.clone());
         let conn = snapshot(v1_db, &snapshot_path, &opts.pragmas)?;
-        import_from(&conn, journal, opts)?
+        let report = import_from(&conn, journal, opts);
+        drop(conn);
+        report?
     };
-    remove_db_files(&snapshot_path);
     let artifacts = opts
         .artifacts_dir
         .clone()
         .unwrap_or_else(|| v1_db.parent().unwrap_or(Path::new(".")).join("artifacts"));
     report.artifacts = import::artifacts::import_dir(&artifacts, journal)?;
     Ok(report)
+}
+
+/// Removes a database and its side files when dropped.
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        remove_db_files(&self.0);
+    }
 }
 
 fn remove_db_files(path: &Path) {
@@ -890,10 +983,8 @@ pub fn import_from(conn: &Connection, journal: &Journal, opts: &ImportOpts) -> R
         let synced = sync_table(conn, info, journal, &vault, now, opts.batch, true)?;
         report.events_appended += synced.appended;
         report.live_leases += synced.tokens;
-        if info.name == "nodes" {
-            report.bypass_enrollments.extend(synced.bypass);
-        }
     }
+    report.bypass_enrollments = import::nodes::sync_bypass(conn, &infos, journal, now)?;
     if let Some(transcript) = infos.iter().find(|t| t.name == "transcript") {
         report.transcript_rows =
             import::transcript::sync(conn, transcript, journal, &opts.pragmas, 0, usize::MAX)?.rows;
@@ -908,8 +999,63 @@ pub fn import_from(conn: &Connection, journal: &Journal, opts: &ImportOpts) -> R
         }],
         now,
     )?;
+    let journaled = journal_manifest(journal, &manifest, now)?;
+    report.manifest_journaled = journaled > 0;
+    report.events_appended += journaled;
     report.manifest = Some(manifest);
     Ok(report)
+}
+
+/// The `system.import_manifest` event of a manifest (`ARCHITECTURE.md` 11.3): the manifest's digest, the row count
+/// and hash root of every table, the highest v1 event id copied, and the redaction-pattern and canary hits of every
+/// copied event counted per rule (never their text).
+pub fn manifest_event(journal: &Journal, manifest: &ImportManifest) -> Result<ImportManifestEvent, ImportError> {
+    let read = journal.readers();
+    let redaction_hits = read
+        .setting(import::events::REDACTION_HITS_KEY)?
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    Ok(ImportManifestEvent {
+        snapshot_sha256: manifest.snapshot_sha256.clone(),
+        tables: manifest
+            .tables
+            .iter()
+            .map(|t| ImportTable {
+                name: t.name.clone(),
+                rows: i64::try_from(t.rows).unwrap_or(i64::MAX),
+                hash_root: t.hash_root.clone(),
+            })
+            .collect(),
+        v1_max_event_id: import::events::cursor(journal)?,
+        redaction_hits,
+    })
+}
+
+/// Journals the `system.import_manifest` event of `manifest` unless the last one journaled is the same; returns
+/// the number of events appended (0 or 1). The event and the setting that remembers it commit together.
+pub fn journal_manifest(journal: &Journal, manifest: &ImportManifest, now: TsUs) -> Result<usize, ImportError> {
+    let payload = manifest_event(journal, manifest)?;
+    let value = serde_json::to_value(&payload).map_err(|e| ImportError::Invalid(e.to_string()))?;
+    let committed = journal
+        .writer()
+        .submit(move |tx| {
+            if tx.setting(MANIFEST_EVENT_KEY)?.as_ref() == Some(&value) {
+                return Ok(());
+            }
+            tx.append(
+                vec![NewEvent {
+                    stream: MANIFEST_STREAM.to_string(),
+                    event: Event::System(SystemEvent::ImportManifest(payload)),
+                    actor: import::events::ACTOR.to_string(),
+                    cause: Some(import::events::CAUSE.to_string()),
+                    corr: None,
+                }],
+                now,
+            )?;
+            tx.put_setting(MANIFEST_EVENT_KEY, &value)
+        })
+        .wait()?;
+    Ok(committed.events.len())
 }
 
 /// What syncing one table did.
@@ -918,10 +1064,10 @@ pub struct TableSync {
     pub rows: usize,
     pub appended: usize,
     pub tokens: usize,
-    pub bypass: Vec<import::nodes::BypassEnrollment>,
-    /// Read statements run, and the longest.
+    /// Read statements run, the longest, and the most rows one read returned.
     pub reads: usize,
     pub longest_read: std::time::Duration,
+    pub max_rows_per_read: usize,
 }
 
 /// Brings the journal in line with every row of one table. With `full`, documents and passthrough rows of rows
@@ -943,20 +1089,15 @@ pub fn sync_table(
         let rows = read_rows(conn, info, after, batch.max(1))?;
         out.reads += 1;
         out.longest_read = out.longest_read.max(started.elapsed());
+        out.max_rows_per_read = out.max_rows_per_read.max(rows.len());
         let Some((last, _)) = rows.last() else { break };
         after = *last;
         let mut ops = Vec::new();
         for (_, row) in &rows {
             seen.insert(canonical_json(&row.key));
             out.rows += 1;
-            if info.name == "nodes" {
-                out.bypass.extend(import::nodes::bypass_enrollments(row));
-            }
             let row_ops = ops_for_row(row);
-            for (job, attempt, token) in &row_ops.tokens {
-                vault.put(job, *attempt, token)?;
-                out.tokens += 1;
-            }
+            out.tokens += row_ops.store_tokens(vault)?;
             ops.extend(row_ops.ops);
         }
         out.appended += import::events::apply_ops(journal, ops, now)?.appended;

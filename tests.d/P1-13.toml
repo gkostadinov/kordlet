@@ -2,4 +2,4 @@
 package = "P1-13"
 
 [added]
-kordlet-compat-v1 = 60
+kordlet-compat-v1 = 69

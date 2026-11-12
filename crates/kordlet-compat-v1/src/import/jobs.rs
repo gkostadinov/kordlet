@@ -3,8 +3,14 @@
 //! A job row becomes the domain's `step` document with two changes (`ARCHITECTURE.md` 3.4, 10.2):
 //!
 //! * the plaintext `lease_token` is replaced by `lease_token_sha256` (lower hex), the only form the journal ever
-//!   holds; for a `running` job the plaintext goes to the token vault (`crate::tokens`) so its worker keeps working
-//!   after the flip, and the lease row (`lease_state`) gets the raw SHA-256;
+//!   holds; for a job with a live lease the plaintext goes to the token vault (`crate::tokens`) so its worker keeps
+//!   working after the flip, and the lease row (`lease_state`) gets the raw SHA-256. A live lease is a `running` job
+//!   with a token, or a `cancelled` one that still has its `worker_id` and token: v1's owner cancel
+//!   (`swarmhub/controller.py:2551-2552`) keeps both, and v1 still accepts that worker's heartbeat (answering
+//!   `cancelled: true`) and completion (`_lease(allow_cancelled=True)`, `controller.py:445-453`). Every other job
+//!   (finished, or queued without a lease) keeps only the hash, its lease row is removed and its tokens leave the
+//!   vault. v1's idempotent-completion check (`controller.py:1324`) compares a finished job's stored token with the
+//!   presented one, so the facade must compare hashes for those;
 //! * `lease_until`, which v1 rewrites on every five-second heartbeat, is not a document field: its exact value is
 //!   kept in the non-journaled `volatile` table (for the mirror) and, for a running job, as the lease row's deadline.
 //!
@@ -52,16 +58,26 @@ pub fn epoch_us(value: &Value) -> Option<u64> {
     Some((secs * 1_000_000.0).round() as u64)
 }
 
-/// The lease row and the vault entry of a running job, or the removal of a stale lease row.
+/// Whether a job's lease is still live for its worker: `running`, or `cancelled` with its worker still attached.
+pub fn lease_live(doc: &Map<String, Value>) -> bool {
+    match doc.get("status").and_then(Value::as_str) {
+        Some("running") => true,
+        Some("cancelled") => doc.get("worker_id").is_some_and(Value::is_string),
+        _ => false,
+    }
+}
+
+/// The lease row and the vault entry of a job with a live lease, or the removal of a stale lease row and its
+/// tokens.
 pub fn extra_ops(row: &V1Row, split: &Split, out: &mut RowOps) {
-    let running = split.doc.get("status").and_then(Value::as_str) == Some("running");
     let token = row
         .columns
         .get("data")
         .and_then(|d| d.get("lease_token"))
         .and_then(Value::as_str);
-    let (true, Some(token)) = (running, token) else {
+    let (true, Some(token)) = (lease_live(&split.doc), token) else {
         out.ops.push(Op::LeaseClear { step: split.id.clone() });
+        out.vault_clear.push(split.id.clone());
         return;
     };
     let attempt = split.doc.get("attempt").and_then(Value::as_i64).unwrap_or(0);
@@ -145,9 +161,38 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_job_with_its_worker_keeps_its_lease() {
+        let mut row = job("cancelled", json!("tok-cancelled-456"));
+        if let Some(Value::Object(data)) = row.columns.get_mut("data") {
+            data.insert("worker_id".into(), json!("worker-1"));
+        }
+        let ops = ops_for_row(&row);
+        assert_eq!(
+            ops.tokens,
+            vec![("job-1".to_string(), 2, "tok-cancelled-456".to_string())]
+        );
+        assert!(ops.ops.iter().any(|op| matches!(op, Op::Lease(_))));
+        assert!(ops.vault_clear.is_empty());
+        // Without a worker the cancelled job has no lease left.
+        let ops = ops_for_row(&job("cancelled", json!("tok-cancelled-456")));
+        assert!(ops.tokens.is_empty());
+        assert_eq!(ops.vault_clear, vec!["job-1".to_string()]);
+    }
+
+    #[test]
+    fn debug_output_never_shows_a_token() {
+        let row = job("running", json!("tok-secret-789"));
+        let ops = ops_for_row(&row);
+        assert!(!format!("{ops:?}").contains("tok-secret-789"));
+        assert!(!format!("{row:?}").contains("tok-secret-789"));
+        assert!(format!("{row:?}").contains("<redacted>"));
+    }
+
+    #[test]
     fn a_finished_job_keeps_only_the_hash() {
         let ops = ops_for_row(&job("succeeded", json!("old-token")));
         assert!(ops.tokens.is_empty());
+        assert_eq!(ops.vault_clear, vec!["job-1".to_string()]);
         assert!(ops.ops.iter().any(|op| matches!(op, Op::LeaseClear { .. })));
         assert!(!format!("{:?}", ops.ops).contains("old-token"));
         let ops = ops_for_row(&job("queued", Value::Null));

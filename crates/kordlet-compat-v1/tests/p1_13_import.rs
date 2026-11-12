@@ -8,6 +8,7 @@ mod import {
         self, NAN, RowRef, TYPED, Typed, V1Row, hash_form, join, read_rows, table_infos,
     };
     use kordlet_compat_v1::tokens::TokenVault;
+    use kordlet_types::events::system::SystemEvent;
     use kordlet_types::{EntityDoc, Event};
     use serde_json::{Map, Value, json};
 
@@ -36,6 +37,77 @@ mod import {
             }
         }
         text
+    }
+
+    fn manifest_events(j: &kordlet_journal::Journal) -> Vec<kordlet_types::Envelope> {
+        let mut out = Vec::new();
+        let mut after = 0;
+        loop {
+            let batch = j.readers().events_after(after, 1000).unwrap();
+            let Some(last) = batch.last() else { break };
+            after = last.seq;
+            out.extend(batch.into_iter().filter(|e| e.kind == "system.import_manifest"));
+        }
+        out
+    }
+
+    #[test]
+    fn the_import_journals_one_manifest_event() {
+        let v1 = V1Data::build(&[]);
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(dir.path());
+        let first = manifest::import(&v1.db(), &j, &import_opts()).unwrap();
+        assert!(first.manifest_journaled);
+        let events = manifest_events(&j);
+        assert_eq!(events.len(), 1);
+        let Ok(Event::System(SystemEvent::ImportManifest(m))) = events[0].event() else {
+            panic!("a system.import_manifest event")
+        };
+        let source = first.manifest.clone().unwrap();
+        assert_eq!(m.snapshot_sha256, source.snapshot_sha256);
+        assert_eq!(m.tables.len(), source.tables.len());
+        for (t, s) in m.tables.iter().zip(&source.tables) {
+            assert_eq!(
+                (t.name.as_str(), t.rows as u64, t.hash_root.as_str()),
+                (s.name.as_str(), s.rows, s.hash_root.as_str())
+            );
+        }
+        let max_id = rows_of(&v1.conn(), "events")
+            .iter()
+            .filter_map(|r| r.key[0].as_i64())
+            .max()
+            .unwrap();
+        assert_eq!(m.v1_max_event_id, max_id);
+        assert!(
+            events[0].v1_cursor.is_none(),
+            "the manifest event is not on v1's cursor"
+        );
+        let second = manifest::import(&v1.db(), &j, &import_opts()).unwrap();
+        assert!(!second.manifest_journaled);
+        assert_eq!(
+            manifest_events(&j).len(),
+            1,
+            "an unchanged manifest is not journaled again"
+        );
+        v1.mutate();
+        let third = manifest::import(&v1.db(), &j, &import_opts()).unwrap();
+        assert!(third.manifest_journaled);
+        assert_eq!(manifest_events(&j).len(), 2);
+    }
+
+    #[test]
+    fn a_failed_import_leaves_no_snapshot_behind() {
+        let v1 = V1Data::build(&["--no-running"]);
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(dir.path());
+        let mut opts = import_opts();
+        // A vault path whose parent is a file: opening the vault fails after the snapshot was taken.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        opts.vault = Some(blocker.join("vault.sqlite3"));
+        assert!(manifest::import(&v1.db(), &j, &opts).is_err());
+        let snapshot = dir.path().join("v1-import").join("snapshot.sqlite3");
+        assert!(!snapshot.exists(), "the snapshot copy is removed on failure");
     }
 
     #[test]
@@ -162,15 +234,29 @@ mod import {
             }
         }
         assert!(floats >= 3, "the fixture carries float timestamps and costs");
-        // The typed entities read the imported documents and write them back unchanged.
-        for doc in j.readers().entities_of(kordlet_domain::entities::step::KIND).unwrap() {
-            let step = kordlet_domain::entities::step::Step::from_v1(&doc.doc).unwrap();
-            assert_eq!(step.to_v1(), doc.doc);
+        // Every typed entity reads its imported documents and writes them back unchanged.
+        use kordlet_domain::entities as e;
+        let mut kinds = 0;
+        kinds += round_trip::<e::step::Step>(&j);
+        kinds += round_trip::<e::run::Run>(&j);
+        kinds += round_trip::<e::message::Message>(&j);
+        kinds += round_trip::<e::worker::Worker>(&j);
+        kinds += round_trip::<e::node::Node>(&j);
+        kinds += round_trip::<e::card::Card>(&j);
+        kinds += round_trip::<e::brainstorm::Brainstorm>(&j);
+        kinds += round_trip::<e::settings::Setting>(&j);
+        assert_eq!(kinds, TYPED.len() + 1, "every typed table and the settings are covered");
+    }
+
+    /// Reads every document of `T`'s kind through `from_v1` and checks `to_v1` gives it back; 1 when there was one.
+    fn round_trip<T: kordlet_domain::entities::run::V1Entity>(j: &kordlet_journal::Journal) -> usize {
+        let docs = j.readers().entities_of(T::KIND).unwrap();
+        assert!(!docs.is_empty(), "{:?} has imported documents", T::KIND);
+        for doc in &docs {
+            let entity = T::from_v1(&doc.doc).unwrap();
+            assert_eq!(entity.to_v1(), doc.doc, "{:?} {}", T::KIND, doc.id);
         }
-        for doc in j.readers().entities_of(kordlet_domain::entities::run::KIND).unwrap() {
-            let run = kordlet_domain::entities::run::Run::from_v1(&doc.doc).unwrap();
-            assert_eq!(run.to_v1(), doc.doc);
-        }
+        1
     }
 
     #[test]
@@ -214,6 +300,13 @@ mod import {
         assert_eq!(hits[0].seq, env.seq);
         let shown = format!("{report:?}{}", serde_json::to_string(&report).unwrap());
         assert!(!shown.contains(&marker), "the report never carries the text");
+        // The counts survive the process, in the manifest event.
+        let events = manifest_events(&j);
+        let Ok(Event::System(SystemEvent::ImportManifest(m))) = events[0].event() else {
+            panic!("a system.import_manifest event")
+        };
+        assert_eq!(m.redaction_hits.get("canary"), Some(&json!(1)));
+        assert!(!serde_json::to_string(&m).unwrap().contains(&marker));
     }
 
     #[test]
@@ -396,6 +489,12 @@ mod import {
             .flat_map(|per| per.as_object().unwrap().values().map(|c| c.as_u64().unwrap()))
             .sum();
         assert_eq!(total, 12);
+        let stored = j
+            .readers()
+            .setting(kordlet_compat_v1::import::nodes::BYPASS_KEY)
+            .unwrap()
+            .expect("the enrollments are stored");
+        assert_eq!(stored, serde_json::to_value(&report.bypass_enrollments).unwrap());
         let blobs = j
             .readers()
             .setting(kordlet_compat_v1::import::nodes::REGISTERED_BLOBS_KEY)
@@ -408,6 +507,78 @@ mod import {
                 .contains(&kordlet_journal::cas::Sha256::from_hex(digest).unwrap())
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn an_unknown_event_kind_in_the_middle_is_reported_as_a_cursor_mismatch() {
+        // Known gap (see `import::events`): until the journal can carry a v1-visible event of an arbitrary kind,
+        // an unknown kind followed by known ones shifts their cursors. The importer must say so, never hide it.
+        let v1 = V1Data::build(&["--no-running"]);
+        let conn = kordlet_journal::db::open(&v1.db(), kordlet_journal::db::Mode::ReadWrite, pragmas()).unwrap();
+        conn.execute_batch(
+            "INSERT INTO events(run_id, kind, data, created_at) VALUES (NULL, 'later.kind', '{}', '2026-01-01T00:00:00+00:00');
+             INSERT INTO events(run_id, kind, data, created_at) VALUES (NULL, 'controller.paused', '{}', '2026-01-01T00:00:01+00:00');",
+        )
+        .unwrap();
+        let last: i64 = conn.query_row("SELECT MAX(id) FROM events", [], |r| r.get(0)).unwrap();
+        drop(conn);
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(dir.path());
+        let report = manifest::import(&v1.db(), &j, &import_opts()).unwrap();
+        assert_eq!(report.cursor_mismatches, vec![last]);
+        assert!(
+            j.readers()
+                .entity(PASSTHROUGH, &format!("events/[{}]", last - 1))
+                .unwrap()
+                .is_some(),
+            "the unknown row is kept verbatim"
+        );
+    }
+
+    #[test]
+    fn in_flight_and_foreign_artifact_files_are_skipped_and_gone_names_dropped() {
+        let v1 = V1Data::build(&["--no-running"]);
+        let artifacts = v1.data().join("artifacts");
+        std::fs::write(artifacts.join("artifact-9.bundle.tmp"), b"partial").unwrap();
+        std::fs::write(artifacts.join("notes"), b"not an artifact").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(dir.path());
+        let report = manifest::import(&v1.db(), &j, &import_opts()).unwrap();
+        assert_eq!(report.artifacts, 2);
+        let key = kordlet_compat_v1::import::artifacts::ARTIFACTS_KEY;
+        let names = j.readers().setting(key).unwrap().unwrap();
+        assert!(names.get("artifact-9.bundle.tmp").is_none());
+        assert!(names.get("notes").is_none());
+        let first = names.as_object().unwrap().keys().next().unwrap().clone();
+        std::fs::remove_file(artifacts.join(&first)).unwrap();
+        let report = manifest::import(&v1.db(), &j, &import_opts()).unwrap();
+        assert_eq!(report.artifacts, 1);
+        let names = j.readers().setting(key).unwrap().unwrap();
+        assert!(names.get(&first).is_none(), "a removed file leaves the map");
+    }
+
+    #[test]
+    fn an_archive_without_the_controller_key_is_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("partial.tar.gz");
+        let file = std::fs::File::create(&archive).unwrap();
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(file, flate2::Compression::default()));
+        for (name, body) in [
+            ("manifest.json", &b"{\"schema\": \"swarmhub.backup.v1\"}"[..]),
+            ("controller.json", &b"{}"[..]),
+            ("data/controller.sqlite3", &b""[..]),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o600);
+            header.set_cksum();
+            tar.append_data(&mut header, name, body).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+        let jdir = tempfile::tempdir().unwrap();
+        let j = journal(jdir.path());
+        let err = kordlet_compat_v1::import::artifacts::import_archive(&archive, &j, &import_opts()).unwrap_err();
+        assert!(err.to_string().contains("keys/controller.key"), "{err}");
     }
 
     #[test]

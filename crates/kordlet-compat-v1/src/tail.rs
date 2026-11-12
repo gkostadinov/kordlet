@@ -10,9 +10,10 @@
 //! 4. every 15 minutes, re-reads every table, to catch rows that changed without an event (settings receipts,
 //!    `last_seen`, `lease_until`, deletions in the sign-in tables).
 //!
-//! It never rehashes the tables; full hashes are computed only when a manifest is built. Every read is a single
-//! autocommit statement of at most `batch` rows, so each read transaction is short; a read that takes longer than
-//! the bound halves the batch for the rest of the pass, and the longest read is reported.
+//! It never rehashes the tables; full hashes are computed only when a manifest is built. Every read of events,
+//! named rows and swept tables is a single autocommit statement of at most `batch` rows (transcript reads take at
+//! most 500), so each read transaction is short; a read that takes longer than the bound halves the batch for the
+//! rest of the pass, and the longest read and the most rows one read returned are reported.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -25,9 +26,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::import::events::{EventCopier, SecretHit, apply_ops};
-use crate::manifest::{
-    ImportError, TableInfo, V1Row, named_rows, ops_for_row, read_rows, read_where, sync_table, table_infos,
-};
+use crate::manifest::{ImportError, TableInfo, ops_for_row, read_rows, read_where_after, sync_table, table_infos};
 use crate::tokens::TokenVault;
 
 /// Options of a tail pass.
@@ -77,8 +76,10 @@ impl std::fmt::Debug for TailOpts {
     }
 }
 
-/// Where the tailer is. The event and transcript cursors are also stored in the journal (and the stored ones win,
-/// because they commit with the rows they cover); the sweep time lives only here.
+/// Where the tailer is. The event and transcript cursors are stored in the journal, where they commit with the rows
+/// they cover, and a pass always continues from the stored ones: `event_id` and `transcript_seq` here are what the
+/// pass reached, an output for the caller, and their input values are ignored. The sweep time lives only here, so
+/// a tailer made after a restart sweeps on its first pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailCursor {
     pub event_id: i64,
@@ -106,6 +107,8 @@ pub struct TailReport {
     pub reads: usize,
     /// The longest read.
     pub longest_read: Duration,
+    /// The most rows one read of events, named rows or a swept table returned (at most the batch).
+    pub max_rows_per_read: usize,
     pub secret_hits: Vec<SecretHit>,
     pub cursor_mismatches: Vec<i64>,
 }
@@ -122,6 +125,7 @@ struct Reads {
     bound: Duration,
     count: usize,
     longest: Duration,
+    max_rows: usize,
 }
 
 impl Reads {
@@ -136,13 +140,21 @@ impl Reads {
         }
         out
     }
+
+    /// A read of rows: also records how many it returned.
+    fn rows<T>(&mut self, f: impl FnOnce(usize) -> Result<Vec<T>, ImportError>) -> Result<Vec<T>, ImportError> {
+        let rows = self.run(f)?;
+        self.max_rows = self.max_rows.max(rows.len());
+        Ok(rows)
+    }
 }
 
 fn find<'a>(infos: &'a [TableInfo], name: &str) -> Option<&'a TableInfo> {
     infos.iter().find(|t| t.name == name)
 }
 
-/// One tail pass over the live v1 database.
+/// One tail pass over the live v1 database. It continues from the cursors stored in the journal; of `cursor`, only
+/// `last_sweep` is read (see [`TailCursor`]).
 pub fn tail(v1_db: &Path, journal: &Journal, cursor: TailCursor, opts: &TailOpts) -> Result<TailReport, ImportError> {
     let mut report = TailReport {
         cursor: cursor.clone(),
@@ -162,6 +174,7 @@ pub fn tail(v1_db: &Path, journal: &Journal, cursor: TailCursor, opts: &TailOpts
         bound: opts.read_bound,
         count: 0,
         longest: Duration::ZERO,
+        max_rows: 0,
     };
     let infos = reads.run(|_| table_infos(&conn))?;
     let vault_path = opts
@@ -171,12 +184,12 @@ pub fn tail(v1_db: &Path, journal: &Journal, cursor: TailCursor, opts: &TailOpts
     let vault = TokenVault::open(&vault_path, opts.pragmas.clone())?;
 
     // New events, then the rows they name.
-    let mut copied: Vec<V1Row> = Vec::new();
+    let mut named = BTreeSet::new();
     if let Some(events) = find(&infos, "events") {
-        let mut copier = EventCopier::new(journal)?;
+        let mut copier = EventCopier::naming(journal)?;
         loop {
             let after = copier.after();
-            let rows = reads.run(|batch| read_rows(&conn, events, after, batch))?;
+            let rows = reads.rows(|batch| read_rows(&conn, events, after, batch))?;
             if rows.is_empty() {
                 break;
             }
@@ -188,14 +201,14 @@ pub fn tail(v1_db: &Path, journal: &Journal, cursor: TailCursor, opts: &TailOpts
         report.secret_hits = synced.secret_hits;
         report.cursor_mismatches = synced.cursor_mismatches;
         report.cursor.event_id = synced.last_id;
-        copied = synced.rows;
+        named = synced.named;
     }
     report.appended += reread(
         &conn,
         &infos,
         journal,
         &vault,
-        &copied,
+        &named,
         opts.now,
         &mut reads,
         &mut report.rows_reread,
@@ -220,12 +233,15 @@ pub fn tail(v1_db: &Path, journal: &Journal, cursor: TailCursor, opts: &TailOpts
             report.appended += synced.appended;
             reads.count += synced.reads;
             reads.longest = reads.longest.max(synced.longest_read);
+            reads.max_rows = reads.max_rows.max(synced.max_rows_per_read);
         }
+        crate::import::nodes::sync_bypass(&conn, &infos, journal, opts.now)?;
         report.swept = true;
         report.cursor.last_sweep = Some(opts.now);
     }
     report.reads = reads.count;
     report.longest_read = reads.longest;
+    report.max_rows_per_read = reads.max_rows;
     Ok(report)
 }
 
@@ -235,26 +251,29 @@ fn reread(
     infos: &[TableInfo],
     journal: &Journal,
     vault: &TokenVault,
-    events: &[V1Row],
+    named: &BTreeSet<(&'static str, &'static str, String)>,
     now: TsUs,
     reads: &mut Reads,
     count: &mut usize,
 ) -> Result<usize, ImportError> {
     let mut seen = BTreeSet::new();
     let mut ops = Vec::new();
-    for (table, column, value) in named_rows(events) {
+    for (table, column, value) in named {
         let Some(info) = find(infos, table) else { continue };
-        let rows = reads.run(|_| read_where(conn, info, column, &value, 10_000))?;
-        for row in rows {
-            if !seen.insert((row.table.clone(), kordlet_types::canonical_json(&row.key))) {
-                continue;
+        let mut after = 0;
+        loop {
+            let rows = reads.rows(|batch| read_where_after(conn, info, column, value, after, batch))?;
+            let Some((last, _)) = rows.last() else { break };
+            after = *last;
+            for (_, row) in rows {
+                if !seen.insert((row.table.clone(), kordlet_types::canonical_json(&row.key))) {
+                    continue;
+                }
+                *count += 1;
+                let row_ops = ops_for_row(&row);
+                row_ops.store_tokens(vault)?;
+                ops.extend(row_ops.ops);
             }
-            *count += 1;
-            let row_ops = ops_for_row(&row);
-            for (job, attempt, token) in &row_ops.tokens {
-                vault.put(job, *attempt, token)?;
-            }
-            ops.extend(row_ops.ops);
         }
     }
     Ok(apply_ops(journal, ops, now)?.appended)
@@ -329,6 +348,7 @@ mod tests {
             bound: Duration::ZERO,
             count: 0,
             longest: Duration::ZERO,
+            max_rows: 0,
         };
         let _ = reads.run(|b| {
             // Work until the clock moves, so the read is measurably longer than a zero bound.

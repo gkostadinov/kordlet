@@ -1,7 +1,7 @@
 //! v1's `settings(key, data)` namespaces, and the passthrough table for every row without a typed home.
 //!
-//! A setting in one of the namespaces v1 writes (R:kordlet-core-state 2.3, and the keys grepped from `swarmhub/`)
-//! becomes the domain's `settings` entity, which `View::setting` answers. Any other key, a row of a table this binary
+//! A setting in one of the namespaces v1 writes (every `set_setting` and `store.setting` key in `swarmhub/`, listed
+//! in [`KNOWN_KEYS`] and [`KNOWN_PREFIXES`]; `ARCHITECTURE.md` 11.3) becomes the domain's `settings` entity, which `View::setting` answers. Any other key, a row of a table this binary
 //! does not know, a module table without a typed v2 entity yet (`auth_*`, `submissions`, `board_submissions`,
 //! `brainstorm_requests`, `hub_intake_origins`, `session_history_imports`), an event of an unknown kind, and a
 //! typed row whose columns cannot be rebuilt from its document, is kept verbatim in the passthrough entity:

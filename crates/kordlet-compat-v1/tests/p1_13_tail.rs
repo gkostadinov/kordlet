@@ -89,7 +89,8 @@ mod tail {
         v1.mutate();
         let mut opts = tail_opts(TsUs(T0 + 1));
         opts.batch = 4;
-        opts.read_bound = Duration::from_secs(2);
+        // A generous wall-clock bound, so a loaded machine does not halve the batch; the bound under test is rows.
+        opts.read_bound = Duration::from_secs(3600);
         opts.force_sweep = true;
         let report = tail(&v1.db(), &j, TailCursor::default(), &opts).unwrap();
         assert!(
@@ -97,7 +98,12 @@ mod tail {
             "small batches mean many short reads: {}",
             report.reads
         );
-        assert!(report.longest_read <= opts.read_bound, "{:?}", report.longest_read);
+        assert!(report.max_rows_per_read >= 1);
+        assert!(
+            report.max_rows_per_read <= opts.batch,
+            "no read returns more than the batch: {}",
+            report.max_rows_per_read
+        );
     }
 
     #[test]
