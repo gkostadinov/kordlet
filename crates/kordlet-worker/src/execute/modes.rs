@@ -1,9 +1,436 @@
-//! Modes. Not built yet.
+//! Owner-selected harness permissions, kept apart from the fixed isolation of each stage, and the sandbox an
+//! enrollment runs under.
+//!
+//! Ported from `swarmhub/worker_modes.py` (plan, review, answer and brainstorm are forced read-only whatever the owner
+//! chose; evidence-only answers always use the strictest mode), `swarmhub/execution_settings.py:49-80` (the owner's
+//! profile fields) and v1 `Worker._harness_settings` and `_local_harness_profiles` (`swarmhub/worker.py:628-640`).
+//!
+//! The sandbox is chosen per enrollment: an imported (v1) enrollment runs as v1 did, without an OS profile
+//! (`bypass`), but with the stripped environment (`EnvSpec::InheritStripped`), so no key-shaped variable of the
+//! service reaches an agent. Any other enrollment gets one layer, chosen from the route's attestation
+//! ([`SandboxLayer::choose`]); a phase that needs a layer the node cannot give is refused, never run unconfined.
+
+use std::path::{Path, PathBuf};
+
+use kordlet_exec::contract::SandboxMode;
+use kordlet_proc::EnvSpec;
+use kordlet_proc::sandbox::profile::{SandboxLayer, SandboxProfile};
+use serde_json::{Map, Value, json};
 
 use crate::run_loop::{Job, JobCtx, JobResult};
 
-/// Registration point: runs a job of this stage kind.
+/// The harnesses a v1 controller names.
+pub const HARNESSES: [&str; 2] = ["codex", "claude"];
+
+/// The default permission mode of each harness (v1 `DEFAULT_PERMISSION_MODES`).
+pub fn default_permission_mode(harness: &str) -> Option<&'static str> {
+    match harness {
+        "codex" => Some("full_access"),
+        "claude" => Some("bypass_permissions"),
+        _ => None,
+    }
+}
+
+fn modes(harness: &str) -> &'static [(&'static str, &'static str, &'static str)] {
+    match harness {
+        "codex" => &[
+            (
+                "full_access",
+                "Full access",
+                "Run coding commands without the Codex sandbox or approval prompts.",
+            ),
+            (
+                "workspace_write",
+                "Workspace write",
+                "Allow coding changes within the assigned workspace, without approval prompts.",
+            ),
+            (
+                "read_only",
+                "Read only",
+                "Keep coding sessions in the Codex read-only sandbox.",
+            ),
+        ],
+        "claude" => &[
+            (
+                "bypass_permissions",
+                "Bypass permissions",
+                "Run coding sessions without Claude permission checks.",
+            ),
+            (
+                "accept_edits",
+                "Accept edits",
+                "Accept source edits using Claude's acceptEdits mode.",
+            ),
+            (
+                "default",
+                "CLI default",
+                "Use the installed Claude CLI's default permission behavior.",
+            ),
+        ],
+        _ => &[],
+    }
+}
+
+/// v1 `permission_modes()`: the options per harness and their defaults.
+pub fn permission_modes() -> Value {
+    let mut out = Map::new();
+    for harness in HARNESSES {
+        let options: Vec<Value> = modes(harness)
+            .iter()
+            .map(|(id, label, description)| json!({"id": id, "label": label, "description": description}))
+            .collect();
+        out.insert(
+            harness.into(),
+            json!({"default": default_permission_mode(harness), "options": options}),
+        );
+    }
+    Value::Object(out)
+}
+
+/// v1 `validate_permission_mode`: `None` is the harness default.
+pub fn validate_permission_mode(harness: &str, value: Option<&Value>) -> Result<String, String> {
+    let Some(default) = default_permission_mode(harness) else {
+        return Err("Unsupported permission harness".into());
+    };
+    let value = match value {
+        None | Some(Value::Null) => return Ok(default.to_string()),
+        Some(v) => v,
+    };
+    match value.as_str() {
+        Some(v) if modes(harness).iter().any(|(id, _, _)| *id == v) => Ok(v.to_string()),
+        _ => Err(format!(
+            "Invalid {harness} permission mode; choose {}",
+            modes(harness).iter().map(|m| m.0).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+/// v1 `effective_permission_mode`: read-only stages are forced read-only whatever the owner chose, and tool-free
+/// private answers use their strict policy even when the configured mode is permissive or malformed.
+pub fn effective_permission_mode(harness: &str, value: Option<&Value>, stage: &str) -> Result<String, String> {
+    if default_permission_mode(harness).is_none() {
+        return Err("Unsupported permission harness".into());
+    }
+    let strict = if harness == "codex" { "read_only" } else { "plan" };
+    if stage == "evidence_answer" {
+        return Ok(strict.into());
+    }
+    let requested = validate_permission_mode(harness, value)?;
+    if matches!(stage, "plan" | "review" | "answer" | "brainstorm") {
+        return Ok(strict.into());
+    }
+    Ok(requested)
+}
+
+/// The executor's sandbox mode for an effective permission mode.
+pub fn sandbox_mode(effective: &str) -> SandboxMode {
+    match effective {
+        "full_access" | "bypass_permissions" => SandboxMode::Bypass,
+        "workspace_write" | "accept_edits" | "default" => SandboxMode::WorkspaceWrite,
+        _ => SandboxMode::ReadOnly,
+    }
+}
+
+/// v1 `validate_model`.
+pub fn validate_model(value: &Value) -> Result<Option<String>, String> {
+    let Some(model) = value.as_str() else {
+        return if value.is_null() {
+            Ok(None)
+        } else {
+            Err(MODEL_ERROR.into())
+        };
+    };
+    let bytes = model.as_bytes();
+    let shape = !bytes.is_empty()
+        && bytes.len() <= 160
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'));
+    if !shape || model.contains("//") || model.split('/').any(|p| p == "." || p == "..") {
+        return Err(MODEL_ERROR.into());
+    }
+    Ok(Some(model.to_string()))
+}
+
+const MODEL_ERROR: &str = "Model must be a bounded model ID without flags, URLs or shell syntax";
+
+fn efforts(harness: &str) -> &'static [&'static str] {
+    match harness {
+        "codex" => &["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+        "claude" => &["low", "medium", "high", "xhigh", "max"],
+        _ => &[],
+    }
+}
+
+/// v1 `validate_reasoning_effort`.
+pub fn validate_reasoning_effort(harness: &str, value: &Value) -> Result<Option<String>, String> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(v) if efforts(harness).contains(&v.as_str()) => Ok(Some(v.clone())),
+        _ => Err(format!("Unsupported {harness} reasoning effort")),
+    }
+}
+
+/// v1 `validate_profile`: only `permission_mode`, `model` and `reasoning_effort`, each validated.
+pub fn validate_profile(harness: &str, profile: &Value) -> Result<Map<String, Value>, String> {
+    if default_permission_mode(harness).is_none() {
+        return Err("Unsupported permission harness".into());
+    }
+    let Some(fields) = profile.as_object() else {
+        return Err(PROFILE_ERROR.into());
+    };
+    let mut clean = Map::new();
+    for (field, value) in fields {
+        let checked = match field.as_str() {
+            "permission_mode" => json!(validate_permission_mode(harness, Some(value))?),
+            "model" => json!(validate_model(value)?),
+            "reasoning_effort" => json!(validate_reasoning_effort(harness, value)?),
+            _ => return Err(PROFILE_ERROR.into()),
+        };
+        clean.insert(field.clone(), checked);
+    }
+    Ok(clean)
+}
+
+const PROFILE_ERROR: &str = "Execution profile accepts only permission_mode, model and reasoning_effort";
+
+/// v1 `_harness_settings`: a detached copy of the local settings with only the owner's profile fields applied.
+pub fn harness_settings(local: &Value, harness: &str, profile: Option<&Value>) -> Result<Value, String> {
+    let mut settings = local.as_object().cloned().unwrap_or_default();
+    let profile = validate_profile(harness, profile.unwrap_or(&json!({})))?;
+    for (key, value) in profile {
+        if !value.is_null() {
+            settings.insert(key, value);
+        }
+    }
+    Ok(Value::Object(settings))
+}
+
+/// v1 `_local_harness_profiles`: what the worker advertises of each enrolled harness.
+pub fn local_profiles(harnesses: &std::collections::BTreeMap<String, Value>) -> Result<Value, String> {
+    let mut out = Map::new();
+    for (harness, settings) in harnesses {
+        let pick = |key: &str| settings.get(key).cloned().unwrap_or(Value::Null);
+        let profile = json!({
+            "permission_mode": pick("permission_mode"),
+            "model": pick("model"),
+            "reasoning_effort": pick("reasoning_effort"),
+        });
+        let mut clean = validate_profile(harness, &profile)?;
+        if clean.get("permission_mode").is_none_or(Value::is_null) {
+            clean.insert("permission_mode".into(), json!(default_permission_mode(harness)));
+        }
+        out.insert(harness.clone(), Value::Object(clean));
+    }
+    Ok(Value::Object(out))
+}
+
+// ------------------------------------------------------------------------------------------------- sandbox choice
+
+/// What the node knows about confining sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NodeSandbox {
+    /// Attestation showed the CLI's own tool sandbox confines writes to the workspace.
+    pub provider_tool_attested: bool,
+    /// The node can apply Kordlet's OS profile.
+    pub kordlet_os_supported: bool,
+}
+
+/// How one session is confined.
+#[derive(Debug, Clone)]
+pub struct SessionSandbox {
+    pub layer: SandboxLayer,
+    /// The OS profile under the `kordlet_os` layer.
+    pub profile: Option<SandboxProfile>,
+    /// The child's environment.
+    pub env: EnvSpec,
+    /// `<layer>:<profile>`, the learning field `sandbox_profile`.
+    pub label: String,
+}
+
+/// Chooses the sandbox of one session from the enrollment, the stage's mode and the node's attestation.
+///
+/// An imported enrollment (`imported`, or an enrollment that says `"sandbox": "bypass"`) keeps v1's behaviour: no OS
+/// profile, the stripped environment. A secret-shaped variable the project needs is passed only when the
+/// enrollment's `pass_env` names it. Otherwise one layer is chosen; `Err` refuses the phase.
+pub fn session_sandbox(
+    local: &Value,
+    imported: bool,
+    stage: &str,
+    mode: SandboxMode,
+    workspace: &Path,
+    caches: Vec<PathBuf>,
+    node: NodeSandbox,
+) -> Result<SessionSandbox, String> {
+    let pass: Vec<String> = local
+        .get("pass_env")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let env = if local.get("inherit_full_env") == Some(&Value::Bool(true)) && !imported {
+        EnvSpec::InheritFull
+    } else if pass.is_empty() {
+        EnvSpec::InheritStripped
+    } else {
+        EnvSpec::InheritStrippedWith { pass }
+    };
+    let declared = local.get("sandbox").and_then(Value::as_str);
+    let bypass = declared == Some("bypass") || (imported && declared.is_none()) || mode == SandboxMode::Bypass;
+    // An imported enrollment keeps v1's isolation for evidence-only work: the CLI's own isolation flags, no profile.
+    let read_denial = stage == "evidence_answer" && !imported;
+    let Some(layer) = SandboxLayer::choose(
+        bypass && !read_denial,
+        node.provider_tool_attested,
+        read_denial,
+        node.kordlet_os_supported,
+    ) else {
+        return Err("No sandbox layer this node can apply confines this phase".into());
+    };
+    let profile = match layer {
+        SandboxLayer::KordletOs if mode == SandboxMode::WorkspaceWrite => {
+            Some(SandboxProfile::workspace_write(workspace, caches))
+        }
+        SandboxLayer::KordletOs => Some(SandboxProfile::read_only(workspace)),
+        _ => None,
+    };
+    let layer_name = match layer {
+        SandboxLayer::ProviderTool => "provider_tool",
+        SandboxLayer::KordletOs => "kordlet_os",
+        SandboxLayer::None => "none",
+    };
+    let mode_name = match mode {
+        SandboxMode::ReadOnly => "read_only",
+        SandboxMode::WorkspaceWrite => "workspace_write",
+        SandboxMode::Bypass => "bypass",
+    };
+    Ok(SessionSandbox {
+        layer,
+        profile,
+        env,
+        label: format!("{layer_name}:{mode_name}"),
+    })
+}
+
+/// Registration point: a stage this worker does not run (v1 "Unsupported job stage").
 pub fn run(job: &Job, ctx: &mut JobCtx) -> JobResult {
-    let _ = (job, ctx);
-    JobResult::not_built("modes")
+    let _ = ctx;
+    let mut out = JobResult::failure("Unsupported job stage", "authority_required");
+    out.extra.insert(
+        "data".into(),
+        json!({"failure": {"category": "configuration", "reason": "authority_required", "stage": job.stage}}),
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // tests/test_worker_modes.py: plan, review, answer and brainstorm are read-only whatever the owner set.
+    #[test]
+    fn read_only_stages_are_forced_read_only_whatever_the_owner_chose() {
+        for stage in ["plan", "review", "answer", "brainstorm"] {
+            assert_eq!(
+                effective_permission_mode("codex", Some(&json!("full_access")), stage).unwrap(),
+                "read_only"
+            );
+            assert_eq!(
+                effective_permission_mode("claude", Some(&json!("bypass_permissions")), stage).unwrap(),
+                "plan"
+            );
+        }
+        assert_eq!(
+            effective_permission_mode("codex", Some(&json!("workspace_write")), "implement").unwrap(),
+            "workspace_write"
+        );
+        assert_eq!(
+            effective_permission_mode("claude", None, "implement").unwrap(),
+            "bypass_permissions"
+        );
+        // A malformed owner value cannot loosen a private answer, and is refused elsewhere.
+        assert_eq!(
+            effective_permission_mode("codex", Some(&json!("bogus")), "evidence_answer").unwrap(),
+            "read_only"
+        );
+        assert!(effective_permission_mode("codex", Some(&json!("bogus")), "implement").is_err());
+        assert!(effective_permission_mode("other", None, "implement").is_err());
+        assert_eq!(sandbox_mode("plan"), SandboxMode::ReadOnly);
+        assert_eq!(sandbox_mode("read_only"), SandboxMode::ReadOnly);
+        assert_eq!(permission_modes()["codex"]["default"], "full_access");
+    }
+
+    // tests/test_worker_profiles.py: only owner profile fields apply, each validated, on a detached copy.
+    #[test]
+    fn owner_profiles_apply_only_validated_fields() {
+        let local = json!({"binary": "/opt/fake/codex", "permission_mode": "read_only", "model": "local-m"});
+        let applied = harness_settings(
+            &local,
+            "codex",
+            Some(&json!({"model": null, "reasoning_effort": "high", "permission_mode": "workspace_write"})),
+        )
+        .unwrap();
+        assert_eq!(applied["model"], "local-m", "a null field keeps the local value");
+        assert_eq!(applied["reasoning_effort"], "high");
+        assert_eq!(applied["permission_mode"], "workspace_write");
+        assert_eq!(applied["binary"], "/opt/fake/codex");
+        assert!(harness_settings(&local, "codex", Some(&json!({"binary": "/bin/sh"}))).is_err());
+        assert!(harness_settings(&local, "codex", Some(&json!({"model": "--dangerous"}))).is_err());
+        assert!(harness_settings(&local, "codex", Some(&json!({"model": "https://x"}))).is_err());
+        assert!(harness_settings(&local, "claude", Some(&json!({"reasoning_effort": "ultra"}))).is_err());
+        let mut harnesses = std::collections::BTreeMap::new();
+        harnesses.insert("claude".to_string(), json!({"binary": "/opt/fake/claude"}));
+        assert_eq!(
+            local_profiles(&harnesses).unwrap()["claude"]["permission_mode"],
+            "bypass_permissions"
+        );
+    }
+
+    #[test]
+    fn an_imported_enrollment_runs_without_a_profile_but_with_the_stripped_environment() {
+        let ws = Path::new("/work/demo");
+        let imported = session_sandbox(
+            &json!({}),
+            true,
+            "implement",
+            SandboxMode::WorkspaceWrite,
+            ws,
+            vec![],
+            NodeSandbox::default(),
+        )
+        .unwrap();
+        assert_eq!(imported.layer, SandboxLayer::None);
+        assert!(imported.profile.is_none());
+        assert!(matches!(imported.env, EnvSpec::InheritStripped));
+        // A v2 enrollment on a node without an attested layer is refused, never run unconfined.
+        assert!(
+            session_sandbox(
+                &json!({}),
+                false,
+                "implement",
+                SandboxMode::WorkspaceWrite,
+                ws,
+                vec![],
+                NodeSandbox::default()
+            )
+            .is_err()
+        );
+        let os = session_sandbox(
+            &json!({"pass_env": ["DEMO_TOKEN"]}),
+            false,
+            "review",
+            SandboxMode::ReadOnly,
+            ws,
+            vec![],
+            NodeSandbox {
+                provider_tool_attested: false,
+                kordlet_os_supported: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(os.layer, SandboxLayer::KordletOs);
+        assert!(os.profile.is_some());
+        assert_eq!(os.label, "kordlet_os:read_only");
+        assert!(matches!(os.env, EnvSpec::InheritStrippedWith { .. }));
+    }
 }
