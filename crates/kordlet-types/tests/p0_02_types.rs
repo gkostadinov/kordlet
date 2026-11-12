@@ -4,7 +4,10 @@ use kordlet_types::canonical::canonical_string;
 use kordlet_types::event::{GENESIS_PREV_HASH, is_tombstone, payload_sha256, tombstone};
 use kordlet_types::events::opaque::OpaqueEvent;
 use kordlet_types::events::v1::{V1Event, V1Kind};
-use kordlet_types::failure::{CODES, V1_PROVIDER_CODES, V1_REASONS, from_v1_provider_code, from_v1_reason};
+use kordlet_types::failure::{
+    CODES, V1_GATE_REASONS, V1_PROVIDER_CODES, V1_REASONS, V1Outcome, classify_v1_reason, from_v1_provider_code,
+    from_v1_reason,
+};
 use kordlet_types::hash::{sha256_hex, to_hex};
 use kordlet_types::ids::{id_time, is_new_id};
 use kordlet_types::session::Known;
@@ -806,6 +809,17 @@ const V1_FAILURE_REASONS: &[&str] = &[
 #[test]
 fn every_v1_failure_reason_maps_to_exactly_one_code() {
     for reason in V1_FAILURE_REASONS {
+        if V1_GATE_REASONS.contains(reason) {
+            // Its meaning depends on the stage; every stage still gives exactly one outcome.
+            assert!(!V1_REASONS.iter().any(|(r, _, _)| r == reason), "{reason}");
+            for stage in ["plan", "implement", "test", "review", "evidence"] {
+                if let V1Outcome::Failure(code) = classify_v1_reason(reason, stage) {
+                    assert!(code.is_known(), "{reason} at {stage}");
+                    assert!(CODES.contains(&(code.class, code.code.as_str())), "{reason} at {stage}");
+                }
+            }
+            continue;
+        }
         let rows = V1_REASONS.iter().filter(|(r, _, _)| r == reason).count();
         assert_eq!(rows, 1, "{reason} has {rows} rows in the table");
         let code = from_v1_reason(reason);

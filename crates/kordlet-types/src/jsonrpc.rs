@@ -217,6 +217,13 @@ impl Message {
         let has_method = map.contains_key("method");
         let has_id = map.contains_key("id");
         if has_method {
+            // A request id of `null` is allowed by JSON-RPC 2.0 but discouraged, and no peer of ours sends one: it is
+            // refused with its own error, as is an id that is neither an integer nor a string.
+            match map.get("id") {
+                Some(Value::Null) => return Err(CodecError::Invalid("a request id of null is not supported")),
+                Some(v) if Id::deserialize(v).is_err() => return Err(CodecError::Invalid("bad id")),
+                _ => {}
+            }
             let value = Value::Object(map);
             return if has_id {
                 serde_json::from_value(value)
@@ -374,6 +381,26 @@ mod tests {
             assert_eq!(line.iter().filter(|b| **b == b'\n').count(), 1);
             assert_eq!(Message::decode_line(&line).unwrap(), m);
         }
+    }
+
+    #[test]
+    fn request_ids_are_integers_or_strings() {
+        assert_eq!(
+            Message::decode_line(br#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#),
+            Err(CodecError::Invalid("a request id of null is not supported"))
+        );
+        assert_eq!(
+            Message::decode_line(br#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#),
+            Err(CodecError::Invalid("bad id"))
+        );
+        assert_eq!(
+            Message::decode_line(br#"{"jsonrpc":"2.0","id":1.5,"result":1}"#),
+            Err(CodecError::Invalid("bad id"))
+        );
+        assert!(matches!(
+            Message::decode_line(br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse"}}"#),
+            Ok(Message::Response(Response { id: None, .. }))
+        ));
     }
 
     #[test]

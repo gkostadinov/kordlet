@@ -93,7 +93,7 @@ impl FromStr for Tier {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Tier::ALL
             .into_iter()
-            .find(|t| t.as_str().eq_ignore_ascii_case(s))
+            .find(|t| t.as_str() == s)
             .ok_or_else(|| UnknownTier(s.to_string()))
     }
 }
@@ -109,7 +109,9 @@ mod tests {
             assert_eq!(t.as_str().parse::<Tier>(), Ok(t));
             assert_eq!(serde_json::to_value(t).unwrap(), t.as_str());
         }
-        assert_eq!("t3".parse::<Tier>(), Ok(Tier::T3));
+        // One parsing rule for text and serde: the exact names only.
+        assert!("t3".parse::<Tier>().is_err());
+        assert!(serde_json::from_value::<Tier>(serde_json::json!("t3")).is_err());
         assert!("T5".parse::<Tier>().is_err());
     }
 

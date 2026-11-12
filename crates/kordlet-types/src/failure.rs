@@ -7,7 +7,9 @@
 //!
 //! The table holds the codes of the architecture and the codes v1's failure reasons need so every one of them maps
 //! to exactly one code ([`V1_REASONS`], [`from_v1_reason`]). A reason with no better code maps to
-//! `internal.unclassified`, which is allowed but counted.
+//! `internal.unclassified`, which is allowed but counted. The one exception is v1's `code_findings`, which v1 uses
+//! both for failed tests and for review findings: it is in [`V1_GATE_REASONS`], not in the table, and
+//! [`classify_v1_reason`] decides by the stage whether it is a failure code or a gate result.
 
 use std::fmt;
 use std::str::FromStr;
@@ -16,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::canonical::canonical_json;
+use crate::gate::GateResult;
 use crate::hash::sha256_hex;
 
 /// The class of a failure; recovery policy is chosen by class.
@@ -158,7 +161,6 @@ pub const CODES: &[(FailureClass, &str)] = &[
     (Code, "no_progress"),
     (Code, "plan_invalid"),
     (Code, "command_failed"),
-    (Code, "findings"), // v1 code_findings: tests or review asked for changes; the stage says which
     (Destination, "moved"),
     (Destination, "churn"),
     (Destination, "protected_refused"),
@@ -427,7 +429,6 @@ pub const V1_REASONS: &[(&str, FailureClass, &str)] = &[
     ("dependency_cancelled", Policy, "operator_cancelled"),
     ("operator_cancelled", Policy, "operator_cancelled"),
     // Code.
-    ("code_findings", Code, "findings"),
     ("invalid_plan", Code, "plan_invalid"),
     ("command_failed", Code, "command_failed"),
     ("dependency_merge_conflict", Code, "merge_conflict"),
@@ -468,8 +469,39 @@ fn lookup(table: &[(&str, FailureClass, &str)], key: &str, param: &str) -> Failu
     base.with_param(param, key)
 }
 
+/// v1 failure reasons that are not a failure by themselves: what they mean depends on the stage that reported
+/// them ([`classify_v1_reason`]). v1's `classify_failure` writes `code_findings` for review findings and for
+/// failed tests alike.
+pub const V1_GATE_REASONS: &[&str] = &["code_findings"];
+
+/// What a v1 failure reason becomes once the stage that reported it is known.
+#[derive(Debug, Clone, PartialEq)]
+pub enum V1Outcome {
+    /// A failure with its code.
+    Failure(FailureCode),
+    /// A gate that ran and judged the work; not a failure and never a failure label.
+    Gate(GateResult),
+}
+
+/// Classifies a v1 failure reason reported by the v1 stage `stage` (`plan`, `implement`, `test`, `review`,
+/// `evidence`, ...). `code_findings` from a review stage is the gate result `findings`; from a test or evidence
+/// stage it is `code.tests_failed`; from any other stage it is `code.command_failed`. Every other reason is
+/// [`from_v1_reason`].
+pub fn classify_v1_reason(reason: &str, stage: &str) -> V1Outcome {
+    if !V1_GATE_REASONS.contains(&reason) {
+        return V1Outcome::Failure(from_v1_reason(reason));
+    }
+    let code = match stage {
+        "review" => return V1Outcome::Gate(GateResult::Findings),
+        "test" | "evidence" => "tests_failed",
+        _ => "command_failed",
+    };
+    let base = FailureCode::new(FailureClass::Code, code).unwrap_or_else(|_| FailureCode::unclassified());
+    V1Outcome::Failure(base.with_param("v1_reason", reason).with_param("v1_stage", stage))
+}
+
 /// The code of a v1 failure reason, with the reason kept as the parameter `v1_reason`; an unknown reason is
-/// `internal.unclassified`.
+/// `internal.unclassified`. A reason of [`V1_GATE_REASONS`] needs the stage: use [`classify_v1_reason`].
 pub fn from_v1_reason(reason: &str) -> FailureCode {
     lookup(V1_REASONS, reason, "v1_reason")
 }
@@ -577,5 +609,31 @@ mod tests {
             "quota.rate_limited"
         );
         assert_eq!(from_v1_provider_code("x").full_code(), "internal.unclassified");
+    }
+
+    #[test]
+    fn code_findings_depends_on_the_stage() {
+        assert!(!V1_REASONS.iter().any(|(r, _, _)| V1_GATE_REASONS.contains(r)));
+        assert!(!CODES.iter().any(|(_, code)| *code == "findings"));
+        assert_eq!(
+            classify_v1_reason("code_findings", "review"),
+            V1Outcome::Gate(GateResult::Findings)
+        );
+        for (stage, code) in [
+            ("test", "code.tests_failed"),
+            ("evidence", "code.tests_failed"),
+            ("implement", "code.command_failed"),
+        ] {
+            let V1Outcome::Failure(f) = classify_v1_reason("code_findings", stage) else {
+                panic!("{stage} gave a gate result");
+            };
+            assert_eq!(f.full_code(), code, "{stage}");
+            assert_eq!(f.params["v1_reason"], "code_findings");
+            assert_eq!(f.params["v1_stage"], stage);
+        }
+        assert_eq!(
+            classify_v1_reason("disk_full", "review"),
+            V1Outcome::Failure(from_v1_reason("disk_full"))
+        );
     }
 }

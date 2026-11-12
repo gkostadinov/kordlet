@@ -14,7 +14,13 @@
 //! | `human` | `human:<owner>` |
 //! | `branch` | `branch:<repo>:<name>` |
 //!
-//! Any other scheme is accepted as opaque with at least one segment.
+//! Any other text is accepted verbatim as opaque, as long as it is non-empty, at most [`MAX_LEN`] bytes and holds
+//! no control character. This keeps resource names that come from elsewhere, such as an agent hub's own lock names
+//! (`PROJECT:CHECKOUT`, owner-configured templates), representable as they are. Only a URI whose scheme is one of
+//! the known schemes above is held to that scheme's shape. [`ResourceUri::is_opaque`] tells the two apart.
+//!
+//! The site segment of `hv` is required: a hypervisor id is only unique within its site, so `hv:vm:<id>` is not a
+//! valid `hv` URI.
 
 use std::fmt;
 use std::str::FromStr;
@@ -31,10 +37,10 @@ pub struct ResourceUri(String);
 pub enum UriError {
     #[error("a resource URI is at most {MAX_LEN} bytes")]
     TooLong,
-    #[error("a resource URI starts with a lower-case scheme")]
-    BadScheme,
-    #[error("a resource URI has at least one segment after its scheme")]
-    NoSegments,
+    #[error("a resource URI is not empty")]
+    Empty,
+    #[error("a resource URI holds no control character")]
+    ControlCharacter,
     #[error("a resource URI segment is non-empty and holds no colon, whitespace or control character")]
     BadSegment,
     #[error("a `{scheme}` URI has the shape {shape}")]
@@ -71,6 +77,11 @@ impl ResourceUri {
     pub fn is_known_scheme(&self) -> bool {
         KNOWN.iter().any(|(s, _, _, _)| *s == self.scheme())
     }
+
+    /// Whether the URI was accepted verbatim, without a shape check (any scheme that is not a known one).
+    pub fn is_opaque(&self) -> bool {
+        !self.is_known_scheme()
+    }
 }
 
 impl FromStr for ResourceUri {
@@ -80,25 +91,22 @@ impl FromStr for ResourceUri {
         if s.len() > MAX_LEN {
             return Err(UriError::TooLong);
         }
+        if s.is_empty() {
+            return Err(UriError::Empty);
+        }
+        if s.chars().any(char::is_control) {
+            return Err(UriError::ControlCharacter);
+        }
         let mut parts = s.split(':');
         let scheme = parts.next().unwrap_or_default();
-        let mut chars = scheme.bytes();
-        let scheme_ok = matches!(chars.next(), Some(b'a'..=b'z'))
-            && chars.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'));
-        if !scheme_ok {
-            return Err(UriError::BadScheme);
-        }
-        let segments: Vec<&str> = parts.collect();
-        if segments.is_empty() {
-            return Err(UriError::NoSegments);
-        }
-        if segments
-            .iter()
-            .any(|seg| seg.is_empty() || seg.chars().any(|c| c.is_whitespace() || c.is_control()))
-        {
-            return Err(UriError::BadSegment);
-        }
         if let Some((name, count, more, shape)) = KNOWN.iter().find(|(name, _, _, _)| *name == scheme) {
+            let segments: Vec<&str> = parts.collect();
+            if segments
+                .iter()
+                .any(|seg| seg.is_empty() || seg.chars().any(char::is_whitespace))
+            {
+                return Err(UriError::BadSegment);
+            }
             let count_ok = segments.len() == *count || (*more && segments.len() > *count);
             let shape_ok = count_ok && (*name != "hv" || matches!(segments[1], "node" | "vm" | "gpu"));
             if !shape_ok {
@@ -164,21 +172,38 @@ mod tests {
     fn unknown_schemes_are_opaque() {
         let uri = ok("gpu:host-a:0:extra:more");
         assert!(!uri.is_known_scheme());
+        assert!(uri.is_opaque());
         assert_eq!(uri.segments().count(), 4);
         ok("x.y-z_1:a");
+        // Names from an agent hub or an owner template are kept verbatim.
+        for s in [
+            "PROJECT:CHECKOUT",
+            "Kordlet:x",
+            "a:b:",
+            "noseg",
+            "x:a::b",
+            "x:a b",
+            "Branch:a:b",
+            "1x:a",
+        ] {
+            let uri = ok(s);
+            assert!(uri.is_opaque(), "{s}");
+            assert_eq!(uri.as_str(), s);
+            let back: ResourceUri = serde_json::from_value(serde_json::to_value(&uri).unwrap()).unwrap();
+            assert_eq!(back, uri);
+        }
+        assert!(!ok("branch:acme/demo:main").is_opaque());
     }
 
     #[test]
     fn rejects() {
         let cases = [
-            ("", UriError::BadScheme),
-            ("Branch:a:b", UriError::BadScheme),
-            ("1x:a", UriError::BadScheme),
-            ("noseg", UriError::NoSegments),
-            ("x:", UriError::BadSegment),
-            ("x:a::b", UriError::BadSegment),
-            ("x:a b", UriError::BadSegment),
-            ("x:a\u{0}", UriError::BadSegment),
+            ("", UriError::Empty),
+            ("x:a\u{0}", UriError::ControlCharacter),
+            ("PROJECT:\nCHECKOUT", UriError::ControlCharacter),
+            ("branch:a:", UriError::BadSegment),
+            ("ssh:a::b", UriError::BadSegment),
+            ("human:a b", UriError::BadSegment),
         ];
         for (text, err) in cases {
             assert_eq!(text.parse::<ResourceUri>(), Err(err), "{text:?}");
@@ -193,6 +218,15 @@ mod tests {
         ));
         assert!(matches!(
             "hv:s:node".parse::<ResourceUri>(),
+            Err(UriError::WrongShape { .. })
+        ));
+        // The site segment is required.
+        assert!(matches!(
+            "hv:vm:101".parse::<ResourceUri>(),
+            Err(UriError::WrongShape { .. })
+        ));
+        assert!(matches!(
+            "worktree".parse::<ResourceUri>(),
             Err(UriError::WrongShape { .. })
         ));
         assert!(matches!(
@@ -214,5 +248,6 @@ mod tests {
         let uri: ResourceUri = serde_json::from_str("\"human:user\"").unwrap();
         assert_eq!(serde_json::to_string(&uri).unwrap(), "\"human:user\"");
         assert!(serde_json::from_str::<ResourceUri>("\"human\"").is_err());
+        assert!(serde_json::from_str::<ResourceUri>("\"\"").is_err());
     }
 }

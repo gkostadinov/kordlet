@@ -5,7 +5,7 @@
 //! Every family implements [`EventFamily`]: the kinds it owns with the newest payload version of each, how one of
 //! its events becomes a JSON payload, and how a stored payload becomes one of its events again. [`Event`] dispatches
 //! to the families and never names a kind itself, so a family filled later needs no edit of this file beyond its
-//! own `impl EventFamily` (see [`empty_event_family!`]).
+//! own `impl EventFamily` (see [`crate::empty_event_family!`]).
 //!
 //! [`Event::decode`] is the one way a stored row becomes an event. A kind no family claims, or a version above the
 //! newest one the claiming family knows, becomes [`OpaqueEvent`], so an older release reads a newer journal.
