@@ -268,7 +268,17 @@ mod tests {
         assert!(try_lock(&v1).unwrap());
         assert_eq!(StateLock::acquire(dir.path()).unwrap_err(), LockBusy::Held);
         drop(v1);
-        let owner = StateLock::acquire(dir.path()).unwrap();
+        // Under the parallel test run, a process another test forks can hold a copy of the closed descriptor (and so
+        // the lock) for a moment; the lock is free once that copy closes at its exec.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let owner = loop {
+            match StateLock::acquire(dir.path()) {
+                Err(LockBusy::Held) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => break other.unwrap(),
+            }
+        };
         assert!(owner.holds_v1_lock());
         // And while v2 holds it, v1's lock is taken.
         let v1 = open(&dir.path().join(V1_LOCK_FILE)).unwrap();
