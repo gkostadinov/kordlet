@@ -582,6 +582,7 @@ pub fn indexes() -> Vec<IndexSpec> {
     all.extend(command::kit::indexes());
     all.extend(command::hub::indexes());
     all.extend(crate::campaign::indexes());
+    all.extend(crate::session_history::indexes());
     all
 }
 

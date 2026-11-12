@@ -127,7 +127,12 @@ pub(crate) fn recover_with(ctx: &mut Ctx<'_>, seams: &dyn Seams) -> Vec<NewEvent
                 }
                 continue;
             }
-            if at >= number(&object(&job, "publication_polling"), "deadline", 0.0) {
+            let polling = work.with(|c| crate::publication::state::polling(c.view, &step));
+            let deadline = polling
+                .as_ref()
+                .and_then(Value::as_object)
+                .map_or(0.0, |p| number(p, "deadline", 0.0));
+            if at >= deadline {
                 let summary = "GitHub check waiting reached its time limit; owner reconciliation can verify an already merged PR, but cannot restart automatic polling";
                 work.part(|c| seams.publication_stop(c, &run, &step, summary));
             }

@@ -462,7 +462,11 @@ fn grant(
         let deadline = if is_set(&job, "publication_verification_only") {
             number(&job, "operator_verification_until", 0.0)
         } else {
-            number(&object(&job, "publication_polling"), "deadline", 0.0)
+            let polling = work.with(|c| crate::publication::state::polling(c.view, &step));
+            polling
+                .as_ref()
+                .and_then(Value::as_object)
+                .map_or(0.0, |p| number(p, "deadline", 0.0))
         };
         if now_f >= deadline || step.attempt() >= 100 {
             let summary = "The bounded publication verification window expired; no further publication was dispatched";
