@@ -29,8 +29,8 @@ scenarios = ["a-done-task-deploys-staging-and-production-waits-for-the-owner-app
 
 [[test]]
 test = "tests/test_worker_environments.py::test_environment_deploy_uses_its_own_enrollment"
-dropped = "runs a real worker through a deploy stage against a loopback health endpoint it serves itself; the runner has no scripted GET endpoint for a health check (runner extension D4 of the P0-11 report). P2-09 ports it against the fake forge, which also answers the health path"
+dropped = "runs a real worker through a deploy stage against a loopback health endpoint it serves itself; the runner has no scripted HTTP endpoint that a scenario can name as a health check. P2-09 ports it as a Rust test of the deploy stage with a loopback health endpoint of its own"
 
 [[test]]
 test = "tests/test_worker_environments.py::test_unenrolled_or_mismatched_environment_is_refused"
-dropped = "runs a real worker through a deploy stage against a loopback health endpoint it serves itself; the runner has no scripted GET endpoint for a health check (runner extension D4 of the P0-11 report). P2-09 ports it against the fake forge, which also answers the health path"
+dropped = "runs a real worker through a deploy stage against a loopback health endpoint it serves itself; the runner has no scripted HTTP endpoint that a scenario can name as a health check. P2-09 ports it as a Rust test of the deploy stage with a loopback health endpoint of its own"

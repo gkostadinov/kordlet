@@ -13,7 +13,7 @@ scenarios = ["a-merge-a-stopping-worker-never-started-is-queued-again-not-left-m
 
 [[test]]
 test = "tests/test_destination_update.py::test_an_earlier_linked_task_that_merges_after_a_ci_rerun_completes_the_original"
-dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created and so cannot appear in a scripted GitHub answer (runner extension D3 of the P0-11 report); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
+dropped = "needs the owner's reconciliation to read a pull request whose source branch is `codex/kordlet/<run id>`, a value that exists only after the run is created, while a fake CLI's script is fixed before it (the runner would have to write the variables a scenario saved beside each fake CLI and substitute them into its turns, or answer from the fake forge, whose model a step can patch once the run id is saved); the refusal paths of the same action are covered by `owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing`"
 
 [[test]]
 test = "tests/test_destination_update.py::test_a_release_branch_completes_from_a_direct_push_only_when_enrolled_and_never_for_main"
@@ -57,15 +57,15 @@ scenarios = ["the-owner-can-update-a-change-whose-tested-head-github-never-saw"]
 
 [[test]]
 test = "tests/test_destination_update.py::test_github_confirmed_move_without_a_pull_request_is_reported_with_the_newest_head"
-dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks; a worker process reads GitHub back through the fixed host and the answer must carry the real run id and head, which no scripted answer can hold before the run exists (runner extension D3 of the P0-11 report). P2-09 and P2-10 port it against the fake forge"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
 
 [[test]]
 test = "tests/test_destination_update.py::test_an_enrolled_release_branch_is_pushed_directly_and_verified_on_github"
-dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks; a worker process reads GitHub back through the fixed host and the answer must carry the real run id and head, which no scripted answer can hold before the run exists (runner extension D3 of the P0-11 report). P2-09 and P2-10 port it against the fake forge"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
 
 [[test]]
 test = "tests/test_destination_update.py::test_an_existing_pull_request_or_unmoved_branch_is_never_reported_as_unpublished"
-dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks; a worker process reads GitHub back through the fixed host and the answer must carry the real run id and head, which no scripted answer can hold before the run exists (runner extension D3 of the P0-11 report). P2-09 and P2-10 port it against the fake forge"
+dropped = "unit test of the worker's command stage with the process runner and `GitHubAPI` replaced by mocks. A worker process reads GitHub back through a bare `gh` found on `PATH` (its project has no token), and the answer must carry the run id and head that exist only after the run is created; the fake forge can hold them, but the scenario runner cannot yet start the fake forge of `fake_endpoint.rs` or give a worker its `gh` and a git setting that sends pushes to a bare repository (it needs an optional `[forge]` scenario section and a step that patches the forge's model once a run id is saved). Until the runner has that, P2-09 and P2-10 port the test against the fake forge"
 
 [[test]]
 test = "tests/test_github_api.py::test_a_commit_github_never_saw_reads_as_not_found_not_as_lost_access"

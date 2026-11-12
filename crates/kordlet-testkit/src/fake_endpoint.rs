@@ -18,14 +18,21 @@
 //! Every request is logged with its method, path, body and answer, so a test can assert that nothing mutated.
 //! Rule R7 lets only `kordlet-net` bind sockets, and its listeners are not built yet, so the endpoint is a child
 //! process (see [`crate::trap`]); Rust never opens a connection to it either, tests talk to it through the `gh`
-//! command like the code under test does. A bare repository stands in for the remote of `git push`; the forge only
-//! models what GitHub's API says about the branches.
+//! command like the code under test does. The `gh` command is run through the Python interpreter, so it works on every
+//! platform; on Windows [`install_gh`] also writes a `gh.cmd` launcher for code that starts it through the shell
+//! (a program that starts a bare `gh` without a shell, as Rust's `Command` does, finds only an `.exe` there).
+//!
+//! A bare repository stands in for the remote of `git push`. The forge's own model of the branches follows it when a
+//! repository names the bare repository (`bare`): every request reads its branch heads and commit graph, so a branch
+//! pushed with `git push` can be opened as a pull request. [`git_redirect_env`] gives the environment that sends
+//! `git push https://github.com/<repo>.git` to that bare repository.
 //!
 //! Model (the JSON a spec holds, per repository name `owner/repo`):
 //!
 //! | Key | Meaning |
 //! |---|---|
 //! | `default_branch` | The default branch name |
+//! | `bare` | Path of the bare repository that stands in for the remote. A branch whose head there differs from the one read last takes that head (and its commits join `commits`); a branch only the model has stays as written, and a merge the forge made itself stays until the next push to that branch |
 //! | `branches` | Branch name to `{sha, protected, protection}`; `protection` is the body of the protection route |
 //! | `commits` | Revision to `{parents: [revision], tree}`; used by comparisons and merges |
 //! | `pulls` | Pull request rows exactly as the API returns them |
@@ -34,27 +41,30 @@
 //! | `check_runs`, `annotations`, `workflow_runs`, `jobs`, `logs` | Rows by id; a job's log is plain text |
 //!
 //! `script` (beside `repos`) is a list of `{match, responses}`: `match` is `"<METHOD> <path>"` (a trailing `*` matches
-//! a prefix) and `responses` are `{status, body}` answers used in order, the last one repeating.
+//! a prefix). A pattern without `?` compares the path alone, so it matches a read with any query string; a pattern that
+//! contains `?` compares the path and the query string (`GET /repos/o/r/pulls?state=all*`). `responses` are
+//! `{status, body}` answers used in order, the last one repeating. A patch (see [`ForgeServer::patch`]) may replace
+//! `script` or add `repos`; a replaced script starts over, with its first answers.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::scenario::python_executable;
 use crate::trap::PythonServer;
 
 const FORGE_SERVER: &str = r##"
-import hashlib, json, re, sys, threading, urllib.parse
+import hashlib, json, os, re, subprocess, sys, threading, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 spec = json.load(open(sys.argv[1], encoding="utf-8"))
 log_path, state_path = sys.argv[2], sys.argv[3]
 lock = threading.Lock()
-repos = spec.get("repos", {})
-script = spec.get("script", [])
-used = [0] * len(script)
+# `repos` and `script` are read from `spec` on every request, so a patch that replaces or adds either one is served.
+script_state = {"list": None, "used": []}
+bare_seen = {}  # (repository, branch) -> the head last taken from the repository's bare repository
 
 
 def sha_of(*parts):
@@ -144,6 +154,38 @@ def merge_pull(repo, row, body):
     return 200, {"merged": True, "sha": merge, "message": "Pull Request successfully merged"}
 
 
+def git_out(bare, *args):
+    env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+    done = subprocess.run(["git", "--git-dir", bare] + list(args), capture_output=True, text=True, env=env, timeout=30)
+    if done.returncode != 0:
+        raise RuntimeError("git " + args[0] + " failed: " + done.stderr.strip()[:200])
+    return done.stdout
+
+
+def sync_bare(name, repo):
+    """Takes branch heads (and the commits behind them) from the bare repository that stands in for the remote.
+
+    A head is taken when the bare repository's head differs from the one seen last, so a push is visible at once and
+    a merge the forge made itself (a commit the bare repository does not have) stays until the next push to that branch."""
+    bare = repo.get("bare")
+    if not bare:
+        return
+    heads = {}
+    for line in git_out(bare, "for-each-ref", "--format=%(refname:lstrip=2) %(objectname)", "refs/heads").splitlines():
+        branch, sha = line.rsplit(" ", 1)
+        heads[branch] = sha
+    moved = [branch for branch, sha in heads.items() if bare_seen.get((name, branch)) != sha]
+    if not moved:
+        return
+    commits = repo.setdefault("commits", {})
+    for line in git_out(bare, "log", "--branches", "--format=%H %T %P").splitlines():
+        sha, tree, *parents = line.split()
+        commits.setdefault(sha, {"parents": parents, "tree": tree})
+    for branch in moved:
+        bare_seen[(name, branch)] = heads[branch]
+        repo.setdefault("branches", {}).setdefault(branch, {"protected": False})["sha"] = heads[branch]
+
+
 def route(method, path, query, body):
     if path == "/__control/patch" and method == "POST":
         deep_merge(spec, body)
@@ -152,9 +194,10 @@ def route(method, path, query, body):
     if not match:
         return error(404, "Not Found")
     name, rest = match.group(1), match.group(2) or ""
-    repo = repos.get(name)
+    repo = spec.get("repos", {}).get(name)
     if repo is None:
         return error(404, "Not Found")
+    sync_bare(name, repo)
     parts = [urllib.parse.unquote(p) for p in rest.split("/")[1:]] if rest else []
     if method == "GET":
         if not parts:
@@ -220,10 +263,17 @@ def route(method, path, query, body):
     return error(405, "Method Not Allowed")
 
 
-def scripted(method, path):
-    key = method + " " + path
+def scripted(method, target):
+    script = spec.get("script", [])
+    if script is not script_state["list"]:  # a patch replaced the script: its answers start over
+        script_state["list"], script_state["used"] = script, [0] * len(script)
+    used = script_state["used"]
+    path = target.split("?", 1)[0]
     for index, entry in enumerate(script):
         pattern = entry["match"]
+        # A pattern without `?` compares the path alone, so a read with any query string matches it; one with `?` compares
+        # the path and the query string.
+        key = method + " " + (target if "?" in pattern else path)
         if pattern == key or pattern.endswith("*") and key.startswith(pattern[:-1]):
             answers = entry["responses"]
             answer = answers[min(used[index], len(answers) - 1)]
@@ -354,7 +404,7 @@ except urllib.error.HTTPError as error:
 "##;
 
 /// One request the forge received.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ForgeRequest {
     pub method: String,
     /// The path with its query string.
@@ -415,7 +465,34 @@ pub fn install_gh(dir: &Path, forge_url: &str) -> std::io::Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
     }
+    #[cfg(windows)]
+    {
+        // Windows runs no shebang: a launcher beside the script lets `cmd` and PATHEXT lookups find `gh`.
+        std::fs::write(
+            dir.join("gh.cmd"),
+            format!("@echo off\r\n\"{}\" \"%~dp0gh\" %*\r\n", python_executable()),
+        )?;
+    }
     Ok(path)
+}
+
+/// The environment that makes `git` send `https://github.com/<repo>.git` to a bare repository, for each `(repo, bare)`
+/// pair, for code that pushes to the fixed GitHub host (`GIT_CONFIG_COUNT` and one `GIT_CONFIG_KEY_n` and
+/// `GIT_CONFIG_VALUE_n` per pair: an `insteadOf` rewrite). Set these on the process under test; it must not use
+/// `GIT_CONFIG_COUNT` itself.
+pub fn git_redirect_env(redirects: &[(&str, &Path)]) -> Vec<(String, String)> {
+    let mut env = vec![("GIT_CONFIG_COUNT".to_string(), redirects.len().to_string())];
+    for (n, (repo, bare)) in redirects.iter().enumerate() {
+        env.push((
+            format!("GIT_CONFIG_KEY_{n}"),
+            format!("url.{}.insteadOf", bare.to_string_lossy()),
+        ));
+        env.push((
+            format!("GIT_CONFIG_VALUE_{n}"),
+            format!("https://github.com/{repo}.git"),
+        ));
+    }
+    env
 }
 
 /// A bare interpreter name needs `env` to be found; an absolute path is used as it is.
@@ -474,10 +551,30 @@ impl ForgeServer {
         &self.gh
     }
 
-    /// Runs `gh api <args>` against the forge, with `stdin` as the request body when given.
+    /// The directory that holds the `gh` command; put it first on the `PATH` of code that starts a bare `gh`.
+    pub fn bin_dir(&self) -> &Path {
+        self.gh.parent().unwrap_or(&self.dir)
+    }
+
+    /// `path` (the current `PATH` when `None`) with [`ForgeServer::bin_dir`] in front, as a value for the `PATH`
+    /// variable of a process under test.
+    pub fn path_with_gh_first(&self, path: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+        let current = path
+            .map(std::ffi::OsStr::to_os_string)
+            .or_else(|| std::env::var_os("PATH"));
+        let mut dirs = vec![self.bin_dir().to_path_buf()];
+        if let Some(current) = &current {
+            dirs.extend(std::env::split_paths(current));
+        }
+        std::env::join_paths(dirs).unwrap_or_else(|_| self.bin_dir().as_os_str().to_os_string())
+    }
+
+    /// Runs `gh api <args>` against the forge, with `stdin` as the request body when given. The script runs through the
+    /// interpreter, so the call does not depend on an executable bit or a shebang.
     pub fn api(&self, args: &[&str], stdin: Option<&str>) -> GhOutput {
-        let mut cmd = Command::new(&self.gh);
-        cmd.arg("api")
+        let mut cmd = Command::new(python_executable());
+        cmd.arg(&self.gh)
+            .arg("api")
             .args(args)
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -505,7 +602,8 @@ impl ForgeServer {
         }
     }
 
-    /// Merges a JSON patch into the forge's model (and script); a null value removes a key.
+    /// Merges a JSON patch into the forge's model (and script); a null value removes a key. Objects merge key by key,
+    /// every other value (a list too, so a new `script`) replaces the old one.
     pub fn patch(&self, patch: &Value) -> Result<(), String> {
         let out = self.api(
             &[
@@ -556,6 +654,21 @@ mod tests {
     const HEAD: &str = "1111111111111111111111111111111111111111";
     const SIDE: &str = "2222222222222222222222222222222222222222";
 
+    /// Starts a forge for `spec`, or returns none when the Python interpreter itself is missing. Any other failure to
+    /// start is a real breakage and fails the test.
+    fn start(dir: &Path, spec: &Value) -> Option<ForgeServer> {
+        let interpreter = python_executable();
+        if !Command::new(&interpreter)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            eprintln!("{interpreter} is not available; skipping");
+            return None;
+        }
+        Some(ForgeServer::start(dir, spec).expect("the forge starts"))
+    }
+
     /// A forge with a default branch and a source branch one commit ahead of it, or none when Python is missing.
     fn forge(dir: &Path, mutate: impl FnOnce(&mut Value)) -> Option<ForgeServer> {
         let mut spec = basic_spec("owner/repo", "main", HEAD);
@@ -565,13 +678,7 @@ mod tests {
             repo["commits"][SIDE] = json!({"parents": [HEAD], "tree": "3333333333333333333333333333333333333333"});
         }
         mutate(&mut spec);
-        match ForgeServer::start(dir, &spec) {
-            Ok(f) => Some(f),
-            Err(e) => {
-                eprintln!("python3 is not available ({e}); skipping");
-                None
-            }
-        }
+        start(dir, &spec)
     }
 
     fn get(f: &ForgeServer, path: &str) -> GhOutput {
@@ -881,5 +988,260 @@ mod tests {
             .output()
             .expect("runs");
         assert!(credential.status.success() && credential.stdout.is_empty());
+    }
+
+    #[test]
+    fn a_patch_replaces_the_script_and_adds_repositories_the_forge_then_serves() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let first =
+            json!([{"match": "GET /repos/owner/repo/pulls/7", "responses": [{"status": 200, "body": {"n": 1}}]}]);
+        let Some(f) = start(dir.path(), &json!({"script": first})) else {
+            return;
+        };
+        assert_eq!(get(&f, "repos/owner/repo/pulls/7").json()["n"], 1);
+        assert_eq!(
+            get(&f, "repos/owner/repo").code,
+            1,
+            "a spec that began without `repos` serves no repository yet"
+        );
+        f.patch(
+            &json!({"script": [{"match": "GET /repos/owner/repo/pulls/7", "responses": [
+            {"status": 200, "body": {"n": 2}}, {"status": 200, "body": {"n": 3}}]}]}),
+        )
+        .expect("replace the script");
+        let seen: Vec<Value> = (0..3)
+            .map(|_| get(&f, "repos/owner/repo/pulls/7").json()["n"].clone())
+            .collect();
+        assert_eq!(
+            seen,
+            vec![json!(2), json!(3), json!(3)],
+            "the new script answers from its first answer, the last one repeating"
+        );
+        f.patch(&json!({"script": [{"match": "GET /repos/owner/repo/pulls/7", "responses": [{"status": 200, "body": {"n": 4}}]}]}))
+            .expect("replace again");
+        assert_eq!(get(&f, "repos/owner/repo/pulls/7").json()["n"], 4);
+        f.patch(&json!({"repos": {"owner/repo": {"default_branch": "trunk"}}, "script": null}))
+            .expect("add a repository and drop the script");
+        let repo = get(&f, "repos/owner/repo");
+        assert_eq!((repo.code, repo.json()["default_branch"].clone()), (0, json!("trunk")));
+        assert_eq!(
+            get(&f, "repos/owner/repo/pulls/7").code,
+            1,
+            "with the script gone the model answers, and it has no such pull request"
+        );
+    }
+
+    #[test]
+    fn a_script_pattern_without_a_query_matches_any_query_and_one_with_a_query_matches_only_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let script = json!([
+            {"match": "GET /repos/owner/repo/pulls?state=all*", "responses": [{"status": 200, "body": [{"number": 9}]}]},
+            {"match": "GET /repos/owner/repo/branches", "responses": [{"status": 200, "body": [{"name": "scripted"}]}]}]);
+        let Some(f) = forge(dir.path(), |spec| spec["script"] = script) else {
+            return;
+        };
+        let all = get(&f, "repos/owner/repo/pulls?state=all&head=owner:x&per_page=100&page=1");
+        assert_eq!(
+            all.json()[0]["number"],
+            9,
+            "the pattern's query is a prefix of this one"
+        );
+        let open = get(&f, "repos/owner/repo/pulls?state=open");
+        assert_eq!(
+            open.json(),
+            json!([]),
+            "another query string is not the scripted one, so the model answers"
+        );
+        let listed = get(&f, "repos/owner/repo/branches?per_page=100&page=1");
+        assert_eq!(
+            listed.json()[0]["name"],
+            "scripted",
+            "no `?` in the pattern: any query matches"
+        );
+        assert_eq!(get(&f, "repos/owner/repo/branches").json()[0]["name"], "scripted");
+        let flags: Vec<bool> = f.requests().iter().map(|r| r.scripted).collect();
+        assert_eq!(flags, vec![true, false, true, true]);
+    }
+
+    /// Runs git with the developer's configuration out of the way, plus `env`, and fails the test when it fails.
+    fn git(at: &Path, args: &[&str], env: &[(String, String)]) -> String {
+        let empty = at.join(".gitconfig-test");
+        std::fs::write(&empty, "").expect("empty git configuration");
+        let out = Command::new("git")
+            .current_dir(at)
+            .env("GIT_CONFIG_GLOBAL", &empty)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn a_branch_pushed_to_the_bare_repository_can_be_opened_as_a_pull_request_and_merged() {
+        use crate::fixture_repo::{FixtureRepo, RepoSpec};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = FixtureRepo::create(
+            dir.path(),
+            &RepoSpec {
+                name: "demo".into(),
+                branch: "main".into(),
+                files: Default::default(),
+                commits: vec![],
+            },
+        )
+        .expect("a repository with a bare origin");
+        let bare = repo.origin().to_path_buf();
+        let base = repo.head().to_string();
+        let spec = json!({"repos": {"owner/repo": {"default_branch": "main", "bare": bare.to_string_lossy(),
+            "branches": {"main": {"protected": true}}, "pulls": []}}});
+        let Some(f) = start(&dir.path().join("forge"), &spec) else {
+            return;
+        };
+        let checkout = repo.path();
+        let main = get(&f, "repos/owner/repo/branches/main").json();
+        assert_eq!(
+            main["commit"]["sha"],
+            base.as_str(),
+            "the default branch head comes from the bare repository"
+        );
+        let create = || {
+            f.api(
+                &[
+                    "--hostname",
+                    "github.com",
+                    "--method",
+                    "POST",
+                    "--input",
+                    "-",
+                    "repos/owner/repo/pulls",
+                ],
+                Some(&json!({"title": "Change", "head": "codex/kordlet/run-1", "base": "main"}).to_string()),
+            )
+        };
+        assert_eq!(create().code, 1, "a branch nobody pushed cannot be opened");
+        git(checkout, &["checkout", "-q", "-b", "codex/kordlet/run-1"], &[]);
+        std::fs::write(checkout.join("change.txt"), "change\n").expect("file");
+        git(checkout, &["add", "-A"], &[]);
+        git(checkout, &["commit", "-q", "-m", "Change"], &[]);
+        let head = git(checkout, &["rev-parse", "HEAD"], &[]);
+        // The code under test pushes to the fixed host; the redirect sends that to the bare repository.
+        git(
+            checkout,
+            &[
+                "push",
+                "-q",
+                "https://github.com/owner/repo.git",
+                "HEAD:refs/heads/codex/kordlet/run-1",
+            ],
+            &git_redirect_env(&[("owner/repo", bare.as_path())]),
+        );
+        assert_eq!(
+            git(&bare, &["rev-parse", "codex/kordlet/run-1"], &[]),
+            head,
+            "the push reached the bare repository"
+        );
+        let created = create();
+        assert_eq!(created.code, 0, "the pushed branch exists on the forge now");
+        assert_eq!(created.json()["head"]["sha"], head.as_str());
+        let ahead = get(&f, "repos/owner/repo/compare/main...codex%2Fkordlet%2Frun-1").json();
+        assert_eq!(
+            (ahead["status"].clone(), ahead["ahead_by"].clone()),
+            (json!("ahead"), json!(1)),
+            "the commit graph comes from the bare repository too"
+        );
+        let merged = f.api(
+            &[
+                "--hostname",
+                "github.com",
+                "--method",
+                "PUT",
+                "--input",
+                "-",
+                "repos/owner/repo/pulls/1/merge",
+            ],
+            Some(&json!({"sha": head, "merge_method": "merge"}).to_string()),
+        );
+        let merge_commit = merged.json()["sha"].as_str().expect("merge sha").to_string();
+        assert_eq!(
+            get(&f, "repos/owner/repo/branches/main").json()["commit"]["sha"],
+            merge_commit.as_str(),
+            "a merge the forge made stays when nothing was pushed since"
+        );
+        let mut files = std::collections::BTreeMap::new();
+        files.insert("other.txt".to_string(), "x".to_string());
+        let mut repo = repo;
+        let moved = repo
+            .advance_destination(None, &files, "Move")
+            .expect("another contributor pushes");
+        assert_eq!(
+            get(&f, "repos/owner/repo/branches/main").json()["commit"]["sha"],
+            moved.as_str(),
+            "a later push to the branch is the forge's head again"
+        );
+    }
+
+    #[test]
+    fn the_gh_directory_goes_first_on_a_path_and_the_command_needs_no_executable_bit() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let Some(f) = forge(dir.path(), |_| {}) else { return };
+        let other = std::env::join_paths(["alpha", "beta"]).expect("a path");
+        let joined = f.path_with_gh_first(Some(&other));
+        let parts: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(parts[0], f.bin_dir());
+        assert_eq!(parts[1..], [PathBuf::from("alpha"), PathBuf::from("beta")]);
+        assert_eq!(f.gh().parent(), Some(f.bin_dir()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(f.gh(), std::fs::Permissions::from_mode(0o644)).expect("drop the executable bit");
+        }
+        let repo = get(&f, "repos/owner/repo");
+        assert_eq!(
+            (repo.code, repo.json()["default_branch"].clone()),
+            (0, json!("main")),
+            "the shim runs through the interpreter, as it must on Windows"
+        );
+    }
+
+    #[test]
+    fn the_git_redirect_has_one_rewrite_per_repository() {
+        let env = git_redirect_env(&[
+            ("owner/one", Path::new("/bare/one")),
+            ("owner/two", Path::new("/bare/two")),
+        ]);
+        let value = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        assert_eq!(value("GIT_CONFIG_COUNT"), Some("2"));
+        assert_eq!(value("GIT_CONFIG_KEY_1"), Some("url./bare/two.insteadOf"));
+        assert_eq!(value("GIT_CONFIG_VALUE_0"), Some("https://github.com/owner/one.git"));
+        assert_eq!(
+            git_redirect_env(&[]),
+            vec![("GIT_CONFIG_COUNT".to_string(), "0".to_string())]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_launcher_sits_beside_the_gh_script() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let Some(f) = forge(dir.path(), |_| {}) else { return };
+        let launcher = std::fs::read_to_string(f.bin_dir().join("gh.cmd")).expect("a launcher");
+        assert!(launcher.contains("%~dp0gh"), "{launcher}");
     }
 }

@@ -1,0 +1,70 @@
+name = "a-destination-branch-name-that-is-not-a-git-ref-is-refused-before-any-card-is-stored"
+area = "publication"
+description = """
+A destination branch the owner types is a Git ref name and nothing else: a name that starts with a dash, climbs out
+of the repository, ends in `.lock`, repeats a slash, contains `@{`, a space, a backslash or a line break is refused,
+and no card is stored for it. A hierarchical name such as `releases/v2.0` is accepted and kept as written."""
+guarantees = [3, 4]
+covers = [
+  "tests/test_github_api.py::test_branch_names_are_git_refs_not_commands_or_paths",
+]
+
+[fixture.projects.demo]
+authorization = "Isolated branch-name fixture only"
+allowed_harnesses = ["codex"]
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "demo"
+files = { "check.py" = "print('ok')\n" }
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", title = "Hostile destination 0", description = "Never stored", target_branch = "--force", autopilot = false, start_immediately = false }
+status = 400
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", title = "Hostile destination 1", description = "Never stored", target_branch = "../main", autopilot = false, start_immediately = false }
+status = 400
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", title = "Hostile destination 2", description = "Never stored", target_branch = "main.lock", autopilot = false, start_immediately = false }
+status = 400
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", title = "Hostile destination 3", description = "Never stored", target_branch = "a//b", autopilot = false, start_immediately = false }
+status = 400
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", title = "Hostile destination 4", description = "Never stored", target_branch = "a@{b", autopilot = false, start_immediately = false }
+status = 400
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", title = "Hostile destination 5", description = "Never stored", target_branch = "a b", autopilot = false, start_immediately = false }
+status = 400
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", title = "Hostile destination 6", description = "Never stored", target_branch = "a\\b", autopilot = false, start_immediately = false }
+status = 400
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", title = "Hostile destination 7", description = "Never stored", target_branch = "a\ncommand", autopilot = false, start_immediately = false }
+status = 400
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", title = "Valid destination", description = "Stored once", target_branch = "releases/v2.0", autopilot = false, start_immediately = false }
+save = { card = "/id" }
+expect = [{ pointer = "/target_branch", equals = "releases/v2.0" }]
+
+[[step]]
+path = "/api/v1/board?project=demo&history=1"
+method = "GET"
+expect = [{ pointer = "/cards", len = 1 }, { pointer = "/cards/0/id", equals = "${card}" }]
