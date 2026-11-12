@@ -1,0 +1,87 @@
+name = "uncertain-implementation-waits-without-a-worker-restart"
+area = "core"
+description = """
+When an implementation lease expires and the worker has not restarted, the agent may still be running: the step's
+outcome stays unreconciled and the step is not retried, however much time passes."""
+guarantees = [2, 5]
+covers = ["tests/test_restart_reconciliation.py::test_without_a_restart_the_uncertain_outcome_still_waits"]
+
+[fixture.projects.demo]
+authorization = "fixture"
+allowed_harnesses = ["codex"]
+test_commands = [["true"]]
+recovery = { enabled = true }
+
+[[fixture.workers]]
+id = "alpha"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export", idempotency_key = "restart" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "CSV", "tasks": [{"id": "code", "title": "CSV", "prompt": "Implement CSV", "harness": "codex", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { impl = "/job/id" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+kill_worker = "alpha"
+
+[[step]]
+advance_clock = "91s"
+
+[[step]]
+tick = true
+
+[[step]]
+id = "fenced"
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [
+  { pointer = "/jobs/[stage=implement]/0/status", equals = "blocked" },
+  { pointer = "/jobs/[stage=implement]/0/outcome_reconciled", exists = false },
+]
+
+# The same waits that let a reconciled step run again (see worker-restart-after-expiry-reconciles-on-registration).
+[[step]]
+advance_clock = "30m"
+keep_fresh = ["alpha"]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = {}
+
+[[step]]
+tick = true
+
+[[step]]
+advance_clock = "10m"
+keep_fresh = ["alpha"]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = {}
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]

@@ -1,0 +1,76 @@
+name = "lease-expiry-moves-work-and-fences-the-old-token"
+area = "core"
+description = """
+A read-only step whose lease expires moves to another worker as attempt 2 with a fresh token and another harness;
+the first worker's late completion with its old token is refused and changes nothing."""
+guarantees = [1]
+covers = ["tests/test_failover.py::test_read_only_expiry_moves_to_another_worker_and_fences_old_lease"]
+
+[fixture.projects.demo]
+authorization = "Local recovery fixture only"
+allowed_harnesses = ["codex", "claude"]
+max_attempts = 2
+max_parallel = 2
+
+[[fixture.workers]]
+id = "worker-a"
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "worker-b"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement feature", idempotency_key = "request" }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/claim"
+body = {}
+save = { old_job = "/job/id", old_token = "/job/lease_token", old_harness = "/job/harness" }
+expect = [{ pointer = "/job/stage", equals = "plan" }, { pointer = "/job/attempt", equals = 1 }]
+
+[[step]]
+kill_worker = "worker-a"
+
+[[step]]
+advance_clock = "91s"
+keep_fresh = ["worker-b"]
+
+# Worker b keeps polling while worker a is gone, so it is fresh when the controller recovers the step.
+[[step]]
+as = "worker:worker-b"
+path = "/api/v1/workers/worker-b/heartbeat"
+body = {}
+
+[[step]]
+tick = true
+
+[[step]]
+as = "worker:worker-b"
+path = "/api/v1/workers/worker-b/claim"
+body = {}
+expect = [
+  { pointer = "/job/id", equals = "${old_job}" },
+  { pointer = "/job/attempt", equals = 2 },
+  { pointer = "/job/lease_token", not_equals = "${old_token}" },
+  { pointer = "/job/harness", not_equals = "${old_harness}" },
+]
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/complete"
+body = { job_id = "${old_job}", lease_token = "${old_token}", result = { ok = false, summary = "Late old outcome" } }
+status = 403
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "planning"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=plan]/0/status"
+equals = "running"

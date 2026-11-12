@@ -1,6 +1,5 @@
-//! Stand-in for the Codex CLI that replays recorded wire transcripts. Not built yet.
+//! Stand-in for the Codex CLI that replays recorded wire transcripts (see `kordlet_testkit::fake_cli::codex`).
 
 fn main() {
-    eprintln!("fake-codex: not built yet");
-    std::process::exit(1);
+    std::process::exit(kordlet_testkit::fake_cli::codex::main());
 }

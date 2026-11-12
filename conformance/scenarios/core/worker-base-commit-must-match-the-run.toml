@@ -1,0 +1,71 @@
+name = "worker-base-commit-must-match-the-run"
+area = "core"
+description = """
+An implementation that reports a different base commit than the run's is invalid evidence, and so is revision
+evidence that is not a full hexadecimal commit id; neither step succeeds."""
+guarantees = [3]
+covers = ["swarmhub/controller.py::Controller._validate_git"]
+
+[fixture.projects.demo]
+authorization = "Local fixture only"
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+max_repairs = 0
+
+[[fixture.workers]]
+id = "worker-a"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement feature", idempotency_key = "request", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Change", tasks = [{ id = "code", title = "Code", prompt = "Implement", harness = "codex", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Implemented elsewhere", data = { git = { base_commit = "cccccccccccccccccccccccccccccccccccccccc", head = "cccccccccccccccccccccccccccccccccccccccc" } } } }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Second feature", idempotency_key = "second" }
+save = { second = "/id" }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/claim"
+body = {}
+save = { job2 = "/job/id", token2 = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/complete"
+body = { job_id = "${job2}", lease_token = "${token2}", result = { ok = true, summary = '{"summary": "x", "tasks": [{"id": "code", "title": "Code", "prompt": "Implement", "harness": "codex", "depends_on": []}]}', data = { git = { base_commit = "main", head = "HEAD" } } } }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/status"
+equals = "failed"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/result/summary"
+contains = "different base commit"
+
+[[expect]]
+get = "/api/v1/runs/${second}"
+pointer = "/jobs/[stage=plan]/0/result/summary"
+contains = "Invalid Git revision evidence"
+
+[[expect]]
+get = "/api/v1/runs/${second}"
+pointer = "/jobs/[stage=implement]"
+len = 0

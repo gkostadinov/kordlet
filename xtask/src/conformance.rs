@@ -1,13 +1,298 @@
 //! `cargo xtask conformance --sut <s> --area <a>`: runs conformance scenarios against a system under test.
 //!
-//! A stub: the conformance runner fills this file. `cargo xtask ci` calls `run(&["--in-scope"])`, which runs the
-//! scenarios and simulator seeds that exist for the systems under test that are built.
+//! This crate links no workspace crate, so the runner lives in `kordlet-testkit` and is reached as its integration
+//! test `p0_05_conformance`, with the selection passed in the environment:
+//!
+//! ```text
+//! cargo xtask conformance --sut python --area core [--filter <text>] [--jobs <n>] [--keep]
+//! cargo xtask conformance --in-scope        # what `cargo xtask ci` runs
+//! cargo xtask conformance --pure <policy>   # the differential property tests of one policy
+//! ```
+//!
+//! `--in-scope` runs every area that has scenarios against every system under test that is built: today the Python
+//! oracle. `--pure <policy>` runs the tests named `differential_<policy>` in the workspace (the domain packages add
+//! them).
 
-use std::process::ExitCode;
+use std::path::Path;
+use std::process::{Command, ExitCode};
 
-/// Runs the scenarios; the stub reports that it is not built yet and succeeds.
+use crate::{cargo, repo_root, run_inherit};
+
+/// The systems under test and whether each is built.
+const SUTS: &[(&str, bool)] = &[
+    ("python", true),
+    ("rust-controller", false),
+    ("rust-worker", false),
+    ("rust", false),
+];
+
+/// The areas of build plan section 3.8.
+pub const AREAS: &[&str] = &[
+    "core",
+    "leases",
+    "pipeline",
+    "recovery",
+    "scheduler",
+    "board",
+    "publication",
+    "ci",
+    "destination",
+    "environments",
+    "brainstorm",
+    "answers",
+    "projects",
+    "management",
+    "auth",
+    "http",
+    "brain",
+    "live",
+    "hub_intake",
+    "history",
+    "portability",
+    "worker",
+    "worktrees",
+    "deps",
+    "runtime",
+    "adapters",
+    "evidence",
+    "private_history",
+    "release",
+    "services",
+    "hub_bridge",
+];
+
+const POLICIES: &[&str] = &["recovery", "publication", "eligibility", "destination"];
+
+/// What to run.
+#[derive(Debug, PartialEq)]
+pub enum Selection {
+    Scenarios {
+        sut: String,
+        area: String,
+        filter: Option<String>,
+        jobs: Option<u32>,
+        keep: bool,
+    },
+    InScope,
+    Pure(String),
+}
+
+/// Parses the arguments.
+pub fn parse_args(args: &[String]) -> Result<Selection, String> {
+    let mut sut = None;
+    let mut area = None;
+    let mut filter = None;
+    let mut jobs = None;
+    let mut keep = false;
+    let mut in_scope = false;
+    let mut pure = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value"));
+        match arg.as_str() {
+            "--sut" => sut = Some(value("--sut")?),
+            "--area" => area = Some(value("--area")?),
+            "--filter" => filter = Some(value("--filter")?),
+            "--jobs" => {
+                jobs = Some(
+                    value("--jobs")?
+                        .parse::<u32>()
+                        .map_err(|_| "--jobs needs a number".to_string())?,
+                )
+            }
+            "--keep" => keep = true,
+            "--in-scope" => in_scope = true,
+            "--pure" => pure = Some(value("--pure")?),
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+    }
+    if in_scope {
+        return Ok(Selection::InScope);
+    }
+    if let Some(policy) = pure {
+        if !POLICIES.contains(&policy.as_str()) {
+            return Err(format!("unknown policy `{policy}`; one of {}", POLICIES.join(", ")));
+        }
+        return Ok(Selection::Pure(policy));
+    }
+    let sut = sut.ok_or("--sut is required (python, rust-controller, rust-worker or rust)")?;
+    match SUTS.iter().find(|(name, _)| *name == sut) {
+        None => return Err(format!("unknown system under test `{sut}`")),
+        Some((_, false)) => return Err(format!("system under test `{sut}` is not built yet")),
+        Some(_) => {}
+    }
+    let area = area.unwrap_or_else(|| "all".to_string());
+    if area != "all" && !AREAS.contains(&area.as_str()) {
+        return Err(format!("unknown area `{area}`"));
+    }
+    Ok(Selection::Scenarios {
+        sut,
+        area,
+        filter,
+        jobs,
+        keep,
+    })
+}
+
+/// Runs the selection.
 pub fn run(args: &[String]) -> ExitCode {
-    let _ = args;
-    println!("conformance: not built yet");
-    ExitCode::SUCCESS
+    let selection = match parse_args(args) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("conformance: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let root = match repo_root() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("conformance: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = match selection {
+        Selection::InScope => in_scope(&root),
+        Selection::Pure(policy) => pure(&root, &policy),
+        Selection::Scenarios {
+            sut,
+            area,
+            filter,
+            jobs,
+            keep,
+        } => scenarios(&root, &sut, &area, filter.as_deref(), jobs, keep),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("conformance: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The areas that have scenarios.
+fn areas_with_scenarios(root: &Path) -> Vec<String> {
+    AREAS
+        .iter()
+        .filter(|a| {
+            std::fs::read_dir(root.join("conformance").join("scenarios").join(a))
+                .map(|mut d| d.any(|e| e.is_ok_and(|e| e.path().extension().is_some_and(|x| x == "toml"))))
+                .unwrap_or(false)
+        })
+        .map(|a| a.to_string())
+        .collect()
+}
+
+fn in_scope(root: &Path) -> Result<(), String> {
+    let areas = areas_with_scenarios(root);
+    if areas.is_empty() {
+        println!("conformance: no scenarios yet");
+        return Ok(());
+    }
+    for (sut, built) in SUTS {
+        if !built {
+            continue;
+        }
+        for area in &areas {
+            scenarios(root, sut, area, None, None, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn scenarios(
+    root: &Path,
+    sut: &str,
+    area: &str,
+    filter: Option<&str>,
+    jobs: Option<u32>,
+    keep: bool,
+) -> Result<(), String> {
+    println!("conformance: --sut {sut} --area {area}");
+    let mut cmd = Command::new(cargo());
+    cmd.args([
+        "test",
+        "--locked",
+        "-p",
+        "kordlet-testkit",
+        "--test",
+        "p0_05_conformance",
+        "--",
+        "conformance",
+        "--exact",
+        "--nocapture",
+    ])
+    .current_dir(root)
+    .env("KORDLET_CONFORMANCE_SUT", sut)
+    .env("KORDLET_CONFORMANCE_AREA", area)
+    .env("KORDLET_REPO_ROOT", root);
+    if let Some(f) = filter {
+        cmd.env("KORDLET_CONFORMANCE_FILTER", f);
+    }
+    if let Some(j) = jobs {
+        cmd.env("KORDLET_CONFORMANCE_JOBS", j.to_string());
+    }
+    if keep {
+        cmd.env("KORDLET_CONFORMANCE_KEEP", "1");
+    }
+    run_inherit(&mut cmd)
+}
+
+fn pure(root: &Path, policy: &str) -> Result<(), String> {
+    run_inherit(
+        Command::new(cargo())
+            .args([
+                "test",
+                "--locked",
+                "--workspace",
+                "--",
+                &format!("differential_{policy}"),
+            ])
+            .current_dir(root)
+            .env("KORDLET_REPO_ROOT", root),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn arguments_select_scenarios_scope_or_policy() {
+        assert_eq!(
+            parse_args(&args(&["--sut", "python", "--area", "core", "--keep"])),
+            Ok(Selection::Scenarios {
+                sut: "python".into(),
+                area: "core".into(),
+                filter: None,
+                jobs: None,
+                keep: true
+            })
+        );
+        assert_eq!(parse_args(&args(&["--in-scope"])), Ok(Selection::InScope));
+        assert_eq!(
+            parse_args(&args(&["--pure", "recovery"])),
+            Ok(Selection::Pure("recovery".into()))
+        );
+        assert!(parse_args(&args(&["--pure", "other"])).is_err());
+        assert!(
+            parse_args(&args(&["--sut", "rust", "--area", "core"]))
+                .unwrap_err()
+                .contains("not built yet")
+        );
+        assert!(parse_args(&args(&["--sut", "python", "--area", "nowhere"])).is_err());
+        assert!(parse_args(&args(&["--area", "core"])).is_err());
+    }
+
+    #[test]
+    fn only_areas_with_scenario_files_are_in_scope() {
+        let dir = crate::TempDir::new("conformance-scope");
+        dir.write("conformance/scenarios/core/a.toml", "");
+        dir.write("conformance/scenarios/leases/README.md", "");
+        assert_eq!(areas_with_scenarios(dir.path()), vec!["core".to_string()]);
+    }
 }

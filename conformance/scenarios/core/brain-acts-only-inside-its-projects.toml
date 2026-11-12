@@ -1,0 +1,66 @@
+name = "brain-acts-only-inside-its-projects"
+area = "core"
+description = """
+A brain credential must name a project inside its scope for every card or run it creates, never gains publication
+rights it was not granted, and reads only its own projects in the snapshot."""
+guarantees = [8]
+covers = [
+  "tests/test_brain_scope.py::test_card_requires_explicit_project_in_credential_scope",
+  "tests/test_brain_scope.py::test_board_and_snapshot_do_not_reveal_out_of_scope_projects",
+]
+
+[fixture.projects.allowed]
+authorization = "Isolated scope fixture"
+
+[fixture.projects.private]
+authorization = "Isolated scope fixture"
+
+[[fixture.brains]]
+name = "brain"
+projects = ["allowed"]
+scopes = ["runs:create", "runs:read"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "private", idea = "Owner work", idempotency_key = "owner" }
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/cards"
+body = { description = "Implicit project" }
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/cards"
+body = { project = "private", description = "Explicit private" }
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs"
+body = { project = "private", idea = "Out of scope", idempotency_key = "brain-private" }
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/cards"
+body = { project = "allowed", description = "Scoped task", autopilot = false, start_immediately = false, _terminal_permissions = { merge = true, deploy = true } }
+expect = [
+  { pointer = "/project", equals = "allowed" },
+  { pointer = "/terminal_permissions", equals = { merge = false, deploy = false } },
+  { pointer = "/created_by", equals = "brain:brain" },
+]
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/snapshot"
+expect = [
+  { pointer = "/runs", len = 0 },
+  { pointer = "/projects/*/id", equals = ["allowed"] },
+]
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/events?after=0"
+status = 403

@@ -1,0 +1,45 @@
+name = "pause-holds-dispatch-until-resumed"
+area = "core"
+description = """
+While the owner has paused the controller no worker receives work, and a worker cannot resume it; after the owner
+resumes, the queued step is leased."""
+guarantees = [8]
+covers = ["tests/test_controller.py::test_cancel_pause_and_idempotent_completion"]
+
+[fixture.projects.demo]
+authorization = "Implement the local test fixture"
+allowed_harnesses = ["codex", "claude"]
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export", idempotency_key = "one" }
+
+[[step]]
+path = "/api/v1/control"
+body = { paused = true }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/control"
+body = { paused = false }
+status = 403
+
+[[step]]
+path = "/api/v1/control"
+body = { paused = false }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]

@@ -1,0 +1,53 @@
+name = "no-change-test-pins-the-review-commit"
+area = "core"
+description = """
+Even when the implementation changed nothing, the review is dispatched with the exact commit the tests ran on as
+its expected commit."""
+guarantees = [3]
+covers = ["tests/test_failover.py::test_no_change_test_snapshot_still_pins_the_exact_review_commit"]
+
+[fixture.projects.demo]
+authorization = "Local recovery fixture only"
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 2
+
+[[fixture.workers]]
+id = "worker-a"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement feature", idempotency_key = "request", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "No source change needed", tasks = [{ id = "inspect", title = "Inspect", prompt = "Check approved behavior", harness = "codex", depends_on = [] }] } }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Behavior already present", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Tests pass", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["python3", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "review" },
+  { pointer = "/job/workspace/expected_commit", equals = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+]

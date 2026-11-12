@@ -1,6 +1,5 @@
-//! Stand-in for the Claude Code CLI that replays recorded wire transcripts. Not built yet.
+//! Stand-in for the Claude Code CLI that replays recorded wire transcripts (see `kordlet_testkit::fake_cli::claude`).
 
 fn main() {
-    eprintln!("fake-claude: not built yet");
-    std::process::exit(1);
+    std::process::exit(kordlet_testkit::fake_cli::claude::main());
 }

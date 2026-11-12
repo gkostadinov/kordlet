@@ -1,0 +1,40 @@
+name = "external-plan-pins-the-worker-base"
+area = "core"
+description = """
+A plan submitted by an external brain skips the internal planner, and the implementation is dispatched on exactly
+the base commit the submission named."""
+guarantees = [3]
+covers = ["tests/test_failover.py::test_external_plan_skips_internal_planner_and_pins_worker_base"]
+
+[fixture.projects.demo]
+authorization = "Local recovery fixture only"
+allowed_harnesses = ["codex", "claude"]
+max_attempts = 2
+max_parallel = 2
+
+[[fixture.workers]]
+id = "worker-a"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement feature", idempotency_key = "request", brain_harness = "codex", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "External brain's plan", tasks = [{ id = "feature", title = "Implement", prompt = "Approved feature", harness = "claude", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [
+  { pointer = "/jobs/[stage=plan]/0/status", equals = "succeeded" },
+  { pointer = "/jobs/[stage=plan]/0/external", equals = true },
+  { pointer = "/brain_mode", equals = "external" },
+]
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "implement" },
+  { pointer = "/job/workspace/base_commit", equals = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+]

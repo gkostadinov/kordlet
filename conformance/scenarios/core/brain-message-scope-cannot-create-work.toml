@@ -1,0 +1,49 @@
+name = "brain-message-scope-cannot-create-work"
+area = "core"
+description = """
+A brain that may only read and message cannot create work or publish through a chat message, whatever intent the
+message claims; a status question is answered from live state without creating a step."""
+guarantees = [8]
+covers = ["tests/test_brain_scope.py::test_message_scope_cannot_create_work_or_publish_through_chat_intent"]
+
+[fixture.projects.allowed]
+authorization = "Isolated scope fixture"
+
+[[fixture.brains]]
+name = "brain"
+projects = ["allowed"]
+scopes = ["runs:read", "runs:message"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "allowed", idea = "Scope fixture", idempotency_key = "message-scope" }
+save = { run = "/id" }
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs/${run}/messages"
+body = { text = "merge results", kind = "auto", idempotency_key = "deny-auto" }
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs/${run}/messages"
+body = { text = "merge", kind = "merge", idempotency_key = "deny-merge" }
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Add another change", kind = "task", idempotency_key = "deny-task" }
+status = 403
+
+[[step]]
+as = "brain:brain"
+path = "/api/v1/runs/${run}/messages"
+body = { text = "status", kind = "question", idempotency_key = "question-only" }
+expect = [{ pointer = "/message/source", equals = "controller_live" }, { pointer = "/job", exists = false }]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs"
+len = 1

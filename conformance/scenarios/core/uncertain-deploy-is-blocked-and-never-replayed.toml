@@ -1,0 +1,120 @@
+name = "uncertain-deploy-is-blocked-and-never-replayed"
+area = "core"
+description = """
+When the worker running a deploy disappears, the deploy's outcome is unknown: the run blocks and no other worker
+is ever given the deploy again."""
+guarantees = [2]
+covers = ["tests/test_failover.py::test_uncertain_deployment_is_blocked_and_never_replayed"]
+
+[fixture.projects.demo]
+authorization = "Implement and deploy the local test fixture"
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+deploy_commands = [["python3", "deploy.py"]]
+health_url = "http://127.0.0.1:9999/health"
+auto_deploy = true
+max_attempts = 2
+
+[[fixture.workers]]
+id = "worker-a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "worker-b"
+harnesses = ["codex"]
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Implement feature", idempotency_key = "request", brain_harness = "codex", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "One change", tasks = [{ id = "code", title = "Code", prompt = "Implement", harness = "codex", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Implemented", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Tests pass", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["python3", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }]
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"approved":true,"summary":"Looks complete"}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+as = "worker:worker-a"
+path = "/api/v1/workers/worker-a/claim"
+body = {}
+save = { deploy = "/job/id" }
+expect = [{ pointer = "/job/stage", equals = "deploy" }]
+
+[[step]]
+kill_worker = "worker-a"
+
+[[step]]
+advance_clock = "91s"
+keep_fresh = ["worker-b"]
+
+[[step]]
+as = "worker:worker-b"
+path = "/api/v1/workers/worker-b/heartbeat"
+body = {}
+
+[[step]]
+tick = true
+
+[[step]]
+as = "worker:worker-b"
+path = "/api/v1/workers/worker-b/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[step]]
+advance_clock = "1h"
+keep_fresh = ["worker-b"]
+
+[[step]]
+as = "worker:worker-b"
+path = "/api/v1/workers/worker-b/claim"
+body = {}
+expect = [{ pointer = "/job", exists = false }]
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "blocked"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=deploy]/0/attempt"
+equals = 1
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=deploy]/0/status"
+equals = "blocked"

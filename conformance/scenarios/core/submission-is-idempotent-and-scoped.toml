@@ -1,0 +1,55 @@
+name = "submission-is-idempotent-and-scoped"
+area = "core"
+description = """
+Resubmitting with the same idempotency key returns the same run, the same key with other input is a conflict, a
+planner harness the project does not allow is refused, and a worker cannot register under another worker's id."""
+guarantees = [8, 15]
+covers = ["tests/test_controller.py::test_idempotency_and_scope"]
+
+[fixture.projects.demo]
+authorization = "Implement the local test fixture"
+allowed_harnesses = ["codex", "claude"]
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "beta"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export", idempotency_key = "one" }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export", idempotency_key = "one" }
+expect = [{ pointer = "/id", equals = "${run}" }]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Different task", idempotency_key = "one" }
+status = 409
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export", idempotency_key = "two", brain_harness = "unknown" }
+status = 400
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "elsewhere", idea = "Add CSV export", idempotency_key = "three" }
+status = 400
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/register"
+body = { id = "beta", machine = "beta", harnesses = ["codex"], projects = ["demo"] }
+status = 403
+
+[[expect]]
+get = "/api/v1/snapshot"
+pointer = "/runs"
+len = 1

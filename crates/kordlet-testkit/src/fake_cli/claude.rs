@@ -1,1 +1,340 @@
-//! Claude. Not built yet.
+//! The fake Claude Code CLI, and the replay engine both fake CLIs share.
+//!
+//! A fake CLI is a real executable. The conformance runner copies it into a scenario's `bin/` directory under the
+//! provider's name (`bin/claude`) and writes beside it the turns it may replay (`claude.script.json`). Each run of
+//! the copy reads its standard input, picks the first unused turn whose `when_stdin` and `when_argv` match, checks
+//! the turn's assertions on the arguments and standard input it received, writes the turn's files into its working
+//! directory, replays the recorded wire transcript on standard output, and exits with the recorded code. Every run
+//! is appended to `claude.log.jsonl`; a violated assertion is recorded there and fails the scenario.
+//!
+//! `--help` prints a help text without the flags of Claude's stream-json input mode, so v1 drives the fake in its
+//! one-process-per-turn mode (`-p --output-format stream-json`).
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::scenario::ProviderScript;
+
+/// What the runner writes beside a fake CLI copy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Script {
+    pub cli: String,
+    pub turns: Vec<ProviderScript>,
+}
+
+/// One logged run of a fake CLI.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Invocation {
+    pub argv: Vec<String>,
+    pub cwd: String,
+    /// The index of the replayed turn, or `None` when no turn matched.
+    pub turn: Option<usize>,
+    pub stdin_bytes: usize,
+    /// Assertions the run violated.
+    pub violations: Vec<String>,
+}
+
+/// The files of one installed fake CLI.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Paths {
+    pub script: PathBuf,
+    pub state: PathBuf,
+    pub log: PathBuf,
+}
+
+impl Paths {
+    /// The files that belong to an executable at `exe`, named after its file stem.
+    pub fn of(exe: &Path) -> Paths {
+        let dir = exe.parent().unwrap_or(Path::new("."));
+        let stem = exe
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "fake".to_string());
+        Paths {
+            script: dir.join(format!("{stem}.script.json")),
+            state: dir.join(format!("{stem}.state.json")),
+            log: dir.join(format!("{stem}.log.jsonl")),
+        }
+    }
+}
+
+/// Copies a fake CLI executable to `<dir>/<cli>` and writes its turns beside it. Returns the copy's path.
+pub fn install(source: &Path, dir: &Path, cli: &str, turns: &[&ProviderScript]) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let name = if cfg!(windows) {
+        format!("{cli}.exe")
+    } else {
+        cli.to_string()
+    };
+    let target = dir.join(name);
+    std::fs::copy(source, &target)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let paths = Paths::of(&target);
+    let script = Script {
+        cli: cli.to_string(),
+        turns: turns.iter().map(|t| (*t).clone()).collect(),
+    };
+    std::fs::write(&paths.script, serde_json::to_vec_pretty(&script).unwrap_or_default())?;
+    std::fs::write(&paths.state, "{}")?;
+    std::fs::write(&paths.log, "")?;
+    Ok(target)
+}
+
+/// Reads the runs a fake CLI logged.
+pub fn invocations(exe: &Path) -> Vec<Invocation> {
+    std::fs::read_to_string(Paths::of(exe).log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+/// Whether a turn matches what the CLI received.
+pub fn matches(turn: &ProviderScript, argv: &[String], stdin: &str) -> bool {
+    turn.when_stdin.iter().all(|s| stdin.contains(s.as_str()))
+        && turn
+            .when_argv
+            .iter()
+            .all(|a| argv.iter().any(|x| x.contains(a.as_str())))
+}
+
+/// The assertions of a turn that the run violates.
+pub fn violations(turn: &ProviderScript, argv: &[String], stdin: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for a in &turn.expect_argv {
+        if !argv.iter().any(|x| x == a) {
+            out.push(format!("argument `{a}` is missing"));
+        }
+    }
+    for a in &turn.forbid_argv {
+        if argv.iter().any(|x| x.contains(a.as_str())) {
+            out.push(format!("argument containing `{a}` is present"));
+        }
+    }
+    for s in &turn.expect_stdin {
+        if !stdin.contains(s.as_str()) {
+            out.push(format!("standard input lacks `{s}`"));
+        }
+    }
+    for (i, s) in turn.forbid_stdin.iter().enumerate() {
+        if stdin.contains(s.as_str()) {
+            // The value itself may be a canary: name it by position only.
+            out.push(format!("standard input contains forbidden text {}", i + 1));
+        }
+    }
+    out
+}
+
+/// Picks the first turn that matches and still has uses left, and records the use.
+pub fn pick(script: &Script, state: &Path, argv: &[String], stdin: &str) -> Option<usize> {
+    let mut used: BTreeMap<String, u32> = std::fs::read_to_string(state)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let index = script.turns.iter().enumerate().position(|(i, t)| {
+        let n = used.get(&i.to_string()).copied().unwrap_or(0);
+        (t.times == 0 || n < t.times) && matches(t, argv, stdin)
+    })?;
+    *used.entry(index.to_string()).or_default() += 1;
+    let _ = std::fs::write(state, serde_json::to_vec(&used).unwrap_or_default());
+    Some(index)
+}
+
+/// Replaces `${session_id}` and `${cwd}` in a recorded line.
+pub fn render(line: &str, session: &str, cwd: &Path) -> String {
+    line.replace("${session_id}", session)
+        .replace("${cwd}", &cwd.to_string_lossy())
+}
+
+/// A session id shaped like a provider's (a UUID), stable for a given seed.
+pub fn session_id(seed: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let h = hex::encode(Sha256::digest(seed.as_bytes()));
+    format!(
+        "{}-{}-4{}-8{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[13..16],
+        &h[17..20],
+        &h[20..32]
+    )
+}
+
+fn append_log(paths: &Paths, inv: &Invocation) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(&paths.log) {
+        let _ = writeln!(f, "{}", serde_json::to_string(inv).unwrap_or_default());
+    }
+}
+
+/// Runs one replayed turn: assertions, files, transcript, exit code. Returns the process exit code.
+pub fn replay_turn(exe: &Path, argv: &[String], stdin: &str, session: &str, out: &mut dyn Write) -> i32 {
+    let paths = Paths::of(exe);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let script: Option<Script> = std::fs::read_to_string(&paths.script)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok());
+    let Some(script) = script else {
+        eprintln!("fake CLI: no script beside {}", exe.display());
+        return 96;
+    };
+    let index = pick(&script, &paths.state, argv, stdin);
+    let mut inv = Invocation {
+        argv: argv.to_vec(),
+        cwd: cwd.to_string_lossy().into_owned(),
+        turn: index,
+        stdin_bytes: stdin.len(),
+        violations: Vec::new(),
+    };
+    let Some(index) = index else {
+        inv.violations.push("no scripted turn matches this run".to_string());
+        append_log(&paths, &inv);
+        eprintln!("fake CLI: no scripted turn matches this run");
+        return 98;
+    };
+    let turn = &script.turns[index];
+    inv.violations = violations(turn, argv, stdin);
+    append_log(&paths, &inv);
+    if !inv.violations.is_empty() {
+        eprintln!("fake CLI: the run violates its scripted assertions");
+        return 97;
+    }
+    for (name, content) in &turn.write_files {
+        if name.starts_with('/') || name.split(['/', '\\']).any(|p| p == "..") {
+            continue;
+        }
+        let target = cwd.join(name);
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(target, content);
+    }
+    for line in &turn.stderr {
+        eprintln!("{line}");
+    }
+    let last = turn.lines.len().saturating_sub(1);
+    for (i, line) in turn.lines.iter().enumerate() {
+        if i == last && turn.delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(turn.delay_ms));
+        }
+        let _ = writeln!(out, "{}", render(line, session, &cwd));
+        let _ = out.flush();
+    }
+    turn.exit_code
+}
+
+const HELP: &str = "Usage: claude [options] [command] [prompt]\n\nOptions:\n  -p, --print                 Print response and exit\n  --output-format <format>    Output format: text, json or stream-json\n  --verbose                   Verbose output\n  --resume <id>               Resume a session\n  --permission-mode <mode>    Permission mode\n  --tools <tools>             Available tools\n  --allowedTools <tools>      Allowed tools\n  --json-schema <schema>      Structured output schema\n  -h, --help                  Display help\n";
+
+/// The entry point of `fake-claude`.
+pub fn main() -> i32 {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{HELP}");
+        return 0;
+    }
+    if argv.iter().any(|a| a == "--version") {
+        println!("0.0.0 (fake)");
+        return 0;
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("claude"));
+    let mut stdin = String::new();
+    let _ = std::io::stdin().read_to_string(&mut stdin);
+    let session = argv
+        .iter()
+        .position(|a| a == "--resume")
+        .and_then(|i| argv.get(i + 1).cloned())
+        .unwrap_or_else(|| session_id(&format!("{}:{}", exe.display(), invocations(&exe).len())));
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    replay_turn(&exe, &argv, &stdin, &session, &mut out)
+}
+
+/// A recorded stream-json result line for a turn that returns `result` (and `structured`, when given).
+pub fn result_line(result: &str, structured: Option<&Value>) -> String {
+    let mut v = json!({"type": "result", "subtype": "success", "result": result, "session_id": "${session_id}",
+                       "usage": {"input_tokens": 1, "output_tokens": 1}});
+    if let Some(s) = structured {
+        v["structured_output"] = s.clone();
+    }
+    v.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turn(when: &str) -> ProviderScript {
+        ProviderScript {
+            cli: "claude".into(),
+            stage: None,
+            when_stdin: vec![when.into()],
+            when_argv: vec![],
+            expect_argv: vec!["-p".into()],
+            forbid_argv: vec!["--dangerously".into()],
+            expect_stdin: vec![],
+            forbid_stdin: vec!["CANARY-SECRET".into()],
+            lines: vec![
+                r#"{"type":"system","session_id":"${session_id}"}"#.into(),
+                result_line("done", None),
+            ],
+            write_files: BTreeMap::from([("out.txt".to_string(), "x".to_string())]),
+            stderr: vec![],
+            exit_code: 0,
+            times: 1,
+            delay_ms: 0,
+        }
+    }
+
+    #[test]
+    fn turns_are_picked_in_order_and_used_up() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = dir.path().join("s.json");
+        let script = Script {
+            cli: "claude".into(),
+            turns: vec![turn("Plan"), turn("Plan")],
+        };
+        let argv = vec!["-p".to_string()];
+        assert_eq!(pick(&script, &state, &argv, "Plan this"), Some(0));
+        assert_eq!(pick(&script, &state, &argv, "Plan this"), Some(1));
+        assert_eq!(pick(&script, &state, &argv, "Plan this"), None);
+        assert_eq!(pick(&script, &state, &argv, "Review"), None);
+    }
+
+    #[test]
+    fn assertions_name_violations_without_echoing_canaries() {
+        let t = turn("x");
+        let v = violations(&t, &["--dangerously-skip".to_string()], "has CANARY-SECRET inside");
+        assert_eq!(v.len(), 3, "{v:?}");
+        assert!(v.iter().all(|m| !m.contains("CANARY-SECRET")));
+    }
+
+    #[test]
+    fn a_turn_replays_its_transcript_and_files() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let exe = dir.path().join("claude");
+        std::fs::write(&exe, b"").expect("exe");
+        let mut t = turn("Implement");
+        t.write_files.clear();
+        install(&exe, &dir.path().join("bin"), "claude", &[&t]).expect("install");
+        let copy = dir
+            .path()
+            .join("bin")
+            .join(if cfg!(windows) { "claude.exe" } else { "claude" });
+        let mut out = Vec::new();
+        let code = replay_turn(&copy, &["-p".to_string()], "Implement it", "sess-1", &mut out);
+        assert_eq!(code, 0);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("\"session_id\":\"sess-1\""), "{text}");
+        let log = invocations(&copy);
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].turn, Some(0));
+        assert_eq!(session_id("a").len(), 36);
+    }
+}

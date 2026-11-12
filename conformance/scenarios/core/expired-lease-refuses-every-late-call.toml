@@ -1,0 +1,61 @@
+name = "expired-lease-refuses-every-late-call"
+area = "core"
+description = """
+Once a lease has expired, the old holder can no longer heartbeat, complete, report events or upload artifacts
+with it, whether or not the controller has already fenced the step."""
+guarantees = [1]
+covers = ["tests/test_controller.py::test_expired_lease_is_fenced_before_recovery_tick"]
+
+[fixture.projects.demo]
+authorization = "Implement the local test fixture"
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export", idempotency_key = "one" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+kill_worker = "alpha"
+
+[[step]]
+advance_clock = "91s"
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/heartbeat"
+body = { job_id = "${job}", lease_token = "${token}" }
+status = 409
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Too late" } }
+status = 409
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/events"
+body = { job_id = "${job}", lease_token = "${token}", kind = "progress" }
+status = 409
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "late.txt", data = "dG9vIGxhdGU=" }
+status = 409
+
+[[expect]]
+get = "/api/v1/events?after=0"
+pointer = "/events/*/kind"
+not_contains = "artifact.created"

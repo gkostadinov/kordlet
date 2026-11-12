@@ -1,0 +1,97 @@
+name = "bundle-from-another-run-is-refused"
+area = "core"
+description = """
+A source checkpoint is accepted only from its own run and with its recorded digest: a step that cites a bundle
+uploaded under another run, or a digest that differs, is invalid evidence. Changed source without any bundle is
+refused as well. Artifacts can be uploaded only on a live lease of the uploading worker."""
+guarantees = [3]
+covers = [
+  "tests/test_controller.py::test_artifact_integrity_and_scope",
+  "tests/test_worker.py::test_bundle_digest_and_run_scope_checked_before_import",
+]
+
+[fixture.projects.demo]
+authorization = "Local fixture only"
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+max_repairs = 0
+max_parallel = 2
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "beta"
+projects = ["demo"]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "First feature", idempotency_key = "one" }
+save = { run1 = "/id" }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Second feature", idempotency_key = "two" }
+save = { run2 = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+save = { job1 = "/job/id", token1 = "/job/lease_token" }
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/claim"
+body = {}
+save = { job2 = "/job/id", token2 = "/job/lease_token" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/artifacts"
+body = { job_id = "${job1}", lease_token = "${token1}", name = "changes.bundle", data = "Zml4dHVyZQ==" }
+save = { artifact = "/id", digest = "/sha256" }
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/artifacts"
+body = { job_id = "${job1}", lease_token = "${token1}", name = "changes.bundle", data = "Zml4dHVyZQ==" }
+status = 403
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/artifacts"
+body = { job_id = "${job1}", lease_token = "${token1}", name = "../bad.bundle", data = "Zml4dHVyZQ==" }
+status = 400
+
+[[step]]
+as = "worker:beta"
+path = "/api/v1/workers/beta/complete"
+body = { job_id = "${job2}", lease_token = "${token2}", result = { ok = true, summary = '{"summary": "x", "tasks": [{"id": "code", "title": "Code", "prompt": "Implement", "harness": "codex", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${artifact}", sha256 = "${digest}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } } }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job1}", lease_token = "${token1}", result = { ok = true, summary = '{"summary": "x", "tasks": [{"id": "code", "title": "Code", "prompt": "Implement", "harness": "codex", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${artifact}", sha256 = "0000000000000000000000000000000000000000000000000000000000000000", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } } }
+
+[[expect]]
+get = "/api/v1/runs/${run2}"
+pointer = "/jobs/[stage=plan]/0/result/summary"
+contains = "outside this run"
+
+[[expect]]
+get = "/api/v1/runs/${run1}"
+pointer = "/jobs/[stage=plan]/0/result/summary"
+contains = "different digest"
+
+[[expect]]
+get = "/api/v1/runs/${run1}"
+pointer = "/jobs/[stage=implement]"
+len = 0
+
+[[expect]]
+get = "/api/v1/runs/${run2}"
+pointer = "/jobs/[stage=implement]"
+len = 0
