@@ -216,19 +216,19 @@ fn validate(
     let result = chain.result.clone();
     let data = data_of(&result);
     let error = text(&result, "error").to_string();
-    work.with(|c| seams.check_evidence(c.view, c.config, step, &result))?;
+    work.with(|c| seams.check_evidence(c.view, c.config, step, &result, c.now))?;
     work.with(|c| seams.validate_git(c.view, c.config, step, &result))?;
     if error == "publication_pending" || data.contains_key("publication_pending") {
-        work.with(|c| seams.publication_validate(c.view, c.config, run, step, &result))
+        work.with(|c| seams.publication_validate(c.view, c.config, run, step, &result, c.now))
             .map_err(Invalid::of)?;
         chain.publication_pending = true;
     }
     if error == "ci_failed" || data.contains_key("ci_failure") {
-        work.with(|c| seams.ci_validate_failure(c.view, c.config, run, step, &result))?;
+        work.with(|c| seams.ci_validate_failure(c.view, c.config, run, step, &result, c.now))?;
         chain.ci_failed = true;
     }
     if step.stage() == "merge" && (error == "destination_changed" || data.contains_key("destination")) {
-        work.with(|c| seams.ci_validate_destination(c.view, c.config, run, step, &result))?;
+        work.with(|c| seams.ci_validate_destination(c.view, c.config, run, step, &result, c.now))?;
         chain.destination_moved = true;
     }
     let ok = result.get("ok") == Some(&Value::Bool(true));
@@ -629,7 +629,7 @@ fn cancel_acknowledged(
         && is_set(&job, "publication_lease_context")
     {
         let checked = work
-            .with(|c| seams.check_evidence(c.view, c.config, step, result))
+            .with(|c| seams.check_evidence(c.view, c.config, step, result, c.now))
             .and_then(|()| work.with(|c| seams.validate_git(c.view, c.config, step, result)));
         match checked {
             Err(Invalid::Refused(rejection)) => return Err(rejection),

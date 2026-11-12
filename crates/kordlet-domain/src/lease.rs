@@ -12,8 +12,8 @@
 //! document's `lease_until`, as v1 reads it.
 //!
 //! [`Seams`] names every call these deciders make into another package's module. [`Wired`] calls the real seams;
-//! tests pass their own. The calls whose owner has not exported a function yet end in a bare `todo!()` (see the
-//! method documentation for the v1 function each one ports): P1-12 wires them, and its grep gate finds them.
+//! tests pass their own. Every seam calls its owner's function (P1-12 wired the last of them); the method
+//! documentation names the v1 function each one ports.
 //!
 //! A running step without a row (imported from v1, or a lost row) gets one on its next heartbeat: the token that
 //! passed the check is adopted into a new row, so expiry reads the renewed deadline.
@@ -1084,17 +1084,8 @@ pub struct BrainstormInvalid {
     pub format: bool,
 }
 
-/// A seam whose owner package has not exported its function yet; P1-12 replaces each call. It is a bare `todo!()`
-/// so P1-12's `grep -r "todo!()"` gate finds every one; `#[track_caller]` makes the panic name the seam's line.
-#[track_caller]
-fn not_exported(what: &str) -> ! {
-    let _ = what;
-    todo!()
-}
-
 /// Every call the worker-protocol deciders make into another package's module. The default bodies call the real
-/// seams; a body that says "not exported" waits for its owner package to export the function named there, and P1-12
-/// wires it. Tests implement the trait with fakes.
+/// seams (wired by P1-12); tests implement the trait with fakes.
 pub trait Seams {
     /// P1-05 `sched::eligible::eligible`.
     fn eligible(&self, view: &dyn View, step: &Step, worker: &Worker, config: &Config, now: TsUs) -> Eligibility {
@@ -1104,17 +1095,26 @@ pub trait Seams {
     fn workspace(&self, view: &dyn View, config: &Config, step: &Step) -> WorkspaceDecision {
         crate::sched::workspace::workspace_of(view, config, step)
     }
-    /// P1-05: v1 `_fallback_unavailable_harness` (`controller.py:551-589`). Not exported yet.
+    /// P1-05 `sched::fallback::fallback_unavailable_harness`: v1 `_fallback_unavailable_harness(job, run, workers)`
+    /// (`controller.py:551-589`) over every worker, as the claim passes them.
     fn fallback_harness(&self, ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Vec<NewEvent> {
-        let _ = (ctx, run, step);
-        not_exported("sched: _fallback_unavailable_harness (P1-05)")
+        let workers = ctx.view.workers();
+        crate::sched::fallback::fallback_unavailable_harness(ctx.view, ctx.config, ctx.now, step, run, &workers)
+            .map(|change| change.events)
+            .unwrap_or_default()
     }
-    /// P1-05: v1 `_take_free_harness` (`controller.py:1006-1024`). Not exported yet.
+    /// P1-05 `sched::fallback::take_free_harness`: v1 `_take_free_harness(job, run, caller, workers, jobs)`
+    /// (`controller.py:1006-1024`); of the jobs v1 passes, `_eligible` reads only the running ones.
     fn take_free_harness(&self, ctx: &mut Ctx<'_>, run: &Run, step: &Step, caller: &Worker) -> Vec<NewEvent> {
-        let _ = (ctx, run, step, caller);
-        not_exported("sched: _take_free_harness (P1-05)")
+        let workers = ctx.view.workers();
+        let running = ctx.view.running_steps();
+        crate::sched::fallback::take_free_harness(ctx.view, ctx.config, ctx.now, step, run, caller, &workers, &running)
+            .map(|change| change.events)
+            .unwrap_or_default()
     }
-    /// P1-07 `publication::authority::authority`.
+    /// P1-07 `publication::authority::authority_at`: v1 `_publication_authority`, whose publisher freshness reads
+    /// the controller clock `now`.
+    #[allow(clippy::too_many_arguments)]
     fn publication_authority(
         &self,
         view: &dyn View,
@@ -1122,10 +1122,12 @@ pub trait Seams {
         run: &Run,
         step: &Step,
         require_available: bool,
+        now: TsUs,
     ) -> Result<Value, Rejection> {
-        crate::publication::authority::authority(view, config, run, step, require_available, false)
+        crate::publication::authority::authority_at(view, config, run, step, require_available, false, now)
     }
-    /// P1-07 `publication::validate::validate`.
+    /// P1-07 `publication::validate::validate_at`: v1 `_publication_validate` at the controller clock `now`.
+    #[allow(clippy::too_many_arguments)]
     fn publication_validate(
         &self,
         view: &dyn View,
@@ -1133,8 +1135,9 @@ pub trait Seams {
         run: &Run,
         step: &Step,
         result: &Map<String, Value>,
+        now: TsUs,
     ) -> Result<Value, Rejection> {
-        crate::publication::validate::validate(view, config, run, step, result, false)
+        crate::publication::validate::validate_at(view, config, run, step, result, false, now)
     }
     /// P1-07 `publication::pending::wait`.
     fn publication_wait(&self, ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Decision, Rejection> {
@@ -1144,18 +1147,19 @@ pub trait Seams {
     fn publication_stop(&self, ctx: &mut Ctx<'_>, run: &Run, step: &Step, summary: &str) -> Vec<NewEvent> {
         crate::publication::pending::stop(ctx, run, step, summary)
     }
-    /// P1-03: v1 `_check_evidence` (`controller.py:1061-1107`). Not exported yet.
+    /// P1-03 `pipeline::check_evidence`: v1 `_check_evidence` (`controller.py:1061-1107`). `now` is the clock its
+    /// publisher-freshness check reads.
     fn check_evidence(
         &self,
         view: &dyn View,
         config: &Config,
         step: &Step,
         result: &Map<String, Value>,
+        now: TsUs,
     ) -> Result<(), Invalid> {
-        let _ = (view, config, step, result);
-        not_exported("pipeline: _check_evidence (P1-03)")
+        crate::pipeline::check_evidence(view, config, step, result, now).map_err(Invalid::Evidence)
     }
-    /// P1-03: v1 `_validate_git` (`controller.py:1257-1303`). Not exported yet.
+    /// P1-03 `pipeline::validate_git`: v1 `_validate_git` (`controller.py:1257-1303`).
     fn validate_git(
         &self,
         view: &dyn View,
@@ -1163,8 +1167,7 @@ pub trait Seams {
         step: &Step,
         result: &Map<String, Value>,
     ) -> Result<(), Invalid> {
-        let _ = (view, config, step, result);
-        not_exported("pipeline: _validate_git (P1-03)")
+        crate::pipeline::validate_git(view, config, step, result).map_err(Invalid::Evidence)
     }
     /// P1-03 `plan::structured`.
     fn structured(&self, result: &Map<String, Value>) -> Result<Map<String, Value>, Rejection> {
@@ -1205,12 +1208,12 @@ pub trait Seams {
     fn refresh_recovery_queue(&self, ctx: &mut Ctx<'_>) -> Vec<NewEvent> {
         crate::recovery::wrapper::refresh_queue(ctx)
     }
-    /// P1-04: v1 `_recovery_succeeded` (`controller.py:2009-2031`). Not exported yet.
+    /// P1-04 `recovery::wrapper::succeeded`: v1 `_recovery_succeeded` (`controller.py:2009-2031`).
     fn recovery_succeeded(&self, ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Vec<NewEvent> {
-        let _ = (ctx, run, step);
-        not_exported("recovery: _recovery_succeeded (P1-04)")
+        crate::recovery::wrapper::succeeded(ctx.view, run, step, ctx.now)
     }
-    /// P1-08: v1 `ci_recovery.validate_controller` (`swarmhub/ci_recovery.py:35-153`). Not exported yet.
+    /// P1-08 `ci_recovery::validate_controller` (`swarmhub/ci_recovery.py:137-152`).
+    #[allow(clippy::too_many_arguments)]
     fn ci_validate_failure(
         &self,
         view: &dyn View,
@@ -1218,11 +1221,14 @@ pub trait Seams {
         run: &Run,
         step: &Step,
         result: &Map<String, Value>,
+        now: TsUs,
     ) -> Result<(), Invalid> {
-        let _ = (view, config, run, step, result);
-        not_exported("ci_recovery: validate_controller (P1-08)")
+        crate::ci_recovery::validate_controller(view, config, run, step, result, now, &crate::ci_recovery::SEAMS)
+            .map(|_| ())
+            .map_err(Invalid::of)
     }
-    /// P1-08: v1 `ci_recovery.validate_destination` (`swarmhub/ci_recovery.py:291-346`). Not exported yet.
+    /// P1-08 `destination::validate_destination` (`swarmhub/ci_recovery.py:291-312`).
+    #[allow(clippy::too_many_arguments)]
     fn ci_validate_destination(
         &self,
         view: &dyn View,
@@ -1230,26 +1236,25 @@ pub trait Seams {
         run: &Run,
         step: &Step,
         result: &Map<String, Value>,
+        now: TsUs,
     ) -> Result<(), Invalid> {
-        let _ = (view, config, run, step, result);
-        not_exported("ci_recovery: validate_destination (P1-08)")
+        crate::destination::validate_destination(view, config, run, step, result, now)
+            .map(|_| ())
+            .map_err(Invalid::of)
     }
-    /// P1-08: v1 `ci_recovery.handle_failure` (`swarmhub/ci_recovery.py:155-288`); an error rolls back its writes.
-    /// Not exported yet.
+    /// P1-08 `ci_recovery::handle_failure` (`swarmhub/ci_recovery.py:214-288`); an error rolls back its writes.
     fn ci_handle_failure(&self, ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewEvent>, Rejection> {
-        let _ = (ctx, run, step);
-        not_exported("ci_recovery: handle_failure (P1-08)")
+        crate::ci_recovery::handle_failure(ctx, run, step)
     }
-    /// P1-08: v1 `ci_recovery.handle_destination_moved` (`swarmhub/ci_recovery.py:349-495`); an error rolls back its
-    /// writes. Not exported yet.
+    /// P1-08 `destination::handle_moved` with the step's own receipt (`swarmhub/ci_recovery.py:349-422`); an error
+    /// rolls back its writes.
     fn ci_handle_destination_moved(
         &self,
         ctx: &mut Ctx<'_>,
         run: &Run,
         step: &Step,
     ) -> Result<Vec<NewEvent>, Rejection> {
-        let _ = (ctx, run, step);
-        not_exported("ci_recovery: handle_destination_moved (P1-08)")
+        crate::destination::handle_moved(ctx, run, step, None, false)
     }
     /// P1-08 `ci_recovery::tick`.
     fn ci_tick(&self, ctx: &mut Ctx<'_>) -> Vec<NewEvent> {
@@ -1259,24 +1264,40 @@ pub trait Seams {
     fn deploy_failed(&self, ctx: &mut Ctx<'_>, run: &Run, step: &Step, lost: bool) -> Vec<NewEvent> {
         crate::environments::failed(ctx, run, step, lost)
     }
-    /// P1-08: v1 `environments.settings(project, name)` (`swarmhub/environments.py`). Not exported yet.
+    /// P1-08 `environments::settings`: v1 `environments.settings(project, name)`.
     fn environment_settings(&self, project: &Value, environment: &str) -> Result<Map<String, Value>, Rejection> {
-        let _ = (project, environment);
-        not_exported("environments: settings (P1-08)")
+        match crate::environments::settings(project, Some(environment))? {
+            Value::Object(values) => Ok(values),
+            _ => Ok(Map::new()),
+        }
     }
     /// P1-09 `brainstorm::failure`.
     fn brainstorm_failure(&self, ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Vec<NewEvent> {
         crate::brainstorm::failure(ctx, run, step)
     }
-    /// P1-09: v1 `Brainstorms.validate_response` (`swarmhub/brainstorm.py`). Not exported yet.
+    /// P1-09 `brainstorm::validate_response` against the run's draft: v1
+    /// `manager.validate_response(manager._raw(run["brainstorm_id"]), result)` (`controller.py:1374-1379`). A run
+    /// without a readable draft is v1's `KeyError`, which is not a format error.
     fn brainstorm_validate(
         &self,
         view: &dyn View,
         run: &Run,
         result: &Map<String, Value>,
     ) -> Result<(), BrainstormInvalid> {
-        let _ = (view, run, result);
-        not_exported("brainstorm: validate_response (P1-09)")
+        let run_doc = run.to_v1();
+        let draft = run_doc
+            .get("brainstorm_id")
+            .and_then(Value::as_str)
+            .filter(|id| crate::board::card::identifier(id, "brainstorm id").is_ok())
+            .and_then(|id| view.entity(crate::entities::brainstorm::KIND, id));
+        let Some(Value::Object(draft)) = draft else {
+            return Err(BrainstormInvalid { format: false });
+        };
+        crate::brainstorm::validate_response(&draft, result)
+            .map(|_| ())
+            .map_err(|error| BrainstormInvalid {
+                format: error.is_format(),
+            })
     }
     /// P1-09 `answers::answer_message`.
     fn answer_message(
@@ -1294,17 +1315,16 @@ pub trait Seams {
     fn settle_unavailable_answers(&self, ctx: &mut Ctx<'_>) -> Vec<NewEvent> {
         crate::answers::settle_unavailable(ctx, None)
     }
-    /// P1-10: v1 `Management.save_accounts` (`swarmhub/management.py:152-211`). Not exported yet.
+    /// P1-10 `nodes::save_accounts`: v1 `Management.save_accounts` (`swarmhub/management.py:152-211`).
     fn save_accounts(
         &self,
         ctx: &mut Ctx<'_>,
         worker_id: &str,
         observations: &Value,
     ) -> Result<Vec<NewEvent>, Rejection> {
-        let _ = (ctx, worker_id, observations);
-        not_exported("usage: save_accounts (P1-10)")
+        crate::nodes::save_accounts(ctx, worker_id, observations)
     }
-    /// P1-10: v1 `execution_settings.effective_profile` (`swarmhub/execution_settings.py`). Not exported yet.
+    /// P1-10 `exec_settings::effective_profile`: v1 `execution_settings.effective_profile`.
     fn effective_profile(
         &self,
         view: &dyn View,
@@ -1312,13 +1332,12 @@ pub trait Seams {
         worker_id: &str,
         harness: &str,
     ) -> Result<Value, Rejection> {
-        let _ = (view, config, worker_id, harness);
-        not_exported("exec_settings: effective_profile (P1-10)")
+        let _ = config;
+        crate::exec_settings::effective_profile(view, worker_id, harness).map(Value::Object)
     }
-    /// P1-10: v1 `execution_settings.validate_profile`. Not exported yet.
+    /// P1-10 `exec_settings::validate_profile`: v1 `execution_settings.validate_profile`.
     fn validate_profile(&self, harness: &str, profile: &Value) -> Result<Value, Rejection> {
-        let _ = (harness, profile);
-        not_exported("exec_settings: validate_profile (P1-10)")
+        crate::exec_settings::validate_profile(harness, profile).map(Value::Object)
     }
     /// v1 `review_evidence.recorded_context` (`swarmhub/review_evidence.py:42-87`) over the run's steps, oldest
     /// first: [`crate::complete::recorded_context`].
@@ -2013,10 +2032,11 @@ pub fn clean_entries(
 
 /// v1 `live.steer` (`swarmhub/live.py:169-196`): appends to the running step's `steering`, writes the owner's
 /// message and emits `job.steer`; idempotent on `idempotency_key`. Its block reason reads the live transcript
-/// (`transcript_tail`), which no `View` offers, so P1-19 fills it; P1-12's grep gate lists it until then.
+/// (`transcript_tail`), which no `View` offers, so P1-19 (live feed and steering) fills it. Until then it answers
+/// as every stub family does, `BadRequest("not built")`, instead of panicking the writer.
 pub fn steer(ctx: &mut Ctx<'_>, job_id: &str, body: &Map<String, Value>) -> Result<Decision, Rejection> {
     let _ = (ctx, job_id, body);
-    todo!()
+    Err(Rejection::BadRequest("not built".to_string()))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2268,6 +2288,7 @@ pub(crate) mod testing {
             _: &Run,
             _: &Step,
             available: bool,
+            _: TsUs,
         ) -> Result<Value, Rejection> {
             self.log(&format!("authority:{available}"));
             if self.authority_refuses {
@@ -2283,6 +2304,7 @@ pub(crate) mod testing {
             _: &Run,
             _: &Step,
             _: &Map<String, Value>,
+            _: TsUs,
         ) -> Result<Value, Rejection> {
             self.log("publication_validate");
             Ok(Value::Null)
@@ -2295,7 +2317,14 @@ pub(crate) mod testing {
             self.log(&format!("publication_stop:{}:{summary}", step.id()));
             mark("stop")
         }
-        fn check_evidence(&self, _: &dyn View, _: &Config, _: &Step, _: &Map<String, Value>) -> Result<(), Invalid> {
+        fn check_evidence(
+            &self,
+            _: &dyn View,
+            _: &Config,
+            _: &Step,
+            _: &Map<String, Value>,
+            _: TsUs,
+        ) -> Result<(), Invalid> {
             self.log("check_evidence");
             self.bad_evidence.clone().map_or(Ok(()), Err)
         }
@@ -2373,6 +2402,7 @@ pub(crate) mod testing {
             _: &Run,
             _: &Step,
             _: &Map<String, Value>,
+            _: TsUs,
         ) -> Result<(), Invalid> {
             self.log("ci_validate");
             Ok(())
@@ -2384,6 +2414,7 @@ pub(crate) mod testing {
             _: &Run,
             _: &Step,
             _: &Map<String, Value>,
+            _: TsUs,
         ) -> Result<(), Invalid> {
             self.log("ci_validate_destination");
             Ok(())

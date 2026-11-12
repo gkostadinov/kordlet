@@ -247,7 +247,7 @@ fn scan(
             continue;
         }
         if is_set(&job, "publication_pending") {
-            let authority = work.with(|c| seams.publication_authority(c.view, c.config, &run, &step, false));
+            let authority = work.with(|c| seams.publication_authority(c.view, c.config, &run, &step, false, c.now));
             match authority {
                 Ok(_) => {}
                 Err(Rejection::Forbidden(text)) => return Err(Rejection::Forbidden(text)),
@@ -473,7 +473,7 @@ fn grant(
             return Ok(stop(work, &run, id, &job, summary, seams));
         }
         let typed: Step = crate::lease::typed(&job);
-        let authority = work.with(|c| seams.publication_authority(c.view, c.config, &run, &typed, false));
+        let authority = work.with(|c| seams.publication_authority(c.view, c.config, &run, &typed, false, c.now));
         match authority {
             Ok(_) => {}
             Err(Rejection::Forbidden(text)) => return Err(Rejection::Forbidden(text)),
@@ -508,7 +508,7 @@ fn grant(
     let policy = text(&project_settings, "merge_policy").to_string();
     if step.stage() == "merge" && ["pull_request", "protected_pr"].contains(&policy.as_str()) {
         let typed: Step = crate::lease::typed(&job);
-        let authority = work.with(|c| seams.publication_authority(c.view, c.config, &run, &typed, true));
+        let authority = work.with(|c| seams.publication_authority(c.view, c.config, &run, &typed, true, c.now));
         let authority = match authority {
             Ok(authority) => authority,
             Err(Rejection::Forbidden(text)) => return Err(Rejection::Forbidden(text)),

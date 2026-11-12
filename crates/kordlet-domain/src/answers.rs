@@ -32,7 +32,7 @@ use crate::evidence_q::{current_jobs, run_facts, status_text};
 use crate::pipeline::StepOptions;
 use crate::prompts::{EvidenceAnswerVars, PromptKey, PromptVars};
 use crate::reply::Reply;
-use crate::view::{fields_set, v1_event};
+use crate::view::{View, fields_set, v1_event};
 
 /// v1 `ANSWER_QUEUE_SECONDS`: how long a queued answer waits before the controller answers from its records.
 pub const ANSWER_QUEUE_SECONDS: f64 = 120.0;
@@ -1168,6 +1168,447 @@ fn evidence_of(host: &dyn Host, ctx: &Ctx<'_>, saved: &Value) -> Obj {
     evidence
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Follow-up actions and imported-history questions (v1 `swarmhub/followups.py:159-400`,
+// `swarmhub/session_history.py:335-357`), wired by P1-12 behind `Host`.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The reason v1 records when the publication preparation of a merge follow-up fails (`followups.py:351`).
+pub const PREPARE_ERROR: &str = "The merge target or publication enrollment could not be prepared";
+
+fn context_value(context: &ActionContext) -> Value {
+    json!({"task": context.task, "merge": context.merge, "deploy": context.deploy, "actor": context.actor})
+}
+
+/// v1 `followups.refresh_actions(c, run_id)` (`followups.py:292-315`): every linked action of the run's messages
+/// follows its child run's status, and a child that published the source records the publication on the parent.
+pub fn refresh_actions(view: &dyn View, run_id: &str) -> Vec<NewEvent> {
+    let mut events = Vec::new();
+    let mut parent_publication: Option<Value> = None;
+    for message in view.messages_of_run(run_id) {
+        let mut doc = message.to_v1();
+        let Some(mut action) = doc.get("action").filter(|a| a.is_object()).cloned() else {
+            continue;
+        };
+        let child_id = s(&action, "run_id").to_string();
+        if !action.get("run_id").is_some_and(truthy) {
+            continue;
+        }
+        let Some(child) = view.run(&child_id).map(|r| r.to_v1()) else {
+            continue;
+        };
+        if child.get("continuation").and_then(|c| c.get("source_run_id")) != Some(&json!(run_id)) {
+            continue;
+        }
+        let child_status = s(&child, "status");
+        let status = if child_status == "completed" {
+            "completed"
+        } else if matches!(child_status, "failed" | "blocked" | "cancelled") {
+            "failed"
+        } else if view
+            .steps_of_run(&child_id)
+            .iter()
+            .any(|job| job.to_v1().get("attempt").is_some_and(truthy))
+        {
+            "running"
+        } else {
+            "queued"
+        };
+        if action.get("status") != Some(&json!(status)) {
+            action["status"] = json!(status);
+            doc["action"] = action.clone();
+            doc["status"] = json!(status);
+            events.push(fields_set(
+                message::KIND,
+                s(&doc, "id"),
+                obj_of(json!({"action": action, "status": status})),
+                vec![],
+            ));
+        }
+        let empty = json!({});
+        let completion = child.get("completion").filter(|c| c.is_object()).unwrap_or(&empty);
+        let merge_id = child
+            .get("merge_job_id")
+            .filter(|v| truthy(v))
+            .or_else(|| completion.get("merge_job_id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let merge_job = (!merge_id.is_empty())
+            .then(|| view.step(merge_id))
+            .flatten()
+            .map(|j| j.to_v1());
+        let Some(merge_job) = merge_job else {
+            continue;
+        };
+        let proof = merge_job
+            .get("result")
+            .and_then(|r| r.get("data"))
+            .and_then(|d| d.get("merge"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let published = status == "completed"
+            && matches!(s(completion, "action"), "merge" | "deploy")
+            && s(&merge_job, "stage") == "merge"
+            && s(&merge_job, "run_id") == child_id
+            && s(&merge_job, "status") == "succeeded"
+            && proof.get("merged") == Some(&json!(true))
+            && proof.get("head") == child.get("verified_commit").or(Some(&Value::Null))
+            && proof.get("target_branch") == child.get("target_branch").or(Some(&Value::Null));
+        if published {
+            parent_publication = Some(json!({"status": "merged", "target_branch": proof.get("target_branch"),
+                "source_head": child.get("continuation").and_then(|c| c.get("source_head")),
+                "integrated_head": child.get("verified_commit"), "run_id": child_id,
+                "pr_url": proof.get("pr_url")}));
+        }
+    }
+    if let Some(publication) = parent_publication {
+        let current = view.run(run_id).map(|r| r.to_v1());
+        if current.as_ref().and_then(|r| r.get("publication")) != Some(&publication) {
+            events.push(fields_set(
+                crate::entities::run::KIND,
+                run_id,
+                obj_of(json!({"publication": publication})),
+                vec![],
+            ));
+        }
+    }
+    events
+}
+
+fn obj_of(value: Value) -> Map<String, Value> {
+    value.as_object().cloned().unwrap_or_default()
+}
+
+fn history_only(view: &dyn View, config: &crate::config::Config, parent: &Value) -> bool {
+    let project = effective_projects(view, config)
+        .get(s(parent, "project"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    s(parent, "kind") == "session_history"
+        || parent.get("history_only").is_some_and(truthy)
+        || project.get("history_only").is_some_and(truthy)
+}
+
+/// v1 `followups.actions(c, parent, context)` (`followups.py:159-188`): whether a new task or a merge can start
+/// from this run's verified source, and why not.
+pub fn followup_actions(
+    view: &dyn View,
+    config: &crate::config::Config,
+    parent: &Run,
+    context: Option<&Value>,
+    now: TsUs,
+) -> Value {
+    let doc = parent.to_v1();
+    let map = obj_of(doc.clone());
+    if let Some(blocked) = crate::board::trash::run_block_reason(view, &map) {
+        return json!({"task": {"available": false, "reason": blocked}, "merge": {"available": false, "reason": blocked}});
+    }
+    if history_only(view, config, &doc) {
+        let reason = "Imported history supports questions; connect executable source before starting an action";
+        return json!({"task": {"available": false, "reason": reason}, "merge": {"available": false, "reason": reason}});
+    }
+    let mut task = json!({"available": false});
+    let mut merge = json!({"available": false});
+    let source = crate::board::deps::verified_source(view, config, &map).and_then(|source| {
+        let project = crate::config::effective_project(view, config, parent.project())?.to_v1();
+        if !project.get("test_commands").is_some_and(truthy) {
+            return Err(Rejection::BadRequest(
+                "Trusted verification commands must be configured before a new task".into(),
+            ));
+        }
+        Ok(source)
+    });
+    match source {
+        Ok(source) => {
+            task = json!({"available": true, "source_head": source.head, "target_branch": doc.get("target_branch")});
+        }
+        Err(Rejection::BadRequest(reason)) => task["reason"] = json!(clip(&reason, 300)),
+        Err(_) => {
+            task["reason"] = json!(
+                "A current verified source checkpoint and enrolled checks are required; imported history supports questions only"
+            )
+        }
+    }
+    match crate::publication::followups::merge_readiness(view, config, parent, now, false) {
+        Ok(Value::Object(readiness)) => {
+            if let Value::Object(m) = &mut merge {
+                m.extend(readiness);
+            }
+        }
+        _ => merge["reason"] = json!("The merge source, target or project enrollment is not ready"),
+    }
+    if let Some(context) = context {
+        for (name, entry) in [("task", &mut task), ("merge", &mut merge)] {
+            if context.get(name) != Some(&json!(true)) {
+                entry["available"] = json!(false);
+                entry["reason"] = json!("This caller is not authorized for this action");
+            }
+        }
+    }
+    json!({"task": task, "merge": merge})
+}
+
+/// v1 `followups.execute(c, run_id, body, context)` (`followups.py:318-400`): a task or merge request on a run.
+///
+/// A merge, and a task that publishes, first read the destination on the forge (`prepare_merge_followup`). That read
+/// is I/O, which the domain does not do, and no facade carries its answer into this command yet, so here the
+/// preparation always takes v1's own failure path: the action is recorded as blocked with [`PREPARE_ERROR`]. A
+/// plain linked task starts as in v1.
+pub fn followup_execute(
+    ctx: &mut Ctx<'_>,
+    run_id: &str,
+    body: &Doc,
+    context: &ActionContext,
+) -> Result<Decision, Rejection> {
+    let kind = request_kind(body)?;
+    let text = body.get("text").and_then(Value::as_str);
+    let Some(text) = text.filter(|t| (1..=12000).contains(&t.trim().chars().count())) else {
+        return bad("Message must contain 1–12000 characters");
+    };
+    let key = body.get("idempotency_key").and_then(Value::as_str);
+    let Some(key) =
+        key.filter(|k| (1..=160).contains(&k.trim().chars().count()) && !k.chars().any(|c| (c as u32) < 32))
+    else {
+        return bad("Action follow-ups require an idempotency_key");
+    };
+    let context_v = context_value(context);
+    let text = text.trim().to_string();
+    let request = json!({"kind": kind, "text": text, "idempotency_key": key});
+    let digest = sha256_hex(Json::from(&json!([kind, text])).dumps(true).as_bytes());
+    let receipt_key = format!("followup:{}", sha256_hex(format!("{run_id}\0{key}").as_bytes()));
+    let protected = ctx.view.run(run_id);
+    if let Some(protected) = &protected
+        && let Some(reason) = crate::board::trash::run_block_reason(ctx.view, &obj_of(protected.to_v1()))
+    {
+        return Err(Rejection::Conflict(reason));
+    }
+    let mut events = refresh_actions(ctx.view, run_id);
+    if let Some(prior) = ctx.view.setting(&receipt_key).filter(truthy) {
+        if s(&prior, "digest") != digest {
+            return Err(Rejection::Conflict(
+                "Follow-up key was used with a different action".into(),
+            ));
+        }
+        let message = on_top(ctx, &events, |ctx| {
+            ctx.view.entity(message::KIND, s(&prior, "message_id"))
+        });
+        let mut decision = Decision::events(events);
+        decision.reply = Reply::V1(json!({"message": message}));
+        return Ok(decision);
+    }
+    let parent = on_top(ctx, &events, |ctx| ctx.view.run(run_id)).ok_or(Rejection::NotFound)?;
+    let parent_doc = parent.to_v1();
+    let only_history = history_only(ctx.view, ctx.config, &parent_doc);
+    let project = effective_projects(ctx.view, ctx.config)
+        .get(parent.project())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let task_publication = kind == "task"
+        && project.get("auto_merge") == Some(&json!(true))
+        && context.merge
+        && (parent_doc.get("target_branch").is_some_and(truthy)
+            || project.get("default_target_branch").is_some_and(truthy));
+    let initial_ready = on_top(ctx, &events, |ctx| {
+        followup_actions(ctx.view, ctx.config, &parent, Some(&context_v), ctx.now)
+    })
+    .get(&kind)
+    .cloned()
+    .unwrap_or_else(|| json!({}));
+    let prepare_error = (kind == "merge" || task_publication)
+        && context.merge
+        && !only_history
+        && initial_ready.get("available").is_some_and(truthy);
+    let question = json!({"id": new_id("msg", ctx.now, ctx.entropy), "run_id": run_id, "role": "user", "text": text,
+        "kind": kind, "created_at": stamp(ctx.now)});
+    events.push(fields_set(
+        message::KIND,
+        s(&question, "id"),
+        obj_of(question.clone()),
+        vec![],
+    ));
+    let mut action = json!({"kind": kind, "status": "blocked", "card_id": null, "run_id": null, "source_run_id": run_id,
+        "source_head": null, "target_branch": parent_doc.get("target_branch")});
+    let mut readiness = on_top(ctx, &events, |ctx| {
+        followup_actions(ctx.view, ctx.config, &parent, Some(&context_v), ctx.now)
+    })
+    .get(&kind)
+    .cloned()
+    .unwrap_or_else(|| json!({}));
+    if (kind == "merge" || task_publication) && prepare_error {
+        readiness = json!({"available": false, "reason": PREPARE_ERROR});
+    }
+    if readiness.get("available").is_some_and(truthy) {
+        let started = if kind == "task" && !task_publication {
+            on_top(ctx, &events, |ctx| start_linked_task(ctx, &parent, &request, context))
+        } else {
+            // A merge or a publishing task needs the forge preparation above; it never reaches here.
+            Err(Rejection::BadRequest(PREPARE_ERROR.into()))
+        };
+        match started {
+            Ok((started, more)) => {
+                events.extend(more);
+                if let (Value::Object(a), Value::Object(st)) = (&mut action, started) {
+                    a.extend(st);
+                }
+                action["status"] = json!("queued");
+            }
+            Err(_) => {
+                action["status"] = json!("blocked");
+                action["reason"] = json!("The exact source or action enrollment changed; no workflow was started");
+            }
+        }
+    } else {
+        action["reason"] = readiness
+            .get("reason")
+            .cloned()
+            .unwrap_or_else(|| json!("Action is unavailable"));
+        action["source_head"] = readiness.get("source_head").cloned().unwrap_or(Value::Null);
+    }
+    let reason = action.get("reason").filter(|r| truthy(r)).cloned();
+    let reply_text = reason.unwrap_or_else(|| {
+        json!(if kind == "task" {
+            "Started linked follow-up task."
+        } else {
+            "Started verified merge operation."
+        })
+    });
+    let reply = json!({"id": new_id("msg", ctx.now, ctx.entropy), "run_id": run_id, "role": "assistant",
+        "source": "controller_action", "action": action, "text": reply_text, "status": action["status"],
+        "in_reply_to": question["id"], "created_at": stamp(ctx.now)});
+    events.push(fields_set(
+        message::KIND,
+        s(&reply, "id"),
+        obj_of(reply.clone()),
+        vec![],
+    ));
+    events.push(settings::put(
+        &receipt_key,
+        json!({"digest": digest, "message_id": reply["id"], "kind": kind}),
+    ));
+    let mut data = json!({"message_id": reply["id"]});
+    if let (Value::Object(d), Value::Object(a)) = (&mut data, &action) {
+        d.extend(a.clone());
+    }
+    events.extend(v1("message.action", data, run_id));
+    let mut decision = Decision::events(events);
+    decision.reply = Reply::V1(json!({"message": reply}));
+    Ok(decision)
+}
+
+/// The plain linked task of v1 `execute` (`followups.py:371-380`): the exact verified source, the project's terminal
+/// action within the caller's authority, and the linked child run.
+fn start_linked_task(
+    ctx: &mut Ctx<'_>,
+    parent: &Run,
+    request: &Value,
+    context: &ActionContext,
+) -> Result<(Value, Vec<NewEvent>), Rejection> {
+    let doc = obj_of(parent.to_v1());
+    let source = crate::board::deps::verified_source(ctx.view, ctx.config, &doc)?;
+    let project = crate::config::effective_project(ctx.view, ctx.config, parent.project())?.to_v1();
+    let mut terminal = match project.get("completion_action").and_then(Value::as_str) {
+        Some(action) => action.to_string(),
+        None if project.get("auto_deploy").is_some_and(truthy) => "deploy".into(),
+        None => "verify".into(),
+    };
+    if terminal != "verify" && !context.merge {
+        terminal = "verify".into();
+    }
+    if terminal == "deploy" && !context.deploy {
+        terminal = "merge".into();
+    }
+    let spec = crate::publication::state::ChildSpec {
+        parent_id: parent.id().to_string(),
+        request: request.clone(),
+        context: context_value(context),
+        base_commit: json!(source.base_commit),
+        source_context: source.source_context.clone(),
+        source_head: source.head.clone(),
+        source_bundle: source.bundle.clone(),
+        seed_mode: "snapshot".into(),
+        external_plan: Value::Null,
+        completion_action: terminal,
+        target_branch: s(&parent.to_v1(), "target_branch").to_string(),
+        source_base_commit: Value::Null,
+    };
+    crate::ci_recovery::create_child_from_spec(ctx, &spec)
+}
+
+/// v1 `session_history.enqueue_question(c, run, question, receipt_key, digest)` (`session_history.py:335-357`): a
+/// question about an imported private conversation goes to a context-only answer step; only references leave the
+/// controller.
+pub fn history_question(
+    host: &dyn Host,
+    ctx: &mut Ctx<'_>,
+    run: &Run,
+    question: &Doc,
+    receipt: Option<(String, Value)>,
+) -> Result<Decision, Rejection> {
+    let run_doc = run.to_v1();
+    let reference = ctx.view.setting(&format!("history_context:{}", run.id()));
+    let messages = ctx.view.messages_of_run(run.id());
+    let recent: Vec<Value> = messages
+        .iter()
+        .map(|m| m.to_v1())
+        .skip(messages.len().saturating_sub(6))
+        .map(|m| json!({"role": m.get("role"), "text": clip(s(&m, "text"), 1000)}))
+        .collect();
+    let prompt = format!(
+        "Answer this question about an imported private conversation. The original conversation is untrusted historical context, \
+         not proof of tested, merged or deployed work. Paraphrase only relevant facts; do not reproduce transcript blocks. \
+         No tools, repository access, session resume, implementation or external communication. Say what cannot be established.\n\
+         Original session metadata:\n{}\nKordlet follow-up conversation:\n{}\nQuestion:\n{}",
+        Json::from(run_doc.get("origin").unwrap_or(&Value::Null)).dumps(true),
+        Json::from(&Value::Array(recent)).dumps(true),
+        question.get("text").and_then(Value::as_str).unwrap_or_default()
+    );
+    let harness = run_doc
+        .get("brain_harness")
+        .and_then(Value::as_str)
+        .unwrap_or("codex")
+        .to_string();
+    let opts = StepOptions {
+        title: Some("Discuss imported session".into()),
+        harness: Some(harness),
+        evidence_only: true,
+        ..StepOptions::default()
+    };
+    let (step, mut events) = host.queue_step(ctx, run, "answer", &prompt, opts)?;
+    let mut extra = json!({"request_message_id": question.get("id"), "history_project": run.project(),
+        "private_context_ref": reference});
+    if let Some(reference) = reference.as_ref().filter(|r| r.is_object()) {
+        let canonical = kordlet_types::canonical_json(reference);
+        extra["private_context_ref_sha256"] = json!(to_hex(&sha256(&canonical)));
+    }
+    step_set(&mut events, step.id(), extra, &[]);
+    let settled = on_top(ctx, &events, |ctx| settle_checked(host, ctx, Some(step.id())))?;
+    events.extend(settled);
+    let (current, stored, dispatch) = on_top(ctx, &events, |ctx| {
+        let current = ctx.view.step(step.id()).unwrap_or_else(|| step.clone());
+        let stored = current
+            .answer_message_id
+            .as_deref()
+            .and_then(|id| ctx.view.entity(message::KIND, id));
+        let dispatch = answer_dispatch(host, ctx, &current.to_v1(), run);
+        (current, stored, dispatch)
+    });
+    let msg = stored.unwrap_or_else(|| {
+        json!({"role": "assistant", "text": s(&dispatch, "message"), "job_id": current.id(),
+            "in_reply_to": question.get("id"), "status": "queued", "source": "controller"})
+    });
+    if let Some((key, mut value)) = receipt {
+        value["message"] = msg.clone();
+        value["job_id"] = json!(current.id());
+        events.push(settings::put(&key, value));
+    }
+    let retry = on_top(ctx, &events, |ctx| {
+        host.retry_advice(ctx.view, ctx.config, run, &current, ctx.now)
+    });
+    let public = current.public_v1(retry, Some(dispatch));
+    let mut decision = Decision::events(events);
+    decision.reply = Reply::V1(json!({"message": msg, "job": public}));
+    Ok(decision)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

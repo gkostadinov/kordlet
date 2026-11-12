@@ -10,31 +10,27 @@
 //! retrying one, classifying a failure, the commit's cards) is behind [`Host`], bound to the crate's seams by
 //! [`Live`] so the flows here can be exercised without those modules' bodies.
 //!
-//! # Hand-off: seams P1-12 wires
+//! # The seams, as P1-12 wired them
 //!
-//! This package does not edit another package's files, so [`Live`] (and `evidence_q::Live`) bind these methods to a
-//! named `todo!` until the owner's function exists. Each is reached on an ordinary path, so the entry points
-//! named stay unusable through `engine::decide` until P1-12 replaces the body with a call to the owner:
+//! [`Live`] (and `evidence_q::Live`) bind each method to its owner's function:
 //!
-//! | `Host` / `EvidenceHost` method | Owner (v1 function) | Reached from |
+//! | `Host` / `EvidenceHost` method | Owner (v1 function) | Wired to |
 //! |---|---|---|
-//! | `classify_failure` | P1-04 (`recovery.classify_failure`) | `brainstorm::failure`, every failed round that passes the cheap retry checks |
-//! | `commit_cards`, `public_card` | P1-06 (`Board._commit_brainstorm`, `board._public`) | `brainstorm::commit`; `brainstorm::public` and the follow-up facts of a committed draft |
-//! | `followup_refresh_actions` | P1-06 (`followups.refresh_actions`) | every `answers::message` question |
-//! | `followup_execute` | P1-06 and P1-07 (`followups.execute`) | `answers::message` with a task or merge request |
-//! | `delegated_source` | P1-06 and P1-07 (`followups.verified_source`, `_copy_bundle`) | a question on a run whose completion was delegated |
-//! | `history_question` | P1-10 (`session_history.enqueue_question`) | a question on a `session_history` run |
-//! | `deploy_intent`, `deploy_request` | P1-08 (`environments.deploy_intent`, `environments.request`) | every `answers::message` question on a run that is not a brainstorm or imported history |
-//! | `is_progress_question`, `run_status_text`, `live_activity`, `workspace_facts` | P1-19 (`live.*`) | every question; a progress question; a running step in the evidence; a workspace run |
-//! | `eligible_workers` | P1-05 (`_eligible`) | every answer dispatch (a question for an agent, the settle pass, a public answer) |
-//! | `EvidenceHost::check_evidence` | P1-03 (`_check_evidence`) | `run_facts` of any run with a succeeded test step |
-//! | `EvidenceHost::resolve_delegate` | P1-08 (`ci_recovery.resolve_delegate`) | `run_facts` and `status_text` of a completion that names `via_run_id` |
+//! | `classify_failure` | P1-04 (`recovery.classify_failure`) | `recovery::classify::classify_step` |
+//! | `commit_cards`, `public_card` | P1-06 (`Board._commit_brainstorm`, `board._public`) | `board::card::commit_brainstorm`, `board::card::public` |
+//! | `followup_refresh_actions`, `followup_execute` | v1 `followups.refresh_actions`, `followups.execute` | `answers::refresh_actions`, `answers::followup_execute` (ported by P1-12) |
+//! | `delegated_source` | P1-06 (`followups.verified_source`) | `board::deps::verified_source` |
+//! | `history_question` | v1 `session_history.enqueue_question` | `answers::history_question` (ported by P1-12) |
+//! | `deploy_intent`, `deploy_request` | P1-08 (`environments.deploy_intent`, `environments.request`) | `environments::{deploy_intent, request}` |
+//! | `eligible_workers` | P1-05 (`_eligible`) | `sched::eligible::eligible_docs` |
+//! | `EvidenceHost::check_evidence` | P1-03 (`_check_evidence`) | `pipeline::check_evidence` |
+//! | `EvidenceHost::resolve_delegate` | P1-08 (`ci_recovery.resolve_delegate`) | `ci_recovery::resolve_delegate` |
+//! | `is_progress_question`, `run_status_text`, `live_activity`, `workspace_facts` | P1-19 (`live.*`) | interim bodies until P1-19 (they read the live transcript and the clock, which no `View` offers): no question is a progress question, the status is the run summary, and there is no recent activity |
 //!
-//! Two more things wait on other packages without a `todo!`. [`work_block_reason`] restates P1-06's
-//! `task_management.run_block_reason` and P1-08's `ci_recovery.run_block_reason`, matching v1 line by line; P1-12
-//! replaces its body with calls to both so one copy remains. And the follow-up answer prompt has no `PromptKey`
-//! ([`followup_prompt`]): the orchestrator adds `PromptKey::FollowupAnswer` (variables `instructions` and `facts`,
-//! template `{{instructions}}\nRun:\n{{facts}}`, kit file `answer-followup.md`) and P1-12 switches the function to it.
+//! [`work_block_reason`] calls P1-08's `ci_recovery::run_block_reason` (v1's `_work_block_reason`). The follow-up
+//! answer prompt still has no `PromptKey` ([`followup_prompt`]): adding `PromptKey::FollowupAnswer` (variables
+//! `instructions` and `facts`, template `{{instructions}}\nRun:\n{{facts}}`, kit file `answer-followup.md`) is a
+//! shared-contract change for the orchestrator, after which this function renders that key.
 //!
 //! # Flagged differences from v1
 //!
@@ -107,7 +103,7 @@ pub struct Committed {
 }
 
 /// Everything a draft asks of the rest of the domain: v1's `self.c` and the board. [`Live`] binds each method to the
-/// crate's seam or, where the owning package has not published one, to a named `todo!` that P1-12 wires.
+/// crate's seam (wired by P1-12; see the module documentation).
 pub trait Host: EvidenceHost {
     /// v1 `_job` (P1-03 `pipeline::queue_step`).
     fn queue_step(
@@ -204,18 +200,62 @@ impl Host for crate::evidence_q::Live {
     }
 
     fn classify_failure(&self, step: &Step) -> Classification {
-        let _ = step;
-        todo!("P1-12: wire P1-04's `classify_failure` (swarmhub/recovery.py:75-137)")
+        // v1 raises from `classify_failure` only for a malformed result; a brainstorm round with one is not
+        // retried as infrastructure, which the neutral classification below says.
+        match crate::recovery::classify::classify_step(step) {
+            Ok(found) => Classification {
+                category: found.category,
+                failure_kind: found.failure_kind,
+                reason: found.reason,
+            },
+            Err(_) => Classification {
+                category: "code".into(),
+                failure_kind: "unknown".into(),
+                reason: "unknown".into(),
+            },
+        }
     }
 
     fn commit_cards(&self, ctx: &mut Ctx<'_>, draft: &Doc, context: &ActionContext) -> Result<Committed, Rejection> {
-        let _ = (ctx, draft, context);
-        todo!("P1-12: wire P1-06's `_commit_brainstorm` (swarmhub/board.py:98-125) and the public card shape")
+        // v1 `Board._commit_brainstorm(draft, context)`: the plan as `brainstorm.validate_plan` reads it.
+        let harness = s(draft, "brain_harness").to_string();
+        let plan = validate_plan(draft.get("plan").unwrap_or(&Value::Null), &harness).map_err(Rejection::BadRequest)?;
+        let plan = plan.as_object().cloned().unwrap_or_default();
+        let decision = crate::board::card::commit_brainstorm(ctx, draft, &plan, context)?;
+        let cards: Vec<Value> = match &decision.reply {
+            Reply::V1(reply) => reply
+                .get("cards")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let card_ids = cards
+            .iter()
+            .filter_map(|c| c.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let events = decision.events;
+        let public = on_top(ctx, &events, |ctx| {
+            cards
+                .iter()
+                .filter_map(|card| card.as_object().cloned())
+                .map(|card| crate::board::card::public_pure(ctx, card).map(Value::Object))
+                .collect::<Result<Vec<Value>, Rejection>>()
+        })?;
+        Ok(Committed {
+            card_ids,
+            events,
+            public,
+        })
     }
 
     fn public_card(&self, view: &dyn View, config: &Config, card_id: &str) -> Option<Value> {
-        let _ = (view, config, card_id);
-        todo!("P1-12: wire P1-06's public card shape (swarmhub/board.py:263-439)")
+        // v1 `board._public(board._raw(card_id))`; `_raw` raises `KeyError` for an unknown card.
+        let card = crate::board::card::raw_in(view, card_id).ok()?;
+        let inputs = crate::board::card::PublicInputs::default();
+        crate::board::card::public(view, config, kordlet_types::TsUs(0), card, &inputs)
+            .ok()
+            .map(Value::Object)
     }
 
     fn delegate_evidence_answer(
@@ -234,13 +274,11 @@ impl Host for crate::evidence_q::Live {
         body: &Doc,
         context: &ActionContext,
     ) -> Result<Decision, Rejection> {
-        let _ = (ctx, run_id, body, context);
-        todo!("P1-12: wire P1-06/P1-07's `followups.execute` (swarmhub/followups.py)")
+        crate::answers::followup_execute(ctx, run_id, body, context)
     }
 
     fn followup_refresh_actions(&self, ctx: &mut Ctx<'_>, run_id: &str) -> Vec<NewEvent> {
-        let _ = (ctx, run_id);
-        todo!("P1-12: wire P1-06's `followups.refresh_actions` (swarmhub/followups.py)")
+        crate::answers::refresh_actions(ctx.view, run_id)
     }
 
     fn history_question(
@@ -250,13 +288,11 @@ impl Host for crate::evidence_q::Live {
         question: &Doc,
         receipt: Option<(String, Value)>,
     ) -> Result<Decision, Rejection> {
-        let _ = (ctx, run, question, receipt);
-        todo!("P1-12: wire P1-10's `session_history.enqueue_question` (swarmhub/session_history.py)")
+        crate::answers::history_question(self, ctx, run, question, receipt)
     }
 
     fn deploy_intent(&self, text: &str) -> Option<String> {
-        let _ = text;
-        todo!("P1-12: wire P1-08's `environments.deploy_intent` (swarmhub/environments.py)")
+        crate::environments::deploy_intent(text).map(str::to_string)
     }
 
     fn deploy_request(
@@ -267,33 +303,48 @@ impl Host for crate::evidence_q::Live {
         actor: &str,
         owner: bool,
     ) -> Result<(Value, Vec<NewEvent>), Rejection> {
-        let _ = (ctx, run, environment, actor, owner);
-        todo!("P1-12: wire P1-08's `environments.request` (swarmhub/environments.py)")
+        crate::environments::request(ctx, run, environment, actor, owner).map(|(events, answer)| (answer, events))
     }
+
+    // The four `live.*` reads below belong to P1-19 (live feed, transcript and steering). They read the live
+    // transcript, which no `View` offers, and the clock. Until P1-19 replaces them they answer as v1 does when no
+    // live session was reported: no question is taken for a progress question (every question goes to an agent),
+    // and there is no recent activity to show.
 
     fn is_progress_question(&self, text: &str) -> bool {
         let _ = text;
-        todo!("P1-12: wire P1-19's `live.is_progress_question` (swarmhub/live.py:377-383)")
+        false
     }
 
     fn run_status_text(&self, view: &dyn View, run: &Run) -> String {
-        let _ = (view, run);
-        todo!("P1-12: wire P1-19's `live.run_status_text` (swarmhub/live.py)")
+        let _ = view;
+        run.to_v1()
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
     }
 
     fn live_activity(&self, view: &dyn View, step: &Value) -> Value {
         let _ = (view, step);
-        todo!("P1-12: wire P1-19's `live.live_activity` (swarmhub/live.py)")
+        json!([])
     }
 
     fn workspace_facts(&self, view: &dyn View, project: &str) -> Value {
-        let _ = (view, project);
-        todo!("P1-12: wire P1-19's `live.workspace_facts` (swarmhub/live.py)")
+        let _ = view;
+        json!({"project": project, "workspace_status": "", "active_agents": []})
     }
 
     fn delegated_source(&self, ctx: &mut Ctx<'_>, delegated: &Value, run: &Run) -> Result<Option<Value>, Rejection> {
-        let _ = (ctx, delegated, run);
-        todo!("P1-12: wire P1-06/P1-07's `followups.verified_source` and `_copy_bundle`")
+        // v1 `verified_source(c, delegated, verify_bytes=True)`. The bytes are the shell's to re-hash, and the
+        // bundle copy of `_copy_bundle` is the content store's (`ci_recovery::create_child`), so the answer step
+        // records the delegate's own bundle identity.
+        let _ = run;
+        let Some(doc) = delegated.as_object() else {
+            return Ok(None);
+        };
+        let source = crate::board::deps::verified_source(ctx.view, ctx.config, doc)?;
+        Ok(Some(crate::publication::state::source_value(&source)))
     }
 
     fn eligible_workers(
@@ -303,8 +354,39 @@ impl Host for crate::evidence_q::Live {
         run: &Run,
         scope: &crate::answers::EligibleScope,
     ) -> Vec<String> {
-        let _ = (ctx, probe, run, scope);
-        todo!("P1-12: wire P1-05's `_eligible` over the scope's workers (swarmhub/controller.py:483-549)")
+        use crate::answers::EligibleScope;
+        let run_doc = run.to_v1();
+        let workers: Vec<Value> = ctx.view.workers().iter().map(V1Entity::to_v1).collect();
+        let now_s = ctx.now.0 as f64 / 1e6;
+        let (docs, jobs): (Vec<Value>, Vec<Value>) = match scope {
+            // v1 `[{**w, "last_seen": time.time()} for w in workers]`: copies that never refresh a real worker.
+            EligibleScope::Structural => (
+                workers
+                    .into_iter()
+                    .map(|mut w| {
+                        w["last_seen"] = json!(now_s);
+                        w
+                    })
+                    .collect(),
+                Vec::new(),
+            ),
+            EligibleScope::Fresh => (workers, Vec::new()),
+            EligibleScope::Loaded(ids) => (
+                ids.iter()
+                    .filter_map(|id| workers.iter().find(|w| w.get("id").and_then(Value::as_str) == Some(id)))
+                    .cloned()
+                    .collect(),
+                ctx.view.running_steps().iter().map(V1Entity::to_v1).collect(),
+            ),
+        };
+        crate::sched::eligible::eligible_docs(ctx.view, ctx.config, ctx.now, probe, &run_doc, &docs, &jobs)
+            .map(|found| {
+                found
+                    .iter()
+                    .filter_map(|w| w.get("id").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn retry_advice(&self, view: &dyn View, config: &Config, run: &Run, step: &Step, now: TsUs) -> Value {
@@ -1056,146 +1138,20 @@ fn retry_reason(view: &dyn View, config: &Config, now: TsUs, draft: &Doc, job: O
     None
 }
 
-/// v1's `_work_block_reason(run)` (`task_management.run_block_reason` followed by `ci_recovery.run_block_reason`):
-/// why no new work may start for a run, or `None`.
+/// v1's `_work_block_reason(run)` (`controller.py:345-347`, which is `ci_recovery.run_block_reason`: the
+/// `task_management` lifecycle gate, then the gates of a CI recovery lineage): why no new work may start for a run,
+/// or `None`.
 ///
-/// The owners of these rules are P1-06 (`task_management`, the board) and P1-08 (`ci_recovery`). They are restated
-/// here, line by line and reading only what v1 reads, so this package does not wait on them; the tests below pin v1's
-/// answers. A second copy invites drift, so P1-12 replaces this body with calls to the two owners' functions when
-/// both exist (hand-off item, see the module documentation).
-///
-/// Two readings are deliberately v1's and not the typed entities': a task's lifecycle comes from the
-/// `task_lifecycle:<card>` setting alone (`task_management.lifecycle`; the stored card never carries `deleted_at`),
-/// and a document field that is `null` is a value, not a missing key (`root.get("ci_autofix", default)` is `None`,
-/// which is not `True`).
+/// P1-12 replaced the restatement this package carried with the owners' function (`ci_recovery::run_block_reason`,
+/// P1-08, which calls P1-06's lifecycle rules), so one copy remains. Where v1 raises (a broken lineage read), the
+/// error's text is the reason: the request is refused either way.
 pub fn work_block_reason(view: &dyn View, config: &Config, run: &Run, now: TsUs) -> Option<String> {
-    let doc = run.to_v1();
-    let flag = |key: &str| doc.get(key).is_some_and(truthy);
-    if flag("task_deleted") {
-        return Some("This task was deleted. Restore its card and explicitly restart to create new work.".into());
+    match crate::ci_recovery::run_block_reason(view, config, &run.to_v1(), now) {
+        Ok(reason) => reason,
+        Err(Rejection::BadRequest(text) | Rejection::Conflict(text) | Rejection::Forbidden(text)) => Some(text),
+        Err(Rejection::NotFound) => Some("CI recovery task lineage requires owner reconciliation.".into()),
+        Err(Rejection::RateLimited) => Some("Rate limited".into()),
     }
-    if flag("task_dependency_blocked") {
-        return Some("A prerequisite was deleted during this run. Explicitly restart its card after the prerequisite is restored and complete.".into());
-    }
-    // `task_management.lifecycle(c, card_id)`: (`deleted_at`, `restore_paused`) of the setting.
-    let lifecycle = |card_id: &str| -> (bool, bool) {
-        let state = view
-            .setting(&format!("task_lifecycle:{card_id}"))
-            .unwrap_or(Value::Null);
-        let pick = |key: &str| state.get(key).is_some_and(truthy);
-        (pick("deleted_at"), pick("restore_paused"))
-    };
-    let root_id = s_value(&doc, "ci_recovery_root_run_id");
-    let root_card = s_value(&doc, "ci_recovery_root_card_id");
-    if !root_id.is_empty() || !root_card.is_empty() {
-        let root = if root_id.is_empty() { None } else { view.run(root_id) };
-        let lineage_broken = match &root {
-            None => true,
-            // v1 compares `root.get("card_id") != root_card` as Python values: a missing key and `null` are both
-            // `None`, so a root without a card matches a lineage that names none.
-            Some(root) => {
-                root.id() == run.id()
-                    || root.project() != run.project()
-                    || root.to_v1().get("card_id").unwrap_or(&Value::Null)
-                        != doc.get("ci_recovery_root_card_id").unwrap_or(&Value::Null)
-            }
-        };
-        if lineage_broken {
-            return Some("CI recovery task lineage requires owner reconciliation.".into());
-        }
-        let (deleted, paused) = lifecycle(root_card);
-        if root
-            .as_ref()
-            .is_some_and(|r| r.to_v1().get("task_deleted").is_some_and(truthy))
-            || deleted
-            || paused
-        {
-            return Some(
-                "The original CI task was deleted or restored paused. Explicitly restart its card before further work."
-                    .into(),
-            );
-        }
-    }
-    let card_id = [s_value(&doc, "card_id"), s_value(&doc, "source_card_id")]
-        .into_iter()
-        .find(|c| !c.is_empty());
-    if let Some(card_id) = card_id {
-        let (deleted, paused) = lifecycle(card_id);
-        if deleted {
-            return Some("This task is in Trash. Restore it before requesting further work.".into());
-        }
-        if paused {
-            return Some("This task was restored paused. Explicitly restart its card before requesting work.".into());
-        }
-        if let Some(card) = view.card(card_id) {
-            for prerequisite in card.depends_on_cards.get().cloned().unwrap_or_default() {
-                if lifecycle(&prerequisite).0 {
-                    return Some("A prerequisite task is in Trash. Restore and complete it before continuing.".into());
-                }
-            }
-        }
-    }
-    // `ci_recovery.run_block_reason`: the bounds of a run that is part of a CI-recovery lineage.
-    if !root_id.is_empty()
-        && let Some(root) = view.run(root_id)
-    {
-        let state = view
-            .setting(&format!("ci_recovery:{}", root.id()))
-            .unwrap_or(Value::Null);
-        let first = state.get("first_failure_at").and_then(Value::as_f64);
-        let window = 72.0 * 3600.0;
-        if run.status() != Some(crate::entities::run::RunStatus::Completed)
-            && state.get("attempts").is_some_and(truthy)
-            && first.is_some_and(|f| now_secs(now) - f > window)
-        {
-            return Some("CI recovery reached its 72-hour bound; saved checkpoints require owner review".into());
-        }
-        // v1: `card = board._raw(root["card_id"]) if root.get("card_id") else {}`.
-        let card = root
-            .card_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .and_then(|id| view.card(id))
-            .map(|c| c.to_v1())
-            .unwrap_or(Value::Null);
-        let has_card = card.as_object().is_some_and(|c| !c.is_empty());
-        if has_card && card.get("run_id").and_then(Value::as_str) != Some(root.id()) {
-            return Some("The original card now has a different workflow; the historical CI repair is paused".into());
-        }
-        // The auto-fix check runs whether or not the root still has a card: with none, the root's own value and
-        // then the project's default decide.
-        // v1: `card.get("ci_autofix", root.get("ci_autofix", c.project(root["project"]).get("ci_autofix", True)))
-        // is not True`: a stored `null` is a value and blocks.
-        let project_default = effective_projects(view, config)
-            .get(root.project())
-            .and_then(|p| p.get("ci_autofix").cloned())
-            .unwrap_or(Value::Bool(true));
-        let root_doc = root.to_v1();
-        let autofix = card
-            .get("ci_autofix")
-            .or_else(|| root_doc.get("ci_autofix"))
-            .cloned()
-            .unwrap_or(project_default);
-        if doc.get("recovery_kind").and_then(Value::as_str) != Some("destination_update")
-            && autofix != Value::Bool(true)
-        {
-            return Some("CI auto-fix is disabled for the original task; the saved repair checkpoint is paused".into());
-        }
-        if has_card {
-            let action = s_value(&card, "completion_action");
-            if card.get("target_branch") != doc.get("target_branch") || !matches!(action, "merge" | "deploy") {
-                return Some(
-                    "The original task publication policy or destination changed; reconcile the saved CI repair".into(),
-                );
-            }
-            if card.get("assignment_explicit").is_some_and(truthy) && card.get("assignee") != doc.get("assignee") {
-                return Some(
-                    "The original task assignment changed; reconcile the saved CI repair before dispatch".into(),
-                );
-            }
-        }
-    }
-    None
 }
 
 // ------------------------------------------------------------------------------------------------------------
@@ -3133,7 +3089,7 @@ mod tests {
     fn ci_recovery_stops_after_its_window_and_when_the_original_card_moved_on() {
         use crate::entities::card::Card;
         use crate::view::MemView;
-        let config = Config::default();
+        let config = Config::from_v1(&json!({"projects": {"demo": {}}}));
         let mut view = MemView::new();
         view.put(
             &Run::from_v1(
@@ -3212,7 +3168,13 @@ mod tests {
         // Without a value of its own the project's default decides, and an unset default is `true`.
         let view = with_root(json!({"id": "root", "project": "demo", "status": "failed"}));
         assert_eq!(work_block_reason(&view, &enabled, &repair, now), None);
-        assert_eq!(work_block_reason(&view, &Config::default(), &repair, now), None);
+        let unset = Config::from_v1(&json!({"projects": {"demo": {}}}));
+        assert_eq!(work_block_reason(&view, &unset, &repair, now), None);
+        // v1 evaluates `c.project(root["project"])` eagerly, so a project that is no longer enrolled refuses.
+        assert_eq!(
+            work_block_reason(&view, &Config::default(), &repair, now).as_deref(),
+            Some("Project is not enrolled")
+        );
         let off = Config::from_v1(&json!({"projects": {"demo": {"ci_autofix": false}}}));
         assert_eq!(work_block_reason(&view, &off, &repair, now).as_deref(), Some(disabled));
         // A stored `null` is a value that is not `True`, so it blocks even where the project default allows.
