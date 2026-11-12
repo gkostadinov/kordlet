@@ -271,6 +271,43 @@ async fn a_slow_subscriber_is_told_to_resync_and_does_not_block_the_writer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscriber_catching_up_while_the_writer_commits_is_not_told_to_resync() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::at(T0);
+    let journal = open_journal(dir.path(), clock.clone());
+    let mut cfg = config();
+    cfg.limits.bus.lag = 4;
+    cfg.limits.bus.ring = 8;
+    cfg.limits.bus.catch_up_batch = 3;
+    let h = start(journal, clock, cfg, Extensions::default());
+    for n in 0..20 {
+        ok(&h, cmd("test:set:before", json!(n))).await;
+    }
+    let mut catching_up = h.subscribe(0);
+    assert!(matches!(catching_up.next().await, Some(StreamItem::Event(e)) if e.seq == 1));
+    // Far more than the live channel holds commits while the subscriber is still reading old events.
+    for n in 0..20 {
+        ok(&h, cmd("test:set:during", json!(n))).await;
+    }
+    let head = h.live().last_seq();
+    let mut seqs = vec![1];
+    while seqs.len() < head as usize {
+        match catching_up.next().await {
+            Some(StreamItem::Event(e)) => seqs.push(e.seq),
+            other => panic!("a catching-up subscriber got {other:?}"),
+        }
+    }
+    assert_eq!(seqs, (1..=head).collect::<Vec<_>>());
+    // Caught up: the subscriber now waits on the live channel, which must not hold the backlog against it.
+    let (next, _) = tokio::join!(catching_up.next(), ok(&h, cmd("test:set:after", json!(1))));
+    assert!(
+        matches!(next, Some(StreamItem::Event(ref e)) if e.seq == head + 1),
+        "{next:?}"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ephemeral_frames_fan_out_from_memory_only() {
     let dir = tempfile::tempdir().unwrap();
     let clock = ManualClock::at(T0);

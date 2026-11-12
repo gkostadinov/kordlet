@@ -227,7 +227,10 @@ impl SubState {
                 self.live = true;
             }
             let incoming = if !self.live && self.cursor < self.bus.last_seq() {
-                // Behind what was published: the ring, or the journal when the ring no longer reaches back.
+                // Behind what was published: the ring, or the journal when the ring no longer reaches back. The
+                // live receiver restarts at the tail first: whatever it skips is in the ring or the journal, so a
+                // long catch-up is never mistaken for a slow subscriber. The cursor drops duplicates.
+                self.rx = self.rx.resubscribe();
                 let batch = match self.bus.ring_after(self.cursor) {
                     Some(batch) => batch,
                     None => self.bus.journal_after(self.cursor).await,
