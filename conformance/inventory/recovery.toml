@@ -73,7 +73,7 @@ scenarios = ["a-manual-review-finding-stops-for-an-owner-repair-in-the-implement
 
 [[test]]
 test = "tests/test_recovery.py::test_authentication_and_quota_prefer_authorized_healthy_alternatives"
-scenarios = ["a-quota-failure-goes-to-an-authorized-healthy-alternative-only"]
+scenarios = ["an-account-or-runtime-failure-goes-to-an-authorized-healthy-alternative-only"]
 
 [[test]]
 test = "tests/test_recovery.py::test_pins_capabilities_harness_policy_and_busy_workers_do_not_expand_scope"
