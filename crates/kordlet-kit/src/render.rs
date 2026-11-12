@@ -4,6 +4,11 @@
 //! Every budget, clip, conditional section and joined list of v1's prompt builders is computed by the domain package
 //! that owns the prompt and arrives as finished text in the key's `PromptVars`. Values are inserted verbatim and never
 //! scanned again, so a value that contains `{{name}}` stays literal text.
+//!
+//! One contract note for the domain: v1's evidence answer ends `...\nController evidence:\n<evidence>\nConversation:\n
+//! <recent messages as JSON>\nQuestion:\n<question>` (`swarmhub/controller.py:2861-2879`). `EvidenceAnswerVars` has no
+//! conversation field, so the package that builds it (P1-09) puts `\nConversation:\n<json>` at the end of `facts`;
+//! the integration test `the_answer_prompt_carries_v1s_conversation_at_the_end_of_facts` pins that frame.
 
 use kordlet_domain::{PromptKey, PromptVars, Prompts, Rendered};
 

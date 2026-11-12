@@ -2,7 +2,8 @@
 //!
 //! Every kit is validated when it is loaded (`crate::validate`), so a loaded kit always renders every prompt key.
 //! Only [`Kit::load_embedded`] loads a tree as the builtin kit. [`Kit::from_tree`] and [`Kit::load_dir`] load
-//! variants with the owner's denylist; a caller that needs another policy uses the `_with` forms.
+//! variants with the owner's denylist; a caller that needs another policy uses the `_with` forms. Only this crate can
+//! build a builtin policy (`Policy::builtin` is crate-private), so no other crate can load a tree as L0.
 
 use std::path::Path;
 

@@ -2,13 +2,14 @@
 
 use std::path::Path;
 
-use kordlet_domain::prompts::{ImplementTaskVars, PlanBriefVars, ReviewBriefVars};
+use kordlet_domain::prompts::{EvidenceAnswerVars, ImplementTaskVars, PlanBriefVars, ReviewBriefVars};
 use kordlet_domain::{PromptKey, PromptVars, Prompts};
 use kordlet_kit::Kit;
 use kordlet_kit::format::{KitTree, ReviewStandards};
 use kordlet_kit::hash::tree_hash;
 use kordlet_kit::load::{embedded_tree, read_dir_tree};
 use kordlet_kit::render::{UNUSED_FIELDS, placeholders};
+use kordlet_types::hash::sha256_hex;
 use serde_json::{Value, json};
 
 /// v1's `REVIEW_STANDARD` (`swarmhub/controller.py:30-34`).
@@ -100,8 +101,10 @@ fn conforms(value: &Value, schema: &Value) -> bool {
 }
 
 /// The kit's half of the plan's scripted-reviewer scenario: the review contract accepts an approval with P2 and P3
-/// follow-ups and the advisory helpers find them. The end-to-end half (a pipeline proceeds and records the
-/// follow-ups) is owed to P1-12, where the domain runs reviews; v1 gates on `approved` alone.
+/// follow-ups and the advisory helpers find them. The end-to-end half (a pipeline proceeds and keeps the follow-ups in
+/// the stored summary) needs the domain's review flow; it is reported to the orchestrator for P1-12's test list,
+/// together with a test that the domain's repair-round builder output reaches the review prompt. v1 gates on
+/// `approved` alone.
 #[test]
 fn a_scripted_reviewer_approving_with_follow_ups_proceeds_and_records_them() {
     let kit = kit();
@@ -286,10 +289,11 @@ fn data_files_are_served_by_path() {
     assert!(kit.data("kit.toml").unwrap().contains("layer = \"L0\""));
     assert_eq!(kit.data("missing.toml"), None);
     let prompts = kit.data_paths("prompts/code-change/");
-    let templates: Vec<&str> = prompts.iter().copied().filter(|path| path.ends_with(".md")).collect();
-    assert_eq!(templates.len(), PromptKey::ALL.len());
+    // Subset checks only: later packages add kit files without editing this test.
+    for key in PromptKey::ALL {
+        assert!(prompts.contains(&kit.prompt_path(*key).as_str()), "{key:?}");
+    }
     assert!(prompts.contains(&"prompts/code-change/fragments.toml"));
-    assert_eq!(prompts.len(), PromptKey::ALL.len() + 1);
     let fragments: toml::Table = toml::from_str(&text(&kit, "prompts/code-change/fragments.toml")).unwrap();
     assert!(
         fragments["recovery"]["generic"]
@@ -300,10 +304,8 @@ fn data_files_are_served_by_path() {
     let mut sorted = prompts.clone();
     sorted.sort_unstable();
     assert_eq!(prompts, sorted);
-    assert_eq!(
-        kit.data_paths("schemas/"),
-        vec!["schemas/plan.json", "schemas/review.json"]
-    );
+    let schemas = kit.data_paths("schemas/");
+    assert!(schemas.contains(&"schemas/plan.json") && schemas.contains(&"schemas/review.json"));
     assert_eq!(kit.file("review/rubric.md"), Some(V1_REVIEW_STANDARD.as_bytes()));
     let plan: Value = serde_json::from_str(&text(&kit, "schemas/plan.json")).unwrap();
     assert_eq!(plan["required"], json!(["summary", "tasks"]));
@@ -337,12 +339,24 @@ fn the_hash_is_stable_across_platforms() {
     assert_eq!(tree_hash(&KitTree::new()).len(), 64);
 }
 
-/// The builtin kit's bytes are pinned: an editor that adds a final newline, converts line endings or changes a word
-/// in a template changes this hash. A deliberate kit change updates the constant in the same commit.
+/// The files whose bytes must stay v1's are pinned one by one: an editor that adds a final newline, converts line
+/// endings or changes a word in one of them changes its hash. Other kit files (recovery.toml, routing.toml,
+/// templates, more schemas) are added by later packages without touching this table. A deliberate change to a pinned
+/// file updates its entry in the same commit, and P1-12's prompt parity proves the new bytes against v1.
 #[test]
-fn the_builtin_kit_bytes_are_pinned() {
-    assert_eq!(kit().hash(), BUILTIN_HASH);
+fn the_v1_verbatim_files_are_pinned() {
     let kit = kit();
+    for (path, expected) in V1_VERBATIM {
+        let bytes = kit
+            .file(path)
+            .unwrap_or_else(|| panic!("the builtin kit has no {path}"));
+        assert_eq!(sha256_hex(bytes), *expected, "{path}");
+    }
+    // Every prompt template is pinned.
+    for key in PromptKey::ALL {
+        let path = kit.prompt_path(*key);
+        assert!(V1_VERBATIM.iter().any(|(p, _)| *p == path), "{path} is not pinned");
+    }
     // repair.md is the one template that ends with a newline, as v1's text does.
     for key in PromptKey::ALL {
         let template = text(&kit, &kit.prompt_path(*key));
@@ -350,4 +364,98 @@ fn the_builtin_kit_bytes_are_pinned() {
     }
 }
 
-const BUILTIN_HASH: &str = "d62de05a368b1b99534258d28ba2c20818375608713f45d049d637b9ed02145d";
+/// The whole-tree hash is deterministic: the same tree gives the same hash, through every loader. (The golden value
+/// of the hash function itself is pinned on a small synthetic tree in `hash.rs`.)
+#[test]
+fn the_kit_hash_is_deterministic() {
+    let a = Kit::load_embedded();
+    let b = Kit::load_embedded();
+    assert_eq!(a.hash(), b.hash());
+    assert_eq!(a.hash(), tree_hash(&embedded_tree()));
+}
+
+const V1_VERBATIM: &[(&str, &str)] = &[
+    (
+        "prompts/code-change/answer.md",
+        "18f8f0882d2831754d8789f5592d11cafbb553e87311f1b495aa7250dd5f2f61",
+    ),
+    (
+        "prompts/code-change/brainstorm.md",
+        "9f247d7522abd5f78720ba2e81ec3fa1313a5ab9e4c79846a6129bf4c05a3804",
+    ),
+    (
+        "prompts/code-change/ci-repair.md",
+        "bf6fe1bc9b14267adcfea2a74eeb99a2ce3f5f1ad29974bc188452d07cbf5a40",
+    ),
+    (
+        "prompts/code-change/combine.md",
+        "e216ab4bb2dd693e839bd0c4ef4e8855fffce47892e888baa4f1020cfa3033fe",
+    ),
+    (
+        "prompts/code-change/destination-update.md",
+        "389b03d9c08c349607e8e8a7513ca749b34a32bbc9b76e80edc1d7c3448f2a74",
+    ),
+    (
+        "prompts/code-change/fragments.toml",
+        "032cba7e6d09a59f4bad44d4b3e4dd79ad4ca023a02ef94ab9f6ff54062dd205",
+    ),
+    (
+        "prompts/code-change/implement.md",
+        "ec1aefd522ceea4dbc16cd07da0dccd9fce23abef66cb24e561eb6956c67f536",
+    ),
+    (
+        "prompts/code-change/plan.md",
+        "912ffa331aeddca1b25badad1dcb848b5ecb60601719ccd06069ff0a7094dd54",
+    ),
+    (
+        "prompts/code-change/repair.md",
+        "e7a6db90eb35047d5a1065a6bde78b3b71876d6d78aab13e75ee6a04f3a29c1e",
+    ),
+    (
+        "prompts/code-change/review.md",
+        "3f4ea9497bf0664250c6925af60f5f6e2e405e3724dc508edadb6dd40b17e435",
+    ),
+    (
+        "review/rubric.md",
+        "cac9114760767f6bf58893e097a2b1450c5aca6c78c1e21a3557fd40a368c6f7",
+    ),
+    (
+        "schemas/plan.json",
+        "3115ce828a833da5a2ed2083bdefb32f0a85339cdefb57d20826a7fcbe19e5a4",
+    ),
+    (
+        "schemas/review.json",
+        "61590cf9cad4bd5fc1d1f6ae443f1834eebfd88d1676d0a6dc6ae4405737adb5",
+    ),
+];
+
+/// v1 builds the evidence answer as `prefix + "\nController evidence:\n" + evidence + "\nConversation:\n" + recent +
+/// "\nQuestion:\n" + text` (`swarmhub/controller.py:2861-2879`). `EvidenceAnswerVars` has no conversation field, so
+/// the domain package that builds the answer (P1-09) appends `"\nConversation:\n" + <json of the last messages>` to
+/// `facts`; this test pins that the template then reproduces v1's frame byte for byte. When the shared contract gains a
+/// `conversation` field, the template places it and this test changes with it.
+#[test]
+fn the_answer_prompt_carries_v1s_conversation_at_the_end_of_facts() {
+    let kit = kit();
+    let context = "PREFIX\nRun:\n{\"idea\": \"x\"}";
+    let evidence = "{\"omitted_jobs\": 0, \"jobs\": []}";
+    let recent = "[{\"role\": \"user\", \"text\": \"hi\"}]";
+    let question = "What changed?";
+    let rendered = kit.render(
+        PromptKey::EvidenceAnswer,
+        &PromptVars::EvidenceAnswer(EvidenceAnswerVars {
+            question: question.into(),
+            context: context.into(),
+            facts: format!("{evidence}\nConversation:\n{recent}"),
+        }),
+    );
+    let template = text(&kit, "prompts/code-change/answer.md");
+    let prefix = template
+        .split("{{context}}")
+        .next()
+        .expect("the answer template starts with v1's prefix");
+    assert_eq!(
+        rendered.text,
+        format!("{prefix}{context}\nController evidence:\n{evidence}\nConversation:\n{recent}\nQuestion:\n{question}")
+    );
+}
