@@ -222,7 +222,9 @@ impl Host for crate::evidence_q::Live {
     }
 
     fn retry_step(&self, ctx: &mut Ctx<'_>, run: &Run, step: &Step, reason: &str) -> Vec<NewEvent> {
-        crate::operator::retry_step(ctx, run, step, reason)
+        // `preserve_harness=True` (`swarmhub/brainstorm.py:489`): a brainstorm round is retried with the agent the
+        // owner chose, never with the other one.
+        crate::operator::try_retry_step(ctx, run, step, reason, true).unwrap_or_default()
     }
 
     fn classify_failure(&self, step: &Step) -> Classification {

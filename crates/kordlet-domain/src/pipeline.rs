@@ -1256,6 +1256,17 @@ pub fn public_step(view: &dyn View, config: &Config, step: &Step, now: TsUs) -> 
     if let (Value::Object(map), Some(polling)) = (&mut public, crate::publication::state::polling(view, step)) {
         map.insert(crate::publication::state::POLLING_KEY.to_string(), polling);
     }
+    // A heartbeat renews a lease without an event, in the lease row; v1 renewed `lease_until` on the job document,
+    // which is what a client (and the conformance runner) reads to know how long a lease still lasts.
+    if step.status() == Some(step::StepStatus::Running)
+        && let (Value::Object(map), Some(lease)) = (
+            &mut public,
+            view.lease(step.id()).filter(|l| l.attempt == step.attempt()),
+        )
+        && let Some(until) = Number::from_f64(lease.lease_until_us as f64 / 1e6)
+    {
+        map.insert("lease_until".to_string(), Value::Number(until));
+    }
     public
 }
 

@@ -1059,9 +1059,33 @@ fn message_inner(
         extra["dispatch_message"] = json!("This run's source is no longer enrolled for a new checkout.");
     }
     if let (Some(source), Some(delegated)) = (&delegated_source, &delegated_run) {
+        // v1 `_copy_bundle` (`followups.py:191-217`): the answer step gets a bundle of its own, a new artifact of the
+        // question's run and of this step that records where it came from. The bytes are in the content store by
+        // checksum, so only the metadata is new.
+        let mut bundle = source.get("bundle").cloned().unwrap_or(Value::Null);
+        if let Some(original) = bundle.get("id").and_then(Value::as_str).map(str::to_string) {
+            let origin = ctx
+                .view
+                .entity(crate::complete::ARTIFACT_KIND, &original)
+                .unwrap_or_else(|| json!({}));
+            let artifact_id = new_id("artifact", ctx.now, ctx.entropy);
+            let meta = json!({"id": artifact_id, "name": "continuation.bundle", "sha256": bundle.get("sha256"),
+                "size": origin.get("size"), "run_id": run.id(), "project": run.project(), "job_id": step.id(),
+                "kind": "git_bundle", "suffix": ".bundle", "mime": "application/octet-stream",
+                "created_at": stamp(ctx.now),
+                "provenance": {"source_run_id": origin.get("run_id"), "source_conversation_run_id": run.id(),
+                    "source_artifact_id": original}});
+            events.push(fields_set(
+                crate::complete::ARTIFACT_KIND,
+                &artifact_id,
+                obj_of(meta),
+                vec![],
+            ));
+            bundle["id"] = json!(artifact_id);
+        }
         extra["delegated_source"] = json!({"base_commit": source.get("base_commit"), "head": source.get("head"),
             "source_context": source.get("source_context"), "source_run_id": s(delegated, "id"),
-            "bundle": source.get("bundle")});
+            "bundle": bundle});
     }
     step_set(&mut events, step.id(), extra, &[]);
     // v1 raises from here when the worker list is invalid, which refuses the whole question.
