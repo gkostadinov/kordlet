@@ -590,7 +590,9 @@ pub(crate) const STEP: EntityKind = step_entity::KIND;
 pub(crate) const MESSAGE: EntityKind = message::KIND;
 
 // ---------------------------------------------------------------------------------------------------------------
-// Ports of small pure helpers other packages own, with no seam yet (see the module's deviations).
+// Ports of small pure helpers other packages own, with no seam yet. P1-06 (`board/trash.rs`, `board/deps.rs`) and
+// P1-07 (`publication/authority.rs`) port the same v1 functions; P1-12 keeps one copy of each and these tests guard
+// the survivor. `create_child` is v1 `followups.create_child`, which no other package ports.
 // ---------------------------------------------------------------------------------------------------------------
 
 /// v1 `task_management.lifecycle` (`task_management.py:18`).
@@ -686,10 +688,12 @@ pub fn merge_proof_verified(project: &Value, proof: &Value) -> bool {
     let Some(number) = py_int(g(proof, "pr_number")) else {
         return false;
     };
-    let repo = match g(project, "github_repo") {
-        Value::String(s) => s.clone(),
-        Value::Null => String::new(),
-        other => py_dumps(other, true),
+    // v1 `str(project.get("github_repo", ""))`: a missing key is "", an explicit null is "None".
+    let repo = match project.get("github_repo") {
+        None => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Null) => "None".into(),
+        Some(other) => py_dumps(other, true),
     };
     number > 0 && gs(proof, "pr_url") == Some(format!("https://github.com/{repo}/pull/{number}").as_str())
 }
@@ -937,6 +941,7 @@ fn assignee(view: &dyn View, project_id: &str, project: &Value, value: &Value) -
     let mut result = json!({"harness": harness});
     if truthy(g(&value, "worker_id")) {
         let worker_id = gs(&value, "worker_id").ok_or_else(|| value_error("Invalid assigned worker"))?;
+        crate::destination::identifier(worker_id, "assigned worker")?;
         if let Some(worker) = view.worker(worker_id).map(|w| w.to_v1()) {
             let in_list = |key: &str, item: &Value| g(&worker, key).as_array().is_some_and(|a| a.contains(item));
             if !in_list("projects", &json!(project_id)) || !in_list("harnesses", &harness) {
@@ -996,6 +1001,22 @@ pub(crate) fn create_child(
     }
     if !is_sha(&req.base_commit) || !is_sha(&req.source_head) {
         return Err(value_error("Continuation requires exact source revisions"));
+    }
+    if req.source_bundle.is_object() {
+        // v1 `_copy_bundle` (`followups.py:191-199`): the bundle belongs to the parent or to its verified delegate.
+        // Its size (1 byte to 20 MiB) and checksum are the content store's to enforce when the shell copies bytes.
+        let source_run_id = gs(&req.source_bundle, "id")
+            .and_then(|id| work.view().entity(ARTIFACT_KIND, id))
+            .map(|m| g(&m, "run_id").clone())
+            .unwrap_or(Value::Null);
+        if source_run_id != *g(parent, "id") {
+            let delegated = resolve_delegate(&work.view(), work.config(), parent)?;
+            if delegated.as_ref().map(|d| g(d, "id")) != Some(&source_run_id) {
+                return Err(value_error(
+                    "Continuation source is outside the verified delegated lineage",
+                ));
+            }
+        }
     }
     let allowed: Vec<String> = get_or(&project, "allowed_harnesses", &json!(["codex", "claude"]))
         .as_array()
@@ -1512,13 +1533,24 @@ fn try_hold(work: &mut Work<'_, '_>, run_id: &str, reason: &str, resume_job: Opt
 }
 
 /// v1 `ci_recovery.hold`: park a CI-repair run at its checkpoint while its work is blocked or the controller
-/// paused. A run outside a valid lineage (v1's `ValueError`) holds nothing.
+/// paused. A run outside a valid lineage (v1's `ValueError` out of `_advance`) is still blocked, with the lineage
+/// error in its summary, so the owner sees why it stopped.
 pub fn hold(ctx: &mut Ctx<'_>, run: &Run, reason: &str, resume: Option<&Step>) -> Vec<NewEvent> {
     let mut work = Work::new(ctx);
-    match try_hold(&mut work, run.id(), reason, resume.map(Step::id)) {
-        Ok(()) => work.events,
-        Err(_) => Vec::new(),
+    if let Err(error) = try_hold(&mut work, run.id(), reason, resume.map(Step::id)) {
+        work.events.clear();
+        let cause = match &error {
+            Rejection::BadRequest(text) | Rejection::Forbidden(text) | Rejection::Conflict(text) => text.clone(),
+            Rejection::NotFound => "the original task was not found".into(),
+            Rejection::RateLimited => "rate limited".into(),
+        };
+        block(
+            &mut work,
+            run.id(),
+            &clip(&format!("{reason} CI recovery cannot hold this task: {cause}"), 1000),
+        );
     }
+    work.events
 }
 
 /// The CI-repair prompt variables (`ci_recovery.py:255-262`): the request excerpt (2,500 characters), the failed
@@ -3190,14 +3222,24 @@ mod tests {
             world.run("run-root")["ci_recovery"]["reason_code"],
             json!("ci_recovery_paused")
         );
-        // A run outside a lineage holds nothing.
+        // A run whose root is missing holds no checkpoint, but it is blocked and says why.
         let mut world = World::new();
         world.put(
             "run",
-            json!({"id": "run-x", "project": "demo", "ci_recovery_root_run_id": "run-gone"}),
+            json!({"id": "run-x", "project": "demo", "status": "running", "ci_recovery_root_run_id": "run-gone"}),
         );
         let run = world.typed_run("run-x");
-        assert!(hold(&mut world.ctx(), &run, "x", None).is_empty());
+        let events = hold(&mut world.ctx(), &run, "Controller is paused.", None);
+        world.apply(&events);
+        let held = world.run("run-x");
+        assert_eq!(held["status"], json!("blocked"));
+        assert!(
+            held["summary"]
+                .as_str()
+                .unwrap()
+                .starts_with("Controller is paused. CI recovery cannot hold this task: ")
+        );
+        assert_eq!(world.state("run-gone"), Value::Null);
     }
 
     /// A linked replacement that merged with an exact proof.
@@ -3356,6 +3398,94 @@ mod tests {
         let mut with_pr = direct.clone();
         update(&mut with_pr, json!({"pr_number": 3}));
         assert!(!merge_proof_verified(&enrolled, &with_pr));
+        // v1 `str(project.get("github_repo", ""))`: a missing repository is "", an explicit null is "None".
+        let mut missing = project.clone();
+        missing.as_object_mut().unwrap().remove("github_repo");
+        let bare = json!({"verified_via": "github_api", "pr_number": 3, "pr_url": "https://github.com//pull/3"});
+        assert!(merge_proof_verified(&missing, &bare));
+        let mut null = project.clone();
+        update(&mut null, json!({"github_repo": null}));
+        assert!(!merge_proof_verified(&null, &bare));
+        let none = json!({"verified_via": "github_api", "pr_number": 3, "pr_url": "https://github.com/None/pull/3"});
+        assert!(merge_proof_verified(&null, &none));
+    }
+
+    fn child_from(world: &mut World, bundle: Value) -> Result<Value, Rejection> {
+        let parent = world.run("run-root");
+        let mut ctx = world.ctx();
+        let mut work = Work::new(&mut ctx);
+        create_child(
+            &mut work,
+            &FAKE,
+            &parent,
+            ChildRequest {
+                text: "Continue".into(),
+                kind: "task",
+                merge: true,
+                deploy: false,
+                base_commit: json!(E),
+                source_context: Value::Null,
+                source_head: json!(D),
+                source_bundle: bundle,
+                seed_mode: "integration",
+                external_plan: None,
+                completion_action: json!("merge"),
+                target_branch: json!("release"),
+            },
+        )
+    }
+
+    #[test]
+    fn a_continuation_copies_only_a_bundle_of_its_own_lineage() {
+        let bundle = json!({"id": "artifact-1", "sha256": BUNDLE_SHA, "base_commit": C, "head": D});
+        let mut world = World::new();
+        assert!(child_from(&mut world, bundle.clone()).is_ok());
+        // v1 `_copy_bundle`: another run's bundle, with no verified delegation to that run, is refused.
+        let mut world = World::new();
+        world.put(
+            "run",
+            json!({"id": "run-other", "project": "demo", "status": "completed"}),
+        );
+        world.patch("artifact", "artifact-1", json!({"run_id": "run-other"}));
+        assert_eq!(
+            child_from(&mut world, bundle.clone()),
+            Err(value_error(
+                "Continuation source is outside the verified delegated lineage"
+            ))
+        );
+        let mut world = World::new();
+        let missing = json!({"id": "artifact-gone", "sha256": BUNDLE_SHA, "base_commit": C, "head": D});
+        assert_eq!(
+            child_from(&mut world, missing),
+            Err(value_error(
+                "Continuation source is outside the verified delegated lineage"
+            ))
+        );
+    }
+
+    #[test]
+    fn an_assigned_worker_must_be_a_valid_identifier() {
+        let world = World::new();
+        let project = project();
+        let good = assignee(
+            &world.view,
+            "demo",
+            &project,
+            &json!({"harness": "codex", "worker_id": "worker"}),
+        )
+        .unwrap();
+        assert_eq!(good, json!({"harness": "codex", "worker_id": "worker"}));
+        for bad in [json!("../worker"), json!("-w"), json!(7), json!("w".repeat(97))] {
+            assert_eq!(
+                assignee(
+                    &world.view,
+                    "demo",
+                    &project,
+                    &json!({"harness": "codex", "worker_id": bad})
+                ),
+                Err(value_error("Invalid assigned worker"))
+            );
+        }
     }
 
     #[test]

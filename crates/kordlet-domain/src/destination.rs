@@ -211,7 +211,9 @@ pub fn merge_stopped(run: &Value, job: &Value) -> bool {
 }
 
 /// The destination-update prompt variables (`ci_recovery.py:386-391`): the request excerpt (9,000 characters) and
-/// the destination branch. `destination_head` and `details` are not in v1's text; see the package's deviations.
+/// the destination branch. `destination_head` and `details` are not in v1's prompt text: `DestinationUpdateVars` in
+/// `prompts.rs` declares them, and the L0 template (P1-11) must leave them out to keep v1's text byte-equal, or
+/// P1-12 removes them from `DestinationUpdateVars`. `details` is always empty here.
 pub fn destination_update_vars(idea: &str, target: &str, head: &str) -> DestinationUpdateVars {
     DestinationUpdateVars {
         idea: clip(idea, 9000),
@@ -567,7 +569,11 @@ pub fn update_reads_with(
 /// v1 `start_destination_update` (`ci_recovery.py:441-495`), the owner's "bring up to date" for a stopped merge
 /// whose destination moved since the change was tested.
 ///
-/// `body` is the owner's body plus `github`, which only the facade writes: `{"checkpoint": <from update_reads>,
+/// `body` is the owner's body plus `github`, which only the facade may write. The decider has no actor, so it cannot
+/// tell a facade-written observation from a forged one: the owner facade (P1-17) must call [`update_reads`] (which
+/// refuses an owner-supplied `github`), perform the three GETs itself through forge metadata (P1-20), and only then
+/// submit `UpdateDestination` with `github` added. A typed carrier only the controller can submit would close this;
+/// it needs a change to `Cmd` outside this module. The observation is: `{"checkpoint": <from update_reads>,
 /// "branch": <GET branch>, "pulls": <GET pulls>, "compare": <GET compare>}`, with `"compare_missing": true` in place of
 /// `compare` when GitHub answered 404 (a direct push publishes the tested head only when it merges, so GitHub never
 /// saw it). The destination must differ from the tested base, must not already contain the tested head, and no
@@ -1015,6 +1021,39 @@ mod tests {
         assert!(matches!(reads(&world, json!({})), Err(Rejection::Conflict(_))));
     }
 
+    #[test]
+    fn an_owner_supplied_github_observation_is_not_honoured_on_the_owner_path() {
+        let mut world = World::new();
+        stopped_merge(&mut world, E, 1);
+        // The owner's own request is read by `update_reads`, which refuses any `github` key.
+        let forged = json!({"job_id": "job-merge", "github": observed(F)});
+        assert_eq!(
+            reads(&world, forged),
+            Err(value_error("Bringing a task up to date accepts only job_id"))
+        );
+        // Without an observation `start_update` refuses, and an observation must carry the checkpoint that
+        // `update_reads` answered for the current attempt.
+        let bare = obj(json!({"job_id": "job-merge"}));
+        assert_eq!(
+            start_update_with(&mut world.ctx(), "run-root", &bare, &FAKE).err(),
+            Some(value_error(
+                "Bringing a task up to date needs the destination read first"
+            ))
+        );
+        let mut stale = observed(F);
+        stale["checkpoint"]["attempt"] = json!(0);
+        assert!(matches!(start(&mut world, stale), Err(Rejection::Conflict(_))));
+        let mut unchecked = observed(F);
+        unchecked.as_object_mut().unwrap().remove("checkpoint");
+        assert!(matches!(start(&mut world, unchecked), Err(Rejection::Conflict(_))));
+        // A nested observation inside the owner's body is not a second channel.
+        let nested = obj(json!({"job_id": "job-merge", "github": observed(F), "body": {"github": observed(F)}}));
+        assert_eq!(
+            start_update_with(&mut world.ctx(), "run-root", &nested, &FAKE).err(),
+            Some(value_error("Bringing a task up to date accepts only job_id"))
+        );
+    }
+
     fn observed(branch_head: &str) -> Value {
         json!({"checkpoint": {"job_id": "job-merge", "attempt": 1, "base_commit": C},
                "branch": {"name": "release", "commit": {"sha": branch_head}},
@@ -1346,6 +1385,132 @@ mod tests {
                 json!({"state": {"config": {"projects": {"demo": v1_project()}}, "runs": [run], "jobs": jobs},
                        "now": NOW_S, "run_id": "run-1"})
             })
+    }
+
+    /// One change to a carried destination update: (path, key, value); a `null` value removes the key. Numeric path
+    /// segments index the state's arrays.
+    const CARRIED_MUTATIONS: &[(&[&str], &str, &str)] = &[
+        (&["runs", "0"], "recovery_kind", "\"ci_repair\""),
+        (&["runs", "0"], "cycle", "1"),
+        (
+            &["runs", "0"],
+            "tested_commit",
+            "\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"",
+        ),
+        (&["runs", "0"], "continuation", "null"),
+        (
+            &["runs", "0", "continuation"],
+            "source_head",
+            "\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"",
+        ),
+        (
+            &["runs", "0", "continuation"],
+            "source_base_commit",
+            "\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"",
+        ),
+        (&["runs", "0", "continuation"], "source_run_id", "\"run-gone\""),
+        (&["runs", "0", "continuation"], "source_run_id", "null"),
+        (&["jobs", "0"], "status", "\"failed\""),
+        (&["jobs", "0", "result", "data", "integration"], "mechanical", "1"),
+        (&["jobs", "0", "result", "data", "integration"], "identical", "false"),
+        (&["jobs", "0", "result", "data", "integration"], "identical", "1"),
+        (&["jobs", "0", "result", "data", "integration"], "identical", "null"),
+        (
+            &["jobs", "0", "result", "data", "integration"],
+            "source_head",
+            "\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"",
+        ),
+        (
+            &["jobs", "0", "result", "data", "integration"],
+            "source_base_commit",
+            "null",
+        ),
+        (
+            &["jobs", "0", "result", "data", "git"],
+            "head",
+            "\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"",
+        ),
+        (
+            &["runs", "1"],
+            "verified_commit",
+            "\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"",
+        ),
+        (&["runs", "1"], "review_job_id", "\"job-gone\""),
+        (&["runs", "1"], "review_job_id", "null"),
+        (&["jobs", "1"], "run_id", "\"run-1\""),
+        (&["jobs", "1"], "status", "\"failed\""),
+        (
+            &["jobs", "1", "result", "data", "git"],
+            "head",
+            "\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"",
+        ),
+        (&["jobs", "1", "result"], "summary", "\"{\\\"approved\\\": false}\""),
+        (&["jobs", "1", "result"], "summary", "\"{\\\"approved\\\": 1}\""),
+        (&["jobs", "1", "result"], "summary", "\"The verdict is unreadable\""),
+        (&["jobs", "1", "result"], "summary", "\"[1]\""),
+        (&["jobs", "1", "result", "data"], "approved", "true"),
+        (&["jobs", "1", "result", "data"], "approved", "false"),
+    ];
+
+    fn mutate_state(value: &mut Value, path: &[&str], key: &str, raw: &str) {
+        let mut at = value;
+        for step in path {
+            at = match step.parse::<usize>() {
+                Ok(index) => &mut at[index],
+                Err(_) => &mut at[*step],
+            };
+        }
+        let new: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+        if let Value::Object(map) = at {
+            if new.is_null() {
+                map.remove(key);
+            } else {
+                map.insert(key.to_string(), new);
+            }
+        }
+    }
+
+    fn carried_request() -> impl Strategy<Value = Value> {
+        prop::collection::vec(0..CARRIED_MUTATIONS.len(), 0..3).prop_map(|changes| {
+            let mut state = json!({"config": {"projects": {"demo": v1_project()}},
+                "runs": [
+                    {"id": "run-1", "project": "demo", "status": "running", "cycle": 0, "recovery_kind": "destination_update",
+                     "tested_commit": F, "continuation": {"source_run_id": "run-src", "source_head": D, "source_base_commit": C}},
+                    {"id": "run-src", "project": "demo", "status": "blocked", "cycle": 0, "verified_commit": D,
+                     "review_job_id": "job-r"}],
+                "jobs": [
+                    {"id": "job-i", "run_id": "run-1", "project": "demo", "stage": "implement", "cycle": 0, "status": "succeeded",
+                     "result": {"ok": true, "summary": "Applied", "data": {"git": {"base_commit": E, "head": F},
+                                "integration": {"mechanical": true, "identical": true, "source_head": D, "source_base_commit": C}}}},
+                    {"id": "job-r", "run_id": "run-src", "project": "demo", "stage": "review", "cycle": 0, "status": "succeeded",
+                     "result": {"ok": true, "summary": "{\"approved\": true}", "data": {"git": {"head": D}}}}]});
+            for index in changes {
+                let (path, key, raw) = CARRIED_MUTATIONS[index];
+                mutate_state(&mut state, path, key, raw);
+            }
+            json!({"state": state, "now": NOW_S, "run_id": "run-1"})
+        })
+    }
+
+    /// Needs a `ci_recovery.carried_review` adapter in `conformance/python/pure_shim.py` (outside this package):
+    /// built on `_with_controller`, it answers the carried review's job id or null. Run it with `--ignored` once
+    /// the adapter exists.
+    #[test]
+    #[ignore = "needs the ci_recovery.carried_review adapter in conformance/python/pure_shim.py"]
+    fn differential_destination_carried_review() {
+        let carried = std::cell::Cell::new(0u32);
+        kordlet_testkit::pyfunc::differential("ci_recovery.carried_review", carried_request(), |request| {
+            let world = world_of(&request["state"]);
+            match carried_review(&world.view, &world.run("run-1"), &FAKE) {
+                Ok(review) => {
+                    carried.set(carried.get() + u32::from(review.is_some()));
+                    json!({"value": review.map(|r| r["id"].clone())})
+                }
+                Err(Rejection::BadRequest(_)) => json!({"raises": "ValueError"}),
+                Err(other) => json!({"raises": format!("{other:?}")}),
+            }
+        });
+        assert!(carried.get() > 0, "some generated updates carry the review");
     }
 
     #[test]

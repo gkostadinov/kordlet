@@ -66,8 +66,10 @@ pub fn settings(project: &Value, name: Option<&str>) -> Result<Value, Rejection>
 
 /// v1 `auto_environment`: `staging` when it deploys automatically, else the first automatic environment.
 ///
-/// v1 takes the first in the project file's order; the configuration keeps keys sorted, so with several automatic
-/// environments and no staging this is the first by name.
+/// Accepted difference from v1: v1 takes the first in the project file's order, but the configuration's maps keep
+/// keys sorted (`serde_json` without `preserve_order`), so with several automatic environments and no `staging`
+/// this is the first by name. Keeping file order needs the configuration loader to keep an ordered environment
+/// list, outside this module.
 pub fn auto_environment(project: &Value) -> Option<String> {
     let names: Vec<String> = configured(project)
         .into_iter()
@@ -613,9 +615,25 @@ pub fn after_completion_with(ctx: &mut Ctx<'_>, run: &Run, seams: &Seams) -> Vec
         message(work, &run_id, &text, json!({"job_id": g(&job, "id")}));
         Ok(())
     };
-    match attempt(&mut work) {
-        Ok(()) => work.events,
-        Err(_) => Vec::new(),
+    let mark = work.events.len();
+    if let Err(error) = attempt(&mut work) {
+        // v1 lets the error leave `complete`; here the automatic deploy is dropped and the owner is told why.
+        work.events.truncate(mark);
+        let text = format!(
+            "Task done, but the automatic deploy could not start: {}",
+            rejection_text(&error)
+        );
+        message(&mut work, &run_id, &text, json!({"status": "blocked"}));
+    }
+    work.events
+}
+
+/// The text of a rejection, for an owner message.
+fn rejection_text(error: &Rejection) -> String {
+    match error {
+        Rejection::BadRequest(text) | Rejection::Forbidden(text) | Rejection::Conflict(text) => text.clone(),
+        Rejection::NotFound => "Not found".into(),
+        Rejection::RateLimited => "Too many requests".into(),
     }
 }
 
@@ -635,13 +653,57 @@ pub fn finished_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &Seams) -
     }
 }
 
+/// The deploy step finished but its environment can no longer be read (the project left enrollment or the
+/// environment was removed after the deploy was queued). v1 raised out of `complete` and the lost lease later
+/// reported an unknown outcome; here the outcome is recorded as unverified at once and the owner is told why.
+fn unreadable(
+    work: &mut Work<'_, '_>,
+    run_id: &str,
+    job: &Value,
+    name: &str,
+    error: &Rejection,
+) -> Result<(), Rejection> {
+    let reason = clip(&rejection_text(error), 300);
+    let now = work.now_text();
+    let record = json!({"environment": name, "head": g(job, "deploy_head"), "job_id": g(job, "id"), "status": "unverified",
+                        "health": {}, "error": reason, "completed_at": now});
+    let mut current = work.run(run_id).ok_or(Rejection::NotFound)?;
+    let mut deployments = g(&current, "deployments").as_array().cloned().unwrap_or_default();
+    deployments.push(record.clone());
+    let mut deployment = match g(&current, "deployment") {
+        v @ Value::Object(_) => v.clone(),
+        _ => json!({}),
+    };
+    update(&mut deployment, json!({"status": "unverified", "completed_at": now}));
+    update(
+        &mut current,
+        json!({"deployments": deployments, "deployment": deployment}),
+    );
+    work.put(RUN, &current);
+    work.event(
+        "deploy.unverified",
+        json!({"job_id": g(job, "id"), "environment": name, "head": g(&record, "head")}),
+        Some(run_id),
+    );
+    let text = format!(
+        "The {name} deploy command finished, but its health could not be checked: {reason}. Check the environment before deploying again."
+    );
+    message(work, run_id, &text, json!({"status": "blocked"}));
+    Ok(())
+}
+
 fn finished_in(work: &mut Work<'_, '_>, seams: &Seams, run: &Run, step: &Step) -> Result<(), Rejection> {
     let run_id = run.id().to_string();
     let job = work.step(step.id()).unwrap_or_else(|| step.to_v1());
     let name = gs(&job, "environment").unwrap_or_default().to_string();
     let health = g(g(g(&job, "result"), "data"), "health").clone();
-    let project = work.project(run.project())?;
-    let values = settings(&project, Some(&name))?;
+    let (project, values) = match work
+        .project(run.project())
+        .and_then(|project| settings(&project, Some(&name)).map(|values| (project, values)))
+    {
+        Ok(found) => found,
+        Err(error) => return unreadable(work, &run_id, &job, &name, &error),
+    };
     let ok = is_true(g(&health, "ok"))
         && g(&health, "url") == g(&values, "health_url")
         && g(&health, "revision") == g(&job, "deploy_head");
@@ -692,7 +754,13 @@ fn finished_in(work: &mut Work<'_, '_>, seams: &Seams, run: &Run, step: &Step) -
         && configured(&project).contains_key("production")
         && block_reason_in(work, &current, "production")?.is_none()
     {
-        request_in(work, seams, &run_id, "production", "kordlet", false)?;
+        let mark = work.events.len();
+        if let Err(error) = request_in(work, seams, &run_id, "production", "kordlet", false) {
+            // The healthy deploy stays recorded; only the production request is dropped, and the owner is told.
+            work.events.truncate(mark);
+            let text = format!("Production was not requested: {}", rejection_text(&error));
+            message(work, &run_id, &text, json!({"status": "blocked"}));
+        }
     }
     Ok(())
 }
@@ -1221,6 +1289,53 @@ mod tests {
         world.config.projects.insert("demo".into(), project);
         let run = world.typed_run("run-root");
         assert!(after_completion_with(&mut world.ctx(), &run, &FAKE).is_empty());
+    }
+
+    #[test]
+    fn a_deploy_whose_environment_left_enrollment_is_reported_unverified() {
+        let healthy = json!({"ok": true, "url": "https://staging.example.com/health", "revision": D});
+        // The environment was removed after the deploy was queued.
+        let mut world = done();
+        request_world(&mut world, "staging", true);
+        let mut changed = project();
+        changed["environments"].as_object_mut().unwrap().remove("staging");
+        world.config.projects.insert("demo".into(), changed);
+        let events = report(&mut world, Some(healthy.clone()), false);
+        let run = world.run("run-root");
+        assert_eq!(run["deployments"][0]["status"], json!("unverified"));
+        assert_eq!(run["deployments"][0]["head"], json!(D));
+        assert_eq!(run["deployment"]["status"], json!("unverified"));
+        assert_eq!(v1_kinds(&events), ["deploy.unverified"]);
+        assert!(
+            texts(&world).iter().any(
+                |t| t.contains("health could not be checked: Environment staging is not enrolled for this project")
+            )
+        );
+        assert_eq!(run.get("approvals"), None, "production is not requested");
+        // The project was archived (left the configuration) after the deploy was queued.
+        let mut world = done();
+        request_world(&mut world, "staging", true);
+        world.config.projects.clear();
+        let events = report(&mut world, Some(healthy), false);
+        assert_eq!(world.run("run-root")["deployment"]["status"], json!("unverified"));
+        assert_eq!(v1_kinds(&events), ["deploy.unverified"]);
+        assert!(
+            texts(&world)
+                .iter()
+                .any(|t| t.contains("health could not be checked: Project is not enrolled"))
+        );
+    }
+
+    #[test]
+    fn several_automatic_environments_without_staging_pick_the_first_by_name() {
+        let mut project = project();
+        let envs = project["environments"].as_object_mut().unwrap();
+        envs.remove("staging");
+        envs.insert("qa".into(), json!({"auto": true}));
+        envs.insert("beta".into(), json!({"auto": true}));
+        assert_eq!(auto_environment(&project).as_deref(), Some("beta"));
+        project["environments"]["staging"] = json!({"auto": true});
+        assert_eq!(auto_environment(&project).as_deref(), Some("staging"));
     }
 
     #[test]
