@@ -1,7 +1,9 @@
 # Every test of test_followup.py (questions about finished runs) and test_followups.py (action follow-ups bound to verified
 # source). The finished run of the first file is made by the oracle itself, through its whole pipeline, by a worker whose node
-# is then revoked; the verified run of the second file includes real source-bundle uploads. The merge follow-ups that need
-# GitHub's view of a branch belong to the `publication` area.
+# is then revoked; the verified run of the second file includes real source-bundle uploads. The merge follow-ups read the
+# destination branch through the repository command line, which the scenarios replace with the same kind of stand-in the
+# `projects` area uses (a process worker only provides its binary directory), so the oracle itself answers what v1's tests
+# answered by patching the reader. A test is listed as dropped only when it has to write controller state directly.
 
 area = "answers"
 
@@ -91,7 +93,7 @@ scenarios = ["a-brain-needs-the-create-scope-to-ask-for-a-new-task-and-the-owner
 
 [[test]]
 test = "tests/test_followups.py::test_task_inherits_current_project_publication_policy_capped_by_current_actor"
-dropped = "it changes the project's publication policy in the running controller; the cap by the actor is pinned by `a-brain-needs-the-create-scope...` and the policy by the `publication` area"
+dropped = "it changes the project's publication policy in the running controller, which a black-box scenario cannot do; the cap by the actor is pinned by `a-brain-needs-the-create-scope...` and the policy rules are ported as a table test of the follow-up rules in P1-06, which lists test_followups.py, against `publication::followups` (P1-07)"
 
 [[test]]
 test = "tests/test_followups.py::test_poll_refresh_tracks_child_status_without_mutating_original_completion"
@@ -103,36 +105,40 @@ scenarios = ["a-follow-up-planner-cannot-replace-the-pinned-source-head"]
 
 [[test]]
 test = "tests/test_followups.py::test_publication_overlay_requires_actual_matching_merge_proof"
-dropped = "internal controller state, which a black-box scenario cannot set (it writes a merge proof)"
+dropped = "internal controller state, which a black-box scenario cannot set (it writes a merge proof into a stored run); ported as a table test of the follow-up rules in P1-06, which lists test_followups.py, against `publication::followups` (P1-07)"
 
 [[test]]
 test = "tests/test_followups.py::test_merge_action_integrates_current_target_then_tests_reviews_and_records_real_merge_proof"
-dropped = "needs the repository's real branch heads and pull-request merge proof from GitHub, which the controller reads through its API; run in the `publication` area"
+scenarios = ["a-merge-follow-up-integrates-the-current-target-and-records-the-real-merge-proof"]
 
 [[test]]
 test = "tests/test_followups.py::test_automatic_new_task_uses_current_target_and_distinct_texts_never_dedup_as_merge"
-dropped = "needs the repository's real branch heads and pull-request merge proof from GitHub, which the controller reads through its API; run in the `publication` area"
+# The scenario reads each task's prompt and idea from the run; the integration seed the same test reads from the worker
+# workspace is checked by the merge follow-up scenario.
+scenarios = ["follow-up-tasks-use-the-current-target-and-distinct-texts-never-merge-into-one-run"]
 
 [[test]]
 test = "tests/test_followups.py::test_own_actual_merge_same_source_and_target_is_not_offered_or_prepared_again"
-dropped = "needs the repository's real branch heads and pull-request merge proof from GitHub, which the controller reads through its API; run in the `publication` area"
+# The scenario cannot observe that the repository is not queried a second time; it checks that nothing is offered, that
+# the request is blocked and that no run is created.
+scenarios = ["a-merge-follow-up-integrates-the-current-target-and-records-the-real-merge-proof"]
 
 [[test]]
 test = "tests/test_followups.py::test_verified_only_source_still_offers_merge"
-dropped = "needs the repository's real branch heads and pull-request merge proof from GitHub, which the controller reads through its API; run in the `publication` area"
+scenarios = ["a-verified-run-offers-merge-while-its-enrolled-publisher-is-fresh"]
 
 [[test]]
 test = "tests/test_followups.py::test_previously_merged_source_can_target_a_different_enrolled_branch"
-dropped = "needs the repository's real branch heads and pull-request merge proof from GitHub, which the controller reads through its API; run in the `publication` area"
+dropped = "it moves the merged run to another destination branch and enrols that branch in the running controller, which a black-box scenario cannot do (a controller restart keeps its configuration). Ported as a table test of the follow-up rules in P1-06, which lists test_followups.py, against `publication::followups` (P1-07)"
 
 [[test]]
 test = "tests/test_followups.py::test_tampered_actual_merge_receipt_fails_closed_without_already_merged_claim"
-dropped = "internal controller state, which a black-box scenario cannot set (it rewrites a merge receipt)"
+dropped = "internal controller state, which a black-box scenario cannot set (it rewrites a stored merge receipt); ported as a table test of the follow-up rules in P1-06, which lists test_followups.py, against `publication::followups` (P1-07)"
 
 [[test]]
 test = "tests/test_followups.py::test_new_task_from_merged_parent_skips_delta_only_after_current_target_ancestry_confirmation"
-dropped = "needs the repository's real branch heads and pull-request merge proof from GitHub, which the controller reads through its API; run in the `publication` area"
+scenarios = ["a-new-task-after-a-merge-skips-the-delta-only-when-the-destination-still-contains-it"]
 
 [[test]]
 test = "tests/test_followups.py::test_diverged_target_retains_exact_verified_delta_despite_parent_publication_receipt"
-dropped = "needs the repository's real branch heads and pull-request merge proof from GitHub, which the controller reads through its API; run in the `publication` area"
+scenarios = ["a-new-task-after-a-merge-keeps-the-verified-delta-when-the-destination-diverged"]

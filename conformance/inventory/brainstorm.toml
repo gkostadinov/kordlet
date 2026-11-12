@@ -54,7 +54,9 @@ scenarios = ["trash-counts-and-records-are-filtered-before-the-response"]
 
 [[test]]
 test = "tests/test_brainstorm_dependencies.py::test_verified_bundle_is_copied_to_child_and_used_by_plan_and_every_implementation"
-dropped = "needs a real Git bundle uploaded as an artifact and a checkout built from it by the worker; run in the `worktrees` area"
+# The controller's half: the copy of the bundle and where the plan and each implementation step carry it. Building a
+# checkout from the bundle is the worker's behaviour and belongs to the `worker` area.
+scenarios = ["a-dependent-card-plans-and-builds-on-a-copy-of-its-prerequisites-verified-source"]
 
 [[test]]
 test = "tests/test_brainstorm_dependencies.py::test_missing_or_tampered_prerequisite_proof_never_creates_dependent_run"
@@ -62,7 +64,9 @@ dropped = "tampers with an artifact file in the controller's private store; run 
 
 [[test]]
 test = "tests/test_brainstorm_dependencies.py::test_publishing_dependency_uses_fresh_target_and_requires_actual_merged_ancestor"
-dropped = "needs a merged pull request, a remote and a worker checkout; run in the `publication` and `worktrees` areas"
+# The controller's half: no bundle, and the merged revision the checkout must contain. Fetching the current destination
+# head and refusing a checkout without that revision are the worker's behaviour and belong to the `worker` area.
+scenarios = ["a-card-that-depends-on-a-published-prerequisite-must-contain-its-merged-head"]
 
 [[test]]
 test = "tests/test_brainstorm_followups.py::test_committed_status_is_immediate_truth_without_new_work_and_replay_is_exact"

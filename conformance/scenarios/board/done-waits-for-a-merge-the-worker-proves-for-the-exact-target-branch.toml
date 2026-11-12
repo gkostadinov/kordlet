@@ -1,0 +1,158 @@
+name = "done-waits-for-a-merge-the-worker-proves-for-the-exact-target-branch"
+area = "board"
+description = """
+A verified card in a project that enrols a merge command and a destination branch is not Done when the owner asks for
+Done: it stays in Review as merging, a merge step for the card's own destination branch is queued, and only that step's
+successful completion, with the trusted command's evidence and the merge proof for the same branch, moves the card to Done.
+The branch list that makes Done available is read through the repository tool, which this scenario replaces with a stand-in."""
+guarantees = [6, 7]
+covers = ["tests/test_board.py::test_done_waits_for_real_merge_evidence_and_exact_target"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["python3", "-m", "unittest"]]
+merge_commands = [["/trusted/merge-helper"]]
+merge_enabled = true
+merge_branches = ["main"]
+github_repo = "owner/repo"
+github_cli = "${workdir}/bin/claude"
+max_attempts = 1
+authorization = "Local conformance fixture only"
+
+[fixture.projects.standin]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "ghstub"
+kind = "process"
+harnesses = ["claude"]
+projects = ["standin"]
+
+[[fixture.repos]]
+name = "standin"
+files = { "README.md" = "fixture\n" }
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "branches"]
+times = 0
+lines = ['[{"name": "main", "protected": true}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo"]
+times = 0
+lines = ['{"full_name": "owner/repo", "name": "repo", "default_branch": "main"}']
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Add CSV export", autopilot = false, lane = "plan", target_branch = "main" }
+save = { card = "/id" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"summary": "Plan ready", "tasks": [{"id": "feature", "title": "Feature", "prompt": "Implement the requested feature", "harness": "claude", "depends_on": []}]}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "implement" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Stage done", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "test" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "test" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Tests pass", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["python3", "-m", "unittest"], returncode = 0 }] } } }
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "review" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "review" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"approved": true, "summary": "Reviewed"}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/lane", equals = "review" },
+  { pointer = "/status", equals = "verified" },
+]
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "done" }
+expect = [
+  { pointer = "/lane", equals = "review" },
+  { pointer = "/status", equals = "merging" },
+]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/claim"
+body = {}
+expect = [
+  { pointer = "/job/stage", equals = "merge" },
+  { pointer = "/job/target_branch", equals = "main" },
+]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [
+  { pointer = "/lane", equals = "review" },
+  { pointer = "/status", equals = "merging" },
+]
+
+[[step]]
+as = "worker:alpha"
+path = "/api/v1/workers/alpha/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Finished", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["/trusted/merge-helper"], returncode = 0 }], merge = { merged = true, target_branch = "main", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+method = "GET"
+path = "/api/v1/cards/${card}"
+expect = [{ pointer = "/lane", equals = "done" }]

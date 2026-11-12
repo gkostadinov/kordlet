@@ -63,7 +63,15 @@ scenarios = ["credentials-control-sequences-and-execution-fields-are-never-impor
 
 [[test]]
 test = "tests/test_hub_intake.py::test_disabled_or_invalid_intake_does_not_start_a_read"
-dropped = "its claim is that something does not happen: no read is started. A black-box scenario cannot observe a read that never occurs; ported as a Rust unit test of the intake's configuration in P1-20"
+# Covered for the two invalid configurations the controller reports, where a started command would have imported a card:
+# a command prefix that already names a hub action, and an enabled intake without a command. A disabled intake starts
+# nothing either, but the controller reports nothing about it and no event marks the moment it would have read, so a
+# scenario has nothing to wait for before it could say that no read happened; that case is ported as a Rust unit test of
+# the intake's configuration in P1-20.
+scenarios = [
+  "a-hub-command-prefix-that-names-a-hub-action-is-refused-and-nothing-is-read",
+  "an-enabled-hub-intake-without-a-command-is-reported-invalid-and-imports-nothing",
+]
 
 [[test]]
 test = "tests/test_hub_intake.py::test_unavailable_hub_preserves_cards_and_does_not_publish_raw_diagnostics"

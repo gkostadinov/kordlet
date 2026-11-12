@@ -1,0 +1,36 @@
+name = "a-hub-command-prefix-that-names-a-hub-action-is-refused-and-nothing-is-read"
+area = "hub_intake"
+description = """
+An intake whose command prefix already contains a hub action (here the archive reader) is an invalid configuration: the
+controller reports it in a word and never starts the command, even though the command would have answered with an importable
+task, so the board stays empty. The fixed read-only reads, `tasks` and `agents`, are the only ones the controller appends."""
+guarantees = [9, 15]
+covers = ["tests/test_hub_intake.py::test_disabled_or_invalid_intake_does_not_start_a_read"]
+
+[fixture.projects.approved]
+managed = true
+completion_action = "verify"
+authorization = "Observe approved existing external work"
+
+[fixture.projects.fixture]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+hub_intake = { enabled = true, command = ["${python}", "${repo.hub}/any_hub.py", "${origin.hub}", "transcripts"], project_map = { "/original/source" = "approved" }, since = "2026-01-01T00:00:00+00:00", interval_s = 15, timeout_s = 5 }
+
+[[fixture.repos]]
+name = "hub"
+files = { "any_hub.py" = "import json, subprocess, sys\nraw = subprocess.run([\"git\", \"--git-dir\", sys.argv[1], \"show\", \"main:fixture.json\"], capture_output=True, text=True, check=True).stdout\nprint(json.dumps(json.loads(raw)[sys.argv[-1]]))\n", "fixture.json" = "{\"tasks\": [{\"id\": \"task-approved-1\", \"title\": \"approved-1\", \"description\": \"Human-authorized existing work\", \"project\": \"/original/source\", \"created_by\": \"direct-codex\", \"owner\": \"direct-codex\", \"created_at\": \"2026-06-01T00:00:00+00:00\", \"updated_at\": \"2026-06-01T00:00:01+00:00\", \"status\": \"active\", \"note\": \"Stage: plan\\nInspecting the approved source\", \"claim\": {\"machine\": \"original-machine\"}}], \"agents\": [{\"id\": \"direct-codex\", \"machine\": \"original-machine\", \"tool\": \"codex\", \"thread\": \"original-chat-123\", \"heartbeat_at\": \"2026-06-01T00:00:01+00:00\"}]}" }
+
+[[step]]
+wait = { get = "/api/v1/events?after=0", timeout = "60s", until = [{ pointer = "/events/*/kind", contains = "hub_intake.unavailable" }] }
+
+[[step]]
+method = "GET"
+path = "/api/v1/events?after=0"
+expect = [{ pointer = "/events/[kind=hub_intake.unavailable]/0/data/reason", equals = "invalid_configuration" }]
+
+[[step]]
+method = "GET"
+path = "/api/v1/board"
+expect = [{ pointer = "/cards", len = 0 }]

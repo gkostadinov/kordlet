@@ -1,6 +1,8 @@
 # Every test of tests/test_board.py, tests/test_card_signals.py and tests/test_task_management.py. A test that has to
-# write controller storage directly to set up its case is listed with that reason; the behaviour it protects is
-# covered by the Rust domain tests of the package that owns it.
+# write controller storage directly to set up its case, or needs the current time written into a fixture, is listed with
+# that reason; the behaviour it protects is covered by the Rust domain tests of the package that owns it. The branch list
+# of a repository is read through the repository command line, which a scenario replaces with a stand-in (see the `projects`
+# area).
 
 area = "board"
 
@@ -18,7 +20,7 @@ scenarios = ["a-manual-card-moves-only-when-the-owner-moves-it"]
 
 [[test]]
 test = "tests/test_board.py::test_done_waits_for_real_merge_evidence_and_exact_target"
-dropped = "needs the repository's real branch list from GitHub and a merge helper; run in the `publication` area"
+scenarios = ["done-waits-for-a-merge-the-worker-proves-for-the-exact-target-branch"]
 
 [[test]]
 test = "tests/test_board.py::test_never_merge_project_policy_overrides_done_and_autopilot"
@@ -30,7 +32,10 @@ scenarios = ["a-card-assignment-pins-the-agent-and-the-machine-until-it-runs"]
 
 [[test]]
 test = "tests/test_board.py::test_worker_github_cache_is_real_fresh_and_repo_scoped"
-dropped = "needs a timestamp close to the controller's clock, which a scenario cannot compute; ported as a Rust unit test of the branch cache in P1-06"
+# The scenario takes the observation's time from a registration time the controller stamped, which a step can save and send
+# back, so no clock value is written into the file. v1's test also stores a foreign repository directly; through the
+# worker's heartbeat that observation is refused when it arrives, which the scenario checks instead.
+scenarios = ["a-workers-observed-branch-list-is-used-only-for-its-repository-and-only-while-fresh"]
 
 [[test]]
 test = "tests/test_board.py::test_unconfigured_github_never_invents_branch_names"

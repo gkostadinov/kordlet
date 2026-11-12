@@ -1,0 +1,168 @@
+name = "follow-up-tasks-use-the-current-target-and-distinct-texts-never-merge-into-one-run"
+area = "answers"
+description = """
+On one verified run the owner asks for a merge and then for two follow-up tasks with different texts. Each request becomes its
+own run, none is mistaken for another, and the two task runs start from the destination's current head with their own text as the
+idea, marked as task actions, and with their own text in the implementation step's prompt. The destination's head is read
+through the repository tool, which this scenario replaces with a stand-in."""
+guarantees = [6, 15]
+covers = ["tests/test_followups.py::test_automatic_new_task_uses_current_target_and_distinct_texts_never_dedup_as_merge"]
+
+[fixture.projects.demo]
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+completion_action = "merge"
+merge_policy = "pull_request"
+merge_enabled = true
+auto_merge = true
+merge_commands = [["@adapter:github-merge"]]
+merge_worker = "worker"
+merge_branches = ["release"]
+default_target_branch = "release"
+github_repo = "owner/repo"
+github_cli = "${workdir}/bin/claude"
+source_sync = { remote = "origin", branches = ["main", "release"], default_branch = "main" }
+max_repairs = 0
+authorization = "Local conformance fixture only"
+
+[fixture.projects.standin]
+authorization = "Local conformance fixture only"
+
+[[fixture.workers]]
+id = "worker"
+projects = ["demo"]
+machine = "fixture"
+extra = { capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "owner/repo", branches = ["release"], policy = "pull_request" }] }
+
+[[fixture.workers]]
+id = "ghstub"
+kind = "process"
+harnesses = ["claude"]
+projects = ["standin"]
+
+[[fixture.repos]]
+name = "standin"
+files = { "README.md" = "fixture\n" }
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "branches/release"]
+times = 0
+lines = ['{"name": "release", "protected": false, "commit": {"sha": "cccccccccccccccccccccccccccccccccccccccc"}}']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo", "branches"]
+times = 0
+lines = ['[{"name": "release", "protected": false}, {"name": "main", "protected": true}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/repo"]
+times = 0
+lines = ['{"full_name": "owner/repo", "name": "repo", "default_branch": "main"}']
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "The original human request", idempotency_key = "parent", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "One task", tasks = [{ id = "feature", title = "Feature", prompt = "Implement feature", harness = "codex", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "source.bundle", data = "Zml4dHVyZSBleGFjdCBpbW11dGFibGUgR2l0IGNoZWNrcG9pbnQgYnl0ZXM=" }
+save = { art_implement = "/id", sha_implement = "/sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Implemented source", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${art_implement}", sha256 = "${sha_implement}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "test" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/artifacts"
+body = { job_id = "${job}", lease_token = "${token}", name = "source.bundle", data = "Zml4dHVyZSBleGFjdCBpbW11dGFibGUgR2l0IGNoZWNrcG9pbnQgYnl0ZXM=" }
+save = { art_test = "/id", sha_test = "/sha256" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Trusted checks passed", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bundle = { id = "${art_test}", sha256 = "${sha_test}", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }, commands = [{ argv = ["@python", "check.py"], returncode = 0 }] } } }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/claim"
+body = {}
+expect = [{ pointer = "/job/stage", equals = "review" }]
+save = { job = "/job/id", token = "/job/lease_token" }
+
+[[step]]
+as = "worker:worker"
+path = "/api/v1/workers/worker/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = '{"approved":true,"summary":"Exact source independently reviewed"}', data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } } }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { kind = "merge", text = "merge", idempotency_key = "merge-first" }
+expect = [{ pointer = "/message/action/kind", equals = "merge" }]
+save = { merge_run = "/message/action/run_id" }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { kind = "task", text = "Add the first follow-up feature", idempotency_key = "first-task" }
+expect = [
+  { pointer = "/message/action/kind", equals = "task" },
+  { pointer = "/message/action/run_id", not_equals = "${merge_run}" },
+]
+save = { first_run = "/message/action/run_id" }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { kind = "task", text = "Add the second follow-up feature", idempotency_key = "second-task" }
+expect = [
+  { pointer = "/message/action/kind", equals = "task" },
+  { pointer = "/message/action/run_id", not_equals = "${merge_run}" },
+  { pointer = "/message/action/run_id", not_equals = "${first_run}" },
+]
+save = { second_run = "/message/action/run_id" }
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${first_run}"
+expect = [
+  { pointer = "/idea", equals = "Add the first follow-up feature" },
+  { pointer = "/base_commit", equals = "cccccccccccccccccccccccccccccccccccccccc" },
+  { pointer = "/continuation/action_kind", equals = "task" },
+  { pointer = "/jobs/[stage=implement]/0/prompt", contains = "Add the first follow-up feature" },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${second_run}"
+expect = [
+  { pointer = "/idea", equals = "Add the second follow-up feature" },
+  { pointer = "/base_commit", equals = "cccccccccccccccccccccccccccccccccccccccc" },
+  { pointer = "/continuation/action_kind", equals = "task" },
+  { pointer = "/jobs/[stage=implement]/0/prompt", contains = "Add the second follow-up feature" },
+]
+
+[[step]]
+method = "GET"
+path = "/api/v1/runs/${merge_run}"
+expect = [{ pointer = "/continuation/action_kind", equals = "merge" }]

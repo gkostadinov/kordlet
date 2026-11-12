@@ -31,7 +31,7 @@ scenarios = ["connecting-a-repository-creates-a-verify-only-project-from-real-me
 
 [[test]]
 test = "tests/test_projects.py::test_source_allowlist_is_bounded_with_actual_default_first"
-dropped = "it needs a repository with 150 branches read in pages through the GitHub command line; the stand-in used here answers each call once. Ported as a Rust unit test of the preview in P1-10"
+scenarios = ["a-repository-with-many-branches-enrols-at-most-one-hundred-with-the-default-first"]
 
 [[test]]
 test = "tests/test_projects.py::test_selected_worker_manifest_is_bounded_and_no_server_credentials"

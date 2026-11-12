@@ -1,0 +1,80 @@
+name = "a-repository-with-many-branches-enrols-at-most-one-hundred-with-the-default-first"
+area = "projects"
+description = """
+A repository whose branch list spans several pages is read page by page, and the project made from it enrols at most one
+hundred source branches with the repository's real default branch first, even when that branch is listed after more than
+a hundred others. The repository tool is replaced with a stand-in that serves the pages."""
+guarantees = [15]
+covers = ["tests/test_projects.py::test_source_allowlist_is_bounded_with_actual_default_first"]
+
+[fixture.projects.demo]
+authorization = "Local conformance fixture only"
+
+[fixture.controller]
+project_management = { github_cli = "${workdir}/bin/claude" }
+
+[[fixture.workers]]
+id = "ghstub"
+kind = "process"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[fixture.workers]]
+id = "alpha"
+projects = ["demo"]
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n" }
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/big", "branches", "&page=1"]
+times = 0
+lines = ['[{"name": "branch0", "protected": false}, {"name": "branch1", "protected": false}, {"name": "branch2", "protected": false}, {"name": "branch3", "protected": false}, {"name": "branch4", "protected": false}, {"name": "branch5", "protected": false}, {"name": "branch6", "protected": false}, {"name": "branch7", "protected": false}, {"name": "branch8", "protected": false}, {"name": "branch9", "protected": false}, {"name": "branch10", "protected": false}, {"name": "branch11", "protected": false}, {"name": "branch12", "protected": false}, {"name": "branch13", "protected": false}, {"name": "branch14", "protected": false}, {"name": "branch15", "protected": false}, {"name": "branch16", "protected": false}, {"name": "branch17", "protected": false}, {"name": "branch18", "protected": false}, {"name": "branch19", "protected": false}, {"name": "branch20", "protected": false}, {"name": "branch21", "protected": false}, {"name": "branch22", "protected": false}, {"name": "branch23", "protected": false}, {"name": "branch24", "protected": false}, {"name": "branch25", "protected": false}, {"name": "branch26", "protected": false}, {"name": "branch27", "protected": false}, {"name": "branch28", "protected": false}, {"name": "branch29", "protected": false}, {"name": "branch30", "protected": false}, {"name": "branch31", "protected": false}, {"name": "branch32", "protected": false}, {"name": "branch33", "protected": false}, {"name": "branch34", "protected": false}, {"name": "branch35", "protected": false}, {"name": "branch36", "protected": false}, {"name": "branch37", "protected": false}, {"name": "branch38", "protected": false}, {"name": "branch39", "protected": false}, {"name": "branch40", "protected": false}, {"name": "branch41", "protected": false}, {"name": "branch42", "protected": false}, {"name": "branch43", "protected": false}, {"name": "branch44", "protected": false}, {"name": "branch45", "protected": false}, {"name": "branch46", "protected": false}, {"name": "branch47", "protected": false}, {"name": "branch48", "protected": false}, {"name": "branch49", "protected": false}, {"name": "branch50", "protected": false}, {"name": "branch51", "protected": false}, {"name": "branch52", "protected": false}, {"name": "branch53", "protected": false}, {"name": "branch54", "protected": false}, {"name": "branch55", "protected": false}, {"name": "branch56", "protected": false}, {"name": "branch57", "protected": false}, {"name": "branch58", "protected": false}, {"name": "branch59", "protected": false}, {"name": "branch60", "protected": false}, {"name": "branch61", "protected": false}, {"name": "branch62", "protected": false}, {"name": "branch63", "protected": false}, {"name": "branch64", "protected": false}, {"name": "branch65", "protected": false}, {"name": "branch66", "protected": false}, {"name": "branch67", "protected": false}, {"name": "branch68", "protected": false}, {"name": "branch69", "protected": false}, {"name": "branch70", "protected": false}, {"name": "branch71", "protected": false}, {"name": "branch72", "protected": false}, {"name": "branch73", "protected": false}, {"name": "branch74", "protected": false}, {"name": "branch75", "protected": false}, {"name": "branch76", "protected": false}, {"name": "branch77", "protected": false}, {"name": "branch78", "protected": false}, {"name": "branch79", "protected": false}, {"name": "branch80", "protected": false}, {"name": "branch81", "protected": false}, {"name": "branch82", "protected": false}, {"name": "branch83", "protected": false}, {"name": "branch84", "protected": false}, {"name": "branch85", "protected": false}, {"name": "branch86", "protected": false}, {"name": "branch87", "protected": false}, {"name": "branch88", "protected": false}, {"name": "branch89", "protected": false}, {"name": "branch90", "protected": false}, {"name": "branch91", "protected": false}, {"name": "branch92", "protected": false}, {"name": "branch93", "protected": false}, {"name": "branch94", "protected": false}, {"name": "branch95", "protected": false}, {"name": "branch96", "protected": false}, {"name": "branch97", "protected": false}, {"name": "branch98", "protected": false}, {"name": "branch99", "protected": false}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/big", "branches", "&page=2"]
+times = 0
+lines = ['[{"name": "branch100", "protected": false}, {"name": "branch101", "protected": false}, {"name": "branch102", "protected": false}, {"name": "branch103", "protected": false}, {"name": "branch104", "protected": false}, {"name": "branch105", "protected": false}, {"name": "branch106", "protected": false}, {"name": "branch107", "protected": false}, {"name": "branch108", "protected": false}, {"name": "branch109", "protected": false}, {"name": "branch110", "protected": false}, {"name": "branch111", "protected": false}, {"name": "branch112", "protected": false}, {"name": "branch113", "protected": false}, {"name": "branch114", "protected": false}, {"name": "branch115", "protected": false}, {"name": "branch116", "protected": false}, {"name": "branch117", "protected": false}, {"name": "branch118", "protected": false}, {"name": "branch119", "protected": false}, {"name": "branch120", "protected": false}, {"name": "branch121", "protected": false}, {"name": "branch122", "protected": false}, {"name": "branch123", "protected": false}, {"name": "branch124", "protected": false}, {"name": "branch125", "protected": false}, {"name": "branch126", "protected": false}, {"name": "branch127", "protected": false}, {"name": "branch128", "protected": false}, {"name": "branch129", "protected": false}, {"name": "branch130", "protected": false}, {"name": "branch131", "protected": false}, {"name": "branch132", "protected": false}, {"name": "branch133", "protected": false}, {"name": "branch134", "protected": false}, {"name": "branch135", "protected": false}, {"name": "branch136", "protected": false}, {"name": "branch137", "protected": false}, {"name": "branch138", "protected": false}, {"name": "branch139", "protected": false}, {"name": "branch140", "protected": false}, {"name": "branch141", "protected": false}, {"name": "branch142", "protected": false}, {"name": "branch143", "protected": false}, {"name": "branch144", "protected": false}, {"name": "branch145", "protected": false}, {"name": "branch146", "protected": false}, {"name": "branch147", "protected": false}, {"name": "branch148", "protected": false}, {"name": "branch149", "protected": false}, {"name": "main", "protected": true}, {"name": "preview", "protected": false}]']
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/big", "contents"]
+times = 0
+lines = ["[]"]
+
+[[provider_script]]
+cli = "claude"
+when_argv = ["owner/big"]
+times = 0
+lines = ['{"full_name": "owner/big", "name": "big", "default_branch": "main"}']
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/*/id", contains = "ghstub" }] }
+
+[[step]]
+path = "/api/v1/projects/preview"
+body = { github_repo = "owner/big" }
+expect = [
+  { pointer = "/available", equals = true },
+  { pointer = "/default_branch", equals = "main" },
+  { pointer = "/branches", len = 152 },
+]
+
+[[step]]
+path = "/api/v1/projects"
+body = { github_repo = "owner/big", idempotency_key = "create-big", worker_ids = ["alpha"], test_command = "npm test" }
+save = { pid = "/project/id" }
+
+[[step]]
+as = "worker:alpha"
+method = "GET"
+path = "/api/v1/workers/alpha/projects"
+expect = [
+  { pointer = "/projects/*/id", equals = ["${pid}"] },
+  { pointer = "/projects/0/source_sync/default_branch", equals = "main" },
+  { pointer = "/projects/0/source_sync/branches/0", equals = "main" },
+  { pointer = "/projects/0/source_sync/branches", len = 100 },
+]
