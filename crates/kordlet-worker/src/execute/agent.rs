@@ -14,10 +14,13 @@
 //!
 //! Every attempt emits `attempt.started` with a full [`SessionStart`] (rule R9), `Unknown` where a value is not known.
 //!
-//! Differences from v1 that are not yet ported, so a job that needs them fails closed or runs without them: the
-//! runtime preflight (`_prepare_runtime`), dependency setup for implementation steps, the enrolled evidence
-//! commands and evidence-file upload after an implementation, the job variables of `evidence_globs` and the owner's
-//! app-project worktrees.
+//! An implementation runs the runtime preflight and the dependency setup first, and after its source is recorded the
+//! enrolled evidence commands run and the evidence files are uploaded (none of them may change the source).
+//!
+//! Not ported yet, so a job that needs them runs without them: the `KORDLET_*` variables and the runtime `PATH` of an
+//! implementation session's own environment (a driver's child environment takes an environment spec only, and the
+//! preamble still names the evidence directory and the trusted tools), the egress proxy of a confined session, and
+//! the owner's app-project worktrees.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
