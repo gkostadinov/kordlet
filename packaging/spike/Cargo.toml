@@ -1,0 +1,43 @@
+# The platform spike (work package P0-03): a real binary that calls what the product will call, built for the five
+# release targets to prove they build and run. It is excluded from the workspace, has its own lock file and may contain
+# the unsafe FFI it needs. Versions are the workspace pins (root Cargo.toml, [workspace.dependencies]).
+
+[package]
+name = "kordlet-spike"
+version = "0.2.0-dev"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Platform spike: SQLite with FTS5 and JSON1, a rustls handshake on ring, host facts, process-tree kill and the two clocks."
+
+# Its own workspace root, so cargo never treats it as a member of the repository workspace.
+[workspace]
+
+[[bin]]
+name = "kordlet-spike"
+path = "src/main.rs"
+
+[dependencies]
+rusqlite = { version = "=0.41.1", features = ["bundled", "backup"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "ring", "pem"] }
+sysinfo = { version = "=0.37.2", default-features = false, features = ["system", "disk"] }
+serde_json = "=1.0.154"
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
