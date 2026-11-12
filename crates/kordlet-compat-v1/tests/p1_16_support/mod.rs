@@ -25,6 +25,9 @@ pub const ADMIN: &str = "admin-token-for-route-tests-0123456789abcdef";
 pub const WORKER_1: &str = "worker-1-token-for-route-tests-0123456789ab";
 pub const WORKER_2: &str = "worker-2-token-for-route-tests-0123456789ab";
 pub const BRAIN: &str = "brain-token-for-route-tests-0123456789abcdef";
+pub const BRAIN_B: &str = "brain-b-token-for-route-tests-0123456789abcd";
+/// The second brain's scopes: node management, usage and merging, but not creating work.
+pub const BRAIN_B_SCOPES: &[&str] = &["runs:read", "nodes:manage", "usage:read", "cards:merge"];
 /// The brain credential's scopes in the support server.
 pub const BRAIN_SCOPES: &[&str] = &["runs:read", "runs:create", "runs:message"];
 
@@ -111,12 +114,20 @@ impl Server {
                 ("worker-1".into(), Secret::from_string(WORKER_1.into())),
                 ("worker-2".into(), Secret::from_string(WORKER_2.into())),
             ],
-            brains: vec![BrainToken {
-                name: "brain-a".into(),
-                token: Secret::from_string(BRAIN.into()),
-                scopes: BRAIN_SCOPES.iter().map(|s| (*s).to_string()).collect(),
-                projects: vec!["demo".into()],
-            }],
+            brains: vec![
+                BrainToken {
+                    name: "brain-a".into(),
+                    token: Secret::from_string(BRAIN.into()),
+                    scopes: BRAIN_SCOPES.iter().map(|s| (*s).to_string()).collect(),
+                    projects: vec!["demo".into()],
+                },
+                BrainToken {
+                    name: "brain-b".into(),
+                    token: Secret::from_string(BRAIN_B.into()),
+                    scopes: BRAIN_B_SCOPES.iter().map(|s| (*s).to_string()).collect(),
+                    projects: vec!["demo".into()],
+                },
+            ],
         };
         let auth = Auth::new(journal.clone(), clock.clone(), settings, tokens, Vec::new());
         let handle = kordlet_testkit::sut::start_controller(journal.clone(), clock);
@@ -195,7 +206,8 @@ pub fn demo_project() -> EntityDoc {
     setting(
         "managed_projects",
         json!({"demo": {"managed": true, "name": "Demo", "github_repo": "acme/demo", "max_attempts": 2,
-                        "allowed_harnesses": ["codex", "claude"], "planner_harness": "codex"}}),
+                        "allowed_harnesses": ["codex", "claude"], "planner_harness": "codex",
+                        "authorization": "Local test fixture only"}}),
     )
 }
 
