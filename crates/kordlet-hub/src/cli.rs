@@ -274,13 +274,27 @@ pub fn transcripts(config: &HubConfig, args: &[String]) -> i32 {
     }
 }
 
+/// Where the verb is served, as the shim says (`KORDLET_HUB_BACKEND`): `file` (the default) or `controller`.
+/// The controller backend is not served by this build, so `controller` fails closed: exit 3, nothing written.
+pub fn backend_output(backend: Option<&str>) -> Option<Output> {
+    match backend {
+        None | Some("" | "file") => None,
+        Some(_) => Some(Output {
+            code: 3,
+            stdout: String::new(),
+            stderr: format!("{}\n", obj(vec![("error", s(UNAVAILABLE))]).compact_ascii()),
+        }),
+    }
+}
+
 /// The CLI entry: prints what the call prints and returns its exit code.
 pub fn main(config: &HubConfig, root: Option<&str>, machine: Option<&str>, argv: &[String]) -> i32 {
     use std::io::Write;
     if argv.first().map(String::as_str) == Some("transcripts") {
         return transcripts(config, &argv[1..]);
     }
-    let out = run(config, root, machine, argv);
+    let backend = std::env::var("KORDLET_HUB_BACKEND").ok();
+    let out = backend_output(backend.as_deref()).unwrap_or_else(|| run(config, root, machine, argv));
     let _ = std::io::stderr().write_all(out.stderr.as_bytes());
     let _ = std::io::stdout().write_all(out.stdout.as_bytes());
     out.code
@@ -342,6 +356,19 @@ mod tests {
         let out = run(&HubConfig::default(), None, Some("laptop"), &argv);
         assert_eq!(out.code, 2);
         assert!(out.stderr.contains("required: --root"));
+    }
+
+    #[test]
+    fn the_controller_backend_fails_closed_until_it_is_served() {
+        assert_eq!(backend_output(None), None);
+        assert_eq!(backend_output(Some("file")), None);
+        let out = backend_output(Some("controller")).unwrap();
+        assert_eq!(out.code, 3);
+        assert!(out.stderr.contains("Agent channel unavailable"));
+        assert!(
+            backend_output(Some("anything else")).is_some(),
+            "an unknown backend is not the file backend"
+        );
     }
 
     #[test]
