@@ -588,6 +588,17 @@ pub struct OpenGap {
     pub reason: String,
 }
 
+/// A scenario whose v1 expectation a flag changes on purpose (`[[flag-difference]]` in `conformance/matrix.toml`):
+/// with the flag on in a run (`cargo xtask conformance --flags`), the scenario is skipped and reported with the
+/// flag's behaviour; with the flag off it runs as any other.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlagDifference {
+    pub scenario: String,
+    pub flag: String,
+    /// What v1 expects and what the flag does instead.
+    pub reason: String,
+}
+
 /// The parsed `conformance/matrix.toml`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Matrix {
@@ -595,6 +606,7 @@ pub struct Matrix {
     pub areas: BTreeMap<String, Vec<String>>,
     pub flagged: Vec<FlaggedDifference>,
     pub gaps: Vec<OpenGap>,
+    pub flag_differences: Vec<FlagDifference>,
 }
 
 impl Matrix {
@@ -636,6 +648,19 @@ impl Matrix {
             });
         }
         for item in doc
+            .get("flag-difference")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let text = |key: &str| item.get(key).and_then(toml::Value::as_str).map(str::to_string);
+            matrix.flag_differences.push(FlagDifference {
+                scenario: text("scenario").ok_or("a flag-difference needs a scenario")?,
+                flag: text("flag").ok_or("a flag-difference needs a flag")?,
+                reason: text("reason").unwrap_or_default(),
+            });
+        }
+        for item in doc
             .get("open-gap")
             .and_then(toml::Value::as_array)
             .into_iter()
@@ -656,6 +681,15 @@ impl Matrix {
         self.gaps
             .iter()
             .filter(|g| g.systems.iter().any(|s| s == sut))
+            .collect()
+    }
+
+    /// The scenarios a run with `flags` on does not take to v1's expectation (`all` turns every flag on).
+    pub fn flag_differences_for(&self, flags: &[String]) -> Vec<&FlagDifference> {
+        let all = flags.iter().any(|f| f == "all");
+        self.flag_differences
+            .iter()
+            .filter(|d| all || flags.contains(&d.flag))
             .collect()
     }
 

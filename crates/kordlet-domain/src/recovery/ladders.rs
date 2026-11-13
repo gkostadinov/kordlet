@@ -272,19 +272,29 @@ pub fn code_of(failure_code: Option<&str>, category: &str) -> (FailureClass, Str
     (class, code.to_string())
 }
 
-/// With `RecoveryLadders` on: replaces v1's action with the ladder's next remedy for the failure's lineage (the
+/// With `RecoveryLadders` on and a failure code reported at the source: replaces v1's action with the ladder's next
+/// remedy for the failure's lineage (the
 /// applied decisions with the same fingerprint in `history`). An action that needs what v1 did not prepare (a target
 /// for a failover, a checkpoint for a repair) falls back to a retry; a spent budget is an `owner.budget` stop unless
-/// it is renewed. Waits and a decision v1 found nothing to do about are left alone.
+/// it is renewed. The ladder only rewrites an action v1 would apply (a retry, failover, repair or replan): it may
+/// tighten it into a wait or an owner stop, but it never loosens one. A v1 wait (an outcome still uncertain, an agent
+/// that may still run) stays a wait, a v1 stop (a cost or integrity budget, a bounded replan) stays a stop, and a
+/// decision v1 found nothing to do about is left alone.
 pub fn apply(
     decision: &mut super::decide::RecoveryDecision,
     history: &[serde_json::Value],
     failure_code: Option<&str>,
 ) {
-    if matches!(decision.action, RecoveryAction::None) {
+    if !decision.action.is_applied() {
         return;
     }
-    let (class, code) = code_of(failure_code, &decision.category);
+    // Only a failure code the worker reported at the source (a Rust worker's `data.failure_code`) picks a ladder; a
+    // category alone (a Python worker) is too coarse to tell a test failure from an invalid plan, so v1's decision
+    // stands.
+    let Some(reported) = failure_code.filter(|c| c.contains('.')) else {
+        return;
+    };
+    let (class, code) = code_of(Some(reported), &decision.category);
     let Some(ladder) = builtin().ladder_for(class, &code) else {
         return;
     };
@@ -396,20 +406,25 @@ mod tests {
                 .map(|_| serde_json::json!({"fingerprint": "fp", "action": "retry"}))
                 .collect()
         };
-        // An unknown command failure: v1 would retry as infrastructure up to 8 times.
+        // An unknown command failure, as a Rust worker reports it: v1 would retry as infrastructure up to 8 times.
+        let reported = {
+            let (class, code) = code_of(None, "unknown");
+            format!("{}.{code}", class.as_str())
+        };
+        let reported = Some(reported.as_str());
         let mut d = decision("unknown", RecoveryAction::Retry);
-        apply(&mut d, &applied(0), None);
+        apply(&mut d, &applied(0), reported);
         assert_eq!(d.action, RecoveryAction::Retry);
         assert_eq!(d.budget.as_deref(), Some("unclassified"));
         let mut d = decision("unknown", RecoveryAction::Retry);
-        apply(&mut d, &applied(1), None);
+        apply(&mut d, &applied(1), reported);
         assert_eq!(
             d.action,
             RecoveryAction::Retry,
             "the other-node rung has no target, so it reruns"
         );
         let mut d = decision("unknown", RecoveryAction::Retry);
-        apply(&mut d, &applied(2), None);
+        apply(&mut d, &applied(2), reported);
         assert_eq!(d.action, RecoveryAction::Stop, "two reruns, then the stop");
         // A Rust worker's code wins over the category; quota parks without spending.
         let mut d = decision("unknown", RecoveryAction::Retry);
@@ -423,6 +438,28 @@ mod tests {
             code_of(None, "authentication"),
             (FailureClass::Auth, "login_expired".into())
         );
+    }
+
+    #[test]
+    fn the_ladder_never_loosens_a_wait_or_a_stop_and_needs_a_reported_code() {
+        // A v1 wait (the agent may still run) and a v1 stop (a cost budget) stand, whatever the code says.
+        for action in [RecoveryAction::Wait, RecoveryAction::Stop] {
+            let mut d = decision("code", action);
+            apply(&mut d, &[], Some("code.tests_failed"));
+            assert_eq!(d.action, action);
+            assert!(d.reason.is_empty(), "v1's reason kept");
+        }
+        // A Python worker reports no code: v1's decision stands.
+        let mut d = decision("code", RecoveryAction::Replan);
+        apply(&mut d, &[], None);
+        assert_eq!(d.action, RecoveryAction::Replan);
+        // With a reported code the ladder decides, and may tighten a retry into a stop.
+        let mut d = decision("code", RecoveryAction::Retry);
+        let many: Vec<serde_json::Value> = (0..20)
+            .map(|_| serde_json::json!({"fingerprint": "fp", "action": "repair"}))
+            .collect();
+        apply(&mut d, &many, Some("code.tests_failed"));
+        assert_eq!(d.action, RecoveryAction::Stop);
     }
 
     #[test]

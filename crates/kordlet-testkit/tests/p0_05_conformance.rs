@@ -109,6 +109,22 @@ fn conformance() {
         }
         None => true,
     });
+    // With flags on (`cargo xtask conformance --flags`), a scenario whose v1 expectation a flag changes on purpose
+    // is reported with the flag's behaviour instead of run against v1's expectation.
+    let flags: Vec<String> = std::env::var("KORDLET_CONFORMANCE_FLAGS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|f| f.trim().to_string())
+        .filter(|f| !f.is_empty())
+        .collect();
+    let changed = matrix.flag_differences_for(&flags);
+    scenarios.retain(|s| match changed.iter().find(|d| d.scenario == s.name) {
+        Some(d) => {
+            eprintln!("skip {} (changed by flag `{}`): {}", s.name, d.flag, d.reason);
+            false
+        }
+        None => true,
+    });
     let gaps = matrix.gaps_for(&sut_name);
     scenarios.retain(|s| match gaps.iter().find(|g| g.scenario == s.name) {
         Some(g) => {
