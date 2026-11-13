@@ -249,3 +249,8 @@ reason = "the lease is fenced after the partition grace, not at the deadline"
 scenario = "an-answer-step-whose-lease-expires-is-retried-then-reported-and-the-old-owner-is-fenced"
 flag = "partition_grace"
 reason = "the lease is fenced after the partition grace, not at the deadline"
+
+[[flag-difference]]
+scenario = "a-lost-github-access-while-comparing-never-starts-the-owner-update"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
