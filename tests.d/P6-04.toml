@@ -1,0 +1,5 @@
+# Rust tests added by work package P6-04, per crate. See docs/v2/README.md.
+package = "P6-04"
+
+[added]
+kordlet-memory = 1
