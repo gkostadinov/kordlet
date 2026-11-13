@@ -118,6 +118,9 @@ pub struct CodexOptions {
     pub entropy: Arc<Mutex<Box<dyn Entropy>>>,
     /// The checkout an existing Codex app project uses; its threads then show under that project.
     pub app_root: Option<PathBuf>,
+    /// With `RoutedPermissionPrompts` on, the session's envelope: app-server approval requests inside it are allowed
+    /// by policy. `None` (parity) declines every request, as v1 does.
+    pub permission_envelope: Option<kordlet_kit::hooks::Envelope>,
 }
 
 impl CodexOptions {
@@ -134,6 +137,7 @@ impl CodexOptions {
             clock: Arc::new(kordlet_proc::clock::SystemClock),
             entropy: Arc::new(Mutex::new(Box::new(kordlet_secrets::sign::OsEntropy))),
             app_root: None,
+            permission_envelope: None,
         }
     }
 }
@@ -858,6 +862,7 @@ impl<K: Kind> Executor for CodexDriver<K> {
                 schema,
                 label,
                 app_root: self.opts.app_root.clone(),
+                envelope: self.opts.permission_envelope.clone(),
             };
             let ctx = Ctx {
                 runner: self.opts.runner.clone(),

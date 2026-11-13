@@ -317,6 +317,94 @@ pub fn is_credential_path(path: &str) -> bool {
     })
 }
 
+/// A permission prompt from a CLI, as declared data (`ARCHITECTURE.md` 4.11, P8-08). Flag `RoutedPermissionPrompts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionAsk {
+    /// Run a command.
+    Command { argv: Vec<String> },
+    /// Change these files.
+    FileChange { paths: Vec<String> },
+    /// Reach this host.
+    Network { host: String },
+}
+
+/// The session's envelope: what policy answers at once.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Envelope {
+    /// The workspace and its caches (absolute paths).
+    pub roots: Vec<String>,
+    /// Command prefixes the project profile allows.
+    pub commands: Vec<Vec<String>>,
+    /// Command prefixes the profile marks as needing a decision.
+    pub decisions: Vec<Vec<String>>,
+    /// Hosts on the phase's egress list.
+    pub hosts: Vec<String>,
+}
+
+/// How a permission prompt is answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionAnswer {
+    /// Inside the envelope: allowed by policy at once, and journaled.
+    Allow,
+    /// Outside it: declined, with a message telling the agent what to do instead.
+    Decline(String),
+    /// A class the profile marks as needing a decision: an approval record.
+    NeedsDecision(String),
+}
+
+/// The structured message of a decline.
+pub const OUTSIDE_ENVELOPE: &str = "Outside this session's envelope. Request a typed effect (effect.request) instead; the custody process acts outside the workspace, never the session's shell.";
+
+fn inside(path: &str, roots: &[String]) -> bool {
+    let p = path.replace('\\', "/");
+    if !p.starts_with('/') || p.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    roots.iter().any(|r| {
+        let r = r.trim_end_matches('/');
+        !r.is_empty() && (p == r || p.starts_with(&format!("{r}/")))
+    })
+}
+
+/// Classifies a permission prompt against the envelope, by declared data only, never by the CLI's own mode.
+pub fn classify_permission(ask: &PermissionAsk, env: &Envelope) -> PermissionAnswer {
+    match ask {
+        PermissionAsk::FileChange { paths } => {
+            if !paths.is_empty() && paths.iter().all(|p| inside(p, &env.roots) && !is_credential_path(p)) {
+                PermissionAnswer::Allow
+            } else {
+                PermissionAnswer::Decline(OUTSIDE_ENVELOPE.into())
+            }
+        }
+        PermissionAsk::Command { argv } => {
+            let safe = !argv.is_empty()
+                && argv
+                    .iter()
+                    .all(|a| !a.is_empty() && !a.contains(['\0', '\n', ';', '|', '&', '`', '$', '>', '<']));
+            let prefix = |p: &Vec<String>| !p.is_empty() && argv.len() >= p.len() && argv[..p.len()] == p[..];
+            if !safe || argv.iter().any(|a| is_credential_path(a)) {
+                return PermissionAnswer::Decline(OUTSIDE_ENVELOPE.into());
+            }
+            if env.decisions.iter().any(prefix) {
+                return PermissionAnswer::NeedsDecision(argv.join(" ").chars().take(200).collect());
+            }
+            if env.commands.iter().any(prefix) {
+                PermissionAnswer::Allow
+            } else {
+                PermissionAnswer::Decline(OUTSIDE_ENVELOPE.into())
+            }
+        }
+        PermissionAsk::Network { host } => {
+            let h = host.to_ascii_lowercase();
+            if env.hosts.iter().any(|x| x.to_ascii_lowercase() == h) {
+                PermissionAnswer::Allow
+            } else {
+                PermissionAnswer::Decline(OUTSIDE_ENVELOPE.into())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,6 +490,76 @@ text = "Prefer small commits."
         assert_eq!(kept[0].matcher.as_deref(), Some("*"));
         let style = merged.iter().find(|h| h.id == "style").unwrap();
         assert_eq!(style.action, HookAction::InjectText { text: "project".into() });
+    }
+
+    #[test]
+    fn permission_prompts_are_answered_by_the_envelope_not_the_cli() {
+        let env = Envelope {
+            roots: vec!["/work/card-1".into(), "/cache/deps".into()],
+            commands: vec![vec!["cargo".into(), "test".into()]],
+            decisions: vec![vec!["git".into(), "push".into()]],
+            hosts: vec!["api.example.com".into()],
+        };
+        let files = |p: &[&str]| PermissionAsk::FileChange {
+            paths: p.iter().map(|s| s.to_string()).collect(),
+        };
+        let cmd = |a: &[&str]| PermissionAsk::Command {
+            argv: a.iter().map(|s| s.to_string()).collect(),
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(
+            classify_permission(&files(&["/work/card-1/src/a.rs"]), &env),
+            PermissionAnswer::Allow
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "answered at once"
+        );
+        for outside in [
+            &["/etc/hosts"][..],
+            &["/work/card-1/../other/x"],
+            &["/work/card-10/x"],
+            &["/work/card-1/.ssh/id"],
+        ] {
+            assert!(
+                matches!(classify_permission(&files(outside), &env), PermissionAnswer::Decline(_)),
+                "{outside:?}"
+            );
+        }
+        assert_eq!(
+            classify_permission(&cmd(&["cargo", "test", "--lib"]), &env),
+            PermissionAnswer::Allow
+        );
+        assert!(matches!(
+            classify_permission(&cmd(&["git", "push", "origin"]), &env),
+            PermissionAnswer::NeedsDecision(_)
+        ));
+        assert!(matches!(
+            classify_permission(&cmd(&["curl", "x"]), &env),
+            PermissionAnswer::Decline(_)
+        ));
+        assert!(matches!(
+            classify_permission(&cmd(&["cargo", "test;rm"]), &env),
+            PermissionAnswer::Decline(_)
+        ));
+        assert_eq!(
+            classify_permission(
+                &PermissionAsk::Network {
+                    host: "API.example.com".into()
+                },
+                &env
+            ),
+            PermissionAnswer::Allow
+        );
+        assert!(matches!(
+            classify_permission(
+                &PermissionAsk::Network {
+                    host: "evil.example".into()
+                },
+                &env
+            ),
+            PermissionAnswer::Decline(_)
+        ));
     }
 
     #[test]

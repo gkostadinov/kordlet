@@ -63,6 +63,62 @@ pub(crate) struct AppParams {
     pub(crate) label: String,
     /// The checkout an existing Codex app project uses.
     pub(crate) app_root: Option<PathBuf>,
+    /// The envelope permission requests are answered against (`RoutedPermissionPrompts`); `None` declines all.
+    pub(crate) envelope: Option<kordlet_kit::hooks::Envelope>,
+}
+
+/// The permission prompt a Codex approval request asks, as declared data: a command's argv or the changed paths.
+pub fn permission_ask(method: &str, params: &Value) -> Option<kordlet_kit::hooks::PermissionAsk> {
+    use kordlet_kit::hooks::PermissionAsk;
+    match method {
+        "item/commandExecution/requestApproval" => {
+            let argv: Vec<String> = match params.get("command") {
+                Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+                // A command line is split on whitespace only: anything a shell would read differently is declined.
+                Some(Value::String(s)) => s.split_whitespace().map(str::to_string).collect(),
+                _ => return None,
+            };
+            Some(PermissionAsk::Command { argv })
+        }
+        "item/fileChange/requestApproval" => {
+            let paths: Vec<String> = match params.get("changes").or_else(|| params.get("paths")) {
+                Some(Value::Object(m)) => m.keys().cloned().collect(),
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .filter_map(|c| c.as_str().or_else(|| c.get("path").and_then(Value::as_str)))
+                    .map(str::to_string)
+                    .collect(),
+                _ => return None,
+            };
+            Some(PermissionAsk::FileChange { paths })
+        }
+        _ => None,
+    }
+}
+
+/// The answer to an approval request under an envelope: `{"decision": "accept"}` inside it, the pinned decline
+/// otherwise; with the note for the transcript and, for a class needing a decision, the approval it asks for.
+pub fn answer_permission(
+    method: &str,
+    params: &Value,
+    envelope: &kordlet_kit::hooks::Envelope,
+    decline: &Value,
+) -> (Value, String, Option<String>) {
+    use kordlet_kit::hooks::{PermissionAnswer, classify_permission};
+    match permission_ask(method, params).map(|ask| classify_permission(&ask, envelope)) {
+        Some(PermissionAnswer::Allow) => (
+            json!({"decision": "accept"}),
+            format!("Allowed {method} by policy"),
+            None,
+        ),
+        Some(PermissionAnswer::NeedsDecision(what)) => (
+            decline.clone(),
+            format!("{method} needs a decision: an approval was requested"),
+            Some(what),
+        ),
+        Some(PermissionAnswer::Decline(msg)) => (decline.clone(), format!("Declined {method}: {msg}"), None),
+        None => (decline.clone(), format!("Declined {method}"), None),
+    }
 }
 
 /// OpenAI strict structured output: every key required, optional keys nullable (`adapters.strict_schema`). Verified
@@ -351,6 +407,20 @@ impl AppServer {
             Id::Str(s) => s.clone(),
         };
         let reply = match pinned().decline(&request.method) {
+            Some(result) if self.params.envelope.is_some() => {
+                let envelope = self.params.envelope.clone().unwrap_or_default();
+                let params = request.params.clone().unwrap_or(Value::Null);
+                let (answer, title, decision) = answer_permission(&request.method, &params, &envelope, result);
+                core.out.push(ExecEvent::ApprovalRequest(PermissionRequest {
+                    request_id: crate::events::entry_id_str(&label).unwrap_or_else(|| "request".into()),
+                    tool: request.method.clone(),
+                    title: title.clone(),
+                    input: decision.unwrap_or_default(),
+                }));
+                let rid = crate::events::entry_id_str(&label).unwrap_or_else(|| "request".into());
+                core.system_entry(&format!("approval-{rid}"), EntryStatus::Ok, &title);
+                Response::ok(id, answer)
+            }
             Some(result) => {
                 let title = format!("Declined {}", request.method);
                 core.out.push(ExecEvent::ApprovalRequest(PermissionRequest {
@@ -874,6 +944,54 @@ pub fn rate_limits(value: &Value) -> Vec<RateLimit> {
 }
 
 #[cfg(test)]
+mod permission_tests {
+    use super::*;
+    use kordlet_kit::hooks::Envelope;
+
+    #[test]
+    fn with_an_envelope_requests_inside_it_are_accepted_and_others_declined() {
+        let env = Envelope {
+            roots: vec!["/work/card-1".into()],
+            commands: vec![vec!["cargo".into(), "test".into()]],
+            decisions: vec![vec!["git".into(), "push".into()]],
+            hosts: vec![],
+        };
+        let decline = json!({"decision": "decline"});
+        let cmd = |c: Value| json!({"threadId": "t", "command": c});
+        let (a, _, _) = answer_permission(
+            "item/commandExecution/requestApproval",
+            &cmd(json!(["cargo", "test"])),
+            &env,
+            &decline,
+        );
+        assert_eq!(a, json!({"decision": "accept"}));
+        let (a, note, _) = answer_permission(
+            "item/fileChange/requestApproval",
+            &json!({"changes": {"/etc/passwd": {}}}),
+            &env,
+            &decline,
+        );
+        assert_eq!(a, decline, "an out-of-envelope write is never granted");
+        assert!(note.contains("effect.request"));
+        let (a, _, asked) = answer_permission(
+            "item/commandExecution/requestApproval",
+            &cmd(json!("git push origin main")),
+            &env,
+            &decline,
+        );
+        assert_eq!(a, decline);
+        assert!(asked.is_some(), "a decision class asks for an approval");
+        let (a, _, _) = answer_permission(
+            "item/fileChange/requestApproval",
+            &json!({"changes": {"/work/card-1/src/a.rs": {}}}),
+            &env,
+            &decline,
+        );
+        assert_eq!(a, json!({"decision": "accept"}));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -916,6 +1034,7 @@ mod tests {
                 schema: None,
                 label: String::new(),
                 app_root: None,
+                envelope: None,
             },
             0,
         );
