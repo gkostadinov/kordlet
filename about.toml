@@ -1,0 +1,24 @@
+# cargo-about configuration: the licences a release may ship, the same list `cargo deny` enforces (deny.toml).
+# The release workflow (.github/workflows/release.yml) runs `cargo about generate` with it for the full notices; the
+# committed packaging/THIRD-PARTY-NOTICES.md is the summary generated from `cargo metadata`.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-pc-windows-gnu",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

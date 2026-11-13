@@ -1,0 +1,97 @@
+name: Release
+# Manual only: GitHub-hosted runners cost money on this private repository. Run it by hand for a public release;
+# fleet releases are built, attested and signed in custody instead (packaging/release/README.md).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (for example 2.1.0)
+        required: true
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  build:
+    name: build (${{ matrix.triple }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: macos-14, triple: aarch64-apple-darwin }
+          - { os: macos-14, triple: x86_64-apple-darwin }
+          - { os: ubuntu-24.04, triple: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04, triple: aarch64-unknown-linux-musl }
+          - { os: ubuntu-24.04, triple: x86_64-pc-windows-gnu }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the target and its builder
+        run: |
+          rustup target add ${{ matrix.triple }}
+          case "${{ matrix.triple }}" in
+            *-linux-musl|*-windows-gnu) pip install ziglang && cargo install --locked cargo-zigbuild ;;
+          esac
+      - name: Build
+        run: cargo xtask dist --targets ${{ matrix.triple }} --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kordlet-${{ matrix.triple }}
+          path: dist/kordlet-${{ matrix.triple }}*
+
+  notices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate the third-party notices
+        run: |
+          cargo install --locked cargo-about
+          cargo about generate --config about.toml --format json -o THIRD-PARTY-NOTICES.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notices
+          path: THIRD-PARTY-NOTICES.json
+
+  sign:
+    needs: [build, notices]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums and signature
+        env:
+          RELEASE_SSH_KEY: ${{ secrets.KORDLET_RELEASE_SSH_KEY }}
+        run: |
+          cd dist
+          sha256sum kordlet-* | sort -k2 > SHA256SUMS
+          umask 077
+          printf '%s\n' "$RELEASE_SSH_KEY" > "$RUNNER_TEMP/release-key"
+          ssh-keygen -q -Y sign -f "$RUNNER_TEMP/release-key" -n kordlet-release SHA256SUMS
+          rm -f "$RUNNER_TEMP/release-key"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ inputs.version }}
+          path: dist
+
+  installer:
+    name: installer (${{ matrix.image }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        image: ['debian:12', 'alpine:3.20']
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools of a clean image
+        run: |
+          if command -v apk >/dev/null; then apk add --no-cache openssh-keygen coreutils; else apt-get update && apt-get install -y --no-install-recommends openssh-client; fi
+      - name: The installer, end to end, with a throwaway key
+        run: sh packaging/install/test-install.sh
