@@ -846,11 +846,7 @@ mod tests {
 
     #[test]
     fn stub_families_answer_not_built() {
-        let stubs = [
-            Command::Resource(command::resource::Cmd),
-            Command::Hub(command::hub::Cmd),
-            Command::Campaign(crate::campaign::Cmd),
-        ];
+        let stubs = [Command::Hub(command::hub::Cmd), Command::Campaign(crate::campaign::Cmd)];
         let mut world = World::new(MemView::new());
         for command in stubs {
             let result = decide(&mut world.ctx(), sub(command.clone()));
@@ -915,7 +911,7 @@ mod tests {
         });
         let result = decide_with(&mut world.ctx(), sub(refused), &mut spans);
         assert!(matches!(result, Err(Rejection::BadRequest(text)) if text.contains("run.fields_set")));
-        let unknown = Command::Resource(command::resource::Cmd);
+        let unknown = Command::Hub(command::hub::Cmd);
         assert!(decide_with(&mut world.ctx(), sub(unknown), &mut spans).is_err());
         assert_eq!(calls, 2);
         // The real ledger adds nothing in parity mode.
