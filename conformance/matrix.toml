@@ -199,3 +199,53 @@ reason = "the run is parked with an open wait instead of blocked; v1 sees it blo
 scenario = "a-stage-that-lost-its-lease-does-not-look-like-a-new-agent-start"
 flag = "partition_grace"
 reason = "inside the grace the stage has not lost its lease yet, so its dispatch time stands"
+
+[[flag-difference]]
+scenario = "ci-evidence-the-worker-did-not-verify-never-queues-source-work"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "a-stale-destination-receipt-starts-no-work"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "a-merge-a-stopping-worker-never-started-is-queued-again-not-left-merging"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "a-direct-push-receipt-is-refused-when-direct-push-is-not-enrolled"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "a-direct-push-receipt-is-refused-for-the-default-branch"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "a-destination-receipt-the-worker-did-not-verify-starts-no-work"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "a-destination-receipt-that-names-the-tested-base-starts-no-work"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "a-destination-receipt-for-another-branch-starts-no-work"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "an-expired-lease-is-fenced-and-the-round-is-retried-by-the-selected-lead"
+flag = "partition_grace"
+reason = "the lease is fenced after the partition grace, not at the deadline"
+
+[[flag-difference]]
+scenario = "an-answer-step-whose-lease-expires-is-retried-then-reported-and-the-old-owner-is-fenced"
+flag = "partition_grace"
+reason = "the lease is fenced after the partition grace, not at the deadline"
