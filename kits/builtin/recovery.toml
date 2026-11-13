@@ -1,0 +1,191 @@
+# Recovery ladders as data (ARCHITECTURE.md 4.8), read by kordlet-domain/src/recovery/ladders.rs with flag
+# `recovery_ladders`. Budgets are clamped by the frozen ceilings in that file; a kit may tune below them, never above.
+#
+# A remedy is one of: nudge_session, interrupt_resume, resume_other_account, other_provider, exclude_route, other_node,
+# compact, new_session_from_checkpoint, repair_turn, escalate_role, integrate_turn, landing_iteration, reconcile,
+# evict_disk, park_until, or owner_item:<stop class> (owner.approval, owner.decision, owner.login,
+# owner.human_action, owner.unverifiable, owner.budget). A ladder that ends in owner.decision names the default taken
+# after `default_after_s`.
+
+[budgets]
+infrastructure = 8
+code = 6
+replan = 1
+integrity = 2
+unclassified = 2
+integrations = 4
+quick = 12
+none = 0
+
+# Specific ladders.
+
+[[ladder]]
+code = "transient.provider_stream_stalled"
+remedies = ["nudge_session", "interrupt_resume", "resume_other_account", "other_provider"]
+budget = "infrastructure"
+
+[[ladder]]
+code = "quota.window_exhausted"
+remedies = ["resume_other_account", "other_provider", "park_until"]
+budget = "none"
+
+[[ladder]]
+code = "auth.login_expired"
+remedies = ["exclude_route", "other_node", "owner_item:owner.login"]
+budget = "infrastructure"
+
+[[ladder]]
+code = "model.refusal"
+remedies = ["new_session_from_checkpoint", "other_provider", "owner_item:owner.decision"]
+budget = "infrastructure"
+default = "other_provider"
+default_after_s = 3600
+
+[[ladder]]
+code = "model.context_overflow"
+remedies = ["compact", "new_session_from_checkpoint"]
+budget = "infrastructure"
+
+[[ladder]]
+code = "env.tool_missing"
+remedies = ["exclude_route", "other_node", "owner_item:owner.human_action"]
+budget = "infrastructure"
+
+[[ladder]]
+code = "env.zero_tests_collected"
+remedies = ["new_session_from_checkpoint", "repair_turn"]
+budget = "code"
+
+[[ladder]]
+code = "code.command_failed"
+remedies = ["new_session_from_checkpoint", "other_node", "owner_item:owner.decision"]
+budget = "unclassified"
+default = "repair_turn"
+default_after_s = 3600
+
+[[ladder]]
+code = "capacity.workspace_busy"
+remedies = ["park_until", "other_node"]
+budget = "none"
+
+[[ladder]]
+code = "workspace.locked"
+remedies = ["park_until", "other_node"]
+budget = "none"
+
+[[ladder]]
+code = "code.tests_failed"
+remedies = ["repair_turn", "repair_turn", "escalate_role", "owner_item:owner.budget"]
+budget = "code"
+
+[[ladder]]
+code = "code.merge_conflict"
+remedies = ["integrate_turn", "integrate_turn", "owner_item:owner.decision"]
+budget = "integrations"
+default = "integrate_turn"
+default_after_s = 3600
+
+[[ladder]]
+code = "destination.moved"
+remedies = ["landing_iteration"]
+budget = "quick"
+
+[[ladder]]
+code = "effect.outcome_unknown"
+remedies = ["reconcile", "owner_item:owner.unverifiable"]
+budget = "none"
+
+[[ladder]]
+code = "capacity.disk_low"
+remedies = ["evict_disk", "other_node", "owner_item:owner.human_action"]
+budget = "none"
+
+[[ladder]]
+code = "lease.expired"
+remedies = ["park_until", "new_session_from_checkpoint", "other_node"]
+budget = "infrastructure"
+
+# Class defaults: every code without its own ladder.
+
+[[class]]
+class = "transient"
+remedies = ["new_session_from_checkpoint", "other_node", "other_provider"]
+budget = "infrastructure"
+
+[[class]]
+class = "capacity"
+remedies = ["park_until", "other_node"]
+budget = "none"
+
+[[class]]
+class = "quota"
+remedies = ["resume_other_account", "park_until"]
+budget = "none"
+
+[[class]]
+class = "auth"
+remedies = ["exclude_route", "other_node", "owner_item:owner.login"]
+budget = "infrastructure"
+
+[[class]]
+class = "model"
+remedies = ["new_session_from_checkpoint", "other_provider", "owner_item:owner.decision"]
+budget = "infrastructure"
+default = "other_provider"
+default_after_s = 3600
+
+[[class]]
+class = "env"
+remedies = ["exclude_route", "other_node", "owner_item:owner.human_action"]
+budget = "infrastructure"
+
+[[class]]
+class = "workspace"
+remedies = ["new_session_from_checkpoint", "other_node"]
+budget = "infrastructure"
+
+[[class]]
+class = "code"
+remedies = ["repair_turn", "repair_turn", "escalate_role", "owner_item:owner.budget"]
+budget = "code"
+
+[[class]]
+class = "destination"
+remedies = ["landing_iteration", "owner_item:owner.decision"]
+budget = "quick"
+default = "landing_iteration"
+default_after_s = 3600
+
+[[class]]
+class = "effect"
+remedies = ["reconcile", "owner_item:owner.unverifiable"]
+budget = "none"
+
+[[class]]
+class = "integrity"
+remedies = ["new_session_from_checkpoint", "new_session_from_checkpoint", "owner_item:owner.decision"]
+budget = "integrity"
+default = "new_session_from_checkpoint"
+default_after_s = 3600
+
+[[class]]
+class = "policy"
+remedies = ["owner_item:owner.approval"]
+budget = "none"
+
+[[class]]
+class = "resource"
+remedies = ["park_until"]
+budget = "none"
+
+[[class]]
+class = "lease"
+remedies = ["park_until", "new_session_from_checkpoint", "other_node"]
+budget = "infrastructure"
+
+[[class]]
+class = "internal"
+remedies = ["new_session_from_checkpoint", "owner_item:owner.decision"]
+budget = "unclassified"
+default = "new_session_from_checkpoint"
+default_after_s = 3600

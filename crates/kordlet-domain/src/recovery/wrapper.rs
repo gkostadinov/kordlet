@@ -1115,7 +1115,7 @@ fn gather(
     .iter()
     .map(|c| c.to_v1())
     .collect();
-    let decision = decide_recovery(
+    let mut decision = decide_recovery(
         &workflow,
         &facts,
         &float(now),
@@ -1124,6 +1124,14 @@ fn gather(
         &points,
         &policy,
     )?;
+    if ctx.flags.on(kordlet_types::Flag::RecoveryLadders) {
+        let code = facts
+            .get("result")
+            .and_then(|r| r.get("data"))
+            .and_then(|d| d.get("failure_code"))
+            .and_then(Value::as_str);
+        super::ladders::apply(&mut decision, &state.history, code);
+    }
     Ok(Facts {
         decision: decision.to_v1(),
         classification: classification.to_v1(),
