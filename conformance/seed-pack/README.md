@@ -9,7 +9,7 @@ Each `tasks/<id>.toml` describes one task:
 - `files`: the repository at the base commit, path to content;
 - `task`: the brief a session receives;
 - `oracle`: the check script the accepted commit added (run with `sh`, exit 0 passes);
-- `good_patch` and `careless_patch`: what the scripted provider answers. The provider answers the good patch only
+- `[patches] good` and `careless`: what the scripted provider answers. The provider answers the good patch only
   when the kit it runs with carries the guardrail the loop is expected to learn (`[G-run-tests]`), so a kit change
   has a measurable effect.
 

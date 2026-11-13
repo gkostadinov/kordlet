@@ -30,6 +30,8 @@ pub enum InstallError {
     Collision(String),
     #[error("the kit could not be written: {0:?}")]
     Io(std::io::ErrorKind),
+    #[error("the session's kit directory already exists")]
+    KitDirExists,
 }
 
 /// What an install wrote, so it can be removed again, and what the driver must do with it.
@@ -133,7 +135,8 @@ fn write(path: &Path, bytes: &[u8], executable: bool, written: &mut Vec<PathBuf>
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = if executable { 0o700 } else { 0o600 };
+        // Read-only: the session may read its kit and run its scripts, never rewrite them.
+        let mode = if executable { 0o500 } else { 0o400 };
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
@@ -150,6 +153,10 @@ pub fn materialise(
     agents_dir: &str,
     extra: &[(&str, Vec<u8>)],
 ) -> Result<Vec<PathBuf>, InstallError> {
+    // The kit directory is made fresh: one that exists (a link into the worktree, an earlier install) is refused.
+    if std::fs::symlink_metadata(root).is_ok() {
+        return Err(InstallError::KitDirExists);
+    }
     let mut written = Vec::new();
     let result = (|| -> std::io::Result<()> {
         for (name, files) in kit.skills() {
@@ -239,6 +246,17 @@ mod tests {
         assert!(root.join("agents/reader.md").exists());
         remove(&root, &written);
         assert!(!root.exists(), "nothing is left");
+        // A kit directory that is already there (here a link into a repository) is refused.
+        std::fs::create_dir_all(tmp.path().join("repo/.claude")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(tmp.path().join("repo/.claude"), &root).unwrap();
+            assert_eq!(
+                materialise(&kit, &root, "skills", "agents", &[]),
+                Err(InstallError::KitDirExists)
+            );
+            assert_eq!(std::fs::read_dir(tmp.path().join("repo/.claude")).unwrap().count(), 0);
+        }
     }
 
     #[test]

@@ -21,10 +21,18 @@ pub const REPO_SKILLS: &[&str] = &[".claude/skills"];
 pub const REPO_AGENTS: &[&str] = &[".claude/agents"];
 
 /// The surface that installs a resolved kit for Claude Code sessions.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct ClaudeSurface {
     /// The worktree the session runs in: the install checks collisions there and refuses a session directory inside.
-    pub worktree: Option<PathBuf>,
+    pub worktree: PathBuf,
+}
+
+impl ClaudeSurface {
+    pub fn new(worktree: impl Into<PathBuf>) -> ClaudeSurface {
+        ClaudeSurface {
+            worktree: worktree.into(),
+        }
+    }
 }
 
 /// The Claude Code tools of a kit tool class.
@@ -51,9 +59,14 @@ pub fn tools_of(class: &str) -> &'static [&'static str] {
     }
 }
 
-/// The settings file of an install: the kit's deny hooks and the frozen credential rule as `permissions.deny`.
-pub fn settings(kit: &ResolvedKit) -> serde_json::Value {
+/// The settings file of an install: the kit's deny hooks, the frozen credential rule and a rule that keeps the session
+/// from editing its own kit, as `permissions.deny`.
+pub fn settings(kit: &ResolvedKit, root: &Path) -> serde_json::Value {
     let mut deny: Vec<String> = Vec::new();
+    // Claude Code writes an absolute path in a permission rule with a leading `//`.
+    let abs = format!("/{}/**", root.display());
+    deny.push(format!("Edit({abs})"));
+    deny.push(format!("Write({abs})"));
     for h in &kit.hooks {
         if let (HookEvent::PreTool, HookAction::Deny { .. }) = (h.event, &h.action) {
             for tool in tools_of(h.matcher.as_deref().unwrap_or("*")) {
@@ -77,19 +90,17 @@ pub fn settings(kit: &ResolvedKit) -> serde_json::Value {
 
 impl KitSurface for ClaudeSurface {
     fn install(&self, kit: &ResolvedKit, session_dir: &Path) -> InstallReceipt {
-        if let Some(worktree) = &self.worktree {
-            if !surface::outside(session_dir, worktree) {
-                return InstallReceipt::failed(kit, InstallError::InsideWorktree);
-            }
-            if let Some(name) = surface::collisions(worktree, kit, REPO_SKILLS, REPO_AGENTS)
-                .into_iter()
-                .next()
-            {
-                return InstallReceipt::failed(kit, InstallError::Collision(name));
-            }
+        if !surface::outside(session_dir, &self.worktree) {
+            return InstallReceipt::failed(kit, InstallError::InsideWorktree);
+        }
+        if let Some(name) = surface::collisions(&self.worktree, kit, REPO_SKILLS, REPO_AGENTS)
+            .into_iter()
+            .next()
+        {
+            return InstallReceipt::failed(kit, InstallError::Collision(name));
         }
         let root = surface::kit_root(session_dir);
-        let settings = serde_json::to_vec_pretty(&settings(kit)).unwrap_or_default();
+        let settings = serde_json::to_vec_pretty(&settings(kit, &root)).unwrap_or_default();
         let written = match surface::materialise(
             kit,
             &root,
@@ -194,9 +205,7 @@ mod tests {
         std::fs::write(home.join(".claude/settings.json"), "{\"user\":1}\n").unwrap();
         let before = std::fs::read(home.join(".claude/settings.json")).unwrap();
 
-        let surface = ClaudeSurface {
-            worktree: Some(repo.clone()),
-        };
+        let surface = ClaudeSurface::new(&repo);
         let session = tmp.path().join("sessions/s1");
         let receipt = surface.install(&kit(), &session);
         assert!(receipt.ok(), "{:?}", receipt.error);
@@ -210,6 +219,12 @@ mod tests {
         assert!(
             deny.iter().any(|d| d == "Read(~/.ssh/**)"),
             "the frozen credential rule"
+        );
+        assert!(
+            deny.iter().any(|d| d
+                .as_str()
+                .is_some_and(|d| d.starts_with("Edit(//") && d.ends_with("/kit/**)"))),
+            "the kit is not editable"
         );
         assert_eq!(
             receipt.turn_hooks.len(),
@@ -229,9 +244,7 @@ mod tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(repo.join(".claude/skills/triage")).unwrap();
         std::fs::write(repo.join(".claude/skills/triage/SKILL.md"), "description: ours").unwrap();
-        let surface = ClaudeSurface {
-            worktree: Some(repo.clone()),
-        };
+        let surface = ClaudeSurface::new(&repo);
         let session = tmp.path().join("sessions/s1");
         let receipt = surface.install(&kit(), &session);
         assert_eq!(receipt.error, Some(InstallError::Collision("skill triage".into())));

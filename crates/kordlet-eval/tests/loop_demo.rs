@@ -118,6 +118,7 @@ impl ReplayDeps for Scripted<'_> {
             cost_usd: 0.0,
             wall_s: 60.0,
             violations: vec![],
+            failed: None,
         })
     }
 
@@ -293,7 +294,7 @@ fn the_loop_runs_on_the_seed_pack_with_fake_providers() {
     assert_eq!(deps.sessions, 2 * cases.len(), "every planned session ran exactly once");
 
     // 6. Promote, in auto mode on an isolated host.
-    let modes = kordlet_eval::modes::ModeTable::new();
+    let mut modes = kordlet_eval::modes::ModeTable::new();
     assert!(
         modes
             .set(
@@ -306,7 +307,7 @@ fn the_loop_runs_on_the_seed_pack_with_fake_providers() {
             .is_err(),
         "never on a shared_user host"
     );
-    modes
+    let auto = modes
         .set(
             "global",
             kordlet_eval::modes::Mode::Auto,
@@ -315,6 +316,10 @@ fn the_loop_runs_on_the_seed_pack_with_fake_providers() {
             TsUs(1),
         )
         .unwrap();
+    if let kordlet_types::Event::Eval(e) = &auto.event {
+        modes.apply(e);
+    }
+    assert_eq!(modes.mode("global"), kordlet_eval::modes::Mode::Auto);
     store.set_champion("global", Some(variant.clone()), TsUs(100));
     let scope = KitScope {
         executor: "fake".into(),
@@ -373,11 +378,16 @@ fn the_loop_runs_on_the_seed_pack_with_fake_providers() {
         prompt_sha256: "p".into(),
         context_tree_sha256: "c".into(),
         kit_hash: candidate.hash.clone(),
+        replicate: 0,
     };
-    let first = cache.get_or_run(&key, || kordlet_eval::cache::Cached {
-        output: serde_json::json!({}),
-        cost_usd: 0.2,
-    });
-    let again = cache.get_or_run(&key, || unreachable!());
+    let first = cache
+        .get_or_run(&key, || {
+            Ok(kordlet_eval::cache::Cached {
+                output: serde_json::json!({}),
+                cost_usd: 0.2,
+            })
+        })
+        .unwrap();
+    let again = cache.get_or_run(&key, || unreachable!()).unwrap();
     assert_eq!((first.1, again.1), (0.2, 0.0));
 }

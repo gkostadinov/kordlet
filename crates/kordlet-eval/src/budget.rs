@@ -51,7 +51,14 @@ pub fn surplus(account: &Value, now_s: i64, metered_allowance_usd: f64) -> Budge
             best = Some((s, name));
         }
     }
-    let (pct, window) = best.map_or((0.0, None), |(p, n)| (p.min(BACKGROUND_CAP_PCT), Some(n)));
+    let (pct, window) = best.map_or((0.0, None), |(p, n)| {
+        let p = if p.is_finite() {
+            p.clamp(0.0, BACKGROUND_CAP_PCT)
+        } else {
+            0.0
+        };
+        (p, Some(n))
+    });
     Budget {
         account: id,
         pct,
@@ -93,7 +100,14 @@ impl EvalRun {
         if production_waiting {
             return Next::Yield("a production step waits for this account");
         }
-        if self.spent_pct >= self.budget.pct || self.spent_usd > self.budget.metered_usd {
+        // A metered account is bounded by dollars, a subscription by its window share.
+        let metered = self.budget.window.is_none();
+        let spent = if metered {
+            self.spent_usd >= self.budget.metered_usd
+        } else {
+            self.spent_pct >= self.budget.pct || self.spent_usd > 0.0
+        };
+        if spent {
             return Next::Yield("the eval budget is spent");
         }
         Next::Continue
@@ -147,5 +161,12 @@ mod tests {
         assert_eq!(greedy.step(31.0, 0.0, false), Next::Yield("the eval budget is spent"));
         let mut paid = EvalRun::new(surplus(&metered, now, 0.0));
         assert_eq!(paid.step(0.0, 0.01, false), Next::Yield("the eval budget is spent"));
+        let mut allowed = EvalRun::new(surplus(&metered, now, 5.0));
+        assert_eq!(
+            allowed.step(0.0, 1.0, false),
+            Next::Continue,
+            "the owner's allowance is usable"
+        );
+        assert_eq!(allowed.step(0.0, 4.0, false), Next::Yield("the eval budget is spent"));
     }
 }

@@ -2,8 +2,10 @@
 //!
 //! A session's result is content-addressed by everything that decides it: the provider, the account class, the model
 //! version, the prompt, the context tree and the kit hash ([`CacheKey`]). A replicate that would repeat a cached
-//! session is answered from the cache at no cost. The cache lives in the eval directory as one JSON file per entry,
-//! named by the key's digest.
+//! session is answered from the cache at no cost. Each replicate has its own key (a replicate is a separate sample,
+//! never the same one counted twice), and only a session that ran to the end is cached: an infrastructure failure is
+//! tried again next time. The cache lives in the eval directory as one JSON file per entry, named by the key's
+//! digest, written atomically.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,6 +21,8 @@ pub struct CacheKey {
     pub prompt_sha256: String,
     pub context_tree_sha256: String,
     pub kit_hash: String,
+    /// The replicate this session is.
+    pub replicate: u32,
 }
 
 impl CacheKey {
@@ -27,7 +31,7 @@ impl CacheKey {
         let v = serde_json::json!({
             "provider": self.provider, "account_class": self.account_class, "model_version": self.model_version,
             "prompt_sha256": self.prompt_sha256, "context_tree_sha256": self.context_tree_sha256,
-            "kit_hash": self.kit_hash,
+            "kit_hash": self.kit_hash, "replicate": self.replicate,
         });
         kordlet_types::hash::sha256_hex(&kordlet_types::canonical_json(&v))
     }
@@ -78,22 +82,30 @@ impl EvalCache {
         })
     }
 
-    /// The cached result for `key`, or `run()`'s, stored; answers the result and what this call cost (zero on a hit).
-    pub fn get_or_run(&mut self, key: &CacheKey, run: impl FnOnce() -> Cached) -> (Value, f64) {
+    /// The cached result for `key`, or `run()`'s; answers the result and what this call cost (zero on a hit). Only
+    /// an `Ok` result is stored; an `Err` (the session did not run to the end) carries its cost and is not cached.
+    pub fn get_or_run(
+        &mut self,
+        key: &CacheKey,
+        run: impl FnOnce() -> Result<Cached, (String, f64)>,
+    ) -> Result<(Value, f64), (String, f64)> {
         let digest = key.digest();
         if let Some(hit) = self.entries.get(&digest).cloned().or_else(|| self.load(&digest)) {
             self.hits += 1;
             self.entries.insert(digest, hit.clone());
-            return (hit.output, 0.0);
+            return Ok((hit.output, 0.0));
         }
         self.misses += 1;
-        let fresh = run();
+        let fresh = run()?;
         if let Some(dir) = &self.dir {
             let body = serde_json::json!({"output": fresh.output, "cost_usd": fresh.cost_usd});
-            let _ = std::fs::write(dir.join(format!("{digest}.json")), body.to_string());
+            let tmp = dir.join(format!(".{digest}.tmp"));
+            if std::fs::write(&tmp, body.to_string()).is_ok() {
+                let _ = std::fs::rename(&tmp, dir.join(format!("{digest}.json")));
+            }
         }
         self.entries.insert(digest, fresh.clone());
-        (fresh.output, fresh.cost_usd)
+        Ok((fresh.output, fresh.cost_usd))
     }
 }
 
@@ -120,6 +132,7 @@ mod tests {
             prompt_sha256: "p".into(),
             context_tree_sha256: "c".into(),
             kit_hash: kit.into(),
+            replicate: 0,
         }
     }
 
@@ -130,22 +143,45 @@ mod tests {
         let mut runs = 0;
         let mut run = || {
             runs += 1;
-            Cached {
+            Ok(Cached {
                 output: json!({"patch": "diff"}),
                 cost_usd: 0.4,
-            }
+            })
         };
-        assert_eq!(cache.get_or_run(&key("k1"), &mut run), (json!({"patch": "diff"}), 0.4));
-        assert_eq!(cache.get_or_run(&key("k1"), &mut run).1, 0.0, "a hit costs nothing");
         assert_eq!(
-            cache.get_or_run(&key("k2"), &mut run).1,
+            cache.get_or_run(&key("k1"), &mut run),
+            Ok((json!({"patch": "diff"}), 0.4))
+        );
+        assert_eq!(
+            cache.get_or_run(&key("k1"), &mut run).unwrap().1,
+            0.0,
+            "a hit costs nothing"
+        );
+        assert_eq!(
+            cache.get_or_run(&key("k2"), &mut run).unwrap().1,
             0.4,
             "another kit is another key"
         );
         assert_eq!(runs, 2);
         // A new process finds the entry on disk.
         let mut reopened = EvalCache::at(&tmp.path().join("cache")).unwrap();
-        assert_eq!(reopened.get_or_run(&key("k1"), || panic!("must not run")).1, 0.0);
+        assert_eq!(
+            reopened.get_or_run(&key("k1"), || panic!("must not run")).unwrap().1,
+            0.0
+        );
         assert_ne!(key("a").digest(), key("b").digest());
+        let mut second = key("k1");
+        second.replicate = 1;
+        assert_ne!(second.digest(), key("k1").digest(), "a replicate is its own sample");
+        // A failure is not cached.
+        let fail = cache.get_or_run(&key("k3"), || Err(("egress down".into(), 0.1)));
+        assert_eq!(fail, Err(("egress down".to_string(), 0.1)));
+        let again = || {
+            Ok(Cached {
+                output: json!({}),
+                cost_usd: 0.4,
+            })
+        };
+        assert_eq!(cache.get_or_run(&key("k3"), again).unwrap().1, 0.4, "tried again");
     }
 }

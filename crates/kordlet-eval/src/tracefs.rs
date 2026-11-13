@@ -24,6 +24,8 @@ pub const ROOTS: &[&str] = &["/corpus/dev/", "/archive/", "/weaknesses/"];
 pub const MAX_READ: usize = 64 * 1024;
 /// The most search hits answered.
 pub const MAX_HITS: usize = 200;
+/// The longest line a search hit shows.
+pub const MAX_HIT_LINE: usize = 500;
 
 /// The tree.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -114,7 +116,8 @@ impl TraceFs {
             }
             for (n, line) in String::from_utf8_lossy(bytes).lines().enumerate() {
                 if !needle.is_empty() && line.contains(needle) {
-                    hits.push(format!("{path}:{}: {line}", n + 1));
+                    let shown: String = line.chars().take(MAX_HIT_LINE).collect();
+                    hits.push(format!("{path}:{}: {shown}", n + 1));
                     if hits.len() >= MAX_HITS {
                         return Ok(hits);
                     }
@@ -169,6 +172,10 @@ pub const WRITE_BACKS: &[(&str, &str)] = &[
 /// write-backs that change anything.
 pub fn write_back_allowed(method: &str, path: &str) -> bool {
     let path = path.split('?').next().unwrap_or(path);
+    // No dot segments or escapes: the path is matched as written, so nothing may normalise it into another route.
+    if path.contains("..") || path.contains('%') || path.contains("//") || path.contains('\\') {
+        return false;
+    }
     match method {
         "GET" | "HEAD" => path.starts_with("/api/v2/learning/"),
         _ => WRITE_BACKS.iter().any(|(m, p)| *m == method && *p == path),
@@ -233,6 +240,8 @@ mod tests {
             ("PUT", "/api/v2/learning/gate.decide"),
             ("GET", "/api/v2/cards"),
             ("POST", "/api/v2/runs/r1/retry"),
+            ("GET", "/api/v2/learning/../cards"),
+            ("GET", "/api/v2/learning/%2e%2e/cards"),
         ] {
             assert!(!write_back_allowed(m, p), "{m} {p}");
         }

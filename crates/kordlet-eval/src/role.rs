@@ -58,6 +58,10 @@ impl ReadProbe for OwnershipProbe {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
+            // Root reads everything: a worker running as root is never kept out by permissions.
+            if worker == 0 {
+                return Some(true);
+            }
             let file = std::fs::metadata(path).ok()?;
             let dir = std::fs::metadata(path.parent()?).ok()?;
             let readable = |m: &std::fs::Metadata, bits_owner: u32, bits_other: u32| {

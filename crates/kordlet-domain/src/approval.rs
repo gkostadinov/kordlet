@@ -402,7 +402,11 @@ mod tests {
             accepted("accepted", &"b".repeat(64), 1000),
             accepted("accepted", &h, 50),
         ] {
-            assert_eq!(run(std::slice::from_ref(&bad), &[], Tier::T3), Err(Refusal::Uncovered), "{bad:?}");
+            assert_eq!(
+                run(std::slice::from_ref(&bad), &[], Tier::T3),
+                Err(Refusal::Uncovered),
+                "{bad:?}"
+            );
         }
         assert_eq!(run(&[], &[grant()], Tier::T2), Ok(Authority::Grant("g".into())));
         assert_eq!(

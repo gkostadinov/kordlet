@@ -2,8 +2,10 @@
 //!
 //! `<eval_dir>/eval.db` holds the eval plane's own records; `<eval_dir>/gate/` and `<eval_dir>/sealed/` hold the
 //! hidden material (gate and sealed case ids, oracles, rubrics, judge prompts). The directory is private (0700). On a
-//! host whose custody isolation is `shared_user`, the gate and sealed directories are never created: a bypass session
-//! on that host could read them and spoil the gate. [`EvalStore::hidden`] answers them only on an isolated host.
+//! host whose custody isolation is `shared_user`, or whose eval directory attests only `sandbox_only`, the gate and
+//! sealed directories are never created: a bypass session on that host could read them and spoil the gate.
+//! [`EvalStore::hidden`] answers them only when both hold; directories left from an earlier isolated time are recorded
+//! as exposed and never used. [`EvalStore::open_read_only`] reads a store without changing anything (the report).
 
 use std::path::{Path, PathBuf};
 
@@ -39,7 +41,8 @@ pub enum StoreError {
 pub struct EvalStore {
     dir: PathBuf,
     conn: Connection,
-    custody: Custody,
+    /// Whether the hidden material may exist here: custody isolated and the directory attests `os_user`.
+    gated: bool,
 }
 
 impl EvalStore {
@@ -53,14 +56,17 @@ impl EvalStore {
         )
         .map_err(|e| StoreError::Db(e.to_string()))?;
         conn.execute_batch(SCHEMA).map_err(|e| StoreError::Db(e.to_string()))?;
+        let gated = custody == Custody::Isolated && level == IsolationLevel::OsUser;
         let store = EvalStore {
             dir: dir.to_path_buf(),
             conn,
-            custody,
+            gated,
         };
         store.put_meta("isolation", level.as_str())?;
         store.put_meta("custody", custody.as_str())?;
-        if custody == Custody::Isolated {
+        let left_over = [GATE_DIR, SEALED_DIR].iter().any(|d| dir.join(d).exists());
+        store.put_meta("hidden_exposed", if !gated && left_over { "true" } else { "false" })?;
+        if gated {
             for d in [GATE_DIR, SEALED_DIR] {
                 std::fs::create_dir_all(dir.join(d))?;
                 #[cfg(unix)]
@@ -92,9 +98,24 @@ impl EvalStore {
             .flatten()
     }
 
-    /// The gate and sealed directories, only on an isolated host.
+    /// The gate and sealed directories, only on an isolated host whose eval directory attests `os_user`.
     pub fn hidden(&self) -> Option<(PathBuf, PathBuf)> {
-        (self.custody == Custody::Isolated).then(|| (self.dir.join(GATE_DIR), self.dir.join(SEALED_DIR)))
+        self.gated.then(|| (self.dir.join(GATE_DIR), self.dir.join(SEALED_DIR)))
+    }
+
+    /// Opens an existing store for reading only: no directory change, no schema, no recorded fact rewritten.
+    pub fn open_read_only(dir: &Path) -> Result<EvalStore, StoreError> {
+        let conn = kordlet_journal::db::open(
+            &dir.join(DB_FILE),
+            kordlet_journal::db::Mode::ReadOnly,
+            kordlet_journal::db::Pragmas::default(),
+        )
+        .map_err(|e| StoreError::Db(e.to_string()))?;
+        Ok(EvalStore {
+            dir: dir.to_path_buf(),
+            conn,
+            gated: false,
+        })
     }
 
     /// Records a kit proposal (the `kit.propose` write-back).
@@ -141,6 +162,9 @@ impl EvalStore {
     }
 }
 
+/// One row of the report query: proposal id, scope, proposed at, decided at, verdict.
+type ReportRow = (String, String, i64, Option<i64>, Option<String>);
+
 /// One scope's line of `kordlet eval report`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ScopeReport {
@@ -169,19 +193,22 @@ impl EvalStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT p.scope, p.at_us, d.at_us, d.verdict FROM proposals p LEFT JOIN decisions d ON d.proposal = p.id
+                "SELECT p.id, p.scope, p.at_us, d.at_us, d.verdict FROM proposals p LEFT JOIN decisions d ON d.proposal = p.id
                  ORDER BY p.scope, p.at_us",
             )
             .map_err(db)?;
-        let rows: Vec<(String, i64, Option<i64>, Option<String>)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        let rows: Vec<ReportRow> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
             .map_err(db)?
             .collect::<Result<_, _>>()
             .map_err(db)?;
         let mut by: std::collections::BTreeMap<String, (u64, u64, u64, Vec<f64>)> = std::collections::BTreeMap::new();
-        for (scope, proposed_at, decided_at, verdict) in rows {
+        let mut counted = std::collections::BTreeSet::new();
+        for (id, scope, proposed_at, decided_at, verdict) in rows {
             let e = by.entry(scope).or_default();
-            e.0 += 1;
+            if counted.insert(id) {
+                e.0 += 1;
+            }
             if let Some(at) = decided_at {
                 e.1 += 1;
                 e.3.push((at - proposed_at) as f64 / 1_000_000.0);
@@ -235,6 +262,12 @@ mod tests {
         assert!(!shared.join(GATE_DIR).exists() && !shared.join(SEALED_DIR).exists());
         assert_eq!(s.meta("custody").as_deref(), Some("shared_user"));
         assert_eq!(s.meta("isolation").as_deref(), Some("sandbox_only"));
+        let half = tmp.path().join("half");
+        let h = EvalStore::open(&half, Custody::Isolated, IsolationLevel::SandboxOnly).unwrap();
+        assert!(
+            h.hidden().is_none() && !half.join(GATE_DIR).exists(),
+            "isolated custody alone is not enough"
+        );
         let isolated = tmp.path().join("isolated");
         let s = EvalStore::open(&isolated, Custody::Isolated, IsolationLevel::OsUser).unwrap();
         let (gate, sealed) = s.hidden().unwrap();

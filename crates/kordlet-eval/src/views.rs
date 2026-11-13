@@ -15,8 +15,9 @@ pub const REDACTED: &str = "[redacted]";
 /// Event kinds a view never carries.
 pub const DROPPED_KINDS: &[&str] = &["system.event_redacted", "secret.", "approval.credential", "release.key"];
 
-/// Transcript sources a view never carries: the private conversation archive.
-pub const PRIVATE_SOURCES: &[&str] = &["archive", "private_archive", "transcripts_archive"];
+/// The transcript sources a view carries: sessions Kordlet itself ran. Everything else (the private conversation
+/// archive under any name) is left out.
+pub const KORDLET_SOURCES: &[&str] = &["kordlet"];
 
 fn key_shaped(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
@@ -38,17 +39,42 @@ const SECRET_PREFIXES: &[&str] = &[
     "glpat-",
 ];
 
-fn secret_word(word: &str) -> bool {
-    let w = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+fn credentialish(w: &str) -> bool {
+    let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
     if SECRET_PREFIXES.iter().any(|p| w.starts_with(p)) && w.len() >= 12 {
         return true;
     }
-    // A long run of hex or base64 with digits and letters mixed is credential-shaped.
+    // A JWT: three base64url parts.
+    let parts: Vec<&str> = w.split('.').collect();
+    if parts.len() == 3 && w.starts_with("eyJ") && parts.iter().all(|p| p.len() >= 4) {
+        return true;
+    }
+    // Commit ids and content hashes (40 or 64 lower hex) are evidence, not secrets.
+    if matches!(w.len(), 40 | 64) && w.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)) {
+        return false;
+    }
+    // A long run of base64-ish characters with digits and letters mixed is credential-shaped.
     w.len() >= 32
         && w.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
         && w.chars().any(|c| c.is_ascii_digit())
         && w.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+fn secret_word(word: &str) -> bool {
+    if credentialish(word) {
+        return true;
+    }
+    // `user:pass@host` in a URL.
+    if word.contains("://") && word.contains('@') {
+        return true;
+    }
+    // `KEY=value`, `token:value`, `?key=value`: a credential-shaped value, or any value under a key-shaped name.
+    word.split(['=', ':', '&', '?']).skip(1).any(credentialish)
+        || word
+            .split(['=', ':'])
+            .next()
+            .is_some_and(|k| key_shaped(k) && word.len() > k.len() + 1)
 }
 
 /// Masks credential-shaped words and key blocks in a text.
@@ -123,7 +149,7 @@ pub struct TranscriptView {
 pub fn transcripts(items: &[(String, String, String, String)]) -> Vec<TranscriptView> {
     items
         .iter()
-        .filter(|(_, source, _, _)| !PRIVATE_SOURCES.contains(&source.as_str()))
+        .filter(|(_, source, _, _)| KORDLET_SOURCES.contains(&source.as_str()))
         .map(|(session, _, role, text)| TranscriptView {
             session: session.clone(),
             role: role.clone(),
@@ -198,5 +224,32 @@ mod tests {
         assert!(!t[0].text.contains(CANARY_KEY) && t[0].text.ends_with(" done"));
         assert!(!format!("{t:?}").contains(ARCHIVE_TEXT));
         assert_eq!(mask("a plain sentence stays"), "a plain sentence stays");
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            mask(&format!("commit {sha}")),
+            format!("commit {sha}"),
+            "commit ids stay"
+        );
+        // Assembled at run time so the source holds no credential-shaped literal.
+        let jwt = ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxIn0", "c2lnbmF0dXJlLXZhbHVl"].join(".");
+        let google = format!("url?key={}{}", "AI", "zaSyA1234567890abcdef");
+        for secret in [
+            jwt.as_str(),
+            "GITHUB_TOKEN=abc123",
+            "https://user:pass@example.com/repo",
+            google.as_str(),
+        ] {
+            assert!(!mask(secret).contains(secret), "{secret}");
+        }
+        let other = vec![(
+            "x".to_string(),
+            "Archive".to_string(),
+            "user".to_string(),
+            ARCHIVE_TEXT.to_string(),
+        )];
+        assert!(
+            transcripts(&other).is_empty(),
+            "any source but Kordlet's own is left out"
+        );
     }
 }

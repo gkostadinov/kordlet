@@ -12,8 +12,9 @@
 //! - `ask_continue`: prevent the session from stopping once, with a reason;
 //! - `deny`: refuse the matched tool call, with a reason.
 //!
-//! There is no `allow`. Hooks of all layers are unioned by id; when two layers define the same id, a `deny` wins over
-//! anything else, and otherwise the most specific layer wins. The effective policy is the conjunction of the frozen
+//! There is no `allow`. Hooks of all layers are unioned by id. A `deny` is never replaced, not even by another deny
+//! (a narrower matcher would widen it): the first deny of an id, from the least specific layer, stands. A hook of the
+//! builtin layer (L0) is never replaced either. Otherwise the most specific layer's definition wins. The effective policy is the conjunction of the frozen
 //! layer and the kit layer, so a kit hook can only narrow what a session may do.
 
 use std::collections::BTreeMap;
@@ -242,17 +243,17 @@ pub fn parse(text: &str, layer: Layer) -> Result<Vec<Hook>, HookError> {
     Ok(out)
 }
 
-/// The hooks of every layer, least specific first, unioned by id: a `deny` from any layer wins over every other
-/// definition of that id; otherwise the most specific layer's definition is kept. Sorted by id.
+/// The hooks of every layer, least specific first, unioned by id: a kept `deny` or a kept L0 hook is never replaced,
+/// a later `deny` replaces anything else, and otherwise the most specific layer's definition is kept. Sorted by id.
 pub fn union(layers: &[Vec<Hook>]) -> Vec<Hook> {
     let mut by_id: BTreeMap<String, Hook> = BTreeMap::new();
-    for hooks in layers {
-        for h in hooks {
-            match by_id.get(&h.id) {
-                Some(kept) if kept.action.is_deny() && !h.action.is_deny() => {}
-                _ => {
-                    by_id.insert(h.id.clone(), h.clone());
-                }
+    let mut ordered: Vec<&Hook> = layers.iter().flatten().collect();
+    ordered.sort_by_key(|h| h.layer);
+    for h in ordered {
+        match by_id.get(&h.id) {
+            Some(kept) if kept.action.is_deny() || kept.layer == Layer::L0 => {}
+            _ => {
+                by_id.insert(h.id.clone(), h.clone());
             }
         }
     }
@@ -297,14 +298,22 @@ pub const CREDENTIAL_PATHS: &[&str] = &[
     ".config/kordlet/",
 ];
 
-/// Whether a path (absolute, `~/`-relative or home-relative) names a credential location.
+/// Whether a path (absolute, `~/`-relative or home-relative) names a credential location. Matched by whole path
+/// segments and without regard to case (macOS and Windows file systems ignore it).
 pub fn is_credential_path(path: &str) -> bool {
-    let p = path.replace('\\', "/");
+    let p = path.replace('\\', "/").to_lowercase();
+    let segs: Vec<&str> = p.split('/').filter(|s| !s.is_empty() && *s != "~").collect();
     CREDENTIAL_PATHS.iter().any(|c| {
-        p.contains(&format!("/{c}")) || p.starts_with(&format!("~/{c}")) || p.starts_with(c) || {
-            let bare = c.trim_end_matches('/');
-            p.ends_with(&format!("/{bare}")) || p == format!("~/{bare}")
-        }
+        let want: Vec<String> = c
+            .trim_end_matches('/')
+            .to_lowercase()
+            .split('/')
+            .map(str::to_string)
+            .collect();
+        let dir = c.ends_with('/');
+        segs.windows(want.len())
+            .enumerate()
+            .any(|(i, w)| w.iter().zip(&want).all(|(a, b)| a == b) && (dir || i + want.len() == segs.len()))
     })
 }
 
@@ -382,6 +391,15 @@ text = "Prefer small commits."
             merged.iter().any(|h| h.id == "web" && h.action.is_deny()),
             "a deny is never replaced"
         );
+        // Not even by a narrower deny.
+        let mut narrow = deny("web", Layer::L3);
+        narrow.matcher = Some("subagent".into());
+        let wide = Hook {
+            matcher: Some("*".into()),
+            ..deny("web", Layer::L1)
+        };
+        let kept = union(&[vec![wide], vec![narrow]]);
+        assert_eq!(kept[0].matcher.as_deref(), Some("*"));
         let style = merged.iter().find(|h| h.id == "style").unwrap();
         assert_eq!(style.action, HookAction::InjectText { text: "project".into() });
     }
@@ -397,6 +415,8 @@ text = "Prefer small commits."
             assert!(is_credential_path(p), "{p}");
         }
         assert!(!is_credential_path("src/ssh_client.rs"));
+        assert!(is_credential_path("/Users/example/.SSH/id_rsa"), "case is ignored");
+        assert!(!is_credential_path("/home/user/.netrcfoo"), "whole segments only");
         assert_eq!(frozen().len(), 4);
     }
 }

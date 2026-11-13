@@ -92,11 +92,13 @@ pub fn undo_command(docs: &[Value], id: &str) -> Result<Cmd, ApiError> {
     if !change.current {
         return Err(ApiError::Conflict("Only a scope's latest change can be undone".into()));
     }
+    let at = at_us(&change);
     Ok(Cmd::SetChampion {
         scope: change.scope,
         variant: change.previous,
         reason: "owner".into(),
         by: "owner".into(),
+        expect_latest_us: Some(at),
     })
 }
 
@@ -215,6 +217,7 @@ mod tests {
                 variant: Some("a".repeat(64)),
                 reason: "owner".into(),
                 by: "owner".into(),
+                expect_latest_us: Some(20 * DAY),
             }
         );
         assert!(matches!(

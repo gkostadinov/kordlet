@@ -26,6 +26,9 @@ pub enum Cmd {
         variant: Option<String>,
         reason: String,
         by: String,
+        /// When set, the move applies only if the scope's latest move happened at this time (an undo of a change that
+        /// is no longer the latest is refused instead of overwriting the newer one).
+        expect_latest_us: Option<i64>,
     },
 }
 
@@ -74,6 +77,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         variant,
         reason,
         by,
+        expect_latest_us,
     } = cmd;
     if scope_layer(&scope).is_none() {
         return Err(Rejection::BadRequest("unknown kit scope".into()));
@@ -83,6 +87,20 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
     }
     if !matches!(reason.as_str(), "promoted" | "rolled_back" | "owner") {
         return Err(Rejection::BadRequest("reason is promoted, rolled_back or owner".into()));
+    }
+    if let Some(expected) = expect_latest_us {
+        let latest = ctx
+            .view
+            .entity(kordlet_types::EntityKind::new(KIND), &scope)
+            .and_then(|d| {
+                d.get("history")
+                    .and_then(Value::as_array)
+                    .and_then(|h| h.last().cloned())
+            })
+            .and_then(|h| h.get("at_us").and_then(Value::as_i64));
+        if latest != Some(expected) {
+            return Err(Rejection::Conflict("the scope changed since; look again".into()));
+        }
     }
     let previous = champion(ctx.view, &scope);
     if previous == variant {
@@ -193,6 +211,7 @@ mod tests {
             variant: variant.map(str::to_string),
             reason: reason.into(),
             by: "gate".into(),
+            expect_latest_us: None,
         };
         let d = crate::engine::decide(&mut ctx, Submission::new(Command::Kit(cmd), Actor::new("gate")))?;
         view.apply_events(&d.events);

@@ -139,6 +139,13 @@ pub fn permits_with(frozen: &Policy, kit: &ResolvedKit) -> Result<Permits, Widen
             p.exploration_pct = number(v).ok_or(Widening::Unreadable("routing.toml"))?;
         }
     }
+    // Executable content anywhere else (an executable bit, a shebang) counts as a script the frozen policy lacks.
+    for (path, file) in kit.tree.iter() {
+        let shebang = file.bytes().starts_with(b"#!");
+        if !path.starts_with("scripts/") && (file.executable() || shebang) {
+            return Err(Widening::Script(path.to_string()));
+        }
+    }
     for (path, file) in kit.scripts() {
         p.scripts
             .insert(path.to_string(), kordlet_types::hash::sha256_hex(file.bytes()));
@@ -239,6 +246,12 @@ mod tests {
             Err(Widening::Script("scripts/new.sh".into()))
         );
         kit.tree.remove("scripts/new.sh");
+        kit.tree.insert("review/run.md", KitFile::text("#!/bin/sh\necho hi\n"));
+        assert_eq!(
+            is_narrowing(&frozen, &kit),
+            Err(Widening::Script("review/run.md".into()))
+        );
+        kit.tree.remove("review/run.md");
         kit.hooks.push(Hook {
             id: "x".into(),
             event: HookEvent::PostTool,

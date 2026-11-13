@@ -4,7 +4,8 @@
 //! `turn/start` input). Codex has no per-session skills or hooks configuration that leaves its global `config.toml`
 //! untouched, so the kit's skills, subagents and builtin scripts are written under `<session_dir>/kit/` (outside the
 //! worktree) and named in a prompt addendum the driver appends to the stage prompt; every kit hook, `deny` included,
-//! is enforced by the driver at turn boundaries, and the frozen hook layer is enforced by the sandbox profile. Nothing
+//! is enforced by the driver at turn boundaries (a `deny` there stops the next turn, it cannot stop a call already
+//! made: a known limit of this surface), and the frozen hook layer is enforced by the sandbox profile. Nothing
 //! is written into the repository or the Codex home. An install fails rather than shadow a skill the repository
 //! already defines (`.codex/skills`, `.agents/skills`).
 
@@ -18,10 +19,18 @@ pub const REPO_SKILLS: &[&str] = &[".codex/skills", ".agents/skills"];
 pub const REPO_AGENTS: &[&str] = &[".codex/agents", ".agents/agents"];
 
 /// The surface that installs a resolved kit for Codex sessions.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct CodexSurface {
     /// The worktree the session runs in: the install checks collisions there and refuses a session directory inside.
-    pub worktree: Option<PathBuf>,
+    pub worktree: PathBuf,
+}
+
+impl CodexSurface {
+    pub fn new(worktree: impl Into<PathBuf>) -> CodexSurface {
+        CodexSurface {
+            worktree: worktree.into(),
+        }
+    }
 }
 
 /// The prompt addendum that names the installed skills and subagents, as data.
@@ -49,16 +58,14 @@ pub fn addendum(kit: &ResolvedKit, root: &Path) -> String {
 
 impl KitSurface for CodexSurface {
     fn install(&self, kit: &ResolvedKit, session_dir: &Path) -> InstallReceipt {
-        if let Some(worktree) = &self.worktree {
-            if !surface::outside(session_dir, worktree) {
-                return InstallReceipt::failed(kit, InstallError::InsideWorktree);
-            }
-            if let Some(name) = surface::collisions(worktree, kit, REPO_SKILLS, REPO_AGENTS)
-                .into_iter()
-                .next()
-            {
-                return InstallReceipt::failed(kit, InstallError::Collision(name));
-            }
+        if !surface::outside(session_dir, &self.worktree) {
+            return InstallReceipt::failed(kit, InstallError::InsideWorktree);
+        }
+        if let Some(name) = surface::collisions(&self.worktree, kit, REPO_SKILLS, REPO_AGENTS)
+            .into_iter()
+            .next()
+        {
+            return InstallReceipt::failed(kit, InstallError::Collision(name));
         }
         let root = surface::kit_root(session_dir);
         let written = match surface::materialise(kit, &root, "skills", "agents", &[]) {
@@ -104,10 +111,10 @@ mod tests {
     #[test]
     fn installing_the_builtin_kit_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let surface = CodexSurface::default();
-        let receipt = surface.install(&ResolvedKit::builtin(), dir.path());
+        let surface = CodexSurface::new(dir.path().join("repo"));
+        let receipt = surface.install(&ResolvedKit::builtin(), &dir.path().join("session"));
         assert!(receipt.ok());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(!dir.path().join("session").exists(), "nothing was written");
         assert!(receipt.flags.is_empty() && receipt.prompt_addendum.is_empty());
         surface.uninstall(&receipt);
     }
@@ -118,9 +125,7 @@ mod tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let k = kit(&[("skills/triage/SKILL.md", "description: triage a failing test")]);
-        let surface = CodexSurface {
-            worktree: Some(repo.clone()),
-        };
+        let surface = CodexSurface::new(&repo);
         let session = tmp.path().join("s1");
         let receipt = surface.install(&k, &session);
         assert!(receipt.ok());

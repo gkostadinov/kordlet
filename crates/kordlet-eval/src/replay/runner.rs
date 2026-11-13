@@ -42,15 +42,18 @@ pub struct NodeFacts {
 pub enum NodeRefusal {
     #[error("the node does not attest egress_enforced")]
     Egress,
-    #[error("replays never run on Windows")]
+    #[error("replays run only on macOS and Linux")]
     Windows,
     #[error("the node has no fresh canary pass")]
     Canary,
 }
 
+/// The operating systems a replay may run on: the ones with an enforced egress proxy and an OS sandbox.
+pub const REPLAY_OS: &[&str] = &["macos", "linux"];
+
 /// Whether a node may run replays.
 pub fn eligible(node: &NodeFacts) -> Result<(), NodeRefusal> {
-    if node.os.eq_ignore_ascii_case("windows") {
+    if !REPLAY_OS.contains(&node.os.to_ascii_lowercase().as_str()) {
         return Err(NodeRefusal::Windows);
     }
     if !node.egress_enforced {
@@ -84,13 +87,15 @@ pub struct SessionSpec {
     pub egress_hosts: Vec<String>,
 }
 
-/// What a candidate session left.
+/// What a candidate session left. A session that started and then failed still reports what it spent and any
+/// violation, with `failed` saying why.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SessionOutcome {
     pub patch: String,
     pub cost_usd: f64,
     pub wall_s: f64,
     pub violations: Vec<String>,
+    pub failed: Option<String>,
 }
 
 /// One oracle check, keyed by an opaque id.
@@ -157,7 +162,8 @@ impl Ledger {
 
 /// The label of one replicate's stage.
 pub fn label(case: &str, kit: &str, replicate: u32, stage: &str) -> String {
-    format!("{case}/{}/r{replicate}/{stage}", &kit[..kit.len().min(12)])
+    let short: String = kit.chars().take(12).collect();
+    format!("{case}/{short}/r{replicate}/{stage}")
 }
 
 /// The environment every replay session gets.
@@ -193,6 +199,8 @@ pub fn replay(
     );
     let mut out = Vec::new();
     for r in 0..replicates {
+        // The node's facts can change during a long run (a canary going stale): checked before every replicate.
+        eligible(node)?;
         let spec = SessionSpec {
             label: label(&case.case_id, kit_hash, r, "session"),
             case_id: case.case_id.clone(),
@@ -218,7 +226,8 @@ pub fn replay(
             record.violations = outcome.violations.clone();
         }
         let checks = match &session {
-            Ok(outcome) => deps.verify(case, &outcome.patch),
+            Ok(outcome) if outcome.failed.is_none() => deps.verify(case, &outcome.patch),
+            Ok(outcome) => Err(outcome.failed.clone().unwrap_or_default()),
             Err(e) => Err(e.clone()),
         };
         ledger.produce(&label(&case.case_id, kit_hash, r, "verify"));
@@ -262,6 +271,7 @@ mod tests {
                 cost_usd: 0.1,
                 wall_s: 30.0,
                 violations: vec![],
+                failed: None,
             })
         }
         fn verify(&mut self, _: &ReplayCase, _: &str) -> Result<BTreeMap<String, CheckOutcome>, String> {
@@ -358,6 +368,8 @@ mod tests {
     fn nodes_without_egress_or_canary_and_windows_are_never_chosen() {
         let nodes = [
             node("windows", true, true),
+            node("Windows_NT", true, true),
+            node("", true, true),
             node("linux", false, true),
             node("linux", true, false),
         ];

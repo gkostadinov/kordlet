@@ -48,11 +48,7 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
         eprintln!("kordlet eval report: no eval.db in that directory");
         return ExitCode::FAILURE;
     }
-    let store = match EvalStore::open(
-        &dir,
-        kordlet_eval::modes::Custody::SharedUser,
-        kordlet_eval::isolation::IsolationLevel::SandboxOnly,
-    ) {
+    let store = match EvalStore::open_read_only(&dir) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("kordlet eval report: {e}");

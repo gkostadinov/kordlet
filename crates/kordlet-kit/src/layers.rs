@@ -178,6 +178,8 @@ pub enum ResolveError {
     WrongLayer(String),
     #[error("the store cannot be read: {0}")]
     Store(String),
+    #[error("the champion of {0} does not validate")]
+    Invalid(String),
 }
 
 /// Resolves the kit of `scope` as it stood at `as_of`: the builtin kit and the champion of each layer's scope.
@@ -195,6 +197,10 @@ pub fn resolve(scope: &KitScope, as_of: TsUs, store: &KitStore) -> Result<Resolv
             .ok_or_else(|| ResolveError::Missing(key.clone()))?;
         if Manifest::of(&tree).map(|m| m.layer) != Ok(layer) {
             return Err(ResolveError::WrongLayer(key));
+        }
+        // What the store holds is validated again: a tree that slipped past `put` must not drop a layer's hooks.
+        if crate::validate::validate_with(&tree, &crate::validate::Policy::default()).is_err() {
+            return Err(ResolveError::Invalid(key));
         }
         trees.push((layer, variant, tree));
     }
@@ -380,7 +386,15 @@ pub fn merge(layers: &[(Layer, String, &KitTree)]) -> ResolvedKit {
             merge_toml(&mut merged, v);
         }
         clamp(&path, &mut merged, &mut clamps);
-        out.insert(path, KitFile::text(toml::to_string(&merged).unwrap_or_default()));
+        // A table that cannot be written back keeps the least specific layer's file rather than becoming empty.
+        match toml::to_string(&merged) {
+            Ok(text) => out.insert(path, KitFile::text(text)),
+            Err(_) => {
+                if let Some(first) = layers.iter().find_map(|(_, _, t)| t.get(&path)) {
+                    out.insert(path, first.clone());
+                }
+            }
+        }
     }
     let hooks = crate::hooks::union(&hook_layers);
     if !hooks.is_empty() {

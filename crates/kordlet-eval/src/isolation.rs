@@ -54,9 +54,14 @@ pub fn prepare(dir: &Path) -> std::io::Result<PathBuf> {
     Ok(probe)
 }
 
-/// The level of `dir`: `OsUser` only when a probe as the worker identity ran and could not read it.
+/// The level of `dir`: `OsUser` only when the probe file exists and a probe as the worker identity ran and could not
+/// read it.
 pub fn attest(dir: &Path, probe: &dyn ReadProbe) -> IsolationLevel {
-    match probe.worker_can_read(&dir.join(PROBE_FILE)) {
+    let file = dir.join(PROBE_FILE);
+    if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
+        return IsolationLevel::SandboxOnly;
+    }
+    match probe.worker_can_read(&file) {
         Some(false) => IsolationLevel::OsUser,
         _ => IsolationLevel::SandboxOnly,
     }
