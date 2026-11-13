@@ -203,6 +203,7 @@ mod tests {
             );
             assert_eq!(verify(&a, &recorded), Ok(()));
         }
+        let _ = recorded;
         // A card makes a linked file writable again and patches it: the shared inode changes the cache too.
         let f = a.join("pkg/lib/index.js");
         let mut perms = std::fs::metadata(&f).unwrap().permissions();
