@@ -148,7 +148,7 @@ fn the_handback_releases_the_epoch_journals_it_and_mirrors_the_head() {
 fn the_handback_refuses_unmapped_flags_and_attempts_v1_cannot_hold() {
     let (_v1, dir, j) = imported();
     let mut flags = Flags::none();
-    flags.set(Flag::LandingTrain, true);
+    flags.set(Flag::MemoryBriefs, true);
     let refused = handback::handback(
         &j,
         &HandbackOpts {

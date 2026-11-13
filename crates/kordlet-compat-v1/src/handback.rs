@@ -3,9 +3,10 @@
 //! The handback runs offline, on a stopped controller's data directory (the caller holds the directory's lock), so no
 //! job can start, finish or move between the last journal write and the mirror. It
 //!
-//! 1. refuses while a flag that changes behaviour is on and no [`crate::mirror::MirrorMap`] translates it (no such map
-//!    exists yet, so any flag that is on refuses), and while any attempt is `disconnected` or `suspended`, states v1
-//!    cannot represent;
+//! 1. refuses while a flag of class degrade or park is on and no [`crate::mirror::MirrorMap`] translates it (an exact
+//!    flag needs none), while any attempt is `disconnected` or `suspended`, states v1 cannot represent, and while a
+//!    landing entry is in its critical section (push, pull request, checks, merge, proof: the handback waits for it
+//!    to end);
 //! 2. journals `system.authority_released` for the open authority epoch, in the same transaction that closes it, so a
 //!    controller started on this journal again sees that v1 held authority since;
 //! 3. builds the mirror ([`crate::mirror::build`]) after that last write and checks it three ways: the database against
@@ -42,6 +43,8 @@ pub enum HandbackError {
     UnmappedFlags(String),
     #[error("attempts v1 cannot represent are open: {0}; let them reconnect or finish first")]
     OpenAttempts(String),
+    #[error("landing entries are in their critical section: {0}; let them land or park first")]
+    LandingInFlight(String),
     #[error("the mirror: {0}")]
     Mirror(#[from] MirrorError),
     #[error("the journal: {0}")]
@@ -85,6 +88,7 @@ pub struct HandbackReport {
 pub fn handback(journal: &Journal, opts: &HandbackOpts) -> Result<HandbackReport, HandbackError> {
     refuse_unmapped(&opts.flags)?;
     refuse_open_attempts(journal)?;
+    refuse_landing_in_flight(journal)?;
     let released_epoch = release(journal, opts)?;
     let report = mirror::build(journal, &opts.mirror)?;
     let head = journal.readers().head()?.map_or(0, |h| h.seq);
@@ -102,9 +106,10 @@ pub fn handback(journal: &Journal, opts: &HandbackOpts) -> Result<HandbackReport
 
 fn refuse_unmapped(flags: &Flags) -> Result<(), HandbackError> {
     let mapped: Vec<Flag> = mirror::maps().iter().map(|m| m.flag()).collect();
+    // An exact flag changes nothing v1 reads (its state is v2-only, or v1 behaves the same): it needs no mapping.
     let unmapped: Vec<String> = flags
         .iter()
-        .filter(|f| !mapped.contains(f))
+        .filter(|f| f.handback() != kordlet_types::HandbackClass::Exact && !mapped.contains(f))
         .map(|f| f.to_string())
         .collect();
     if unmapped.is_empty() {
@@ -132,6 +137,16 @@ fn refuse_open_attempts(journal: &Journal) -> Result<(), HandbackError> {
         Ok(())
     } else {
         Err(HandbackError::OpenAttempts(open.join(", ")))
+    }
+}
+
+fn refuse_landing_in_flight(journal: &Journal) -> Result<(), HandbackError> {
+    let open =
+        crate::mirror_map::landing::in_flight(&journal.readers().entities_of(kordlet_domain::entities::landing::KIND)?);
+    if open.is_empty() {
+        Ok(())
+    } else {
+        Err(HandbackError::LandingInFlight(open.join(", ")))
     }
 }
 

@@ -4,7 +4,10 @@
 //! sum to its wall-clock. `week=<2026-W07 | 2026-02-16 | current | last>` answers the same for every card that was
 //! open during an ISO week (Monday to Monday, UTC), cut to the window, with totals per kind and per card.
 //!
-//! v1 has no `ready_at`, so the queue is measured from the card's creation (`queue_basis: "creation"`). The fold is
+//! v1 has no `ready_at`, so the queue is measured from the card's creation (`queue_basis: "creation"`). Once the
+//! controller journals spans (`TimeLedger`), a card's ledger is its spans from the first of them on and the queue
+//! is measured from `ready_at` (`queue_basis: "ready_at"`). `GET /api/v2/time/objectives?week=` answers the weekly
+//! objectives report (`kordlet_controller::objectives`), last week by default. The fold is
 //! `kordlet_domain::ledger::LedgerIndex`; this module keeps one index per journal in memory and catches it up from the
 //! journal's head on each request, so a request costs the events written since the last one. The index is derived
 //! state: it is validated against the journal's hash chain and rebuilt when the journal was replaced.
@@ -159,11 +162,17 @@ pub fn card_answer(index: &LedgerIndex, doc: &Value, now: TsUs) -> Option<Value>
         })
         .collect();
     let totals = ledger.totals();
+    // Once the controller journals spans for the card (`TimeLedger`), its queue is measured from `ready_at`.
+    let (basis, source) = if index.has_native(&facts.card_id) {
+        ("ready_at", "journal_spans")
+    } else {
+        ("creation", "v1_events")
+    };
     Some(json!({
         "scope": "card", "card": card_json(doc, &ledger), "start": rfc3339(ledger.start), "end": rfc3339(ledger.end),
         "wall_clock_s": seconds(ledger.wall_us()), "totals": totals_json(&totals),
         "unattributed_s": seconds(totals.get(&SpanKind::Unattributed).copied().unwrap_or(0)),
-        "spans": spans, "queue_basis": "creation", "source": "v1_events",
+        "spans": spans, "queue_basis": basis, "source": source,
     }))
 }
 
@@ -320,6 +329,38 @@ async fn get_time(
     Ok(json_reply(StatusCode::OK, &body?))
 }
 
+/// The query of `GET /api/v2/time/objectives`.
+#[derive(Debug, Deserialize)]
+pub struct ObjectivesQuery {
+    pub week: Option<String>,
+}
+
+/// The objectives report of a week (default: last week) over the cards' journaled spans.
+pub fn objectives_answer(span_docs: &[Value], week: Week, now: TsUs) -> Value {
+    let report = kordlet_controller::objectives::report(span_docs, week.start, now);
+    serde_json::to_value(report).unwrap_or(Value::Null)
+}
+
+async fn get_objectives(
+    State(state): State<AppState>,
+    caller: Identity,
+    Query(query): Query<ObjectivesQuery>,
+) -> Result<Response, ApiError> {
+    require_owner(&caller)?;
+    let now = state.auth.now();
+    let spec = query.week.unwrap_or_else(|| "last".to_string());
+    let week = parse_week(&spec, now)
+        .ok_or_else(|| ApiError::BadRequest("week must look like 2026-W07, 2026-02-16, current or last".to_string()))?;
+    let docs: Vec<Value> = state
+        .controller
+        .live()
+        .docs_of(&kordlet_domain::ledger::KIND)
+        .into_iter()
+        .map(|d| d.doc)
+        .collect();
+    Ok(json_reply(StatusCode::OK, &objectives_answer(&docs, week, now)))
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -332,7 +373,9 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 
 /// Registration point: the routes this module serves.
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/v2/time", get(get_time))
+    Router::new()
+        .route("/api/v2/time", get(get_time))
+        .route("/api/v2/time/objectives", get(get_objectives))
 }
 
 #[cfg(test)]
@@ -452,6 +495,35 @@ mod tests {
         let empty = week_answer(&index, &[card_doc()], outside, at(4000));
         assert_eq!(empty["cards"], 0);
         assert!(empty["flow_efficiency"].is_null());
+    }
+
+    #[test]
+    fn journaled_spans_switch_the_queue_basis_to_ready_at() {
+        use kordlet_types::events::span::{SpanEvent, SpanOpened};
+        let mut index = index();
+        let mut doc = card_doc();
+        doc["lane"] = json!("review");
+        index.ingest_span(SpanEvent::Opened(SpanOpened {
+            card_id: "card-1".into(),
+            step_id: None,
+            kind: "waiting.owner".into(),
+            cause: "completed".into(),
+            start: at(350),
+        }));
+        let answer = card_answer(&index, &doc, at(1000)).unwrap();
+        assert_eq!(answer["queue_basis"], "ready_at");
+        assert_eq!(answer["source"], "journal_spans");
+        assert_eq!(answer["wall_clock_s"], 1000.0);
+        assert_eq!(answer["totals"]["waiting.owner"], 650.0);
+    }
+
+    #[test]
+    fn the_objectives_answer_is_the_weekly_report() {
+        let week = parse_week("2026-W46", TsUs(0)).unwrap();
+        let answer = objectives_answer(&[], week, week.end);
+        assert_eq!(answer["week"], "2026-W46");
+        assert_eq!(answer["metrics"]["cards"], 0);
+        assert_eq!(answer["breaches"], json!([]));
     }
 
     #[test]

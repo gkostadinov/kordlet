@@ -88,6 +88,20 @@ pub fn success_for(stage: &str) -> Value {
     }
 }
 
+thread_local! {
+    /// The flags a flow made on this thread starts with: none, except inside [`with_flags`].
+    static FLOW_FLAGS: std::cell::RefCell<Flags> = std::cell::RefCell::new(Flags::none());
+}
+
+/// Runs `f` with every flow it makes on this thread deciding with `flags`, so a seed written for parity mode runs
+/// unchanged with a flag on (the time ledger's property runs every seed with `TimeLedger`).
+pub fn with_flags<R>(flags: Flags, f: impl FnOnce() -> R) -> R {
+    let before = FLOW_FLAGS.with(|cell| cell.replace(flags));
+    let out = f();
+    FLOW_FLAGS.with(|cell| cell.replace(before));
+    out
+}
+
 /// A whole flow through the real engine.
 pub struct EngineFlow {
     pub sim: Sim,
@@ -102,7 +116,7 @@ impl EngineFlow {
             fault_per_mille: 0,
             deciders: Deciders::Engine,
             domain,
-            flags: Flags::none(),
+            flags: FLOW_FLAGS.with(|cell| cell.borrow().clone()),
             ..SimConfig::default()
         };
         EngineFlow {
@@ -602,6 +616,77 @@ pub fn release_branch_race(seed: u64) -> (EngineFlow, String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The time ledger's property (`ARCHITECTURE.md` 4.13, 4.14): with `TimeLedger` on, every seed's flows end
+    /// with gapless spans for every card ([`crate::invariant::GaplessSpans`], checked by `check_all`), every card
+    /// has a span document, and a step's first queued span starts at the instant the step became ready.
+    #[test]
+    fn every_seed_keeps_gapless_spans_with_the_time_ledger_on() {
+        use kordlet_domain::ledger;
+        use kordlet_types::Flag;
+        use kordlet_types::events::span::SpanEvent;
+
+        let flags = Flags::from_iter([Flag::TimeLedger]);
+        for seed in 0..4 {
+            let flows: Vec<EngineFlow> = with_flags(flags.clone(), || {
+                vec![
+                    happy_path(seed).0,
+                    repair_round(seed).0,
+                    lease_expiry(seed).0,
+                    card_to_merge(seed).0,
+                    release_branch_race(seed).0,
+                    worker_cancel_is_not_owner_cancel(seed).flow,
+                    expired_login(seed).flow,
+                    full_disk_on_one_node(seed).flow,
+                    restart_with_running_jobs(seed).flow,
+                ]
+            });
+            let mut spans = 0;
+            for flow in &flows {
+                flow.check_all();
+                let world = flow.sim.world();
+                let card_kind = kordlet_domain::entities::card::KIND;
+                let cards: Vec<&str> = world.docs_of(&card_kind).map(|d| d.id.as_str()).collect();
+                for card in &cards {
+                    assert!(
+                        world.doc(&ledger::KIND, card).is_some(),
+                        "seed {seed}: card {card} has no spans"
+                    );
+                }
+                let mut first_queued: Vec<String> = Vec::new();
+                for e in world.log().iter().filter(|e| e.kind == "span.opened") {
+                    spans += 1;
+                    let Ok(kordlet_types::Event::Span(SpanEvent::Opened(o))) =
+                        kordlet_types::Event::decode(&e.kind, e.ver, &e.payload)
+                    else {
+                        panic!("seed {seed}: a span event does not decode");
+                    };
+                    let Some(step) = o.step_id.filter(|_| o.kind == "queued") else {
+                        continue;
+                    };
+                    if first_queued.contains(&step) {
+                        continue;
+                    }
+                    first_queued.push(step.clone());
+                    // The decision that queued the step is the one that opened the span: the queue wait is
+                    // measured from `ready_at`, the step's creation for a step created queued.
+                    let created = world
+                        .doc(&kordlet_domain::entities::step::KIND, &step)
+                        .and_then(|d| d.doc.get("created_at").and_then(Value::as_str).map(str::to_string))
+                        .and_then(|t| kordlet_types::parse_rfc3339(&t));
+                    if let Some(created) = created {
+                        assert!(
+                            (o.start.0 - created.0).abs() < kordlet_types::TsUs::SECOND,
+                            "seed {seed}: step {step} queued at {} but its span opened at {}",
+                            created.0,
+                            o.start.0
+                        );
+                    }
+                }
+            }
+            assert!(spans > 0, "seed {seed}: the flows journaled no spans");
+        }
+    }
 
     fn implement_attempts(flow: &EngineFlow, run_id: &str) -> Vec<(String, String)> {
         flow.steps(run_id)

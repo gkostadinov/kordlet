@@ -378,7 +378,17 @@ type SpansFn<'f> = dyn FnMut(&dyn View, &dyn View, &[NewEvent], TsUs) -> Vec<New
 
 /// Decides one submission: dispatches to the family's `handle`, then lets the ledger add its spans.
 pub fn decide(ctx: &mut Ctx<'_>, sub: Submission) -> Result<Decision, Rejection> {
-    decide_with(ctx, sub, &mut crate::ledger::spans_for)
+    let on = ctx.flags.on(kordlet_types::Flag::TimeLedger);
+    decide_with(ctx, sub, &mut |before: &dyn View,
+                                after: &dyn View,
+                                events: &[NewEvent],
+                                now: TsUs| {
+        if on {
+            crate::ledger::spans_for(before, after, events, now)
+        } else {
+            Vec::new()
+        }
+    })
 }
 
 fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<Decision, Rejection> {
@@ -781,7 +791,7 @@ mod tests {
         apply(&mut folded, &other_kind.event);
         let v1 = crate::view::v1_event("run.completed", obj(json!({"summary": "done"})), Some("run-1")).unwrap();
         apply(&mut folded, &v1.event);
-        for kind in ["landing.queued", "kit.promoted", "span.closed", "future.kind"] {
+        for kind in ["landing.queued", "kit.promoted", "future.kind"] {
             let opaque = Event::decode(kind, 1, &json!({"id": "run-1"})).expect("unknown kinds decode as opaque");
             assert!(matches!(opaque, Event::Opaque(_)), "{kind}");
             apply(&mut folded, &opaque);
@@ -838,7 +848,6 @@ mod tests {
     fn stub_families_answer_not_built() {
         let stubs = [
             Command::Link(command::link::Cmd),
-            Command::Landing(command::landing::Cmd),
             Command::Approval(command::approval::Cmd),
             Command::Resource(command::resource::Cmd),
             Command::Account(command::account::Cmd),
@@ -851,6 +860,33 @@ mod tests {
         for command in stubs {
             let result = decide(&mut world.ctx(), sub(command.clone()));
             assert_eq!(result, Err(Rejection::BadRequest("not built".into())), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn spans_are_derived_only_while_the_time_ledger_is_on() {
+        for (flags, spans) in [
+            (Flags::none(), 0),
+            (Flags::from_iter([kordlet_types::Flag::TimeLedger]), 1),
+        ] {
+            let mut world = World::new(MemView::new());
+            world
+                .config
+                .projects
+                .insert("demo".into(), json!({"id": "demo", "name": "Demo"}));
+            world.flags = flags;
+            let create = Command::Card(command::card::Cmd::Create {
+                body: obj(json!({"project": "demo", "title": "Add CSV export"})),
+                actor: "owner".into(),
+                terminal_permissions: Map::new(),
+            });
+            let decision = decide(&mut world.ctx(), sub(create)).expect("a card is created");
+            let opened = decision
+                .events
+                .iter()
+                .filter(|e| e.event.kind() == "span.opened")
+                .count();
+            assert_eq!(opened, spans);
         }
     }
 

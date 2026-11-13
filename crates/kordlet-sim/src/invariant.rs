@@ -11,6 +11,7 @@
 //! - [`BudgetIdentity`]: every metered usage label was produced exactly once and is counted exactly once, so the
 //!   metered totals are the sum of what providers reported (the ledger rule of Harness², `ARCHITECTURE.md` 7.4).
 //! - [`RebuiltEqualsLive`]: folding the log again from nothing gives the live documents.
+//! - [`GaplessSpans`]: every card's journaled spans are gapless and never unattributed (`TimeLedger`).
 //!
 //! Budget fields: v1 has no card budgets, and the packages that add them (P4-02, P5-02) have not named their fields
 //! yet, so the simulator fixes the shape its stubbed deciders write and these invariants read, in the constants
@@ -135,6 +136,7 @@ pub fn builtins() -> Vec<Box<dyn Invariant>> {
         Box::new(CapsNeedBudgetStop),
         Box::new(BudgetIdentity),
         Box::new(RebuiltEqualsLive),
+        Box::new(GaplessSpans),
     ]
 }
 
@@ -333,6 +335,76 @@ impl Invariant for RebuiltEqualsLive {
     }
 }
 
+/// Every card's journaled spans are gapless (`ARCHITECTURE.md` 4.13): a span opens only when none is open; a close
+/// names the open span and ends no earlier than it started; a span that opens in the same commit as the close before
+/// it starts where that one ended; no span is `unattributed`. The only gap is a card that ended (its span closed and
+/// none opened with it) and was reopened later: the time it was over is not its time. With `TimeLedger` off the log
+/// has no spans and the check is empty.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GaplessSpans;
+
+impl Invariant for GaplessSpans {
+    fn name(&self) -> &'static str {
+        "gapless_spans"
+    }
+    fn check(&self, world: &World) -> Result<(), Violation> {
+        use std::collections::BTreeMap;
+
+        use kordlet_types::Event;
+        use kordlet_types::events::span::{SpanClosed, SpanEvent, SpanOpened};
+
+        let mut open: BTreeMap<String, SpanOpened> = BTreeMap::new();
+        let mut closed: BTreeMap<String, (i64, SpanClosed)> = BTreeMap::new();
+        let fail = |detail: String| Err(violation("gapless_spans", world, detail));
+        for e in world.log().iter().filter(|e| e.kind.starts_with("span.")) {
+            let Ok(Event::Span(span)) = Event::decode(&e.kind, e.ver, &e.payload) else {
+                return fail(format!("seq {}: {} does not decode", e.seq, e.kind));
+            };
+            match span {
+                SpanEvent::Opened(o) => {
+                    if o.kind == "unattributed" {
+                        return fail(format!("seq {}: card {} has unattributed time", e.seq, o.card_id));
+                    }
+                    if open.contains_key(&o.card_id) {
+                        return fail(format!("seq {}: card {} opened a second span", e.seq, o.card_id));
+                    }
+                    if let Some((seq, c)) = closed.get(&o.card_id) {
+                        let same_commit = *seq + 1 == e.seq;
+                        if (same_commit && o.start != c.end) || o.start < c.end {
+                            return fail(format!(
+                                "seq {}: card {} span starts at {} after one that ended at {}",
+                                e.seq, o.card_id, o.start.0, c.end.0
+                            ));
+                        }
+                    }
+                    open.insert(o.card_id.clone(), o);
+                }
+                SpanEvent::Closed(c) => {
+                    let Some(o) = open.remove(&c.card_id) else {
+                        return fail(format!(
+                            "seq {}: card {} closed a span that is not open",
+                            e.seq, c.card_id
+                        ));
+                    };
+                    if (o.kind.as_str(), o.cause.as_str(), o.start) != (c.kind.as_str(), c.cause.as_str(), c.start)
+                        || c.end < c.start
+                    {
+                        return fail(format!(
+                            "seq {}: card {} closed {} {} but {} {} was open",
+                            e.seq, c.card_id, c.kind, c.start.0, o.kind, o.start.0
+                        ));
+                    }
+                    closed.insert(c.card_id.clone(), (e.seq, c));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn every_step(&self) -> bool {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use kordlet_domain::config::Config;
@@ -511,7 +583,7 @@ mod tests {
         let mut names: Vec<_> = builtins().iter().map(|i| i.name()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 6);
+        assert_eq!(names.len(), 7);
         let v = violation("x", &world(), "why".into());
         assert_eq!(v.to_string(), "x at seq 0: why");
     }

@@ -1,0 +1,11 @@
+# Rust tests added by work package P4-05, per crate. See docs/v2/README.md.
+package = "P4-05"
+
+[added]
+kordlet-types = 1
+kordlet-domain = 3
+kordlet-targets = 4
+kordlet-controller = 3
+kordlet-worker = 2
+kordlet-api = 1
+kordlet-compat-v1 = 1
