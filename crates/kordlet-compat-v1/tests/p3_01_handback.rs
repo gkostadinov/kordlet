@@ -148,7 +148,7 @@ fn the_handback_releases_the_epoch_journals_it_and_mirrors_the_head() {
 fn the_handback_refuses_unmapped_flags_and_attempts_v1_cannot_hold() {
     let (_v1, dir, j) = imported();
     let mut flags = Flags::none();
-    flags.set(Flag::WaitsStops, true);
+    flags.set(Flag::LandingTrain, true);
     let refused = handback::handback(
         &j,
         &HandbackOpts {
@@ -187,4 +187,20 @@ fn installing_keeps_the_v1_database_that_was_there() {
     let kept = installed.kept.expect("the old database is kept");
     assert_eq!(std::fs::read(kept).unwrap(), before);
     assert!(handback::install(&report.mirror.path, &v1.data(), "20260101T000000Z").is_err());
+}
+
+#[test]
+fn a_handback_with_waits_and_stops_on_goes_through_because_parked_runs_map_to_blocked() {
+    let (_v1, _dir, j) = imported();
+    let mut flags = Flags::none();
+    flags.set(Flag::WaitsStops, true);
+    let report = handback::handback(
+        &j,
+        &HandbackOpts {
+            flags,
+            ..handback_opts()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.mirror.watermark, j.readers().head().unwrap().unwrap().seq);
 }

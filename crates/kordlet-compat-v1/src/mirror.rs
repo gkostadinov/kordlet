@@ -172,7 +172,8 @@ pub fn build(journal: &Journal, opts: &MirrorOpts) -> Result<MirrorReport, Mirro
 pub fn build_into(journal: &Journal, dir: &Path, opts: &MirrorOpts) -> Result<MirrorReport, MirrorError> {
     let read = journal.readers();
     let watermark = read.head()?.map_or(0, |h| h.seq);
-    let rows = manifest::journal_rows(journal, &opts.pragmas)?;
+    let mut rows = manifest::journal_rows(journal, &opts.pragmas)?;
+    map_rows(&mut rows);
     let unknown: Vec<&str> = rows
         .iter()
         .filter(|(name, table)| !table.is_empty() && spec(name).is_none())
@@ -544,10 +545,23 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), MirrorError> {
     Ok(())
 }
 
-/// The mappings of the parity-difference flags. None is built yet, so a handback refuses while any such flag is on
-/// ([`crate::handback`]).
+/// The mappings of the parity-difference flags that are built. A handback refuses while a flag without one is on
+/// ([`crate::handback`]); the others in `mirror_map` join here as their packages build them.
 pub fn maps() -> Vec<Box<dyn MirrorMap>> {
-    Vec::new()
+    vec![crate::mirror_map::waits::map()]
+}
+
+/// Applies every built mapping to the rows a mirror writes (and checks against), table by table.
+fn map_rows(rows: &mut JournalRows) {
+    let view = kordlet_domain::view::MemView::new();
+    let maps = maps();
+    for table in rows.values_mut() {
+        for (_, form) in table.values_mut() {
+            for m in &maps {
+                m.to_v1(&view, form);
+            }
+        }
+    }
 }
 
 /// Whether a journal came from a v1 import, so a mirror is wanted.

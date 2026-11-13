@@ -133,7 +133,58 @@ pub fn build(view: &dyn View, classify: V1Classify, now: TsUs) -> Value {
         by_class.insert(class, json!(n + 1));
     }
     json!({"generated_at": rfc3339(now), "count": stops.len(), "classified": stops.len() - unclassified,
-        "unclassified": unclassified, "by_class": Value::Object(by_class), "stops": stops, "source": "v1_state"})
+        "unclassified": unclassified, "by_class": Value::Object(by_class), "stops": stops, "source": "v1_state",
+        "owner_stops": owner_stops(view)})
+}
+
+/// The open owner stops of parked runs (flag `WaitsStops`): each with its one primary action, answered at
+/// `POST /api/v2/stops/<id>/act`.
+pub fn owner_stops(view: &dyn View) -> Vec<Value> {
+    view.query(kordlet_domain::entities::wait::OPEN_INDEX, &[IndexArg::from("open")])
+        .into_iter()
+        .filter(|w| w.doc.get("stop").is_some_and(|s| !s.is_null()))
+        .map(|w| {
+            let stop = w.doc.get("stop").cloned().unwrap_or(Value::Null);
+            json!({"id": w.id, "run_id": w.doc.get("run_id"), "class": stop.get("class"), "code": stop.get("code"),
+                "headline": stop.get("headline"), "because": stop.get("because"), "kept": stop.get("kept"),
+                "primary": stop.get("primary"), "secondary": stop.get("secondary"), "blocks": stop.get("blocks"),
+                "escalations": w.doc.get("escalations")})
+        })
+        .collect()
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ActBody {
+    action: String,
+}
+
+/// `POST /api/v2/stops/<id>/act` with `{"action": "<id>"}`: one of the stop's buttons.
+async fn post_act(
+    State(state): State<AppState>,
+    caller: Identity,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::Json(body): axum::Json<ActBody>,
+) -> Result<Response, ApiError> {
+    require_owner(&caller)?;
+    let cmd = kordlet_domain::wait::Cmd::Act {
+        wait_id: id,
+        action: body.action,
+        by: "owner".into(),
+    };
+    let reply = state
+        .controller
+        .submit(kordlet_domain::Submission::new(
+            kordlet_domain::Command::Wait(cmd),
+            kordlet_domain::Actor::new("owner"),
+        ))
+        .await?;
+    match reply {
+        kordlet_domain::Reply::Wait(kordlet_domain::wait::Reply::Acted { run_id, action }) => Ok(json_reply(
+            StatusCode::OK,
+            &json!({"ok": true, "run_id": run_id, "action": action}),
+        )),
+        _ => Err(ApiError::Internal),
+    }
 }
 
 async fn get_stops(State(state): State<AppState>, caller: Identity) -> Result<Response, ApiError> {
@@ -164,7 +215,9 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 
 /// Registration point: the routes this module serves.
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/v2/stops", get(get_stops))
+    Router::new()
+        .route("/api/v2/stops", get(get_stops))
+        .route("/api/v2/stops/{id}/act", axum::routing::post(post_act))
 }
 
 #[cfg(test)]
@@ -175,6 +228,30 @@ mod tests {
     use kordlet_types::FailureClass;
 
     use super::*;
+
+    #[test]
+    fn an_open_owner_stop_is_listed_with_its_primary_action_and_a_timer_wait_is_not() {
+        let mut view = MemView::new();
+        let opened = |id: &str, stop: Value| kordlet_types::EntityDoc {
+            kind: kordlet_domain::entities::wait::KIND,
+            id: id.into(),
+            rev: 1,
+            status: Some("open".into()),
+            doc: json!({"id": id, "run_id": "run-1", "status": "open", "kind": "owner", "clears_by": "owner",
+                "stop": stop, "escalations": 0}),
+        };
+        view.put_doc(opened(
+            "wait-1",
+            json!({"class": "owner.unverifiable", "code": "outcome_unconfirmed", "headline": "The merge did not confirm",
+                "because": "x", "kept": "y", "primary": {"id": "check_again", "label": "Check again", "tier": 0},
+                "secondary": [], "blocks": "This card's publication"}),
+        ));
+        view.put_doc(opened("wait-2", Value::Null));
+        let listed = owner_stops(&view);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["id"], "wait-1");
+        assert_eq!(listed[0]["primary"]["id"], "check_again");
+    }
 
     /// A stand-in for the v1 classifier: the result's `error` names the code.
     fn classify(result: &Value, stage: &str) -> (Option<FailureCode>, Option<GateResult>) {
