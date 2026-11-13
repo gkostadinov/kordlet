@@ -2,7 +2,7 @@
 id = "research"
 version = 1
 lanes = ["inbox", "gather", "analyse", "accept", "done"]
-done_requires = ["report", "acceptance"]
+done_requires = ["acceptance"]
 
 [[phase]]
 id = "gather"

@@ -60,16 +60,18 @@ impl SshProfile {
             return self.highest_tier;
         }
         let prefix = |p: &Vec<String>| !p.is_empty() && argv.len() >= p.len() && argv[..p.len()] == p[..];
-        let read_only = self.read_only.iter().any(|p| {
-            prefix(p)
-                && argv[p.len()..].iter().all(|a| {
-                    !a.starts_with('-')
-                        && a.chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-                })
-        });
-        if self.mutating.iter().any(prefix) {
-            self.mutating_tier.max(1)
+        // After a declared prefix only plain words may follow: no path, no flag, no other host.
+        let plain_tail = |p: &Vec<String>| {
+            argv[p.len()..].iter().all(|a| {
+                !a.starts_with('-')
+                    && a.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            })
+        };
+        let read_only = self.read_only.iter().any(|p| prefix(p) && plain_tail(p));
+        let mutating = self.mutating.iter().any(|p| prefix(p) && plain_tail(p));
+        if mutating {
+            self.mutating_tier.max(1).min(self.highest_tier)
         } else if read_only {
             0
         } else {
@@ -125,6 +127,8 @@ impl SshHost {
             "-o",
             "StrictHostKeyChecking=yes",
             "-T",
+            // The destination can never be read as an option.
+            "--",
             self.profile.host.as_str(),
             "sh",
             "-s",
@@ -165,25 +169,45 @@ impl TargetDriver for SshHost {
         if !self.manifest.effects.contains(&effect.effect_type) {
             return Err(Refusal::new("this target does not plan that effect"));
         }
-        if let Some(r) = self.refusal(effect, facts) {
-            return Err(r);
+        if effect.argv.is_empty() {
+            return Err(Refusal::new("an exec effect needs a command"));
         }
-        let tier = if effect.effect_type == "probe.read" {
-            0
-        } else {
-            self.profile.tier_of(&effect.argv)
-        };
-        if tier >= 2 && !facts.usable_for(tier, effect.now_us, &effect.boot_id) {
-            return Err(Refusal::new("the facts are stale or from another boot: observe first"));
+        let tier = self.profile.tier_of(&effect.argv);
+        if effect.effect_type == "probe.read" && tier != 0 {
+            return Err(Refusal::new(
+                "a probe may only observe: this command is not read-only on this target",
+            ));
         }
+        // A dry run only plans: it reads nothing and sends nothing, so freshness and preservation wait for the real
+        // run, which re-observes.
+        if !effect.dry_run {
+            if let Some(r) = self.refusal(effect, facts) {
+                return Err(r);
+            }
+            if tier >= 2 {
+                if !facts.usable_for(tier, effect.now_us, &effect.boot_id) {
+                    return Err(Refusal::new("the facts are stale or from another boot: observe first"));
+                }
+                if let Some(missing) = self
+                    .profile
+                    .protected_children
+                    .iter()
+                    .find(|c| facts.get(&format!("protected:{c}")).is_none())
+                {
+                    return Err(Refusal::new(format!("protected child {missing} was not observed")));
+                }
+            }
+        }
+        // The protected children must still read as observed when the effect starts.
         let preconditions = self
             .profile
             .protected_children
             .iter()
             .filter_map(|c| {
-                effect.protected_baseline.get(c).map(|v| crate::facts::Expect {
-                    key: format!("protected:{c}"),
-                    equals: Some(v.clone()),
+                let key = format!("protected:{c}");
+                facts.get(&key).map(|v| crate::facts::Expect {
+                    key: key.clone(),
+                    equals: Some(v.to_string()),
                 })
             })
             .collect();
@@ -276,6 +300,8 @@ impl TargetDriver for SshHost {
                 Err(f) => return Err(f),
             };
             let outcome = match (timed_out, code) {
+                // 255 is ssh's own failure (a connection lost mid-command, too): the step may have happened.
+                (false, Some(255)) => Outcome::Unknown,
                 (false, Some(c)) => Outcome::Exited(c),
                 _ => Outcome::Unknown,
             };
@@ -413,6 +439,39 @@ mod tests {
             h.profile
                 .tier_of(&["systemctl".into(), "status".into(), "--host=x".into()]),
             3
+        );
+        assert_eq!(
+            h.profile.tier_of(&[
+                "systemctl".into(),
+                "restart".into(),
+                "app".into(),
+                "--host=root@other".into()
+            ]),
+            3,
+            "a mutating prefix does not stretch to other flags"
+        );
+        let mut probe = request(&["systemctl", "stop", "sshd"], false);
+        probe.effect_type = "probe.read".into();
+        assert!(
+            h.plan(&probe, &facts("running")).is_err(),
+            "a probe that mutates is refused"
+        );
+        assert!(
+            h.plan(&request(&[], false), &facts("running")).is_err(),
+            "an empty command"
+        );
+        let mut no_child = facts("running");
+        no_child.values.clear();
+        let mut no_baseline = request(&["systemctl", "restart", "app"], false);
+        no_baseline.protected_baseline.clear();
+        assert!(
+            h.plan(&no_baseline, &no_child).is_err(),
+            "an unobserved protected child refuses tier 2"
+        );
+        assert!(
+            h.plan(&request(&["systemctl", "restart", "app"], true), &Facts::default())
+                .is_ok(),
+            "a dry run plans without facts"
         );
         let stale = Facts {
             read_at_us: -100_000_000,

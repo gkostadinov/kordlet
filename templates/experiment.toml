@@ -2,7 +2,7 @@
 id = "experiment"
 version = 1
 lanes = ["inbox", "design", "build", "run", "analyse", "done"]
-done_requires = ["classification", "preservation"]
+done_requires = ["classification_review", "preservation"]
 
 [[phase]]
 id = "hypothesise"
@@ -70,11 +70,20 @@ requires = ["capture"]
 produces = ["classification"]
 
 [[phase]]
+id = "review_classification"
+kind = "gate.review"
+role = "reviewer"
+lane = "analyse"
+verifier = "review_schema"
+requires = ["classification"]
+produces = ["classification_review"]
+
+[[phase]]
 id = "preserve"
 kind = "effect.ops"
 role = "custody"
 lane = "analyse"
 tier = "T1"
 verifier = "preservation_check"
-requires = ["classification"]
+requires = ["classification_review"]
 produces = ["preservation"]

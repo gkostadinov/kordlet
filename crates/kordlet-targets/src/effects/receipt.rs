@@ -21,13 +21,19 @@ pub fn intact(key: &PublicKey, r: &EvidenceReceipt) -> bool {
     r.id == r.content_id() && sig.is_some_and(|s| verify(key, RECEIPT, &r.body(), &s))
 }
 
-/// Writes a receipt under `dir` by its id; refuses to overwrite one that exists.
+/// Writes a receipt under `dir` by its id, durably (file and directory synced); refuses to overwrite one that exists
+/// and fails rather than write an empty file.
 pub fn store(dir: &std::path::Path, r: &EvidenceReceipt) -> std::io::Result<()> {
     use std::io::Write;
+    let body = serde_json::to_string(r).map_err(std::io::Error::other)?;
     std::fs::create_dir_all(dir)?;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(dir.join(format!("{}.json", r.id)))?;
-    f.write_all(serde_json::to_string(r).unwrap_or_default().as_bytes())
+    f.write_all(body.as_bytes())?;
+    f.sync_all()?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }

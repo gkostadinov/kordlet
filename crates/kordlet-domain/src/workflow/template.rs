@@ -4,9 +4,11 @@
 //! verifier, an optional tier, the receipts it requires and the receipts it produces; the lanes the clients draw; and
 //! `done_requires`, the receipts whose presence alone means done. Completion is never an agent's statement.
 //!
-//! [`lint`] refuses a template where a phase has no verifier, a tier is not one of `policy/tiers.toml`, a phase's
-//! lane is not in the lane list, a phase requires a receipt no earlier phase produces, or done requires a receipt no
-//! phase produces (a template that could mark Done without a receipt). The `code-change` template describes v1's
+//! [`lint`] refuses a template where a phase has no verifier or one outside [`VERIFIERS`], an effect phase has no
+//! tier, a tier is not one of `policy/tiers.toml`, a phase's lane is not in the lane list, the lane list is empty,
+//! repeats a lane or does not end in `done`, a phase requires a receipt no earlier phase produces, or done requires
+//! a receipt that no phase produces, or that only an agent phase produces (an agent's own output is a statement,
+//! never proof). [`parse`] lints, so an unsound template never runs. The `code-change` template describes v1's
 //! parity pipeline; a test keeps the two equal.
 
 use std::collections::BTreeSet;
@@ -24,6 +26,27 @@ pub const PHASE_KINDS: &[&str] = &[
     "effect.ops",
     "observe",
     "human",
+];
+
+/// The verifiers a phase may name.
+pub const VERIFIERS: &[&str] = &[
+    "plan_schema",
+    "worktree_diff",
+    "exit_codes",
+    "review_schema",
+    "landing_read_back",
+    "hypothesis_schema",
+    "approval_record",
+    "receipt_signature",
+    "classification_schema",
+    "preservation_check",
+    "facts_fresh",
+    "effect_plan_schema",
+    "expect_rules",
+    "sources_hashed",
+    "report_schema",
+    "acceptance_record",
+    "screenshot_receipts",
 ];
 
 /// One phase.
@@ -64,9 +87,13 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("research", include_str!("../../../../templates/research.toml")),
 ];
 
-/// Parses a template.
+/// Parses and lints a template.
 pub fn parse(text: &str) -> Result<Template, String> {
-    toml::from_str(text).map_err(|e| e.message().to_string())
+    let t: Template = toml::from_str(text).map_err(|e| e.message().to_string())?;
+    match lint(&t).first() {
+        Some(e) => Err(e.to_string()),
+        None => Ok(t),
+    }
 }
 
 /// A builtin template by id.
@@ -93,6 +120,14 @@ pub enum LintError {
     DoneEmpty,
     #[error("phase id {0} appears twice")]
     Duplicate(String),
+    #[error("phase {0} names an unknown verifier")]
+    Verifier(String),
+    #[error("effect phase {0} has no tier")]
+    EffectTier(String),
+    #[error("done requires {0}, which only an agent phase produces")]
+    AgentOnly(String),
+    #[error("the lane list is empty, repeats a lane or does not end in done")]
+    Lanes,
 }
 
 /// Lints a template; empty when it is sound.
@@ -104,8 +139,14 @@ pub fn lint(t: &Template) -> Vec<LintError> {
         if !ids.insert(p.id.as_str()) {
             out.push(LintError::Duplicate(p.id.clone()));
         }
-        if p.verifier.as_deref().is_none_or(|v| v.trim().is_empty()) {
-            out.push(LintError::NoVerifier(p.id.clone()));
+        match p.verifier.as_deref() {
+            None => out.push(LintError::NoVerifier(p.id.clone())),
+            Some(v) if v.trim().is_empty() => out.push(LintError::NoVerifier(p.id.clone())),
+            Some(v) if !VERIFIERS.contains(&v) => out.push(LintError::Verifier(p.id.clone())),
+            Some(_) => {}
+        }
+        if p.kind.starts_with("effect.") && p.tier.is_none() {
+            out.push(LintError::EffectTier(p.id.clone()));
         }
         if !PHASE_KINDS.contains(&p.kind.as_str()) {
             out.push(LintError::Kind(p.id.clone()));
@@ -129,7 +170,13 @@ pub fn lint(t: &Template) -> Vec<LintError> {
     for r in &t.done_requires {
         if !produced.contains(r.as_str()) {
             out.push(LintError::DoneReceipt(r.clone()));
+        } else if !t.phases.iter().any(|p| p.kind != "agent" && p.produces.contains(r)) {
+            out.push(LintError::AgentOnly(r.clone()));
         }
+    }
+    let unique: BTreeSet<&String> = t.lanes.iter().collect();
+    if t.lanes.is_empty() || unique.len() != t.lanes.len() || t.lanes.last().map(String::as_str) != Some("done") {
+        out.push(LintError::Lanes);
     }
     out
 }
@@ -161,6 +208,12 @@ mod tests {
         let mut t = builtin("research").unwrap();
         t.done_requires = vec!["agent_says_done".into()];
         assert!(lint(&t).contains(&LintError::DoneReceipt("agent_says_done".into())));
+        t.done_requires = vec!["report".into()];
+        assert_eq!(
+            lint(&t),
+            [LintError::AgentOnly("report".into())],
+            "an agent's report is not proof"
+        );
         t.done_requires.clear();
         assert!(lint(&t).contains(&LintError::DoneEmpty));
         let mut u = builtin("ops-change").unwrap();
@@ -168,7 +221,24 @@ mod tests {
         u.phases[1].tier = Some("T9".into());
         u.phases[2].lane = "nowhere".into();
         u.phases[3].requires.push("ghost".into());
+        u.phases[4].verifier = Some("none".into());
+        u.phases[4].tier = None;
+        u.lanes.pop();
         let errs = lint(&u);
-        assert_eq!(errs.len(), 4, "{errs:?}");
+        for e in [
+            LintError::NoVerifier("observe".into()),
+            LintError::Tier("plan".into()),
+            LintError::Lane("snapshot".into()),
+            LintError::Requires("approve".into(), "ghost".into()),
+            LintError::Verifier("apply".into()),
+            LintError::EffectTier("apply".into()),
+            LintError::Lanes,
+        ] {
+            assert!(errs.contains(&e), "{e:?} missing from {errs:?}");
+        }
+        assert!(
+            parse("id = \"x\"\nversion = 1\nlanes = [\"done\"]\ndone_requires = []\nphase = []\n").is_err(),
+            "parse lints"
+        );
     }
 }

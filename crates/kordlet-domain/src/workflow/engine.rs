@@ -21,19 +21,26 @@ pub enum Advance {
     Stuck(Vec<String>),
 }
 
-/// The next step of a run of `template` holding `receipts`, with `done` phases finished.
-pub fn advance(template: &Template, receipts: &BTreeSet<String>, done: &BTreeSet<String>) -> Advance {
-    if template.done_requires.iter().all(|r| receipts.contains(r)) {
+/// The next step of a run of `template` holding `receipts`, with `done` phases finished and `running` phases under
+/// way (never started twice).
+pub fn advance(
+    template: &Template,
+    receipts: &BTreeSet<String>,
+    done: &BTreeSet<String>,
+    running: &BTreeSet<String>,
+) -> Advance {
+    // An empty requirement proves nothing: such a template is never done.
+    if !template.done_requires.is_empty() && template.done_requires.iter().all(|r| receipts.contains(r)) {
         return Advance::Done;
     }
     let ready: Vec<String> = template
         .phases
         .iter()
-        .filter(|p| !done.contains(&p.id))
+        .filter(|p| !done.contains(&p.id) && !running.contains(&p.id))
         .filter(|p| p.requires.iter().all(|r| receipts.contains(r)))
         .map(|p: &PhaseSpec| p.id.clone())
         .collect();
-    if ready.is_empty() {
+    if ready.is_empty() && running.is_empty() {
         let missing = template
             .done_requires
             .iter()
@@ -45,14 +52,18 @@ pub fn advance(template: &Template, receipts: &BTreeSet<String>, done: &BTreeSet
     Advance::Start(ready)
 }
 
-/// The lane a run is in: the lane of its first phase not yet done, or the last lane once done.
-pub fn lane(template: &Template, done: &BTreeSet<String>) -> String {
+/// The lane a run is in, from its receipts: the last lane once done; otherwise the lane of its first phase not yet
+/// done, or the last phase's lane when every phase ran and a receipt is still missing.
+pub fn lane_of(template: &Template, receipts: &BTreeSet<String>, done: &BTreeSet<String>) -> String {
+    if advance(template, receipts, done, &BTreeSet::new()) == Advance::Done {
+        return template.lanes.last().cloned().unwrap_or_default();
+    }
     template
         .phases
         .iter()
         .find(|p| !done.contains(&p.id))
+        .or(template.phases.last())
         .map(|p| p.lane.clone())
-        .or_else(|| template.lanes.last().cloned())
         .unwrap_or_default()
 }
 
@@ -66,7 +77,7 @@ mod tests {
         let mut receipts = BTreeSet::new();
         let mut done = BTreeSet::new();
         for step in 0..100 {
-            match advance(t, &receipts, &done) {
+            match advance(t, &receipts, &done, &BTreeSet::new()) {
                 Advance::Start(phases) => {
                     for id in phases {
                         let p = t.phases.iter().find(|p| p.id == id).unwrap();
@@ -100,10 +111,20 @@ mod tests {
             .collect();
         let done: BTreeSet<String> = t.phases.iter().map(|p| p.id.clone()).collect();
         assert_eq!(
-            advance(&t, &receipts, &done),
+            advance(&t, &receipts, &done, &BTreeSet::new()),
             Advance::Stuck(vec!["postcondition".into(), "preservation".into()])
         );
-        assert_eq!(lane(&t, &done), "done");
-        assert_eq!(lane(&t, &BTreeSet::new()), "observe");
+        assert_eq!(
+            lane_of(&t, &receipts, &done),
+            "verify",
+            "a stuck run is never drawn in done"
+        );
+        assert_eq!(lane_of(&t, &BTreeSet::new(), &BTreeSet::new()), "observe");
+        // A running phase is never started twice.
+        let running: BTreeSet<String> = ["observe".to_string()].into();
+        assert_eq!(
+            advance(&t, &BTreeSet::new(), &BTreeSet::new(), &running),
+            Advance::Start(vec![])
+        );
     }
 }

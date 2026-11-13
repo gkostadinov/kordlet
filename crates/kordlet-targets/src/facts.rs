@@ -26,7 +26,8 @@ impl Facts {
         if tier < 2 {
             return true;
         }
-        let fresh = now_us - self.read_at_us <= self.ttl_s.max(0).saturating_mul(1_000_000);
+        let age = now_us.saturating_sub(self.read_at_us);
+        let fresh = age >= 0 && age <= self.ttl_s.max(0).saturating_mul(1_000_000);
         fresh && !self.boot_id.is_empty() && self.boot_id == boot_id
     }
 

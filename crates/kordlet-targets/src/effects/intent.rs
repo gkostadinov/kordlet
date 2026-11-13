@@ -61,7 +61,13 @@ impl IntentStore {
             })?;
         f.write_all(record.to_string().as_bytes())
             .and_then(|()| f.sync_all())
-            .map_err(|e| IntentError::Io(e.kind()))
+            .map_err(|e| IntentError::Io(e.kind()))?;
+        // The record must survive a power loss, or the nonce could be spent twice.
+        #[cfg(unix)]
+        std::fs::File::open(&self.dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| IntentError::Io(e.kind()))?;
+        Ok(())
     }
 
     /// Whether an intent exists for `nonce`.

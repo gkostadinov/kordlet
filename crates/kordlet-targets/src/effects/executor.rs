@@ -2,16 +2,19 @@
 //!
 //! [`perform`] runs one permitted effect, in this order, and never twice:
 //!
-//! 1. the effect's parameters fit the catalogue (a tier 3 type never takes a raw command);
-//! 2. the permit's signature, payload hash (recomputed over what is about to run), time window, fences and epoch;
-//! 3. a dry run stops here with a `not_sent` receipt: no observation, no traffic, no nonce spent;
-//! 4. the preconditions are re-observed on the target and must hold;
+//! 1. what is about to run is what the permit covers: the request's effect type, target, argv and dry-run flag must
+//!    equal the payload's (the payload is what the hash covers), the target must be the driver's, and the catalogue
+//!    must accept both the parameters and the argv (a tier 3 type never takes a raw command);
+//! 2. the permit's signature, payload hash, time window, fences and epoch;
+//! 3. a dry run stops here with a `not_sent` receipt: the plan only, no observation, no traffic, no nonce spent;
+//! 4. the preconditions are re-observed on the target and must hold; a tier 2+ effect needs a fence for every target;
 //! 5. the intent record is created with an exclusive create, named by the nonce: an existing one means "inspect, do
 //!    not start again" and nothing is performed (a crash at any later point leaves that record);
-//! 6. each step is sent once through the driver; an unknown outcome stops the remaining steps;
-//! 7. the target is observed again, the postconditions are checked;
-//! 8. the outcome receipt (exit codes as known, unknown kept unknown, what it does not establish) is sealed under
-//!    `kordlet/receipt/v1`, stored without overwriting, and the intent finished with its id.
+//! 6. each step is sent once through the driver; any step that does not exit 0 stops the remaining ones;
+//! 7. the target is observed again: the postconditions are checked, and the protected children must be unchanged;
+//! 8. the outcome receipt (exit codes as known, unknown kept unknown, the preservation check, what it does not
+//!    establish) is sealed under `kordlet/receipt/v1`, stored without overwriting, and the intent finished with its
+//!    id. A failure to store it after the effect ran is `AfterEffect` with the sealed receipt, never a plain refusal.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -58,8 +61,12 @@ pub enum PerformError {
     Intent(String),
     #[error("observing the target failed")]
     Observe,
-    #[error("the receipt could not be stored")]
-    Store,
+    #[error("what is about to run is not what the permit covers: {0}")]
+    Mismatch(&'static str),
+    #[error("a tier 2 or higher effect needs a lease fence for every target")]
+    NoFence,
+    #[error("the effect ran but its receipt could not be stored")]
+    AfterEffect(Box<EvidenceReceipt>),
 }
 
 /// Performs one permitted effect. `payload` is what the permit's hash covers; `request` is the driver's view of it.
@@ -77,6 +84,35 @@ pub async fn perform(
 ) -> Result<EvidenceReceipt, PerformError> {
     let params = payload.get("params").cloned().unwrap_or(Value::Null);
     check_params(&permit.effect, &params)?;
+    // What runs is the request; what the permit covers is the payload: they must be the same effect.
+    let payload_argv: Vec<String> = params
+        .get("argv")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let targets: Vec<&str> = payload
+        .get("targets")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if request.effect_type != permit.effect {
+        return Err(PerformError::Mismatch("effect type"));
+    }
+    if request.argv != payload_argv {
+        return Err(PerformError::Mismatch("argv"));
+    }
+    if request.target != target.uri || !targets.contains(&request.target.as_str()) {
+        return Err(PerformError::Mismatch("target"));
+    }
+    if request.dry_run != payload.get("dry_run").and_then(Value::as_bool).unwrap_or(false) {
+        return Err(PerformError::Mismatch("dry run"));
+    }
+    if super::catalogue::TYPED_ONLY.contains(&permit.effect.as_str()) && !request.argv.is_empty() {
+        return Err(PerformError::Catalogue(CatalogueError::RawCommand(
+            permit.effect.clone(),
+        )));
+    }
+    driver.validate(target).map_err(|r| PerformError::Refused(r.reason))?;
     check(permit, signature, &c.permit_key, payload, now_us, &c.fences, c.epoch)?;
     let base = |status: &str, observed: Value, not_established: &str| EvidenceReceipt {
         id: String::new(),
@@ -115,6 +151,9 @@ pub async fn perform(
     if let Some(p) = plan.preconditions.iter().find(|p| !p.holds(&before)) {
         return Err(PerformError::Precondition(p.key.clone()));
     }
+    if plan.tier >= 2 && !targets.iter().all(|t| permit.fences.contains_key(*t)) {
+        return Err(PerformError::NoFence);
+    }
     c.intents
         .create(
             &permit.nonce,
@@ -137,7 +176,8 @@ pub async fn perform(
             Outcome::NotSent => json!({"exit_code": null, "sent": false}),
             Outcome::Unknown => json!({"exit_code": null, "outcome": "unknown"}),
         });
-        if outcome == Outcome::Unknown {
+        // Anything but a clean exit stops the plan: a later step must not run on a failed or unknown earlier one.
+        if outcome != Outcome::Exited(0) {
             break;
         }
     }
@@ -148,11 +188,21 @@ pub async fn perform(
         .iter()
         .map(|p| json!({"key": p.key, "holds": after.as_ref().is_some_and(|f| p.holds(f))}))
         .collect();
-    let all_zero = outcomes.iter().all(|o| o.get("exit_code") == Some(&json!(0)));
+    let all_zero = outcomes.len() == plan.steps.len() && outcomes.iter().all(|o| o.get("exit_code") == Some(&json!(0)));
     let all_held = held.iter().all(|h| h["holds"] == json!(true));
+    // The protected children must be what they were before the effect.
+    let changed: Vec<String> = after
+        .as_ref()
+        .map(|a| {
+            crate::facts::preserved(&before, a)
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     let status = if unknown || after.is_none() {
         "unknown"
-    } else if all_zero && all_held {
+    } else if all_zero && all_held && changed.is_empty() {
         "passed"
     } else {
         "failed"
@@ -161,14 +211,16 @@ pub async fn perform(
         &c.signer,
         base(
             status,
-            json!({"steps": outcomes, "postconditions": held}),
+            json!({"steps": outcomes, "postconditions": held, "preservation": {"changed": changed}}),
             "anything beyond the listed postconditions; an unknown step may or may not have taken effect",
         ),
     );
-    super::receipt::store(&c.receipts_dir, &receipt).map_err(|_| PerformError::Store)?;
-    c.intents
-        .finish(&permit.nonce, &receipt.id)
-        .map_err(|e| PerformError::Intent(e.to_string()))?;
+    if super::receipt::store(&c.receipts_dir, &receipt).is_err()
+        || c.intents.finish(&permit.nonce, &receipt.id).is_err()
+    {
+        // The effect ran: the caller gets the sealed receipt and must not treat this as "not done".
+        return Err(PerformError::AfterEffect(Box::new(receipt)));
+    }
     Ok(receipt)
 }
 
@@ -355,7 +407,7 @@ mod tests {
             run(&c, &p, &sig, &payload(), 1_000),
             Err(PerformError::Permit(PermitError::Expired))
         );
-        let other = json!({"effect_type": "vm.start", "targets": ["vm:lab/2"], "params": {}});
+        let other = json!({"effect_type": "vm.start", "targets": ["vm:lab/1"], "params": {"snapshot": "dirty"}});
         assert_eq!(
             run(&c, &p, &sig, &other, 10),
             Err(PerformError::Permit(PermitError::Hash))
@@ -376,6 +428,35 @@ mod tests {
     }
 
     #[test]
+    fn a_request_that_differs_from_the_permitted_payload_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (c, controller) = setup(tmp.path());
+        let g = kordlet_testkit::sut::test_grant();
+        let d = fake(false);
+        let p = permit("n1");
+        let sig = controller.sign(PERMIT, &permit_signing_bytes(&p)).to_hex();
+        let mut other_argv = request(false);
+        other_argv.argv = vec!["rm".into(), "-rf".into(), "/".into()];
+        let mut other_target = request(false);
+        other_target.target = "vm:lab/2".into();
+        let mut other_effect = request(false);
+        other_effect.effect_type = "host.reboot".into();
+        for (r, what) in [
+            (other_argv, "argv"),
+            (other_target, "target"),
+            (other_effect, "effect type"),
+        ] {
+            let t = TargetSpec { uri: r.target.clone() };
+            assert_eq!(
+                block(perform(&c, &g, &d, &t, &p, &sig, &payload(), &r, 10)),
+                Err(PerformError::Mismatch(what)),
+                "{what}"
+            );
+        }
+        assert_eq!(d.performed.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn a_dry_run_sends_nothing_and_a_lost_answer_is_an_unknown_receipt() {
         let tmp = tempfile::tempdir().unwrap();
         let (c, controller) = setup(tmp.path());
@@ -384,7 +465,11 @@ mod tests {
         let d = fake(false);
         let p = permit("n1");
         let sig = controller.sign(PERMIT, &permit_signing_bytes(&p)).to_hex();
-        let r = block(perform(&c, &g, &d, &t, &p, &sig, &payload(), &request(true), 10)).unwrap();
+        let dry_payload = json!({"effect_type": "vm.start", "targets": ["vm:lab/1"], "params": {}, "dry_run": true});
+        let mut dp = p.clone();
+        dp.payload_sha256 = super::super::permit::payload_sha256(&dry_payload);
+        let dsig = controller.sign(PERMIT, &permit_signing_bytes(&dp)).to_hex();
+        let r = block(perform(&c, &g, &d, &t, &dp, &dsig, &dry_payload, &request(true), 10)).unwrap();
         assert_eq!(r.status, "not_sent");
         assert_eq!(
             (d.performed.load(Ordering::SeqCst), d.observed.load(Ordering::SeqCst)),
