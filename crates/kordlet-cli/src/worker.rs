@@ -233,7 +233,13 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         }),
         heartbeat_fields: {
             let live = live.clone();
+            // The first heartbeat comes after the controller accepted the registration: under the launcher, that is
+            // when a new version commits.
+            let committed = std::sync::Once::new();
             Arc::new(move || {
+                committed.call_once(|| {
+                    let _ = crate::launcher::slots::commit();
+                });
                 live.tick();
                 live.heartbeat_fields()
             })

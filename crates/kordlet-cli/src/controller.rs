@@ -337,6 +337,8 @@ async fn run_controller(boot: Boot) -> Result<(), Failure> {
     };
     let app = server::app(state, vec![kordlet_compat_v1::routes()]);
     println!("Kordlet controller listening on {bound}");
+    // Under the launcher, a new version commits once it opened its journal and listens.
+    let _ = crate::launcher::slots::commit();
     {
         use std::io::Write as _;
         let _ = std::io::stdout().flush();
