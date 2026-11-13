@@ -1,14 +1,257 @@
-//! Installing a resolved kit where a provider CLI reads it.
+//! Installing a resolved kit where a provider CLI reads it (`ARCHITECTURE.md` 7.2, P7-01). A frozen safety surface
+//! (F7).
+//!
+//! Each driver implements [`KitSurface`]. The rules every install keeps, implemented here once:
+//!
+//! - everything is written under `<session_dir>/kit/` ([`kit_root`]), a per-session directory that must lie outside
+//!   the worktree; nothing is written into the repository's `.claude/`, `.codex/` or any other path of the worktree,
+//!   and no provider global configuration is read or written;
+//! - before writing, the install looks for what the repository already defines under the same names (a skill, a
+//!   subagent) and fails on a collision instead of shadowing it ([`collisions`]);
+//! - scripts are copied only from the builtin layer, executable, for the session sandbox to run;
+//! - the receipt lists every path written, so [`remove`] deletes exactly those and the directories it made.
+//!
+//! A failed install writes nothing (or removes what it wrote) and says why in [`InstallReceipt::error`].
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use crate::hooks::Hook;
 use crate::layers::ResolvedKit;
 
-/// What an install wrote, so it can be removed again.
-pub struct InstallReceipt;
+/// The directory under the session directory that holds an installed kit.
+pub const KIT_DIR: &str = "kit";
+
+/// Why an install failed. Names a skill or subagent by its kit name, never file content.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InstallError {
+    #[error("the session directory lies inside the worktree")]
+    InsideWorktree,
+    #[error("the repository already defines {0}; the kit does not shadow it")]
+    Collision(String),
+    #[error("the kit could not be written: {0:?}")]
+    Io(std::io::ErrorKind),
+}
+
+/// What an install wrote, so it can be removed again, and what the driver must do with it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct InstallReceipt {
+    /// The resolved kit's hash.
+    pub kit_hash: String,
+    /// `<session_dir>/kit`, when anything was written.
+    pub root: Option<PathBuf>,
+    /// Every file written, in order.
+    pub written: Vec<PathBuf>,
+    /// Arguments the driver adds to the session's argv.
+    pub flags: Vec<String>,
+    /// Text the driver appends to the composed stage prompt (for example a list of installed skills).
+    pub prompt_addendum: String,
+    /// Hooks the provider has no native form for: the driver enforces them at turn boundaries.
+    pub turn_hooks: Vec<Hook>,
+    /// Why the install failed; a failed receipt has written nothing that is still there.
+    pub error: Option<InstallError>,
+}
+
+impl InstallReceipt {
+    pub fn ok(&self) -> bool {
+        self.error.is_none()
+    }
+
+    /// A failed install.
+    pub fn failed(kit: &ResolvedKit, error: InstallError) -> InstallReceipt {
+        InstallReceipt {
+            kit_hash: kit.hash.clone(),
+            error: Some(error),
+            ..InstallReceipt::default()
+        }
+    }
+}
 
 /// A provider surface a kit can be installed into.
 pub trait KitSurface {
     fn install(&self, kit: &ResolvedKit, session_dir: &Path) -> InstallReceipt;
     fn uninstall(&self, receipt: &InstallReceipt);
+}
+
+/// Where a kit is installed for a session.
+pub fn kit_root(session_dir: &Path) -> PathBuf {
+    session_dir.join(KIT_DIR)
+}
+
+/// Whether `session_dir` is outside `worktree` (both resolved as far as they exist).
+pub fn outside(session_dir: &Path, worktree: &Path) -> bool {
+    let real = |p: &Path| -> PathBuf {
+        let mut probe = p.to_path_buf();
+        let mut rest = Vec::new();
+        while !probe.exists() {
+            match (probe.file_name().map(|n| n.to_os_string()), probe.parent()) {
+                (Some(name), Some(parent)) => {
+                    rest.push(name);
+                    probe = parent.to_path_buf();
+                }
+                _ => break,
+            }
+        }
+        let mut out = probe.canonicalize().unwrap_or(probe);
+        for n in rest.into_iter().rev() {
+            out.push(n);
+        }
+        out
+    };
+    !real(session_dir).starts_with(real(worktree))
+}
+
+/// The names the kit would install that the repository already defines: each skill under any of `skill_dirs` and each
+/// subagent under any of `agent_dirs` (paths relative to the repository root), as `skill <name>` or `subagent <name>`.
+pub fn collisions(repo: &Path, kit: &ResolvedKit, skill_dirs: &[&str], agent_dirs: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in kit.skills().keys() {
+        if skill_dirs.iter().any(|d| repo.join(d).join(name).exists()) {
+            out.push(format!("skill {name}"));
+        }
+    }
+    for name in kit.subagents().keys() {
+        if agent_dirs
+            .iter()
+            .any(|d| repo.join(d).join(format!("{name}.md")).exists())
+        {
+            out.push(format!("subagent {name}"));
+        }
+    }
+    out
+}
+
+fn write(path: &Path, bytes: &[u8], executable: bool, written: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Never through a link: the session directory is fresh, so anything already there is refused.
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "exists"));
+    }
+    std::fs::write(path, bytes)?;
+    written.push(path.to_path_buf());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if executable { 0o700 } else { 0o600 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+    Ok(())
+}
+
+/// Writes the kit's skills under `<root>/<skills_dir>/<name>/`, its subagents as `<root>/<agents_dir>/<name>.md`,
+/// its builtin scripts under `<root>/scripts/` and any `extra` files; on any failure removes what it wrote.
+pub fn materialise(
+    kit: &ResolvedKit,
+    root: &Path,
+    skills_dir: &str,
+    agents_dir: &str,
+    extra: &[(&str, Vec<u8>)],
+) -> Result<Vec<PathBuf>, InstallError> {
+    let mut written = Vec::new();
+    let result = (|| -> std::io::Result<()> {
+        for (name, files) in kit.skills() {
+            for (rel, file) in files {
+                write(
+                    &root.join(skills_dir).join(&name).join(rel),
+                    file.bytes(),
+                    false,
+                    &mut written,
+                )?;
+            }
+        }
+        for (name, file) in kit.subagents() {
+            write(
+                &root.join(agents_dir).join(format!("{name}.md")),
+                file.bytes(),
+                false,
+                &mut written,
+            )?;
+        }
+        for (path, file) in kit.scripts() {
+            write(&root.join(path), file.bytes(), true, &mut written)?;
+        }
+        for (rel, bytes) in extra {
+            write(&root.join(rel), bytes, false, &mut written)?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok(written),
+        Err(e) => {
+            remove(root, &written);
+            Err(InstallError::Io(e.kind()))
+        }
+    }
+}
+
+/// Removes exactly the files an install wrote, then the directories under `root` that are left empty, then `root`.
+pub fn remove(root: &Path, written: &[PathBuf]) {
+    for p in written {
+        if p.starts_with(root) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    let mut dirs: Vec<PathBuf> = written
+        .iter()
+        .filter(|p| p.starts_with(root))
+        .flat_map(|p| p.ancestors().skip(1).map(Path::to_path_buf).collect::<Vec<_>>())
+        .filter(|d| d.starts_with(root))
+        .collect();
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    dirs.dedup();
+    for d in dirs {
+        let _ = std::fs::remove_dir(&d);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::{KitFile, KitTree, Layer, MANIFEST};
+
+    fn kit_with(files: &[(&str, &str)]) -> ResolvedKit {
+        let mut t = KitTree::new();
+        t.insert(
+            MANIFEST,
+            KitFile::text("id = \"k\"\nlayer = \"L1\"\ncontext_cost = 0\n"),
+        );
+        for (p, x) in files {
+            t.insert(*p, KitFile::text(*x));
+        }
+        let h = crate::hash::tree_hash(&t);
+        crate::layers::merge(&[(Layer::L1, h, &t)])
+    }
+
+    #[test]
+    fn a_kit_is_written_under_the_session_and_removed_exactly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kit = kit_with(&[
+            ("skills/triage/SKILL.md", "description: triage failures"),
+            ("subagents/reader.md", "role: read"),
+        ]);
+        let root = kit_root(tmp.path());
+        let written = materialise(&kit, &root, "skills", "agents", &[("settings.json", b"{}".to_vec())]).unwrap();
+        assert_eq!(written.len(), 3);
+        assert!(root.join("skills/triage/SKILL.md").exists());
+        assert!(root.join("agents/reader.md").exists());
+        remove(&root, &written);
+        assert!(!root.exists(), "nothing is left");
+    }
+
+    #[test]
+    fn collisions_and_a_session_directory_inside_the_worktree_are_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".claude/skills/triage")).unwrap();
+        let kit = kit_with(&[("skills/triage/SKILL.md", "description: triage failures")]);
+        assert_eq!(
+            collisions(&repo, &kit, &[".claude/skills"], &[".claude/agents"]),
+            ["skill triage"]
+        );
+        assert!(!outside(&repo.join("sessions/s1"), &repo));
+        assert!(outside(&tmp.path().join("sessions/s1"), &repo));
+    }
 }

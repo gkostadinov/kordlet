@@ -1,44 +1,140 @@
-//! The L0 kit surface of Codex: the composed stage prompt and per-session flags only.
+//! The kit surface of Codex (`ARCHITECTURE.md` 7.2, P7-01). A frozen safety surface (F7).
 //!
-//! Installing L0 writes nothing: the stage prompt reaches the session on its standard input (exec) or as the
-//! `turn/start` input (app-server) and the isolation flags are part of the session's argv or thread parameters, so no
-//! global configuration, login or `config.toml` of the CLI is read or touched. The layers above L0 add files under
-//! the session directory through this same trait when they are built.
+//! The always-on text reaches the session through the composed stage prompt (exec: standard input; app-server: the
+//! `turn/start` input). Codex has no per-session skills or hooks configuration that leaves its global `config.toml`
+//! untouched, so the kit's skills, subagents and builtin scripts are written under `<session_dir>/kit/` (outside the
+//! worktree) and named in a prompt addendum the driver appends to the stage prompt; every kit hook, `deny` included,
+//! is enforced by the driver at turn boundaries, and the frozen hook layer is enforced by the sandbox profile. Nothing
+//! is written into the repository or the Codex home. An install fails rather than shadow a skill the repository
+//! already defines (`.codex/skills`, `.agents/skills`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use kordlet_kit::surface::{self, InstallError};
 use kordlet_kit::{InstallReceipt, KitSurface, ResolvedKit};
 
-/// The surface that installs a resolved kit for Codex sessions.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct CodexSurface;
+/// Where the repository defines Codex skills and agents.
+pub const REPO_SKILLS: &[&str] = &[".codex/skills", ".agents/skills"];
+pub const REPO_AGENTS: &[&str] = &[".codex/agents", ".agents/agents"];
 
-impl CodexSurface {
-    /// The flags a kit adds to a session's argv. L0 adds none: the stage and the sandbox decide every flag.
-    pub fn session_flags(&self) -> Vec<String> {
-        Vec::new()
+/// The surface that installs a resolved kit for Codex sessions.
+#[derive(Debug, Default, Clone)]
+pub struct CodexSurface {
+    /// The worktree the session runs in: the install checks collisions there and refuses a session directory inside.
+    pub worktree: Option<PathBuf>,
+}
+
+/// The prompt addendum that names the installed skills and subagents, as data.
+pub fn addendum(kit: &ResolvedKit, root: &Path) -> String {
+    let skills = kit.skills();
+    let agents = kit.subagents();
+    if skills.is_empty() && agents.is_empty() {
+        return String::new();
     }
+    let mut out = String::from("Kit material for this session (read it when its description fits the task):\n");
+    for name in skills.keys() {
+        out.push_str(&format!(
+            "- skill {name}: {}\n",
+            root.join("skills").join(name).join("SKILL.md").display()
+        ));
+    }
+    for name in agents.keys() {
+        out.push_str(&format!(
+            "- role {name}: {}\n",
+            root.join("agents").join(format!("{name}.md")).display()
+        ));
+    }
+    out
 }
 
 impl KitSurface for CodexSurface {
-    fn install(&self, _kit: &ResolvedKit, _session_dir: &Path) -> InstallReceipt {
-        InstallReceipt
+    fn install(&self, kit: &ResolvedKit, session_dir: &Path) -> InstallReceipt {
+        if let Some(worktree) = &self.worktree {
+            if !surface::outside(session_dir, worktree) {
+                return InstallReceipt::failed(kit, InstallError::InsideWorktree);
+            }
+            if let Some(name) = surface::collisions(worktree, kit, REPO_SKILLS, REPO_AGENTS)
+                .into_iter()
+                .next()
+            {
+                return InstallReceipt::failed(kit, InstallError::Collision(name));
+            }
+        }
+        let root = surface::kit_root(session_dir);
+        let written = match surface::materialise(kit, &root, "skills", "agents", &[]) {
+            Ok(w) => w,
+            Err(e) => return InstallReceipt::failed(kit, e),
+        };
+        InstallReceipt {
+            kit_hash: kit.hash.clone(),
+            prompt_addendum: addendum(kit, &root),
+            root: (!written.is_empty()).then_some(root),
+            written,
+            flags: Vec::new(),
+            turn_hooks: kit.hooks.clone(),
+            error: None,
+        }
     }
 
-    fn uninstall(&self, _receipt: &InstallReceipt) {}
+    fn uninstall(&self, receipt: &InstallReceipt) {
+        if let Some(root) = &receipt.root {
+            surface::remove(root, &receipt.written);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kordlet_kit::format::{KitFile, KitTree, Layer, MANIFEST};
+
+    fn kit(files: &[(&str, &str)]) -> ResolvedKit {
+        let mut t = KitTree::new();
+        t.insert(
+            MANIFEST,
+            KitFile::text("id = \"k\"\nlayer = \"L2\"\ncontext_cost = 0\n"),
+        );
+        for (p, x) in files {
+            t.insert(*p, KitFile::text(*x));
+        }
+        let h = kordlet_kit::hash::tree_hash(&t);
+        kordlet_kit::layers::merge(&[(Layer::L2, h, &t)])
+    }
 
     #[test]
-    fn installing_l0_writes_nothing() {
+    fn installing_the_builtin_kit_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let surface = CodexSurface;
-        let receipt = surface.install(&ResolvedKit, dir.path());
+        let surface = CodexSurface::default();
+        let receipt = surface.install(&ResolvedKit::builtin(), dir.path());
+        assert!(receipt.ok());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-        assert!(surface.session_flags().is_empty());
+        assert!(receipt.flags.is_empty() && receipt.prompt_addendum.is_empty());
         surface.uninstall(&receipt);
+    }
+
+    #[test]
+    fn skills_go_to_the_session_directory_and_a_repository_skill_is_never_shadowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let k = kit(&[("skills/triage/SKILL.md", "description: triage a failing test")]);
+        let surface = CodexSurface {
+            worktree: Some(repo.clone()),
+        };
+        let session = tmp.path().join("s1");
+        let receipt = surface.install(&k, &session);
+        assert!(receipt.ok());
+        assert!(session.join("kit/skills/triage/SKILL.md").exists());
+        assert!(receipt.prompt_addendum.contains("skill triage"));
+        assert_eq!(
+            std::fs::read_dir(&repo).unwrap().count(),
+            0,
+            "the repository is untouched"
+        );
+        surface.uninstall(&receipt);
+        assert!(!session.join("kit").exists());
+        std::fs::create_dir_all(repo.join(".agents/skills/triage")).unwrap();
+        let clash = surface.install(&k, &tmp.path().join("s2"));
+        assert_eq!(clash.error, Some(InstallError::Collision("skill triage".into())));
     }
 }

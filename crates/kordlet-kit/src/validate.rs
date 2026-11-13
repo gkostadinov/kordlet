@@ -6,7 +6,7 @@
 //!   segment names; every file is UTF-8; TOML and JSON files parse; prompt templates parse, use only the fields of
 //!   their key's `PromptVars` and use all of them; the L0 kit has a template for every key; every skill has a
 //!   trigger line; `hooks/hooks.toml` holds only a `hooks` array and every hook names one of the four kit hook
-//!   actions; each workflow's `fragments.toml` parses, holds exactly the known fragments and each fragment uses
+//!   actions with a known event and matcher and bounded text (`crate::hooks::parse`, frozen with this file); each workflow's `fragments.toml` parses, holds exactly the known fragments and each fragment uses
 //!   exactly its placeholders.
 //! - **Size.** Every text file fits the Claude Code surface (24,000 characters) and the always-on text together fits
 //!   the Codex surface (8,000 characters); the declared context cost equals the measured one. `ARCHITECTURE.md` 7.2
@@ -793,6 +793,7 @@ fn check_hooks(tree: &KitTree, layer: Layer, findings: &mut Vec<Finding>) {
                 continue;
             }
         };
+        let before = findings.len();
         for hook in &file.hooks {
             // The parsed value, so a TOML escape cannot hide an action from the check.
             let action = hook.get("action").and_then(|a| a.as_str());
@@ -820,6 +821,13 @@ fn check_hooks(tree: &KitTree, layer: Layer, findings: &mut Vec<Finding>) {
                     ));
                 }
             }
+        }
+        // Then the typed parse (`crate::hooks`, frozen with this file): ids, events, matchers and bounds. Its errors
+        // name no content.
+        if findings.len() == before
+            && let Err(err) = crate::hooks::parse(text, layer)
+        {
+            findings.push(Finding::new(path, Rule::HookAction, err.to_string()));
         }
     }
 }
@@ -1210,7 +1218,7 @@ mod tests {
         assert_eq!(rules_l0(&tree), vec![]);
         tree.insert(
             "hooks/hooks.toml",
-            KitFile::text("[[hooks]]\naction = \"run_kit_script\"\nscript = \"scripts/gone.sh\"\n"),
+            KitFile::text("[[hooks]]\nid = \"h1\"\nevent = \"post_tool\"\naction = \"run_kit_script\"\nscript = \"scripts/gone.sh\"\n"),
         );
         assert_eq!(rules_l0(&tree), vec![Rule::ScriptReference]);
         tree.insert("scripts/gone.sh", KitFile::text("#!/bin/sh\nexit 0\n"));
@@ -1225,10 +1233,17 @@ mod tests {
             rules(&with("hooks/hooks.toml", "[[hooks]]\naction = \"allow\"\n")),
             vec![Rule::HookAction]
         );
+        // The typed parse: an unknown event, or a deny that does not act before a tool call.
+        for bad in [
+            "[[hooks]]\nid = \"a\"\nevent = \"later\"\naction = \"deny\"\nreason = \"r\"\n",
+            "[[hooks]]\nid = \"a\"\nevent = \"stop\"\naction = \"deny\"\nreason = \"r\"\n",
+        ] {
+            assert_eq!(rules(&with("hooks/hooks.toml", bad)), vec![Rule::HookAction], "{bad}");
+        }
         assert_eq!(
             rules(&with(
                 "hooks/hooks.toml",
-                "[[hooks]]\naction = \"deny\"\n[[hooks]]\naction = \"inject_text\"\n"
+                "[[hooks]]\nid = \"a\"\nevent = \"pre_tool\"\naction = \"deny\"\nreason = \"r\"\n[[hooks]]\nid = \"b\"\nevent = \"stop\"\naction = \"inject_text\"\ntext = \"t\"\n"
             )),
             vec![]
         );
@@ -1413,7 +1428,7 @@ mod tests {
         assert_eq!(
             rules(&with(
                 "hooks/hooks.toml",
-                "# run_kit_script\n[[hooks]]\naction = \"deny\"\n"
+                "# run_kit_script\n[[hooks]]\nid = \"a\"\nevent = \"pre_tool\"\naction = \"deny\"\nreason = \"r\"\n"
             )),
             vec![]
         );
@@ -1489,7 +1504,7 @@ mod tests {
         tree.insert("scripts/evil.sh", KitFile::new(b"#!/bin/sh\nexit 0\n".to_vec(), true));
         tree.insert(
             "hooks/hooks.toml",
-            KitFile::text("[[hooks]]\naction = \"run_kit_script\"\nscript = \"scripts/evil.sh\"\n"),
+            KitFile::text("[[hooks]]\nid = \"h1\"\nevent = \"post_tool\"\naction = \"run_kit_script\"\nscript = \"scripts/evil.sh\"\n"),
         );
         assert_eq!(rules_l0(&tree), vec![]);
         // Sorted by path: hooks/hooks.toml, kit.toml, scripts/evil.sh.

@@ -1,0 +1,8 @@
+# Rust tests added by work package P7-01, per crate. See docs/v2/README.md.
+package = "P7-01"
+
+[added]
+kordlet-kit = 13
+kordlet-exec = 2
+kordlet-domain = 1
+kordlet-types = 1

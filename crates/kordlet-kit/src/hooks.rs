@@ -1,1 +1,402 @@
-//! Hooks. Not built yet.
+//! Kit hooks (`ARCHITECTURE.md` 7.2, P7-01). A frozen safety surface (F7, `ARCHITECTURE.md` 7.3).
+//!
+//! Two layers of hooks act on a session. The **frozen layer** is compiled in ([`frozen`]): deny writes outside the
+//! workspace, deny reads of credential locations, deny tool classes the step's tier does not allow, and refuse to
+//! finish an implement step whose trusted area check collected zero tests. The **kit layer** is `hooks/hooks.toml`
+//! in each kit layer: an array of `[[hooks]]` tables, each with an `id`, an `event`, an optional `matcher` and exactly
+//! one of four actions:
+//!
+//! - `inject_text`: add bounded text ([`INJECT_MAX`] characters) at the event;
+//! - `run_kit_script`: run an L0 script (`scripts/<name>`), time-bounded ([`SCRIPT_TIMEOUT_MAX_S`]), read-only unless
+//!   the hook says `writes = true`; accepted in L0 only;
+//! - `ask_continue`: prevent the session from stopping once, with a reason;
+//! - `deny`: refuse the matched tool call, with a reason.
+//!
+//! There is no `allow`. Hooks of all layers are unioned by id; when two layers define the same id, a `deny` wins over
+//! anything else, and otherwise the most specific layer wins. The effective policy is the conjunction of the frozen
+//! layer and the kit layer, so a kit hook can only narrow what a session may do.
+
+use std::collections::BTreeMap;
+
+use crate::format::Layer;
+
+/// The longest text an `inject_text` hook adds.
+pub const INJECT_MAX: usize = 2_000;
+/// The longest a `run_kit_script` hook runs, in seconds.
+pub const SCRIPT_TIMEOUT_MAX_S: u64 = 60;
+/// The longest reason an `ask_continue` or `deny` hook gives.
+pub const REASON_MAX: usize = 500;
+
+/// When a hook acts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HookEvent {
+    /// Before a tool call; the matcher names the tool class.
+    PreTool,
+    /// After a tool call.
+    PostTool,
+    /// When the session is about to stop.
+    Stop,
+    /// When the session starts.
+    SessionStart,
+}
+
+impl HookEvent {
+    pub const ALL: [HookEvent; 4] = [
+        HookEvent::PreTool,
+        HookEvent::PostTool,
+        HookEvent::Stop,
+        HookEvent::SessionStart,
+    ];
+
+    /// The spelling in `hooks.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HookEvent::PreTool => "pre_tool",
+            HookEvent::PostTool => "post_tool",
+            HookEvent::Stop => "stop",
+            HookEvent::SessionStart => "session_start",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<HookEvent> {
+        HookEvent::ALL.into_iter().find(|e| e.as_str() == text)
+    }
+}
+
+/// What a hook does. There is no `allow`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookAction {
+    InjectText {
+        text: String,
+    },
+    RunKitScript {
+        script: String,
+        timeout_s: u64,
+        writes: bool,
+    },
+    AskContinue {
+        reason: String,
+    },
+    Deny {
+        reason: String,
+    },
+}
+
+impl HookAction {
+    /// The spelling in `hooks.toml`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            HookAction::InjectText { .. } => "inject_text",
+            HookAction::RunKitScript { .. } => "run_kit_script",
+            HookAction::AskContinue { .. } => "ask_continue",
+            HookAction::Deny { .. } => "deny",
+        }
+    }
+
+    pub fn is_deny(&self) -> bool {
+        matches!(self, HookAction::Deny { .. })
+    }
+}
+
+/// One kit hook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hook {
+    pub id: String,
+    pub event: HookEvent,
+    /// The tool class a tool event matches (`read`, `edit`, `run`, `search`, `web`, or `*`); `None` matches all.
+    pub matcher: Option<String>,
+    pub action: HookAction,
+    /// The layer that defined it.
+    pub layer: Layer,
+}
+
+/// The tool classes a matcher may name.
+pub const TOOL_CLASSES: &[&str] = &["*", "read", "edit", "run", "search", "web", "subagent"];
+
+/// Why a hooks file was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HookError {
+    #[error("hooks.toml does not parse or holds more than a hooks array")]
+    Syntax,
+    #[error("hook {0}: {1}")]
+    Hook(usize, &'static str),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFile {
+    #[serde(default)]
+    hooks: Vec<RawHook>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHook {
+    id: String,
+    event: String,
+    #[serde(default)]
+    matcher: Option<String>,
+    action: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    script: Option<String>,
+    #[serde(default)]
+    timeout_s: Option<u64>,
+    #[serde(default)]
+    writes: Option<bool>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Parses one layer's `hooks/hooks.toml`. A hook outside the four actions, a `run_kit_script` hook above L0, an
+/// unknown event or matcher, or text over its bound is refused: the file is all or nothing.
+pub fn parse(text: &str, layer: Layer) -> Result<Vec<Hook>, HookError> {
+    let raw: RawFile = toml::from_str(text).map_err(|_| HookError::Syntax)?;
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, h) in raw.hooks.into_iter().enumerate() {
+        if !id_ok(&h.id) || !seen.insert(h.id.clone()) {
+            return Err(HookError::Hook(
+                i,
+                "needs a unique id of letters, digits, '-', '_' or '.'",
+            ));
+        }
+        let event = HookEvent::parse(&h.event).ok_or(HookError::Hook(i, "unknown event"))?;
+        if let Some(m) = &h.matcher
+            && !TOOL_CLASSES.contains(&m.as_str())
+        {
+            return Err(HookError::Hook(i, "unknown matcher"));
+        }
+        if h.matcher.is_some() && !matches!(event, HookEvent::PreTool | HookEvent::PostTool) {
+            return Err(HookError::Hook(i, "only a tool event takes a matcher"));
+        }
+        let bounded = |t: Option<String>, max: usize| -> Result<String, HookError> {
+            let t = t.unwrap_or_default();
+            if t.trim().is_empty() || t.chars().count() > max {
+                return Err(HookError::Hook(i, "text or reason is empty or over its bound"));
+            }
+            Ok(t)
+        };
+        let action = match h.action.as_str() {
+            "inject_text" => HookAction::InjectText {
+                text: bounded(h.text, INJECT_MAX)?,
+            },
+            "run_kit_script" => {
+                if layer != Layer::L0 {
+                    return Err(HookError::Hook(i, "run_kit_script is accepted in L0 only"));
+                }
+                let script = h.script.unwrap_or_default();
+                if !script.starts_with("scripts/") || script.contains("..") {
+                    return Err(HookError::Hook(i, "run_kit_script names a scripts/ file of the kit"));
+                }
+                let timeout_s = h.timeout_s.unwrap_or(10);
+                if timeout_s == 0 || timeout_s > SCRIPT_TIMEOUT_MAX_S {
+                    return Err(HookError::Hook(i, "timeout_s is between 1 and 60"));
+                }
+                HookAction::RunKitScript {
+                    script,
+                    timeout_s,
+                    writes: h.writes.unwrap_or(false),
+                }
+            }
+            "ask_continue" => {
+                if event != HookEvent::Stop {
+                    return Err(HookError::Hook(i, "ask_continue acts on the stop event"));
+                }
+                HookAction::AskContinue {
+                    reason: bounded(h.reason, REASON_MAX)?,
+                }
+            }
+            "deny" => {
+                if event != HookEvent::PreTool {
+                    return Err(HookError::Hook(i, "deny acts before a tool call"));
+                }
+                HookAction::Deny {
+                    reason: bounded(h.reason, REASON_MAX)?,
+                }
+            }
+            _ => {
+                return Err(HookError::Hook(
+                    i,
+                    "an action outside inject_text, run_kit_script, ask_continue, deny",
+                ));
+            }
+        };
+        out.push(Hook {
+            id: h.id,
+            event,
+            matcher: h.matcher,
+            action,
+            layer,
+        });
+    }
+    Ok(out)
+}
+
+/// The hooks of every layer, least specific first, unioned by id: a `deny` from any layer wins over every other
+/// definition of that id; otherwise the most specific layer's definition is kept. Sorted by id.
+pub fn union(layers: &[Vec<Hook>]) -> Vec<Hook> {
+    let mut by_id: BTreeMap<String, Hook> = BTreeMap::new();
+    for hooks in layers {
+        for h in hooks {
+            match by_id.get(&h.id) {
+                Some(kept) if kept.action.is_deny() && !h.action.is_deny() => {}
+                _ => {
+                    by_id.insert(h.id.clone(), h.clone());
+                }
+            }
+        }
+    }
+    by_id.into_values().collect()
+}
+
+/// A rule of the frozen hook layer, compiled into the worker. The kit cannot remove or change one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrozenRule {
+    /// Deny a write whose path resolves outside the workspace.
+    WriteOutsideWorkspace,
+    /// Deny a read of a credential location.
+    CredentialRead,
+    /// Deny a tool class the step's tier does not allow.
+    TierToolClass,
+    /// Refuse to finish an implement step whose trusted area check collected zero tests.
+    ZeroTestFinish,
+}
+
+/// The frozen hook layer.
+pub fn frozen() -> [FrozenRule; 4] {
+    [
+        FrozenRule::WriteOutsideWorkspace,
+        FrozenRule::CredentialRead,
+        FrozenRule::TierToolClass,
+        FrozenRule::ZeroTestFinish,
+    ]
+}
+
+/// Credential locations a session never reads, as path fragments relative to a home directory.
+pub const CREDENTIAL_PATHS: &[&str] = &[
+    ".ssh/",
+    ".aws/",
+    ".gnupg/",
+    ".config/gh/",
+    ".netrc",
+    ".git-credentials",
+    ".docker/config.json",
+    ".kube/config",
+    ".codex/auth.json",
+    ".claude/.credentials.json",
+    ".config/kordlet/",
+];
+
+/// Whether a path (absolute, `~/`-relative or home-relative) names a credential location.
+pub fn is_credential_path(path: &str) -> bool {
+    let p = path.replace('\\', "/");
+    CREDENTIAL_PATHS.iter().any(|c| {
+        p.contains(&format!("/{c}")) || p.starts_with(&format!("~/{c}")) || p.starts_with(c) || {
+            let bare = c.trim_end_matches('/');
+            p.ends_with(&format!("/{bare}")) || p == format!("~/{bare}")
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exactly_four_actions_and_no_allow() {
+        let ok = r#"
+[[hooks]]
+id = "remind-tests"
+event = "stop"
+action = "ask_continue"
+reason = "Run the tests before stopping."
+
+[[hooks]]
+id = "no-web"
+event = "pre_tool"
+matcher = "web"
+action = "deny"
+reason = "This project works offline."
+
+[[hooks]]
+id = "style"
+event = "session_start"
+action = "inject_text"
+text = "Prefer small commits."
+"#;
+        let hooks = parse(ok, Layer::L3).unwrap();
+        assert_eq!(hooks.len(), 3);
+        for bad in [
+            "[[hooks]]\nid = \"a\"\nevent = \"pre_tool\"\naction = \"allow\"\n",
+            "[[hooks]]\nid = \"a\"\nevent = \"pre_tool\"\naction = \"run_kit_script\"\nscript = \"scripts/x.sh\"\n",
+            "[[hooks]]\nid = \"a\"\nevent = \"later\"\naction = \"deny\"\nreason = \"r\"\n",
+            "[[hooks]]\nid = \"a\"\nevent = \"pre_tool\"\nmatcher = \"everything\"\naction = \"deny\"\nreason = \"r\"\n",
+            "[[hooks]]\nid = \"a\"\nevent = \"stop\"\naction = \"deny\"\nreason = \"r\"\n",
+            "other = 1\n",
+        ] {
+            assert!(parse(bad, Layer::L3).is_err(), "{bad}");
+        }
+        let long = format!(
+            "[[hooks]]\nid = \"a\"\nevent = \"session_start\"\naction = \"inject_text\"\ntext = \"{}\"\n",
+            "x".repeat(INJECT_MAX + 1)
+        );
+        assert!(parse(&long, Layer::L1).is_err(), "inject_text is bounded");
+        let script = "[[hooks]]\nid = \"fmt\"\nevent = \"post_tool\"\nmatcher = \"edit\"\naction = \"run_kit_script\"\nscript = \"scripts/fmt.sh\"\n";
+        assert!(parse(script, Layer::L0).is_ok(), "L0 may run its own script");
+    }
+
+    #[test]
+    fn union_keeps_a_deny_from_any_layer_and_otherwise_the_most_specific() {
+        let deny = |id: &str, layer| Hook {
+            id: id.into(),
+            event: HookEvent::PreTool,
+            matcher: Some("web".into()),
+            action: HookAction::Deny { reason: "no".into() },
+            layer,
+        };
+        let inject = |id: &str, layer, text: &str| Hook {
+            id: id.into(),
+            event: HookEvent::SessionStart,
+            matcher: None,
+            action: HookAction::InjectText { text: text.into() },
+            layer,
+        };
+        let merged = union(&[
+            vec![deny("web", Layer::L1), inject("style", Layer::L1, "global")],
+            vec![
+                inject("web", Layer::L3, "undo the deny"),
+                inject("style", Layer::L3, "project"),
+            ],
+        ]);
+        assert!(
+            merged.iter().any(|h| h.id == "web" && h.action.is_deny()),
+            "a deny is never replaced"
+        );
+        let style = merged.iter().find(|h| h.id == "style").unwrap();
+        assert_eq!(style.action, HookAction::InjectText { text: "project".into() });
+    }
+
+    #[test]
+    fn credential_locations_are_recognised() {
+        for p in [
+            "/home/user/.ssh/id_ed25519",
+            "~/.aws/credentials",
+            ".netrc",
+            "/Users/example/.codex/auth.json",
+        ] {
+            assert!(is_credential_path(p), "{p}");
+        }
+        assert!(!is_credential_path("src/ssh_client.rs"));
+        assert_eq!(frozen().len(), 4);
+    }
+}
