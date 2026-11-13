@@ -381,6 +381,68 @@ impl Auth {
         })
     }
 
+    /// Starts the passkey ceremony of a T3 approval (`ARCHITECTURE.md` 8.5): the challenge is the one derived from the
+    /// approval's id and payload hash, kept like a sign-in challenge (single use, 120 s) under the purpose `approval`.
+    pub async fn begin_approval(&self, approval_id: &str, challenge: [u8; 32]) -> Result<Value, AuthError> {
+        self.require_enabled()?;
+        let credentials = self.credentials().await?;
+        if credentials.is_empty() {
+            return Err(AuthError::invalid("No passkey has been enrolled by an administrator"));
+        }
+        let allow: Vec<String> = credentials.into_iter().map(|c| c.id).collect();
+        let options = webauthn::authentication_options(&self.settings().relying_party(), &challenge, &allow);
+        let challenge_id = self
+            .challenge("approval", challenge.to_vec(), approval_id.to_string())
+            .await?;
+        Ok(json!({"challenge_id": challenge_id, "publicKey": options}))
+    }
+
+    /// Completes the passkey ceremony of an approval: the challenge is taken (once), the assertion verified against an
+    /// enrolled passkey and its counter moved on, and no session is opened. Answers the approval id the ceremony was
+    /// started for, the challenge it signed and when the ceremony started (microseconds).
+    pub async fn complete_approval(&self, body: &Value) -> Result<(String, Vec<u8>, i64), AuthError> {
+        self.require_enabled()?;
+        let (row, credential) = self.take(body, "approval").await?;
+        let failed = || AuthError::invalid("Passkey authentication failed");
+        let credential_id = match credential.get("id") {
+            Some(Value::String(id)) if id.len() <= 4096 => id.clone(),
+            _ => return Err(failed()),
+        };
+        let stored = self
+            .credentials()
+            .await?
+            .into_iter()
+            .find(|c| c.id == credential_id)
+            .ok_or_else(failed)?;
+        let challenge = b64_decode(&row.challenge).ok_or_else(failed)?;
+        let key = b64_decode(&stored.public_key).ok_or_else(failed)?;
+        let verified = webauthn::verify_authentication(
+            &credential,
+            &challenge,
+            &self.settings().relying_party(),
+            &key,
+            stored.sign_count,
+        )
+        .map_err(|_| failed())?;
+        let now = self.now();
+        let before = stored.sign_count;
+        self.write(move |tx| {
+            let mut all: Vec<CredentialRow> = tx_read(tx, CREDENTIALS)?.unwrap_or_default();
+            let Some(entry) = all.iter_mut().find(|c| c.id == credential_id) else {
+                return Ok(Err(AuthError::invalid("Passkey changed during authentication; retry")));
+            };
+            if entry.sign_count != before {
+                return Ok(Err(AuthError::invalid("Passkey changed during authentication; retry")));
+            }
+            entry.sign_count = verified.new_sign_count;
+            entry.last_used_at = Some(kordlet_types::rfc3339(now));
+            tx_write(tx, CREDENTIALS, &all)?;
+            Ok(Ok(()))
+        })
+        .await??;
+        Ok((row.name, challenge, row.expires_us - CHALLENGE_US))
+    }
+
     /// Removes a passkey, revokes its sessions and records `auth.passkey_revoked` (`swarmhub/auth.py:257-262`).
     pub async fn revoke_passkey(&self, credential_id: &str) -> Result<Value, AuthError> {
         let id = credential_id.to_string();

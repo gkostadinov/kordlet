@@ -14,6 +14,12 @@ pub const KIND: EntityKind = EntityKind::new("approval");
 pub const GRANT_KIND: EntityKind = EntityKind::new("grant");
 /// Approvals by status.
 pub const STATUS_INDEX: &str = "approval_status";
+/// Every grant, under the one key `all`.
+pub const GRANT_INDEX: &str = "grant_all";
+
+fn all(_: &Value) -> Vec<IndexArg> {
+    vec![IndexArg::from("all")]
+}
 
 fn by_status(doc: &Value) -> Vec<IndexArg> {
     doc.get("status")
@@ -24,10 +30,18 @@ fn by_status(doc: &Value) -> Vec<IndexArg> {
 
 /// Registration point: the indexes this entity declares.
 pub fn indexes() -> Vec<IndexSpec> {
-    vec![IndexSpec {
-        name: STATUS_INDEX,
-        kind: KIND,
-        columns: &["status"],
-        extract: by_status,
-    }]
+    vec![
+        IndexSpec {
+            name: STATUS_INDEX,
+            kind: KIND,
+            columns: &["status"],
+            extract: by_status,
+        },
+        IndexSpec {
+            name: GRANT_INDEX,
+            kind: GRANT_KIND,
+            columns: &["all"],
+            extract: all,
+        },
+    ]
 }
