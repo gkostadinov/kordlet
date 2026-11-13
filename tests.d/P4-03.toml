@@ -1,0 +1,6 @@
+# Rust tests added by work package P4-03, per crate. See docs/v2/README.md.
+package = "P4-03"
+
+[added]
+kordlet-domain = 5
+kordlet-targets = 2
