@@ -59,6 +59,8 @@ pub struct Rig {
 pub fn open_journal(dir: &std::path::Path, clock: Arc<ManualClock>) -> Journal {
     let mut opts = OpenOpts::new(clock);
     opts.reserve_bytes = 4096;
+    // The controller's periodic commands read the domain's indexes; a tick that fires during a slow test needs them.
+    opts.indexes = kordlet_domain::indexes();
     Journal::open(dir, opts).expect("journal opens")
 }
 

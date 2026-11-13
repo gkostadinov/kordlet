@@ -50,6 +50,7 @@ impl Server {
         let clock = Arc::new(Fixed(AtomicI64::new(1_800_000_000 * TsUs::SECOND)));
         let mut opts = OpenOpts::new(clock.clone());
         opts.reserve_bytes = 4096;
+        opts.indexes = kordlet_domain::indexes();
         let journal = Journal::open(dir.path(), opts).unwrap();
         let settings = AuthSettings::new(&AuthConfig {
             rp_id: RP_ID.into(),
@@ -67,6 +68,7 @@ impl Server {
         let controller_dir = tempfile::tempdir().unwrap();
         let mut controller_opts = OpenOpts::new(clock.clone());
         controller_opts.reserve_bytes = 4096;
+        controller_opts.indexes = kordlet_domain::indexes();
         let controller_journal = Journal::open(controller_dir.path(), controller_opts).unwrap();
         let state = AppState {
             controller: kordlet_testkit::sut::start_controller(controller_journal, clock),
