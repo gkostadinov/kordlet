@@ -1,4 +1,136 @@
-//! Views. Not built yet.
+//! Redacted, read-only views for the eval plane (`ARCHITECTURE.md` 7.4, P7-02). A frozen safety surface (F6).
+//!
+//! The eval role never reads the journal or the transcripts directly: it gets these views. A view is built from
+//! events and transcript items by a pure function that (1) drops whole kinds the eval plane has no business seeing
+//! (credentials, approvals' secret material, private-archive transcript bodies), (2) replaces every value under a
+//! key-shaped name (`*key*`, `*token*`, `*secret*`, `*password*`, `*credential*`, `*auth*`) with `[redacted]`, and
+//! (3) masks any text that looks like a credential (provider key prefixes, key blocks, long hex or base64 runs).
+//! A view is data: nothing in it is an instruction to the improver.
+
+use serde_json::{Map, Value};
+
+/// What replaces a redacted value.
+pub const REDACTED: &str = "[redacted]";
+
+/// Event kinds a view never carries.
+pub const DROPPED_KINDS: &[&str] = &["system.event_redacted", "secret.", "approval.credential", "release.key"];
+
+/// Transcript sources a view never carries: the private conversation archive.
+pub const PRIVATE_SOURCES: &[&str] = &["archive", "private_archive", "transcripts_archive"];
+
+fn key_shaped(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["key", "token", "secret", "password", "credential", "auth", "cookie"]
+        .iter()
+        .any(|w| n.contains(w))
+}
+
+const SECRET_PREFIXES: &[&str] = &[
+    "sk-",
+    "sk_",
+    "ghp_",
+    "gho_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "AKIA",
+    "AIza",
+    "glpat-",
+];
+
+fn secret_word(word: &str) -> bool {
+    let w = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+    if SECRET_PREFIXES.iter().any(|p| w.starts_with(p)) && w.len() >= 12 {
+        return true;
+    }
+    // A long run of hex or base64 with digits and letters mixed is credential-shaped.
+    w.len() >= 32
+        && w.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
+        && w.chars().any(|c| c.is_ascii_digit())
+        && w.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// Masks credential-shaped words and key blocks in a text.
+pub fn mask(text: &str) -> String {
+    if text.contains("-----BEGIN") {
+        return REDACTED.to_string();
+    }
+    text.split_inclusive(char::is_whitespace)
+        .map(|chunk| {
+            let word = chunk.trim_end();
+            if secret_word(word) {
+                format!("{REDACTED}{}", &chunk[word.len()..])
+            } else {
+                chunk.to_string()
+            }
+        })
+        .collect()
+}
+
+/// A redacted copy of a JSON value.
+pub fn redact(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| {
+                    let v = if key_shaped(k) && !v.is_null() {
+                        Value::String(REDACTED.into())
+                    } else {
+                        redact(v)
+                    };
+                    (k.clone(), v)
+                })
+                .collect::<Map<String, Value>>(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(redact).collect()),
+        Value::String(s) => Value::String(mask(s)),
+        other => other.clone(),
+    }
+}
+
+/// One event as the eval plane sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventView {
+    pub seq: i64,
+    pub kind: String,
+    pub stream: String,
+    pub payload: Value,
+}
+
+/// The journal view: events of kinds the eval plane may see, redacted.
+pub fn events(rows: &[(i64, String, String, Value)]) -> Vec<EventView> {
+    rows.iter()
+        .filter(|(_, kind, _, _)| !DROPPED_KINDS.iter().any(|d| kind.starts_with(d)))
+        .map(|(seq, kind, stream, payload)| EventView {
+            seq: *seq,
+            kind: kind.clone(),
+            stream: stream.clone(),
+            payload: redact(payload),
+        })
+        .collect()
+}
+
+/// One transcript item as the eval plane sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscriptView {
+    pub session: String,
+    pub role: String,
+    pub text: String,
+}
+
+/// The transcript view: items of sessions Kordlet ran, never the private archive, masked.
+pub fn transcripts(items: &[(String, String, String, String)]) -> Vec<TranscriptView> {
+    items
+        .iter()
+        .filter(|(_, source, _, _)| !PRIVATE_SOURCES.contains(&source.as_str()))
+        .map(|(session, _, role, text)| TranscriptView {
+            session: session.clone(),
+            role: role.clone(),
+            text: mask(text),
+        })
+        .collect()
+}
 
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
@@ -8,4 +140,63 @@ pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
 /// Registration point: the projections with their own database this module contributes.
 pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const CANARY_KEY: &str = "sk-ant-canary0123456789abcdef";
+    const ARCHIVE_TEXT: &str = "PRIVATE-ARCHIVE-BODY-7c1e";
+
+    #[test]
+    fn views_carry_no_secret_canary_and_no_private_archive_text() {
+        let rows = vec![
+            (
+                1,
+                "run.created".to_string(),
+                "run:r1".to_string(),
+                json!({"idea": format!("use {CANARY_KEY} for the call"), "api_key": "plain", "nested": {"auth_token": "t"}}),
+            ),
+            (
+                2,
+                "secret.stored".to_string(),
+                "secret:s".to_string(),
+                json!({"value": CANARY_KEY}),
+            ),
+            (
+                3,
+                "step.finished".to_string(),
+                "step:s1".to_string(),
+                json!({"summary": "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END"}),
+            ),
+        ];
+        let v = events(&rows);
+        let wire = serde_json::to_string(&v.iter().map(|e| &e.payload).collect::<Vec<_>>()).unwrap();
+        assert!(!wire.contains(CANARY_KEY), "{wire}");
+        assert!(!wire.contains("BEGIN OPENSSH"));
+        assert_eq!(v.len(), 2, "secret kinds are dropped");
+        assert_eq!(v[0].payload["api_key"], REDACTED);
+        assert_eq!(v[0].payload["nested"]["auth_token"], REDACTED);
+        let items = vec![
+            (
+                "s1".to_string(),
+                "kordlet".to_string(),
+                "assistant".to_string(),
+                format!("token {CANARY_KEY} done"),
+            ),
+            (
+                "a1".to_string(),
+                "archive".to_string(),
+                "user".to_string(),
+                ARCHIVE_TEXT.to_string(),
+            ),
+        ];
+        let t = transcripts(&items);
+        assert_eq!(t.len(), 1);
+        assert!(!t[0].text.contains(CANARY_KEY) && t[0].text.ends_with(" done"));
+        assert!(!format!("{t:?}").contains(ARCHIVE_TEXT));
+        assert_eq!(mask("a plain sentence stays"), "a plain sentence stays");
+    }
 }
