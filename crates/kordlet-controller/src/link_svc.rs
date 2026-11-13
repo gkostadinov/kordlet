@@ -1,4 +1,175 @@
-//! Link svc. Not built yet.
+//! The link v2 service: what goes down to each worker (`ARCHITECTURE.md` 2.2, 4.9). Flag `LinkV2`.
+//!
+//! [`LinkHub`] keeps, per worker, a numbered queue of down frames (`offer`, `steer`, `cancel`, `permit`, `key_lease`,
+//! `probe`, `use_v1`) that the link route serves as SSE or as a long poll; a client resumes after the last id it saw
+//! (`Last-Event-ID`). The last [`KEEP`] frames are kept for resumption; a client that fell further behind starts from
+//! the oldest kept. Nothing here is journaled: an offer lost with a restart is offered again.
+//!
+//! Offers: every [`SWEEP`] the service looks for queued steps and, for every worker that beat recently with a free
+//! slot and holds no outstanding offer, sends an offer that lives [`OFFER_TTL`]. Accepting an offer is a v1 claim
+//! (`/api/v2/workers/<id>/accept`), decided by the claim decider with its routing and fencing; an offer not accepted
+//! in time is withdrawn and the accept is refused.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use kordlet_domain::View;
+use kordlet_types::Flag;
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+/// How long an offer stands.
+pub const OFFER_TTL: Duration = Duration::from_secs(1);
+/// How often the service looks for work to offer.
+pub const SWEEP: Duration = Duration::from_millis(500);
+/// Down frames kept per worker for resumption.
+pub const KEEP: usize = 256;
+/// The longest a long poll waits.
+pub const LONG_POLL: Duration = Duration::from_secs(20);
+/// A worker that has not beaten for this long gets no offers.
+pub const BEAT_FRESH: Duration = Duration::from_secs(15);
+
+/// One frame down to a worker, with its id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Down {
+    pub id: u64,
+    pub kind: String,
+    pub data: Value,
+}
+
+#[derive(Debug, Default)]
+struct WorkerLink {
+    next: u64,
+    frames: VecDeque<Down>,
+    /// Outstanding offers and when they lapse.
+    offers: BTreeMap<String, Instant>,
+    free_slots: u32,
+    last_beat: Option<Instant>,
+}
+
+/// Why an accept was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OfferError {
+    Unknown,
+    Expired,
+}
+
+/// The down queues of every worker.
+#[derive(Debug, Default)]
+pub struct LinkHub {
+    workers: Mutex<BTreeMap<String, WorkerLink>>,
+    notify: Notify,
+    offers_made: std::sync::atomic::AtomicU64,
+}
+
+impl LinkHub {
+    pub fn new() -> Arc<LinkHub> {
+        Arc::new(LinkHub::default())
+    }
+
+    fn with<R>(&self, worker: &str, f: impl FnOnce(&mut WorkerLink) -> R) -> R {
+        let mut all = self.workers.lock().unwrap_or_else(|p| p.into_inner());
+        f(all.entry(worker.to_string()).or_default())
+    }
+
+    /// Queues a frame for a worker; answers its id.
+    pub fn send(&self, worker: &str, kind: &str, data: Value) -> u64 {
+        let id = self.with(worker, |w| {
+            w.next += 1;
+            let id = w.next;
+            w.frames.push_back(Down {
+                id,
+                kind: kind.to_string(),
+                data,
+            });
+            while w.frames.len() > KEEP {
+                w.frames.pop_front();
+            }
+            id
+        });
+        self.notify.notify_waiters();
+        id
+    }
+
+    /// The frames after `after`.
+    pub fn after(&self, worker: &str, after: u64) -> Vec<Down> {
+        self.with(worker, |w| w.frames.iter().filter(|d| d.id > after).cloned().collect())
+    }
+
+    /// The frames after `after`, waiting up to `wait` for the first one.
+    pub async fn wait_after(&self, worker: &str, after: u64, wait: Duration) -> Vec<Down> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let notified = self.notify.notified();
+            let frames = self.after(worker, after);
+            if !frames.is_empty() {
+                return frames;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Vec::new();
+            }
+        }
+    }
+
+    /// Records a beat: the worker's free slots and that it is alive.
+    pub fn beat(&self, worker: &str, free_slots: u32, at: Instant) {
+        self.with(worker, |w| {
+            w.free_slots = free_slots;
+            w.last_beat = Some(at);
+        });
+    }
+
+    /// Offers work to a worker; answers the offer's id.
+    pub fn offer(&self, worker: &str, at: Instant) -> String {
+        let n = self.offers_made.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let offer_id = format!("offer-{n}");
+        self.with(worker, |w| {
+            w.offers.insert(offer_id.clone(), at + OFFER_TTL);
+        });
+        self.send(
+            worker,
+            "offer",
+            json!({"offer_id": offer_id, "ttl_ms": OFFER_TTL.as_millis() as u64}),
+        );
+        offer_id
+    }
+
+    /// Takes an offer for acceptance: it must be the worker's and still standing.
+    pub fn take_offer(&self, worker: &str, offer_id: &str, at: Instant) -> Result<(), OfferError> {
+        self.with(worker, |w| match w.offers.remove(offer_id) {
+            None => Err(OfferError::Unknown),
+            Some(lapse) if at > lapse => Err(OfferError::Expired),
+            Some(_) => Ok(()),
+        })
+    }
+
+    /// Withdraws the offers that lapsed; answers how many.
+    pub fn withdraw_lapsed(&self, at: Instant) -> usize {
+        let mut all = self.workers.lock().unwrap_or_else(|p| p.into_inner());
+        let mut n = 0;
+        for w in all.values_mut() {
+            let before = w.offers.len();
+            w.offers.retain(|_, lapse| *lapse >= at);
+            n += before - w.offers.len();
+        }
+        n
+    }
+
+    /// The workers that may get an offer now: they beat recently, have a free slot and hold no standing offer.
+    pub fn idle(&self, at: Instant) -> Vec<String> {
+        let all = self.workers.lock().unwrap_or_else(|p| p.into_inner());
+        all.iter()
+            .filter(|(_, w)| {
+                w.free_slots > 0
+                    && w.offers.is_empty()
+                    && w.last_beat
+                        .is_some_and(|b| at.saturating_duration_since(b) <= BEAT_FRESH)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+}
 
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
@@ -10,8 +181,104 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     Vec::new()
 }
 
-/// Registration point: starts this module's service, or returns `None` when it has nothing to run.
+/// Registration point: starts the offer loop when `LinkV2` is on. Its state is the [`LinkHub`] the link routes use
+/// (`service_state("link")`).
 pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
-    let _ = deps;
-    None
+    if !deps.config.flags.on(Flag::LinkV2) {
+        return None;
+    }
+    let hub = LinkHub::new();
+    let handle = deps.handle.clone();
+    let state = hub.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(SWEEP).await;
+            let now = Instant::now();
+            hub.withdraw_lapsed(now);
+            if handle.live().queued_steps().is_empty() {
+                continue;
+            }
+            for worker in hub.idle(now) {
+                hub.offer(&worker, now);
+            }
+        }
+    });
+    Some(crate::ServiceHandle {
+        name: "link",
+        state: Some(state),
+        task,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_resume_after_the_last_id_and_old_ones_fall_off() {
+        let hub = LinkHub::new();
+        for n in 0..(KEEP as u64 + 10) {
+            hub.send("w1", "probe", json!({"n": n}));
+        }
+        let all = hub.after("w1", 0);
+        assert_eq!(all.len(), KEEP);
+        assert_eq!(all[0].id, 11, "the oldest kept");
+        let rest = hub.after("w1", KEEP as u64 + 5);
+        assert_eq!(
+            rest.iter().map(|d| d.id).collect::<Vec<_>>(),
+            (KEEP as u64 + 6..=KEEP as u64 + 10).collect::<Vec<_>>()
+        );
+        assert!(hub.after("w2", 0).is_empty(), "queues are per worker");
+    }
+
+    #[test]
+    fn an_offer_not_accepted_within_a_second_is_withdrawn() {
+        let hub = LinkHub::new();
+        let t0 = Instant::now();
+        hub.beat("w1", 1, t0);
+        assert_eq!(hub.idle(t0), ["w1"]);
+        let offer = hub.offer("w1", t0);
+        assert!(hub.idle(t0).is_empty(), "one standing offer at a time");
+        assert_eq!(hub.after("w1", 0)[0].kind, "offer");
+        // Accepted in time.
+        assert_eq!(hub.take_offer("w1", &offer, t0 + Duration::from_millis(900)), Ok(()));
+        assert_eq!(
+            hub.take_offer("w1", &offer, t0),
+            Err(OfferError::Unknown),
+            "an offer is taken once"
+        );
+        // Too late.
+        let late = hub.offer("w1", t0);
+        assert_eq!(
+            hub.take_offer("w1", &late, t0 + Duration::from_millis(1100)),
+            Err(OfferError::Expired)
+        );
+        // Lapsed offers are withdrawn by the sweep, and the worker is idle again.
+        let lapsed = hub.offer("w1", t0);
+        assert_eq!(hub.withdraw_lapsed(t0 + Duration::from_secs(2)), 1);
+        assert_eq!(hub.take_offer("w1", &lapsed, t0), Err(OfferError::Unknown));
+        assert_eq!(hub.idle(t0 + Duration::from_secs(2)), ["w1"]);
+        assert!(
+            hub.idle(t0 + BEAT_FRESH + Duration::from_secs(1)).is_empty(),
+            "a silent worker gets no offers"
+        );
+        hub.beat("w2", 0, t0);
+        assert!(!hub.idle(t0).contains(&"w2".to_string()), "no free slot, no offer");
+    }
+
+    #[tokio::test]
+    async fn a_long_poll_answers_as_soon_as_a_frame_arrives_and_otherwise_at_its_deadline() {
+        let hub = LinkHub::new();
+        let waiter = {
+            let hub = hub.clone();
+            tokio::spawn(async move { hub.wait_after("w1", 0, Duration::from_secs(5)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        hub.send("w1", "cancel", json!({"step_id": "s1"}));
+        let got = waiter.await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].kind, "cancel");
+        let empty = hub.wait_after("w1", got[0].id, Duration::from_millis(50)).await;
+        assert!(empty.is_empty());
+    }
 }

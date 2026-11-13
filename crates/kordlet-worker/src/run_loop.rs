@@ -254,6 +254,9 @@ pub struct Deps {
     pub once: bool,
     /// The longest wait for the state lock ([`STARTUP_LOCK_WAIT`]).
     pub lock_wait: Duration,
+    /// Link v2, when the worker is configured for it (`LinkV2`): claims wait for an offer, and a controller without
+    /// link v2 sends the worker back to the v1 protocol.
+    pub link: Option<crate::link::LinkClient>,
 }
 
 /// The registration body (v1 `_advertise`, `swarmhub/worker.py:641-684`). `available` are the harnesses whose
@@ -588,6 +591,7 @@ pub fn run(cfg: &WorkerConfig, deps: Deps) -> ExitReason {
         secrets,
         once,
         lock_wait: _,
+        mut link,
     } = deps;
     if let Err(e) = client.register(&register_body) {
         return ExitReason::Rejected(e);
@@ -613,10 +617,42 @@ pub fn run(cfg: &WorkerConfig, deps: Deps) -> ExitReason {
             let (sup, handoff, lane, lane_done) = (&sup, &handoff, &lane, &lane_done);
             scope.spawn(move || interactive::run_lane(sup, lane_runner.as_mut(), poll, lane_done, handoff, lane));
         }
-        let reason = idle_loop(&sup, runner.as_mut(), &disk_ok, poll, once, &handoff);
+        let reason = idle_loop(&sup, runner.as_mut(), &disk_ok, poll, once, &handoff, &mut link);
         lane_done.store(true, Ordering::SeqCst);
         reason
     })
+}
+
+/// With link v2: flushes the spool, beats, and waits up to `poll` for an offer. Answers whether to claim now: an
+/// accepted offer, or the link failing this round (the v1 claim then decides). A controller without link v2 drops
+/// the link for good.
+fn link_round(link: &mut Option<crate::link::LinkClient>, poll: Duration) -> bool {
+    use crate::link::LinkError;
+    let Some(client) = link.as_mut() else {
+        return true;
+    };
+    let round = (|| -> Result<bool, LinkError> {
+        let _ = client.flush()?;
+        client.beat(1, Value::Null)?;
+        for frame in client.poll(poll.min(Duration::from_secs(20)))? {
+            if frame.kind == "offer"
+                && let Some(offer) = frame.data.get("offer_id").and_then(Value::as_str)
+                && client.accept(offer)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })();
+    match round {
+        Ok(claim) => claim,
+        Err(LinkError::UseV1) => {
+            tracing::info!("the controller has no link v2; keeping the v1 protocol");
+            *link = None;
+            true
+        }
+        Err(_) => true,
+    }
 }
 
 fn idle_loop(
@@ -626,6 +662,7 @@ fn idle_loop(
     poll: Duration,
     once: bool,
     handoff: &Handoff,
+    link: &mut Option<crate::link::LinkClient>,
 ) -> ExitReason {
     let mut announced: Option<String> = None;
     while !sup.stop.load(Ordering::SeqCst) {
@@ -642,7 +679,7 @@ fn idle_loop(
             let handed = handoff.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
             let job = match handed {
                 Some(job) => Some(job),
-                None if disk_ok() => sup.client.claim(None)?,
+                None if disk_ok() && link_round(link, poll) => sup.client.claim(None)?,
                 None => None,
             };
             if let Some(job) = job {
@@ -762,6 +799,7 @@ pub(crate) mod tests {
             secrets: vec!["secret-token-value".into()],
             once,
             lock_wait: Duration::ZERO,
+            link: None,
         }
     }
 

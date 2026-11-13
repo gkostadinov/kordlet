@@ -444,6 +444,9 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         secrets,
         once,
         lock_wait: STARTUP_LOCK_WAIT,
+        // Link v2 is chosen by the worker configuration once the controller turns `LinkV2` on; until then the
+        // v1 protocol, unchanged.
+        link: None,
     };
     let reason = run_loop::run(&cfg, deps);
     stop.store(true, Ordering::SeqCst);
