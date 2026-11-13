@@ -5,8 +5,8 @@
 //!   `key_lease`, `probe`, `use_v1`). With `Accept: text/event-stream` it is an SSE stream that resumes after
 //!   `Last-Event-ID` and sends a comment every 15 s; otherwise a long poll that answers `{"frames": [...]}` as soon as
 //!   a frame after `?after=` exists, or empty after at most 20 s (`?wait=` seconds, capped).
-//! * `POST .../beat` `{boot, sequence, free_slots, telemetry}`: every 5 s; renews every lease the worker holds. A
-//!   beat that goes back is refused (409).
+//! * `POST .../beat` `{boot, sequence, free_slots, telemetry, held: [{job_id, lease_token}]}`: every 5 s; renews
+//!   the leases of the jobs it names with their tokens. A beat that goes back is refused (409).
 //! * `POST .../accept` `{offer_id}`: takes a standing offer; the worker then claims through the v1 claim route, so
 //!   routing, fencing and the token vault are v1's. A lapsed or unknown offer is refused (410).
 //! * `POST .../frames` `{frames: [{boot, sequence, payload_sha256, kind, body}]}`: journaled frames from the spool,
@@ -134,6 +134,20 @@ async fn post_beat(
     };
     let free = u32::try_from(number("free_slots").unwrap_or(0)).unwrap_or(u32::MAX);
     let telemetry = body.get("telemetry").cloned().unwrap_or(Value::Null);
+    let held: Vec<(String, String)> = body
+        .get("held")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|h| {
+                    Some((
+                        h.get("job_id")?.as_str()?.to_string(),
+                        h.get("lease_token")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let reply = submit(
         &state,
         &id,
@@ -142,6 +156,7 @@ async fn post_beat(
             boot,
             sequence,
             telemetry,
+            held,
         },
     )
     .await?;
@@ -172,8 +187,10 @@ async fn post_accept(
     }
 }
 
-/// Applies journaled frames in order; answers each acknowledgement. A frame the v1 route refuses is acknowledged
-/// with its refusal, so the spool moves on: the refusal is the answer the v1 route would have given.
+/// Applies journaled frames in order; answers each acknowledgement. A frame the v1 route refuses (a decision:
+/// forbidden, conflict, bad request, not found) is acknowledged with its refusal, so the spool moves on: the refusal
+/// is the answer the v1 route would have given. A failure that is not a decision (the journal could not write, a
+/// rate limit) stops the batch unacknowledged from that frame on, so the worker sends it again.
 async fn apply_frames(state: &AppState, id: &str, frames: &[Value]) -> Result<Value, ApiError> {
     if frames.len() > MAX_FRAMES {
         return Err(ApiError::BadRequest(format!("At most {MAX_FRAMES} frames per request")));
@@ -203,6 +220,10 @@ async fn apply_frames(state: &AppState, id: &str, frames: &[Value]) -> Result<Va
             })) => acks.push(json!({"sequence": sequence, "duplicate": duplicate, "ok": true})),
             Ok(_) => acks.push(json!({"sequence": sequence, "ok": true})),
             Err(ApiError::Conflict(e)) if e.contains("Another frame") => return Err(ApiError::Conflict(e)),
+            Err(e @ (ApiError::Internal | ApiError::RateLimited(_))) => {
+                let _ = e;
+                return Ok(json!({"acks": acks, "incomplete": true}));
+            }
             Err(e) => acks.push(json!({"sequence": sequence, "ok": false, "error": format!("{e:?}")})),
         }
     }

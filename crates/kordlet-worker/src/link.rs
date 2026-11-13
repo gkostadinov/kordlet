@@ -154,11 +154,20 @@ impl LinkClient {
         format!("/api/v2/workers/{}/{action}", self.worker_id)
     }
 
-    /// Beats; answers the steps whose leases it renewed.
-    pub fn beat(&mut self, free_slots: u32, telemetry: Value) -> Result<Vec<String>, LinkError> {
+    /// Beats, naming the jobs it runs with their lease tokens; answers the steps whose leases it renewed.
+    pub fn beat(
+        &mut self,
+        free_slots: u32,
+        telemetry: Value,
+        held: &[(String, String)],
+    ) -> Result<Vec<String>, LinkError> {
         self.sequence += 1;
+        let held: Vec<Value> = held
+            .iter()
+            .map(|(job, token)| json!({"job_id": job, "lease_token": token}))
+            .collect();
         let body = json!({"boot": self.spool.boot(), "sequence": self.sequence, "free_slots": free_slots,
-            "telemetry": telemetry});
+            "telemetry": telemetry, "held": held});
         let reply = self.transport.post(&self.path("beat"), &body)?;
         Ok(reply
             .get("renewed")
@@ -350,7 +359,7 @@ mod tests {
             ..Flaky::default()
         });
         let mut link = LinkClient::new("w1", net, Spool::open(dir.path(), 9).unwrap());
-        assert_eq!(link.beat(1, json!({})).unwrap(), ["s1"]);
+        assert_eq!(link.beat(1, json!({}), &[("s1".into(), "tok".into())]).unwrap(), ["s1"]);
         let frames = link.poll(Duration::from_secs(1)).unwrap();
         assert_eq!(frames[0].kind, "offer");
         assert_eq!(link.after, 4, "the next poll resumes after the last frame");
@@ -361,7 +370,7 @@ mod tests {
     fn a_controller_without_link_v2_sends_the_worker_back_to_v1() {
         let dir = tempfile::tempdir().unwrap();
         let mut link = LinkClient::new("w1", Arc::new(Flaky::default()), Spool::open(dir.path(), 1).unwrap());
-        assert_eq!(link.beat(1, json!({})), Err(LinkError::UseV1));
+        assert_eq!(link.beat(1, json!({}), &[]), Err(LinkError::UseV1));
         assert_eq!(link.poll(Duration::from_secs(1)), Err(LinkError::UseV1));
     }
 }

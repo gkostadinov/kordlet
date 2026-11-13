@@ -82,6 +82,8 @@ struct Shared {
     cause: Mutex<Option<CancelCause>>,
     cancelled: AtomicBool,
     deadline_us: AtomicI64,
+    /// `PartitionGrace`: how long a workspace-confined job keeps working past its deadline when beats are lost.
+    grace_us: AtomicI64,
     stop: Arc<AtomicBool>,
     wake: Condvar,
 }
@@ -112,6 +114,7 @@ impl CancelSignal {
                 cause: Mutex::new(None),
                 cancelled: AtomicBool::new(false),
                 deadline_us: AtomicI64::new(secs_to_us(lease_until).unwrap_or(0)),
+                grace_us: AtomicI64::new(0),
                 stop,
                 wake: Condvar::new(),
             }),
@@ -129,6 +132,16 @@ impl CancelSignal {
         self.shared.wake.notify_all();
     }
 
+    /// `PartitionGrace`: the job keeps working this long past the deadline of its last successful heartbeat before
+    /// it cancels itself (the controller holds the attempt disconnected for the grace plus 120 s, so the worker
+    /// always stops first). The wall clock counts time asleep, so a machine that wakes past the grace stops at once.
+    pub fn with_partition_grace(self, grace: Duration) -> Self {
+        self.shared
+            .grace_us
+            .store(i64::try_from(grace.as_micros()).unwrap_or(i64::MAX), Ordering::SeqCst);
+        self
+    }
+
     /// The lease deadline in wall-clock microseconds.
     pub fn deadline(&self) -> TsUs {
         TsUs(self.shared.deadline_us.load(Ordering::SeqCst))
@@ -141,7 +154,8 @@ impl CancelSignal {
     /// True once the clock reached the deadline minus the margin.
     pub fn past_margin(&self) -> bool {
         let margin = SELF_CANCEL_MARGIN.as_micros() as i64;
-        self.clock.now().0 >= self.deadline().0.saturating_sub(margin)
+        let grace = self.shared.grace_us.load(Ordering::SeqCst);
+        self.clock.now().0 >= self.deadline().0.saturating_add(grace).saturating_sub(margin)
     }
 
     /// Whether the job must stop now. Reaching the deadline margin records the cancellation.
@@ -377,5 +391,21 @@ pub(crate) mod tests {
             lease.with(json!({"kind": "x"})),
             json!({"job_id": "j1", "lease_token": "t", "kind": "x"})
         );
+    }
+
+    #[test]
+    fn a_partition_grace_keeps_a_job_working_past_lost_beats_and_then_it_stops_itself() {
+        let clock = ManualClock::at_secs(1000);
+        let signal = CancelSignal::new(clock.clone(), 1090.0, Arc::new(AtomicBool::new(false)))
+            .with_partition_grace(Duration::from_secs(1200));
+        // Every beat lost: the deadline stays at 1090, and the job keeps working through the grace.
+        clock.advance(Duration::from_secs(600));
+        assert!(!signal.is_cancelled());
+        clock.advance(Duration::from_secs(675));
+        assert!(!signal.is_cancelled(), "10 s before deadline + grace it still works");
+        // Asleep past the end of the grace: it stops as soon as it looks.
+        clock.advance(Duration::from_secs(3600));
+        assert!(signal.is_cancelled());
+        assert_eq!(signal.cause(), Some(CancelCause::Deadline));
     }
 }

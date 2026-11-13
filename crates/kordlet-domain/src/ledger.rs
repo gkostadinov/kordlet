@@ -5,7 +5,9 @@
 //! * [`spans_for`] is the one place the engine derives spans from state changes, after every `decide` while
 //!   `TimeLedger` is on: it closes a card's open primary span and opens the next (`span.closed`, `span.opened`), so the
 //!   controller's own cards get a ledger with the real `ready_at` (a queued span opens when the step became ready).
-//!   [`ledger`] folds a card's span events back into spans and [`metrics`] derives the measures of 4.13.
+//!   [`ledger`] folds a card's span events back into spans and [`metrics`] derives the measures of 4.13. Turning the
+//!   flag off and on again leaves the stored open span stale over the off period: that time is credited to the span
+//!   that was open when the flag went off. The flag is meant to stay on once on.
 //! * [`LedgerIndex`] folds the history of a v1 database, as the importer journals it, into a gapless ledger per card
 //!   ([`LedgerIndex::card`]). It is what `GET /api/v2/time` serves in sidecar mode. It is pure: events arrive as
 //!   arguments and the answer is a function of them.

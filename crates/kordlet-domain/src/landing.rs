@@ -243,6 +243,9 @@ pub fn advance_landing(entry: &mut LandingEntry, obs: &LandingObservation, may_e
             vec![LandingAction::Push]
         }
         (S::Ready, O::TargetHead { .. }) => vec![LandingAction::Observe],
+        // The remote refused the push itself (branch protection, permissions): one owner action, never retried.
+        (S::Pushing, O::MergeRefused { protected: true }) => park(entry, "destination.protected_refused"),
+        (S::Pushing, O::MergeRefused { protected: false }) => park(entry, "destination.push_refused"),
         (S::Pushing, O::Pushed) => {
             entry.state = S::PrOpen;
             vec![LandingAction::OpenOrUpdatePr]
@@ -287,14 +290,16 @@ pub struct Train {
 
 impl Train {
     /// Whether entry `id` may enter the critical section: nobody else is in it, and it is the first entry in queue
-    /// order that has neither landed nor been parked or ejected. Entries behind it wait without chasing the head.
+    /// order that has neither landed nor been parked or ejected and is not with the lead session resolving a
+    /// conflict (an entry in conflict rejoins at its place when the lead resolves it). Entries behind it wait without
+    /// chasing the head.
     pub fn may_enter(&self, id: &str) -> bool {
         if self.entries.iter().any(|e| e.id != id && e.state.is_critical()) {
             return false;
         }
         self.entries
             .iter()
-            .find(|e| !e.state.is_final() && e.state != LandingState::Parked)
+            .find(|e| !e.state.is_final() && !matches!(e.state, LandingState::Parked | LandingState::Conflict))
             .is_some_and(|e| e.id == id)
     }
 
@@ -514,5 +519,28 @@ mod tests {
         assert_eq!(landed + parked.len(), 20);
         assert_eq!(sim.failed_steps, 0);
         assert_eq!(landed, 20, "every card lands despite the churn; parked: {parked:?}");
+    }
+
+    #[test]
+    fn a_refused_push_parks_and_a_conflict_does_not_hold_the_queue_head() {
+        let mut e = entry();
+        e.state = LandingState::Pushing;
+        let actions = advance_landing(&mut e, &LandingObservation::MergeRefused { protected: true }, true);
+        assert_eq!(e.state, LandingState::Parked);
+        assert_eq!(
+            actions,
+            [LandingAction::Park {
+                reason: "destination.protected_refused".into()
+            }]
+        );
+        let mut first = LandingEntry::new("land-1", "card-1", "t", "b0", "h1");
+        first.state = LandingState::Conflict;
+        let second = LandingEntry::new("land-2", "card-2", "t", "b0", "h2");
+        let train = Train {
+            target: "t".into(),
+            entries: vec![first, second],
+        };
+        assert!(train.may_enter("land-2"), "the entry behind a conflict goes on");
+        assert!(!train.may_enter("land-1"));
     }
 }

@@ -101,7 +101,11 @@ pub(crate) fn recover_with(ctx: &mut Ctx<'_>, seams: &dyn Seams) -> Vec<NewEvent
             }
             continue;
         }
-        if status == "running" && deadline_us(work.ctx.view, &step) < now.0 {
+        // `PartitionGrace`: a workspace-confined attempt is held disconnected for its grace before it expires and
+        // the fence rises.
+        if status == "running"
+            && deadline_us(work.ctx.view, &step).saturating_add(crate::lease::grace_us(&step)) < now.0
+        {
             expire(&mut work, seams, &step, job);
         }
     }

@@ -1393,6 +1393,38 @@ pub fn deadline_us(view: &dyn View, step: &Step) -> i64 {
     }
 }
 
+/// The stages whose work stays inside the workspace: a partition grace may keep them alive past a lost beat. A stage
+/// with an effect outside the workspace (merge, deploy, publication) never gets one.
+pub fn confined(stage: &str) -> bool {
+    matches!(
+        stage,
+        "plan" | "implement" | "review" | "test" | "brainstorm" | "answer"
+    )
+}
+
+/// The extra time a step's lease holds past its deadline with `PartitionGrace` (`ARCHITECTURE.md` 4.9): the
+/// `partition_grace_s` its grant carries plus 120 s, in microseconds; zero for a step without one.
+pub fn grace_us(step: &Step) -> i64 {
+    step.ext
+        .get("partition_grace_s")
+        .and_then(Value::as_i64)
+        .filter(|g| *g > 0)
+        .map_or(0, |g| (g + 120).saturating_mul(1_000_000))
+}
+
+/// The state of a running step's attempt at `now`: `running` before its deadline, `disconnected` past it within its
+/// partition grace (same token, fence still current), `expired` after.
+pub fn attempt_state(view: &dyn View, step: &Step, now: TsUs) -> &'static str {
+    let deadline = deadline_us(view, step);
+    if now.0 < deadline {
+        "running"
+    } else if now.0 < deadline.saturating_add(grace_us(step)) {
+        "disconnected"
+    } else {
+        "expired"
+    }
+}
+
 /// Whether `token` is the step's current token: the row of its attempt, else the hash the grant wrote into the
 /// document, else (a document with neither) v1's `compare_digest(job.get("lease_token") or "", token)`.
 pub fn token_matches(view: &dyn View, step: &Step, token: &str) -> bool {
@@ -1428,7 +1460,9 @@ pub fn check(
             "Job is no longer running; inspect its recorded outcome".to_string(),
         ));
     }
-    if status == "running" && deadline_us(view, &step) <= now.0 {
+    // Within a partition grace the attempt is disconnected, not expired: the same token reconnects. After it, every
+    // state change is refused.
+    if status == "running" && deadline_us(view, &step).saturating_add(grace_us(&step)) <= now.0 {
         return Err(Rejection::Conflict(
             "Job lease expired; former ownership cannot be renewed or completed".to_string(),
         ));
@@ -3091,6 +3125,31 @@ mod tests {
         for (input, expected) in pairs(V1_REDACT) {
             assert_eq!(adapters_redact(&input), expected, "input {input:?}");
         }
+    }
+
+    #[test]
+    fn only_confined_phases_get_a_partition_grace_and_it_holds_the_attempt_disconnected() {
+        assert!(confined("implement") && confined("test"));
+        assert!(!confined("merge") && !confined("deploy"));
+        let mut step = Step::from_v1(&json!({"id": "s1", "status": "running", "attempt": 1})).unwrap();
+        assert_eq!(grace_us(&step), 0);
+        step.ext.insert("partition_grace_s".into(), json!(1200));
+        assert_eq!(grace_us(&step), 1_320_000_000);
+        let mut view = crate::view::MemView::new();
+        view.put(&step);
+        view.leases.insert(
+            "s1".into(),
+            LeaseState {
+                step: "s1".into(),
+                attempt: 1,
+                token_hash: vec![],
+                lease_until_us: 1_000_000_000,
+                last_beat_us: 0,
+            },
+        );
+        assert_eq!(attempt_state(&view, &step, TsUs(999_000_000)), "running");
+        assert_eq!(attempt_state(&view, &step, TsUs(2_000_000_000)), "disconnected");
+        assert_eq!(attempt_state(&view, &step, TsUs(2_400_000_000)), "expired");
     }
 
     #[test]

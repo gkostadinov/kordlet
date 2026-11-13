@@ -362,7 +362,9 @@ impl<'a> JobState<'a> {
         JobState {
             sup,
             lease: job.lease(),
-            cancel: CancelSignal::new(sup.clock.clone(), job.lease_until(), sup.stop.clone()),
+            cancel: CancelSignal::new(sup.clock.clone(), job.lease_until(), sup.stop.clone()).with_partition_grace(
+                Duration::from_secs(job.spec.get("partition_grace_s").and_then(Value::as_u64).unwrap_or(0)),
+            ),
             transcript: Arc::new(TranscriptBuffer::default()),
             inbox: Arc::new(SteerInbox::new()),
             posting_enabled: Arc::new(AtomicBool::new(true)),
@@ -633,7 +635,7 @@ fn link_round(link: &mut Option<crate::link::LinkClient>, poll: Duration) -> boo
     };
     let round = (|| -> Result<bool, LinkError> {
         let _ = client.flush()?;
-        client.beat(1, Value::Null)?;
+        client.beat(1, Value::Null, &[])?;
         for frame in client.poll(poll.min(Duration::from_secs(20)))? {
             if frame.kind == "offer"
                 && let Some(offer) = frame.data.get("offer_id").and_then(Value::as_str)

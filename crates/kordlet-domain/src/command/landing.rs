@@ -36,6 +36,28 @@ pub enum Cmd {
     },
     /// The owner sends a parked entry back to the queue.
     Resume { entry_id: String },
+    /// The lead session resolved an entry's conflict: `base..head` is the new verified delta, integrated next.
+    Resolved {
+        entry_id: String,
+        delta_base: String,
+        delta_head: String,
+    },
+}
+
+/// Whether a value is a commit id: 7 to 64 lowercase hex characters. Checked before anything reaches Git, so no
+/// value can become an option (`-...`) or a forced refspec (`+...`).
+pub fn is_sha(value: &str) -> bool {
+    (7..=64).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether a value is a ref Kordlet may fetch: `refs/...`, no `..`, no whitespace, and none of `: + ~ ^ \ ? * [`.
+pub fn is_ref(value: &str) -> bool {
+    value.starts_with("refs/")
+        && value.len() <= 255
+        && !value.contains("..")
+        && !value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ':' | '+' | '~' | '^' | '\\' | '?' | '*' | '['))
 }
 
 /// Replies of the `landing` family.
@@ -108,10 +130,14 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             head,
             delta_ref,
         } => {
-            if [&card_id, &target, &base, &head].iter().any(|s| s.trim().is_empty()) {
-                return Err(Rejection::BadRequest(
-                    "card_id, target, base and head are required".into(),
-                ));
+            if [&card_id, &target].iter().any(|s| s.trim().is_empty()) {
+                return Err(Rejection::BadRequest("card_id and target are required".into()));
+            }
+            if !is_sha(&base) || !is_sha(&head) {
+                return Err(Rejection::BadRequest("base and head must be commit ids".into()));
+            }
+            if delta_ref.as_deref().is_some_and(|r| !is_ref(r)) {
+                return Err(Rejection::BadRequest("delta_ref must be a plain refs/ name".into()));
             }
             let open = ctx
                 .view
@@ -156,6 +182,27 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             reply(&mut d, entry, actions);
             Ok(d)
         }
+        Cmd::Resolved {
+            entry_id,
+            delta_base,
+            delta_head,
+        } => {
+            if !is_sha(&delta_base) || !is_sha(&delta_head) {
+                return Err(Rejection::BadRequest("the resolved delta must be commit ids".into()));
+            }
+            let doc = ctx.view.entity(KIND, &entry_id).ok_or(Rejection::NotFound)?;
+            let before = entry_of(&doc).ok_or_else(|| Rejection::Conflict("The entry cannot be read".into()))?;
+            if before.state != LandingState::Conflict {
+                return Err(Rejection::Conflict("Only an entry in conflict can be resolved".into()));
+            }
+            let may_enter = train(ctx.view, &before.target).may_enter(&entry_id);
+            let mut entry = before;
+            let actions = advance_landing(&mut entry, &LandingObservation::LeadResolved, may_enter);
+            let observation = json!({"kind": "lead_resolved", "delta_base": delta_base, "delta_head": delta_head});
+            let mut d = Decision::events(vec![advanced(&entry, observation, &actions)]);
+            reply(&mut d, entry, actions);
+            Ok(d)
+        }
         Cmd::Resume { entry_id } => {
             let doc = ctx.view.entity(KIND, &entry_id).ok_or(Rejection::NotFound)?;
             let mut entry = entry_of(&doc).ok_or_else(|| Rejection::Conflict("The entry cannot be read".into()))?;
@@ -188,6 +235,14 @@ pub(crate) fn apply(doc: &mut EntityDoc, event: &LandingEvent) {
         }
         LandingEvent::Advanced(a) => {
             map.insert("last_actions".into(), a.actions.clone());
+            // A lead session's resolution replaces the verified delta the next integration re-applies.
+            if a.observation.get("kind").and_then(Value::as_str) == Some("lead_resolved") {
+                for key in ["delta_base", "delta_head"] {
+                    if let Some(v) = a.observation.get(key) {
+                        map.insert(key.into(), v.clone());
+                    }
+                }
+            }
             &a.entry
         }
     };
@@ -290,8 +345,8 @@ mod tests {
                 .submit(Cmd::Enqueue {
                     card_id: card.into(),
                     target: "acme/demo#main".into(),
-                    base: "b0".into(),
-                    head: format!("h-{card}"),
+                    base: "b0b0b0b".into(),
+                    head: format!("{:07x}", 0xabc0000 + card.len()),
                     delta_ref: None,
                 })
                 .expect("enqueued");
@@ -320,15 +375,15 @@ mod tests {
             w.submit(Cmd::Enqueue {
                 card_id: "card-1".into(),
                 target: "acme/demo#main".into(),
-                base: "b0".into(),
-                head: "h".into(),
+                base: "b0b0b0b".into(),
+                head: "abcdef1".into(),
                 delta_ref: None,
             })
             .unwrap_err(),
             Rejection::Conflict("The card already has an entry on this train".into())
         );
         for id in [&first, &second] {
-            let (e, a, _) = w.observe(id, head("b0"));
+            let (e, a, _) = w.observe(id, head("b0b0b0b"));
             assert_eq!(
                 (e.state, a),
                 (LandingState::Testing, vec![LandingAction::RunTrustedTests])
@@ -343,7 +398,7 @@ mod tests {
         let (e, a, _) = w.observe(&first, LandingObservation::TestsPassed);
         assert_eq!((e.state, a), (LandingState::Pushing, vec![LandingAction::Push]));
         // Looking again while the first is in the critical section changes nothing and writes nothing.
-        let (e, _, written) = w.observe(&second, head("b0"));
+        let (e, _, written) = w.observe(&second, head("b0b0b0b"));
         assert_eq!((e.state, written), (LandingState::Ready, 0));
         for obs in [
             LandingObservation::Pushed,
@@ -369,7 +424,7 @@ mod tests {
     fn a_parked_entry_resumes_with_fresh_budgets_and_the_flag_gates_the_family() {
         let mut w = World::new();
         let id = w.enqueue("card-1");
-        w.observe(&id, head("b0"));
+        w.observe(&id, head("b0b0b0b"));
         w.observe(&id, LandingObservation::TestsPassed);
         w.observe(&id, LandingObservation::Pushed);
         w.observe(&id, LandingObservation::PrOpened { number: 1 });
@@ -389,6 +444,69 @@ mod tests {
         assert_eq!(
             w.submit(Cmd::Resume { entry_id: "x".into() }).unwrap_err(),
             Rejection::BadRequest("The landing train is off".into())
+        );
+    }
+
+    #[test]
+    fn values_that_could_reach_git_as_options_or_forced_refspecs_are_refused() {
+        assert!(is_sha("0123abc") && !is_sha("+0123abc") && !is_sha("-0123abc") && !is_sha("012"));
+        assert!(is_ref("refs/heads/kordlet/card-1"));
+        for bad in [
+            "refs/heads/a..b",
+            "+refs/heads/x",
+            "refs/heads/x:y",
+            "heads/x",
+            "refs/heads/a b",
+        ] {
+            assert!(!is_ref(bad), "{bad}");
+        }
+        let mut w = World::new();
+        let bad = w.submit(Cmd::Enqueue {
+            card_id: "card-1".into(),
+            target: "t".into(),
+            base: "--output=/tmp/x".into(),
+            head: "abcdef1".into(),
+            delta_ref: None,
+        });
+        assert_eq!(
+            bad.unwrap_err(),
+            Rejection::BadRequest("base and head must be commit ids".into())
+        );
+    }
+
+    #[test]
+    fn a_lead_resolution_rejoins_the_train_with_the_new_delta() {
+        let mut w = World::new();
+        let id = w.enqueue("card-1");
+        w.observe(&id, head("b0b0b0b"));
+        w.observe(&id, LandingObservation::TestsPassed);
+        w.observe(&id, LandingObservation::Pushed);
+        w.observe(&id, LandingObservation::PrOpened { number: 1 });
+        w.observe(&id, head("c1c1c1c"));
+        let (e, _, _) = w.observe(
+            &id,
+            LandingObservation::Integrated {
+                base: "c1c1c1c".into(),
+                head: String::new(),
+                conflict: true,
+                line_identical: false,
+            },
+        );
+        assert_eq!(e.state, LandingState::Conflict);
+        let (e, a, _) = w
+            .submit(Cmd::Resolved {
+                entry_id: id.clone(),
+                delta_base: "c1c1c1c".into(),
+                delta_head: "d2d2d2d".into(),
+            })
+            .unwrap();
+        assert_eq!(e.state, LandingState::Integrating);
+        // It integrates onto its last base; a moved target sends it round again on the next look.
+        assert_eq!(a, vec![LandingAction::Integrate { onto: "b0b0b0b".into() }]);
+        let doc = w.view.entity(KIND, &id).unwrap();
+        assert_eq!(
+            (doc["delta_base"].as_str(), doc["delta_head"].as_str()),
+            (Some("c1c1c1c"), Some("d2d2d2d"))
         );
     }
 }

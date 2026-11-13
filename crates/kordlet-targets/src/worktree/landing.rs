@@ -197,21 +197,24 @@ impl IntegrationWorktree {
         Ok(true)
     }
 
-    /// Pushes `head` to `branch` without force. A refusal because the branch moved is [`PushOutcome::Moved`].
-    pub fn push(&self, head: &str, branch: &str) -> Result<PushOutcome, FailureCode> {
+    /// Pushes `head` to `branch` without force. When the push fails the branch is fetched again: a branch that no
+    /// longer points at `expected_base` moved under the push ([`PushOutcome::Moved`], whatever the remote's words: a
+    /// non-fast-forward, a lost ref-lock race); one that still does refused it ([`PushOutcome::Refused`]).
+    pub fn push(&self, head: &str, branch: &str, expected_base: &str) -> Result<PushOutcome, FailureCode> {
         let spec = format!("{head}:refs/heads/{branch}");
         let out = self.git.try_git(&self.dir, &["push", "--porcelain", "origin", &spec])?;
         if out.ok() {
             return Ok(PushOutcome::Pushed);
         }
-        let text = format!("{}\n{}", out.stdout, out.stderr);
-        if ["non-fast-forward", "fetch first", "[rejected]", "stale info"]
-            .iter()
-            .any(|m| text.contains(m))
-            && !text.contains("protected")
-        {
+        let now = self.target_head(branch)?;
+        if now == head {
+            // An earlier try of the same push already landed it.
+            return Ok(PushOutcome::Pushed);
+        }
+        if now != expected_base {
             return Ok(PushOutcome::Moved);
         }
+        let text = format!("{}\n{}", out.stdout, out.stderr);
         Ok(PushOutcome::Refused(self.git.redacted(text.trim())))
     }
 }
@@ -228,6 +231,8 @@ pub struct LandingTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandingFacts {
     pub card_id: String,
+    /// The target head the entry is integrated on.
+    pub base: String,
     pub head: String,
     pub delta_base: String,
     pub delta_head: String,
@@ -236,6 +241,22 @@ pub struct LandingFacts {
 
 fn text<'v>(v: &'v serde_json::Value, key: &str) -> &'v str {
     v.get(key).and_then(serde_json::Value::as_str).unwrap_or("")
+}
+
+/// Whether a value is a commit id (7 to 64 lowercase hex): nothing else reaches Git as a revision here, so no value
+/// can turn into an option (`-...`) or a forced refspec (`+...`).
+pub fn is_sha(value: &str) -> bool {
+    (7..=64).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether a value is a plain `refs/` name with nothing Git would read as syntax.
+pub fn is_plain_ref(value: &str) -> bool {
+    value.starts_with("refs/")
+        && value.len() <= 255
+        && !value.contains("..")
+        && !value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ':' | '+' | '~' | '^' | '\\' | '?' | '*' | '['))
 }
 
 /// Performs one landing action, given as `kordlet_domain::landing::LandingAction` serialises it, and answers the
@@ -253,6 +274,24 @@ pub fn perform(
 ) -> Result<serde_json::Value, String> {
     use serde_json::json;
     let why = |e: FailureCode| format!("{} {}", e.full_code(), serde_json::Value::Object(e.params));
+    let shas = [&facts.delta_base, &facts.delta_head]
+        .into_iter()
+        .chain((!facts.head.is_empty()).then_some(&facts.head))
+        .chain((!facts.base.is_empty()).then_some(&facts.base));
+    for value in shas {
+        if !is_sha(value) {
+            return Err(format!("{value:?} is not a commit id"));
+        }
+    }
+    if facts.delta_ref.as_deref().is_some_and(|r| !is_plain_ref(r)) {
+        return Err("the delta ref is not a plain refs/ name".into());
+    }
+    if text(action, "action") == "integrate" && !is_sha(text(action, "onto")) {
+        return Err("the integration target is not a commit id".into());
+    }
+    if target.branch.is_empty() || !is_plain_ref(&format!("refs/heads/{}", target.branch)) {
+        return Err("the target branch is not a plain branch name".into());
+    }
     let head = || wt.target_head(&target.branch).map_err(why);
     let fetch_delta = || match &facts.delta_ref {
         Some(r) => wt.fetch_ref(r).map_err(why),
@@ -281,10 +320,12 @@ pub fn perform(
                 .map_err(why)?;
             json!({"kind": if passed { "tests_passed" } else { "tests_failed" }})
         }
-        "push" => match wt.push(&facts.head, &target.branch).map_err(why)? {
+        "push" => match wt.push(&facts.head, &target.branch, &facts.base).map_err(why)? {
             PushOutcome::Pushed => json!({"kind": "pushed"}),
             PushOutcome::Moved => json!({"kind": "target_head", "head": head()?}),
-            PushOutcome::Refused(why) => return Err(format!("the remote refused the push: {why}")),
+            // Refused for another reason than a moved branch (protection, permissions): the train parks the entry
+            // with one owner action and never retries it.
+            PushOutcome::Refused(_) => json!({"kind": "merge_refused", "protected": true}),
         },
         "open_or_update_pr" => json!({"kind": "pr_opened", "number": 0}),
         "wait_checks" => json!({"kind": "checks_passed"}),
@@ -411,12 +452,12 @@ mod tests {
         // The destination moves again before the push: the push is refused as moved, nothing is forced.
         remote.bump(2);
         let moved_to = remote.head();
-        assert_eq!(wt.push(&r.head, "main").unwrap(), PushOutcome::Moved);
+        assert_eq!(wt.push(&r.head, "main", &onto).unwrap(), PushOutcome::Moved);
         assert_eq!(remote.head(), moved_to);
         // Integrate again on the new head and push.
         let onto = wt.target_head("main").unwrap();
         let r = wt.reapply(&base, &head, &onto, "Land card-1").unwrap();
-        assert_eq!(wt.push(&r.head, "main").unwrap(), PushOutcome::Pushed);
+        assert_eq!(wt.push(&r.head, "main", &onto).unwrap(), PushOutcome::Pushed);
         assert_eq!(remote.head(), r.head);
         let landed = git(&remote.bare, &["show", "main:a.txt"]);
         assert_eq!(landed, "one\nTWO\nthree");
@@ -433,7 +474,7 @@ mod tests {
         wt.fetch_ref("refs/heads/card-2").unwrap();
         let onto = wt.target_head("main").unwrap();
         let first = wt.reapply(&base1, &head1, &onto, "Land card-1").unwrap();
-        assert_eq!(wt.push(&first.head, "main").unwrap(), PushOutcome::Pushed);
+        assert_eq!(wt.push(&first.head, "main", &onto).unwrap(), PushOutcome::Pushed);
         let onto = wt.target_head("main").unwrap();
         let second = wt.reapply(&base2, &head2, &onto, "Land card-2").unwrap();
         assert!(second.conflict);
@@ -458,6 +499,12 @@ mod tests {
             !wt.run_trusted(&runner, &fail, Duration::from_secs(30), &cancel)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn only_commit_ids_and_plain_refs_reach_git() {
+        assert!(is_sha("0123abc") && !is_sha("--output=x") && !is_sha("+0123abc"));
+        assert!(is_plain_ref("refs/heads/card-1") && !is_plain_ref("+refs/heads/x") && !is_plain_ref("refs/a..b"));
     }
 
     #[test]

@@ -549,6 +549,18 @@ fn grant(
     job.insert("lease_until".into(), float(lease_until as f64 / 1e6));
     job.insert("attempt".into(), Value::from(attempt));
     job.insert("started_at".into(), Value::from(v1_now(now)));
+    // `PartitionGrace`: a workspace-confined phase carries its grace; a phase with an effect never does.
+    if work.ctx.flags.on(kordlet_types::Flag::PartitionGrace)
+        && crate::lease::confined(job.get("stage").and_then(Value::as_str).unwrap_or(""))
+        && !is_set(&job, "publication_pending")
+    {
+        job.insert(
+            "partition_grace_s".into(),
+            Value::from(crate::expiry::PARTITION_GRACE_S),
+        );
+    } else {
+        job.remove("partition_grace_s");
+    }
     let mut run_doc = dict(&run);
     if is_set(&job, "publication_pending") {
         if is_set(&job, "publication_verification_only") {

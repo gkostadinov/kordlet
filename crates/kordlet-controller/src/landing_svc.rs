@@ -17,6 +17,10 @@
 //!   "worktree": "/var/lib/kordlet/landing/demo", "trusted": [["python3", "-m", "unittest"]]}}}
 //! ```
 //!
+//! Entries are driven one at a time, so one long trusted-command run delays the other targets' sweeps; a refused
+//! push parks its entry (one owner action) and an entry in conflict waits for the lead session's `landing.resolved`
+//! outside the queue head.
+//!
 //! Not built here: the pull-request path through `forge` and the Python-worker path (their merge and destination
 //! update steps), which the mirror map serves at handback.
 
@@ -156,6 +160,7 @@ impl LandingDriver for GitDriver {
         };
         let facts = LandingFacts {
             card_id: entry.card_id.clone(),
+            base: entry.base.clone(),
             head: entry.head.clone(),
             delta_base: delta.base.clone(),
             delta_head: delta.head.clone(),
@@ -266,7 +271,7 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
                 let handle = handle.clone();
                 let rt = tokio::runtime::Handle::current();
                 // Git and the trusted commands block: run them off the runtime, one entry at a time.
-                let _ = tokio::task::spawn_blocking(move || {
+                let _outcome = tokio::task::spawn_blocking(move || {
                     let mut submit = |cmd: Cmd| {
                         let reply =
                             rt.block_on(handle.submit(Submission::new(Command::Landing(cmd), Actor::new("system"))));
@@ -279,6 +284,10 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
                     drive(&doc, &*driver, &mut submit)
                 })
                 .await;
+                // A remote that cannot be reached is tried again next sweep; say so once per failure.
+                if let Ok(Err(why)) = &_outcome {
+                    tracing::warn!(%why, "a landing action could not be performed");
+                }
             }
         }
     });

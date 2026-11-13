@@ -1,6 +1,8 @@
 //! Command family `link`: the worker link v2 (`ARCHITECTURE.md` 2.2, 4.9). Flag `LinkV2`.
 //!
-//! `Beat` arrives every 5 seconds: it renews every live lease the worker holds and records its contact and telemetry.
+//! `Beat` arrives every 5 seconds: it renews the leases of the jobs it names with their lease tokens (the proof of
+//! possession v1's heartbeat asks for; an orphan attempt a restarted worker no longer runs is never renewed) and
+//! records the worker's contact and telemetry.
 //! A beat carries the worker's `boot` (a number that grows with every worker start) and a `sequence` that grows with
 //! every beat of a boot; a beat that goes back (an older boot, or a sequence not above the last of this boot) is
 //! refused, so a replayed or delayed beat never renews a lease. The last beat is kept with the non-journaled worker
@@ -34,6 +36,23 @@ pub enum Frame {
 }
 
 impl Frame {
+    fn kind_and_body(&self) -> (&'static str, &Map<String, Value>) {
+        match self {
+            Frame::Complete(b) => ("complete", b),
+            Frame::Event(b) => ("event", b),
+            Frame::Transcript(b) => ("transcript", b),
+        }
+    }
+
+    /// The frame's payload hash: SHA-256 of `{"kind": ..., "body": ...}` as compact JSON (keys in order), hex. The
+    /// worker's spool computes the same.
+    pub fn sha256(&self) -> String {
+        let (kind, body) = self.kind_and_body();
+        hex::encode(kordlet_types::sha256(
+            json!({"kind": kind, "body": body}).to_string().as_bytes(),
+        ))
+    }
+
     /// The frame a worker sent as `{"kind": "complete" | "event" | "transcript", "body": {...}}`.
     pub fn parse(value: &Value) -> Option<Frame> {
         let body = value.get("body").and_then(Value::as_object).cloned()?;
@@ -54,6 +73,8 @@ pub enum Cmd {
         boot: u64,
         sequence: u64,
         telemetry: Value,
+        /// The jobs the worker runs, each with its lease token.
+        held: Vec<(String, String)>,
     },
     Frame {
         worker_id: String,
@@ -92,7 +113,8 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             boot,
             sequence,
             telemetry,
-        } => beat(ctx, &worker_id, boot, sequence, telemetry),
+            held,
+        } => beat(ctx, &worker_id, boot, sequence, telemetry, &held),
         Cmd::Frame {
             worker_id,
             boot,
@@ -103,7 +125,17 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
     }
 }
 
-fn beat(ctx: &mut Ctx<'_>, worker_id: &str, boot: u64, sequence: u64, telemetry: Value) -> Result<Decision, Rejection> {
+/// The longest telemetry a beat keeps, in bytes.
+pub const MAX_TELEMETRY: usize = 4096;
+
+fn beat(
+    ctx: &mut Ctx<'_>,
+    worker_id: &str,
+    boot: u64,
+    sequence: u64,
+    telemetry: Value,
+    held: &[(String, String)],
+) -> Result<Decision, Rejection> {
     if ctx.view.worker(worker_id).is_none() {
         return Err(Rejection::NotFound);
     }
@@ -118,30 +150,40 @@ fn beat(ctx: &mut Ctx<'_>, worker_id: &str, boot: u64, sequence: u64, telemetry:
     let until = now_us.saturating_add(u64::try_from(ctx.config.lease_seconds.max(1)).unwrap_or(90) * 1_000_000);
     let mut d = Decision::empty();
     let mut renewed = Vec::new();
-    for step in ctx.view.running_steps() {
-        let doc = step.to_v1();
-        if doc.get("worker_id").and_then(Value::as_str) != Some(worker_id) {
+    for (job_id, token) in held.iter().take(64) {
+        let Some(step) = ctx.view.step(job_id) else { continue };
+        if step.worker_id.as_deref() != Some(worker_id)
+            || step.status() != Some(crate::entities::step::StepStatus::Running)
+            || !crate::lease::token_matches(ctx.view, &step, token)
+        {
             continue;
         }
-        let Some(id) = doc.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        // Only a live lease is renewed: an expired one is the expiry decider's, and a beat never revives it.
-        let Some(lease) = ctx.view.lease(id).filter(|l| l.lease_until_us > now_us) else {
+        // Only a live lease is renewed, or a disconnected one within its partition grace (the same attempt
+        // reconnecting); an expired one is the expiry decider's, and a beat never revives it.
+        let grace = u64::try_from(crate::lease::grace_us(&step)).unwrap_or(0);
+        let Some(lease) = ctx
+            .view
+            .lease(job_id)
+            .filter(|l| l.lease_until_us.saturating_add(grace) > now_us && l.attempt == step.attempt())
+        else {
             continue;
         };
         d.leases.push(LeaseOp::Renew {
-            step: id.to_string(),
+            step: job_id.clone(),
             attempt: lease.attempt,
             lease_until_us: until,
             last_beat_us: now_us,
         });
-        renewed.push(id.to_string());
+        renewed.push(job_id.clone());
+    }
+    let mut telemetry = telemetry.to_string();
+    if telemetry.len() > MAX_TELEMETRY {
+        telemetry = "null".into();
     }
     d.leases.push(LeaseOp::Seen {
         worker: worker_id.to_string(),
         at: ctx.now,
-        telemetry: telemetry.to_string(),
+        telemetry,
     });
     d.volatile.push(VolatileOp {
         kind: LINK,
@@ -162,7 +204,14 @@ fn apply_frame(
     frame: Frame,
 ) -> Result<Decision, Rejection> {
     let key = frame_key(worker_id, boot, sequence);
-    let digest = payload_sha256.as_bytes().to_vec();
+    // The receipt is keyed on the hash of what arrived, never on what the worker says it sent.
+    let computed = frame.sha256();
+    if !payload_sha256.is_empty() && payload_sha256 != computed {
+        return Err(Rejection::BadRequest(
+            "The frame does not match its payload hash".into(),
+        ));
+    }
+    let digest = computed.into_bytes();
     if let Some(receipt) = ctx.view.idem(FRAME_SCOPE, &key) {
         if receipt.digest != digest {
             return Err(Rejection::Conflict(
@@ -270,7 +319,7 @@ mod tests {
                 LeaseState {
                     step: id.into(),
                     attempt: 1,
-                    token_hash: vec![1],
+                    token_hash: crate::lease::token_sha256(&format!("tok-{id}")).to_vec(),
                     lease_until_us: u64::try_from(until).unwrap(),
                     last_beat_us: 0,
                 },
@@ -299,6 +348,13 @@ mod tests {
             boot,
             sequence,
             telemetry: json!({"free_slots": 1}),
+            // s2's lease is dead, s3 is another worker's, and an orphan the worker does not name is not renewed.
+            held: vec![
+                ("s1".into(), "tok-s1".into()),
+                ("s2".into(), "tok-s2".into()),
+                ("s3".into(), "tok-s3".into()),
+                ("s1-forged".into(), "tok-s1".into()),
+            ],
         }
     }
 
@@ -339,6 +395,18 @@ mod tests {
                 "boot {boot} sequence {seq}"
             );
         }
+        // A beat that names s1 with the wrong token renews nothing.
+        let wrong = Cmd::Beat {
+            worker_id: "w1".into(),
+            boot: 7,
+            sequence: 2,
+            telemetry: Value::Null,
+            held: vec![("s1".into(), "stolen".into())],
+        };
+        assert_eq!(
+            decide(&view, &flags, wrong).unwrap().reply,
+            crate::Reply::Link(Reply::Beat { renewed: vec![] })
+        );
         assert!(decide(&view, &flags, beat(7, 2)).is_ok());
         assert!(
             decide(&view, &flags, beat(8, 1)).is_ok(),
@@ -354,6 +422,10 @@ mod tests {
     fn a_frame_is_applied_once_and_another_payload_under_its_sequence_is_refused() {
         let flags = Flags::from_iter([Flag::LinkV2]);
         let mut view = world();
+        let body = Frame::parse(&json!({"kind": "event", "body": {"job_id": "s1", "lease_token": "t",
+            "kind": "progress", "data": {}}}))
+        .unwrap();
+        let good = body.sha256();
         let frame = |hash: &str| Cmd::Frame {
             worker_id: "w1".into(),
             boot: 7,
@@ -365,12 +437,16 @@ mod tests {
         };
         // Whatever the v1 route answers (here it refuses the unknown token), a receipt is only kept for an applied
         // frame; a decided frame keeps one.
-        match decide(&view, &flags, frame("h1")) {
+        assert_eq!(
+            decide(&view, &flags, frame("forged")).unwrap_err(),
+            Rejection::BadRequest("The frame does not match its payload hash".into())
+        );
+        match decide(&view, &flags, frame(&good)) {
             Ok(d) => {
                 let receipt = d.idem.clone().expect("a receipt");
                 assert_eq!(receipt.scope, FRAME_SCOPE);
                 view.idem.insert((receipt.scope, receipt.key), receipt.receipt);
-                let again = decide(&view, &flags, frame("h1")).expect("a duplicate");
+                let again = decide(&view, &flags, frame("")).expect("a duplicate");
                 assert!(matches!(
                     again.reply,
                     crate::Reply::Link(Reply::Frame {
@@ -392,13 +468,13 @@ mod tests {
         view.idem.insert(
             (FRAME_SCOPE.into(), frame_key("w1", 7, 3)),
             IdemReceipt {
-                digest: b"h1".to_vec(),
+                digest: b"another payload".to_vec(),
                 response: String::new(),
                 expires: None,
             },
         );
         assert_eq!(
-            decide(&view, &flags, frame("h2")).unwrap_err(),
+            decide(&view, &flags, frame(&good)).unwrap_err(),
             Rejection::Conflict("Another frame was already applied under this sequence".into())
         );
         assert!(Frame::parse(&json!({"kind": "steer", "body": {}})).is_none());

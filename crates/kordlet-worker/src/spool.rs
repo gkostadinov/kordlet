@@ -39,7 +39,9 @@ impl SpoolFrame {
     }
 }
 
-/// The hash a frame is identified by: SHA-256 of its kind and body as compact JSON.
+/// The hash a frame is identified by: SHA-256 of `{"kind": ..., "body": ...}` as compact JSON with its keys in order,
+/// hex. The controller computes the same from what arrives (`kordlet_domain::command::link::Frame::sha256`) and
+/// refuses a frame whose hash does not match.
 pub fn payload_sha256(kind: &str, body: &Value) -> String {
     kordlet_types::hash::sha256_hex(json!({"kind": kind, "body": body}).to_string().as_bytes())
 }

@@ -13,7 +13,7 @@
 //! ```json
 //! {"target": "acme/demo#main", "remote": "git@host:acme/demo.git", "branch": "main",
 //!  "trusted": [["python3", "-m", "unittest"]], "trusted_deadline_s": 1800,
-//!  "card_id": "card-1", "head": "<integrated head>", "delta_base": "<sha>", "delta_head": "<sha>",
+//!  "card_id": "card-1", "base": "<target head it is on>", "head": "<integrated head>", "delta_base": "<sha>", "delta_head": "<sha>",
 //!  "delta_ref": "refs/heads/kordlet/card-1", "action": {"action": "integrate", "onto": "<sha>"}}
 //! ```
 
@@ -81,6 +81,7 @@ pub fn execute(root: &std::path::Path, spec: &Value, cancel: &CancelToken) -> Re
     let runner: Arc<dyn Runner> = Arc::new(SystemRunner);
     let facts = LandingFacts {
         card_id: text(l, "card_id"),
+        base: text(l, "base"),
         head: text(l, "head"),
         delta_base: text(l, "delta_base"),
         delta_head: text(l, "delta_head"),
@@ -181,7 +182,7 @@ mod tests {
         let cancel = CancelToken::new();
         let job = |action: Value, at: &str| {
             json!({"landing": {"target": "local/demo#main", "remote": bare.to_string_lossy(), "branch": "main",
-                "trusted": [["git", "--version"]], "card_id": "card-1", "head": at, "delta_base": base,
+                "trusted": [["git", "--version"]], "card_id": "card-1", "base": base, "head": at, "delta_base": base,
                 "delta_head": head, "delta_ref": "refs/heads/card-1", "action": action}})
         };
         let seen = execute(&root, &job(json!({"action": "observe"}), &head), &cancel).unwrap();
