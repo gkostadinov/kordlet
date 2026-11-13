@@ -1,0 +1,6 @@
+# Rust tests added by work package P4-08, per crate. See docs/v2/README.md.
+package = "P4-08"
+
+[added]
+kordlet-sim = 4
+kordlet-cli = 1
