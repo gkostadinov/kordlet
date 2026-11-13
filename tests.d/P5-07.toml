@@ -1,0 +1,5 @@
+# Rust tests added by work package P5-07, per crate. See docs/v2/README.md.
+package = "P5-07"
+
+[added]
+kordlet-domain = 3

@@ -1,0 +1,41 @@
+# Role routing (ARCHITECTURE.md 5.5): which provider and model each role takes. Changed only through the gate.
+# The candidate order below the pin rules of 4.3: a provider or model the owner pinned on a card is never switched.
+
+version = "builtin-1"
+# Live exploration: at most this share of Auto cards, never on pinned cards, publication, deploy or tier 2+.
+exploration_pct = 5.0
+
+# Lead and brain sessions prefer Claude Code, with Codex as the fallback (the owner's stated preference).
+[[role]]
+role = "lead"
+providers = ["claude-code", "codex"]
+
+[[role]]
+role = "brain"
+providers = ["claude-code", "codex"]
+
+# A reviewer takes a different provider than the lead when one is available.
+[[role]]
+role = "reviewer"
+providers = ["codex", "claude-code"]
+
+# Subagent models inside one card: each role's definition is installed with this model.
+[[model]]
+role = "reader"
+model = "haiku"
+
+[[model]]
+role = "implementer"
+model = "sonnet"
+
+[[model]]
+role = "senior"
+model = "opus"
+
+[[model]]
+role = "architect"
+model = "fable"
+
+[[model]]
+role = "reviewer"
+model = "sonnet"
