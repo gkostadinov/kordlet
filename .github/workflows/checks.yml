@@ -1,5 +1,7 @@
 name: Source checks
-on: [push, pull_request]
+# Manual only: GitHub-hosted runners cost money on this private repository. The same checks run locally.
+on:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
