@@ -1,0 +1,5 @@
+# Rust tests added by work package P8-06, per crate. See docs/v2/README.md.
+package = "P8-06"
+
+[added]
+kordlet-targets = 3
