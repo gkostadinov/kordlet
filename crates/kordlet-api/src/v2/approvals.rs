@@ -13,7 +13,7 @@ use axum::extract::{Path, State};
 use axum::response::Response;
 use axum::routing::{get, post};
 use http::StatusCode;
-use kordlet_domain::approval::{AssertionProof, Channel, Principal, t3_challenge};
+use kordlet_domain::approval::{AssertionProof, Channel, Principal};
 use kordlet_domain::command::approval::{Cmd, Reply as ApprovalReply, suggests_grant};
 use kordlet_domain::entities::approval::{KIND, STATUS_INDEX};
 use kordlet_domain::{Actor, Command, Reply, Submission, View};
@@ -133,10 +133,14 @@ async fn passkey_begin(
     if s(&doc, "status") != "pending" {
         return Err(ApiError::Conflict("The approval is no longer pending".into()));
     }
-    let options = state
-        .auth
-        .begin_approval(&id, t3_challenge(&id, &s(&doc, "payload_sha256")))
-        .await?;
+    if doc
+        .get("expires_at_us")
+        .and_then(Value::as_i64)
+        .is_none_or(|t| t <= state.auth.now().0)
+    {
+        return Err(ApiError::Conflict("The approval has expired".into()));
+    }
+    let options = state.auth.begin_approval(&id, &s(&doc, "payload_sha256")).await?;
     Ok(json_reply(StatusCode::OK, &options))
 }
 
@@ -147,13 +151,14 @@ async fn passkey_complete(
     axum::Json(body): axum::Json<Value>,
 ) -> Result<Response, ApiError> {
     require_owner(&caller)?;
-    let (for_id, challenge, started_us) = state.auth.complete_approval(&body).await?;
-    if for_id != id {
+    let ceremony = state.auth.complete_approval(&body).await?;
+    if ceremony.approval_id != id {
         return Err(ApiError::BadRequest(
             "The ceremony was started for another approval".into(),
         ));
     }
-    let challenge: [u8; 32] = challenge
+    let challenge: [u8; 32] = ceremony
+        .challenge
         .try_into()
         .map_err(|_| ApiError::BadRequest("Passkey authentication failed".into()))?;
     let channel = body
@@ -161,14 +166,12 @@ async fn passkey_complete(
         .and_then(Value::as_str)
         .and_then(Channel::parse)
         .unwrap_or(Channel::Web);
-    submit_decision(
-        &state,
-        id,
-        true,
-        channel,
-        Some(AssertionProof { challenge, started_us }),
-    )
-    .await
+    let proof = AssertionProof {
+        challenge,
+        nonce: ceremony.nonce,
+        started_us: ceremony.started_us,
+    };
+    submit_decision(&state, id, true, channel, Some(proof)).await
 }
 
 /// Registration point: the projections this module contributes.

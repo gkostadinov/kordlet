@@ -63,6 +63,15 @@ pub struct ChallengeRow {
     pub name: String,
 }
 
+/// A completed approval ceremony.
+#[derive(Debug)]
+pub struct ApprovalCeremony {
+    pub approval_id: String,
+    pub nonce: String,
+    pub challenge: Vec<u8>,
+    pub started_us: i64,
+}
+
 /// What a completed ceremony hands the HTTP layer: the reply body and the session token for the cookie, which never
 /// goes into the body.
 #[derive(Debug)]
@@ -381,10 +390,13 @@ impl Auth {
         })
     }
 
-    /// Starts the passkey ceremony of a T3 approval (`ARCHITECTURE.md` 8.5): the challenge is the one derived from the
-    /// approval's id and payload hash, kept like a sign-in challenge (single use, 120 s) under the purpose `approval`.
-    pub async fn begin_approval(&self, approval_id: &str, challenge: [u8; 32]) -> Result<Value, AuthError> {
+    /// Starts the passkey ceremony of a T3 approval (`ARCHITECTURE.md` 8.5): a random nonce of this ceremony, and the
+    /// challenge derived from the approval's id, its payload hash and that nonce, kept like a sign-in challenge
+    /// (single use, 120 s) under the purpose `approval`. A captured assertion matches no other ceremony.
+    pub async fn begin_approval(&self, approval_id: &str, payload_sha256: &str) -> Result<Value, AuthError> {
         self.require_enabled()?;
+        let nonce = b64_encode(&random_bytes(16)?);
+        let challenge = kordlet_domain::approval::t3_challenge(approval_id, payload_sha256, &nonce);
         let credentials = self.credentials().await?;
         if credentials.is_empty() {
             return Err(AuthError::invalid("No passkey has been enrolled by an administrator"));
@@ -399,8 +411,8 @@ impl Auth {
 
     /// Completes the passkey ceremony of an approval: the challenge is taken (once), the assertion verified against an
     /// enrolled passkey and its counter moved on, and no session is opened. Answers the approval id the ceremony was
-    /// started for, the challenge it signed and when the ceremony started (microseconds).
-    pub async fn complete_approval(&self, body: &Value) -> Result<(String, Vec<u8>, i64), AuthError> {
+    /// started for, the ceremony's nonce, the challenge it signed and when the ceremony started (microseconds).
+    pub async fn complete_approval(&self, body: &Value) -> Result<ApprovalCeremony, AuthError> {
         self.require_enabled()?;
         let (row, credential) = self.take(body, "approval").await?;
         let failed = || AuthError::invalid("Passkey authentication failed");
@@ -440,7 +452,13 @@ impl Auth {
             Ok(Ok(()))
         })
         .await??;
-        Ok((row.name, challenge, row.expires_us - CHALLENGE_US))
+        let (approval_id, nonce) = row.name.split_once('\n').ok_or_else(failed)?;
+        Ok(ApprovalCeremony {
+            approval_id: approval_id.to_string(),
+            nonce: nonce.to_string(),
+            challenge,
+            started_us: row.expires_us - CHALLENGE_US,
+        })
     }
 
     /// Removes a passkey, revokes its sessions and records `auth.passkey_revoked` (`swarmhub/auth.py:257-262`).

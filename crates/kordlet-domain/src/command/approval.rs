@@ -1,27 +1,39 @@
 //! Command family `approval`: approvals and standing grants (`ARCHITECTURE.md` 8.5, P8-01). A frozen safety surface
 //! (F1).
 //!
-//! `Request` records an approval for a payload (T0 to T3; T4 is a human action, never an approval); a request for the
-//! same subject with another payload supersedes the pending one, and the same payload again answers the pending id.
-//! `Decide` is accepted only from the owner and, for an accepting T3 decision, only with a passkey assertion bound to
-//! the approval's id and payload (`crate::approval::check_decision`). `Consume` spends an accepted approval once, when
-//! a permit is issued for it. `Expire` closes a pending approval past its time. Grants: `CreateGrant` (owner only, at
-//! most T2, effect types whose declared class is at most T2), `UseGrant` (journals each use; refused when the grant
-//! does not cover the use) and `RevokeGrant`.
+//! `Request` records an approval for a payload (T0 to T3; T4 is a human action, never an approval). The payload names
+//! its `effect_type` and `targets`; the targets and the preview the owner sees are derived from it, and the requested
+//! tier may not be below the effect type's declared class. A request for the same subject with another payload or tier
+//! supersedes the pending one; the same payload and tier again answers the pending id. `Decide` is accepted only from
+//! the owner and, for an accepting T3 decision, only with a passkey assertion bound to the approval, its payload and
+//! one ceremony (`crate::approval::check_decision`); an accepted T3 approval stays usable for 15 minutes.
+//! `Authorize` is the only way to spend authority: it derives the hash, effect and targets from the payload, finds
+//! the accepted approval or the grant that covers every target, and records its use (the approval consumed, or the
+//! grant use journaled) in the same step, answering the source and a nonce derived from it. A permit is signed only
+//! after that step committed, so one approval yields one permit. `Expire` closes a pending approval past its time.
+//! Grants: `CreateGrant` (owner only, at most T2, effect types declared at most T2, no unenforced invariants, bounded
+//! rate and window) and `RevokeGrant`. The fold changes a status only from the state that permits it.
 
 use kordlet_types::events::approval::{ApprovalDecided, ApprovalEvent, ApprovalRequested, GrantCreated};
 use kordlet_types::{EntityDoc, Envelope, Event, Flags, IndexArg, IndexSpec, NewEvent, TsUs, new_id};
 use serde_json::{Map, Value, json};
 
-use crate::approval::{AssertionProof, Grant, Principal, check_decision, grant_covers, payload_sha256};
+use crate::approval::{
+    ApprovalState, AssertionProof, Authority, EffectRef, Grant, Principal, T3_VALID_S, authority, check_decision,
+    payload_sha256,
+};
 use crate::config::Config;
 use crate::engine::{Ctx, Decision, Rejection, Submission};
-use crate::entities::approval::{GRANT_KIND, KIND, STATUS_INDEX};
+use crate::entities::approval::{GRANT_INDEX, GRANT_KIND, KIND, STATUS_INDEX};
 use crate::tier::{EffectClasses, Tier};
 use crate::view::View;
 
 /// The longest an approval stays pending.
 pub const MAX_TTL_S: i64 = 7 * 86_400;
+/// The longest window a grant's rate counts over.
+pub const MAX_GRANT_WINDOW_S: i64 = 30 * 86_400;
+/// The highest rate a grant may allow per window (the fold keeps this many uses).
+pub const MAX_GRANT_RATE: u32 = 1_000;
 
 /// Commands of the `approval` family.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,10 +45,7 @@ pub enum Cmd {
         principal: Principal,
         assertion: Option<AssertionProof>,
     },
-    Consume {
-        id: String,
-        nonce: String,
-    },
+    Authorize(Box<AuthorizeArgs>),
     Expire {
         id: String,
     },
@@ -44,11 +53,20 @@ pub enum Cmd {
         grant: Box<GrantCreated>,
         principal: Principal,
     },
-    UseGrant(Box<GrantUse>),
     RevokeGrant {
         id: String,
         principal: Principal,
     },
+}
+
+/// What a permit is asked for: the payload itself, the tier classified for it, the attempt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthorizeArgs {
+    /// `{effect_type, targets: [...], params: {...}, ...}`: the hash is computed over all of it.
+    pub payload: Value,
+    /// The tier `crate::tier::classify` gave the effect on its target; never below the declared class.
+    pub tier: Tier,
+    pub attempt: i64,
 }
 
 /// What an approval request carries.
@@ -65,25 +83,69 @@ pub struct RequestArgs {
     pub ttl_s: i64,
 }
 
-/// One use of a grant.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GrantUse {
-    pub id: String,
-    pub effect_type: String,
-    pub target: String,
-    pub params: Value,
-    pub tier: Tier,
-    pub payload_sha256: String,
-}
-
 /// Replies of the `approval` family.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
-    Requested { id: String, superseded: Vec<String> },
-    Decided { id: String, status: String },
-    Consumed { id: String },
-    Expired { id: String },
-    Grant { id: String },
+    Requested {
+        id: String,
+        superseded: Vec<String>,
+    },
+    Decided {
+        id: String,
+        status: String,
+    },
+    /// Authority was found and its use recorded: `source` is `approval:<id>`, `grant:<id>` or `enrollment`.
+    Authorized {
+        source: String,
+        payload_sha256: String,
+        tier: Tier,
+        nonce: String,
+    },
+    Expired {
+        id: String,
+    },
+    Grant {
+        id: String,
+    },
+}
+
+/// The effect type, targets and parameters a payload names.
+pub fn payload_parts(payload: &Value) -> Result<(String, Vec<String>, Value), Rejection> {
+    let effect = payload
+        .get("effect_type")
+        .and_then(Value::as_str)
+        .filter(|e| !e.is_empty())
+        .ok_or_else(|| Rejection::BadRequest("the payload names its effect_type".into()))?
+        .to_string();
+    let targets: Vec<String> = payload
+        .get("targets")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    if targets.is_empty() {
+        return Err(Rejection::BadRequest("the payload names its targets".into()));
+    }
+    let params = payload.get("params").cloned().unwrap_or(Value::Object(Map::new()));
+    Ok((effect, targets, params))
+}
+
+/// The lowest tier an effect type may be requested or authorized at: its declared class, or T3 when undeclared (exec
+/// effects are classified per target and may be lower).
+pub fn tier_floor(effect_type: &str) -> Tier {
+    let classes = EffectClasses::builtin();
+    if classes.exec.iter().any(|e| e == effect_type) {
+        return Tier::T0;
+    }
+    classes.classes.get(effect_type).copied().unwrap_or(Tier::T3)
+}
+
+/// When an approval document stops being usable: its expiry, or 15 minutes after a T3 acceptance.
+pub fn usable_until(doc: &Value) -> i64 {
+    let expires = doc.get("expires_at_us").and_then(Value::as_i64).unwrap_or(0);
+    match doc.get("valid_until_us").and_then(Value::as_i64) {
+        Some(v) => expires.min(v),
+        None => expires,
+    }
 }
 
 fn event(kind: &kordlet_types::EntityKind, id: &str, e: ApprovalEvent, actor: &str) -> NewEvent {
@@ -194,7 +256,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
                 subject,
                 payload,
                 preview,
-                targets,
+                targets: _,
                 blast_radius,
                 requested_by,
                 ttl_s,
@@ -207,12 +269,22 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
                     "an approval needs a subject and a payload object".into(),
                 ));
             }
+            let (effect_type, targets, _) = payload_parts(&payload)?;
+            if tier < tier_floor(&effect_type) {
+                return Err(Rejection::BadRequest(format!(
+                    "{effect_type} is never below {}",
+                    tier_floor(&effect_type).as_str()
+                )));
+            }
             let hash = payload_sha256(&payload);
             let open: Vec<_> = pending(ctx.view)
                 .into_iter()
                 .filter(|d| s(&d.doc, "subject") == subject)
                 .collect();
-            if let Some(same) = open.iter().find(|d| s(&d.doc, "payload_sha256") == hash) {
+            if let Some(same) = open
+                .iter()
+                .find(|d| s(&d.doc, "payload_sha256") == hash && s(&d.doc, "tier") == tier.as_str())
+            {
                 return Ok(reply(
                     Vec::new(),
                     Reply::Requested {
@@ -237,6 +309,14 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
                 })
                 .collect();
             let superseded = open.iter().map(|d| d.id.clone()).collect();
+            // What the owner reads is derived from the payload; the requester's note is labelled as such.
+            let note: String = preview.chars().take(500).collect();
+            let derived = format!("{} {} on {}", tier.as_str(), effect_type, targets.join(", "));
+            let preview = if note.trim().is_empty() {
+                derived
+            } else {
+                format!("{derived}\nRequester's note: {note}")
+            };
             events.push(event(
                 &KIND,
                 &id,
@@ -247,7 +327,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
                     subject,
                     payload,
                     payload_sha256: hash,
-                    preview: preview.chars().take(2_000).collect(),
+                    preview,
                     targets,
                     blast_radius,
                     requested_by: requested_by.clone(),
@@ -314,38 +394,109 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
                 },
             ))
         }
-        Cmd::Consume { id, nonce } => {
-            let doc = ctx.view.entity(KIND, &id).ok_or(Rejection::NotFound)?;
-            if s(&doc, "status") != "accepted" {
-                return Err(Rejection::Conflict(
-                    "Only an accepted approval is consumed, once".into(),
-                ));
+        Cmd::Authorize(args) => {
+            let AuthorizeArgs { payload, tier, attempt } = *args;
+            let (effect_type, targets, params) = payload_parts(&payload)?;
+            if tier < tier_floor(&effect_type) {
+                return Err(Rejection::BadRequest(format!(
+                    "{effect_type} is never below {}",
+                    tier_floor(&effect_type).as_str()
+                )));
             }
-            if doc
-                .get("expires_at_us")
-                .and_then(Value::as_i64)
-                .is_some_and(|t| t <= now)
-            {
-                return Err(Rejection::Conflict("The approval has expired".into()));
+            let hash = payload_sha256(&payload);
+            let approvals: Vec<ApprovalState> = ctx
+                .view
+                .query(STATUS_INDEX, &[IndexArg::from("accepted")])
+                .into_iter()
+                .map(|d| ApprovalState {
+                    id: d.id.clone(),
+                    tier: Tier::parse(s(&d.doc, "tier")).unwrap_or(Tier::T0),
+                    payload_sha256: s(&d.doc, "payload_sha256").to_string(),
+                    status: s(&d.doc, "status").to_string(),
+                    expires_at_us: usable_until(&d.doc),
+                })
+                .collect();
+            let grants: Vec<Grant> = ctx
+                .view
+                .query(GRANT_INDEX, &[IndexArg::from("all")])
+                .iter()
+                .map(|d| grant_of(&d.doc))
+                .collect();
+            // Every target must be covered: a grant is checked per target, an approval covers its whole payload.
+            let mut found: Option<Authority> = None;
+            for target in &targets {
+                let effect = EffectRef {
+                    tier,
+                    payload_sha256: &hash,
+                    effect_type: &effect_type,
+                    target,
+                    params: &params,
+                };
+                let a = authority(effect, &approvals, &grants, now).map_err(|e| Rejection::Conflict(e.to_string()))?;
+                match (&found, &a) {
+                    (None, _) => found = Some(a),
+                    (Some(Authority::Grant(g1)), Authority::Grant(g2)) if g1 != g2 => {
+                        return Err(Rejection::Conflict("one grant must cover every target".into()));
+                    }
+                    _ => {}
+                }
             }
-            Ok(reply(
-                vec![event(
+            let auth = found.ok_or_else(|| Rejection::Conflict("nothing covers this effect".into()))?;
+            let source = match &auth {
+                Authority::Automatic => "enrollment".to_string(),
+                Authority::Approval(id) => format!("approval:{id}"),
+                Authority::Grant(id) => format!("grant:{id}"),
+            };
+            let nonce =
+                kordlet_types::hash::sha256_hex(format!("{source}\0{attempt}\0{hash}").as_bytes())[..32].to_string();
+            let events = match &auth {
+                Authority::Automatic => Vec::new(),
+                Authority::Approval(id) => vec![event(
                     &KIND,
-                    &id,
+                    id,
                     ApprovalEvent::Consumed {
                         id: id.clone(),
-                        nonce,
+                        nonce: nonce.clone(),
                         at_us: now,
                     },
                     "system",
                 )],
-                Reply::Consumed { id },
+                Authority::Grant(id) => targets
+                    .iter()
+                    .take(1)
+                    .map(|target| {
+                        event(
+                            &GRANT_KIND,
+                            id,
+                            ApprovalEvent::GrantUsed {
+                                id: id.clone(),
+                                effect_type: effect_type.clone(),
+                                target: target.clone(),
+                                payload_sha256: hash.clone(),
+                                at_us: now,
+                            },
+                            "system",
+                        )
+                    })
+                    .collect(),
+            };
+            Ok(reply(
+                events,
+                Reply::Authorized {
+                    source,
+                    payload_sha256: hash,
+                    tier,
+                    nonce,
+                },
             ))
         }
         Cmd::Expire { id } => {
             let doc = ctx.view.entity(KIND, &id).ok_or(Rejection::NotFound)?;
             if s(&doc, "status") != "pending" {
                 return Err(Rejection::Conflict("The approval is no longer pending".into()));
+            }
+            if doc.get("expires_at_us").and_then(Value::as_i64).is_none_or(|t| t > now) {
+                return Err(Rejection::Conflict("The approval has not expired yet".into()));
             }
             Ok(reply(
                 vec![event(&KIND, &id, ApprovalEvent::Expired { id: id.clone() }, "system")],
@@ -361,10 +512,17 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
                 return Err(Rejection::BadRequest("grants never cover T3 or above".into()));
             }
             let classes = EffectClasses::builtin();
+            if !grant.invariants.is_empty() {
+                return Err(Rejection::BadRequest(
+                    "grant invariants are not enforced yet; a grant cannot carry them".into(),
+                ));
+            }
             if grant.effect_types.is_empty()
                 || grant.targets.is_empty()
                 || grant.rate == 0
+                || grant.rate > MAX_GRANT_RATE
                 || grant.window_s <= 0
+                || grant.window_s > MAX_GRANT_WINDOW_S
                 || grant.expires_at_us <= now
             {
                 return Err(Rejection::BadRequest(
@@ -397,34 +555,6 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
                 Reply::Grant { id },
             ))
         }
-        Cmd::UseGrant(u) => {
-            let GrantUse {
-                id,
-                effect_type,
-                target,
-                params,
-                tier,
-                payload_sha256,
-            } = *u;
-            let doc = ctx.view.entity(GRANT_KIND, &id).ok_or(Rejection::NotFound)?;
-            grant_covers(&grant_of(&doc), tier, &effect_type, &target, &params, now)
-                .map_err(|e| Rejection::Conflict(e.to_string()))?;
-            Ok(reply(
-                vec![event(
-                    &GRANT_KIND,
-                    &id,
-                    ApprovalEvent::GrantUsed {
-                        id: id.clone(),
-                        effect_type,
-                        target,
-                        payload_sha256,
-                        at_us: now,
-                    },
-                    "system",
-                )],
-                Reply::Grant { id },
-            ))
-        }
         Cmd::RevokeGrant { id, principal } => {
             if !matches!(principal, Principal::Owner(_)) {
                 return Err(Rejection::Forbidden("only the owner revokes grants".into()));
@@ -453,45 +583,59 @@ pub(crate) fn apply(doc: &mut EntityDoc, event: &ApprovalEvent) {
     let set_status = |map: &mut Map<String, Value>, s: &str| {
         map.insert("status".into(), json!(s));
     };
+    let status = map
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     match event {
         ApprovalEvent::Requested(r) => {
-            if let Value::Object(fields) = serde_json::to_value(r.as_ref()).unwrap_or(Value::Null) {
-                map.extend(fields);
+            if status.is_empty() {
+                if let Value::Object(fields) = serde_json::to_value(r.as_ref()).unwrap_or(Value::Null) {
+                    map.extend(fields);
+                }
+                set_status(&mut map, "pending");
             }
-            set_status(&mut map, "pending");
         }
-        ApprovalEvent::Decided(d) => {
+        ApprovalEvent::Decided(d) if status == "pending" => {
             set_status(&mut map, if d.accepted { "accepted" } else { "declined" });
+            if d.accepted && map.get("tier").and_then(Value::as_str) == Some("T3") {
+                map.insert("valid_until_us".into(), json!(d.at_us + T3_VALID_S * 1_000_000));
+            }
             map.insert("decision".into(), serde_json::to_value(d).unwrap_or(Value::Null));
         }
-        ApprovalEvent::Superseded { by_id, .. } => {
+        ApprovalEvent::Superseded { by_id, .. } if status == "pending" => {
             set_status(&mut map, "superseded");
             map.insert("superseded_by".into(), json!(by_id));
         }
-        ApprovalEvent::Expired { .. } => set_status(&mut map, "expired"),
-        ApprovalEvent::Consumed { nonce, at_us, .. } => {
+        ApprovalEvent::Expired { .. } if status == "pending" => set_status(&mut map, "expired"),
+        ApprovalEvent::Consumed { nonce, at_us, .. } if status == "accepted" => {
             set_status(&mut map, "consumed");
             map.insert("consumed".into(), json!({"nonce": nonce, "at_us": at_us}));
         }
         ApprovalEvent::GrantCreated(g) => {
-            if let Value::Object(fields) = serde_json::to_value(g.as_ref()).unwrap_or(Value::Null) {
-                map.extend(fields);
+            if map.get("id").is_none() {
+                if let Value::Object(fields) = serde_json::to_value(g.as_ref()).unwrap_or(Value::Null) {
+                    map.extend(fields);
+                }
+                map.insert("revoked".into(), json!(false));
+                map.insert("uses".into(), json!([]));
             }
-            map.insert("revoked".into(), json!(false));
-            map.insert("uses".into(), json!([]));
         }
         ApprovalEvent::GrantUsed { at_us, .. } => {
             let uses = map.entry("uses").or_insert_with(|| json!([]));
             if let Some(a) = uses.as_array_mut() {
                 a.push(json!(at_us));
-                if a.len() > 1_000 {
-                    a.drain(..a.len() - 1_000);
+                if a.len() > MAX_GRANT_RATE as usize {
+                    a.drain(..a.len() - MAX_GRANT_RATE as usize);
                 }
             }
         }
         ApprovalEvent::GrantRevoked { .. } => {
             map.insert("revoked".into(), json!(true));
         }
+        // A transition from a state that does not permit it changes nothing.
+        _ => {}
     }
     doc.status = map.get("status").and_then(Value::as_str).map(str::to_string);
     doc.doc = Value::Object(map);
@@ -582,8 +726,8 @@ mod tests {
             tier,
             subject: subject.into(),
             payload,
-            preview: "p".into(),
-            targets: vec!["host:lab".into()],
+            preview: "please".into(),
+            targets: vec![],
             blast_radius: "host".into(),
             requested_by: "agent".into(),
             ttl_s: 3600,
@@ -597,39 +741,38 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_changed_payload_supersedes_and_only_the_owner_decides_once() {
-        let mut w = World {
+    fn authorize(payload: Value, tier: Tier, attempt: i64) -> Cmd {
+        Cmd::Authorize(Box::new(AuthorizeArgs { payload, tier, attempt }))
+    }
+
+    fn deploy(head: &str) -> Value {
+        json!({"effect_type": "deploy.run", "targets": ["env:staging"], "params": {"head": head}})
+    }
+
+    fn world() -> World {
+        World {
             view: MemView::new(),
             now: 1_000_000,
             entropy: Counter(0),
-        };
-        let a = id_of(
-            w.run(request(
-                "run:r1",
-                json!({"effect_type": "deploy.run", "head": "a"}),
-                Tier::T2,
-            ))
-            .unwrap(),
-        );
-        let again = id_of(
-            w.run(request(
-                "run:r1",
-                json!({"effect_type": "deploy.run", "head": "a"}),
-                Tier::T2,
-            ))
-            .unwrap(),
-        );
-        assert_eq!(a, again, "the same payload answers the pending approval");
-        let b = id_of(
-            w.run(request(
-                "run:r1",
-                json!({"effect_type": "deploy.run", "head": "b"}),
-                Tier::T2,
-            ))
-            .unwrap(),
-        );
+        }
+    }
+
+    #[test]
+    fn a_changed_payload_supersedes_and_only_the_owner_decides() {
+        let mut w = world();
+        let a = id_of(w.run(request("run:r1", deploy("a"), Tier::T2)).unwrap());
+        let again = id_of(w.run(request("run:r1", deploy("a"), Tier::T2)).unwrap());
+        assert_eq!(a, again, "the same payload and tier answer the pending approval");
+        let b = id_of(w.run(request("run:r1", deploy("b"), Tier::T2)).unwrap());
         assert_eq!(w.view.entity(KIND, &a).unwrap()["status"], "superseded");
+        let doc = w.view.entity(KIND, &b).unwrap();
+        assert!(
+            doc["preview"]
+                .as_str()
+                .unwrap()
+                .starts_with("T2 deploy.run on env:staging")
+        );
+        assert_eq!(doc["targets"], json!(["env:staging"]), "targets come from the payload");
         for who in [Principal::Agent, Principal::Brain, Principal::Participant] {
             let r = w.run(Cmd::Decide {
                 id: b.clone(),
@@ -639,63 +782,100 @@ mod tests {
             });
             assert!(matches!(r, Err(Rejection::Forbidden(_))), "{who:?}");
         }
+        assert!(matches!(
+            w.run(request(
+                "run:r2",
+                json!({"effect_type": "payment.make", "targets": ["bank"]}),
+                Tier::T4
+            )),
+            Err(Rejection::BadRequest(_))
+        ));
+        assert!(
+            matches!(
+                w.run(request(
+                    "host:lab",
+                    json!({"effect_type": "host.reboot", "targets": ["host:lab"]}),
+                    Tier::T2
+                )),
+                Err(Rejection::BadRequest(_))
+            ),
+            "a host reboot is never below T3"
+        );
+        assert!(
+            matches!(
+                w.run(request("run:r3", json!({"effect_type": "deploy.run"}), Tier::T2)),
+                Err(Rejection::BadRequest(_))
+            ),
+            "the payload names its targets"
+        );
+    }
+
+    #[test]
+    fn one_accepted_approval_authorizes_exactly_one_permit_for_its_own_payload() {
+        let mut w = world();
+        let id = id_of(w.run(request("run:r1", deploy("a"), Tier::T2)).unwrap());
+        assert!(
+            matches!(w.run(authorize(deploy("a"), Tier::T2, 1)), Err(Rejection::Conflict(_))),
+            "pending"
+        );
         w.run(Cmd::Decide {
-            id: b.clone(),
+            id: id.clone(),
             accepted: true,
             principal: Principal::Owner(Channel::Cli),
             assertion: None,
         })
         .unwrap();
-        w.run(Cmd::Consume {
-            id: b.clone(),
-            nonce: "n1".into(),
-        })
-        .unwrap();
         assert!(
-            w.run(Cmd::Consume {
-                id: b.clone(),
-                nonce: "n2".into()
-            })
-            .is_err(),
-            "consumed once"
+            matches!(w.run(authorize(deploy("b"), Tier::T2, 1)), Err(Rejection::Conflict(_))),
+            "another payload is not covered"
+        );
+        match w.run(authorize(deploy("a"), Tier::T2, 1)).unwrap() {
+            crate::Reply::Approval(Reply::Authorized { source, nonce, .. }) => {
+                assert_eq!(source, format!("approval:{id}"));
+                assert_eq!(nonce.len(), 32);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(w.view.entity(KIND, &id).unwrap()["status"], "consumed");
+        assert!(
+            matches!(w.run(authorize(deploy("a"), Tier::T2, 2)), Err(Rejection::Conflict(_))),
+            "the approval is spent"
         );
         assert!(
-            w.run(request("run:r2", json!({"effect_type": "payment.make"}), Tier::T4))
-                .is_err()
+            matches!(
+                w.run(authorize(deploy("a"), Tier::T0, 3)),
+                Err(Rejection::BadRequest(_))
+            ),
+            "no tier below the declared class"
         );
     }
 
     #[test]
-    fn a_t3_acceptance_needs_its_own_assertion_and_expiry_is_honoured() {
-        let mut w = World {
-            view: MemView::new(),
-            now: 1_000_000,
-            entropy: Counter(0),
-        };
-        let x = id_of(
-            w.run(request("host:lab", json!({"effect_type": "host.reboot"}), Tier::T3))
-                .unwrap(),
-        );
-        let y = id_of(
-            w.run(request("host:other", json!({"effect_type": "host.reboot"}), Tier::T3))
-                .unwrap(),
-        );
+    fn a_t3_acceptance_needs_its_own_ceremony_and_lasts_fifteen_minutes() {
+        let mut w = world();
+        let reboot = |h: &str| json!({"effect_type": "host.reboot", "targets": [h]});
+        let x = id_of(w.run(request("host:lab", reboot("host:lab"), Tier::T3)).unwrap());
+        let y = id_of(w.run(request("host:other", reboot("host:other"), Tier::T3)).unwrap());
         let hash_y = w.view.entity(KIND, &y).unwrap()["payload_sha256"]
             .as_str()
             .unwrap()
             .to_string();
+        let nonce = "c".repeat(16);
         let for_y = AssertionProof {
-            challenge: t3_challenge(&y, &hash_y),
+            challenge: t3_challenge(&y, &hash_y, &nonce),
+            nonce,
             started_us: w.now,
         };
         assert!(
-            w.run(Cmd::Decide {
-                id: x.clone(),
-                accepted: true,
-                principal: Principal::Owner(Channel::Web),
-                assertion: Some(for_y.clone()),
-            })
-            .is_err(),
+            matches!(
+                w.run(Cmd::Decide {
+                    id: x.clone(),
+                    accepted: true,
+                    principal: Principal::Owner(Channel::Web),
+                    assertion: Some(for_y.clone()),
+                }),
+                Err(Rejection::BadRequest(_))
+            ),
             "an assertion for one approval cannot decide another"
         );
         w.run(Cmd::Decide {
@@ -705,27 +885,27 @@ mod tests {
             assertion: Some(for_y),
         })
         .unwrap();
-        w.now += 3_601_000_000;
+        assert!(
+            matches!(w.run(Cmd::Expire { id: x.clone() }), Err(Rejection::Conflict(_))),
+            "not expired yet"
+        );
+        w.now += 16 * 60 * 1_000_000;
+        assert!(
+            matches!(
+                w.run(authorize(reboot("host:other"), Tier::T3, 1)),
+                Err(Rejection::Conflict(_))
+            ),
+            "an accepted T3 approval is usable for 15 minutes"
+        );
+        w.now += 3_600_000_000;
         assert_eq!(due_expiries(&w.view, TsUs(w.now)), std::slice::from_ref(&x));
         w.run(Cmd::Expire { id: x.clone() }).unwrap();
         assert_eq!(w.view.entity(KIND, &x).unwrap()["status"], "expired");
-        assert!(
-            w.run(Cmd::Consume {
-                id: y,
-                nonce: "n".into()
-            })
-            .is_err(),
-            "an expired acceptance is not consumed"
-        );
     }
 
     #[test]
-    fn grants_are_owner_only_at_most_t2_and_journal_each_use() {
-        let mut w = World {
-            view: MemView::new(),
-            now: 1_000_000,
-            entropy: Counter(0),
-        };
+    fn grants_are_owner_only_at_most_t2_bounded_and_journal_each_use() {
+        let mut w = world();
         let g = |ceiling: &str, effects: &[&str]| GrantCreated {
             id: String::new(),
             tier_ceiling: ceiling.into(),
@@ -742,34 +922,47 @@ mod tests {
             grant: Box::new(grant),
             principal,
         };
-        assert!(w.run(create(g("T2", &["vm.start"]), Principal::Brain)).is_err());
+        let owner = Principal::Owner(Channel::Web);
+        assert!(matches!(
+            w.run(create(g("T2", &["vm.start"]), Principal::Brain)),
+            Err(Rejection::Forbidden(_))
+        ));
+        assert!(matches!(
+            w.run(create(g("T3", &["vm.start"]), owner)),
+            Err(Rejection::BadRequest(_))
+        ));
+        assert!(matches!(
+            w.run(create(g("T2", &["host.reboot"]), owner)),
+            Err(Rejection::BadRequest(_))
+        ));
+        let mut with_invariant = g("T2", &["vm.start"]);
+        with_invariant.invariants = vec!["snapshot clean".into()];
         assert!(
-            w.run(create(g("T3", &["vm.start"]), Principal::Owner(Channel::Web)))
-                .is_err()
+            matches!(w.run(create(with_invariant, owner)), Err(Rejection::BadRequest(_))),
+            "not enforced yet"
         );
+        let mut huge = g("T2", &["vm.start"]);
+        huge.window_s = i64::MAX;
         assert!(
-            w.run(create(g("T2", &["host.reboot"]), Principal::Owner(Channel::Web)))
-                .is_err()
+            matches!(w.run(create(huge, owner)), Err(Rejection::BadRequest(_))),
+            "bounded window"
         );
-        let id = match w
-            .run(create(g("T2", &["vm.start"]), Principal::Owner(Channel::Web)))
-            .unwrap()
-        {
+        let id = match w.run(create(g("T2", &["vm.start"]), owner)).unwrap() {
             crate::Reply::Approval(Reply::Grant { id }) => id,
             other => panic!("{other:?}"),
         };
-        let use_it = |id: &str| {
-            Cmd::UseGrant(Box::new(GrantUse {
-                id: id.into(),
-                effect_type: "vm.start".into(),
-                target: "vm:lab/1".into(),
-                params: json!({}),
-                tier: Tier::T2,
-                payload_sha256: "a".repeat(64),
-            }))
-        };
-        w.run(use_it(&id)).unwrap();
-        assert!(w.run(use_it(&id)).is_err(), "the rate is one per hour");
+        let start = json!({"effect_type": "vm.start", "targets": ["vm:lab/1"], "params": {}});
+        match w.run(authorize(start.clone(), Tier::T2, 1)).unwrap() {
+            crate::Reply::Approval(Reply::Authorized { source, .. }) => assert_eq!(source, format!("grant:{id}")),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            matches!(
+                w.run(authorize(start.clone(), Tier::T2, 2)),
+                Err(Rejection::Conflict(_))
+            ),
+            "rate 1/h"
+        );
         assert_eq!(
             w.view.entity(GRANT_KIND, &id).unwrap()["uses"]
                 .as_array()
@@ -777,12 +970,46 @@ mod tests {
                 .len(),
             1
         );
+        let two = json!({"effect_type": "vm.start", "targets": ["vm:lab/1", "vm:lab/2"], "params": {}});
+        w.now += 3_700_000_000;
+        assert!(
+            matches!(w.run(authorize(two, Tier::T2, 3)), Err(Rejection::Conflict(_))),
+            "every target covered"
+        );
         w.run(Cmd::RevokeGrant {
             id: id.clone(),
-            principal: Principal::Owner(Channel::Web),
+            principal: owner,
         })
         .unwrap();
-        w.now += 3_700_000_000;
-        assert!(w.run(use_it(&id)).is_err(), "a revoked grant covers nothing");
+        assert!(
+            matches!(w.run(authorize(start, Tier::T2, 4)), Err(Rejection::Conflict(_))),
+            "revoked"
+        );
+    }
+
+    #[test]
+    fn the_fold_ignores_a_transition_its_state_does_not_permit() {
+        let mut doc = EntityDoc {
+            kind: KIND,
+            id: "ap".into(),
+            rev: 0,
+            status: None,
+            doc: json!({"status": "consumed"}),
+        };
+        apply(
+            &mut doc,
+            &ApprovalEvent::Decided(ApprovalDecided {
+                id: "ap".into(),
+                accepted: true,
+                channel: "web".into(),
+                by: "owner".into(),
+                assertion: false,
+                at_us: 1,
+            }),
+        );
+        assert_eq!(
+            doc.doc["status"], "consumed",
+            "a consumed approval never turns accepted again"
+        );
     }
 }

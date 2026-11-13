@@ -2,8 +2,10 @@
 //!
 //! [`classify`] decides an effect's tier from declared data only: the effect type's class in
 //! `policy/effect_classes.toml`, and for exec effects (`ssh.exec`, `host.exec`) the target profile's argv prefixes.
-//! A read-only prefix is T0; a declared mutating prefix gets the profile's mutating tier; anything else, and any
-//! effect type nobody declared, gets the target's highest tier. Nothing a model writes changes a tier.
+//! A read-only prefix is T0, but only when every argument after it is a plain word (letters, digits, `.`, `_`, `-`;
+//! no path, no flag); a declared mutating prefix gets the profile's mutating tier; where both match, the higher wins.
+//! Every argument must use a safe character set; anything else, and any effect type nobody declared, gets the
+//! target's highest tier. Nothing a model writes changes a tier.
 
 use std::collections::BTreeMap;
 
@@ -103,21 +105,33 @@ fn has_prefix(argv: &[String], prefixes: &[Vec<String>]) -> bool {
 /// The tier of `effect` on a target with `profile`.
 pub fn classify(effect: &Effect, profile: &TargetProfile, classes: &EffectClasses) -> Tier {
     if classes.exec.contains(&effect.effect_type) {
-        // A shell metacharacter in any argument means the argv may not be what it looks like.
-        let suspicious = effect
-            .argv
-            .iter()
-            .any(|a| a.contains([';', '|', '&', '`', '$', '>', '<', '\n']));
-        if effect.argv.is_empty() || suspicious {
+        // Only a safe character set: a quote, a shell metacharacter, a space or a control character means the argv may
+        // not be what it looks like once it reaches the remote shell.
+        let safe = |a: &String| {
+            !a.is_empty()
+                && a.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | ':' | '=' | ',' | '@' | '+' | '-')
+                })
+        };
+        if effect.argv.is_empty() || !effect.argv.iter().all(safe) {
             return profile.highest;
         }
-        if has_prefix(&effect.argv, &profile.read_only) {
-            return Tier::T0;
-        }
-        if has_prefix(&effect.argv, &profile.mutating) {
-            return profile.mutating_tier.max(Tier::T1);
-        }
-        return profile.highest;
+        let read_only = profile.read_only.iter().any(|p| {
+            !p.is_empty()
+                && effect.argv.len() >= p.len()
+                && effect.argv[..p.len()] == p[..]
+                && effect.argv[p.len()..].iter().all(|a| {
+                    a.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                        && !a.starts_with('-')
+                })
+        });
+        let mutating = has_prefix(&effect.argv, &profile.mutating);
+        return match (read_only, mutating) {
+            (_, true) => profile.mutating_tier.max(Tier::T1),
+            (true, false) => Tier::T0,
+            (false, false) => profile.highest,
+        };
     }
     match classes.classes.get(&effect.effect_type) {
         // A declared class never lowers below what it says; T4 stays T4 whatever the target.

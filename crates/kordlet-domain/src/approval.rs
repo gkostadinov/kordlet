@@ -4,8 +4,10 @@
 //!   artifact hashes, preconditions and the run ([`payload_sha256`]). A request for the same subject with another
 //!   payload supersedes the open one.
 //! - Only the owner decides, on web, mobile or CLI ([`may_decide`]); an agent, brain or participant token can request
-//!   and never decide. A T3 approval also needs a passkey assertion whose challenge is derived from the approval id
-//!   and the payload hash ([`t3_challenge`]), valid for [`T3_ASSERTION_S`] once the ceremony starts, used once.
+//!   and never decide. A T3 approval also needs a passkey assertion whose challenge is derived from the approval id,
+//!   the payload hash and a random nonce of that one ceremony ([`t3_challenge`]), valid for [`T3_ASSERTION_S`] once
+//!   the ceremony starts, used once: an assertion captured from one ceremony matches no other. An accepted T3
+//!   approval is good for [`T3_VALID_S`] after the decision, not for the rest of its request window.
 //! - A standing grant covers at most T2: given effect types on given targets, parameters pinned to exact values, a
 //!   rate per window and an expiry ([`grant_covers`]). There are none by default.
 //! - [`authority`] answers whether an effect may go ahead and under what: an accepted, unexpired, unconsumed approval
@@ -17,16 +19,18 @@ use crate::tier::Tier;
 
 /// How long a T3 assertion is valid once the ceremony starts.
 pub const T3_ASSERTION_S: i64 = 60;
+/// How long an accepted T3 approval may still be used after the decision.
+pub const T3_VALID_S: i64 = 15 * 60;
 
 /// The payload hash: sha256 of the canonical JSON.
 pub fn payload_sha256(payload: &Value) -> String {
     kordlet_types::hash::sha256_hex(&kordlet_types::canonical_json(payload))
 }
 
-/// The WebAuthn challenge of a T3 approval: derived from its id and payload hash, so an assertion for one approval
-/// cannot be spent on another.
-pub fn t3_challenge(approval_id: &str, payload_sha256: &str) -> [u8; 32] {
-    kordlet_types::sha256(format!("kordlet/approval-challenge/v1\0{approval_id}\0{payload_sha256}").as_bytes())
+/// The WebAuthn challenge of one T3 ceremony: derived from the approval's id, its payload hash and the ceremony's
+/// random nonce, so an assertion for one approval, payload or ceremony cannot be spent on another.
+pub fn t3_challenge(approval_id: &str, payload_sha256: &str, nonce: &str) -> [u8; 32] {
+    kordlet_types::sha256(format!("kordlet/approval-challenge/v2\0{approval_id}\0{payload_sha256}\0{nonce}").as_bytes())
 }
 
 /// Who asks to decide.
@@ -72,6 +76,8 @@ pub fn may_decide(principal: Principal) -> bool {
 pub struct AssertionProof {
     /// The challenge the assertion signed.
     pub challenge: [u8; 32],
+    /// The ceremony's nonce, from which the challenge is recomputed.
+    pub nonce: String,
     /// When the ceremony started (the challenge was issued), microseconds.
     pub started_us: i64,
 }
@@ -109,7 +115,7 @@ pub fn check_decision(
     }
     if accepted && tier >= Tier::T3 {
         let a = assertion.ok_or(DecideRefusal::NoAssertion)?;
-        if a.challenge != t3_challenge(id, payload_sha256) {
+        if a.nonce.len() < 16 || a.challenge != t3_challenge(id, payload_sha256, &a.nonce) {
             return Err(DecideRefusal::WrongChallenge);
         }
         if now_us - a.started_us > T3_ASSERTION_S * 1_000_000 || a.started_us > now_us {
@@ -178,7 +184,7 @@ pub fn grant_covers(
             return Err(GrantRefusal::Constraint(k.clone()));
         }
     }
-    let since = now_us - grant.window_s.max(1) * 1_000_000;
+    let since = now_us.saturating_sub(grant.window_s.max(1).saturating_mul(1_000_000));
     if grant.uses.iter().filter(|t| **t > since).count() >= grant.rate as usize {
         return Err(GrantRefusal::Rate);
     }
@@ -325,8 +331,10 @@ mod tests {
     #[test]
     fn only_the_owner_decides_and_a_t3_assertion_is_bound_to_its_own_payload() {
         let h = "a".repeat(64);
+        let nonce = "n".repeat(16);
         let proof = AssertionProof {
-            challenge: t3_challenge("ap-1", &h),
+            challenge: t3_challenge("ap-1", &h, &nonce),
+            nonce: nonce.clone(),
             started_us: 0,
         };
         let owner = Principal::Owner(Channel::Web);
