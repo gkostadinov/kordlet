@@ -86,5 +86,12 @@ mod tests {
         assert!(check_binary(&read_back.manifest, b"bin").is_ok());
         std::fs::write(&path, b"{}").unwrap();
         assert!(read(&path).is_err());
+
+        // What `cargo xtask dist` writes is unsigned: as a signed manifest with no signature it is refused.
+        let unsigned = SignedManifest {
+            manifest: read_back.manifest.clone(),
+            signature: String::new(),
+        };
+        assert!(accept(&unsigned, &installed).is_err());
     }
 }

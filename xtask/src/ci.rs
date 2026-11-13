@@ -115,6 +115,7 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let full_run = selection.len() == STEPS.len();
     let root = match repo_root() {
         Ok(root) => root,
         Err(error) => {
@@ -136,7 +137,32 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     summary(&timings);
     println!("ci: green");
+    if full_run && let Err(e) = stamp(&root) {
+        eprintln!("ci: green, but the pass could not be recorded: {e}");
+    }
     ExitCode::SUCCESS
+}
+
+/// The directory of pass stamps: one empty file per commit whose full run was green on a clean checkout.
+fn stamps(cargo_target: &Path) -> PathBuf {
+    cargo_target.join("ci-passed")
+}
+
+/// Records that the full run passed on HEAD, when the checkout is clean (so the run tested exactly that commit).
+fn stamp(root: &Path) -> Result<(), String> {
+    let clean = run_capture(Command::new("git").args(["status", "--porcelain"]).current_dir(root))?;
+    if !clean.trim().is_empty() {
+        return Ok(());
+    }
+    let commit = run_capture(Command::new("git").args(["rev-parse", "HEAD"]).current_dir(root))?;
+    let dir = stamps(&crate::dist::cargo_target_dir(root));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(commit.trim()), b"").map_err(|e| e.to_string())
+}
+
+/// Whether a full `cargo xtask ci` run passed on `commit` on a clean checkout of this machine.
+pub fn passed(cargo_target: &Path, commit: &str) -> bool {
+    !commit.is_empty() && commit.bytes().all(|b| b.is_ascii_hexdigit()) && stamps(cargo_target).join(commit).is_file()
 }
 
 fn summary(timings: &[(&str, f32)]) {

@@ -2,8 +2,19 @@
 //!
 //! ```text
 //! cargo xtask dist [--targets all|<triple>[,<triple>...]] [--spike] [--fallback] [--dry-run] [--out <dir>]
+//!                   [--channel staging|fleet --version <v> --sequence <n> [--min-launcher <v>] [--builder <id>]]
 //! cargo xtask dist --check-static <file>...
 //! ```
+//!
+//! **Release builds (P3-04).** Every build is reproducible: `SOURCE_DATE_EPOCH` is the commit's time, paths of the
+//! checkout and the toolchain are remapped, incremental compilation is off. A release binary must not contain the
+//! marker of the `test-clock` feature. macOS artifacts are code-signed with the stable identity named by the private
+//! environment variable `KORDLET_CODESIGN_IDENTITY` when it is set. With `--channel`, `--version` and `--sequence`,
+//! `dist` also writes the unsigned `release.json` (the manifest the controller's custody signs) and
+//! `attestation.json` (commit, branch, toolchain, the builder's id, whether `cargo xtask ci` passed on that clean
+//! commit, and every hash). `dist` signs nothing and reads no key: the build machine runs agent sessions, so signing
+//! happens only in custody (`kordlet_controller::release`). The independent rebuild is the same command on another
+//! machine with another `--builder`; its `attestation.json` is the second set of hashes the controller compares.
 //!
 //! A triple in `--targets` is either a primary triple of the target file or a target's fallback triple, which selects
 //! that fallback build; `--fallback` switches every selected target that has a fallback. Before building, `dist`
@@ -39,7 +50,19 @@ usage: cargo xtask dist [--targets all|<triple>[,<triple>...]] [--spike] [--fall
   --dry-run       print the artifacts and the build commands, build nothing
   --out <dir>     where the artifacts and SHA256SUMS go (default: <target dir>/dist[/spike])
   --check-static  check that existing files are statically linked ELF files; exit 1 when one is not
+  --channel       staging or fleet: also write the unsigned release.json and attestation.json
+  --version       the release version (with --channel)
+  --sequence      the release sequence, which only rises (with --channel)
+  --min-launcher  the oldest launcher that may run the release (default: the version)
+  --builder       this builder's id in the attestation (default: the host name)
 ";
+
+/// The marker only a build with the `test-clock` feature contains (`kordlet-cli/src/controller.rs`).
+pub const TEST_CLOCK_MARKER: &[u8] = b"kordlet_test_clock";
+/// The private variable that names the macOS code-signing identity.
+pub const CODESIGN_ENV: &str = "KORDLET_CODESIGN_IDENTITY";
+/// The worker protocols a release speaks.
+pub const PROTOCOLS: [u32; 1] = [1];
 
 /// Where the target list lives, relative to the repository root.
 pub const TARGETS_FILE: &str = "packaging/build/targets.toml";
@@ -173,6 +196,12 @@ pub struct Options {
     pub check_static: Vec<PathBuf>,
     /// `--help`: print the usage and do nothing else.
     pub help: bool,
+    /// `staging` or `fleet`: write `release.json` and `attestation.json`.
+    pub channel: Option<String>,
+    pub version: Option<String>,
+    pub sequence: Option<u64>,
+    pub min_launcher: Option<String>,
+    pub builder: Option<String>,
 }
 
 /// Parses the arguments after `dist`.
@@ -213,6 +242,22 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--dry-run" => options.dry_run = true,
             "--out" => options.out = Some(PathBuf::from(iter.next().ok_or("--out needs a directory")?)),
             "--check-static" => checking = true,
+            "--channel" => {
+                let channel = iter.next().ok_or("--channel needs staging or fleet")?;
+                if channel != "staging" && channel != "fleet" {
+                    return Err("--channel needs staging or fleet".to_string());
+                }
+                options.channel = Some(channel.clone());
+            }
+            "--version" => options.version = Some(iter.next().ok_or("--version needs a version")?.clone()),
+            "--sequence" => {
+                let n = iter.next().ok_or("--sequence needs a number")?;
+                options.sequence = Some(n.parse().map_err(|_| format!("--sequence `{n}` is not a number"))?);
+            }
+            "--min-launcher" => {
+                options.min_launcher = Some(iter.next().ok_or("--min-launcher needs a version")?.clone())
+            }
+            "--builder" => options.builder = Some(iter.next().ok_or("--builder needs an id")?.clone()),
             "--help" | "-h" => options.help = true,
             other if checking && !other.starts_with("--") => options.check_static.push(PathBuf::from(other)),
             other => return Err(format!("unknown argument `{other}`")),
@@ -220,6 +265,11 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     }
     if checking && options.check_static.is_empty() {
         return Err("--check-static needs at least one file".to_string());
+    }
+    if options.channel.is_some()
+        && (options.spike || (!options.dry_run && (options.version.is_none() || options.sequence.is_none())))
+    {
+        return Err("--channel needs --version and --sequence, and no --spike".to_string());
     }
     Ok(options)
 }
@@ -369,9 +419,14 @@ fn run_inner(args: &[String]) -> Result<(), String> {
             println!("    $ cargo {}", p.args.join(" "));
         }
         println!(
-            "dist: {} artifacts would be written to {} with SHA256SUMS",
+            "dist: {} artifacts would be written to {} with SHA256SUMS{}",
             plans.len(),
-            out.display()
+            out.display(),
+            if options.channel.is_some() {
+                ", the unsigned release.json and attestation.json"
+            } else {
+                ""
+            }
         );
         for line in &missing {
             println!("dist: missing before a real build: {line}");
@@ -382,11 +437,37 @@ fn run_inner(args: &[String]) -> Result<(), String> {
         return Err(format!("missing before building anything:\n  {}", missing.join("\n  ")));
     }
     prepare_out_dir(&out)?;
+    let commit = run_capture(Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&root))?
+        .trim()
+        .to_string();
+    let epoch = run_capture(
+        Command::new("git")
+            .args(["log", "-1", "--format=%ct"])
+            .current_dir(&root),
+    )?
+    .trim()
+    .to_string();
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    let env = reproducible_env(&root, &home, &epoch, std::env::var("RUSTFLAGS").ok().as_deref());
+    let mut built: Vec<(String, String, u64)> = Vec::new();
     let mut sums = Vec::new();
     for p in &plans {
         println!("\n==> {}", p.artifact);
-        run_inherit(Command::new(cargo()).args(&p.args).current_dir(&root))?;
+        let mut build = Command::new(cargo());
+        build.args(&p.args).current_dir(&root);
+        for (k, v) in &env {
+            build.env(k, v);
+        }
+        run_inherit(&mut build)?;
         let bytes = std::fs::read(&p.built).map_err(|e| format!("cannot read {}: {e}", p.built.display()))?;
+        if !options.spike && has_test_clock(&bytes) {
+            return Err(format!(
+                "{} holds the test-clock marker: a release is never built with the test-clock feature",
+                p.artifact
+            ));
+        }
         if p.static_elf {
             let report = elf_link_report(&bytes).map_err(|e| format!("{}: {e}", p.artifact))?;
             if !report.is_static() {
@@ -401,13 +482,141 @@ fn run_inner(args: &[String]) -> Result<(), String> {
         let dest = out.join(&p.artifact);
         std::fs::write(&dest, &bytes).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
         make_executable(&dest)?;
+        let bytes = if p.triple.contains("apple-darwin") {
+            codesign(&dest)?
+        } else {
+            bytes
+        };
         sums.push((p.artifact.clone(), sha256_hex(&bytes)));
+        built.push((p.triple.clone(), sha256_hex(&bytes), bytes.len() as u64));
     }
     remove_stale_artifacts(&out, &targets, &options, &plans)?;
     let sums_path = out.join("SHA256SUMS");
     std::fs::write(&sums_path, sha256sums(&sums)).map_err(|e| format!("cannot write {}: {e}", sums_path.display()))?;
+    if let (Some(channel), Some(version), Some(sequence)) = (&options.channel, &options.version, options.sequence) {
+        let min_launcher = options.min_launcher.clone().unwrap_or_else(|| version.clone());
+        let manifest = release_manifest(version, sequence, &min_launcher, &built);
+        let branch = run_capture(
+            Command::new("git")
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .current_dir(&root),
+        )
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+        let toolchain = run_capture(Command::new("rustc").arg("--version").current_dir(&root))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let builder = options.builder.clone().unwrap_or_else(host_name);
+        let ci_passed = crate::ci::passed(&cargo_target, &commit) && tree_clean(&root);
+        let attestation = attestation(&commit, &branch, ci_passed, &builder, &toolchain, channel, &built);
+        for (name, value) in [("release.json", manifest), ("attestation.json", attestation)] {
+            let path = out.join(name);
+            let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())? + "\n";
+            std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        }
+        println!("dist: wrote the unsigned release.json and attestation.json (ci passed: {ci_passed})");
+    }
     println!("\ndist: {} artifacts and SHA256SUMS in {}", plans.len(), out.display());
     Ok(())
+}
+
+/// Whether the checkout has no changes, so the build is of the commit it names.
+fn tree_clean(root: &Path) -> bool {
+    run_capture(Command::new("git").args(["status", "--porcelain"]).current_dir(root))
+        .is_ok_and(|s| s.trim().is_empty())
+}
+
+fn host_name() -> String {
+    run_capture(&mut Command::new("hostname"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown-builder".to_string())
+}
+
+/// The environment of a reproducible build: the commit's time, the checkout and toolchain paths remapped, no
+/// incremental compilation. Flags already in `RUSTFLAGS` are kept in front.
+pub fn reproducible_env(root: &Path, home: &str, epoch: &str, rustflags: Option<&str>) -> Vec<(String, String)> {
+    let mut flags: Vec<String> = rustflags
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    flags.push(format!("--remap-path-prefix={}=/build/kordlet", root.display()));
+    if !home.is_empty() {
+        flags.push(format!("--remap-path-prefix={home}/.cargo=/build/cargo"));
+        flags.push(format!("--remap-path-prefix={home}/.rustup=/build/rustup"));
+    }
+    vec![
+        ("SOURCE_DATE_EPOCH".to_string(), epoch.to_string()),
+        ("RUSTFLAGS".to_string(), flags.join(" ")),
+        ("CARGO_INCREMENTAL".to_string(), "0".to_string()),
+    ]
+}
+
+/// Whether a binary holds the test-clock marker.
+pub fn has_test_clock(bytes: &[u8]) -> bool {
+    bytes.windows(TEST_CLOCK_MARKER.len()).any(|w| w == TEST_CLOCK_MARKER)
+}
+
+/// Code-signs a macOS artifact with the stable identity when one is configured; answers the bytes to hash.
+fn codesign(path: &Path) -> Result<Vec<u8>, String> {
+    match std::env::var(CODESIGN_ENV) {
+        Ok(identity) if !identity.trim().is_empty() => {
+            run_inherit(
+                Command::new("codesign")
+                    .args(["--force", "--timestamp=none", "--sign", identity.trim()])
+                    .arg(path),
+            )?;
+        }
+        _ => println!("    not code-signed: {CODESIGN_ENV} is not set"),
+    }
+    std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
+/// The unsigned release manifest (`kordlet_types::events::release::ReleaseManifest`).
+pub fn release_manifest(
+    version: &str,
+    sequence: u64,
+    min_launcher: &str,
+    built: &[(String, String, u64)],
+) -> serde_json::Value {
+    let targets: serde_json::Map<String, serde_json::Value> = built
+        .iter()
+        .map(|(triple, sha, size)| (triple.clone(), serde_json::json!({"sha256": sha, "size": size})))
+        .collect();
+    serde_json::json!({
+        "version": version,
+        "sequence": sequence,
+        "targets": targets,
+        "min_launcher": min_launcher,
+        "protocols": PROTOCOLS,
+    })
+}
+
+/// The build attestation (`kordlet_controller::release::Attestation`, plus the toolchain and the channel).
+pub fn attestation(
+    commit: &str,
+    branch: &str,
+    ci_passed: bool,
+    builder: &str,
+    toolchain: &str,
+    channel: &str,
+    built: &[(String, String, u64)],
+) -> serde_json::Value {
+    let hashes: serde_json::Map<String, serde_json::Value> = built
+        .iter()
+        .map(|(triple, sha, _)| (triple.clone(), serde_json::Value::String(sha.clone())))
+        .collect();
+    serde_json::json!({
+        "commit": commit,
+        "branch": branch,
+        "ci_passed": ci_passed,
+        "builder": builder,
+        "toolchain": toolchain,
+        "channel": channel,
+        "hashes": hashes,
+    })
 }
 
 /// Creates the output directory and removes its `SHA256SUMS` before the first build, so a run that fails or is
@@ -1291,6 +1500,68 @@ mod tests {
         assert!(!out.join("SHA256SUMS").exists());
         assert!(out.join("kordlet-x86_64-unknown-linux-musl").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_release_binary_with_the_test_clock_marker_is_caught() {
+        let mut binary = vec![0u8; 4096];
+        assert!(!has_test_clock(&binary));
+        binary.extend_from_slice(b"..kordlet_test_clock..");
+        assert!(has_test_clock(&binary));
+    }
+
+    #[test]
+    fn the_reproducible_environment_pins_time_and_paths_and_keeps_existing_flags() {
+        let env = reproducible_env(
+            Path::new("/src/kordlet"),
+            "/home/user",
+            "1767225600",
+            Some("-C debuginfo=0"),
+        );
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap();
+        assert_eq!(get("SOURCE_DATE_EPOCH"), "1767225600");
+        assert_eq!(get("CARGO_INCREMENTAL"), "0");
+        let flags = get("RUSTFLAGS");
+        assert!(flags.starts_with("-C debuginfo=0 "));
+        assert!(flags.contains("--remap-path-prefix=/src/kordlet=/build/kordlet"));
+        assert!(flags.contains("--remap-path-prefix=/home/user/.cargo=/build/cargo"));
+    }
+
+    #[test]
+    fn the_manifest_and_the_attestation_carry_the_same_hashes_and_nothing_is_signed() {
+        let built = vec![("x86_64-unknown-linux-musl".to_string(), "ab".repeat(32), 10)];
+        let m = release_manifest("2.1.0", 4, "2.0.0", &built);
+        assert_eq!(m["targets"]["x86_64-unknown-linux-musl"]["sha256"], "ab".repeat(32));
+        assert_eq!(m["protocols"], serde_json::json!([1]));
+        assert!(m.get("signature").is_none());
+        let a = attestation("c0ffee", "main", true, "builder-a", "rustc 1.98.1", "staging", &built);
+        assert_eq!(
+            a["hashes"]["x86_64-unknown-linux-musl"],
+            m["targets"]["x86_64-unknown-linux-musl"]["sha256"]
+        );
+        // dist has no code path that reads a key: it names neither the secret store nor a signer.
+        // The words are assembled here so this test does not find itself.
+        let source = include_str!("dist.rs");
+        for forbidden in [
+            ["kordlet", "_secrets"],
+            ["Sign", "er::"],
+            ["Signing", "Key"],
+            ["read_", "secret"],
+        ] {
+            let word = forbidden.concat();
+            assert!(!source.contains(&word), "dist names {word}");
+        }
+        assert!(parse_args(&["--channel".into(), "fleet".into()]).is_err());
+        let o = parse_args(&[
+            "--channel".into(),
+            "staging".into(),
+            "--version".into(),
+            "2.1.0".into(),
+            "--sequence".into(),
+            "4".into(),
+        ])
+        .unwrap();
+        assert_eq!(o.sequence, Some(4));
     }
 
     #[test]
