@@ -275,7 +275,12 @@ fn py_int(text: &str) -> Option<i64> {
     if !clean.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    clean.parse::<i64>().ok().map(|n| sign * n)
+    // Python's integers have no limit; past i64 the slice is the whole list either way.
+    Some(
+        clean
+            .parse::<i64>()
+            .map_or(if sign < 0 { i64::MIN } else { i64::MAX }, |n| sign * n),
+    )
 }
 
 /// Parses `<verb> [flags]`.
@@ -319,7 +324,12 @@ pub fn parse(argv: &[String]) -> Result<Verb, ParseError> {
     while i < argv.len() {
         let arg = &argv[i];
         i += 1;
-        if arg == "-h" || arg == "--help" {
+        // `--h` and `--he` are prefixes of `--help` alone, as argparse reads them.
+        let help = arg == "-h"
+            || (arg.len() >= 3
+                && "--help".starts_with(arg.as_str())
+                && !opts.iter().any(|o| o.name.starts_with(arg.as_str())));
+        if help {
             return Err(ParseError {
                 usage,
                 message: String::new(),

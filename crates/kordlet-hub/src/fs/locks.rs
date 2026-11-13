@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::layout::{HubError, Json, iso, mkdir, now_us, read_json};
+use super::layout::{HubError, Json, check_cancel, iso, mkdir, now_us, read_json};
 
 /// The reference's wait for a task or `messages/` lock.
 pub const MUTATION_WAIT: Duration = Duration::from_secs(8);
@@ -41,6 +41,7 @@ impl Mutation {
             match mkdir(&lock) {
                 Ok(()) => return Ok(Mutation { lock }),
                 Err(e) if e.exists() => {
+                    check_cancel()?;
                     if Instant::now() >= deadline {
                         return Err(HubError::value(BUSY));
                     }

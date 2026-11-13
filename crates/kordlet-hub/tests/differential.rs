@@ -115,7 +115,13 @@ fn mask(text: &str, root: &str, ids: &mut Vec<String>) -> String {
             && b.get(i + 22) == Some(&'-')
             && hexes(i + 23, 32)
         {
-            out.push_str(&id(b[i..i + 55].iter().collect(), ids));
+            let found: String = b[i..i + 55].iter().collect();
+            // Seeded ids (dated 2026-01-01) are the same on both sides; only generated ones are numbered.
+            if found.starts_with("20260101T") {
+                out.push_str(&found);
+            } else {
+                out.push_str(&id(found, ids));
+            }
             i += 55;
             continue;
         }
@@ -488,7 +494,47 @@ fn a_release_interrupted_after_its_state_write_leaves_a_claimable_task() {
     assert!(aside[0].path().join("owner.json").is_file());
     // An active task's claim is never set aside.
     let t1 = "task-20260101T100000000000Z-11111111111111111111111111111111";
+    let claim_t1 = root.join("tasks").join(t1).join("claim/owner.json");
+    let before = std::fs::read(&claim_t1).unwrap();
     assert_eq!(hub(&c, &root, &["claim", "--agent", "agent-b", "--task", t1]).code, 2);
+    assert_eq!(
+        std::fs::read(&claim_t1).unwrap(),
+        before,
+        "an active claim is untouched"
+    );
+    // A leftover that names a present session, or a state that still names an owner: never set aside.
+    assert_eq!(hub(&c, &root, &["register", "--agent", "c3"]).code, 0);
+    let make = |name: &str, owner: &str, holder: &str| {
+        let d = root.join("tasks").join(name);
+        std::fs::create_dir_all(d.join("claim")).unwrap();
+        std::fs::write(
+            d.join("task.json"),
+            format!("{{\"id\": \"{name}\", \"assigned_to\": null}}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("state.json"),
+            format!("{{\"status\": \"queued\", \"owner\": {owner}}}\n"),
+        )
+        .unwrap();
+        std::fs::write(d.join("claim/owner.json"), format!("{{\"agent\": \"{holder}\"}}\n")).unwrap();
+        d
+    };
+    for (name, owner, holder) in [("task-present", "null", "c3"), ("task-owned", "\"agent-b\"", "agent-b")] {
+        let d = make(name, owner, holder);
+        let out = hub(&c, &root, &["claim", "--agent", "agent-a", "--task", name]);
+        assert_eq!(out.code, 2, "{name}: {out:?}");
+        assert!(out.stderr.contains("File exists"), "{name}");
+        assert!(d.join("claim/owner.json").is_file(), "{name}: left in place");
+        assert_eq!(
+            std::fs::read_dir(&d)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".claim"))
+                .count(),
+            0
+        );
+    }
 }
 
 /// `n` concurrent calls; their outputs.
@@ -619,6 +665,8 @@ fn concurrent_senders_are_all_kept_and_one_of_four_claimers_wins() {
 /// The accepted differences.
 struct Allowed {
     fields: Vec<(String, String)>,
+    /// (verb, field): kordlet's list must be part of the reference's; then both are removed.
+    subsets: Vec<(String, String)>,
     usage: bool,
     tree: Vec<String>,
 }
@@ -629,6 +677,7 @@ fn allowed() -> Allowed {
     let doc: toml::Table = text.parse().unwrap();
     let mut a = Allowed {
         fields: vec![],
+        subsets: vec![],
         usage: false,
         tree: vec![],
     };
@@ -640,6 +689,7 @@ fn allowed() -> Allowed {
         );
         match d["kind"].as_str().unwrap() {
             "field" => a.fields.push((verb, d["field"].as_str().unwrap().to_string())),
+            "subset" => a.subsets.push((verb, d["field"].as_str().unwrap().to_string())),
             "usage" => a.usage = true,
             "tree" => a.tree.push(d["path"].as_str().unwrap().to_string()),
             other => panic!("unknown kind {other}"),
@@ -649,16 +699,20 @@ fn allowed() -> Allowed {
 }
 
 /// One side's output with the allowed fields removed and everything run-specific masked.
-fn comparable(
-    out: &Output,
-    verb: &str,
-    allowed: &Allowed,
-    root: &Path,
-    ids: &mut Vec<String>,
-) -> (i32, String, String) {
+fn comparable(out: &Output, verb: &str, allowed: &Allowed, root: &Path, ids: &mut Vec<String>) -> Comparable {
+    let listed = |list: &[(String, String)], k: &str| list.iter().any(|(v, f)| (v == verb || v == "*") && f == k);
+    let r = root.to_string_lossy().into_owned();
+    let mut subset = Vec::new();
+    if let Ok(Json::Obj(o)) = parse(&out.stdout) {
+        for (k, v) in &o.0 {
+            if let (true, Json::Arr(items)) = (listed(&allowed.subsets, k), v) {
+                subset.extend(items.iter().map(|i| mask(&i.compact_ascii(), &r, ids)));
+            }
+        }
+    }
     let strip = |doc: Json| -> Json {
         let Json::Obj(mut o) = doc else { return doc };
-        o.0.retain(|(k, _)| !allowed.fields.iter().any(|(v, f)| (v == verb || v == "*") && f == k));
+        o.0.retain(|(k, _)| !listed(&allowed.fields, k) && !listed(&allowed.subsets, k));
         Json::Obj(o)
     };
     let stdout = match parse(&out.stdout) {
@@ -679,8 +733,17 @@ fn comparable(
             .rsplit_once("error: ")
             .map_or(String::new(), |(_, e)| e.to_string());
     }
-    let r = root.to_string_lossy();
-    (out.code, mask(&stdout, &r, ids), mask(&stderr, &r, ids))
+    Comparable {
+        out: (out.code, mask(&stdout, &r, ids), mask(&stderr, &r, ids)),
+        subset,
+    }
+}
+
+/// One side's output as compared, and the items of its subset-allowed lists.
+#[derive(Debug)]
+struct Comparable {
+    out: (i32, String, String),
+    subset: Vec<String>,
 }
 
 fn files(root: &Path, allowed: &Allowed, ids: &mut Vec<String>) -> Vec<(String, String)> {
@@ -737,7 +800,11 @@ fn every_verb_answers_and_writes_what_the_reference_does() {
         )
         .unwrap();
     }
-    let c = config(&channel);
+    // Kordlet's side reads through its index, so the index paths are compared with the reference too.
+    let c = HubConfig {
+        state_dir: Some(tmp.path().join("state")),
+        ..config(&channel)
+    };
     type Step = (&'static [&'static str], Option<(&'static str, &'static str)>);
     let steps: &[Step] = &[
         (&["protocol"], None),
@@ -826,6 +893,10 @@ fn every_verb_answers_and_writes_what_the_reference_does() {
         (&["claim", "--agent", "a1", "--task", "{t2}"], None),
         (&["claim", "--agent", "b2", "--task", "{t1}"], None),
         (&["heartbeat", "--agent", "b2"], None),
+        // A busy lock on a task b2 owns: both report it.
+        (&["!plant", "{t1}"], None),
+        (&["heartbeat", "--agent", "b2"], None),
+        (&["!unplant", "{t1}"], None),
         (&["task-update", "--agent", "a1", "--task", "{t1}", "--text", "x"], None),
         (
             &[
@@ -890,6 +961,16 @@ fn every_verb_answers_and_writes_what_the_reference_does() {
                 })
                 .collect();
             let argv: Vec<&str> = filled.iter().map(String::as_str).collect();
+            let side_root = if side == 0 { &py_root } else { &rs_root };
+            if let ["!plant" | "!unplant", task] = argv.as_slice() {
+                let lock = side_root.join("tasks").join(task).join(".mutation");
+                if argv[0] == "!plant" {
+                    std::fs::create_dir(&lock).unwrap();
+                } else {
+                    std::fs::remove_dir(&lock).unwrap();
+                }
+                continue;
+            }
             let (out, root) = if side == 0 {
                 (py(&reference, &py_root, &argv), &py_root)
             } else {
@@ -902,8 +983,16 @@ fn every_verb_answers_and_writes_what_the_reference_does() {
             }
             seen.push(comparable(&out, args[0], &allowed, root, &mut ids[side]));
         }
-        if seen[0] != seen[1] {
-            differences.push(format!("{args:?}\nreference: {:?}\nkordlet:   {:?}", seen[0], seen[1]));
+        if let [py_seen, rs_seen] = seen.as_slice() {
+            if py_seen.out != rs_seen.out {
+                differences.push(format!(
+                    "{args:?}\nreference: {:?}\nkordlet:   {:?}",
+                    py_seen.out, rs_seen.out
+                ));
+            }
+            if let Some(extra) = rs_seen.subset.iter().find(|i| !py_seen.subset.contains(i)) {
+                differences.push(format!("{args:?}\nkordlet lists {extra} that the reference does not"));
+            }
         }
     }
     let py_files = files(&py_root, &allowed, &mut ids[0]);

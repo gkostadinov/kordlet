@@ -839,9 +839,36 @@ pub fn read_text(path: &Path) -> Result<String, HubError> {
     })
 }
 
+thread_local! {
+    static CANCEL: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Ties this thread's writes to a cancel flag: once it is set (the caller's bound ran out and it was told
+/// "unavailable"), every later write, `mkdir` and lock wait on this thread fails instead of landing behind the
+/// caller's back. A write already blocked in the file system cannot be stopped, as with the reference.
+pub fn set_cancel(flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+    CANCEL.with(|c| *c.borrow_mut() = flag);
+}
+
+/// `Err` when this thread's call was cancelled.
+pub fn check_cancel() -> Result<(), HubError> {
+    let cancelled = CANCEL.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+    });
+    if cancelled {
+        Err(HubError::value("The call ran out of time and was cancelled"))
+    } else {
+        Ok(())
+    }
+}
+
 /// `write(path, value)` of the reference: parents created, an exclusive `.NAME.<hex>.tmp` written with the pretty
 /// JSON and a newline, flushed and synced, renamed over `path`; the temp file never left behind.
 pub fn write_json(path: &Path, value: &Json) -> Result<(), HubError> {
+    check_cancel()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| HubError::io(&e, parent))?;
     }
@@ -873,6 +900,7 @@ pub fn write_json(path: &Path, value: &Json) -> Result<(), HubError> {
 
 /// `Path.mkdir()` (no parents): `FileExistsError` when it exists.
 pub fn mkdir(path: &Path) -> Result<(), HubError> {
+    check_cancel()?;
     std::fs::create_dir(path).map_err(|e| HubError::io(&e, path))
 }
 

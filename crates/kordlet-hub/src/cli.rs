@@ -199,19 +199,39 @@ pub fn run(config: &HubConfig, root: Option<&str>, machine: Option<&str>, argv: 
             ),
         };
     };
-    // The whole call is bounded: a hung share must not hang the caller.
+    // The whole call is bounded: a hung share must not hang the caller. When the bound runs out the call is
+    // cancelled, so whatever it has not written yet is never written after the caller was told "unavailable".
     let bound = config.bound.unwrap_or(BOUND);
     let (tx, rx) = std::sync::mpsc::channel();
     let config = config.clone();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = cancel.clone();
+    let command = verb.name();
     std::thread::spawn(move || {
+        crate::fs::layout::set_cancel(Some(flag));
         let _ = tx.send(run_unbounded(&config, &root, &machine, &verb));
     });
     match rx.recv_timeout(bound) {
         Ok(out) => out,
-        Err(_) => Output {
-            code: 3,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            Output {
+                code: 3,
+                stdout: String::new(),
+                stderr: format!("{}\n", obj(vec![("error", s(UNAVAILABLE))]).compact_ascii()),
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Output {
+            code: 1,
             stdout: String::new(),
-            stderr: format!("{}\n", obj(vec![("error", s(UNAVAILABLE))]).compact_ascii()),
+            stderr: format!(
+                "{}\n",
+                obj(vec![
+                    ("error", s("internal error: the verb stopped without an answer")),
+                    ("command", s(command))
+                ])
+                .compact_ascii()
+            ),
         },
     }
 }
@@ -312,5 +332,45 @@ mod tests {
         let out = run(&HubConfig::default(), None, Some("laptop"), &argv);
         assert_eq!(out.code, 2);
         assert!(out.stderr.contains("required: --root"));
+    }
+
+    #[test]
+    fn a_call_that_hits_the_bound_reports_unavailable_and_writes_nothing_afterwards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("channel.json"), "{\"channel_id\": \"example-v1\"}\n").unwrap();
+        for d in ["registry", "messages"] {
+            std::fs::create_dir(root.join(d)).unwrap();
+        }
+        std::fs::write(
+            root.join("registry/a1.json"),
+            "{\"id\": \"a1\", \"machine\": \"m1\", \"heartbeat_at\": \"2026-01-01T00:00:00+00:00\", \"status\": \"active\"}\n",
+        )
+        .unwrap();
+        // Another client holds the messages lock for longer than the bound.
+        std::fs::create_dir(root.join("messages/.mutation")).unwrap();
+        let config = HubConfig {
+            channel_id: Some("example-v1".into()),
+            bound: Some(Duration::from_secs(1)),
+            ..HubConfig::default()
+        };
+        let argv: Vec<String> = ["send", "--agent", "a1", "--to", "all", "--text", "hi"]
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        let started = Instant::now();
+        let out = run(&config, Some(&root.to_string_lossy()), Some("m1"), &argv);
+        assert_eq!(out.code, 3);
+        assert!(out.stderr.contains("Agent channel unavailable"));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // The other client lets go: the cancelled call must not publish now.
+        std::fs::remove_dir(root.join("messages/.mutation")).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let left: Vec<_> = std::fs::read_dir(root.join("messages"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 }

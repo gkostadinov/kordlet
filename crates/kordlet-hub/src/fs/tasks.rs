@@ -8,8 +8,9 @@
 //!   or a leftover `.mutation` folder on one, costs nothing and is not reported. Nothing is deleted.
 //! * `release` keeps the reference's order (event, state `queued` with no owner, then `claim/owner.json` and
 //!   `claim/` removed). A crash in between used to leave a `queued` task whose `claim/` made every later `claim`
-//!   fail; here `claim`, under the lock and only when the state says `queued` with no owner, moves such a leftover
-//!   `claim/` aside to `.claim-interrupted-<id>` (kept for inspection) and claims the task.
+//!   fail; here `claim`, under the lock, only when the state says `queued` with no owner and the leftover claim names
+//!   no session that is present (heartbeat under 600 s), moves it aside to `.claim-interrupted-<id>` (kept for
+//!   inspection) and claims the task. A claim that stays in place answers the reference's error plus its holder.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -197,9 +198,13 @@ pub fn claim(hub: &FsBackend, agent: &str, task: &str) -> Result<Json, HubError>
         }
         let claim_dir = p.join("claim");
         if let Err(e) = mkdir(&claim_dir) {
-            // Queued with no owner, yet a claim folder: what an interrupted release or claim left. Set it aside.
-            if !(e.exists() && matches!(state["owner"], Json::Null)) {
-                return Err(e);
+            // Queued with no owner, yet a claim folder: what an interrupted release or claim left. It is set aside
+            // only when the claim names nobody, or nobody present: a claim of a present session is never moved.
+            let recent = |a: &str| crate::fs::registry::recent(hub, a);
+            let holder = read_json(&claim_dir.join("owner.json")).ok();
+            let live = holder.as_ref().and_then(|h| h["agent"].as_str()).is_some_and(recent);
+            if !(e.exists() && matches!(state["owner"], Json::Null)) || live {
+                return Err(crate::fs::locks::held(e, &claim_dir, &recent));
             }
             let aside = p.join(format!(".claim-interrupted-{}", event_id()));
             std::fs::rename(&claim_dir, &aside).map_err(|io| HubError::io(&io, &claim_dir))?;

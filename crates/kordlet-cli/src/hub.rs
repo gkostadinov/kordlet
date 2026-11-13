@@ -8,6 +8,8 @@ use clap::{Arg, ArgMatches, Command};
 pub fn command() -> Command {
     Command::new("hub")
         .about("Run a hub verb against the hub file layout")
+        // argparse reads `--ro` as `--root`.
+        .infer_long_args(true)
         .arg(
             Arg::new("root")
                 .long("root")

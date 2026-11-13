@@ -22,10 +22,16 @@ pub const RECENT_S: f64 = 600.0;
 pub fn hostname() -> String {
     static NAME: OnceLock<String> = OnceLock::new();
     NAME.get_or_init(|| {
-        std::process::Command::new("hostname")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
+        // An absolute path: never a `hostname` found through the caller's `PATH`.
+        ["/bin/hostname", "/usr/bin/hostname"]
+            .iter()
+            .filter(|p| std::path::Path::new(p).is_file())
+            .find_map(|p| {
+                std::process::Command::new(p)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+            })
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|n| !n.is_empty())
             .or_else(|| std::env::var("HOSTNAME").ok())

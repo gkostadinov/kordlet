@@ -1,17 +1,19 @@
 # Output differences from the hub-v1 reference CLI that `differential.rs` accepts. Any other difference in exit
 # code, stdout, stderr or the files left in the tree fails the suite.
 #
-# kind = "field": the key is removed from both JSON documents (stdout, or the stderr error document) before they
-#                 are compared.
+# kind = "field":  the key is removed from both JSON documents (stdout, or the stderr error document) before they
+#                  are compared.
+# kind = "subset": every item kordlet lists under the key must also be in the reference's list; then the key is
+#                  removed from both.
 # kind = "usage": a parse error (exit 2, stderr starting with "usage:"): only the exit code and the last
 #                 "error: ..." text are compared; argparse's usage layout and program name differ.
 # kind = "tree":  files under this path pattern may differ.
 
 [[difference]]
 verb = "heartbeat"
-kind = "field"
+kind = "subset"
 field = "skipped_tasks"
-reason = "The task heartbeat skips terminal tasks and tasks the agent does not own without taking their lock, so leftover .mutation folders on done tasks are no longer reported (or waited for)."
+reason = "The task heartbeat skips terminal tasks and tasks the agent does not own without taking their lock, so leftover .mutation folders on them are no longer reported (or waited for); a busy task the agent owns is still reported, as by the reference."
 
 [[difference]]
 verb = "resource-acquire"
@@ -40,4 +42,4 @@ reason = "argparse's usage text names the program and wraps differently; the err
 verb = "claim"
 kind = "tree"
 path = ".claim-interrupted-"
-reason = "A queued task whose claim/ folder an interrupted release left behind is claimable: the folder is moved aside (kept for inspection) instead of failing every later claim with FileExistsError."
+reason = "A queued task whose claim/ folder an interrupted release left behind, naming no session that is present, is claimable: the folder is moved aside (kept for inspection) instead of failing every later claim with FileExistsError. A crash state only: the reference cannot reach it without a crash, so the scenario does not exercise it."
