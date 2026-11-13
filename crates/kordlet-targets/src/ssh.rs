@@ -375,6 +375,7 @@ mod tests {
             effect_type: "ssh.exec".into(),
             target: "ssh:lab".into(),
             argv: argv.iter().map(|s| s.to_string()).collect(),
+            params: serde_json::Value::Null,
             expect: vec![],
             protected_baseline: [("vm/101".to_string(), "running".to_string())].into(),
             now_us: 10,

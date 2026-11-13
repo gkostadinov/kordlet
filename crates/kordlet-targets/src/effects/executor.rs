@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use kordlet_net::LiveGrant;
 use kordlet_secrets::sign::{PublicKey, Signer};
 use kordlet_types::receipt::{EvidenceReceipt, Permit};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::catalogue::{CatalogueError, check_params};
 use super::intent::{IntentError, IntentStore};
@@ -100,6 +100,17 @@ pub async fn perform(
     }
     if request.argv != payload_argv {
         return Err(PerformError::Mismatch("argv"));
+    }
+    // Typed parameters the driver reads must be the permitted ones (null and an empty object are the same).
+    let norm = |v: &Value| {
+        if v.is_null() || v.as_object().is_some_and(Map::is_empty) {
+            Value::Null
+        } else {
+            v.clone()
+        }
+    };
+    if norm(&request.params) != norm(&params) {
+        return Err(PerformError::Mismatch("params"));
     }
     if request.target != target.uri || !targets.contains(&request.target.as_str()) {
         return Err(PerformError::Mismatch("target"));
@@ -336,6 +347,7 @@ mod tests {
             effect_type: "vm.start".into(),
             target: "vm:lab/1".into(),
             argv: vec![],
+            params: serde_json::Value::Null,
             expect: vec![crate::facts::Expect {
                 key: "service:app".into(),
                 equals: Some("active".into()),
@@ -407,7 +419,8 @@ mod tests {
             run(&c, &p, &sig, &payload(), 1_000),
             Err(PerformError::Permit(PermitError::Expired))
         );
-        let other = json!({"effect_type": "vm.start", "targets": ["vm:lab/1"], "params": {"snapshot": "dirty"}});
+        // The same effect, but a payload the permit's hash does not cover.
+        let other = json!({"effect_type": "vm.start", "targets": ["vm:lab/1"], "params": {}, "run": "another"});
         assert_eq!(
             run(&c, &p, &sig, &other, 10),
             Err(PerformError::Permit(PermitError::Hash))

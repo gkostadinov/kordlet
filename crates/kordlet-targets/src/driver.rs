@@ -43,6 +43,8 @@ pub struct EffectRequest {
     pub target: String,
     /// For exec effects: the command, as an argv.
     pub argv: Vec<String>,
+    /// Typed parameters (an image or job file and its sha256, a mode): the payload's `params`.
+    pub params: serde_json::Value,
     /// Observations that prove the effect.
     pub expect: Vec<Expect>,
     /// The protected children as observed before the effect (`protected:<child>` facts).
