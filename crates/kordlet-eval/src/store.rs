@@ -141,6 +141,77 @@ impl EvalStore {
     }
 }
 
+/// One scope's line of `kordlet eval report`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ScopeReport {
+    pub scope: String,
+    pub proposed: u64,
+    pub decided: u64,
+    pub passed: u64,
+    /// Median seconds from proposal to decision, over decided proposals.
+    pub median_decision_s: Option<f64>,
+    /// The stored power curve: `(cases, power)` points.
+    pub power_curve: Vec<(u64, f64)>,
+}
+
+impl EvalStore {
+    /// Stores a scope's power curve (from the power test of the acceptance rule).
+    pub fn record_power_curve(&self, scope: &str, points: &[(u64, f64)]) -> Result<(), StoreError> {
+        self.put_meta(
+            &format!("power:{scope}"),
+            &serde_json::to_string(points).unwrap_or_default(),
+        )
+    }
+
+    /// What the eval plane decided, per scope.
+    pub fn report(&self) -> Result<Vec<ScopeReport>, StoreError> {
+        let db = |e: rusqlite::Error| StoreError::Db(e.to_string());
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT p.scope, p.at_us, d.at_us, d.verdict FROM proposals p LEFT JOIN decisions d ON d.proposal = p.id
+                 ORDER BY p.scope, p.at_us",
+            )
+            .map_err(db)?;
+        let rows: Vec<(String, i64, Option<i64>, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(db)?
+            .collect::<Result<_, _>>()
+            .map_err(db)?;
+        let mut by: std::collections::BTreeMap<String, (u64, u64, u64, Vec<f64>)> = std::collections::BTreeMap::new();
+        for (scope, proposed_at, decided_at, verdict) in rows {
+            let e = by.entry(scope).or_default();
+            e.0 += 1;
+            if let Some(at) = decided_at {
+                e.1 += 1;
+                e.3.push((at - proposed_at) as f64 / 1_000_000.0);
+                if verdict.as_deref() == Some("pass") {
+                    e.2 += 1;
+                }
+            }
+        }
+        Ok(by
+            .into_iter()
+            .map(|(scope, (proposed, decided, passed, mut waits))| {
+                waits.sort_by(f64::total_cmp);
+                let median = (!waits.is_empty()).then(|| waits[waits.len() / 2]);
+                let power_curve = self
+                    .meta(&format!("power:{scope}"))
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or_default();
+                ScopeReport {
+                    scope,
+                    proposed,
+                    decided,
+                    passed,
+                    median_decision_s: median,
+                    power_curve,
+                }
+            })
+            .collect())
+    }
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -170,7 +241,15 @@ mod tests {
         assert!(gate.is_dir() && sealed.is_dir());
         s.record_proposal("p1", "project:demo", &"a".repeat(64), None, 1)
             .unwrap();
-        s.record_decision("d1", "p1", "fail", &["G2: no win".into()], 2)
+        s.record_decision("d1", "p1", "fail", &["G2: no win".into()], 2_000_001)
             .unwrap();
+        s.record_proposal("p2", "project:demo", &"b".repeat(64), None, 3)
+            .unwrap();
+        s.record_power_curve("project:demo", &[(20, 0.4), (40, 0.8)]).unwrap();
+        let r = s.report().unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].proposed, r[0].decided, r[0].passed), (2, 1, 0));
+        assert_eq!(r[0].median_decision_s, Some(2.0));
+        assert_eq!(r[0].power_curve, [(20, 0.4), (40, 0.8)]);
     }
 }

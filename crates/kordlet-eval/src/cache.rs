@@ -1,4 +1,101 @@
-//! Cache. Not built yet.
+//! The eval cache (`ARCHITECTURE.md` 7.4, P7-09).
+//!
+//! A session's result is content-addressed by everything that decides it: the provider, the account class, the model
+//! version, the prompt, the context tree and the kit hash ([`CacheKey`]). A replicate that would repeat a cached
+//! session is answered from the cache at no cost. The cache lives in the eval directory as one JSON file per entry,
+//! named by the key's digest.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+/// Everything that decides a session's result.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CacheKey {
+    pub provider: String,
+    pub account_class: String,
+    pub model_version: String,
+    pub prompt_sha256: String,
+    pub context_tree_sha256: String,
+    pub kit_hash: String,
+}
+
+impl CacheKey {
+    /// The key's digest: the sha256 of its canonical JSON.
+    pub fn digest(&self) -> String {
+        let v = serde_json::json!({
+            "provider": self.provider, "account_class": self.account_class, "model_version": self.model_version,
+            "prompt_sha256": self.prompt_sha256, "context_tree_sha256": self.context_tree_sha256,
+            "kit_hash": self.kit_hash,
+        });
+        kordlet_types::hash::sha256_hex(&kordlet_types::canonical_json(&v))
+    }
+}
+
+/// One cached result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cached {
+    pub output: Value,
+    /// What the session cost when it ran.
+    pub cost_usd: f64,
+}
+
+/// The cache: in memory, persisted under a directory when one is given.
+#[derive(Debug, Default)]
+pub struct EvalCache {
+    dir: Option<PathBuf>,
+    entries: BTreeMap<String, Cached>,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl EvalCache {
+    pub fn in_memory() -> EvalCache {
+        EvalCache::default()
+    }
+
+    /// A cache persisted under `dir` (created 0700).
+    pub fn at(dir: &Path) -> std::io::Result<EvalCache> {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(EvalCache {
+            dir: Some(dir.to_path_buf()),
+            ..EvalCache::default()
+        })
+    }
+
+    fn load(&self, digest: &str) -> Option<Cached> {
+        let path = self.dir.as_ref()?.join(format!("{digest}.json"));
+        let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        Some(Cached {
+            output: v.get("output").cloned().unwrap_or(Value::Null),
+            cost_usd: v.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0),
+        })
+    }
+
+    /// The cached result for `key`, or `run()`'s, stored; answers the result and what this call cost (zero on a hit).
+    pub fn get_or_run(&mut self, key: &CacheKey, run: impl FnOnce() -> Cached) -> (Value, f64) {
+        let digest = key.digest();
+        if let Some(hit) = self.entries.get(&digest).cloned().or_else(|| self.load(&digest)) {
+            self.hits += 1;
+            self.entries.insert(digest, hit.clone());
+            return (hit.output, 0.0);
+        }
+        self.misses += 1;
+        let fresh = run();
+        if let Some(dir) = &self.dir {
+            let body = serde_json::json!({"output": fresh.output, "cost_usd": fresh.cost_usd});
+            let _ = std::fs::write(dir.join(format!("{digest}.json")), body.to_string());
+        }
+        self.entries.insert(digest, fresh.clone());
+        (fresh.output, fresh.cost_usd)
+    }
+}
 
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
@@ -8,4 +105,47 @@ pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
 /// Registration point: the projections with their own database this module contributes.
 pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn key(kit: &str) -> CacheKey {
+        CacheKey {
+            provider: "fake".into(),
+            account_class: "subscription".into(),
+            model_version: "m-1".into(),
+            prompt_sha256: "p".into(),
+            context_tree_sha256: "c".into(),
+            kit_hash: kit.into(),
+        }
+    }
+
+    #[test]
+    fn a_cache_hit_costs_nothing_and_any_input_change_misses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cache = EvalCache::at(&tmp.path().join("cache")).unwrap();
+        let mut runs = 0;
+        let mut run = || {
+            runs += 1;
+            Cached {
+                output: json!({"patch": "diff"}),
+                cost_usd: 0.4,
+            }
+        };
+        assert_eq!(cache.get_or_run(&key("k1"), &mut run), (json!({"patch": "diff"}), 0.4));
+        assert_eq!(cache.get_or_run(&key("k1"), &mut run).1, 0.0, "a hit costs nothing");
+        assert_eq!(
+            cache.get_or_run(&key("k2"), &mut run).1,
+            0.4,
+            "another kit is another key"
+        );
+        assert_eq!(runs, 2);
+        // A new process finds the entry on disk.
+        let mut reopened = EvalCache::at(&tmp.path().join("cache")).unwrap();
+        assert_eq!(reopened.get_or_run(&key("k1"), || panic!("must not run")).1, 0.0);
+        assert_ne!(key("a").digest(), key("b").digest());
+    }
 }

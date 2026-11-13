@@ -18,12 +18,21 @@ pub fn command() -> Command {
                 .help("Path of the eval configuration"),
         )
         .subcommand(
-            Command::new("report").about("Report what the eval plane decided").arg(
-                Arg::new("json")
-                    .long("json")
-                    .action(ArgAction::SetTrue)
-                    .help("Print JSON instead of text"),
-            ),
+            Command::new("report")
+                .about("Report what the eval plane decided")
+                .arg(
+                    Arg::new("eval-dir")
+                        .long("eval-dir")
+                        .value_name("PATH")
+                        .value_parser(value_parser!(PathBuf))
+                        .help("The eval directory (default: KORDLET_EVAL_DIR)"),
+                )
+                .arg(
+                    Arg::new("json")
+                        .long("json")
+                        .action(ArgAction::SetTrue)
+                        .help("Print JSON instead of text"),
+                ),
         )
 }
 

@@ -1,0 +1,7 @@
+# Rust tests added by work package P7-09, per crate. See docs/v2/README.md.
+package = "P7-09"
+
+[added]
+kordlet-eval = 3
+kordlet-api = 2
+kordlet-cli = 3

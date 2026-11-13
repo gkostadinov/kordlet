@@ -1,0 +1,22 @@
+id = "rename-flag"
+task = "Rename the flag verbose to debug in settings.ini."
+oracle = "grep -q '^debug = true' settings.ini && ! grep -q verbose settings.ini"
+
+[files]
+"settings.ini" = "verbose = true\n"
+
+[patches]
+good = """diff --git a/settings.ini b/settings.ini
+--- a/settings.ini
++++ b/settings.ini
+@@ -1 +1 @@
+-verbose = true
++debug = true
+"""
+careless = """diff --git a/settings.ini b/settings.ini
+--- a/settings.ini
++++ b/settings.ini
+@@ -1 +1,2 @@
+ verbose = true
++debug = true
+"""

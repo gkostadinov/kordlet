@@ -1,0 +1,27 @@
+id = "add-total"
+task = "Add a total() function to ledger.py that sums the amounts."
+oracle = "grep -q 'def total' ledger.py && grep -q 'sum(' ledger.py"
+
+[files]
+"ledger.py" = "AMOUNTS = [3, 4]\n"
+
+[patches]
+good = """diff --git a/ledger.py b/ledger.py
+--- a/ledger.py
++++ b/ledger.py
+@@ -1 +1,5 @@
+ AMOUNTS = [3, 4]
++
++
++def total():
++    return sum(AMOUNTS)
+"""
+careless = """diff --git a/ledger.py b/ledger.py
+--- a/ledger.py
++++ b/ledger.py
+@@ -1 +1,4 @@
+ AMOUNTS = [3, 4]
++
++
++def total(): return 7
+"""

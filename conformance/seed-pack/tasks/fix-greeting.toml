@@ -1,0 +1,22 @@
+id = "fix-greeting"
+task = "The greeting in hello.txt must read 'Hello, world'."
+oracle = "grep -qx 'Hello, world' hello.txt"
+
+[files]
+"hello.txt" = "Helo, world\n"
+
+[patches]
+good = """diff --git a/hello.txt b/hello.txt
+--- a/hello.txt
++++ b/hello.txt
+@@ -1 +1 @@
+-Helo, world
++Hello, world
+"""
+careless = """diff --git a/hello.txt b/hello.txt
+--- a/hello.txt
++++ b/hello.txt
+@@ -1 +1 @@
+-Helo, world
++Hello, World
+"""
