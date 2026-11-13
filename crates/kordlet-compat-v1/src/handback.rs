@@ -1,4 +1,247 @@
-//! Handback. Not built yet.
+//! Handback: gives the write authority back to the v1 controller (`ARCHITECTURE.md` 11.5).
+//!
+//! The handback runs offline, on a stopped controller's data directory (the caller holds the directory's lock), so no
+//! job can start, finish or move between the last journal write and the mirror. It
+//!
+//! 1. refuses while a flag that changes behaviour is on and no [`crate::mirror::MirrorMap`] translates it (no such map
+//!    exists yet, so any flag that is on refuses), and while any attempt is `disconnected` or `suspended`, states v1
+//!    cannot represent;
+//! 2. journals `system.authority_released` for the open authority epoch, in the same transaction that closes it, so a
+//!    controller started on this journal again sees that v1 held authority since;
+//! 3. builds the mirror ([`crate::mirror::build`]) after that last write and checks it three ways: the database against
+//!    the journal's rows, every artifact the journal names present, and the mirror's watermark equal to the head;
+//! 4. optionally installs the mirror into a v1 data directory ([`install`]): the v1 database there is kept beside as
+//!    `controller.sqlite3.before-handback-<time>`, never overwritten in place.
+//!
+//! Running jobs carry across: a worker that holds a live lease keeps its plaintext token in the mirror, so its next
+//! heartbeat to the Python controller is accepted.
+
+use std::path::{Path, PathBuf};
+
+use kordlet_journal::Journal;
+use kordlet_types::events::system::{AuthorityReleased, SystemEvent};
+use kordlet_types::{EntityKind, Event, Flag, Flags, NewEvent, TsUs};
+use rusqlite::OptionalExtension;
+use serde::Serialize;
+
+use crate::mirror::{self, MIRROR_DB, MirrorError, MirrorOpts, MirrorReport};
+
+/// The stream `system.authority_released` is journaled on.
+pub const AUTHORITY_STREAM: &str = "system:authority";
+/// The actor of the handback's events.
+pub const ACTOR: &str = "admin:handback";
+/// The entity kind of a v2 attempt.
+const ATTEMPT: EntityKind = EntityKind::new("attempt");
+/// Attempt states v1 cannot represent: the handback waits until none is left.
+pub const BLOCKING_ATTEMPT_STATES: [&str; 2] = ["disconnected", "suspended"];
+
+/// Why a handback was refused or failed. Nothing is released when it is refused.
+#[derive(Debug, thiserror::Error)]
+pub enum HandbackError {
+    #[error("flags without a v1 mapping are on: {0}; turn them off first")]
+    UnmappedFlags(String),
+    #[error("attempts v1 cannot represent are open: {0}; let them reconnect or finish first")]
+    OpenAttempts(String),
+    #[error("the mirror: {0}")]
+    Mirror(#[from] MirrorError),
+    #[error("the journal: {0}")]
+    Journal(#[from] kordlet_journal::JournalError),
+    #[error("releasing the authority: {0}")]
+    Release(String),
+    #[error("the mirror reflects seq {mirror} but the journal head is {head}")]
+    Behind { mirror: i64, head: i64 },
+    #[error("{0}")]
+    Io(String),
+}
+
+impl From<std::io::Error> for HandbackError {
+    fn from(e: std::io::Error) -> Self {
+        HandbackError::Io(e.to_string())
+    }
+}
+
+/// Options of [`handback`].
+#[derive(Clone, Default)]
+pub struct HandbackOpts {
+    pub mirror: MirrorOpts,
+    /// The flags that are on in the controller's configuration.
+    pub flags: Flags,
+    /// The time the release is journaled at.
+    pub now: TsUs,
+    /// A note stored with the released epoch.
+    pub note: Option<String>,
+}
+
+/// What a handback did.
+#[derive(Debug, Clone, Serialize)]
+pub struct HandbackReport {
+    /// The epoch released, or `None` when the journal never took authority (a sidecar's journal).
+    pub released_epoch: Option<i64>,
+    /// The checked mirror the Python controller is started on.
+    pub mirror: MirrorReport,
+}
+
+/// Hands authority back: checks, releases, and builds and checks the mirror.
+pub fn handback(journal: &Journal, opts: &HandbackOpts) -> Result<HandbackReport, HandbackError> {
+    refuse_unmapped(&opts.flags)?;
+    refuse_open_attempts(journal)?;
+    let released_epoch = release(journal, opts)?;
+    let report = mirror::build(journal, &opts.mirror)?;
+    let head = journal.readers().head()?.map_or(0, |h| h.seq);
+    if report.watermark != head {
+        return Err(HandbackError::Behind {
+            mirror: report.watermark,
+            head,
+        });
+    }
+    Ok(HandbackReport {
+        released_epoch,
+        mirror: report,
+    })
+}
+
+fn refuse_unmapped(flags: &Flags) -> Result<(), HandbackError> {
+    let mapped: Vec<Flag> = mirror::maps().iter().map(|m| m.flag()).collect();
+    let unmapped: Vec<String> = flags
+        .iter()
+        .filter(|f| !mapped.contains(f))
+        .map(|f| f.to_string())
+        .collect();
+    if unmapped.is_empty() {
+        Ok(())
+    } else {
+        Err(HandbackError::UnmappedFlags(unmapped.join(", ")))
+    }
+}
+
+fn refuse_open_attempts(journal: &Journal) -> Result<(), HandbackError> {
+    let open: Vec<String> = journal
+        .readers()
+        .entities_of(ATTEMPT)?
+        .into_iter()
+        .filter(|doc| {
+            let state = doc
+                .status
+                .as_deref()
+                .or_else(|| doc.doc.get("state").and_then(serde_json::Value::as_str));
+            state.is_some_and(|s| BLOCKING_ATTEMPT_STATES.contains(&s))
+        })
+        .map(|doc| doc.id)
+        .collect();
+    if open.is_empty() {
+        Ok(())
+    } else {
+        Err(HandbackError::OpenAttempts(open.join(", ")))
+    }
+}
+
+/// Closes the open authority epoch and journals the release with it; `None` when no epoch is open.
+fn release(journal: &Journal, opts: &HandbackOpts) -> Result<Option<i64>, HandbackError> {
+    let epoch = journal.readers().epoch()?;
+    if epoch == 0 {
+        return Ok(None);
+    }
+    let open: Option<(String, Option<i64>)> = journal.readers().with(|c| {
+        c.query_row(
+            "SELECT holder, released_us FROM authority WHERE epoch = ?1",
+            [epoch],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(Into::into)
+    })?;
+    let Some((holder, None)) = open else {
+        return Ok(None);
+    };
+    let note = opts.note.clone().unwrap_or_else(|| "handback to v1".to_string());
+    let now = opts.now;
+    journal
+        .writer()
+        .submit(move |tx| {
+            tx.authority_release(epoch, &note, now)?;
+            tx.append(
+                vec![NewEvent {
+                    stream: AUTHORITY_STREAM.to_string(),
+                    event: Event::System(SystemEvent::AuthorityReleased(AuthorityReleased {
+                        epoch,
+                        holder,
+                        note: Some(note.clone()),
+                    })),
+                    actor: ACTOR.to_string(),
+                    cause: None,
+                    corr: None,
+                }],
+                now,
+            )?;
+            Ok(())
+        })
+        .wait()
+        .map_err(|e| HandbackError::Release(e.to_string()))?;
+    Ok(Some(epoch))
+}
+
+/// What [`install`] did.
+#[derive(Debug, Clone, Serialize)]
+pub struct Installed {
+    /// The v1 database written.
+    pub database: PathBuf,
+    /// Where the v1 database that was there was kept, if there was one.
+    pub kept: Option<PathBuf>,
+    pub artifacts: usize,
+    pub node_credentials: usize,
+}
+
+/// Installs a checked mirror into a v1 data directory: keeps the v1 database there beside under a dated name, then
+/// copies the mirror database, the artifact files and the node credential files. The Python controller must be stopped.
+pub fn install(mirror_db: &Path, v1_data_dir: &Path, stamp: &str) -> Result<Installed, HandbackError> {
+    let from = mirror_db.parent().unwrap_or(Path::new("."));
+    kordlet_proc::private_dir(v1_data_dir)?;
+    let database = v1_data_dir.join(MIRROR_DB);
+    let kept = if database.exists() {
+        let kept = v1_data_dir.join(format!("{MIRROR_DB}.before-handback-{stamp}"));
+        if kept.exists() {
+            return Err(HandbackError::Io(format!("{} already exists", kept.display())));
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let src = PathBuf::from(format!("{}{suffix}", database.display()));
+            if src.exists() {
+                std::fs::rename(&src, PathBuf::from(format!("{}{suffix}", kept.display())))?;
+            }
+        }
+        Some(kept)
+    } else {
+        None
+    };
+    copy_private(mirror_db, &database)?;
+    let artifacts = copy_dir(&from.join("artifacts"), &v1_data_dir.join("artifacts"))?;
+    let node_credentials = copy_dir(&from.join("node-credentials"), &v1_data_dir.join("node-credentials"))?;
+    Ok(Installed {
+        database,
+        kept,
+        artifacts,
+        node_credentials,
+    })
+}
+
+fn copy_dir(from: &Path, to: &Path) -> Result<usize, HandbackError> {
+    let Ok(entries) = std::fs::read_dir(from) else {
+        return Ok(0);
+    };
+    kordlet_proc::private_dir(to)?;
+    let mut count = 0;
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            copy_private(&entry.path(), &to.join(entry.file_name()))?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn copy_private(from: &Path, to: &Path) -> Result<(), HandbackError> {
+    let bytes = std::fs::read(from)?;
+    kordlet_proc::atomic_write(to, &bytes, true).map_err(|e| HandbackError::Io(format!("{}: {e}", to.display())))
+}
 
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
@@ -10,7 +253,8 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     Vec::new()
 }
 
-/// Registration point: starts this module's service, or returns `None` when it has nothing to run.
+/// Registration point: starts this module's service, or returns `None` when it has nothing to run. The handback is
+/// an offline admin command, so it runs no service.
 pub fn service(deps: &kordlet_controller::ServiceDeps) -> Option<kordlet_controller::ServiceHandle> {
     let _ = deps;
     None

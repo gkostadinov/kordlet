@@ -783,16 +783,25 @@ pub fn ops_for_row(row: &V1Row) -> RowOps {
     out
 }
 
-/// Rebuilds the manifest of the v1 database from the journal: every typed document, every passthrough row, every
-/// event with a v1 cursor and every transcript entry, in v1 hash form. Equal to the source manifest exactly when
-/// the import (and the tailer since) lost nothing.
-pub fn from_journal(journal: &Journal, pragmas: &Pragmas) -> Result<ImportManifest, ImportError> {
+/// Every v1 row the journal holds, per table: canonical primary key to `(primary key, hash form)`. Every typed
+/// document, every passthrough row, every event with a v1 cursor and every transcript entry; a table the import saw
+/// is present even when it has no rows. This is the inverse of the import; the mirror writes these rows and
+/// [`from_journal`] hashes them.
+pub type JournalRows = BTreeMap<String, BTreeMap<Vec<u8>, (Value, Value)>>;
+
+/// The v1 rows the journal holds ([`JournalRows`]).
+pub fn journal_rows(journal: &Journal, pragmas: &Pragmas) -> Result<JournalRows, ImportError> {
     let read = journal.readers();
     let names: Vec<String> = read
         .setting(TABLES_KEY)?
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
-    let mut roots: BTreeMap<String, RootBuilder> = names.iter().map(|n| (n.clone(), RootBuilder::default())).collect();
+    let mut rows: JournalRows = names.iter().map(|n| (n.clone(), BTreeMap::new())).collect();
+    let mut put = |table: &str, key: Value, form: Value| {
+        rows.entry(table.to_string())
+            .or_default()
+            .insert(canonical_json(&key), (key, form));
+    };
     for spec in TYPED {
         for doc in read.entities_of(spec.kind.clone())? {
             let Value::Object(map) = &doc.doc else { continue };
@@ -806,27 +815,44 @@ pub fn from_journal(journal: &Journal, pragmas: &Pragmas) -> Result<ImportManife
                 }
             }
             let form = join(spec, &doc.id, map, &volatile);
-            roots
-                .entry(spec.table.to_string())
-                .or_default()
-                .put(&json!([doc.id]), &form);
+            put(spec.table, json!([doc.id]), form);
         }
     }
     for (key, form) in import::settings::typed_rows(&read)? {
-        roots.entry("settings".to_string()).or_default().put(&key, &form);
+        put("settings", key, form);
     }
     for (key, form) in import::events::rows_from_journal(&read)? {
-        roots.entry("events".to_string()).or_default().put(&key, &form);
+        put("events", key, form);
     }
     for (key, form) in import::transcript::rows_from_journal(journal, pragmas)? {
-        roots.entry("transcript".to_string()).or_default().put(&key, &form);
+        put("transcript", key, form);
     }
     // Passthrough rows last: they override a typed row of the same key.
     for (table, key, form) in import::settings::passthrough_rows(&read)? {
-        roots.entry(table).or_default().put(&key, &form);
+        put(&table, key, form);
     }
-    let tables = roots.iter().map(|(name, root)| root.finish(name)).collect();
-    Ok(ImportManifest::seal(tables))
+    Ok(rows)
+}
+
+/// Rebuilds the manifest of the v1 database from the journal. Equal to the source manifest exactly when the import
+/// (and the tailer since) lost nothing.
+pub fn from_journal(journal: &Journal, pragmas: &Pragmas) -> Result<ImportManifest, ImportError> {
+    Ok(manifest_of(&journal_rows(journal, pragmas)?))
+}
+
+/// The manifest of a set of rows in hash form.
+pub fn manifest_of(rows: &JournalRows) -> ImportManifest {
+    let tables = rows
+        .iter()
+        .map(|(name, table)| {
+            let mut root = RootBuilder::default();
+            for (key, form) in table.values() {
+                root.put(key, form);
+            }
+            root.finish(name)
+        })
+        .collect();
+    ImportManifest::seal(tables)
 }
 
 /// Options of [`import`].
