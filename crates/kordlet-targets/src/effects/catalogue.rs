@@ -82,6 +82,117 @@ pub fn check_params(effect_type: &str, params: &Value) -> Result<(), CatalogueEr
     Ok(())
 }
 
+/// The largest artifact a hash-pinned effect takes (an image, a firmware file, a print job).
+pub const MAX_PINNED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Why a hash-pinned artifact was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PinError {
+    #[error("the artifact path must be absolute and must not look like an option")]
+    Path,
+    #[error("the artifact is not a regular file reached without a symlink")]
+    NotRegular,
+    #[error("the artifact is larger than {MAX_PINNED_BYTES} bytes")]
+    TooLarge,
+    #[error("the artifact does not hash to the permitted sha256")]
+    Hash,
+    #[error("the artifact cannot be read or staged: {0}")]
+    Io(String),
+}
+
+/// Reads a hash-pinned artifact: an absolute path that does not start with `-`, a regular file whose last component
+/// is not a symlink (and is the same file once opened), at most [`MAX_PINNED_BYTES`]; its bytes must hash to `sha`.
+pub fn read_pinned(path: &str, sha: &str) -> Result<Vec<u8>, PinError> {
+    use std::io::Read;
+    let p = std::path::Path::new(path);
+    if !p.is_absolute() || path.starts_with('-') {
+        return Err(PinError::Path);
+    }
+    let io = |e: std::io::Error| PinError::Io(e.kind().to_string());
+    let link = std::fs::symlink_metadata(p).map_err(io)?;
+    if !link.file_type().is_file() {
+        return Err(PinError::NotRegular);
+    }
+    let file = std::fs::File::open(p).map_err(io)?;
+    let meta = file.metadata().map_err(io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != link.dev() || meta.ino() != link.ino() {
+            return Err(PinError::NotRegular);
+        }
+    }
+    if !meta.is_file() {
+        return Err(PinError::NotRegular);
+    }
+    if meta.len() > MAX_PINNED_BYTES {
+        return Err(PinError::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PINNED_BYTES + 1).read_to_end(&mut bytes).map_err(io)?;
+    if bytes.len() as u64 > MAX_PINNED_BYTES {
+        return Err(PinError::TooLarge);
+    }
+    if kordlet_types::hash::sha256_hex(&bytes) != sha {
+        return Err(PinError::Hash);
+    }
+    Ok(bytes)
+}
+
+/// Copies checked bytes into the private, content-addressed stage `dir` (`<sha>.bin`, read-only) and returns that
+/// path: the tool is handed the copy, so the file that was hashed is the file that is written, whatever happens to
+/// the original afterwards.
+pub fn stage_pinned(dir: &std::path::Path, sha: &str, bytes: &[u8]) -> Result<std::path::PathBuf, PinError> {
+    use std::io::Write;
+    if !dir.is_absolute() || sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(PinError::Path);
+    }
+    let io = |e: std::io::Error| PinError::Io(e.kind().to_string());
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(io)?;
+    let dest = dir.join(format!("{sha}.bin"));
+    if read_pinned(&dest.to_string_lossy(), sha).is_ok() {
+        return Ok(dest);
+    }
+    let part = dir.join(format!("{sha}.{}.part", std::process::id()));
+    let _ = std::fs::remove_file(&part);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)
+        .map_err(io)?;
+    f.write_all(bytes).and_then(|()| f.sync_all()).map_err(io)?;
+    let mut perms = f.metadata().map_err(io)?.permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&part, perms).map_err(io)?;
+    let _ = std::fs::remove_file(&dest);
+    std::fs::rename(&part, &dest).map_err(io)?;
+    Ok(dest)
+}
+
+/// Re-checks a staged artifact right before it is used: under `dir`, named by its hash, still hashing to it. Returns
+/// the hash.
+pub fn recheck_staged(dir: &std::path::Path, path: &str) -> Result<String, PinError> {
+    let p = std::path::Path::new(path);
+    if p.parent() != Some(dir) {
+        return Err(PinError::Path);
+    }
+    let sha = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(".bin"))
+        .ok_or(PinError::Path)?
+        .to_string();
+    read_pinned(path, &sha)?;
+    Ok(sha)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,5 +219,29 @@ mod tests {
             check_params("rm.everything", &json!({})),
             Err(CatalogueError::Unknown("rm.everything".into()))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pinned_artifact_is_a_regular_file_by_its_hash_and_is_used_from_a_private_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("fw.bin");
+        std::fs::write(&real, b"firmware").unwrap();
+        let sha = kordlet_types::hash::sha256_hex(b"firmware");
+        let path = real.to_string_lossy().into_owned();
+        assert!(read_pinned(&path, &sha).is_ok());
+        assert_eq!(read_pinned("fw.bin", &sha), Err(PinError::Path), "relative");
+        assert_eq!(read_pinned(&path, &"0".repeat(64)), Err(PinError::Hash));
+        let link = tmp.path().join("link.bin");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(read_pinned(&link.to_string_lossy(), &sha), Err(PinError::NotRegular));
+        assert_eq!(read_pinned("/dev/zero", &sha), Err(PinError::NotRegular));
+        let stage = tmp.path().join("stage");
+        let staged = stage_pinned(&stage, &sha, b"firmware").unwrap();
+        // The original is swapped after the check: the staged copy is what is used, and it still checks.
+        std::fs::write(&real, b"evil").unwrap();
+        assert_eq!(recheck_staged(&stage, &staged.to_string_lossy()).unwrap(), sha);
+        assert!(recheck_staged(&stage, &path).is_err(), "only staged files");
+        assert_eq!(stage_pinned(&stage, &sha, b"firmware").unwrap(), staged, "idempotent");
     }
 }

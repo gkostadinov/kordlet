@@ -10,7 +10,7 @@ mod hv {
     use kordlet_testkit::fake_hv::FakeHv;
     use serde_json::{Value, json};
 
-    fn node(api: Arc<FakeHv>) -> HvNode {
+    fn node(api: Arc<FakeHv>, stage: &std::path::Path) -> HvNode {
         HvNode::new(
             HvProfile {
                 uri: "hv:lab".into(),
@@ -18,6 +18,7 @@ mod hv {
                 controller_host: false,
             },
             api,
+            stage.to_path_buf(),
         )
     }
 
@@ -49,7 +50,7 @@ mod hv {
         std::fs::write(&image, b"disk image").unwrap();
         let sha = kordlet_types::hash::sha256_hex(b"disk image");
         let api = Arc::new(FakeHv::new(&[(101, "running", "ok")]));
-        let n = node(api.clone());
+        let n = node(api.clone(), &tmp.path().join("stage"));
         let g = kordlet_testkit::sut::test_grant();
         let t = TargetSpec { uri: "hv:lab".into() };
         let run = |e: EffectRequest| {
@@ -57,10 +58,7 @@ mod hv {
             let plan = n.plan(&e, &facts).unwrap();
             let ack = block(n.perform(&g, &plan.steps[0])).unwrap();
             let after = block(n.observe(&g, &t)).unwrap();
-            let held = plan
-                .postconditions
-                .iter()
-                .all(|p| p.holds(&after) || p.key.starts_with("disk:"));
+            let held = plan.postconditions.iter().all(|p| p.holds(&after));
             (ack.outcome, held)
         };
         assert_eq!(
@@ -72,13 +70,37 @@ mod hv {
             (Outcome::Exited(0), true)
         );
         let write = json!({"vmid": 101, "disk": "scsi0", "image": image.display().to_string(), "sha256": sha});
-        assert_eq!(run(req("disk.write_image", write)).0, Outcome::Exited(0));
+        // The original is swapped after the plan: the checked copy is what is written, and the read-back holds.
+        let facts = block(n.observe(&g, &t)).unwrap();
+        let plan = n.plan(&req("disk.write_image", write.clone()), &facts).unwrap();
+        std::fs::write(&image, b"something else").unwrap();
+        assert_eq!(
+            block(n.perform(&g, &plan.steps[0])).unwrap().outcome,
+            Outcome::Exited(0)
+        );
+        let after = block(n.observe(&g, &t)).unwrap();
+        assert!(plan.postconditions[0].holds(&after), "the disk fact is observed");
         assert_eq!(
             api.disk_sha256(101, "scsi0").unwrap(),
             sha,
             "the hash reads back after the write"
         );
         assert_eq!(run(req("vm.start", json!({"vmid": 101}))), (Outcome::Exited(0), true));
+        // A write whose read-back differs is a failed step, and the postcondition does not hold.
+        std::fs::write(&image, b"disk image").unwrap();
+        api.corrupt_writes();
+        assert_eq!(run(req("disk.write_image", write)), (Outcome::Exited(1), false));
+        // A step this driver did not plan is never sent.
+        let calls = api.calls().len();
+        let garbled = kordlet_targets::driver::PlanStep {
+            effect_type: "vm.start".into(),
+            target: "hv:lab".into(),
+            argv: vec!["hv".into(), "start".into()],
+            stdin: None,
+            dry_run: false,
+        };
+        assert_eq!(block(n.perform(&g, &garbled)).unwrap().outcome, Outcome::NotSent);
+        assert_eq!(api.calls().len(), calls);
         // The agent dies: a synced shutdown has an unknown outcome, then the guarded reset is planned.
         api.kill_agent(101);
         assert_eq!(run(req("vm.shutdown_synced", json!({"vmid": 101}))).0, Outcome::Unknown);
@@ -92,7 +114,7 @@ mod hv {
         let image = tmp.path().join("img.raw");
         std::fs::write(&image, b"disk image").unwrap();
         let api = Arc::new(FakeHv::new(&[(101, "running", "dead"), (202, "running", "dead")]));
-        let n = node(api.clone());
+        let n = node(api.clone(), &tmp.path().join("stage"));
         let dead = |v: &[u32]| Facts {
             values: v.iter().map(|v| (format!("agent:{v}"), "dead".to_string())).collect(),
             ..Facts::default()
@@ -127,6 +149,7 @@ mod hv {
                 controller_host: true,
             },
             api,
+            tmp.path().join("stage"),
         );
         assert!(ctl.controller_affecting("host.reboot"));
     }

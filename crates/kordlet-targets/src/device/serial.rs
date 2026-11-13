@@ -1,12 +1,16 @@
 //! The attached-device target (`ARCHITECTURE.md` 8.2, P8-09): flash a development board, dispatch a job to a printer,
 //! under the same rules as every other effect.
 //!
-//! `plan` requires the exclusive lease on the device URI (the fact `lease:<uri>` reads `held`) and that the identity
-//! read from the port equals the profile's serial, and checks that the image or job file hashes to the permitted
-//! sha256 before anything is written. `perform` runs the enrolled tool once with that file and never retries; a
-//! confirmation is read back only (the firmware hash the device reports); an unknown outcome is observed, never
-//! resent. Tiers come from the profile: a `bench` flash is tier 2, everything else tier 3, every dispatch tier 3.
+//! `plan` requires the exclusive lease on the device URI (the fact `lease:<uri>` reads `held`; the custody executor
+//! adds it from its own fences, never the device) and that the identity read from the port equals the profile's
+//! serial. It reads the image or job file as a hash-pinned artifact (absolute, regular, bounded, hashing to the
+//! permitted sha256) and hands the tool a private staged copy, so the bytes checked are the bytes written. `perform`
+//! re-checks the staged copy and re-reads the identity on the port right before the one run of the enrolled tool
+//! (which may also take `{serial}` to check it itself), and never retries; a confirmation is read back only (the
+//! firmware hash the device reports); an unknown outcome is observed, never resent. Tiers come from the profile: a
+//! `bench` flash is tier 2, everything else tier 3, every dispatch tier 3.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +25,7 @@ use super::profile::DeviceProfile;
 use crate::driver::{
     Ack, EffectPlan, EffectRequest, Outcome, PlanStep, Refusal, TargetDriver, TargetManifest, TargetSpec,
 };
+use crate::effects::catalogue::{read_pinned, recheck_staged, stage_pinned};
 use crate::facts::{Expect, Facts};
 
 /// How long one device tool run may take.
@@ -30,14 +35,17 @@ pub const TOOL_DEADLINE: Duration = Duration::from_secs(900);
 pub struct DeviceTarget {
     pub profile: DeviceProfile,
     runner: Arc<dyn Runner>,
+    /// The custody process's private directory the checked artifacts are staged in (absolute).
+    stage: PathBuf,
     manifest: TargetManifest,
 }
 
 impl DeviceTarget {
-    pub fn new(profile: DeviceProfile, runner: Arc<dyn Runner>) -> DeviceTarget {
+    pub fn new(profile: DeviceProfile, runner: Arc<dyn Runner>, stage: PathBuf) -> DeviceTarget {
         DeviceTarget {
             profile,
             runner,
+            stage,
             manifest: TargetManifest {
                 kind: "device".into(),
                 effects: vec![
@@ -120,14 +128,12 @@ impl TargetDriver for DeviceTarget {
         if let Some(r) = self.refusal(effect, facts) {
             return Err(r);
         }
-        // The file must hash to the permitted sha256 before anything is written.
-        let bytes = std::fs::read(&file).map_err(|_| Refusal::new("the image or job file cannot be read"))?;
-        if kordlet_types::hash::sha256_hex(&bytes) != sha {
-            return Err(Refusal::new("the file does not hash to the permitted sha256"));
-        }
+        // The file must hash to the permitted sha256 before anything is written, and the tool gets the checked copy.
+        let bytes = read_pinned(&file, &sha).map_err(|e| Refusal::new(e.to_string()))?;
+        let staged = stage_pinned(&self.stage, &sha, &bytes).map_err(|e| Refusal::new(e.to_string()))?;
         let argv = self
             .profile
-            .argv(&effect.effect_type, &file)
+            .argv(&effect.effect_type, &staged.to_string_lossy())
             .ok_or_else(|| Refusal::new("no enrolled tool for that effect"))?;
         let postconditions = if effect.effect_type == "device.flash" {
             vec![Expect {
@@ -203,6 +209,27 @@ impl TargetDriver for DeviceTarget {
                     stdout_sha256: None,
                 });
             }
+            if step.effect_type != "device.read_identity" {
+                // Right before the run: the staged copy still checks and the board on the port is still this one.
+                let staged: Vec<&String> = step
+                    .argv
+                    .iter()
+                    .filter(|a| std::path::Path::new(a.as_str()).parent() == Some(self.stage.as_path()))
+                    .collect();
+                let staged_ok = !staged.is_empty() && staged.iter().all(|a| recheck_staged(&self.stage, a).is_ok());
+                let identity = self
+                    .profile
+                    .argv("device.read_identity", "")
+                    .and_then(|argv| self.run(&argv).ok())
+                    .filter(|(code, timed_out, _)| *code == Some(0) && !timed_out)
+                    .map(|(_, _, out)| out);
+                if !staged_ok || identity.as_deref() != Some(self.profile.serial.as_str()) {
+                    return Ok(Ack {
+                        outcome: Outcome::NotSent,
+                        stdout_sha256: None,
+                    });
+                }
+            }
             // Once: a lost answer is unknown, to be read back, never a second flash.
             let outcome = match self.run(&step.argv) {
                 Ok((Some(c), false, _)) => Outcome::Exited(c),
@@ -267,40 +294,53 @@ mod tests {
     }
 
     #[test]
-    fn a_wrong_serial_a_missing_lease_or_a_wrong_image_refuse_before_anything_is_written() {
+    fn a_wrong_serial_a_missing_lease_or_a_wrong_image_refuse_before_anything_is_staged() {
         let tmp = tempfile::tempdir().unwrap();
         let image = tmp.path().join("fw.bin");
         std::fs::write(&image, b"firmware").unwrap();
         let sha = kordlet_types::hash::sha256_hex(b"firmware");
         let fake = Arc::new(FakeDevice::new("SN42"));
-        let d = DeviceTarget::new(profile("bench"), fake.clone());
+        let stage = tmp.path().join("stage");
+        let d = DeviceTarget::new(profile("bench"), fake.clone(), stage.clone());
         let f = image.display().to_string();
-        assert!(
-            d.plan(&request("device.flash", &f, &sha), &facts("SN99", "held"))
-                .is_err(),
-            "serial mismatch"
-        );
-        assert!(
-            d.plan(&request("device.flash", &f, &sha), &facts("SN42", "free"))
-                .is_err(),
-            "no lease"
-        );
-        assert!(
-            d.plan(&request("device.flash", &f, &"0".repeat(64)), &facts("SN42", "held"))
-                .is_err(),
-            "wrong hash"
-        );
-        assert!(fake.runs().is_empty(), "nothing was written");
+        for (req, facts, why) in [
+            (
+                request("device.flash", &f, &sha),
+                facts("SN99", "held"),
+                "serial mismatch",
+            ),
+            (request("device.flash", &f, &sha), facts("SN42", "free"), "no lease"),
+            (
+                request("device.flash", &f, &"0".repeat(64)),
+                facts("SN42", "held"),
+                "wrong hash",
+            ),
+            (
+                request("device.flash", "fw.bin", &sha),
+                facts("SN42", "held"),
+                "relative path",
+            ),
+        ] {
+            assert!(d.plan(&req, &facts).is_err(), "{why}");
+        }
+        assert!(!stage.exists(), "nothing was staged, so nothing can be written");
         let plan = d
             .plan(&request("device.flash", &f, &sha), &facts("SN42", "held"))
             .unwrap();
         assert_eq!(plan.tier, 2, "a bench flash is tier 2");
+        assert!(
+            plan.steps[0]
+                .argv
+                .iter()
+                .any(|a| a.starts_with(&*stage.to_string_lossy())),
+            "the tool gets the staged copy, not the original"
+        );
         assert_eq!(
             plan.postconditions[0].equals.as_deref(),
             Some(sha.as_str()),
             "confirmed by read-back"
         );
-        let lab = DeviceTarget::new(profile("lab"), fake.clone());
+        let lab = DeviceTarget::new(profile("lab"), fake.clone(), stage.clone());
         assert_eq!(
             lab.plan(&request("device.flash", &f, &sha), &facts("SN42", "held"))
                 .unwrap()
@@ -317,28 +357,25 @@ mod tests {
     }
 
     #[test]
-    fn a_flash_is_sent_once_and_a_lost_answer_is_read_back_not_resent() {
+    fn a_swapped_original_still_flashes_the_checked_bytes_and_a_swapped_board_is_not_flashed() {
         let tmp = tempfile::tempdir().unwrap();
         let image = tmp.path().join("fw.bin");
         std::fs::write(&image, b"firmware").unwrap();
         let sha = kordlet_types::hash::sha256_hex(b"firmware");
-        let fake = Arc::new(FakeDevice::new("SN42").losing_flash());
-        let d = DeviceTarget::new(profile("bench"), fake.clone());
+        let fake = Arc::new(FakeDevice::new("SN42"));
+        let d = DeviceTarget::new(profile("bench"), fake.clone(), tmp.path().join("stage"));
         let plan = d
             .plan(
                 &request("device.flash", &image.display().to_string(), &sha),
                 &facts("SN42", "held"),
             )
             .unwrap();
+        std::fs::write(&image, b"evil").unwrap();
         let g = kordlet_testkit::sut::test_grant();
-        let ack = block(d.perform(&g, &plan.steps[0])).unwrap();
-        assert_eq!(ack.outcome, Outcome::Unknown);
         assert_eq!(
-            fake.runs().iter().filter(|r| r.contains(&"flash".to_string())).count(),
-            1,
-            "one flash"
+            block(d.perform(&g, &plan.steps[0])).unwrap().outcome,
+            Outcome::Exited(0)
         );
-        // The flash did land: the read-back shows the firmware, which is how the outcome is learned.
         let seen = block(d.observe(
             &g,
             &TargetSpec {
@@ -346,6 +383,76 @@ mod tests {
             },
         ))
         .unwrap();
-        assert!(plan.postconditions[0].holds(&seen));
+        assert!(plan.postconditions[0].holds(&seen), "the checked image is what landed");
+        // Another board answers on the port between observation and the flash: nothing is sent.
+        let other = Arc::new(FakeDevice::new("SN99"));
+        let swapped = DeviceTarget::new(profile("bench"), other.clone(), tmp.path().join("stage"));
+        assert_eq!(
+            block(swapped.perform(&g, &plan.steps[0])).unwrap().outcome,
+            Outcome::NotSent
+        );
+        assert!(!other.runs().iter().any(|r| r.contains(&"flash".to_string())));
+    }
+
+    #[test]
+    fn through_the_executor_the_lease_comes_from_the_fences_and_a_lost_flash_is_read_back_not_resent() {
+        use crate::effects::executor::{Custody, perform};
+        use crate::effects::intent::IntentStore;
+        use kordlet_secrets::sign::{PERMIT, Signer};
+        use kordlet_types::receipt::{Permit, permit_signing_bytes};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("fw.bin");
+        std::fs::write(&image, b"firmware").unwrap();
+        let sha = kordlet_types::hash::sha256_hex(b"firmware");
+        let fake = Arc::new(FakeDevice::new("SN42").losing_flash());
+        let d = DeviceTarget::new(profile("bench"), fake.clone(), tmp.path().join("stage"));
+        let uri = d.profile.uri.clone();
+        let params = serde_json::json!({"file": image.display().to_string(), "sha256": sha});
+        let payload = serde_json::json!({"effect_type": "device.flash", "targets": [uri], "params": params});
+        let controller = Signer::from_seed(&[1; 32]);
+        let custody = |fence: u64| Custody {
+            permit_key: controller.public_key(),
+            signer: Signer::from_seed(&[2; 32]),
+            intents: IntentStore::open(&tmp.path().join(format!("intents-{fence}"))).unwrap(),
+            receipts_dir: tmp.path().join(format!("receipts-{fence}")),
+            fences: [(uri.clone(), fence)].into(),
+            epoch: 7,
+            produced_by: serde_json::Map::new(),
+        };
+        let permit = Permit {
+            effect: "device.flash".into(),
+            payload_sha256: crate::effects::permit::payload_sha256(&payload),
+            attempt: 1,
+            fences: [(uri.clone(), 4)].into(),
+            source: "grant:g".into(),
+            not_before_us: 0,
+            expires_at_us: 1_000,
+            nonce: "n1".into(),
+            epoch: 7,
+        };
+        let sig = controller.sign(PERMIT, &permit_signing_bytes(&permit)).to_hex();
+        let mut req = request("device.flash", &image.display().to_string(), &sha);
+        req.now_us = 10;
+        let g = kordlet_testkit::sut::test_grant();
+        let t = TargetSpec { uri: uri.clone() };
+        let r = block(perform(&custody(4), &g, &d, &t, &permit, &sig, &payload, &req, 10)).unwrap();
+        assert_eq!(r.observed["steps"][0]["outcome"], "unknown", "the answer was lost");
+        assert_eq!(
+            fake.runs().iter().filter(|r| r.contains(&"flash".to_string())).count(),
+            1,
+            "sent once, never again"
+        );
+        assert_eq!(
+            r.observed["postconditions"][0]["holds"], true,
+            "the read-back shows it landed"
+        );
+        // A permit whose fence is no longer the current lease is refused, and nothing runs.
+        let stale = block(perform(&custody(5), &g, &d, &t, &permit, &sig, &payload, &req, 10));
+        assert!(stale.is_err());
+        assert_eq!(
+            fake.runs().iter().filter(|r| r.contains(&"flash".to_string())).count(),
+            1
+        );
     }
 }

@@ -2,4 +2,4 @@
 package = "P8-10"
 
 [added]
-kordlet-worker = 2
+kordlet-worker = 3

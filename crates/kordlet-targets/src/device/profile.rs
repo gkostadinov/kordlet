@@ -1,8 +1,8 @@
 //! The attached-device profile (`ARCHITECTURE.md` 8.2, P8-09).
 //!
 //! Private configuration, never auto-detected: the port, the expected serial, the blast-radius class and the
-//! enrolled argv of the device tool for `read_identity`, `flash` and `dispatch` (with `{port}` and `{file}` filled in
-//! by Kordlet, never by a model). Class `bench` is tier 2 and may sit under a standing grant; every other class, and
+//! enrolled argv of the device tool for `read_identity`, `flash` and `dispatch` (with `{port}`, `{serial}` and `{file}`
+//! filled in by Kordlet, never by a model; a tool that takes `{serial}` checks the board in the same run). Class `bench` is tier 2 and may sit under a standing grant; every other class, and
 //! every `dispatch`, is tier 3.
 
 use serde::Deserialize;
@@ -34,7 +34,7 @@ impl DeviceProfile {
         }
     }
 
-    /// The enrolled argv of an effect with `{port}` and `{file}` filled in.
+    /// The enrolled argv of an effect with `{port}`, `{serial}` and `{file}` filled in.
     pub fn argv(&self, effect_type: &str, file: &str) -> Option<Vec<String>> {
         let template = match effect_type {
             "device.read_identity" => &self.read_identity,
@@ -46,7 +46,11 @@ impl DeviceProfile {
         (!template.is_empty()).then(|| {
             template
                 .iter()
-                .map(|a| a.replace("{port}", &self.port).replace("{file}", file))
+                .map(|a| {
+                    a.replace("{port}", &self.port)
+                        .replace("{serial}", &self.serial)
+                        .replace("{file}", file)
+                })
                 .collect()
         })
     }

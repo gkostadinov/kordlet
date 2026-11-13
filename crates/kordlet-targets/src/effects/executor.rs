@@ -7,7 +7,9 @@
 //!    must accept both the parameters and the argv (a tier 3 type never takes a raw command);
 //! 2. the permit's signature, payload hash, time window, fences and epoch;
 //! 3. a dry run stops here with a `not_sent` receipt: the plan only, no observation, no traffic, no nonce spent;
-//! 4. the preconditions are re-observed on the target and must hold; a tier 2+ effect needs a fence for every target;
+//! 4. the preconditions are re-observed on the target and must hold (a `lease:<target>` fact is the custody process's
+//!    own: `held` when the permit's fence for that target is the current one, never the target's word); a tier 2+
+//!    effect needs a fence for every target;
 //! 5. the intent record is created with an exclusive create, named by the nonce: an existing one means "inspect, do
 //!    not start again" and nothing is performed (a crash at any later point leaves that record);
 //! 6. each step is sent once through the driver; any step that does not exit 0 stops the remaining ones;
@@ -155,7 +157,13 @@ pub async fn perform(
             ),
         ));
     }
-    let before = driver.observe(g, target).await.map_err(|_| PerformError::Observe)?;
+    let mut before = driver.observe(g, target).await.map_err(|_| PerformError::Observe)?;
+    before.values.retain(|k, _| !k.starts_with("lease:"));
+    for t in &targets {
+        if permit.fences.get(*t).is_some_and(|f| c.fences.get(*t) == Some(f)) {
+            before.values.insert(format!("lease:{t}"), "held".into());
+        }
+    }
     let plan = driver
         .plan(request, &before)
         .map_err(|r| PerformError::Refused(r.reason))?;

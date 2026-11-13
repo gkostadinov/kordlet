@@ -1,8 +1,10 @@
 //! The hypervisor node target (`ARCHITECTURE.md` 8.2, P8-06).
 //!
 //! A closed catalogue over the node's API ([`HvApi`]): inventory, snapshot, `vm.start`, `vm.shutdown_synced` (the
-//! guest agent syncs and shuts down), `vm.reset_guarded`, `disk.write_image{sha256}` (the image's hash asserted before
-//! the write and read back after it), console capture and `host.reboot` (tier 3, and controller-affecting when the
+//! guest agent syncs and shuts down), `vm.reset_guarded`, `disk.write_image{sha256}` (the image read as a hash-pinned
+//! artifact and staged as a private copy before any traffic, re-checked right before the write, and the disk's hash
+//! read back after it: a different read-back is a failed step, and the disk's `disk:<vmid>:<disk>` fact is observed
+//! so the receipt's postcondition sees it), console capture and `host.reboot` (tier 3, and controller-affecting when the
 //! controller runs on that host). Every effect takes typed parameters; nothing builds a command from text.
 //!
 //! A dead guest agent yields `unknown`, then observation, then the guarded VM-only reset path: a reset is planned only
@@ -10,7 +12,9 @@
 //! never as a blind retry. Guest and host identity in observations (VM names, UUIDs, MAC addresses) is evidence the
 //! receipts keep and exports mask (`kordlet_types::receipt::without_identity`).
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use kordlet_net::LiveGrant;
 use kordlet_types::BoxFut;
@@ -20,6 +24,7 @@ use serde_json::Value;
 use crate::driver::{
     Ack, EffectPlan, EffectRequest, Outcome, PlanStep, Refusal, TargetDriver, TargetManifest, TargetSpec,
 };
+use crate::effects::catalogue::{read_pinned, recheck_staged, stage_pinned};
 use crate::facts::{Expect, Facts};
 
 /// The node's API, as the driver uses it (the real one over the hypervisor's API; a fake in tests).
@@ -51,6 +56,10 @@ pub struct HvProfile {
 pub struct HvNode {
     pub profile: HvProfile,
     api: Arc<dyn HvApi>,
+    /// The custody process's private directory checked images are staged in (absolute).
+    stage: PathBuf,
+    /// Disks a write was planned for: their hashes are observed (`disk:<vmid>:<disk>`).
+    disks: Mutex<BTreeSet<(u32, String)>>,
     manifest: TargetManifest,
 }
 
@@ -74,10 +83,12 @@ fn vmid(params: &Value) -> Option<u32> {
 }
 
 impl HvNode {
-    pub fn new(profile: HvProfile, api: Arc<dyn HvApi>) -> HvNode {
+    pub fn new(profile: HvProfile, api: Arc<dyn HvApi>, stage: PathBuf) -> HvNode {
         HvNode {
             profile,
             api,
+            stage,
+            disks: Mutex::new(BTreeSet::new()),
             manifest: TargetManifest {
                 kind: "hv_node".into(),
                 effects: NODE_EFFECTS.iter().map(|e| e.to_string()).collect(),
@@ -197,10 +208,11 @@ impl TargetDriver for HvNode {
                 if disk.is_empty() || !disk.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
                     return Err(Refusal::new("the effect names no disk"));
                 }
-                // The image's hash is asserted before any traffic.
-                let bytes = std::fs::read(image).map_err(|_| Refusal::new("the image cannot be read"))?;
-                if kordlet_types::hash::sha256_hex(&bytes) != sha {
-                    return Err(Refusal::new("the image does not hash to the permitted sha256"));
+                // The image's hash is asserted before any traffic, and the write uses the checked copy.
+                let bytes = read_pinned(image, sha).map_err(|e| Refusal::new(e.to_string()))?;
+                let staged = stage_pinned(&self.stage, sha, &bytes).map_err(|e| Refusal::new(e.to_string()))?;
+                if let Ok(mut d) = self.disks.lock() {
+                    d.insert((v, disk.to_string()));
                 }
                 let post = vec![Expect {
                     key: format!("disk:{v}:{disk}"),
@@ -210,7 +222,7 @@ impl TargetDriver for HvNode {
                     vec![step(
                         effect,
                         "write_image",
-                        &[v.to_string(), disk.to_string(), image.to_string()],
+                        &[v.to_string(), disk.to_string(), staged.to_string_lossy().into_owned()],
                     )],
                     vec![],
                     post,
@@ -244,6 +256,16 @@ impl TargetDriver for HvNode {
                 facts.values.insert(format!("vm:{v}"), state);
                 facts.values.insert(format!("agent:{v}"), agent);
             }
+            let disks: Vec<(u32, String)> = self
+                .disks
+                .lock()
+                .map(|d| d.iter().cloned().collect())
+                .unwrap_or_default();
+            for (v, disk) in disks {
+                if let Ok(sha) = self.api.disk_sha256(v, &disk) {
+                    facts.values.insert(format!("disk:{v}:{disk}"), sha);
+                }
+            }
             Ok(facts)
         })
     }
@@ -256,22 +278,52 @@ impl TargetDriver for HvNode {
                     stdout_sha256: None,
                 });
             }
-            let arg = |i: usize| s.argv.get(i).cloned().unwrap_or_default();
-            let vm = || arg(2).parse::<u32>().unwrap_or(0);
-            let result = match arg(1).as_str() {
+            let not_sent = Ok(Ack {
+                outcome: Outcome::NotSent,
+                stdout_sha256: None,
+            });
+            // A step this driver did not plan (a missing or garbled argument) is never sent.
+            let arg = |i: usize| s.argv.get(i).filter(|a| !a.is_empty()).cloned();
+            let op = arg(1).unwrap_or_default();
+            let vm = match (op.as_str(), arg(2).map(|a| a.parse::<u32>())) {
+                ("inventory" | "reboot_host", _) => 0,
+                (_, Some(Ok(v))) => v,
+                _ => return not_sent,
+            };
+            let result = match op.as_str() {
                 "inventory" => self.api.inventory().map(|_| ()),
-                "console" => self.api.console(vm()).map(|_| ()),
-                "snapshot" => self.api.snapshot(vm(), &arg(3)),
-                "start" => self.api.start(vm()),
-                "shutdown_synced" => self.api.shutdown_synced(vm()),
-                "reset" => self.api.reset(vm()),
+                "console" => self.api.console(vm).map(|_| ()),
+                "snapshot" => match arg(3) {
+                    Some(name) => self.api.snapshot(vm, &name),
+                    None => return not_sent,
+                },
+                "start" => self.api.start(vm),
+                "shutdown_synced" => self.api.shutdown_synced(vm),
+                "reset" => self.api.reset(vm),
                 "write_image" => {
-                    let r = self.api.write_image(vm(), &arg(3), &arg(4));
-                    // The hash is read back after the write; the receipt's postcondition compares it.
-                    r.and_then(|()| self.api.disk_sha256(vm(), &arg(3)).map(|_| ()))
+                    let (Some(disk), Some(image)) = (arg(3), arg(4)) else {
+                        return not_sent;
+                    };
+                    // Right before the write: the staged copy is still the checked image.
+                    let Ok(sha) = recheck_staged(&self.stage, &image) else {
+                        return not_sent;
+                    };
+                    if let Err(e) = self.api.write_image(vm, &disk, &image) {
+                        Err(e)
+                    } else {
+                        // The hash is read back after the write: a different one is a failed write.
+                        return Ok(Ack {
+                            outcome: match self.api.disk_sha256(vm, &disk) {
+                                Ok(read) if read == sha => Outcome::Exited(0),
+                                Ok(_) => Outcome::Exited(1),
+                                Err(_) => Outcome::Unknown,
+                            },
+                            stdout_sha256: None,
+                        });
+                    }
                 }
                 "reboot_host" => self.api.reboot_host(),
-                _ => Err("not in the catalogue".into()),
+                _ => return not_sent,
             };
             // An answer that did not come (a dead agent, a lost API call) is unknown: observe, never resend.
             Ok(Ack {

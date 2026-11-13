@@ -67,29 +67,69 @@ pub(crate) struct AppParams {
     pub(crate) envelope: Option<kordlet_kit::hooks::Envelope>,
 }
 
-/// The permission prompt a Codex approval request asks, as declared data: a command's argv or the changed paths.
+/// The permission prompt a Codex approval request asks, as declared data: a command's argv and working directory,
+/// or every path a change names. `None`, and so a decline, for anything not fully understood: a non-string argument,
+/// a change entry without a path, a command line a shell would not split on whitespace alone.
 pub fn permission_ask(method: &str, params: &Value) -> Option<kordlet_kit::hooks::PermissionAsk> {
     use kordlet_kit::hooks::PermissionAsk;
+    let text = |v: &Value| v.as_str().map(str::to_string);
     match method {
         "item/commandExecution/requestApproval" => {
             let argv: Vec<String> = match params.get("command") {
-                Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
-                // A command line is split on whitespace only: anything a shell would read differently is declined.
-                Some(Value::String(s)) => s.split_whitespace().map(str::to_string).collect(),
+                Some(Value::Array(a)) => a.iter().map(text).collect::<Option<_>>()?,
+                Some(Value::String(s)) => {
+                    // Whitespace is the only separator understood: a quote, an escape, a glob, an expansion or a
+                    // control character (a newline is a second command) would make the shell run something else.
+                    let shell = |c: char| (c.is_control() && c != '\t') || "*?~(){}[]\\'\"!#;|&`$<>".contains(c);
+                    if s.chars().any(shell) {
+                        return None;
+                    }
+                    s.split([' ', '\t'])
+                        .filter(|w| !w.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                }
                 _ => return None,
             };
-            Some(PermissionAsk::Command { argv })
+            let cwd = params.get("cwd").and_then(Value::as_str).map(str::to_string);
+            Some(PermissionAsk::Command { argv, cwd })
         }
         "item/fileChange/requestApproval" => {
-            let paths: Vec<String> = match params.get("changes").or_else(|| params.get("paths")) {
-                Some(Value::Object(m)) => m.keys().cloned().collect(),
-                Some(Value::Array(a)) => a
-                    .iter()
-                    .filter_map(|c| c.as_str().or_else(|| c.get("path").and_then(Value::as_str)))
-                    .map(str::to_string)
-                    .collect(),
-                _ => return None,
+            // A rename's destination is a path written too.
+            let dest = |c: &Value| -> Option<Option<String>> {
+                match c.get("move_path").or_else(|| c.get("movePath")) {
+                    None | Some(Value::Null) => Some(None),
+                    Some(v) => text(v).map(Some),
+                }
             };
+            let mut paths: Vec<String> = Vec::new();
+            match params.get("changes").or_else(|| params.get("paths")) {
+                Some(Value::Object(m)) => {
+                    for (path, change) in m {
+                        paths.push(path.clone());
+                        paths.extend(dest(change)?);
+                    }
+                }
+                Some(Value::Array(a)) => {
+                    for c in a {
+                        let path = c
+                            .as_str()
+                            .map(str::to_string)
+                            .or_else(|| c.get("path").and_then(text))?;
+                        paths.push(path);
+                        if c.is_object() {
+                            paths.extend(dest(c)?);
+                        }
+                    }
+                }
+                None if params.get("grantRoot").is_some() => {}
+                _ => return None,
+            }
+            // A request for write access to a whole root for the rest of the session.
+            match params.get("grantRoot") {
+                None | Some(Value::Null) => {}
+                Some(v) => paths.push(text(v)?),
+            }
             Some(PermissionAsk::FileChange { paths })
         }
         _ => None,
@@ -957,7 +997,7 @@ mod permission_tests {
             hosts: vec![],
         };
         let decline = json!({"decision": "decline"});
-        let cmd = |c: Value| json!({"threadId": "t", "command": c});
+        let cmd = |c: Value| json!({"threadId": "t", "command": c, "cwd": "/work/card-1"});
         let (a, _, _) = answer_permission(
             "item/commandExecution/requestApproval",
             &cmd(json!(["cargo", "test"])),
@@ -988,6 +1028,44 @@ mod permission_tests {
             &decline,
         );
         assert_eq!(a, json!({"decision": "accept"}));
+        // What is not fully understood is declined.
+        for (method, params) in [
+            (
+                "item/commandExecution/requestApproval",
+                cmd(json!("cargo test\nrm -rf ~/x")),
+            ),
+            ("item/commandExecution/requestApproval", cmd(json!("cargo test 'a b'"))),
+            (
+                "item/commandExecution/requestApproval",
+                cmd(json!(["cargo", "test", 1])),
+            ),
+            (
+                "item/commandExecution/requestApproval",
+                json!({"command": ["cargo", "test"], "cwd": "/"}),
+            ),
+            (
+                "item/fileChange/requestApproval",
+                json!({"changes": [{"path": "/work/card-1/a.rs"}, {"kind": "add"}]}),
+            ),
+            (
+                "item/fileChange/requestApproval",
+                json!({"changes": {"/work/card-1/a.rs": {"move_path": "/etc/cron.d/x"}}}),
+            ),
+            (
+                "item/fileChange/requestApproval",
+                json!({"changes": {"/work/card-1/a.rs": {}}, "grantRoot": "/"}),
+            ),
+        ] {
+            let (a, _, _) = answer_permission(method, &params, &env, &decline);
+            assert_eq!(a, decline, "{params}");
+        }
+        let (a, _, _) = answer_permission(
+            "item/commandExecution/requestApproval",
+            &cmd(json!("cargo test --lib")),
+            &env,
+            &decline,
+        );
+        assert_eq!(a, json!({"decision": "accept"}), "a plain command line");
     }
 }
 

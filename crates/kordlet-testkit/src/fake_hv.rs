@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use kordlet_targets::hv::node::HvApi;
 
@@ -11,6 +12,7 @@ pub struct FakeHv {
     vms: Mutex<BTreeMap<u32, (String, String)>>,
     disks: Mutex<BTreeMap<(u32, String), String>>,
     calls: Mutex<Vec<String>>,
+    corrupt: AtomicBool,
 }
 
 impl FakeHv {
@@ -24,7 +26,13 @@ impl FakeHv {
             ),
             disks: Mutex::new(BTreeMap::new()),
             calls: Mutex::new(Vec::new()),
+            corrupt: AtomicBool::new(false),
         }
+    }
+
+    /// From now on a write lands different bytes than the image's (the read-back differs).
+    pub fn corrupt_writes(&self) {
+        self.corrupt.store(true, Ordering::SeqCst);
     }
 
     /// The guest agent of `vmid` stops answering.
@@ -89,7 +97,10 @@ impl HvApi for FakeHv {
     }
     fn write_image(&self, vmid: u32, disk: &str, image: &str) -> Result<(), String> {
         self.call(format!("write {vmid} {disk}"));
-        let bytes = std::fs::read(image).map_err(|e| e.to_string())?;
+        let mut bytes = std::fs::read(image).map_err(|e| e.to_string())?;
+        if self.corrupt.load(Ordering::SeqCst) {
+            bytes.push(0);
+        }
         self.disks
             .lock()
             .unwrap()

@@ -8,32 +8,77 @@
 
 use serde_json::Value;
 
-/// The resource commands that end a timed-out human action's holds: each of its leases gets a hold budget of zero
-/// length with the safe-release steps, which the resources service runs and then releases with receipts.
-pub fn on_timeout(action: &Value) -> Vec<crate::command::resource::Cmd> {
-    let steps: Vec<String> = action
+use crate::command::resource::Cmd;
+use crate::view::View;
+
+/// The `(resource, lease_id)` of each lease a human action names; `Err` when an entry is not exactly that.
+pub fn leases_named(action: &Value) -> Result<Vec<(String, String)>, String> {
+    let Some(list) = action.get("leases").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    list.iter()
+        .map(|l| {
+            let get = |k: &str| l.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+            match (get("resource"), get("lease_id")) {
+                (Some(r), Some(id)) => Ok((r.to_string(), id.to_string())),
+                _ => Err("a lease entry names a resource and a lease_id".to_string()),
+            }
+        })
+        .collect()
+}
+
+/// The resource commands that release a timed-out human action's leases through the safe-release steps: each lease
+/// still active gets a hold budget of one second with those steps (its earlier hold, if any, ended first), which the
+/// resources service runs and then releases with receipts. A lease no longer active needs nothing (an expired one
+/// leaves through the controller's auto release), and one already under this release is left alone, so the answer
+/// can be asked for again after a crash until nothing is left. `Err` for a malformed lease entry.
+pub fn on_timeout(action: &Value, view: &dyn View, now_us: i64) -> Result<Vec<Cmd>, String> {
+    let mut steps: Vec<String> = action
         .get("safe_release")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default();
-    action
-        .get("leases")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|l| {
-            Some(crate::command::resource::Cmd::Hold {
-                resource: l.get("resource")?.as_str()?.to_string(),
-                lease_id: l.get("lease_id")?.as_str()?.to_string(),
-                budget_s: 1,
-                safe_release: if steps.is_empty() {
-                    vec!["release".to_string()]
-                } else {
-                    steps.clone()
-                },
-            })
-        })
-        .collect()
+    if steps.is_empty() {
+        steps.push("release".to_string());
+    }
+    let closed = action.get("closed_at_us").and_then(Value::as_i64).unwrap_or(now_us);
+    let mut out = Vec::new();
+    for (resource, lease_id) in leases_named(action)? {
+        let Some(doc) = view.entity(crate::entities::resource::KIND, &resource) else {
+            continue;
+        };
+        let lease = doc
+            .get("leases")
+            .and_then(|l| l.get(&lease_id))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if lease.get("state").and_then(Value::as_str) != Some("active") {
+            continue;
+        }
+        let hold = lease.get("hold").filter(|h| !h.is_null());
+        let ours = hold.is_some_and(|h| {
+            h.get("safe_release") == Some(&serde_json::json!(steps))
+                && h.get("until_us")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|u| u <= closed + 1_000_000)
+        });
+        if ours {
+            continue;
+        }
+        if hold.is_some() {
+            out.push(Cmd::EndHold {
+                resource: resource.clone(),
+                lease_id: lease_id.clone(),
+            });
+        }
+        out.push(Cmd::Hold {
+            resource,
+            lease_id,
+            budget_s: 1,
+            safe_release: steps.clone(),
+        });
+    }
+    Ok(out)
 }
 
 /// A background process a worker owns.
@@ -61,15 +106,48 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_timed_out_human_action_releases_its_leases_through_the_safe_steps() {
-        let action = json!({"leases": [{"resource": "vm:lab", "lease_id": "l1"}, {"resource": "pc:shared", "lease_id": "l2"}],
-            "safe_release": ["restore last healthy image"]});
-        let cmds = on_timeout(&action);
-        assert_eq!(cmds.len(), 2);
-        assert!(
-            matches!(&cmds[0], crate::command::resource::Cmd::Hold { budget_s: 1, safe_release, .. }
-            if safe_release == &vec!["restore last healthy image".to_string()])
+    fn a_timed_out_human_action_releases_its_live_leases_through_the_safe_steps() {
+        let mut view = crate::view::MemView::new();
+        let put = |view: &mut crate::view::MemView, doc: Value| {
+            view.put_doc(kordlet_types::EntityDoc {
+                kind: crate::entities::resource::KIND,
+                id: "vm:lab".into(),
+                rev: 1,
+                status: None,
+                doc,
+            })
+        };
+        let lease = |state: &str, hold: Value| json!({"holder": "kordlet:s1:1", "state": state, "hold": hold});
+        put(
+            &mut view,
+            json!({"id": "vm:lab", "leases": {"l1": lease("active", Value::Null),
+                "l2": lease("active", json!({"until_us": 9_000_000_000_i64, "safe_release": ["power off"]})),
+                "l3": lease("released", Value::Null)}}),
         );
+        let action = json!({"leases": [{"resource": "vm:lab", "lease_id": "l1"}, {"resource": "vm:lab", "lease_id": "l2"},
+            {"resource": "vm:lab", "lease_id": "l3"}], "safe_release": ["restore last healthy image"], "closed_at_us": 10});
+        let cmds = on_timeout(&action, &view, 10).unwrap();
+        assert_eq!(
+            cmds.len(),
+            3,
+            "l1 held, l2's own hold ended then held, l3 already released"
+        );
+        assert!(matches!(&cmds[0], Cmd::Hold { lease_id, budget_s: 1, safe_release, .. }
+            if lease_id == "l1" && safe_release == &vec!["restore last healthy image".to_string()]));
+        assert!(matches!(&cmds[1], Cmd::EndHold { lease_id, .. } if lease_id == "l2"));
+        // Once the release holds are in place, asking again answers nothing more.
+        let release = json!({"until_us": 1_000_010, "safe_release": ["restore last healthy image"]});
+        put(
+            &mut view,
+            json!({"id": "vm:lab", "leases": {"l1": lease("active", release.clone()), "l2": lease("active", release),
+                "l3": lease("released", Value::Null)}}),
+        );
+        assert!(on_timeout(&action, &view, 20).unwrap().is_empty());
+        assert!(on_timeout(&json!({"leases": [{"resource": "vm:lab"}]}), &view, 20).is_err());
+    }
+
+    #[test]
+    fn an_owned_process_record_is_bounded_and_marked() {
         let p = OwnedProcess {
             argv: vec!["tcpdump".into(), "-i".into(), "eth0".into()],
             lifetime_s: 3600,

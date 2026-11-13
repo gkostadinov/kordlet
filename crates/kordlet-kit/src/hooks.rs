@@ -320,9 +320,9 @@ pub fn is_credential_path(path: &str) -> bool {
 /// A permission prompt from a CLI, as declared data (`ARCHITECTURE.md` 4.11, P8-08). Flag `RoutedPermissionPrompts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionAsk {
-    /// Run a command.
-    Command { argv: Vec<String> },
-    /// Change these files.
+    /// Run a command, as argv, in this working directory (absolute; `None` when the CLI did not say).
+    Command { argv: Vec<String>, cwd: Option<String> },
+    /// Change these files (every path the change names, a rename's destination included).
     FileChange { paths: Vec<String> },
     /// Reach this host.
     Network { host: String },
@@ -355,51 +355,152 @@ pub enum PermissionAnswer {
 /// The structured message of a decline.
 pub const OUTSIDE_ENVELOPE: &str = "Outside this session's envelope. Request a typed effect (effect.request) instead; the custody process acts outside the workspace, never the session's shell.";
 
+/// Options that point a tool at other configuration, another tree or another program. An allowed prefix followed by
+/// one of them is declined: the prefix no longer says what runs or where.
+pub const REDIRECTING_OPTIONS: &[&str] = &[
+    "-c",
+    "-C",
+    "-e",
+    "-o",
+    "--config",
+    "--manifest-path",
+    "--target-dir",
+    "--git-dir",
+    "--work-tree",
+    "--exec",
+    "--exec-path",
+    "--upload-pack",
+    "--receive-pack",
+    "--eval",
+    "--rcfile",
+    "--init-file",
+    "--prefix",
+    "--registry",
+    "--index-url",
+    "--extra-index-url",
+];
+
+/// A path with every symlink in its longest existing ancestor resolved; the missing rest is appended as written (a
+/// new file). Lexical when nothing of it exists.
+fn resolved(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    let mut existing = p;
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if let Ok(real) = existing.canonicalize() {
+            let mut out = real;
+            for seg in rest.iter().rev() {
+                out.push(seg);
+            }
+            return out.to_string_lossy().replace('\\', "/");
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                existing = parent;
+            }
+            _ => return path.replace('\\', "/"),
+        }
+    }
+}
+
 fn inside(path: &str, roots: &[String]) -> bool {
     let p = path.replace('\\', "/");
     if !p.starts_with('/') || p.split('/').any(|seg| seg == "..") {
         return false;
     }
+    let real = resolved(&p);
     roots.iter().any(|r| {
-        let r = r.trim_end_matches('/');
-        !r.is_empty() && (p == r || p.starts_with(&format!("{r}/")))
+        let lexical = r.trim_end_matches('/').to_string();
+        let canon = resolved(&lexical);
+        [lexical, canon]
+            .iter()
+            .any(|r| !r.is_empty() && (real == *r || real.starts_with(&format!("{r}/"))))
     })
 }
 
+/// Characters a command argument may hold: nothing a shell, a glob or a terminal would read as more than a word.
+fn plain_arg(a: &str) -> bool {
+    !a.is_empty()
+        && a.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ',' | ':' | '=' | '+' | '@' | '%')
+        })
+}
+
+/// A tail argument (after an allowed prefix) that keeps the command inside the envelope: no redirecting option, no
+/// `..`, and any absolute path (bare or as an option's value) inside the roots.
+fn tail_arg_ok(a: &str, roots: &[String]) -> bool {
+    let (name, value) = match a.split_once('=') {
+        Some((n, v)) if n.starts_with('-') => (n, v),
+        _ => (a, a),
+    };
+    // A short option takes its value attached as well: `-Cdir`, `-cname=value`.
+    let attached = |o: &&str| o.len() == 2 && !a.starts_with("--") && a.starts_with(*o);
+    if REDIRECTING_OPTIONS.contains(&name) || REDIRECTING_OPTIONS.iter().any(attached) {
+        return false;
+    }
+    if value.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    !value.starts_with('/') || inside(value, roots)
+}
+
+/// Whether `decision` names this command: its program, then its words in order among the arguments that are not
+/// options (`git -C . push` and `git -c x=y push` are still a push). Over-matching only asks for a decision.
+fn names_decision(decision: &[String], argv: &[String]) -> bool {
+    let Some((prog, words)) = decision.split_first() else {
+        return false;
+    };
+    if argv.first() != Some(prog) {
+        return false;
+    }
+    let mut want = words.iter().peekable();
+    for a in argv.iter().skip(1).filter(|a| !a.starts_with('-')) {
+        if want.peek() == Some(&a) {
+            want.next();
+        }
+    }
+    want.peek().is_none()
+}
+
 /// Classifies a permission prompt against the envelope, by declared data only, never by the CLI's own mode.
+///
+/// A command is allowed only when it runs in a working directory inside the roots, every argument is a plain word,
+/// it starts with an allowed prefix, and what follows that prefix redirects nothing (see [`tail_arg_ok`]).
 pub fn classify_permission(ask: &PermissionAsk, env: &Envelope) -> PermissionAnswer {
+    let decline = || PermissionAnswer::Decline(OUTSIDE_ENVELOPE.into());
     match ask {
         PermissionAsk::FileChange { paths } => {
             if !paths.is_empty() && paths.iter().all(|p| inside(p, &env.roots) && !is_credential_path(p)) {
                 PermissionAnswer::Allow
             } else {
-                PermissionAnswer::Decline(OUTSIDE_ENVELOPE.into())
+                decline()
             }
         }
-        PermissionAsk::Command { argv } => {
-            let safe = !argv.is_empty()
-                && argv
-                    .iter()
-                    .all(|a| !a.is_empty() && !a.contains(['\0', '\n', ';', '|', '&', '`', '$', '>', '<']));
-            let prefix = |p: &Vec<String>| !p.is_empty() && argv.len() >= p.len() && argv[..p.len()] == p[..];
-            if !safe || argv.iter().any(|a| is_credential_path(a)) {
-                return PermissionAnswer::Decline(OUTSIDE_ENVELOPE.into());
+        PermissionAsk::Command { argv, cwd } => {
+            if argv.is_empty() || !argv.iter().all(|a| plain_arg(a)) || argv.iter().any(|a| is_credential_path(a)) {
+                return decline();
             }
-            if env.decisions.iter().any(prefix) {
+            if env.decisions.iter().any(|d| names_decision(d, argv)) {
                 return PermissionAnswer::NeedsDecision(argv.join(" ").chars().take(200).collect());
             }
-            if env.commands.iter().any(prefix) {
-                PermissionAnswer::Allow
-            } else {
-                PermissionAnswer::Decline(OUTSIDE_ENVELOPE.into())
+            if !cwd.as_deref().is_some_and(|c| inside(c, &env.roots)) {
+                return decline();
             }
+            let allowed = env.commands.iter().any(|p| {
+                !p.is_empty()
+                    && argv.len() >= p.len()
+                    && argv[..p.len()] == p[..]
+                    && argv[p.len()..].iter().all(|a| tail_arg_ok(a, &env.roots))
+            });
+            if allowed { PermissionAnswer::Allow } else { decline() }
         }
         PermissionAsk::Network { host } => {
             let h = host.to_ascii_lowercase();
             if env.hosts.iter().any(|x| x.to_ascii_lowercase() == h) {
                 PermissionAnswer::Allow
             } else {
-                PermissionAnswer::Decline(OUTSIDE_ENVELOPE.into())
+                decline()
             }
         }
     }
@@ -505,6 +606,7 @@ text = "Prefer small commits."
         };
         let cmd = |a: &[&str]| PermissionAsk::Command {
             argv: a.iter().map(|s| s.to_string()).collect(),
+            cwd: Some("/work/card-1".into()),
         };
         let started = std::time::Instant::now();
         assert_eq!(
@@ -542,6 +644,52 @@ text = "Prefer small commits."
             classify_permission(&cmd(&["cargo", "test;rm"]), &env),
             PermissionAnswer::Decline(_)
         ));
+        // Anything after the allowed prefix that points elsewhere, and a shell word that is more than a word.
+        for outside in [
+            &["cargo", "test", "--target-dir", "/other"][..],
+            &["cargo", "test", "--target-dir=/other"],
+            &["cargo", "test", "--manifest-path", "x/Cargo.toml"],
+            &["cargo", "test", "-Zunstable", "../x"],
+            &["cargo", "test", "/etc/passwd"],
+            &["cargo", "test", "x\nrm"],
+            &["cargo", "test", "~/x"],
+            &["cargo", "test", "*"],
+            &["cargo", "test", "it's"],
+            &["cargo", "test", "a\rb"],
+        ] {
+            assert!(
+                matches!(classify_permission(&cmd(outside), &env), PermissionAnswer::Decline(_)),
+                "{outside:?}"
+            );
+        }
+        assert_eq!(
+            classify_permission(&cmd(&["cargo", "test", "--test=/work/card-1/tests/a.rs"]), &env),
+            PermissionAnswer::Allow,
+            "a path inside the roots is fine"
+        );
+        let elsewhere = |cwd: Option<&str>| PermissionAsk::Command {
+            argv: vec!["cargo".into(), "test".into()],
+            cwd: cwd.map(str::to_string),
+        };
+        for cwd in [None, Some("/"), Some("/work/card-10")] {
+            assert!(
+                matches!(classify_permission(&elsewhere(cwd), &env), PermissionAnswer::Decline(_)),
+                "{cwd:?}"
+            );
+        }
+        // Options before the decision's words do not hide it.
+        for push in [
+            &["git", "-C", ".", "push", "origin"][..],
+            &["git", "-c", "core.sshCommand=x", "push"],
+        ] {
+            assert!(
+                matches!(
+                    classify_permission(&cmd(push), &env),
+                    PermissionAnswer::NeedsDecision(_)
+                ),
+                "{push:?}"
+            );
+        }
         assert_eq!(
             classify_permission(
                 &PermissionAsk::Network {
@@ -560,6 +708,34 @@ text = "Prefer small commits."
             ),
             PermissionAnswer::Decline(_)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_inside_the_workspace_that_points_outside_it_is_outside() {
+        let base = std::env::temp_dir().join(format!("kordlet-env-{}", std::process::id()));
+        let work = base.join("work");
+        let other = base.join("other");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(&other, work.join("link")).unwrap();
+        let env = Envelope {
+            roots: vec![work.to_string_lossy().into_owned()],
+            ..Envelope::default()
+        };
+        let files = |p: std::path::PathBuf| PermissionAsk::FileChange {
+            paths: vec![p.to_string_lossy().into_owned()],
+        };
+        assert_eq!(
+            classify_permission(&files(work.join("src/new.rs")), &env),
+            PermissionAnswer::Allow,
+            "a file not created yet"
+        );
+        assert!(matches!(
+            classify_permission(&files(work.join("link/x")), &env),
+            PermissionAnswer::Decline(_)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

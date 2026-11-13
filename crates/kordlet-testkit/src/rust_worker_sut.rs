@@ -147,6 +147,9 @@ impl RustWorkerSut {
         config.insert("token_file".into(), json!(token_file.to_string_lossy()));
         config.insert("state_dir".into(), json!(dir.join("state").to_string_lossy()));
         config.insert("poll_s".into(), json!(1));
+        // The host's free disk is not part of a scenario: under the default floor (40 GiB) every finished checkout
+        // is removed as disk pressure. A scenario that is about the floor sets it in `extra`.
+        config.insert("min_free_disk_gb".into(), json!(1));
         config.insert("capacity".into(), json!(w.capacity));
         config.insert("harnesses".into(), Value::Object(harnesses));
         config.insert("projects".into(), Value::Object(projects));
