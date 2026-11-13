@@ -119,3 +119,104 @@ impl HubView {
         self.0.read().map(|s| s.clone()).unwrap_or_default()
     }
 }
+
+// The hub-v1 records the controller holds once it is the authority (stage H4), as the mirror writes them and
+// reverse sync reads them. Field order is the order hub-v1 writes each file.
+
+/// `registry/<id>.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HubRegistration {
+    pub id: String,
+    pub machine: String,
+    pub host: String,
+    pub channel_writer_host: String,
+    pub tool: String,
+    pub project: String,
+    pub thread: String,
+    pub capabilities: Vec<String>,
+    pub started_at: String,
+    pub heartbeat_at: String,
+    pub status: String,
+}
+
+/// `tasks/<id>/claim/owner.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HubClaim {
+    pub agent: String,
+    pub machine: String,
+    pub claimed_at: String,
+    pub heartbeat_at: String,
+}
+
+/// `tasks/<id>/events/<id>.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HubTaskEvent {
+    pub id: String,
+    pub at: String,
+    pub agent: String,
+    pub machine: String,
+    pub kind: String,
+    pub text: String,
+}
+
+/// A hub task: `task.json`, `state.json`, its claim and its events.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HubTaskRecord {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub project: String,
+    pub created_by: String,
+    pub created_at: String,
+    pub capabilities: Vec<String>,
+    pub assigned_to: Option<String>,
+    pub authorization: String,
+    pub status: String,
+    pub owner: Option<String>,
+    pub updated_at: String,
+    /// Absent until an owner's change writes one.
+    pub note: Option<String>,
+    pub claim: Option<HubClaim>,
+    pub events: Vec<HubTaskEvent>,
+}
+
+/// `messages/<id>.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HubMessageRecord {
+    pub id: String,
+    pub at: String,
+    pub sender: String,
+    pub machine: String,
+    pub recipient: String,
+    pub topic: String,
+    pub task: Option<String>,
+    pub text: String,
+}
+
+/// `acks/<agent>/<message>.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HubAckRecord {
+    pub agent: String,
+    pub message: String,
+    pub at: String,
+}
+
+/// `resources/<sha256(resource)>/owner.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HubResourceLock {
+    pub resource: String,
+    pub agent: String,
+    pub machine: String,
+    pub at: String,
+    pub task: Option<String>,
+}
+
+/// Everything the controller holds of a hub, as hub-v1 records.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct HubState {
+    pub registrations: Vec<HubRegistration>,
+    pub tasks: Vec<HubTaskRecord>,
+    pub messages: Vec<HubMessageRecord>,
+    pub acks: Vec<HubAckRecord>,
+    pub locks: Vec<HubResourceLock>,
+}
