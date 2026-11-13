@@ -23,6 +23,32 @@ pub struct LeaseState {
     pub last_beat_us: u64,
 }
 
+/// A permit (`ARCHITECTURE.md` 8.5): what the custody process acts on, signed under `kordlet/permit/v1` by the key
+/// only the controller's `fx` process holds. The domain decides when one may be issued; the custody process checks it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Permit {
+    pub effect: String,
+    pub payload_sha256: String,
+    pub attempt: i64,
+    /// Lease fences the effect holds: resource to fence number.
+    pub fences: std::collections::BTreeMap<String, u64>,
+    /// `approval:<id>`, `grant:<id>` or `enrollment`.
+    pub source: String,
+    pub not_before_us: i64,
+    pub expires_at_us: i64,
+    pub nonce: String,
+    pub epoch: u64,
+}
+
+/// The bytes a permit's signature covers: the canonical JSON of every field.
+pub fn permit_signing_bytes(p: &Permit) -> Vec<u8> {
+    crate::canonical_json(&serde_json::json!({
+        "effect": p.effect, "payload_sha256": p.payload_sha256, "attempt": p.attempt, "fences": p.fences,
+        "source": p.source, "not_before_us": p.not_before_us, "expires_at_us": p.expires_at_us,
+        "nonce": p.nonce, "epoch": p.epoch,
+    }))
+}
+
 /// An evidence receipt (`ARCHITECTURE.md` 8.6, P8-01): immutable and content-addressed (its id is the sha256 of the
 /// canonical body without the id and the signature). Unknown is not zero: a missing exit code stays missing.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

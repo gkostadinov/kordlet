@@ -9,37 +9,13 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::json;
-
 use crate::tier::Tier;
 
 /// The signing domain.
 pub const PERMIT_DOMAIN: &str = "kordlet/permit/v1";
 
-/// A permit.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Permit {
-    pub effect: String,
-    pub payload_sha256: String,
-    pub attempt: i64,
-    /// Lease fences the effect holds: resource to fence number.
-    pub fences: BTreeMap<String, u64>,
-    /// `approval:<id>`, `grant:<id>` or `enrollment`.
-    pub source: String,
-    pub not_before_us: i64,
-    pub expires_at_us: i64,
-    pub nonce: String,
-    pub epoch: u64,
-}
-
-/// The bytes the signature covers: the canonical JSON of every field.
-pub fn signing_bytes(p: &Permit) -> Vec<u8> {
-    kordlet_types::canonical_json(&json!({
-        "effect": p.effect, "payload_sha256": p.payload_sha256, "attempt": p.attempt, "fences": p.fences,
-        "source": p.source, "not_before_us": p.not_before_us, "expires_at_us": p.expires_at_us,
-        "nonce": p.nonce, "epoch": p.epoch,
-    }))
-}
+// The permit's wire format and signed bytes live in `kordlet_types::receipt`, shared with the custody process.
+pub use kordlet_types::receipt::{Permit, permit_signing_bytes as signing_bytes};
 
 /// Why a permit is not issued or not honoured.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
