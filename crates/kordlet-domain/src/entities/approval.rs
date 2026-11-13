@@ -1,11 +1,33 @@
-//! Entity `approval`. Not built yet.
+//! Entities `approval` and `grant` (`ARCHITECTURE.md` 8.5, P8-01).
+//!
+//! An approval document: the requested fields (`kind`, `tier`, `subject`, `payload`, `payload_sha256`, `preview`,
+//! `targets`, `blast_radius`, `requested_by`, `expires_at_us`), `status` (`pending`, `accepted`, `declined`,
+//! `superseded`, `expired`, `consumed`) and `decision` (`{accepted, channel, by, assertion, at_us}`). A grant document:
+//! its fields, `revoked` and `uses` (microsecond times).
 
-use kordlet_types::{EntityKind, IndexSpec};
+use kordlet_types::{EntityKind, IndexArg, IndexSpec};
+use serde_json::Value;
 
-/// The kind of document this file owns.
+/// The kind of an approval document.
 pub const KIND: EntityKind = EntityKind::new("approval");
+/// The kind of a grant document.
+pub const GRANT_KIND: EntityKind = EntityKind::new("grant");
+/// Approvals by status.
+pub const STATUS_INDEX: &str = "approval_status";
+
+fn by_status(doc: &Value) -> Vec<IndexArg> {
+    doc.get("status")
+        .and_then(Value::as_str)
+        .map(|s| vec![IndexArg::from(s)])
+        .unwrap_or_default()
+}
 
 /// Registration point: the indexes this entity declares.
 pub fn indexes() -> Vec<IndexSpec> {
-    Vec::new()
+    vec![IndexSpec {
+        name: STATUS_INDEX,
+        kind: KIND,
+        columns: &["status"],
+        extract: by_status,
+    }]
 }

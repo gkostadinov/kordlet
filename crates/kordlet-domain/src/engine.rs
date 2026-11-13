@@ -847,7 +847,6 @@ mod tests {
     #[test]
     fn stub_families_answer_not_built() {
         let stubs = [
-            Command::Approval(command::approval::Cmd),
             Command::Resource(command::resource::Cmd),
             Command::Hub(command::hub::Cmd),
             Command::Campaign(crate::campaign::Cmd),
@@ -916,7 +915,7 @@ mod tests {
         });
         let result = decide_with(&mut world.ctx(), sub(refused), &mut spans);
         assert!(matches!(result, Err(Rejection::BadRequest(text)) if text.contains("run.fields_set")));
-        let unknown = Command::Approval(command::approval::Cmd);
+        let unknown = Command::Resource(command::resource::Cmd);
         assert!(decide_with(&mut world.ctx(), sub(unknown), &mut spans).is_err());
         assert_eq!(calls, 2);
         // The real ledger adds nothing in parity mode.

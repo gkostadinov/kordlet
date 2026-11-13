@@ -1,0 +1,31 @@
+# Effect classes (ARCHITECTURE.md 8.5): the tier of each effect type of the catalogue, read by
+# kordlet-domain/src/tier.rs. An effect type that is not listed gets the target's highest tier.
+# exec effects (ssh.exec, host.exec) are classified by the target profile's argv prefixes instead.
+
+# exec effects: classified by the target's argv prefixes.
+exec = ["ssh.exec", "host.exec"]
+
+[classes]
+"probe.read" = "T0"
+"device.read_identity" = "T0"
+"git.push" = "T2"
+"forge.pr_open" = "T2"
+"forge.pr_merge" = "T2"
+"deploy.run" = "T2"
+"file.push" = "T2"
+"service.validate_config" = "T0"
+"service.reload" = "T3"
+"vm.start" = "T2"
+"vm.shutdown_synced" = "T2"
+"vm.reset_guarded" = "T2"
+"disk.write_image" = "T3"
+"host.reboot" = "T3"
+"device.flash" = "T3"
+"device.dispatch" = "T3"
+"deploy.production" = "T3"
+"enrollment.enable_bypass" = "T3"
+"lease.release_external" = "T3"
+"credentials.enter" = "T4"
+"login.complete" = "T4"
+"repository.make_public" = "T4"
+"payment.make" = "T4"

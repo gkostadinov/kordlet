@@ -1,0 +1,21 @@
+# Tiers (ARCHITECTURE.md 8.5). Read by kordlet-domain/src/tier.rs and by the template lint.
+
+[tiers.T0]
+class = "observe"
+rule = "automatic, journaled"
+
+[tiers.T1]
+class = "reversible inside the envelope or an owned scratch area"
+rule = "automatic, journaled"
+
+[tiers.T2]
+class = "external side effect, bounded or reversible"
+rule = "automatic under enrollment policy or a standing grant; otherwise one tap"
+
+[tiers.T3]
+class = "host, hardware, production"
+rule = "approved per action, bound to the payload hash, with a fresh passkey assertion, single use"
+
+[tiers.T4]
+class = "human only"
+rule = "never executed by Kordlet; a human-action item"
