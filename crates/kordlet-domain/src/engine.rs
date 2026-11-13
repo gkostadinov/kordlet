@@ -849,7 +849,6 @@ mod tests {
         let stubs = [
             Command::Approval(command::approval::Cmd),
             Command::Resource(command::resource::Cmd),
-            Command::Account(command::account::Cmd),
             Command::Kit(command::kit::Cmd),
             Command::Hub(command::hub::Cmd),
             Command::Campaign(crate::campaign::Cmd),
