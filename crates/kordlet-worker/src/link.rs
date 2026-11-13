@@ -122,6 +122,43 @@ impl LinkTransport for HttpLink {
     }
 }
 
+/// How long the coalescer collects deltas before it sends them.
+pub const COALESCE: Duration = Duration::from_millis(40);
+
+/// Coalesces a session's token deltas per item for [`COALESCE`] (30 to 50 ms), so the worker posts a few dozen
+/// small requests a second at most, never one per token.
+#[derive(Debug, Default)]
+pub struct DeltaCoalescer {
+    pending: Vec<(String, String, String)>,
+    since_us: Option<u64>,
+}
+
+impl DeltaCoalescer {
+    /// Adds a delta of `item_id` in `step_id` at `now_us` (a monotonic clock).
+    pub fn push(&mut self, step_id: &str, item_id: &str, text: &str, now_us: u64) {
+        self.since_us.get_or_insert(now_us);
+        match self.pending.iter_mut().find(|(s, i, _)| s == step_id && i == item_id) {
+            Some((_, _, t)) => t.push_str(text),
+            None => self.pending.push((step_id.into(), item_id.into(), text.into())),
+        }
+    }
+
+    /// The deltas body to post when the window passed, emptying the coalescer.
+    pub fn take_due(&mut self, now_us: u64) -> Option<Value> {
+        let since = self.since_us?;
+        if now_us.saturating_sub(since) < COALESCE.as_micros() as u64 {
+            return None;
+        }
+        self.since_us = None;
+        let deltas: Vec<Value> = self
+            .pending
+            .drain(..)
+            .map(|(s, i, t)| json!({"step_id": s, "item_id": i, "text": t}))
+            .collect();
+        Some(json!({"deltas": deltas}))
+    }
+}
+
 /// A frame down from the controller.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DownFrame {
@@ -364,6 +401,19 @@ mod tests {
         assert_eq!(frames[0].kind, "offer");
         assert_eq!(link.after, 4, "the next poll resumes after the last frame");
         assert!(link.accept("offer-1").unwrap());
+    }
+
+    #[test]
+    fn deltas_are_coalesced_per_item_for_forty_milliseconds() {
+        let mut c = DeltaCoalescer::default();
+        c.push("s1", "i1", "Hel", 0);
+        c.push("s1", "i1", "lo", 10_000);
+        c.push("s1", "i2", "x", 20_000);
+        assert!(c.take_due(30_000).is_none(), "inside the window");
+        let body = c.take_due(40_000).expect("due");
+        assert_eq!(body["deltas"][0]["text"], "Hello");
+        assert_eq!(body["deltas"].as_array().map(Vec::len), Some(2));
+        assert!(c.take_due(100_000).is_none(), "nothing pending");
     }
 
     #[test]

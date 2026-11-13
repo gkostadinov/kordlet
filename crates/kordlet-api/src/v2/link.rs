@@ -261,10 +261,16 @@ async fn post_deltas(
     State(state): State<AppState>,
     caller: Identity,
     Path(id): Path<String>,
+    axum::Json(body): axum::Json<Value>,
 ) -> Result<Response, ApiError> {
     require_worker(&caller, &id)?;
     hub(&state)?;
-    Ok(json_reply(StatusCode::ACCEPTED, &json!({"ok": true})))
+    // Ephemeral: fanned out from memory, never journaled (`v2::stream`).
+    let accepted = super::stream::accept(&id, &body);
+    Ok(json_reply(
+        StatusCode::ACCEPTED,
+        &json!({"ok": true, "accepted": accepted}),
+    ))
 }
 
 /// Registration point: the projections this module contributes.
