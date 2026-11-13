@@ -1,0 +1,6 @@
+# Rust tests added by work package P3-05, per crate. See docs/v2/README.md.
+package = "P3-05"
+
+[added]
+kordlet-compat-v1 = 9
+kordlet-cli = 1

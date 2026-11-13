@@ -1,0 +1,332 @@
+//! P3-05: the flip, step by step, against v1 databases built by v1's own code.
+
+mod p1_13_support;
+
+use std::path::Path;
+use std::time::Duration;
+
+use kordlet_compat_v1::flip::{self, FlipError, FlipOpts, FlipState, Hooks, RunningJob, Step};
+use kordlet_compat_v1::manifest;
+use kordlet_journal::db::{self, Mode};
+use kordlet_types::TsUs;
+
+use p1_13_support::*;
+
+/// A fault planted when a step completes; it may move the clock.
+type Fault = (Step, Box<dyn FnMut(&mut u64)>);
+
+/// Scripted hooks: records every call, moves a fake clock, and can plant faults.
+#[derive(Default)]
+struct Script {
+    calls: Vec<String>,
+    clock_ms: u64,
+    jobs: Vec<RunningJob>,
+    /// The running jobs finish once the clock passes this.
+    jobs_done_at_ms: Option<u64>,
+    fail_preflight: bool,
+    fail_bind: bool,
+    /// Runs when a step completes.
+    on: Option<Fault>,
+}
+
+impl Hooks for Script {
+    fn preflight(&mut self) -> Result<String, String> {
+        self.calls.push("preflight".into());
+        if self.fail_preflight {
+            Err("the disk is short".into())
+        } else {
+            Ok("enough disk".into())
+        }
+    }
+    fn pause_v1(&mut self) -> Result<(), String> {
+        self.calls.push("pause".into());
+        Ok(())
+    }
+    fn resume_v1(&mut self) -> Result<(), String> {
+        self.calls.push("resume".into());
+        Ok(())
+    }
+    fn running_jobs(&mut self) -> Result<Vec<RunningJob>, String> {
+        if self.jobs_done_at_ms.is_some_and(|t| self.clock_ms >= t) {
+            self.jobs.clear();
+        }
+        Ok(self.jobs.clone())
+    }
+    fn stop_v1(&mut self) -> Result<(), String> {
+        self.calls.push("stop_v1".into());
+        Ok(())
+    }
+    fn start_v1(&mut self) -> Result<(), String> {
+        self.calls.push("start_v1".into());
+        Ok(())
+    }
+    fn bind_rust(&mut self) -> Result<(), String> {
+        self.calls.push("bind".into());
+        if self.fail_bind {
+            self.fail_bind = false;
+            Err("the port is taken".into())
+        } else {
+            Ok(())
+        }
+    }
+    fn now_ms(&mut self) -> u64 {
+        self.clock_ms
+    }
+    fn sleep(&mut self, d: Duration) {
+        self.clock_ms += d.as_millis() as u64;
+    }
+    fn observe(&mut self, step: Step) {
+        if let Some((at, f)) = &mut self.on
+            && *at == step
+        {
+            f(&mut self.clock_ms);
+        }
+    }
+}
+
+fn pin(data: &Path) {
+    let source = data.join(flip::PINNED_SOURCE).join("swarmhub");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("__main__.py"), "# the pinned v1 tree\n").unwrap();
+}
+
+fn opts(v1: &V1Data) -> FlipOpts {
+    FlipOpts {
+        v1_db: v1.db(),
+        wait_bound: Duration::from_secs(60),
+        swap_budget: Duration::from_secs(45),
+        dry_run: false,
+        import: import_opts(),
+        holder: "controller:host-a".into(),
+        now: TsUs(T0 + 5_000_000),
+    }
+}
+
+fn setup() -> (V1Data, tempfile::TempDir, kordlet_journal::Journal) {
+    let v1 = V1Data::build(&[]);
+    let dir = tempfile::tempdir().unwrap();
+    let j = journal(dir.path());
+    pin(dir.path());
+    (v1, dir, j)
+}
+
+#[test]
+fn a_flip_runs_every_step_takes_authority_and_leaves_the_original_read_only() {
+    let (v1, dir, j) = setup();
+    let running = v1.info["running_job"].as_str().unwrap().to_string();
+    let mut hooks = Script {
+        jobs: vec![RunningJob {
+            id: running.clone(),
+            stage: "implement".into(),
+            critical: false,
+        }],
+        ..Script::default()
+    };
+    let before = std::fs::read(v1.db()).unwrap();
+    let report = flip::run(&j, &opts(&v1), &mut hooks).unwrap();
+    assert_eq!(report.state.done, Step::ALL.to_vec());
+    assert_eq!(report.state.epoch, Some(1));
+    assert_eq!(
+        report.state.carried,
+        std::slice::from_ref(&running),
+        "a job past the bound is carried, not cancelled"
+    );
+    assert_eq!(hooks.calls, ["preflight", "pause", "stop_v1", "bind"]);
+    assert!(hooks.clock_ms >= 60_000, "the flip waited out the bound");
+    assert_eq!(j.readers().epoch().unwrap(), 1);
+    // The carried job's lease came across with it.
+    assert!(j.readers().lease(&running).unwrap().is_some());
+    // The mirror equals the original, which was never written.
+    let mirror = db::open(&report.mirror, Mode::ReadOnly, pragmas()).unwrap();
+    let original = manifest::build(&v1.conn()).unwrap().0;
+    assert!(manifest::build(&mirror).unwrap().0.differences(&original).is_empty());
+    assert_eq!(std::fs::read(v1.db()).unwrap(), before);
+    // A Python controller started on the original now fails loudly.
+    assert!(std::fs::metadata(v1.db()).unwrap().permissions().readonly());
+    let python = std::env::var("KORDLET_PYTHON").unwrap_or_else(|_| "python3".to_string());
+    let out = std::process::Command::new(python)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/p1_13_v1_db.py"))
+        .args(["mutate", v1.data().to_str().unwrap()])
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "v1 wrote to a read-only database");
+    // Run again: nothing is left to do and authority is not taken twice.
+    let again = flip::run(&j, &opts(&v1), &mut Script::default()).unwrap();
+    assert_eq!(again.state.epoch, Some(1));
+    assert_eq!(j.readers().epoch().unwrap(), 1);
+    let _ = dir;
+}
+
+#[test]
+fn a_critical_job_is_waited_for_past_the_bound() {
+    let (v1, _dir, j) = setup();
+    let mut hooks = Script {
+        jobs: vec![RunningJob {
+            id: "job-publish".into(),
+            stage: "publish".into(),
+            critical: true,
+        }],
+        jobs_done_at_ms: Some(90_000),
+        ..Script::default()
+    };
+    let report = flip::run(&j, &opts(&v1), &mut hooks).unwrap();
+    assert!(report.state.carried.is_empty());
+    assert!(hooks.clock_ms >= 90_000);
+}
+
+#[test]
+fn a_failed_preflight_stops_before_v1_is_paused() {
+    let (v1, dir, j) = setup();
+    let mut hooks = Script {
+        fail_preflight: true,
+        ..Script::default()
+    };
+    assert!(matches!(
+        flip::run(&j, &opts(&v1), &mut hooks),
+        Err(FlipError::Refused {
+            step: Step::Preflight,
+            ..
+        })
+    ));
+    assert_eq!(hooks.calls, ["preflight"]);
+    // Without the pinned v1 tree nothing is asked at all.
+    std::fs::remove_dir_all(dir.path().join(flip::PINNED_SOURCE)).unwrap();
+    let mut hooks = Script::default();
+    assert!(flip::run(&j, &opts(&v1), &mut hooks).is_err());
+    assert!(hooks.calls.is_empty());
+}
+
+#[test]
+fn a_manifest_mismatch_after_the_import_aborts_and_starts_v1_again_untouched() {
+    let (v1, dir, j) = setup();
+    let data = v1.data();
+    let mut hooks = Script {
+        // v1 was not really stopped: it writes after the import.
+        on: Some((
+            Step::Import,
+            Box::new(move |_| {
+                python(&["mutate", data.to_str().unwrap()]);
+            }),
+        )),
+        ..Script::default()
+    };
+    let result = flip::run(&j, &opts(&v1), &mut hooks);
+    assert!(
+        matches!(result, Err(FlipError::Aborted { step: Step::Import, .. })),
+        "{result:?}"
+    );
+    assert_eq!(hooks.calls.last().map(String::as_str), Some("start_v1"));
+    assert_eq!(j.readers().epoch().unwrap(), 0, "no authority was taken");
+    assert!(!std::fs::metadata(v1.db()).unwrap().permissions().readonly());
+    // An aborted record is a fresh start next time.
+    assert!(FlipState::load(dir.path()).done.is_empty());
+}
+
+#[test]
+fn a_swap_over_its_budget_aborts_before_authority() {
+    let (v1, _dir, j) = setup();
+    let mut hooks = Script {
+        on: Some((Step::Mirror, Box::new(|clock: &mut u64| *clock += 46_000))),
+        ..Script::default()
+    };
+    let result = flip::run(&j, &opts(&v1), &mut hooks);
+    assert!(
+        matches!(
+            result,
+            Err(FlipError::Aborted {
+                step: Step::Acquire,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(hooks.calls.last().map(String::as_str), Some("start_v1"));
+    assert_eq!(j.readers().epoch().unwrap(), 0);
+}
+
+#[test]
+fn rows_only_in_the_wal_reach_the_mirror() {
+    let (v1, _dir, j) = setup();
+    // A v1 process killed by SIGTERM does not checkpoint: this connection keeps its commit in the WAL.
+    let writer = db::open(&v1.db(), Mode::ReadWrite, pragmas()).unwrap();
+    writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    writer
+        .execute(
+            "INSERT INTO events(run_id, kind, data, created_at) VALUES(NULL, 'controller.note', '{}', '2026-01-01T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+    let wal = std::fs::metadata(format!("{}-wal", v1.db().display()))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    assert!(wal > 0, "the row lives in the WAL");
+    let report = flip::run(&j, &opts(&v1), &mut Script::default()).unwrap();
+    let mirror = db::open(&report.mirror, Mode::ReadOnly, pragmas()).unwrap();
+    let found: i64 = mirror
+        .query_row("SELECT COUNT(*) FROM events WHERE kind = 'controller.note'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(found, 1);
+    drop(writer);
+}
+
+#[test]
+fn a_step_that_fails_after_authority_resumes_on_the_next_run() {
+    let (v1, _dir, j) = setup();
+    let mut hooks = Script {
+        fail_bind: true,
+        ..Script::default()
+    };
+    assert!(matches!(
+        flip::run(&j, &opts(&v1), &mut hooks),
+        Err(FlipError::AfterAuthority { step: Step::Bind, .. })
+    ));
+    assert_eq!(j.readers().epoch().unwrap(), 1);
+    let report = flip::run(&j, &opts(&v1), &mut hooks).unwrap();
+    assert_eq!(report.state.done.last(), Some(&Step::ReadOnly));
+    assert_eq!(
+        hooks.calls.iter().filter(|c| *c == "stop_v1").count(),
+        1,
+        "v1 is stopped once"
+    );
+    assert_eq!(j.readers().epoch().unwrap(), 1, "authority is taken once");
+}
+
+#[test]
+fn pinning_copies_the_v1_release_paths_without_caches() {
+    let src = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(src.path().join("swarmhub/__pycache__")).unwrap();
+    std::fs::write(src.path().join("swarmhub/__main__.py"), "main\n").unwrap();
+    std::fs::write(src.path().join("swarmhub/__pycache__/x.pyc"), "c").unwrap();
+    std::fs::create_dir_all(src.path().join("scripts")).unwrap();
+    std::fs::write(src.path().join("scripts/install_service.py"), "s\n").unwrap();
+    std::fs::write(src.path().join("pyproject.toml"), "[project]\n").unwrap();
+    std::fs::write(src.path().join("controller.json"), "{}").unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let dest = flip::pin_v1_tree(src.path(), data.path()).unwrap();
+    assert!(dest.join("swarmhub/__main__.py").is_file());
+    assert!(dest.join("scripts/install_service.py").is_file());
+    assert!(dest.join("pyproject.toml").is_file());
+    assert!(!dest.join("swarmhub/__pycache__").exists());
+    assert!(
+        !dest.join("controller.json").exists(),
+        "configuration and secrets are not part of the tree"
+    );
+    assert!(flip::pin_v1_tree(data.path(), tempfile::tempdir().unwrap().path()).is_err());
+}
+
+#[test]
+fn a_dry_run_stops_after_the_mirror_and_touches_nothing_outside() {
+    let (v1, dir, j) = setup();
+    let mut o = opts(&v1);
+    o.dry_run = true;
+    let mut hooks = Script::default();
+    let report = flip::run(&j, &o, &mut hooks).unwrap();
+    assert!(report.dry_run);
+    assert_eq!(report.state.done.last(), Some(&Step::Mirror));
+    assert_eq!(hooks.calls, ["preflight"], "no pause, stop or start");
+    assert_eq!(j.readers().epoch().unwrap(), 0);
+    assert!(!dir.path().join(flip::STATE_FILE).exists(), "a dry run keeps no record");
+}
