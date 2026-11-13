@@ -1,0 +1,8 @@
+{
+  "id": "20260101T100000000000Z-22222222222222222222222222222222",
+  "at": "2026-01-01T10:00:00+00:00",
+  "agent": "agent-a",
+  "machine": "m1",
+  "kind": "created",
+  "text": "Stage: implement\nthe guide"
+}

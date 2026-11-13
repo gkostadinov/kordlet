@@ -1,0 +1,8 @@
+{
+  "m1": {
+    "machine": "m1",
+    "transport": "filesystem",
+    "root": "/srv/hub",
+    "hostname": "host-m1"
+  }
+}

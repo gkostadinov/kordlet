@@ -1,0 +1,38 @@
+exit 0
+--- stdout
+[
+  {
+    "id": "agent-a",
+    "machine": "m1",
+    "host": "host-m1",
+    "channel_writer_host": "host-m1",
+    "tool": "codex",
+    "project": "example",
+    "thread": "thread-1",
+    "capabilities": [
+      "code"
+    ],
+    "started_at": "2026-01-01T00:00:00+00:00",
+    "heartbeat_at": "2026-01-02T03:04:05.678901+00:00",
+    "status": "active",
+    "heartbeat_age_seconds": "<age>",
+    "recent": false
+  },
+  {
+    "id": "agent-b",
+    "machine": "m1",
+    "host": "host-m1",
+    "channel_writer_host": "host-m1",
+    "tool": "claude",
+    "project": "",
+    "thread": "",
+    "capabilities": [],
+    "started_at": "2026-01-01T00:00:00+00:00",
+    "heartbeat_at": "2026-01-01T00:00:00+00:00",
+    "status": "offline",
+    "heartbeat_age_seconds": "<age>",
+    "recent": false
+  }
+]
+--- stderr
+{"warning": "Invalid registrations excluded; original files preserved", "registrations": [{"file": "zero.json", "error": "Expecting value: line 1 column 1 (char 0)"}]}

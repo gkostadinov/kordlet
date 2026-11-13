@@ -1,0 +1,19 @@
+exit 0
+--- stdout
+[
+  {
+    "id": "task-20260102T100000000000Z-44444444444444444444444444444444",
+    "title": "Café ☕ review",
+    "description": "",
+    "project": "example",
+    "created_by": "agent-b",
+    "created_at": "2026-01-02T10:00:00+00:00",
+    "capabilities": [],
+    "assigned_to": "m1",
+    "authorization": "ok",
+    "status": "queued",
+    "owner": null,
+    "updated_at": "2026-01-02T10:00:00+00:00"
+  }
+]
+--- stderr

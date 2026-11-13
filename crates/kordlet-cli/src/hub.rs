@@ -30,8 +30,28 @@ pub fn command() -> Command {
         )
 }
 
-/// Runs the `hub` command.
+/// Runs the `hub` command: the configuration of this machine (`$KORDLET_HUB_CONFIG` or
+/// `~/.config/kordlet/hub.toml`), then the verb.
 pub fn run(matches: &ArgMatches) -> ExitCode {
-    let _ = matches;
-    crate::not_built("hub")
+    let config = match kordlet_hub::cli::HubConfig::load(kordlet_hub::cli::HubConfig::locate().as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "{{\"error\": \"hub configuration: {}\", \"command\": \"hub\"}}",
+                e.replace('"', "'")
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let argv: Vec<String> = matches
+        .get_many::<String>("verb")
+        .map(|v| v.cloned().collect())
+        .unwrap_or_default();
+    let code = kordlet_hub::cli::main(
+        &config,
+        matches.get_one::<String>("root").map(String::as_str),
+        matches.get_one::<String>("machine").map(String::as_str),
+        &argv,
+    );
+    ExitCode::from(u8::try_from(code).unwrap_or(1))
 }

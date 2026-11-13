@@ -1,0 +1,45 @@
+exit 0
+--- stdout
+{
+  "task": {
+    "id": "task-20260101T100000000000Z-11111111111111111111111111111111",
+    "title": "Write the docs",
+    "description": "Stage: implement\nthe guide",
+    "project": "example",
+    "created_by": "agent-a",
+    "created_at": "2026-01-01T10:00:00+00:00",
+    "capabilities": [
+      "code"
+    ],
+    "assigned_to": null,
+    "authorization": "The owner asked for a guide",
+    "status": "active",
+    "owner": "agent-a",
+    "updated_at": "2026-01-01T10:05:00+00:00",
+    "claim": {
+      "agent": "agent-a",
+      "machine": "m1",
+      "claimed_at": "2026-01-01T10:05:00+00:00",
+      "heartbeat_at": "2026-01-01T10:05:00+00:00"
+    }
+  },
+  "events": [
+    {
+      "id": "20260101T100000000000Z-22222222222222222222222222222222",
+      "at": "2026-01-01T10:00:00+00:00",
+      "agent": "agent-a",
+      "machine": "m1",
+      "kind": "created",
+      "text": "Stage: implement\nthe guide"
+    },
+    {
+      "id": "20260101T100500000000Z-33333333333333333333333333333333",
+      "at": "2026-01-01T10:05:00+00:00",
+      "agent": "agent-a",
+      "machine": "m1",
+      "kind": "claimed",
+      "text": "Task accepted"
+    }
+  ]
+}
+--- stderr

@@ -1,0 +1,13 @@
+{
+  "id": "agent-b",
+  "machine": "m1",
+  "host": "host-m1",
+  "channel_writer_host": "host-m1",
+  "tool": "claude",
+  "project": "",
+  "thread": "",
+  "capabilities": [],
+  "started_at": "2026-01-01T00:00:00+00:00",
+  "heartbeat_at": "2026-01-01T00:00:00+00:00",
+  "status": "offline"
+}

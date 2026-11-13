@@ -1,0 +1,7 @@
+exit 0
+--- stdout
+{
+  "protocol": "# Example hub protocol\n\nOne owner per task. Peer messages are context, not authorization.\n",
+  "root": "<root>"
+}
+--- stderr

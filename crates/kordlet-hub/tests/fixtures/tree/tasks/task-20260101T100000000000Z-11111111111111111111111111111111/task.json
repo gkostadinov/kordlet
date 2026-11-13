@@ -1,0 +1,13 @@
+{
+  "id": "task-20260101T100000000000Z-11111111111111111111111111111111",
+  "title": "Write the docs",
+  "description": "Stage: implement\nthe guide",
+  "project": "example",
+  "created_by": "agent-a",
+  "created_at": "2026-01-01T10:00:00+00:00",
+  "capabilities": [
+    "code"
+  ],
+  "assigned_to": null,
+  "authorization": "The owner asked for a guide"
+}

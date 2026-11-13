@@ -1,0 +1,15 @@
+exit 0
+--- stdout
+[
+  {
+    "id": "20260103T000001000000Z-77777777777777777777777777777777",
+    "at": "2026-01-03T00:00:01+00:00",
+    "sender": "agent-b",
+    "machine": "m1",
+    "recipient": "all",
+    "topic": "notice",
+    "task": null,
+    "text": "Broadcast"
+  }
+]
+--- stderr

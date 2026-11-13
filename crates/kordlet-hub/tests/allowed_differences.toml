@@ -1,0 +1,43 @@
+# Output differences from the hub-v1 reference CLI that `differential.rs` accepts. Any other difference in exit
+# code, stdout, stderr or the files left in the tree fails the suite.
+#
+# kind = "field": the key is removed from both JSON documents (stdout, or the stderr error document) before they
+#                 are compared.
+# kind = "usage": a parse error (exit 2, stderr starting with "usage:"): only the exit code and the last
+#                 "error: ..." text are compared; argparse's usage layout and program name differ.
+# kind = "tree":  files under this path pattern may differ.
+
+[[difference]]
+verb = "heartbeat"
+kind = "field"
+field = "skipped_tasks"
+reason = "The task heartbeat skips terminal tasks and tasks the agent does not own without taking their lock, so leftover .mutation folders on done tasks are no longer reported (or waited for)."
+
+[[difference]]
+verb = "resource-acquire"
+kind = "field"
+field = "holder"
+reason = "A held resource lock names its holder (additive key)."
+
+[[difference]]
+verb = "resource-acquire"
+kind = "field"
+field = "since"
+reason = "A held resource lock says since when it is held (additive key)."
+
+[[difference]]
+verb = "resource-acquire"
+kind = "field"
+field = "stale"
+reason = "A held resource lock says whether it looks stale; it is never taken over (additive key)."
+
+[[difference]]
+verb = "*"
+kind = "usage"
+reason = "argparse's usage text names the program and wraps differently; the error itself is the same."
+
+[[difference]]
+verb = "claim"
+kind = "tree"
+path = ".claim-interrupted-"
+reason = "A queued task whose claim/ folder an interrupted release left behind is claimable: the folder is moved aside (kept for inspection) instead of failing every later claim with FileExistsError."
