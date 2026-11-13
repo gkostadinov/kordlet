@@ -52,7 +52,8 @@ pub struct HubLock {
     pub holder: Option<String>,
     pub since: Option<String>,
     pub age_s: Option<i64>,
-    /// Old, or held by a session that is not present: shown to the owner, never released by Kordlet.
+    /// Old and held by a session that is not present (a leftover folder: old): shown to the owner, never released
+    /// by Kordlet.
     pub stale: bool,
 }
 

@@ -63,14 +63,19 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
     let doc = ctx.view.entity(KIND, SHARE).unwrap_or(Value::Null);
     match cmd {
         Cmd::Indexed(summary) => {
+            let mut events = Vec::new();
+            // A pass completed: the share answers, whatever the record said before (a restart during an outage).
+            if doc.get("available") == Some(&json!(false)) {
+                events.push(event(HubEvent::Available { at_us: summary.at_us }));
+            }
             let last: Option<IndexSummary> = doc
                 .get("summary")
                 .filter(|v| !v.is_null())
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
-            if last.is_some_and(|l| l.same_counts(&summary)) {
-                return Ok(reply(Vec::new()));
+            if !last.is_some_and(|l| l.same_counts(&summary)) {
+                events.push(event(HubEvent::Indexed(summary)));
             }
-            Ok(reply(vec![event(HubEvent::Indexed(summary))]))
+            Ok(reply(events))
         }
         Cmd::Unavailable {
             reason,
@@ -261,8 +266,13 @@ mod tests {
             doc["summary"]["agents"], 4,
             "the last summary is kept while the share is down"
         );
-        assert!(run(&mut view, Cmd::Available { at_us: 100 }).unwrap());
+        // The share answers again with the same counts (as after a restart during the outage): still recorded.
+        assert!(run(&mut view, summary(4, 100)).unwrap());
         assert_eq!(view.entity(KIND, SHARE).unwrap()["available"], true);
+        assert!(
+            !run(&mut view, Cmd::Available { at_us: 101 }).unwrap(),
+            "already available"
+        );
         assert!(
             run(
                 &mut view,

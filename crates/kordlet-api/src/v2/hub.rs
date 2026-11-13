@@ -3,8 +3,8 @@
 //!
 //! Served from the hub service's view (`kordlet_controller::hub_svc`); nothing here reads or writes the share. Every
 //! answer carries whether the share answers and when the snapshot was taken, so a client shows the last snapshot as
-//! old while the share is down. Message bodies go to the owner only; other callers get the metadata with `text`
-//! null. `404` when this controller does not index a hub.
+//! old while the share is down. Message bodies, and a session's thread, project and account, go to the owner only;
+//! other callers get the rest with those fields null or empty. `404` when this controller does not index a hub.
 
 use std::sync::Arc;
 
@@ -32,7 +32,17 @@ fn view(state: &AppState) -> Result<Arc<HubView>, ApiError> {
 pub fn listing(status: &HubStatus, which: &str, owner: bool) -> Option<Value> {
     let snap = status.snapshot.clone().unwrap_or_default();
     let items = match which {
-        "agents" => serde_json::to_value(&snap.agents).ok()?,
+        "agents" => {
+            let mut agents = snap.agents;
+            if !owner {
+                for a in &mut agents {
+                    a.thread = String::new();
+                    a.project = String::new();
+                    a.account = None;
+                }
+            }
+            serde_json::to_value(&agents).ok()?
+        }
         "tasks" => serde_json::to_value(&snap.tasks).ok()?,
         "locks" => serde_json::to_value(&snap.locks).ok()?,
         "messages" => {
@@ -56,12 +66,17 @@ pub fn listing(status: &HubStatus, which: &str, owner: bool) -> Option<Value> {
     }))
 }
 
+/// Whether the caller is the owner (sees message bodies and session details).
+pub fn is_owner(caller: &Identity) -> bool {
+    caller.role == Role::Admin
+}
+
 async fn get_listing(
     State(state): State<AppState>,
     caller: Identity,
     Path(which): Path<String>,
 ) -> Result<Response, ApiError> {
-    let body = listing(&view(&state)?.status(), &which, caller.role == Role::Admin).ok_or(ApiError::NotFound)?;
+    let body = listing(&view(&state)?.status(), &which, is_owner(&caller)).ok_or(ApiError::NotFound)?;
     Ok(json_reply(StatusCode::OK, &body))
 }
 
@@ -82,7 +97,7 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
 
 #[cfg(test)]
 mod tests {
-    use kordlet_types::api::hub::{HubMessage, HubSnapshot};
+    use kordlet_types::api::hub::{HubMessage, HubSnapshot, Participant};
 
     use super::*;
 
@@ -100,6 +115,19 @@ mod tests {
                     task: None,
                     text: Some("private words".into()),
                 }],
+                agents: vec![Participant {
+                    id: "a1".into(),
+                    machine: "m1".into(),
+                    tool: "codex".into(),
+                    tool_raw: "codex".into(),
+                    project: "/private/project".into(),
+                    thread: "thread-9".into(),
+                    status: "active".into(),
+                    heartbeat_at: None,
+                    heartbeat_age_s: None,
+                    present: false,
+                    account: Some("acct-1".into()),
+                }],
                 ..HubSnapshot::default()
             }),
             available: false,
@@ -107,6 +135,28 @@ mod tests {
             next_attempt_us: Some(99),
             last_error: Some("down".into()),
         };
+        assert!(is_owner(&Identity::admin()));
+        for role in [Role::Worker, Role::Brain] {
+            assert!(
+                !is_owner(&Identity {
+                    role,
+                    name: Some("w".into())
+                }),
+                "{role:?}"
+            );
+        }
+        let agents = listing(&status, "agents", false).unwrap();
+        assert_eq!(
+            (
+                agents["items"][0]["thread"].clone(),
+                agents["items"][0]["account"].clone()
+            ),
+            (json!(""), Value::Null)
+        );
+        assert_eq!(
+            listing(&status, "agents", true).unwrap()["items"][0]["thread"],
+            "thread-9"
+        );
         let owner = listing(&status, "messages", true).unwrap();
         assert_eq!(owner["items"][0]["text"], "private words");
         let other = listing(&status, "messages", false).unwrap();

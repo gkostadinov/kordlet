@@ -804,6 +804,15 @@ pub fn normalise_root(root: &str) -> String {
 /// `read(path)` of the reference: three tries 50 ms apart on a decode error or a missing file, any other I/O error
 /// at once.
 pub fn read_json(path: &Path) -> Result<Json, HubError> {
+    read_json_tries(path, 3)
+}
+
+/// One read, no retry (the indexer: an unreadable file is counted, not waited for).
+pub fn read_json_once(path: &Path) -> Result<Json, HubError> {
+    read_json_tries(path, 1)
+}
+
+fn read_json_tries(path: &Path, tries: u32) -> Result<Json, HubError> {
     let mut attempt = 0;
     loop {
         let result = match std::fs::read(path) {
@@ -818,7 +827,7 @@ pub fn read_json(path: &Path) -> Result<Json, HubError> {
             Err(e) => Err(HubError::io(&e, path)),
         };
         match result {
-            Err(e) if (matches!(e, HubError::Decode(_)) || e.not_found()) && attempt < 2 => {
+            Err(e) if (matches!(e, HubError::Decode(_)) || e.not_found()) && attempt + 1 < tries => {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(50));
             }

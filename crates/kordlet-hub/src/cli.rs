@@ -15,7 +15,8 @@
 //! channel_id = "<the id in the tree's channel.json>"
 //! state_dir = "/path/to/local/private/state"   # the read index; optional
 //! transcripts = ["/usr/bin/python3", "/path/to/transcript_client.py"]   # optional
-//! index = true    # the controller on this machine indexes the hub read-only (P9-02); off by default
+//! index = true    # the controller indexes the hub read-only (P9-02); off by default, and read by the
+//!                 # controller only from the file its environment names in KORDLET_HUB_CONFIG
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -44,8 +45,8 @@ pub struct HubConfig {
     pub transcripts: Vec<String>,
     /// The whole-call bound; [`BOUND`] when not set.
     pub bound: Option<Duration>,
-    /// Whether the controller on this machine indexes the hub read-only for mission control (`index = true`). Off
-    /// unless asked for, so a controller never reads a share because a CLI configuration exists.
+    /// Whether the controller indexes the hub read-only for mission control (`index = true`). Off unless asked for;
+    /// the controller reads it only from a file its environment names (`KORDLET_HUB_CONFIG`), never from `$HOME`.
     pub index: bool,
 }
 

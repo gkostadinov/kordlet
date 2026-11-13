@@ -8,10 +8,16 @@
 //!   (a heartbeat under ten minutes old and a status other than `offline`), never by editing a registration;
 //! * tasks with their `Stage:` line and whether Kordlet created or owns them (excluded from intake, as in v1, so a
 //!   task never loops back);
-//! * locks with holder and age: resource locks, the claims of live tasks and every `.mutation` folder;
+//! * locks with holder and age: resource locks, the claims of live tasks and every `.mutation` folder; a lock is
+//!   stale when it is old and its holder is not present;
 //! * the most recent messages;
-//! * the owner's one report item: stale locks, leftover lock folders and old registrations, with ages. Nothing is
-//!   released or removed.
+//! * the owner's one report item: stale locks, leftover lock folders (`.mutation` folders left on tasks or on
+//!   `messages/`, claim folders an interrupted claim or release left, `.claim-interrupted-*` folders set aside) and
+//!   old registrations, with ages. Nothing is released or removed.
+//!
+//! A listing that fails (anything but a folder that does not exist) fails the pass: a partial listing would make
+//! every holder look absent. A pass that runs past its deadline saves what its index learned and fails, so the next
+//! one goes faster. Reads do not wait: an unreadable record is counted and left as it is.
 //!
 //! [`Indexer`] runs passes and, while the share does not answer, backs off exponentially to at most 15 minutes
 //! instead of failing every pass; the next pass catches up.
@@ -21,7 +27,10 @@ use std::path::Path;
 use kordlet_types::api::hub::{HubLock, HubMessage, HubSnapshot, HubTask, OldRegistration, Participant, StaleReport};
 
 use crate::fs::index::Index;
-use crate::fs::layout::{HubError, Json, age_seconds, glob_json, identifier_json, py_round, read_json, stem};
+use std::path::PathBuf;
+use std::time::Instant;
+
+use crate::fs::layout::{HubError, Json, age_seconds, identifier_json, py_round, read_json, stem};
 
 /// Presence: a heartbeat younger than this and a status other than `offline`.
 pub const PRESENT_S: f64 = 600.0;
@@ -29,6 +38,8 @@ pub const PRESENT_S: f64 = 600.0;
 pub const STALE_LOCK_S: i64 = 24 * 3600;
 /// A `.mutation` folder older than this is a leftover (a live one is held for milliseconds).
 pub const LEFTOVER_MUTATION_S: i64 = 3600;
+/// On a terminal task, or on `messages/`, a lock folder older than this is a leftover.
+pub const LEFTOVER_TERMINAL_S: i64 = 60;
 /// A registration not heard from for this long is old.
 pub const OLD_REGISTRATION_S: i64 = 30 * 86_400;
 /// The messages a snapshot keeps (the most recent).
@@ -81,7 +92,8 @@ pub fn kordlet_origin(task: &Json, tool_of: &dyn Fn(&str) -> String) -> bool {
 
 /// The stage named by the first line of a note (`Stage: plan|implement|test|review`).
 pub fn stage(note: &str) -> Option<String> {
-    let first = note.lines().next()?;
+    // v1 partitions on the newline and matches the whole first line: a trailing `\r` is not a stage.
+    let first = note.split('\n').next()?;
     let s = first.strip_prefix("Stage: ")?;
     matches!(s, "plan" | "implement" | "test" | "review").then(|| s.to_string())
 }
@@ -104,6 +116,41 @@ fn dir_age(path: &Path, now: i64) -> Option<i64> {
     Some((now - us) / 1_000_000)
 }
 
+/// The entries of a folder, sorted; a folder that does not exist is empty, any other error fails the pass.
+fn list(dir: &Path, keep: &dyn Fn(&Path) -> bool) -> Result<Vec<PathBuf>, HubError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(HubError::io(&e, dir)),
+    };
+    let mut out = Vec::new();
+    for e in entries {
+        let p = e.map_err(|e| HubError::io(&e, dir))?.path();
+        if keep(&p) {
+            out.push(p);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn json_file(p: &Path) -> bool {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .is_some_and(|n| n.ends_with(".json") && !n.starts_with('.'))
+}
+
+fn leftover(kind: &str, name: String, age_s: Option<i64>) -> HubLock {
+    HubLock {
+        kind: kind.into(),
+        name,
+        holder: None,
+        since: None,
+        age_s,
+        stale: true,
+    }
+}
+
 /// Checks the channel gate without writing anything.
 fn gate(root: &Path, channel_id: &str) -> Result<(), HubError> {
     let marker = root.join("channel.json");
@@ -115,17 +162,31 @@ fn gate(root: &Path, channel_id: &str) -> Result<(), HubError> {
     }
 }
 
-/// One read-only pass over the tree at `root`.
-pub fn scan(root: &Path, channel_id: &str, index: &mut Index, now: i64) -> Result<HubSnapshot, HubError> {
+/// One read-only pass over the tree at `root`; past `deadline` it saves its index and fails.
+pub fn scan(
+    root: &Path,
+    channel_id: &str,
+    index: &mut Index,
+    now: i64,
+    deadline: Option<Instant>,
+) -> Result<HubSnapshot, HubError> {
     gate(root, channel_id)?;
+    let late = |index: &mut Index| -> Result<(), HubError> {
+        if deadline.is_some_and(|d| Instant::now() > d) {
+            index.save();
+            return Err(HubError::value("the pass ran past its deadline"));
+        }
+        Ok(())
+    };
     let mut snap = HubSnapshot {
         scanned_at_us: now,
         ..HubSnapshot::default()
     };
     let mut report = StaleReport::default();
     // Participants.
-    for p in glob_json(&root.join("registry")) {
-        let Ok(item) = index.read(&p) else {
+    for p in list(&root.join("registry"), &json_file)? {
+        late(index)?;
+        let Ok(item) = index.read_once(&p) else {
             snap.unreadable += 1;
             continue;
         };
@@ -167,19 +228,33 @@ pub fn scan(root: &Path, channel_id: &str, index: &mut Index, now: i64) -> Resul
         snap.agents.iter().filter(|a| a.present).map(|a| a.id.clone()).collect();
     let tool_of = |id: &str| tools.get(id).cloned().unwrap_or_default();
     // Tasks, claims and task locks.
-    let mut dirs: Vec<_> = std::fs::read_dir(root.join("tasks"))
-        .map_err(|e| HubError::io(&e, &root.join("tasks")))?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir() && p.join("task.json").is_file())
-        .collect();
-    dirs.sort();
-    for dir in dirs {
+    let tasks_dir = root.join("tasks");
+    std::fs::read_dir(&tasks_dir).map_err(|e| HubError::io(&e, &tasks_dir))?;
+    for dir in list(&tasks_dir, &|p: &Path| p.is_dir() && p.join("task.json").is_file())? {
+        late(index)?;
         let id = dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let (Ok(def), Ok(state)) = (index.read(&dir.join("task.json")), index.read(&dir.join("state.json"))) else {
+        let interrupted = |p: &Path| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".claim-interrupted-"))
+        };
+        for aside in list(&dir, &interrupted)? {
+            let leaf = aside
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            report.leftover_mutations.push(leftover(
+                "claim-interrupted",
+                format!("{id}/{leaf}"),
+                dir_age(&aside, now),
+            ));
+        }
+        let (Ok(def), Ok(state)) = (
+            index.read_once(&dir.join("task.json")),
+            index.read_once(&dir.join("state.json")),
+        ) else {
             snap.unreadable += 1;
             continue;
         };
@@ -201,7 +276,18 @@ pub fn scan(root: &Path, channel_id: &str, index: &mut Index, now: i64) -> Resul
             kordlet_origin: kordlet_origin(&merged, &tool_of),
             updated_at: opt_text(&merged["updated_at"]).or_else(|| opt_text(&merged["created_at"])),
         });
-        if !terminal && let Ok(claim) = index.read(&dir.join("claim/owner.json")) {
+        let claim_dir = dir.join("claim");
+        let owner_file = claim_dir.join("owner.json");
+        if status == "queued" && claim_dir.is_dir() && !owner_file.is_file() {
+            // A claim folder without its record on a queued task: an interrupted claim or release.
+            report
+                .leftover_mutations
+                .push(leftover("claim", id.clone(), dir_age(&claim_dir, now)));
+        }
+        if !terminal
+            && owner_file.is_file()
+            && let Ok(claim) = index.read_once(&owner_file)
+        {
             let holder = opt_text(&claim["agent"]);
             let age = age_of(&claim["heartbeat_at"], now).or_else(|| age_of(&claim["claimed_at"], now));
             let stale = holder.as_ref().is_none_or(|h| !present.contains(h)) && age.is_some_and(|a| a > STALE_LOCK_S);
@@ -221,7 +307,12 @@ pub fn scan(root: &Path, channel_id: &str, index: &mut Index, now: i64) -> Resul
         let mutation = dir.join(".mutation");
         if mutation.is_dir() {
             let age = dir_age(&mutation, now);
-            let leftover = terminal || age.is_some_and(|a| a > LEFTOVER_MUTATION_S);
+            let limit = if terminal {
+                LEFTOVER_TERMINAL_S
+            } else {
+                LEFTOVER_MUTATION_S
+            };
+            let leftover = age.is_some_and(|a| a > limit);
             let lock = HubLock {
                 kind: "mutation".into(),
                 name: id.clone(),
@@ -237,23 +328,21 @@ pub fn scan(root: &Path, channel_id: &str, index: &mut Index, now: i64) -> Resul
         }
     }
     // Resource locks.
-    let mut resources: Vec<_> = std::fs::read_dir(root.join("resources"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    resources.sort();
-    for dir in resources {
-        let owner = index.read(&dir.join("owner.json")).ok();
+    for dir in list(&root.join("resources"), &|p: &Path| p.is_dir())? {
+        late(index)?;
+        let file = dir.join("owner.json");
+        let owner = if file.is_file() {
+            index.read_once(&file).ok()
+        } else {
+            None
+        };
         let holder = owner.as_ref().and_then(|o| opt_text(&o["agent"]));
         let age = owner
             .as_ref()
             .and_then(|o| age_of(&o["at"], now))
             .or_else(|| dir_age(&dir, now));
         let absent = holder.as_ref().is_none_or(|h| !present.contains(h));
-        let stale = age.is_some_and(|a| a > STALE_LOCK_S) || (absent && holder.is_some());
+        let stale = absent && age.is_some_and(|a| a > STALE_LOCK_S);
         let lock = HubLock {
             kind: "resource".into(),
             name: owner
@@ -274,10 +363,17 @@ pub fn scan(root: &Path, channel_id: &str, index: &mut Index, now: i64) -> Resul
         }
         snap.locks.push(lock);
     }
-    // The most recent messages (ids sort by time).
-    let files = glob_json(&root.join("messages"));
+    // The most recent messages (ids sort by time), and a lock folder left on `messages/`.
+    let messages_lock = root.join("messages/.mutation");
+    if messages_lock.is_dir() && dir_age(&messages_lock, now).is_some_and(|a| a > LEFTOVER_TERMINAL_S) {
+        report
+            .leftover_mutations
+            .push(leftover("mutation", "messages".into(), dir_age(&messages_lock, now)));
+    }
+    let files = list(&root.join("messages"), &json_file)?;
     for p in files.iter().skip(files.len().saturating_sub(MESSAGES_KEPT)) {
-        let Ok(m) = index.read(p) else {
+        late(index)?;
+        let Ok(m) = index.read_once(p) else {
             snap.unreadable += 1;
             continue;
         };
@@ -434,6 +530,11 @@ mod tests {
         )
         .unwrap();
         std::fs::create_dir(t1.join(".mutation")).unwrap();
+        // Left there long ago (a live one is held for milliseconds).
+        std::fs::File::open(t1.join(".mutation"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+            .unwrap();
         let res = root
             .join("resources")
             .join(crate::fs::layout::resource_dir("example:checkout"));
@@ -478,7 +579,7 @@ mod tests {
         #[cfg(unix)]
         lock(0o555);
         let mut index = Index::open(&root, Some(&tmp.path().join("state")));
-        let snap = scan(&root, "example-hub-v1", &mut index, now_us());
+        let snap = scan(&root, "example-hub-v1", &mut index, now_us(), None);
         #[cfg(unix)]
         lock(0o755);
         let snap = snap.unwrap();
@@ -514,26 +615,113 @@ mod tests {
         assert!(snap.report.old_registrations.iter().any(|r| r.id == "agent-b"));
         assert_eq!(snap.messages.len(), 2);
         assert!(
-            scan(&root, "another-channel", &mut index, now_us()).is_err(),
+            scan(&root, "another-channel", &mut index, now_us(), None).is_err(),
             "the channel gate"
         );
+        // A listing that fails fails the pass: a partial one would make every holder look absent.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let registry = root.join("registry");
+            std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = std::fs::read_dir(&registry).is_err();
+            let pass = scan(&root, "example-hub-v1", &mut Index::open(&root, None), now_us(), None);
+            std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if unreadable {
+                assert!(pass.is_err(), "an unreadable registry is not an empty one");
+            }
+        }
+    }
+
+    fn backdate(root: &Path) {
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                if e.file_type().unwrap().is_dir() {
+                    stack.push(e.path());
+                } else {
+                    std::fs::File::options()
+                        .write(true)
+                        .open(e.path())
+                        .unwrap()
+                        .set_modified(past)
+                        .unwrap();
+                }
+            }
+        }
     }
 
     #[test]
     fn the_index_answers_what_a_full_scan_answers_even_after_changes_behind_it() {
         let tmp = tempfile::tempdir().unwrap();
         let root = fixture(tmp.path());
+        backdate(&root);
         let state = tmp.path().join("state");
         let now = now_us();
         let mut warm = Index::open(&root, Some(&state));
-        scan(&root, "example-hub-v1", &mut warm, now).unwrap();
+        scan(&root, "example-hub-v1", &mut warm, now, None).unwrap();
+        let mut warm = Index::open(&root, Some(&state));
+        let first = scan(&root, "example-hub-v1", &mut warm, now, None).unwrap();
+        assert!(
+            warm.hits > 5 && warm.misses == 1,
+            "served from the index but the unreadable registration: {} hits, {} misses",
+            warm.hits,
+            warm.misses
+        );
+        assert_eq!(
+            first,
+            scan(&root, "example-hub-v1", &mut Index::open(&root, None), now, None).unwrap()
+        );
+        // Changed behind the index, and aged so the time alone would not give it away.
         let t2 = root.join("tasks/task-20260102T100000000000Z-44444444444444444444444444444444/state.json");
         std::fs::write(&t2, "{\"status\": \"blocked\", \"owner\": \"agent-a\"}\n").unwrap();
+        backdate(&root);
         let mut warm = Index::open(&root, Some(&state));
-        let indexed = scan(&root, "example-hub-v1", &mut warm, now).unwrap();
-        let full = scan(&root, "example-hub-v1", &mut Index::open(&root, None), now).unwrap();
+        let indexed = scan(&root, "example-hub-v1", &mut warm, now, None).unwrap();
+        assert!(warm.misses >= 1, "the changed file was read again");
+        let full = scan(&root, "example-hub-v1", &mut Index::open(&root, None), now, None).unwrap();
         assert_eq!(indexed, full);
         assert!(indexed.tasks.iter().any(|t| t.status == "blocked"));
+        // A pass past its deadline keeps what it learned and fails.
+        let mut late = Index::open(&root, Some(&tmp.path().join("late")));
+        let past = Instant::now() - std::time::Duration::from_secs(1);
+        assert!(scan(&root, "example-hub-v1", &mut late, now, Some(past)).is_err());
+    }
+
+    #[test]
+    fn kordlet_origin_follows_every_clause_of_v1s_rule() {
+        let tools = |id: &str| match id {
+            "w1" => "kordlet-worker".to_string(),
+            "s1" => "SwarmHub".to_string(),
+            "c1" => "codex".to_string(),
+            _ => String::new(),
+        };
+        let task = |v: &str| crate::fs::layout::parse(v).unwrap();
+        for (doc, origin) in [
+            (r#"{"created_by": "w1"}"#, true),
+            (r#"{"created_by": "c1", "owner": "s1"}"#, true),
+            (r#"{"created_by": "kordlet-x"}"#, true),
+            (r#"{"created_by": "c1", "owner": "kordlet-y"}"#, true),
+            (r#"{"created_by": "c1", "project": "Kordlet"}"#, true),
+            (r#"{"created_by": "c1", "origin": {"source": "swarmhub"}}"#, true),
+            (r#"{"created_by": "c1", "origin": "kordlet"}"#, true),
+            (r#"{"created_by": "c1"}"#, false),
+            (
+                r#"{"created_by": "c1", "project": "kordlet-site", "owner": "c1"}"#,
+                false,
+            ),
+            (r#"{"created_by": "my-kordlet"}"#, false),
+        ] {
+            assert_eq!(kordlet_origin(&task(doc), &tools), origin, "{doc}");
+        }
+        assert_eq!(stage("Stage: plan\nnext"), Some("plan".into()));
+        assert_eq!(
+            stage("Stage: plan\r\nnext"),
+            None,
+            "v1 does not strip a carriage return"
+        );
+        assert_eq!(stage("Stage: ship"), None);
     }
 
     #[test]

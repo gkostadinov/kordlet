@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::layout::{HubError, Json, Obj, now_us, parse, read_json, resource_dir};
+use super::layout::{HubError, Json, Obj, now_us, parse, read_json, read_json_once, resource_dir};
 
 /// A modification younger than this is never trusted from the index.
 pub const FRESH_US: i64 = 10_000_000;
@@ -162,6 +162,15 @@ impl Index {
     /// The JSON of `path`: from the index when its stamp is unchanged and not fresh, from the tree otherwise (the
     /// reference's `read`, with its retries and errors).
     pub fn read(&mut self, path: &Path) -> Result<Json, HubError> {
+        self.read_with(path, true)
+    }
+
+    /// [`Index::read`] without the reference's retries: an unreadable file is an error at once.
+    pub fn read_once(&mut self, path: &Path) -> Result<Json, HubError> {
+        self.read_with(path, false)
+    }
+
+    fn read_with(&mut self, path: &Path, retry: bool) -> Result<Json, HubError> {
         self.load();
         let key = self.key(path);
         let now = now_us();
@@ -180,7 +189,7 @@ impl Index {
             return Ok(e.value.clone());
         }
         self.misses += 1;
-        let value = match read_json(path) {
+        let value = match if retry { read_json(path) } else { read_json_once(path) } {
             Ok(v) => v,
             Err(e) => {
                 if self.entries.remove(&key).is_some() {
