@@ -4,8 +4,8 @@
 //! Kinds, version 1, all on `resource:<id>` so a resource's fence counter and leases change in one stream:
 //! `resource.defined`, `resource.acquired`, `resource.renewed`, `resource.expired` (the lease is now
 //! `expired_unreleased`: still held), `resource.released` (with the evidence or the owner's decision),
-//! `resource.held` (a hold budget started), `resource.stopped` and `resource.restored` (a slot stopped after a failed
-//! provider release). None is v1-visible.
+//! `resource.held` (a hold budget started), `resource.hold_ended`, `resource.stopped` and `resource.restored` (a slot
+//! stopped after a failed provider release). None is v1-visible.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -79,6 +79,10 @@ pub enum ResourceEvent {
         until_us: i64,
         safe_release: Vec<String>,
     },
+    HoldEnded {
+        resource: String,
+        lease_id: String,
+    },
     Stopped {
         resource: String,
         reason: String,
@@ -98,6 +102,7 @@ const KINDS: &[(&str, u32)] = &[
     ("resource.held", RESOURCE_VER),
     ("resource.stopped", RESOURCE_VER),
     ("resource.restored", RESOURCE_VER),
+    ("resource.hold_ended", RESOURCE_VER),
 ];
 
 impl EventFamily for ResourceEvent {
@@ -113,6 +118,7 @@ impl EventFamily for ResourceEvent {
             ResourceEvent::Held { .. } => 5,
             ResourceEvent::Stopped { .. } => 6,
             ResourceEvent::Restored { .. } => 7,
+            ResourceEvent::HoldEnded { .. } => 8,
         };
         KINDS[i].0
     }
@@ -147,6 +153,7 @@ impl EventFamily for ResourceEvent {
             } => {
                 json!({"resource": resource, "lease_id": lease_id, "until_us": until_us, "safe_release": safe_release})
             }
+            ResourceEvent::HoldEnded { resource, lease_id } => json!({"resource": resource, "lease_id": lease_id}),
             ResourceEvent::Stopped { resource, reason } => json!({"resource": resource, "reason": reason}),
             ResourceEvent::Restored { resource, by } => json!({"resource": resource, "by": by}),
         }
@@ -189,6 +196,10 @@ impl EventFamily for ResourceEvent {
                 lease_id: s("lease_id")?,
                 until_us: n("until_us"),
                 safe_release: parse(kind, payload.get("safe_release").unwrap_or(&Value::Null))?,
+            },
+            "resource.hold_ended" => ResourceEvent::HoldEnded {
+                resource: s("resource")?,
+                lease_id: s("lease_id")?,
             },
             "resource.stopped" => ResourceEvent::Stopped {
                 resource: s("resource")?,
@@ -250,6 +261,10 @@ mod tests {
                 lease_id: "l1".into(),
                 until_us: 11,
                 safe_release: vec!["restore last healthy image".into()],
+            },
+            ResourceEvent::HoldEnded {
+                resource: "gpu:lab".into(),
+                lease_id: "l1".into(),
             },
             ResourceEvent::Stopped {
                 resource: "pc:shared".into(),

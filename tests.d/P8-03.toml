@@ -3,5 +3,5 @@ package = "P8-03"
 
 [added]
 kordlet-types = 1
-kordlet-domain = 5
+kordlet-domain = 7
 kordlet-controller = 2

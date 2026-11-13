@@ -13,6 +13,9 @@
 
 use serde_json::Value;
 
+/// The smallest quantity a capacity lease takes.
+pub const MIN_AMOUNT: f64 = 0.001;
+
 /// A resource kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -124,7 +127,8 @@ pub fn may_acquire(
         }
         Kind::Capacity => {
             let used: f64 = held.iter().map(|l| l.amount).sum();
-            if !amount.is_finite() || amount <= 0.0 || used + amount > capacity {
+            // A minimum amount: a vanishing one would add nothing to the sum and lease a full ledger forever.
+            if !amount.is_finite() || amount < MIN_AMOUNT || used + amount > capacity + 1e-9 {
                 Err(Busy::Capacity)
             } else {
                 Ok(())
@@ -225,6 +229,13 @@ mod tests {
         );
         assert!(may_acquire(Kind::Capacity, 8.0, &[big], 2.0, None).is_ok());
         assert!(may_acquire(Kind::Capacity, 8.0, &[], f64::NAN, None).is_err());
+        let mut full = lease("kordlet:a:1", "active");
+        full.amount = 8.0;
+        assert_eq!(
+            may_acquire(Kind::Capacity, 8.0, &[full], 1e-20, None),
+            Err(Busy::Capacity),
+            "no vanishing lease"
+        );
         assert!(matches!(
             may_acquire(Kind::ProviderProved, 1.0, &[], 1.0, Some("release failed")),
             Err(Busy::Stopped(_))
