@@ -608,8 +608,18 @@ fn cycle_of(step: &Step) -> i64 {
     step.cycle.value_or(0)
 }
 
+/// A step's status as attention reads it: a parked step (`WaitsStops`) is v1's blocked step with its wait, so the
+/// owner sees the same notice.
 fn status_of(step: &Step) -> String {
-    step.doc_status().unwrap_or_default()
+    blocked_if_parked(step.doc_status().unwrap_or_default())
+}
+
+fn blocked_if_parked(status: String) -> String {
+    if status == "parked" {
+        "blocked".to_string()
+    } else {
+        status
+    }
 }
 
 fn progress(run: &Run, jobs: &[Step], stage: &str, stopped: &[Step]) -> Progress {
@@ -812,7 +822,7 @@ fn waiting(view: &dyn View, card: &Value) -> Value {
 pub fn stopped_by_moved_destination(run: &Run, job: &Step) -> bool {
     let result = Value::Object(job.result.get().cloned().unwrap_or_default());
     let status = status_of(job);
-    let run_status = run.doc_status().unwrap_or_default();
+    let run_status = blocked_if_parked(run.doc_status().unwrap_or_default());
     let linked = run.ci_recovery.get().cloned().unwrap_or(Value::Null);
     let linked_active = matches!(text(&linked, "status"), "queued" | "running");
     job.stage() == "merge"
@@ -886,7 +896,7 @@ pub fn for_card(
         );
     }
     let linked = run.and_then(|r| r.ci_recovery.get().cloned()).unwrap_or(Value::Null);
-    let run_status = run.and_then(|r| r.doc_status()).unwrap_or_default();
+    let run_status = blocked_if_parked(run.and_then(|r| r.doc_status()).unwrap_or_default());
     if let Some(run) = run
         && run_status == "blocked"
         && matches!(text(&linked, "status"), "queued" | "running")

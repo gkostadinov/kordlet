@@ -204,9 +204,10 @@ pub fn merge_stopped(run: &Value, job: &Value) -> bool {
     truthy(run)
         && truthy(job)
         && gs(job, "stage") == Some("merge")
-        && matches!(gs(job, "status"), Some("failed" | "blocked"))
+        && matches!(gs(job, "status"), Some("failed" | "blocked" | "parked"))
         && same_or_zero(job, run, "cycle")
-        && matches!(gs(run, "status"), Some("failed" | "blocked"))
+        // A parked run (`WaitsStops`) is v1's blocked run with its wait.
+        && matches!(gs(run, "status"), Some("failed" | "blocked" | "parked"))
         && !matches!(gs(g(run, "ci_recovery"), "status"), Some("queued" | "running"))
 }
 
@@ -582,7 +583,11 @@ pub fn update_reads_with(
 /// saw it). The destination must differ from the tested base, must not already contain the tested head, and no
 /// open or merged pull request may exist for this task's publication branch (a closed, unmerged one may).
 pub fn start_update(ctx: &mut Ctx<'_>, run_id: &str, body: &Map<String, Value>) -> Result<Decision, Rejection> {
-    start_update_with(ctx, run_id, body, &SEAMS)
+    let waits = crate::wait::clear_run(ctx.view, run_id, "owner");
+    let mut decision = start_update_with(ctx, run_id, body, &SEAMS)?;
+    // The owner's update replaces a parked run's waits.
+    decision.events.extend(waits);
+    Ok(decision)
 }
 
 /// [`start_update`] with the given seams.
