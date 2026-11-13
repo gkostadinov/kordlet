@@ -124,3 +124,78 @@ reason = "the lease is fenced after the grace, not at the deadline"
 scenario = "an-expired-implementation-lease-waits-for-reconciliation-for-five-minutes-and-then-stops"
 flag = "partition_grace"
 reason = "the lease expires after the grace, so the reconciliation wait starts later"
+
+[[flag-difference]]
+scenario = "restart-resumes-the-original-pr-and-a-substituted-one-is-refused"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "the-poll-deadline-blocks-a-queued-merge-even-without-a-worker"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "pending-for-another-source-blocks-the-run"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "pending-after-a-failed-command-blocks-the-run"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "owner-reconciliation-refuses-everything-it-cannot-prove-and-schedules-nothing"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "another-pending-answer-never-resets-the-poll-budget"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "a-worker-cannot-claim-the-owner-reconciliation"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "a-protected-policy-without-an-enrolled-publisher-never-issues-a-lease"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "a-protected-merge-receipt-without-github-verification-blocks-the-card"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "a-substituted-pending-pull-request-is-refused"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "a-merge-receipt-for-another-head-never-reaches-done"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "a-pending-answer-with-a-foreign-artifact-fails-the-step-without-rollback"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "a-failed-resumed-command-stops-the-known-pr-for-the-owner"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "the-ninety-poll-limit-stops-a-pending-publication-for-the-owner"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "a-stage-that-lost-its-lease-does-not-look-like-a-new-agent-start"
+flag = "partition_grace"
+reason = "inside the grace the stage has not lost its lease yet, so its dispatch time stands"
