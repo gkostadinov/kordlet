@@ -666,7 +666,15 @@ pub(crate) fn create_with(
     put("created_at", json!(now));
     put("updated_at", json!(now));
     put("created_by", json!(clip(actor, 120)));
-    put("terminal_permissions", Value::Object(terminal_permissions.clone()));
+    // v1 `body.get("_terminal_permissions", {"merge": True, "deploy": True})`: an internal caller without the key gets
+    // both. R5 (flag `R5TerminalPermissionDefault`): it gets neither.
+    let permissions = if terminal_permissions.is_empty() {
+        let allowed = !ctx.flags.on(kordlet_types::Flag::R5TerminalPermissionDefault);
+        json!({"merge": allowed, "deploy": allowed})
+    } else {
+        Value::Object(terminal_permissions.clone())
+    };
+    put("terminal_permissions", permissions);
     if let Some(plan) = external {
         put("external_plan", plan.clone());
         put("base_commit", base_commit);
@@ -2108,6 +2116,40 @@ mod tests {
         let raw = obj(w.view.entity(card_entity::KIND, &id).unwrap());
         assert_eq!(raw["created_by"], "brain:b1");
         assert_eq!(raw["terminal_permissions"], json!({"merge": false, "deploy": false}));
+    }
+
+    #[test]
+    fn with_r5_an_internal_card_without_permissions_gets_neither_merge_nor_deploy() {
+        let permissions = |flag: bool| {
+            let mut w = World::new();
+            w.flags.set(kordlet_types::Flag::R5TerminalPermissionDefault, flag);
+            let d = w
+                .run(|fake, ctx| {
+                    crate::board::card::create_with(
+                        fake,
+                        ctx,
+                        &obj(json!({"description": "x", "start_immediately": false})),
+                        "internal",
+                        &Doc::new(),
+                    )
+                })
+                .unwrap();
+            let id = d
+                .events
+                .iter()
+                .find_map(|e| match &e.event {
+                    kordlet_types::Event::Fields(f) => Some(f.id.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            obj(w.view.entity(card_entity::KIND, &id).unwrap())["terminal_permissions"].clone()
+        };
+        assert_eq!(
+            permissions(false),
+            json!({"merge": true, "deploy": true}),
+            "v1's default"
+        );
+        assert_eq!(permissions(true), json!({"merge": false, "deploy": false}));
     }
 
     // --- assignee -------------------------------------------------------------------------------------------------

@@ -598,6 +598,19 @@ pub fn after_completion(ctx: &mut Ctx<'_>, run: &Run) -> Vec<NewEvent> {
 
 /// [`after_completion`] with the given seams.
 pub fn after_completion_with(ctx: &mut Ctx<'_>, run: &Run, seams: &Seams) -> Vec<NewEvent> {
+    // R1 (flag `R1DeployNeedsLandedProof`): a verification-only Done merged nothing, so its head is not on the branch
+    // the environment tracks; it never deploys automatically.
+    if ctx.flags.on(kordlet_types::Flag::R1DeployNeedsLandedProof) {
+        let doc = run.to_v1();
+        let landed = doc
+            .get("completion")
+            .and_then(|c| c.get("action"))
+            .and_then(Value::as_str)
+            .is_some_and(|a| a == "merge" || a == "deploy");
+        if !landed {
+            return Vec::new();
+        }
+    }
     let mut work = Work::new(ctx);
     let run_id = run.id().to_string();
     let attempt = |work: &mut Work<'_, '_>| -> Result<(), Rejection> {
@@ -1277,6 +1290,31 @@ mod tests {
             block_reason(&mut world.ctx(), &run, "staging").unwrap().as_deref(),
             Some("The staging environment needs enrolled deploy commands and a revision-bound health check.")
         );
+    }
+
+    #[test]
+    fn with_r1_a_verification_only_done_never_deploys_an_unmerged_head() {
+        let verify_only = |flag: bool| {
+            let mut world = World::new();
+            world.flags.set(kordlet_types::Flag::R1DeployNeedsLandedProof, flag);
+            world.patch(
+                "run",
+                "run-root",
+                json!({"status": "completed", "completion": {"action": "verify", "head": D}}),
+            );
+            let run = world.typed_run("run-root");
+            after_completion_with(&mut world.ctx(), &run, &FAKE)
+        };
+        assert!(verify_only(true).is_empty(), "with the flag, nothing deploys");
+        assert!(
+            !verify_only(false).is_empty(),
+            "v1 deploys the verified head even though it merged nothing"
+        );
+        // A merged Done still deploys with the flag on.
+        let mut world = done();
+        world.flags.set(kordlet_types::Flag::R1DeployNeedsLandedProof, true);
+        let run = world.typed_run("run-root");
+        assert!(!after_completion_with(&mut world.ctx(), &run, &FAKE).is_empty());
     }
 
     #[test]
