@@ -8,6 +8,7 @@ import { projectMenuItems } from './menus.js';
 import { confirmDeleteProject } from './dialogs.js';
 import { devicesPanel } from './auth.js';
 import { needsSetup } from './composer.js';
+import { notificationsControl } from './notifications.js';
 
 const PUBLICATION = {
   verify: ['Verify only', 'Stop after trusted tests and independent review. Nothing is merged or deployed.'],
@@ -30,7 +31,7 @@ export function mount(root, route, { setTitle }) {
     const section = next.name === 'trash' ? 'trash' : next.parts[1] === 'access' ? 'access' : 'projects';
     const body = h('div', { class: 'settings-body' });
     page.replaceChildren(tabsNav(section), body);
-    if (section === 'access') { setTitle('Sign-in & devices', [{ label: 'Settings' }]); body.append(devicesPanel()); }
+    if (section === 'access') { setTitle('Sign-in & devices', [{ label: 'Settings' }]); body.append(notificationsControl(), devicesPanel()); }
     else if (section === 'trash') { setTitle('Trash', [{ label: 'Settings' }]); trash(body); }
     else if (next.parts[2]) projectForm(body, next.parts[2] === 'new' ? null : next.parts[2]);
     else { setTitle('Projects', [{ label: 'Settings' }]); projectList(body); }

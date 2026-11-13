@@ -311,6 +311,17 @@ async fn run_controller(boot: Boot) -> Result<(), Failure> {
     let bound = public.local_addr().unwrap_or(config.server.addr);
     let floor = config.limits.disk_floor_mib * 1024 * 1024;
     let journal = open_journal(&config.server.data_dir, clock.clone(), head_key, floor)?;
+    // Web Push (the service sends only once this controller holds authority).
+    let subject = std::env::var("KORDLET_PUSH_SUBJECT").unwrap_or_else(|_| "mailto:owner@localhost".to_string());
+    match kordlet_api::v2::push::WebPush::new(
+        grant.clone(),
+        &config.server.data_dir,
+        &subject,
+        tokio::runtime::Handle::current(),
+    ) {
+        Ok(sender) => kordlet_controller::push::install(Arc::new(sender)),
+        Err(e) => tracing::warn!(target: "kordlet::push", error = %e, "Web Push is off"),
+    }
     let controller = try_start_with(
         config.controller_config(),
         journal.clone(),
