@@ -138,7 +138,8 @@ async fn a_real_full_disk_error_puts_the_controller_in_read_only_mode() {
     let dir = tempfile::tempdir().unwrap();
     let clock = ManualClock::at(T0);
     let mut opts = journal_opts(clock.clone());
-    opts.pragmas.max_page_count = Some(64);
+    // Room for the schema (every declared index is a table and an index) and a few writes, then full.
+    opts.pragmas.max_page_count = Some(96);
     let journal = Journal::open(dir.path(), opts).unwrap();
     let readers = journal.readers();
     FREE_C.store(10, Ordering::SeqCst);
