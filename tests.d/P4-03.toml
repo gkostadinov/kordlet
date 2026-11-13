@@ -2,5 +2,7 @@
 package = "P4-03"
 
 [added]
-kordlet-domain = 5
+kordlet-domain = 7
 kordlet-targets = 2
+kordlet-types = 1
+kordlet-controller = 1

@@ -781,13 +781,7 @@ mod tests {
         apply(&mut folded, &other_kind.event);
         let v1 = crate::view::v1_event("run.completed", obj(json!({"summary": "done"})), Some("run-1")).unwrap();
         apply(&mut folded, &v1.event);
-        for kind in [
-            "landing.queued",
-            "effect.intended",
-            "kit.promoted",
-            "span.closed",
-            "future.kind",
-        ] {
+        for kind in ["landing.queued", "kit.promoted", "span.closed", "future.kind"] {
             let opaque = Event::decode(kind, 1, &json!({"id": "run-1"})).expect("unknown kinds decode as opaque");
             assert!(matches!(opaque, Event::Opaque(_)), "{kind}");
             apply(&mut folded, &opaque);
@@ -846,7 +840,6 @@ mod tests {
             Command::Link(command::link::Cmd),
             Command::Landing(command::landing::Cmd),
             Command::Approval(command::approval::Cmd),
-            Command::Effect(command::effect::Cmd),
             Command::Resource(command::resource::Cmd),
             Command::Account(command::account::Cmd),
             Command::Kit(command::kit::Cmd),
