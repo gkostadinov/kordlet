@@ -1,0 +1,8 @@
+# Rust tests added by work package P9-02, per crate. See docs/v2/README.md.
+package = "P9-02"
+
+[added]
+kordlet-hub = 3
+kordlet-controller = 1
+kordlet-api = 1
+kordlet-types = 1

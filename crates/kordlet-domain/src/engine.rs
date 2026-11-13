@@ -845,16 +845,6 @@ mod tests {
     }
 
     #[test]
-    fn stub_families_answer_not_built() {
-        let stubs = [Command::Hub(command::hub::Cmd)];
-        let mut world = World::new(MemView::new());
-        for command in stubs {
-            let result = decide(&mut world.ctx(), sub(command.clone()));
-            assert_eq!(result, Err(Rejection::BadRequest("not built".into())), "{command:?}");
-        }
-    }
-
-    #[test]
     fn spans_are_derived_only_while_the_time_ledger_is_on() {
         for (flags, spans) in [
             (Flags::none(), 0),
@@ -911,7 +901,11 @@ mod tests {
         });
         let result = decide_with(&mut world.ctx(), sub(refused), &mut spans);
         assert!(matches!(result, Err(Rejection::BadRequest(text)) if text.contains("run.fields_set")));
-        let unknown = Command::Hub(command::hub::Cmd);
+        let unknown = Command::Hub(command::hub::Cmd::Unavailable {
+            reason: String::new(),
+            failures: 0,
+            next_at_us: 0,
+        });
         assert!(decide_with(&mut world.ctx(), sub(unknown), &mut spans).is_err());
         assert_eq!(calls, 2);
         // The real ledger adds nothing in parity mode.

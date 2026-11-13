@@ -15,6 +15,7 @@
 //! channel_id = "<the id in the tree's channel.json>"
 //! state_dir = "/path/to/local/private/state"   # the read index; optional
 //! transcripts = ["/usr/bin/python3", "/path/to/transcript_client.py"]   # optional
+//! index = true    # the controller on this machine indexes the hub read-only (P9-02); off by default
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -43,6 +44,9 @@ pub struct HubConfig {
     pub transcripts: Vec<String>,
     /// The whole-call bound; [`BOUND`] when not set.
     pub bound: Option<Duration>,
+    /// Whether the controller on this machine indexes the hub read-only for mission control (`index = true`). Off
+    /// unless asked for, so a controller never reads a share because a CLI configuration exists.
+    pub index: bool,
 }
 
 impl HubConfig {
@@ -67,6 +71,7 @@ impl HubConfig {
                         .and_then(|a| a.iter().map(|x| x.as_str().map(str::to_string)).collect())
                         .ok_or("`transcripts` must be a list of strings")?;
                 }
+                "index" => c.index = v.as_bool().ok_or("`index` must be true or false")?,
                 "bound_s" => {
                     let s = v
                         .as_integer()
@@ -298,11 +303,16 @@ mod tests {
     #[test]
     fn the_configuration_names_the_channel_and_rejects_unknown_keys() {
         let c = HubConfig::from_toml(
-            "root = \"/hub\"\nmachine = \"laptop\"\nchannel_id = \"example-v1\"\ntranscripts = [\"py\", \"client.py\"]\nbound_s = 5\n",
+            "root = \"/hub\"\nmachine = \"laptop\"\nchannel_id = \"example-v1\"\ntranscripts = [\"py\", \"client.py\"]\nbound_s = 5\nindex = true\n",
         )
         .unwrap();
         assert_eq!(c.channel_id.as_deref(), Some("example-v1"));
         assert_eq!(c.bound, Some(Duration::from_secs(5)));
+        assert!(c.index);
+        assert!(
+            !HubConfig::from_toml("root = \"/hub\"\n").unwrap().index,
+            "off unless asked for"
+        );
         assert!(HubConfig::from_toml("nope = 1\n").is_err());
         assert_eq!(
             HubConfig::load(Some(Path::new("/nonexistent/hub.toml"))).unwrap(),
