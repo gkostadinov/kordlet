@@ -1,7 +1,7 @@
 //! Events of the `approval` family: approvals and standing grants (`ARCHITECTURE.md` 8.5, P8-01). A frozen safety
 //! surface (F1).
 //!
-//! Kinds, version 1. On `approval:<id>`: `approval.requested`, `approval.decided`, `approval.superseded`,
+//! Kinds, version 1. On `approval:<id>`: `approval.opened` (v1 already owns `approval.requested`), `approval.decided`, `approval.superseded`,
 //! `approval.expired`, `approval.consumed`. On `grant:<id>`: `grant.created`, `grant.used`, `grant.revoked`. None is
 //! v1-visible.
 
@@ -96,7 +96,7 @@ pub enum ApprovalEvent {
 }
 
 const KINDS: &[(&str, u32)] = &[
-    ("approval.requested", APPROVAL_VER),
+    ("approval.opened", APPROVAL_VER),
     ("approval.decided", APPROVAL_VER),
     ("approval.superseded", APPROVAL_VER),
     ("approval.expired", APPROVAL_VER),
@@ -167,7 +167,7 @@ impl EventFamily for ApprovalEvent {
         };
         let at = || payload.get("at_us").and_then(Value::as_i64).unwrap_or(0);
         Ok(match kind {
-            "approval.requested" => ApprovalEvent::Requested(Box::new(parse(kind, payload)?)),
+            "approval.opened" => ApprovalEvent::Requested(Box::new(parse(kind, payload)?)),
             "approval.decided" => ApprovalEvent::Decided(parse(kind, payload)?),
             "approval.superseded" => ApprovalEvent::Superseded {
                 id: s("id")?,
