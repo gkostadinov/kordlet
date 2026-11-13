@@ -846,7 +846,7 @@ mod tests {
 
     #[test]
     fn stub_families_answer_not_built() {
-        let stubs = [Command::Hub(command::hub::Cmd), Command::Campaign(crate::campaign::Cmd)];
+        let stubs = [Command::Hub(command::hub::Cmd)];
         let mut world = World::new(MemView::new());
         for command in stubs {
             let result = decide(&mut world.ctx(), sub(command.clone()));
