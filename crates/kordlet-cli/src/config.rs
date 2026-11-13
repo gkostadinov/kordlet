@@ -146,6 +146,10 @@ struct Raw {
     projects: BTreeMap<String, toml::Table>,
     #[serde(default)]
     passthrough: toml::Table,
+    /// The parity-difference flags that are on (`kordlet_types::Flag` names). Off by default: the controller behaves
+    /// as v1 until the owner turns one on.
+    #[serde(default)]
+    flags: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -453,6 +457,10 @@ pub struct Kordlet {
     pub limits: LimitSettings,
     /// Dotted keys of the `[passthrough]` table, for `kordlet doctor`.
     pub passthrough: Vec<String>,
+    /// The flags that are on.
+    pub flags: kordlet_types::Flags,
+    /// Flag names this release does not know (a newer release's), for `kordlet doctor`; they are ignored.
+    pub unknown_flags: Vec<String>,
     /// The v1 controller keys the deciders read (`kordlet_domain::config::Config::from_v1`): the projects, the
     /// worker ids that have a token, the worker allowlists and `[policy]`; no administrator, worker or brain token
     /// path. The credential paths a controller service reads itself (`key_file` of the router and of the endpoints,
@@ -913,7 +921,10 @@ impl Kordlet {
         }
         let mut passthrough = Vec::new();
         dotted("", &raw.passthrough, &mut passthrough);
+        let (flags, unknown_flags) = kordlet_types::Flags::from_names(raw.flags.iter().map(String::as_str));
         Ok(Kordlet {
+            flags,
+            unknown_flags,
             file: PathBuf::new(),
             server: Server {
                 addr,
@@ -967,6 +978,7 @@ impl Kordlet {
     /// The configuration of the controller shell: the deciders' configuration, the run directory and the limits.
     pub fn controller_config(&self) -> kordlet_controller::Config {
         let mut config = kordlet_controller::Config::new(self.domain_config());
+        config.flags = self.flags.clone();
         config.run_dir = Some(self.server.run_dir.clone());
         config.limits.disk_floor_bytes = self.limits.disk_floor_mib * 1024 * 1024;
         config.limits.ingress_queue = self.limits.ingress_queue;
@@ -1201,6 +1213,21 @@ mod tests {
             ConfigError::Invalid { key, .. } => key.clone(),
             other => panic!("not a rule violation: {other}"),
         }
+    }
+
+    #[test]
+    fn flags_are_off_by_default_and_a_newer_releases_flag_is_ignored() {
+        let c = parse(&minimal()).expect("parses");
+        assert_eq!(c.controller_config().flags, kordlet_types::Flags::none());
+        let text = format!(
+            "flags = [\"waits_stops\", \"time_ledger\", \"a_future_flag\"]\n{}",
+            minimal()
+        );
+        let c = parse(&text).expect("parses");
+        let flags = c.controller_config().flags;
+        assert!(flags.on(kordlet_types::Flag::WaitsStops) && flags.on(kordlet_types::Flag::TimeLedger));
+        assert!(!flags.on(kordlet_types::Flag::LinkV2));
+        assert_eq!(c.unknown_flags, ["a_future_flag"]);
     }
 
     #[test]

@@ -186,6 +186,17 @@ pub fn diagnose(path: &Path, machine: &Machine) -> Vec<Check> {
             ),
         ));
     }
+    if !config.unknown_flags.is_empty() {
+        out.push(check(
+            "flags",
+            Status::Warn,
+            format!(
+                "{} flag(s) are not known to this release and are ignored: {}",
+                config.unknown_flags.len(),
+                config.unknown_flags.join(", ")
+            ),
+        ));
+    }
     let data = &config.server.data_dir;
     out.push(match (machine.fs_kind)(data) {
         Ok(FsKind::Local) if data.is_dir() => check("data directory", Status::Ok, "a directory on a local disk"),

@@ -217,6 +217,21 @@ impl RustControllerSut {
             );
         }
         self.run_dir = Some(run);
+        // `cargo xtask conformance --flags a,b` turns parity-difference flags on in the controller under test.
+        if let Ok(names) = std::env::var("KORDLET_CONFORMANCE_FLAGS") {
+            let names: Vec<String> = if names.trim() == "all" {
+                kordlet_types::Flag::ALL.iter().map(|f| f.to_string()).collect()
+            } else {
+                names
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            };
+            let flags: Vec<toml::Value> = names.into_iter().map(toml::Value::String).collect();
+            self.config.insert("flags".into(), toml::Value::Array(flags));
+        }
         self.save_config()?;
         Ok(endpoints)
     }

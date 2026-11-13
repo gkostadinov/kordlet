@@ -72,6 +72,8 @@ pub enum Selection {
         filter: Option<String>,
         jobs: Option<u32>,
         keep: bool,
+        /// Flags turned on in the Rust controller under test (`all` for every flag).
+        flags: Option<String>,
     },
     InScope,
     Pure(String),
@@ -84,6 +86,7 @@ pub fn parse_args(args: &[String]) -> Result<Selection, String> {
     let mut filter = None;
     let mut jobs = None;
     let mut keep = false;
+    let mut flags = None;
     let mut in_scope = false;
     let mut pure = None;
     let mut it = args.iter();
@@ -101,6 +104,7 @@ pub fn parse_args(args: &[String]) -> Result<Selection, String> {
                 )
             }
             "--keep" => keep = true,
+            "--flags" => flags = Some(value("--flags")?),
             "--in-scope" => in_scope = true,
             "--pure" => pure = Some(value("--pure")?),
             other => return Err(format!("unknown argument `{other}`")),
@@ -131,6 +135,7 @@ pub fn parse_args(args: &[String]) -> Result<Selection, String> {
         filter,
         jobs,
         keep,
+        flags,
     })
 }
 
@@ -159,7 +164,8 @@ pub fn run(args: &[String]) -> ExitCode {
             filter,
             jobs,
             keep,
-        } => scenarios(&root, &sut, &area, filter.as_deref(), jobs, keep),
+            flags,
+        } => scenarios(&root, &sut, &area, filter.as_deref(), jobs, keep, flags.as_deref()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -199,7 +205,7 @@ fn in_scope(root: &Path) -> Result<(), String> {
             if matrix.get(*sut).is_some_and(|listed| !listed.iter().any(|a| a == area)) {
                 continue;
             }
-            scenarios(root, sut, area, None, None, false)?;
+            scenarios(root, sut, area, None, None, false, None)?;
         }
     }
     Ok(())
@@ -230,8 +236,12 @@ fn scenarios(
     filter: Option<&str>,
     jobs: Option<u32>,
     keep: bool,
+    flags: Option<&str>,
 ) -> Result<(), String> {
-    println!("conformance: --sut {sut} --area {area}");
+    println!(
+        "conformance: --sut {sut} --area {area} --flags {}",
+        flags.unwrap_or("none")
+    );
     let mut cmd = Command::new(cargo());
     cmd.args([
         "test",
@@ -257,6 +267,9 @@ fn scenarios(
     }
     if keep {
         cmd.env("KORDLET_CONFORMANCE_KEEP", "1");
+    }
+    if let Some(f) = flags {
+        cmd.env("KORDLET_CONFORMANCE_FLAGS", f);
     }
     run_inherit(&mut cmd)
 }
@@ -293,7 +306,8 @@ mod tests {
                 area: "core".into(),
                 filter: None,
                 jobs: None,
-                keep: true
+                keep: true,
+                flags: None,
             })
         );
         assert_eq!(parse_args(&args(&["--in-scope"])), Ok(Selection::InScope));
