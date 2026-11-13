@@ -234,6 +234,29 @@ fn reopen(ctx: &mut Ctx<'_>, doc: &Value) -> Vec<NewEvent> {
     out
 }
 
+/// The events that close every open wait of a run, `by` an owner action that moves the run on itself (a retry or a
+/// repair of a parked run): the run does not resume from the wait, the owner's action replaces it.
+pub fn clear_run(view: &dyn View, run_id: &str, by: &str) -> Vec<NewEvent> {
+    view.query(
+        crate::entities::wait::RUN_INDEX,
+        &[kordlet_types::IndexArg::from(run_id)],
+    )
+    .into_iter()
+    .filter(|d| d.doc.get("status").and_then(Value::as_str) == Some("open"))
+    .map(|d| {
+        event(
+            &d.id,
+            WaitEvent::Cleared(WaitCleared {
+                wait_id: d.id.clone(),
+                run_id: run_id.to_string(),
+                by: by.to_string(),
+            }),
+            by,
+        )
+    })
+    .collect()
+}
+
 /// Registration point: decides one command of this family.
 pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection> {
     match cmd {

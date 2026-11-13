@@ -44,3 +44,83 @@ areas = [
 areas = [
   "worker", "worktrees", "deps", "runtime", "adapters", "evidence", "private_history", "hub_bridge",
 ]
+
+# A `[[flag-difference]]` is a scenario whose v1 expectation a flag changes on purpose. In a run with the flag on
+# (`cargo xtask conformance --flags <flag>` or `--flags all`) it is skipped and reported with the flag's behaviour;
+# with the flag off it runs as any other. The autonomy gate (P4-15) found these by running every area with all
+# flags on.
+
+[[flag-difference]]
+scenario = "uncertain-deploy-is-blocked-and-never-replayed"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror, and it is still never replayed"
+
+[[flag-difference]]
+scenario = "an-owner-chosen-harness-survives-a-retry"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; the owner's retry resumes it the same way"
+
+[[flag-difference]]
+scenario = "an-auto-step-may-switch-harness-on-an-owner-retry"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; the owner's retry resumes it the same way"
+
+[[flag-difference]]
+scenario = "a-real-stop-cancels-unstarted-steps-and-an-owner-retry-resumes-them"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; the owner's retry resumes it the same way"
+
+[[flag-difference]]
+scenario = "expired-lease-refuses-every-late-call"
+flag = "partition_grace"
+reason = "a workspace-confined attempt is disconnected, not expired, for its grace past the deadline, so the same token's late heartbeat reconnects; after the grace every late call is refused"
+
+[[flag-difference]]
+scenario = "another-worker-cannot-use-a-lease"
+flag = "partition_grace"
+reason = "inside the grace the step is still the first worker's, so its heartbeat reconnects; no second worker holds it"
+
+[[flag-difference]]
+scenario = "a-lease-lasts-ninety-seconds-and-each-heartbeat-renews-it"
+flag = "partition_grace"
+reason = "a heartbeat after the ninety seconds reconnects inside the partition grace"
+
+[[flag-difference]]
+scenario = "lease-expiry-moves-work-and-fences-the-old-token"
+flag = "partition_grace"
+reason = "the work moves and the fence rises after the grace (1,320 s), not at the deadline"
+
+[[flag-difference]]
+scenario = "restart-keeps-the-fence-and-attempt-history"
+flag = "partition_grace"
+reason = "the fence rises after the grace, not at the deadline, so the step has not moved yet"
+
+[[flag-difference]]
+scenario = "killed-process-worker-leaves-its-step-fenced"
+flag = "partition_grace"
+reason = "the step stays running, disconnected, until the grace ends; then it is fenced"
+
+[[flag-difference]]
+scenario = "uncertain-implementation-waits-without-a-worker-restart"
+flag = "partition_grace"
+reason = "the step stays running, disconnected, until the grace ends"
+
+[[flag-difference]]
+scenario = "worker-restart-before-expiry-reconciles-at-fencing"
+flag = "partition_grace"
+reason = "reconciliation happens at fencing, which comes after the grace"
+
+[[flag-difference]]
+scenario = "worker-restart-after-expiry-reconciles-on-registration"
+flag = "partition_grace"
+reason = "the lease has not expired yet inside the grace, so there is nothing to reconcile"
+
+[[flag-difference]]
+scenario = "an-expired-review-lease-is-recovered-once-the-lease-is-fenced"
+flag = "partition_grace"
+reason = "the lease is fenced after the grace, not at the deadline"
+
+[[flag-difference]]
+scenario = "an-expired-implementation-lease-waits-for-reconciliation-for-five-minutes-and-then-stops"
+flag = "partition_grace"
+reason = "the lease expires after the grace, so the reconciliation wait starts later"

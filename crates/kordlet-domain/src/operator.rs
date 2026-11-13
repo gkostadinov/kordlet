@@ -563,7 +563,10 @@ pub fn retry(ctx: &mut Ctx<'_>, run_id: &str, body: &Map<String, Value>) -> Resu
             "Publication was attempted; reconcile its outcome before recovery",
         ));
     }
-    if !matches!(run.str("status"), "failed" | "blocked") || !status_in(&job.cur, &FAILED) {
+    // A parked run (`WaitsStops`) is v1's blocked run with its wait: the owner may retry it as one.
+    if !matches!(run.str("status"), "failed" | "blocked" | "parked")
+        || !(status_in(&job.cur, &FAILED) || status_in(&job.cur, &["parked"]))
+    {
         return Err(conflict(
             "Only a failed or lost stage in a failed/blocked run can be retried",
         ));
@@ -674,6 +677,8 @@ pub fn retry(ctx: &mut Ctx<'_>, run_id: &str, body: &Map<String, Value>) -> Resu
         json!({"job_id": job_id, "stage": stage, "next_attempt": next, "resumed_jobs": resumed, "actor": "operator"}),
         Some(run_id),
     );
+    // The owner's retry replaces the parked run's waits.
+    out.extend(crate::wait::clear_run(ctx.view, run_id, "owner"));
     let mut decision = Decision::events(out);
     decision.reply = Reply::V1(response);
     Ok(decision)
@@ -798,8 +803,8 @@ pub fn repair(ctx: &mut Ctx<'_>, run_id: &str, body: &Map<String, Value>) -> Res
     if run.truthy("history_only") || py::truthy(gv(&project, "history_only")) {
         return Err(conflict("Imported history cannot authorize source repair"));
     }
-    if !matches!(run.str("status"), "failed" | "blocked")
-        || !status_in(&failed.cur, &["failed", "blocked"])
+    if !matches!(run.str("status"), "failed" | "blocked" | "parked")
+        || !status_in(&failed.cur, &["failed", "blocked", "parked"])
         || !matches!(failed.str("stage"), "test" | "review")
         || int_or(&failed.cur, "attempt", 0) < 1
     {
@@ -1041,6 +1046,8 @@ pub fn repair(ctx: &mut Ctx<'_>, run_id: &str, body: &Map<String, Value>) -> Res
     let response = json!({"ok": true, "run_id": run_id, "job_id": repair.id(), "new_cycle": new_cycle,
         "run": public_run, "job": public_job});
     set_setting(&mut out, &receipt_key, json!({"digest": digest, "response": response}));
+    // The owner's repair replaces the parked run's waits.
+    out.extend(crate::wait::clear_run(ctx.view, run_id, "owner"));
     let mut decision = Decision::events(out);
     decision.reply = Reply::V1(response);
     Ok(decision)
