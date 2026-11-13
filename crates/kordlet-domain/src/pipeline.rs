@@ -1546,7 +1546,10 @@ pub fn finish(
     summary: &str,
     cause: Option<BlockCause>,
 ) {
-    let _ = cause;
+    // Flag `WaitsStops`: a blocked finish parks the run with a typed wait or an owner stop instead (`crate::wait`).
+    let parked = status == RunStatus::Blocked && cause.is_some() && ctx.flags.on(kordlet_types::Flag::WaitsStops);
+    let status = if parked { RunStatus::Parked } else { status };
+    let before = run.str("status").to_string();
     let clipped = py::clip(summary, SUMMARY_LIMIT).to_string();
     run.set("status", json!(status.as_str()));
     run.set("summary", json!(clipped));
@@ -1560,6 +1563,9 @@ pub fn finish(
         json!({"summary": py::clip(summary, EVENT_SUMMARY_LIMIT)}),
         Some(&run_id),
     );
+    if let (true, Some(cause)) = (parked, cause) {
+        out.push(crate::wait::open(ctx, &run_id, cause, summary, &before));
+    }
 }
 
 /// The exact commit a review, deploy or merge must use: the head of the newest successful test step
@@ -3049,6 +3055,129 @@ mod tests {
             world.view.messages_of_run("run-1")[0].text.as_deref().map(py::len),
             Some(SUMMARY_LIMIT)
         );
+    }
+
+    #[test]
+    fn with_waits_and_stops_a_blocked_finish_parks_the_run_and_a_clear_reopens_it() {
+        use kordlet_types::events::wait::WaitKind;
+        let mut world = World::new();
+        world.flags.set(kordlet_types::Flag::WaitsStops, true);
+        let run = Run::from_v1(&json!({"id": "run-1", "status": "running", "project": "demo"})).unwrap();
+        world.view.put(&run);
+        let step = Step::from_v1(
+            &json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "implement",
+            "status": "blocked", "attempt": 1, "max_attempts": 3, "harness": "codex"}),
+        )
+        .unwrap();
+        world.view.put(&step);
+        // A lease that expired with no retry left: a timer wait, no owner.
+        let events = finish_run(
+            &mut world.ctx(),
+            &run,
+            RunStatus::Blocked,
+            "The lease expired",
+            Some(BlockCause::LeaseExpired),
+        );
+        assert_eq!(kinds(&events), ["run.fields_set", "message.fields_set", "wait.opened"]);
+        world.apply(&events);
+        assert_eq!(world.run("run-1").status(), Some(RunStatus::Parked));
+        let open = world.view.query(
+            crate::entities::wait::OPEN_INDEX,
+            &[kordlet_types::IndexArg::from("open")],
+        );
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].doc["kind"], json!(WaitKind::Timer));
+        assert_eq!(open[0].doc["step_id"], "job-1");
+        assert!(open[0].doc["stop"].is_null());
+        let wait_id = open[0].id.clone();
+        // Not yet due, then due.
+        assert!(crate::wait::due(&world.view, world.now).is_empty());
+        world.now = TsUs(world.now.0 + 301 * TsUs::SECOND);
+        assert_eq!(crate::wait::due(&world.view, world.now), vec![(wait_id.clone(), false)]);
+        let cleared = world
+            .decide(Command::Wait(crate::wait::Cmd::Clear {
+                wait_id: wait_id.clone(),
+                by: "timer".into(),
+            }))
+            .unwrap();
+        assert!(kinds(&cleared.events).iter().any(|k| k == "wait.cleared"));
+        assert_ne!(
+            world.run("run-1").status(),
+            Some(RunStatus::Parked),
+            "the run was reopened"
+        );
+        assert_eq!(
+            world
+                .view
+                .query(
+                    crate::entities::wait::OPEN_INDEX,
+                    &[kordlet_types::IndexArg::from("open")]
+                )
+                .len(),
+            0
+        );
+        // A cleared wait is not cleared twice.
+        assert!(
+            world
+                .decide(Command::Wait(crate::wait::Cmd::Clear {
+                    wait_id,
+                    by: "timer".into()
+                }))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_outcome_is_an_owner_stop_with_one_primary_action() {
+        use kordlet_types::events::wait::StopClass;
+        let mut world = World::new();
+        world.flags.set(kordlet_types::Flag::WaitsStops, true);
+        let run = Run::from_v1(&json!({"id": "run-2", "status": "merging", "project": "demo"})).unwrap();
+        world.view.put(&run);
+        let events = finish_run(
+            &mut world.ctx(),
+            &run,
+            RunStatus::Blocked,
+            "The merge did not confirm",
+            Some(BlockCause::OutcomeUnconfirmed),
+        );
+        world.apply(&events);
+        let open = world.view.query(
+            crate::entities::wait::OPEN_INDEX,
+            &[kordlet_types::IndexArg::from("open")],
+        );
+        let stop = &open[0].doc["stop"];
+        assert_eq!(stop["class"], json!(StopClass::Unverifiable));
+        assert_eq!(stop["primary"]["id"], "check_again");
+        let wait_id = open[0].id.clone();
+        assert!(
+            world
+                .decide(Command::Wait(crate::wait::Cmd::Act {
+                    wait_id: wait_id.clone(),
+                    action: "start_over".into(),
+                    by: "owner".into()
+                }))
+                .is_err()
+        );
+        let acted = world
+            .decide(Command::Wait(crate::wait::Cmd::Act {
+                wait_id: wait_id.clone(),
+                action: "cancel".into(),
+                by: "owner".into(),
+            }))
+            .unwrap();
+        assert_eq!(kinds(&acted.events), ["wait.acted", "wait.cleared"]);
+        // With the flag off, v1's blocked stays exactly as it was.
+        let mut off = World::new();
+        off.view.put(&run);
+        let events = finish_run(
+            &mut off.ctx(),
+            &run,
+            RunStatus::Blocked,
+            "x",
+            Some(BlockCause::OutcomeUnconfirmed),
+        );
+        assert_eq!(kinds(&events), ["run.fields_set", "message.fields_set", "run.blocked"]);
     }
 
     #[test]

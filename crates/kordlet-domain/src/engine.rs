@@ -782,7 +782,6 @@ mod tests {
         let v1 = crate::view::v1_event("run.completed", obj(json!({"summary": "done"})), Some("run-1")).unwrap();
         apply(&mut folded, &v1.event);
         for kind in [
-            "wait.opened",
             "landing.queued",
             "effect.intended",
             "kit.promoted",
@@ -853,7 +852,6 @@ mod tests {
             Command::Kit(command::kit::Cmd),
             Command::Hub(command::hub::Cmd),
             Command::Session(command::session::Cmd),
-            Command::Wait(crate::wait::Cmd),
             Command::Campaign(crate::campaign::Cmd),
         ];
         let mut world = World::new(MemView::new());
