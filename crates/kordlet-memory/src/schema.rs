@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS facts(
   system_from_us INTEGER NOT NULL, system_to_us INTEGER,
   world_from_us INTEGER NOT NULL, world_to_us INTEGER,
   supersedes TEXT, disputed_with TEXT, invalid_reason TEXT, valid_rev INTEGER NOT NULL DEFAULT 1,
-  tombstone TEXT);
+  tombstone TEXT, verified_us INTEGER, ttl_s INTEGER,
+  helpful REAL NOT NULL DEFAULT 0, harmful REAL NOT NULL DEFAULT 0, neutral REAL NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS facts_scope ON facts(scope, subject);
 CREATE TABLE IF NOT EXISTS fact_evidence(
   fact_id TEXT NOT NULL REFERENCES facts(id), locator TEXT NOT NULL, sha256 TEXT NOT NULL,

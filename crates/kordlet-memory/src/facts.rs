@@ -108,6 +108,11 @@ impl Memory {
         Memory { conn }
     }
 
+    /// The connection, for the retrieval and credit modules of this crate.
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     fn next_id(&self, now_us: i64, statement: &str) -> String {
         let n: i64 = self
             .conn
