@@ -1,4 +1,21 @@
-//! Decay. Not built yet.
+//! Decay (P6-03): facts past their time to live that no probe re-verified are retired (their world window closed,
+//! with the reason), so a stale fact stops being served as current.
+
+use rusqlite::params;
+
+use crate::facts::Memory;
+
+/// Retires the facts whose verification is older than their time to live at `now_us`; answers how many.
+pub fn decay(mem: &Memory, now_us: i64) -> Result<usize, String> {
+    mem.conn()
+        .execute(
+            "UPDATE facts SET world_to_us = ?1, invalid_reason = 'expired', valid_rev = valid_rev + 1
+             WHERE world_to_us IS NULL AND tombstone IS NULL AND ttl_s IS NOT NULL
+               AND coalesce(verified_us, system_from_us) + ttl_s * 1000000 < ?1",
+            params![now_us],
+        )
+        .map_err(|e| e.to_string())
+}
 
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
@@ -8,4 +25,49 @@ pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
 /// Registration point: the projections with their own database this module contributes.
 pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acl::{Principal, Scope};
+    use crate::asof::AsOf;
+    use crate::evidence::EvidenceLink;
+    use crate::facts::{FactCandidate, Trust};
+
+    #[test]
+    fn a_fact_past_its_time_to_live_is_retired_and_others_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Memory::new(crate::schema::open(&dir.path().join("memory.db")).unwrap());
+        let ev = vec![EvidenceLink {
+            locator: "l".into(),
+            sha256: kordlet_types::hash::sha256_hex(b"x"),
+        }];
+        let add = |statement: &str| {
+            mem.assert(
+                &FactCandidate {
+                    scope: Scope::Global,
+                    subject: "s".into(),
+                    statement: statement.into(),
+                    trust: Trust::Verified,
+                    sensitivity: "normal".into(),
+                    world_from: Some(0),
+                },
+                &ev,
+                &|_| Some(b"x".to_vec()),
+                1_000_000,
+            )
+            .unwrap()
+        };
+        let old = add("old");
+        add("fresh");
+        mem.conn()
+            .execute("UPDATE facts SET ttl_s = 10 WHERE id = ?1", [&old])
+            .unwrap();
+        assert_eq!(decay(&mem, 100_000_000).unwrap(), 1);
+        let now = mem
+            .query(&Principal::Owner, &Scope::Global, None, AsOf::now(200_000_000))
+            .unwrap();
+        assert_eq!(now.iter().map(|f| f.statement.as_str()).collect::<Vec<_>>(), ["fresh"]);
+    }
 }
