@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
 use axum::routing::{any, get};
 use kordlet_api::auth::identity::{Identity, Role};
 use kordlet_api::errors::ApiError;
@@ -218,10 +218,19 @@ async fn workers(State(state): State<AppState>, identity: Identity, request: Req
             return claim(&state, &id, interactive).await;
         }
         "artifacts" => return upload_artifact(&state, &id, request).await,
-        "heartbeat" => Cmd::Heartbeat {
-            worker_id: id,
-            body: request,
-        },
+        "heartbeat" => {
+            let worker = id.clone();
+            let reply = submit(
+                &state,
+                Command::Worker(Cmd::Heartbeat {
+                    worker_id: id,
+                    body: request,
+                }),
+                &actor,
+            )
+            .await?;
+            return reply_response(with_bridge(&state, &worker, reply));
+        }
         "complete" => Cmd::Complete {
             worker_id: id,
             body: request,
@@ -328,16 +337,53 @@ fn release_caller(identity: &Identity) -> Result<(), ApiError> {
     }
 }
 
-/// `GET /api/v1/release`.
+/// A selected worker's heartbeat carries the bridge digest, so its v1 self-update installs the bridge
+/// (`crate::bridge`); every other heartbeat is unchanged.
+fn with_bridge(state: &AppState, worker: &str, reply: Reply) -> Reply {
+    match (reply, crate::bridge::offer(&state.journal, worker)) {
+        (Reply::V1(Value::Object(mut body)), Some(bridge)) => {
+            body.insert("release".into(), Value::String(bridge.version));
+            Reply::V1(Value::Object(body))
+        }
+        (reply, _) => reply,
+    }
+}
+
+fn offered(state: &AppState, identity: &Identity) -> Option<crate::bridge::BridgeInfo> {
+    match (identity.role, identity.name.as_deref()) {
+        (Role::Worker, Some(name)) => crate::bridge::offer(&state.journal, name),
+        _ => None,
+    }
+}
+
+/// `GET /api/v1/release`: the bridge for a selected worker, otherwise the caller's own version.
 async fn release(State(state): State<AppState>, identity: Identity) -> Result<Response, ApiError> {
     release_caller(&identity)?;
+    if let Some(bridge) = offered(&state, &identity) {
+        return Ok(ok(
+            &json!({"version": bridge.version, "bundle_sha256": bridge.bundle_sha256, "size": bridge.size}),
+        ));
+    }
     Ok(ok(&release_info(&own_version(&state, &identity))))
 }
 
-/// `GET /api/v1/release/bundle`: nothing is published until the release service exists (P3-02).
-async fn release_bundle(identity: Identity) -> Result<Response, ApiError> {
+/// `GET /api/v1/release/bundle`: the bridge bundle for a selected worker; nothing for anyone else.
+async fn release_bundle(State(state): State<AppState>, identity: Identity) -> Result<Response, ApiError> {
     release_caller(&identity)?;
-    Err(ApiError::Conflict("This controller publishes no release bundle".into()))
+    let Some(bridge) = offered(&state, &identity) else {
+        return Err(ApiError::Conflict("This controller publishes no release bundle".into()));
+    };
+    let journal = state.journal.clone();
+    let bytes = tokio::task::spawn_blocking(move || crate::bridge::bundle_bytes(&journal, &bridge))
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .ok_or(ApiError::Internal)?;
+    let mut response = (axum::http::StatusCode::OK, bytes).into_response();
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/gzip"),
+    );
+    Ok(response)
 }
 
 /// `GET /health`: no authentication, as in v1.

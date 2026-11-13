@@ -1,0 +1,7 @@
+# Rust tests added by work package P3-07, per crate. See docs/v2/README.md.
+# The bridge tests run a POSIX shell and Python, so they are counted on Unix hosts.
+package = "P3-07"
+
+[added]
+kordlet-compat-v1 = 5
+kordlet-worker = 2

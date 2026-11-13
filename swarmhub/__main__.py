@@ -102,6 +102,8 @@ def main(argv=None):
                 serve(c)
                 return 0
             if args.command == "worker":
+                from . import handover
+                handover.maybe_run(c, args.config)
                 from .worker import Worker
                 worker = Worker(c)
                 worker.run(once=args.once)

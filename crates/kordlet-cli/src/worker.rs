@@ -68,7 +68,7 @@ pub fn command() -> Command {
                     Arg::new("check")
                         .long("check")
                         .action(ArgAction::SetTrue)
-                        .help("Check only; write nothing"),
+                        .help("Also list, by name, the service variables that no longer reach agent sessions"),
                 ),
         )
 }
@@ -76,6 +76,16 @@ pub fn command() -> Command {
 /// Runs the `worker` command.
 pub fn run(matches: &ArgMatches) -> ExitCode {
     match matches.subcommand() {
+        Some(("run", sub)) if sub.get_flag("handover-trial") => {
+            let path = PathBuf::from(sub.get_one::<String>("config").expect("required"));
+            match handover_trial(&path) {
+                Ok(code) => code,
+                Err(message) => {
+                    eprintln!("kordlet worker: handover trial: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some(("run", sub)) => {
             let path = PathBuf::from(sub.get_one::<String>("config").expect("required"));
             match serve(&path, sub.get_flag("once")) {
@@ -86,7 +96,19 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
                 }
             }
         }
-        Some(("import-v1", _)) => crate::not_built("worker import-v1"),
+        Some(("import-v1", sub)) => {
+            let path = PathBuf::from(sub.get_one::<String>("config").expect("required"));
+            match kordlet_worker::import_v1::import(&path, None, sub.get_flag("check"), std::env::vars_os()) {
+                Ok(report) => {
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("kordlet worker import-v1: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         _ => {
             let _ = command().print_help();
             ExitCode::FAILURE
@@ -211,6 +233,46 @@ fn start_updater(u: Updater) {
                 }
             }
         });
+}
+
+/// `worker run --handover-trial`: under a v1 supervisor, take the state lock, register as the same worker, beat
+/// once, reach every enrolled project, and exit with `TRIAL_CONFIRMED` when all of it worked.
+fn handover_trial(path: &Path) -> Result<ExitCode, String> {
+    let cfg = WorkerConfig::load(path).map_err(|e| e.0)?;
+    let state = cfg.prepare_state_dir().map_err(|e| e.0)?;
+    let _lock = kordlet_proc::StateLock::acquire_wait(&state, STARTUP_LOCK_WAIT, &|| false)
+        .map_err(|e| format!("the state directory is in use: {e}"))?;
+    let base = cfg.controller_url().map_err(|e| e.0)?;
+    let grant = LiveGrant::issue("worker handover trial");
+    let token = kordlet_secrets::file::read_file(&grant, &cfg.token_file)
+        .map_err(|e| format!("cannot read the worker token: {e}"))?;
+    let token = String::from_utf8_lossy(token.expose()).trim().to_string();
+    let ca_pem = match &cfg.ca_file {
+        Some(file) => Some(std::fs::read(file).map_err(|e| format!("cannot read the CA file: {e}"))?),
+        None => None,
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let transport = HttpTransport::new(
+        grant,
+        &base,
+        token,
+        cfg.allow_insecure_http,
+        ca_pem,
+        Vec::new(),
+        runtime.handle().clone(),
+    )
+    .map_err(|e| format!("cannot build the controller client: {e}"))?;
+    let client = V1Client::new(Arc::new(transport), &cfg.id);
+    let trial = kordlet_worker::import_v1::handover_trial(&cfg, &client, env!("CARGO_PKG_VERSION"));
+    println!("{}", serde_json::to_string(&trial).unwrap_or_default());
+    Ok(if trial.confirmed() {
+        ExitCode::from(kordlet_worker::import_v1::TRIAL_CONFIRMED)
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
