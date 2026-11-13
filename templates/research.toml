@@ -1,0 +1,32 @@
+# A research question (ARCHITECTURE.md 8.4).
+id = "research"
+version = 1
+lanes = ["inbox", "gather", "analyse", "accept", "done"]
+done_requires = ["report", "acceptance"]
+
+[[phase]]
+id = "gather"
+kind = "agent"
+role = "researcher"
+lane = "gather"
+tier = "T0"
+verifier = "sources_hashed"
+produces = ["sources"]
+
+[[phase]]
+id = "analyse"
+kind = "agent"
+role = "analyst"
+lane = "analyse"
+verifier = "report_schema"
+requires = ["sources"]
+produces = ["report"]
+
+[[phase]]
+id = "accept"
+kind = "human"
+role = "owner"
+lane = "accept"
+verifier = "acceptance_record"
+requires = ["report"]
+produces = ["acceptance"]

@@ -1,0 +1,63 @@
+# An operations change (ARCHITECTURE.md 8.4).
+id = "ops-change"
+version = 1
+lanes = ["inbox", "observe", "plan", "approve", "apply", "verify", "done"]
+done_requires = ["postcondition", "rollback_point", "preservation"]
+
+[[phase]]
+id = "observe"
+kind = "observe"
+role = "custody"
+lane = "observe"
+tier = "T0"
+verifier = "facts_fresh"
+produces = ["facts"]
+
+[[phase]]
+id = "plan"
+kind = "agent"
+role = "lead"
+lane = "plan"
+verifier = "effect_plan_schema"
+requires = ["facts"]
+produces = ["effect_plan"]
+
+[[phase]]
+id = "snapshot"
+kind = "effect.ops"
+role = "custody"
+lane = "plan"
+tier = "T1"
+verifier = "receipt_signature"
+requires = ["effect_plan"]
+produces = ["rollback_point"]
+
+[[phase]]
+id = "approve"
+kind = "gate.approval"
+role = "owner"
+lane = "approve"
+tier = "T3"
+verifier = "approval_record"
+requires = ["rollback_point"]
+produces = ["permit"]
+
+[[phase]]
+id = "apply"
+kind = "effect.ops"
+role = "custody"
+lane = "apply"
+tier = "T3"
+verifier = "receipt_signature"
+requires = ["permit"]
+produces = ["effect_receipt"]
+
+[[phase]]
+id = "read_back"
+kind = "observe"
+role = "custody"
+lane = "verify"
+tier = "T0"
+verifier = "expect_rules"
+requires = ["effect_receipt"]
+produces = ["postcondition", "preservation"]

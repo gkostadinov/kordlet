@@ -1,0 +1,51 @@
+# The code-change workflow (ARCHITECTURE.md 8.4): v1's parity pipeline as data. With the WorkflowTemplates flag on,
+# code cards still run through the parity pipeline; this template describes it, and a test keeps the two equal.
+id = "code-change"
+version = 1
+lanes = ["inbox", "plan", "implement", "test", "review", "deploy", "done"]
+done_requires = ["landing_proof"]
+
+[[phase]]
+id = "plan"
+kind = "agent"
+role = "lead"
+lane = "plan"
+verifier = "plan_schema"
+produces = ["plan"]
+
+[[phase]]
+id = "implement"
+kind = "agent"
+role = "implementer"
+lane = "implement"
+verifier = "worktree_diff"
+requires = ["plan"]
+produces = ["checkpoint"]
+
+[[phase]]
+id = "test"
+kind = "gate.command"
+role = "trusted_commands"
+lane = "test"
+verifier = "exit_codes"
+requires = ["checkpoint"]
+produces = ["test_receipt"]
+
+[[phase]]
+id = "review"
+kind = "gate.review"
+role = "reviewer"
+lane = "review"
+verifier = "review_schema"
+requires = ["test_receipt"]
+produces = ["review_receipt"]
+
+[[phase]]
+id = "deploy"
+kind = "effect.publish"
+role = "publisher"
+lane = "deploy"
+tier = "T2"
+verifier = "landing_read_back"
+requires = ["review_receipt"]
+produces = ["landing_proof"]

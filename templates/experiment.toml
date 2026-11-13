@@ -1,0 +1,80 @@
+# One trial of an experiment (ARCHITECTURE.md 8.4, 8.7).
+id = "experiment"
+version = 1
+lanes = ["inbox", "design", "build", "run", "analyse", "done"]
+done_requires = ["classification", "preservation"]
+
+[[phase]]
+id = "hypothesise"
+kind = "agent"
+role = "lead"
+lane = "design"
+verifier = "hypothesis_schema"
+produces = ["hypothesis"]
+
+[[phase]]
+id = "patch"
+kind = "agent"
+role = "implementer"
+lane = "build"
+verifier = "worktree_diff"
+requires = ["hypothesis"]
+produces = ["checkpoint"]
+
+[[phase]]
+id = "build"
+kind = "gate.command"
+role = "trusted_commands"
+lane = "build"
+verifier = "exit_codes"
+requires = ["checkpoint"]
+produces = ["artifact"]
+
+[[phase]]
+id = "permit"
+kind = "gate.approval"
+role = "owner"
+lane = "run"
+tier = "T2"
+verifier = "approval_record"
+requires = ["artifact"]
+produces = ["permit"]
+
+[[phase]]
+id = "deploy"
+kind = "effect.deploy"
+role = "custody"
+lane = "run"
+tier = "T2"
+verifier = "receipt_signature"
+requires = ["permit"]
+produces = ["deploy_receipt"]
+
+[[phase]]
+id = "collect"
+kind = "observe"
+role = "custody"
+lane = "run"
+tier = "T0"
+verifier = "receipt_signature"
+requires = ["deploy_receipt"]
+produces = ["capture"]
+
+[[phase]]
+id = "analyse"
+kind = "agent"
+role = "analyst"
+lane = "analyse"
+verifier = "classification_schema"
+requires = ["capture"]
+produces = ["classification"]
+
+[[phase]]
+id = "preserve"
+kind = "effect.ops"
+role = "custody"
+lane = "analyse"
+tier = "T1"
+verifier = "preservation_check"
+requires = ["classification"]
+produces = ["preservation"]
