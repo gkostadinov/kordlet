@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>@NAME@</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/@INSTALL@/kordlet</string>
+		<string>run-current</string>
+		<string>@ROLE@</string>
+		<string>--install</string>
+		<string>/@INSTALL@</string>
+		<string>--</string>
+		<string>--config</string>
+		<string>@CONFIG@</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/@INSTALL@</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>ExitTimeOut</key>
+	<integer>45</integer>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>@PATH@</string>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>/@LOG@</string>
+	<key>StandardErrorPath</key>
+	<string>/@LOG@</string>
+</dict>
+</plist>

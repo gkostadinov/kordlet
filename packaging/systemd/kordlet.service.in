@@ -1,0 +1,16 @@
+# Managed by kordlet service install
+[Unit]
+Description=Kordlet @ROLE@
+StartLimitIntervalSec=0
+[Service]
+Type=simple
+ExecStart="/@INSTALL@/kordlet" "run-current" "@ROLE@" "--install" "/@INSTALL@" "--" "--config" "@CONFIG@"
+WorkingDirectory=/@INSTALL@
+Restart=always
+RestartSec=5
+TimeoutStopSec=45
+KillMode=control-group
+UMask=0077
+Environment="PATH=@PATH@"
+[Install]
+WantedBy=default.target
