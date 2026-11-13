@@ -1,5 +1,5 @@
 //! Command family `node`: node enrollment (`swarmhub/management.py:76-150`, routes at `server.py:599-627`).
-//! The `node` event family is filled by the provider phase.
+//! The `node` event family records route attestations (`node.route_attested`, P5-01).
 
 use kordlet_types::events::node::NodeEvent;
 use kordlet_types::{EntityDoc, Envelope, Flags, TsUs};
@@ -39,8 +39,24 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
 
 /// Registration point: folds one event of the `NodeEvent` family into an entity document.
 pub(crate) fn apply(doc: &mut EntityDoc, event: &NodeEvent) {
-    let _ = doc;
-    match *event {}
+    match event {
+        // A route's last attestation, kept on the node's document by route; a route is eligible only while it passed.
+        NodeEvent::RouteAttested(a) => {
+            let mut map = doc.doc.as_object().cloned().unwrap_or_default();
+            let routes = map.entry("routes").or_insert_with(|| Value::Object(Map::new()));
+            if !routes.is_object() {
+                *routes = Value::Object(Map::new());
+            }
+            if let Some(routes) = routes.as_object_mut() {
+                let mut entry = a.attestation.clone();
+                if let Some(e) = entry.as_object_mut() {
+                    e.insert("eligible".into(), Value::Bool(a.eligible));
+                }
+                routes.insert(a.route_key.clone(), entry);
+            }
+            doc.doc = Value::Object(map);
+        }
+    }
 }
 
 /// Registration point: submissions this family reacts with after events were applied.

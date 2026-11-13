@@ -1,9 +1,260 @@
-//! Attestation of a route: what it can really do.
+//! RouteAttestation of a route: what it can really do (`ARCHITECTURE.md` 5.3, P5-01).
+//!
+//! A route is (node, account, provider, model, effort). It becomes eligible only after a real micro-request succeeded
+//! in the phase's sandbox mode; "auth status says logged in" is not readiness. The attestation also records tool
+//! presence for the project profile, a sandbox canary (can write the worktree, can run the toolchain, can reach the
+//! registry, cannot read the secret store), which sandbox layer the route runs under (`provider_tool`, `kordlet_os`
+//! or `none`) and whether the node enforces egress. A provider whose configured key file is readable by group or
+//! others is refused, with the file's mode in the message. A route is attested at enrollment, when its CLI version
+//! changes, every 6 hours while idle, and after an `auth`, `model` or `env` failure; it is eligible only while its
+//! last attestation passed.
+//!
+//! [`attest`] is pure: the driver runs the micro-request ([`AttestProbe`] in, [`Attestation`] out, through
+//! `Executor::attest`) and the canary, and hands over what it saw as a [`RouteProbe`].
 
-/// What to probe.
-#[derive(Debug, Clone)]
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// What a driver's live check is asked to probe (the micro-request); the driver fills a [`RouteProbe`] from it.
+#[derive(Debug, Clone, Default)]
 pub struct AttestProbe;
 
-/// What a probe found.
-#[derive(Debug, Clone)]
+/// A driver's live check passed: the micro-request went through.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attestation;
+
+/// How long an idle route's attestation holds.
+pub const IDLE_REATTEST_S: i64 = 6 * 3600;
+
+/// The sandbox layer a route runs under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxLayer {
+    ProviderTool,
+    KordletOs,
+    None,
+}
+
+/// A route.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Route {
+    pub node: String,
+    pub account: String,
+    pub provider: String,
+    pub model: String,
+    pub effort: String,
+}
+
+/// The sandbox canary's findings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Canary {
+    pub can_write_worktree: bool,
+    pub can_run_toolchain: bool,
+    pub can_reach_registry: bool,
+    pub can_read_secret_store: bool,
+}
+
+/// What the driver saw when it probed the route.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteProbe {
+    /// The micro-request's outcome: `Ok`, or the failure code it ended with (`auth.login_expired`,
+    /// `model.not_available_on_account`, ...).
+    pub micro_request: Result<(), String>,
+    /// Tools of the project profile, present or not.
+    pub tools: BTreeMap<String, bool>,
+    pub canary: Canary,
+    pub layer: SandboxLayer,
+    pub egress_enforced: bool,
+    /// The mode bits of the provider's configured key file, when it has one.
+    pub key_file_mode: Option<(String, u32)>,
+    pub cli_version: Option<String>,
+}
+
+/// What an attestation found.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteAttestation {
+    pub route: Route,
+    pub eligible: bool,
+    /// Why not, one reason per failed check.
+    pub reasons: Vec<String>,
+    pub layer: SandboxLayer,
+    pub egress_enforced: bool,
+    pub tools: BTreeMap<String, bool>,
+    pub cli_version: Option<String>,
+    /// Unix seconds.
+    pub at: i64,
+}
+
+/// Refuses a key file readable by group or others, naming its mode.
+pub fn key_file_ok(path: &str, mode: u32) -> Result<(), String> {
+    if mode & 0o077 != 0 {
+        Err(format!(
+            "the key file {path} is readable by others (mode {:04o}); make it 0600",
+            mode & 0o7777
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Decides a route's attestation from what the probe saw, for the tools the project profile needs.
+pub fn attest(route: &Route, probe: &RouteProbe, required_tools: &[String], now_s: i64) -> RouteAttestation {
+    let mut reasons = Vec::new();
+    if let Err(code) = &probe.micro_request {
+        reasons.push(format!("the micro-request failed: {code}"));
+    }
+    for tool in required_tools {
+        if probe.tools.get(tool) != Some(&true) {
+            reasons.push(format!("tool `{tool}` is missing"));
+        }
+    }
+    let c = probe.canary;
+    if !c.can_write_worktree {
+        reasons.push("the sandbox cannot write the worktree".into());
+    }
+    if !c.can_run_toolchain {
+        reasons.push("the sandbox cannot run the toolchain".into());
+    }
+    if c.can_read_secret_store {
+        reasons.push("the sandbox can read the secret store".into());
+    }
+    if let Some((path, mode)) = &probe.key_file_mode
+        && let Err(why) = key_file_ok(path, *mode)
+    {
+        reasons.push(why);
+    }
+    RouteAttestation {
+        route: route.clone(),
+        eligible: reasons.is_empty(),
+        reasons,
+        layer: probe.layer,
+        egress_enforced: probe.egress_enforced,
+        tools: probe.tools.clone(),
+        cli_version: probe.cli_version.clone(),
+        at: now_s,
+    }
+}
+
+/// Why a route is attested again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Trigger {
+    Enrollment,
+    CliVersionChanged,
+    Idle,
+    /// After an `auth`, `model` or `env` failure on the route.
+    Failure(String),
+}
+
+/// Whether a route is due for attestation: never attested, its CLI version changed, idle for 6 hours, or it failed
+/// with a code of the `auth`, `model` or `env` class since.
+pub fn due(
+    last: Option<&RouteAttestation>,
+    cli_version: Option<&str>,
+    failure_since: Option<&str>,
+    now_s: i64,
+) -> Option<Trigger> {
+    let Some(last) = last else {
+        return Some(Trigger::Enrollment);
+    };
+    if let Some(code) = failure_since
+        && ["auth.", "model.", "env."].iter().any(|c| code.starts_with(c))
+    {
+        return Some(Trigger::Failure(code.to_string()));
+    }
+    if cli_version.is_some() && last.cli_version.as_deref() != cli_version {
+        return Some(Trigger::CliVersionChanged);
+    }
+    if now_s - last.at >= IDLE_REATTEST_S {
+        return Some(Trigger::Idle);
+    }
+    None
+}
+
+/// Whether a route may take work now: its last attestation passed.
+pub fn eligible(last: Option<&RouteAttestation>) -> bool {
+    last.is_some_and(|a| a.eligible)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route() -> Route {
+        Route {
+            node: "mac".into(),
+            account: "personal".into(),
+            provider: "local-model".into(),
+            model: "m".into(),
+            effort: "medium".into(),
+        }
+    }
+
+    fn passing() -> RouteProbe {
+        RouteProbe {
+            micro_request: Ok(()),
+            tools: BTreeMap::from([("npm".to_string(), true)]),
+            canary: Canary {
+                can_write_worktree: true,
+                can_run_toolchain: true,
+                can_reach_registry: true,
+                can_read_secret_store: false,
+            },
+            layer: SandboxLayer::KordletOs,
+            egress_enforced: true,
+            key_file_mode: Some(("keys/model.key".into(), 0o100600)),
+            cli_version: Some("2.1.0".into()),
+        }
+    }
+
+    #[test]
+    fn a_route_is_eligible_only_after_a_real_request_and_a_clean_canary() {
+        let a = attest(&route(), &passing(), &["npm".into()], 1000);
+        assert!(a.eligible, "{:?}", a.reasons);
+        assert!(eligible(Some(&a)));
+        assert!(!eligible(None), "never attested, never eligible");
+        let mut expired = passing();
+        expired.micro_request = Err("auth.login_expired".into());
+        let a = attest(&route(), &expired, &["npm".into()], 1000);
+        assert!(!a.eligible);
+        assert_eq!(a.reasons, ["the micro-request failed: auth.login_expired"]);
+        let mut leaky = passing();
+        leaky.canary.can_read_secret_store = true;
+        leaky.tools.insert("npm".into(), false);
+        assert_eq!(attest(&route(), &leaky, &["npm".into()], 0).reasons.len(), 2);
+    }
+
+    #[test]
+    fn a_key_file_readable_by_others_is_refused_with_its_mode() {
+        assert_eq!(key_file_ok("k", 0o100600), Ok(()));
+        let why = key_file_ok("keys/model.key", 0o100644).unwrap_err();
+        assert!(why.contains("0644"), "{why}");
+        let mut probe = passing();
+        probe.key_file_mode = Some(("keys/model.key".into(), 0o100640));
+        assert!(!attest(&route(), &probe, &[], 0).eligible);
+    }
+
+    #[test]
+    fn attestation_is_due_at_enrollment_on_a_new_cli_after_six_idle_hours_and_after_auth_failures() {
+        let a = attest(&route(), &passing(), &[], 1000);
+        assert_eq!(due(None, None, None, 0), Some(Trigger::Enrollment));
+        assert_eq!(due(Some(&a), Some("2.1.0"), None, 1000 + 3600), None);
+        assert_eq!(
+            due(Some(&a), Some("2.2.0"), None, 1001),
+            Some(Trigger::CliVersionChanged)
+        );
+        assert_eq!(
+            due(Some(&a), Some("2.1.0"), None, 1000 + IDLE_REATTEST_S),
+            Some(Trigger::Idle)
+        );
+        assert_eq!(
+            due(Some(&a), None, Some("auth.login_expired"), 1001),
+            Some(Trigger::Failure("auth.login_expired".into()))
+        );
+        assert_eq!(
+            due(Some(&a), None, Some("code.tests_failed"), 1001),
+            None,
+            "a code failure is not the route's"
+        );
+    }
+}

@@ -494,6 +494,77 @@ pub fn codex() -> ProviderSpec {
     }
 }
 
+/// An API provider served by Kordlet's own tool loop.
+fn api(
+    id: &str,
+    kind: ProviderKind,
+    cost_basis: CostBasis,
+    usage_source: UsageSource,
+    transport: Transport,
+) -> ProviderSpec {
+    ProviderSpec {
+        id: id.into(),
+        kind,
+        driver: "api-loop".into(),
+        caps: Caps {
+            steer: SteerCap::NextTurn,
+            deltas: true,
+            resume: false,
+            subagents: false,
+            per_turn_permission: true,
+            structured_output: StructuredOutput::PostHoc,
+            sandbox: vec![SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite],
+            tools: ToolsKind::KordletLoop,
+            vision: false,
+            context_window: None,
+            efforts: Vec::new(),
+        },
+        usage_source,
+        cost_basis,
+        transport,
+        allow_plain_http: false,
+        // Agent work on an API loop runs only after it passes conformance and the gate; until then these roles.
+        roles_allowed: vec![
+            Role::Reader,
+            Role::Concierge,
+            Role::Router,
+            Role::Consolidator,
+            Role::Judge,
+            Role::Improver,
+        ],
+        cli: None,
+    }
+}
+
+/// The presets a `[[provider]]` table may start from (`preset = "..."`): the Anthropic Messages API, OpenRouter's
+/// chat API and any OpenAI-compatible endpoint (a local model server among them, reached on loopback or with an
+/// explicit `allow_plain_http`).
+pub fn presets() -> Vec<ProviderSpec> {
+    vec![
+        api(
+            "anthropic-api",
+            ProviderKind::ApiMessages,
+            CostBasis::Metered,
+            UsageSource::Headers,
+            Transport::Https,
+        ),
+        api(
+            "openrouter",
+            ProviderKind::ApiChat,
+            CostBasis::Metered,
+            UsageSource::Endpoint,
+            Transport::Https,
+        ),
+        api(
+            "openai-compatible",
+            ProviderKind::ApiChat,
+            CostBasis::Local,
+            UsageSource::None,
+            Transport::LoopbackHttp,
+        ),
+    ]
+}
+
 fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
 }
@@ -523,7 +594,44 @@ pub struct Registry {
 #[derive(Deserialize)]
 struct Table {
     #[serde(default)]
-    provider: Vec<ProviderSpec>,
+    provider: Vec<toml::Table>,
+}
+
+/// A `[[provider]]` table as a spec: the table itself, or a preset (`preset = "openrouter"`) with the table's keys
+/// laid over it (`id` must be given; nested tables such as `caps` are replaced key by key).
+fn spec_of(mut table: toml::Table) -> Result<ProviderSpec, RegistryError> {
+    let preset = match table.remove("preset") {
+        None => None,
+        Some(toml::Value::String(name)) => Some(
+            presets()
+                .into_iter()
+                .find(|p| p.id == name)
+                .ok_or_else(|| RegistryError::Parse(format!("unknown preset `{name}`")))?,
+        ),
+        Some(_) => return Err(RegistryError::Parse("`preset` must be a name".into())),
+    };
+    let merged = match preset {
+        None => table,
+        Some(p) => {
+            let mut base = toml::Table::try_from(&p).map_err(|e| RegistryError::Parse(e.to_string()))?;
+            for (key, value) in table {
+                match (base.get_mut(&key), value) {
+                    (Some(toml::Value::Table(b)), toml::Value::Table(over)) => {
+                        for (k, v) in over {
+                            b.insert(k, v);
+                        }
+                    }
+                    (_, value) => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+            base
+        }
+    };
+    toml::Value::Table(merged)
+        .try_into::<ProviderSpec>()
+        .map_err(|e| RegistryError::Parse(e.message().to_string()))
 }
 
 impl Registry {
@@ -541,7 +649,8 @@ impl Registry {
     pub fn from_toml(text: &str) -> Result<Registry, RegistryError> {
         let table: Table = toml::from_str(text).map_err(|e| RegistryError::Parse(e.message().to_string()))?;
         let mut registry = Registry::builtin();
-        for spec in table.provider {
+        for raw in table.provider {
+            let spec = spec_of(raw)?;
             validate_spec(&spec)?;
             if registry.specs.contains_key(&spec.id) {
                 return Err(RegistryError::Duplicate(spec.id));
@@ -660,6 +769,50 @@ mod tests {
     #[derive(Serialize)]
     struct Table2 {
         provider: Vec<ProviderSpec>,
+    }
+
+    #[test]
+    fn a_third_provider_is_a_preset_and_a_few_lines_of_configuration() {
+        let text = r#"
+            [[provider]]
+            preset = "openai-compatible"
+            id = "lan-model"
+            transport = "http"
+            allow_plain_http = true
+            [provider.caps]
+            context_window = 131072
+
+            [[provider]]
+            preset = "openrouter"
+            id = "openrouter"
+        "#;
+        let r = Registry::from_toml(text).unwrap();
+        let lan = r.get("lan-model").expect("the preset-based provider");
+        assert_eq!((lan.driver.as_str(), lan.transport), ("api-loop", Transport::Http));
+        assert_eq!(lan.caps.context_window, Some(131072));
+        assert_eq!(
+            lan.caps.tools,
+            ToolsKind::KordletLoop,
+            "the rest of `caps` comes from the preset"
+        );
+        assert!(lan.allows(Role::Judge) && !lan.allows(Role::Implementer));
+        assert_eq!(r.get("openrouter").map(|p| p.cost_basis), Some(CostBasis::Metered));
+        // Plain HTTP still needs the explicit allowance, preset or not.
+        let refused =
+            Registry::from_toml("[[provider]]\npreset = \"openai-compatible\"\nid = \"x\"\ntransport = \"http\"\n");
+        assert!(matches!(refused, Err(RegistryError::Invalid { .. })));
+        assert!(Registry::from_toml("[[provider]]\npreset = \"nope\"\nid = \"x\"\n").is_err());
+        for p in presets() {
+            assert_eq!(validate_spec(&p), Ok(()), "{}", p.id);
+        }
+    }
+
+    #[test]
+    fn the_example_providers_file_is_a_valid_registry() {
+        let r = Registry::from_toml(include_str!("../../../examples/providers.example.toml")).expect("parses");
+        for id in ["local-model", "anthropic", "router-model", "claude-code", "codex"] {
+            assert!(r.get(id).is_some(), "{id}");
+        }
     }
 
     #[test]

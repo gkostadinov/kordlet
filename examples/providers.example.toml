@@ -1,0 +1,38 @@
+# Providers are data (ARCHITECTURE.md 5.1). `claude-code` and `codex` are built in; every other provider is a table
+# here. A table may start from a preset (`anthropic-api`, `openrouter`, `openai-compatible`) and override keys; a
+# nested table such as `caps` is overridden key by key. A route of a provider is eligible only after attestation.
+
+# A local model server with an OpenAI-compatible API. Only its documented /v1 model routes are ever called. Plain
+# HTTP to a LAN host needs `allow_plain_http`; loopback needs nothing.
+[[provider]]
+preset = "openai-compatible"
+id = "local-model"
+transport = "loopback_http"
+[provider.caps]
+context_window = 131072
+
+# A metered API account. Its key is held by the controller or released per session to the worker's broker; an agent
+# never sees it.
+[[provider]]
+preset = "anthropic-api"
+id = "anthropic"
+
+# A full definition without a preset.
+[[provider]]
+id = "router-model"
+kind = "api_chat"
+driver = "api-loop"
+usage_source = "endpoint"
+cost_basis = "metered"
+transport = "https"
+roles_allowed = ["router", "judge"]
+[provider.caps]
+steer = "none"
+deltas = false
+resume = false
+subagents = false
+per_turn_permission = true
+structured_output = "post_hoc"
+sandbox = ["read_only"]
+tools = "kordlet_loop"
+vision = false

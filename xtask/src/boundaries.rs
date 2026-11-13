@@ -179,9 +179,7 @@ enum Matcher {
     Contains(&'static [&'static str]),
     /// This identifier as a token: `unsafe`.
     Keyword(&'static str),
-    /// A string literal that contains this text, ignoring case. No rule uses it yet; a package that guards a literal
-    /// (the provider names, for example) adds a row that does.
-    #[allow(dead_code)]
+    /// A string literal that contains this text, ignoring case (the provider names).
     StringContains(&'static str),
 }
 
@@ -337,6 +335,24 @@ const RULES: &[Rule] = &[
         needs: None,
         message: "LiveGrant::issue is called only in the role entry points of kordlet-cli and in kordlet-testkit; \
                   everything else receives a grant",
+    },
+    Rule {
+        id: "provider-literals",
+        scope: Scope::Only(&["kordlet-exec"]),
+        matchers: &[Matcher::StringContains("claude"), Matcher::StringContains("codex")],
+        allow: &[
+            "crates/kordlet-exec/src/claude/",
+            "crates/kordlet-exec/src/codex/",
+            "crates/kordlet-exec/src/registry.rs",
+            // Test fixtures that name the built-in providers (test modules and integration tests only).
+            "crates/kordlet-exec/tests/",
+            "crates/kordlet-exec/src/contract.rs",
+            "crates/kordlet-exec/src/session_links.rs",
+            "crates/kordlet-exec/src/probe.rs",
+        ],
+        needs: None,
+        message: "provider names live in the registry and their drivers: everything else in kordlet-exec reads a \
+                  ProviderSpec",
     },
 ];
 
