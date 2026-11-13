@@ -26,6 +26,8 @@ use kordlet_secrets::sign::PublicKey;
 pub const TICK: Duration = Duration::from_secs(15);
 /// The silence after which it pages.
 pub const SILENCE: Duration = Duration::from_secs(60);
+/// How far a heartbeat's stamp may be from the sentinel's clock.
+pub const FRESH_MS: u64 = 120_000;
 /// A difference between clocks over this counts as a sleep or a jump.
 const SKEW_MS: u64 = 5_000;
 
@@ -69,16 +71,21 @@ pub struct Watch {
     last_tick: Option<Clocks>,
     paged: bool,
     last_seq: u64,
+    last_ts_ms: u64,
     pub subscriptions: Vec<Subscription>,
 }
 
 impl Watch {
-    /// Records a verified heartbeat; an old or repeated sequence is ignored.
-    pub fn beat(&mut self, now: Clocks, seq: u64, subscriptions: Vec<Subscription>) -> bool {
-        if seq <= self.last_seq {
+    /// Records a verified heartbeat. One stamped more than [`FRESH_MS`] away from this clock is refused, so a captured
+    /// heartbeat replayed later keeps nobody quiet; within that window a repeat (neither a higher sequence nor a later
+    /// stamp) is refused too. A later stamp counts even with a lower sequence: a controller restarted after its clock
+    /// stepped back still beats.
+    pub fn beat(&mut self, now: Clocks, seq: u64, ts_ms: u64, subscriptions: Vec<Subscription>) -> bool {
+        if now.wall_ms.abs_diff(ts_ms) > FRESH_MS || (seq <= self.last_seq && ts_ms <= self.last_ts_ms) {
             return false;
         }
         self.last_seq = seq;
+        self.last_ts_ms = ts_ms;
         self.last_beat = Some((now.wall_ms, now.awake_ms));
         self.subscriptions = subscriptions;
         self.paged = false;
@@ -177,7 +184,12 @@ async fn heartbeat(State(shared): State<Arc<Shared>>, body: axum::body::Bytes) -
         return StatusCode::FORBIDDEN;
     }
     let mut watch = shared.watch.lock().unwrap_or_else(|p| p.into_inner());
-    if watch.beat(Clocks::now(), signed.heartbeat.seq, signed.heartbeat.subscriptions) {
+    if watch.beat(
+        Clocks::now(),
+        signed.heartbeat.seq,
+        signed.heartbeat.ts_ms,
+        signed.heartbeat.subscriptions,
+    ) {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::CONFLICT
@@ -301,7 +313,7 @@ mod tests {
                 t += 15;
                 if up(t) {
                     self.seq += 1;
-                    self.watch.beat(self.clocks, self.seq, Vec::new());
+                    self.watch.beat(self.clocks, self.seq, self.clocks.wall_ms, Vec::new());
                 }
                 if let Verdict::Page { .. } = self.watch.tick(self.clocks, network) {
                     return Some(t);
@@ -373,8 +385,13 @@ mod tests {
             awake_ms: 1,
             continuous_ms: 1,
         };
-        assert!(w.beat(c, 5, Vec::new()));
-        assert!(!w.beat(c, 5, Vec::new()));
-        assert!(!w.beat(c, 4, Vec::new()));
+        assert!(w.beat(c, 5, 1, Vec::new()));
+        assert!(!w.beat(c, 5, 1, Vec::new()));
+        assert!(!w.beat(c, 4, 1, Vec::new()));
+        // A restarted controller whose clock stepped back beats with a lower sequence but a later stamp.
+        let later = Clocks { wall_ms: 60_000, ..c };
+        assert!(w.beat(later, 2, 59_000, Vec::new()));
+        // A stamp far from this clock is a replay.
+        assert!(!w.beat(later, 99, 59_000 + 3_600_000, Vec::new()));
     }
 }

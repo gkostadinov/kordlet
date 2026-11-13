@@ -171,7 +171,9 @@ impl Hooks for Real {
         )
     }
     fn now_ms(&mut self) -> u64 {
-        self.started.elapsed().as_millis() as u64
+        // Wall time, so a resumed run measures the swap budget from the same start as the run that stopped v1.
+        let _ = self.started;
+        (kordlet_proc::clock::wall_us().0 / 1000).max(0) as u64
     }
     fn sleep(&mut self, d: Duration) {
         std::thread::sleep(d);

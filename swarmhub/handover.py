@@ -92,7 +92,9 @@ def _binary(config, pins):
         url = (config["controller"].rstrip("/") + "/api/v2/release/artifact/" + triple
                + "?channel=" + str(pins.get("channel", "fleet")))
         request = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
-        with urllib.request.urlopen(request, timeout=300) as response:
+        # No redirects: the token must never follow one to another host.
+        opener = urllib.request.build_opener(_NoRedirect)
+        with opener.open(request, timeout=300) as response:
             data = response.read(int(pin.get("size", 0)) + 1)
         if len(data) != pin.get("size") or hashlib.sha256(data).hexdigest() != pin.get("sha256"):
             raise RuntimeError("the downloaded binary does not match its pin")
@@ -103,16 +105,19 @@ def _binary(config, pins):
     return path
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RuntimeError("the controller redirected the binary download")
+
+
 def _install_dir(binary, version, folder):
     """A launcher install: ``kordlet`` at the root, the version under ``versions/``, the version on trial."""
     install = folder / "install"
     (install / "versions" / version).mkdir(parents=True, exist_ok=True)
     shutil.copy2(binary, install / ("kordlet.exe" if os.name == "nt" else "kordlet"))
     shutil.copy2(binary, install / "versions" / version / ("kordlet.exe" if os.name == "nt" else "kordlet"))
-    current = install / "current.json"
-    if not current.exists():
-        current.write_text(json.dumps({"current": version, "previous": None, "pending": None, "committed": None,
-                                       "failed": []}), encoding="utf-8")
+    (install / "current.json").write_text(json.dumps({"current": version, "previous": None, "pending": None,
+                                                      "committed": None, "failed": []}), encoding="utf-8")
     return install
 
 
@@ -170,7 +175,10 @@ def maybe_run(config, config_path):
     if not pins or config.get("id") not in pins.get("workers", []):
         return
     version = str(pins.get("version"))
-    if _read_state(config).get("version") == version and _read_state(config).get("status") in {"failed", "adopted"}:
+    # A version is tried once. "switching" means a switch was started: it either stopped this service (and this is
+    # a later start, for example after a revert) or failed; neither is a reason to run it again.
+    if _read_state(config).get("version") == version and _read_state(config).get("status") in {
+            "failed", "adopted", "switching", "reverted"}:
         return
     try:
         _run(config, config_path, pins)

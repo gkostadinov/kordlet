@@ -216,7 +216,8 @@ fn a_manifest_mismatch_after_the_import_aborts_and_starts_v1_again_untouched() {
         matches!(result, Err(FlipError::Aborted { step: Step::Import, .. })),
         "{result:?}"
     );
-    assert_eq!(hooks.calls.last().map(String::as_str), Some("start_v1"));
+    let tail: Vec<&str> = hooks.calls.iter().rev().take(2).rev().map(String::as_str).collect();
+    assert_eq!(tail, ["start_v1", "resume"], "v1 starts again and is no longer paused");
     assert_eq!(j.readers().epoch().unwrap(), 0, "no authority was taken");
     assert!(!std::fs::metadata(v1.db()).unwrap().permissions().readonly());
     // An aborted record is a fresh start next time.
@@ -241,7 +242,8 @@ fn a_swap_over_its_budget_aborts_before_authority() {
         ),
         "{result:?}"
     );
-    assert_eq!(hooks.calls.last().map(String::as_str), Some("start_v1"));
+    let tail: Vec<&str> = hooks.calls.iter().rev().take(2).rev().map(String::as_str).collect();
+    assert_eq!(tail, ["start_v1", "resume"], "v1 starts again and is no longer paused");
     assert_eq!(j.readers().epoch().unwrap(), 0);
 }
 
@@ -329,4 +331,22 @@ fn a_dry_run_stops_after_the_mirror_and_touches_nothing_outside() {
     assert_eq!(hooks.calls, ["preflight"], "no pause, stop or start");
     assert_eq!(j.readers().epoch().unwrap(), 0);
     assert!(!dir.path().join(flip::STATE_FILE).exists(), "a dry run keeps no record");
+}
+
+#[test]
+fn a_run_that_died_after_taking_authority_finds_its_epoch_instead_of_taking_another() {
+    let (v1, dir, j) = setup();
+    let mut hooks = Script {
+        fail_bind: true,
+        ..Script::default()
+    };
+    assert!(flip::run(&j, &opts(&v1), &mut hooks).is_err());
+    // Lose the record of step 6, as a crash between the commit and the save would.
+    let path = dir.path().join(flip::STATE_FILE);
+    let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    state["done"].as_array_mut().unwrap().retain(|s| s != "acquire");
+    std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let report = flip::run(&j, &opts(&v1), &mut hooks).unwrap();
+    assert_eq!(report.state.epoch, Some(1));
+    assert_eq!(j.readers().epoch().unwrap(), 1, "no second epoch");
 }

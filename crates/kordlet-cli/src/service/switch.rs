@@ -211,21 +211,41 @@ impl Host {
     }
 }
 
-/// What `install` wrote; the proof of ownership.
+/// What `install` wrote; the proof of ownership. v1's `install_service.py` writes the same file with `kind` for the
+/// role and without the platform, the install directory and `enabled`; such a receipt reads too, so a switch from a
+/// v1 service works.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub name: String,
+    #[serde(alias = "kind")]
     pub role: String,
+    #[serde(default = "Platform::this")]
     pub platform: Platform,
     pub definition_path: PathBuf,
     pub sha256: String,
+    #[serde(default)]
     pub install: PathBuf,
     /// The manager accepted the definition.
     pub activated: bool,
-    /// Enabled to start at logon.
+    /// Enabled to start at logon. A v1 receipt has none; its service is enabled once activated.
+    #[serde(default = "enabled_default")]
     pub enabled: bool,
     #[serde(default)]
     pub adopted_from: Option<String>,
+}
+
+fn enabled_default() -> bool {
+    true
+}
+
+/// A service name: letters, digits, `-`, `_` and `.`, not starting with a dot.
+pub fn name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 80
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// The last switch, for `revert`.
@@ -364,11 +384,7 @@ pub fn install(
     manager: &mut dyn Manager,
 ) -> Result<Plan, ServiceError> {
     checked(&spec.name)?;
-    if !spec
-        .name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
+    if !name_ok(&spec.name) || adopt_from.is_some_and(|n| !name_ok(n)) {
         return Err(ServiceError::Invalid(
             "a service name is letters, digits, '-', '_' and '.'".into(),
         ));
@@ -391,11 +407,14 @@ pub fn install(
     let content = host.render(&spec)?;
     let path = host.definition_path(&spec.name);
     let cmds = host.commands(&spec.name);
-    // An adopted service is enabled for the next logon but not started: the switch starts it.
+    // An adopted service is only made known to the manager: disabled and not started, so the old one stays the
+    // only one that runs, even after a logon, until the switch enables and starts it.
     let mut planned: Vec<Vec<String>> = cmds.load.clone();
-    planned.extend(cmds.enable.iter().cloned());
     if adopt_from.is_none() {
+        planned.extend(cmds.enable.iter().cloned());
         planned.extend(cmds.start.iter().cloned());
+    } else {
+        planned.extend(cmds.disable.iter().cloned());
     }
     let mut plan = Plan {
         definition_path: path.clone(),
@@ -430,7 +449,7 @@ pub fn install(
         manager.run(argv)?;
     }
     receipt.activated = true;
-    receipt.enabled = true;
+    receipt.enabled = adopt_from.is_none();
     write_receipt(host, &receipt)?;
     plan.applied = true;
     Ok(plan)
@@ -461,6 +480,11 @@ pub fn switch(
     deadline: Duration,
     manager: &mut dyn Manager,
 ) -> Result<Switched, ServiceError> {
+    if !name_ok(from) || !name_ok(to) {
+        return Err(ServiceError::Invalid(
+            "a service name is letters, digits, '-', '_' and '.'".into(),
+        ));
+    }
     let old = read_receipt(host, from)?.ok_or_else(|| ServiceError::Invalid(format!("no receipt for {from}")))?;
     let new = read_receipt(host, to)?.ok_or_else(|| ServiceError::Invalid(format!("no receipt for {to}")))?;
     if !detached {
@@ -471,6 +495,8 @@ pub fn switch(
     }
     let new_cmds = host.commands(to);
     let old_cmds = host.commands(from);
+    // A commit left by an earlier run must not count as this start's.
+    let _ = std::fs::remove_file(new.install.join("run").join(format!("{}.commit", new.role)));
     // Start the new service; the old one keeps running until the new one committed.
     let started = run_all(manager, &new_cmds.load)
         .and_then(|()| run_all(manager, &new_cmds.enable))
@@ -499,10 +525,12 @@ pub fn switch(
             deadline.as_secs()
         )));
     }
-    run_all(manager, &old_cmds.disable)?;
-    run_all(manager, &old_cmds.stop)?;
+    // The new service committed. Disabling and stopping the old one may fail part way; the receipts still say what
+    // was done, and the failure is reported after.
+    let disabled = run_all(manager, &old_cmds.disable);
+    let stopped = run_all(manager, &old_cmds.stop);
     let mut old = old;
-    old.enabled = false;
+    old.enabled = disabled.is_err();
     write_receipt(host, &old)?;
     let mut new = new;
     new.enabled = true;
@@ -515,6 +543,9 @@ pub fn switch(
         &host.state_root().join("last-switch.json"),
         &serde_json::to_vec_pretty(&last).unwrap_or_default(),
     )?;
+    disabled
+        .and(stopped)
+        .map_err(|e| ServiceError::Manager(format!("{to} runs, but {from} could not be disabled and stopped: {e}")))?;
     Ok(Switched::Done)
 }
 
@@ -945,12 +976,11 @@ mod tests {
             assert_eq!(plan.env["PATH"], "/opt/tools/bin:/usr/bin");
             assert_eq!(plan.env["CARGO_BUILD_JOBS"], "4");
             assert!(!plan.env.contains_key("SECRET_TOKEN") && !plan.env.contains_key("PYTHONUNBUFFERED"));
-            let starts = h.commands("kordlet-worker-v2").start;
-            assert!(
-                starts.iter().all(|s| !m.calls.contains(&s.join(" "))),
-                "{p:?}: {:?}",
-                m.calls
-            );
+            let cmds = h.commands("kordlet-worker-v2");
+            for line in cmds.start.iter().chain(&cmds.enable) {
+                assert!(!m.calls.contains(&line.join(" ")), "{p:?}: {:?}", m.calls);
+            }
+            assert!(!read_receipt(&h, "kordlet-worker-v2").unwrap().unwrap().enabled);
             assert_eq!(std::fs::read(&v1_definition).unwrap(), b"v1 definition");
             assert!(install(&h, spec("same"), Some("same"), true, &mut m).is_err());
         }
@@ -1055,6 +1085,58 @@ mod tests {
                 "{path} drifted"
             );
         }
+    }
+
+    #[test]
+    fn a_switch_from_a_v1_service_reads_its_receipt_and_names_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = host(Platform::Linux, dir.path());
+        let mut m = Script::new(None);
+        install(&h, spec("new"), None, true, &mut m).unwrap();
+        // v1's receipt: `kind`, no platform, no install, no `enabled`.
+        let v1 = h.state("old");
+        std::fs::create_dir_all(&v1).unwrap();
+        std::fs::write(
+            v1.join("receipt.json"),
+            r#"{"name": "old", "kind": "worker", "definition_path": "/x/old.service", "sha256": "00", "activated": true}"#,
+        )
+        .unwrap();
+        let receipt = read_receipt(&h, "old").unwrap().unwrap();
+        assert_eq!(receipt.role, "worker");
+        assert!(receipt.enabled);
+        let mut m = Script::new(Some(1));
+        assert_eq!(
+            switch(&h, "old", "new", true, &["kordlet".into()], COMMIT_DEADLINE, &mut m).unwrap(),
+            Switched::Done
+        );
+        assert!(switch(&h, "../x", "new", true, &[], COMMIT_DEADLINE, &mut m).is_err());
+        assert!(install(&h, spec("v2"), Some("../etc"), false, &mut m).is_err());
+    }
+
+    #[test]
+    fn a_stale_commit_from_an_earlier_run_is_removed_before_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = installed_pair(Platform::Linux, dir.path());
+        let install_dir = dir.path().join("install");
+        std::fs::create_dir_all(install_dir.join("run")).unwrap();
+        let mut moved = read_receipt(&h, "new").unwrap().unwrap();
+        moved.install = install_dir.clone();
+        write_receipt(&h, &moved).unwrap();
+        std::fs::write(install_dir.join("run/worker.commit"), "1").unwrap();
+        let mut m = Script::new(None);
+        assert!(
+            switch(
+                &h,
+                "old",
+                "new",
+                true,
+                &["kordlet".into()],
+                Duration::from_secs(2),
+                &mut m
+            )
+            .is_err()
+        );
+        assert!(!install_dir.join("run/worker.commit").exists());
     }
 
     #[test]

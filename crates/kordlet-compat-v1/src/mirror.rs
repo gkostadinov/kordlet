@@ -234,7 +234,15 @@ pub fn build_into(journal: &Journal, dir: &Path, opts: &MirrorOpts) -> Result<Mi
     let artifacts = link_artifacts(journal, dir)?;
     let node_credentials = copy_credentials(journal.dir(), dir)?;
     let path = dir.join(MIRROR_DB);
-    remove_db(&path);
+    // The checkpoint above left no WAL, so the old mirror's companions go and the file is replaced in one rename
+    // (POSIX); Windows cannot rename over a file, so there the old one is removed first.
+    for suffix in ["-wal", "-shm"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(p));
+    }
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(&path);
     std::fs::rename(&building, &path)?;
     remove_db(&building);
     Ok(MirrorReport {

@@ -35,6 +35,8 @@ pub const COMMIT_ENV: &str = "KORDLET_LAUNCHER_COMMIT";
 pub const VERSION_ENV: &str = "KORDLET_LAUNCHER_VERSION";
 /// How long a new version has to commit.
 pub const COMMIT_DEADLINE: Duration = Duration::from_secs(180);
+/// The exit code that asks the service manager to start the launcher again.
+pub const RESTART_EXIT: u8 = 75;
 /// How often the launcher looks at its child.
 const TICK: Duration = Duration::from_millis(200);
 /// The longest pause before restarting a committed version that exited.
@@ -206,7 +208,10 @@ pub fn supervise(
             return Ok(Ended::Stopped);
         }
         let mut slots = Slots::load(install)?;
-        if slots.promote().is_some() {
+        let before = slots.clone();
+        slots.promote();
+        // Saved also when a pending version that failed before was dropped, so it is not seen again.
+        if slots != before {
             slots.save(install)?;
         }
         let Some(version) = slots.current.clone() else {
@@ -219,7 +224,18 @@ pub fn supervise(
         let _ = std::fs::remove_file(&commit_file);
         let started = host.start(&binary(install, &version), &version, role, args, &commit_file);
         let outcome = match started {
-            Ok(mut child) => watch(&mut *child, &commit_file, &version, trial, deadline, host, stop),
+            Ok(mut child) => watch(
+                &mut *child,
+                Watching {
+                    install,
+                    commit_file: &commit_file,
+                    version: &version,
+                    trial,
+                    deadline,
+                },
+                host,
+                stop,
+            ),
             Err(e) => {
                 host.report(&format!("cannot start {version}: {e}"));
                 Watched::Failed
@@ -270,29 +286,55 @@ enum Watched {
     Stopped,
 }
 
-fn watch(
-    child: &mut dyn Child,
-    commit_file: &Path,
-    version: &str,
+/// What [`watch`] looks at.
+struct Watching<'a> {
+    install: &'a Path,
+    commit_file: &'a Path,
+    version: &'a str,
     trial: bool,
     deadline: Duration,
-    host: &mut dyn Host,
-    stop: &StopFlag,
-) -> Watched {
+}
+
+/// Records a commit in `current.json` at once, so a launcher stopped or restarted afterwards never treats the
+/// committed version as on trial again (and never restores its backup).
+fn persist_commit(install: &Path, version: &str, host: &mut dyn Host) {
+    let saved = Slots::load(install).and_then(|mut slots| {
+        if slots.commit(version) {
+            slots.save(install)
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(e) = saved {
+        host.report(&format!("cannot record the commit of {version}: {e}"));
+    }
+}
+
+fn watch(child: &mut dyn Child, w: Watching<'_>, host: &mut dyn Host, stop: &StopFlag) -> Watched {
+    let Watching {
+        install,
+        commit_file,
+        version,
+        trial,
+        deadline,
+    } = w;
     let mut waited = Duration::ZERO;
     let mut committed = !trial;
+    let seen = |file: &Path| std::fs::read_to_string(file).is_ok_and(|v| v.trim() == version);
     loop {
+        if !committed && seen(commit_file) {
+            committed = true;
+            persist_commit(install, version, host);
+        }
         if stop.requested() {
             child.stop(handoff::GRACE);
             return Watched::Stopped;
         }
-        if !committed && std::fs::read_to_string(commit_file).is_ok_and(|v| v.trim() == version) {
-            committed = true;
-        }
         if let Some(_success) = child.exited() {
             // A last look: a child that committed and exited at once still counts as committed.
-            if !committed && std::fs::read_to_string(commit_file).is_ok_and(|v| v.trim() == version) {
+            if !committed && seen(commit_file) {
                 committed = true;
+                persist_commit(install, version, host);
             }
             return if committed { Watched::Committed } else { Watched::Failed };
         }
@@ -335,10 +377,12 @@ impl Host for System {
         commit_file: &Path,
     ) -> std::io::Result<Box<dyn Child>> {
         let mut cmd = std::process::Command::new(binary);
-        cmd.arg(role)
-            .args(args)
-            .env(COMMIT_ENV, commit_file)
-            .env(VERSION_ENV, version);
+        cmd.arg(role);
+        // The worker role's entry is `kordlet worker run`; the others take their arguments directly.
+        if role == "worker" {
+            cmd.arg("run");
+        }
+        cmd.args(args).env(COMMIT_ENV, commit_file).env(VERSION_ENV, version);
         let spawned = kordlet_proc::tree::Spawned::start(cmd, kordlet_proc::WindowMode::Inherit)?;
         Ok(Box::new(Proc(spawned)))
     }
@@ -443,10 +487,16 @@ fn launcher_update(install: &Path) -> Option<ExitCode> {
     if !selfupdate::needed(&manifest.min_launcher) {
         return None;
     }
-    match selfupdate::replace(&mut RealFs, platform, &launcher, &binary(install, pending), pending) {
+    // The same bytes again would only restart this launcher forever.
+    let candidate = binary(install, pending);
+    if std::fs::read(&candidate).ok() == std::fs::read(&launcher).ok() {
+        return None;
+    }
+    match selfupdate::replace(&mut RealFs, platform, &launcher, &candidate, pending) {
         Ok(()) => {
             eprintln!("kordlet run-current: installed launcher {pending}; restarting");
-            Some(ExitCode::SUCCESS)
+            // Not a clean exit: a scheduled task restarts only a failed one.
+            Some(ExitCode::from(RESTART_EXIT))
         }
         Err(e) => {
             eprintln!("kordlet run-current: cannot install launcher {pending}: {e}; keeping this one");
@@ -770,6 +820,78 @@ mod tests {
         let after = Slots::load(dir.path()).unwrap();
         assert_eq!(after.current.as_deref(), Some("2"));
         assert_eq!(after.previous.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn a_commit_is_recorded_at_once_so_a_stop_never_puts_the_version_back_on_trial() {
+        let backup = Backup {
+            from: "backup".into(),
+            to: "data".into(),
+        };
+        let dir = install(&Slots {
+            pending: Some("2".into()),
+            backup: Some(backup),
+            ..committed("1")
+        });
+        let stop = StopFlag::new();
+        // The child commits and keeps running; the launcher is then stopped (a reboot, a switch).
+        let mut host = FakeHost::new(
+            vec![(
+                "2",
+                Script::Commit {
+                    ticks: 1,
+                    exit_after: None,
+                },
+            )],
+            &stop,
+            usize::MAX,
+        );
+        struct StopAfter<'a>(FakeHost, &'a StopFlag, u32);
+        impl Host for StopAfter<'_> {
+            fn start(&mut self, b: &Path, v: &str, r: &str, a: &[String], c: &Path) -> std::io::Result<Box<dyn Child>> {
+                self.0.start(b, v, r, a, c)
+            }
+            fn sleep(&mut self, d: Duration) {
+                self.0.sleep(d);
+                self.2 += 1;
+                if self.2 >= 5 {
+                    self.1.request();
+                }
+            }
+            fn restore(&mut self, b: &Backup) -> std::io::Result<()> {
+                self.0.restore(b)
+            }
+            fn report(&mut self, l: &str) {
+                self.0.report(l)
+            }
+        }
+        host.stop_after_starts = usize::MAX;
+        let mut host = StopAfter(host, &stop, 0);
+        assert_eq!(
+            supervise(dir.path(), "worker", &[], DEADLINE, &mut host, &stop).unwrap(),
+            Ended::Stopped
+        );
+        let after = Slots::load(dir.path()).unwrap();
+        assert_eq!(after.committed.as_deref(), Some("2"));
+        assert!(!after.on_trial());
+        assert_eq!(after.backup, None, "a committed version's backup is never restored");
+    }
+
+    #[test]
+    fn a_pending_version_that_failed_before_is_dropped_for_good() {
+        let dir = install(&Slots {
+            pending: Some("2".into()),
+            failed: vec!["2".into()],
+            ..committed("1")
+        });
+        let stop = StopFlag::new();
+        let mut host = FakeHost::new(vec![("1", Script::Crash { ticks: 1 })], &stop, 1);
+        supervise(dir.path(), "worker", &[], DEADLINE, &mut host, &stop).unwrap();
+        assert_eq!(Slots::load(dir.path()).unwrap().pending, None);
+        assert!(
+            host.slept > Duration::ZERO,
+            "the crashing committed version waited before its restart"
+        );
     }
 
     #[test]

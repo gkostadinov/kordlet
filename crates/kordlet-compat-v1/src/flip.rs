@@ -306,6 +306,31 @@ pub fn v1_running_jobs(v1_db: &Path, pragmas: &kordlet_journal::db::Pragmas) -> 
         .collect())
 }
 
+/// The open authority epoch of `holder`, if the newest epoch is one.
+fn open_epoch_of(journal: &Journal, holder: &str) -> Result<Option<i64>, FlipError> {
+    use rusqlite::OptionalExtension as _;
+    let epoch = journal.readers().epoch().map_err(|e| FlipError::Io(e.to_string()))?;
+    if epoch == 0 {
+        return Ok(None);
+    }
+    let row: Option<(String, Option<i64>)> = journal
+        .readers()
+        .with(|c| {
+            c.query_row(
+                "SELECT holder, released_us FROM authority WHERE epoch = ?1",
+                [epoch],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .map_err(|e| FlipError::Io(e.to_string()))?;
+    Ok(match row {
+        Some((h, None)) if h == holder => Some(epoch),
+        _ => None,
+    })
+}
+
 /// Makes the original database and its WAL files read-only (step 8).
 pub fn make_read_only(v1_db: &Path) -> std::io::Result<()> {
     for suffix in ["", "-wal", "-shm"] {
@@ -338,7 +363,12 @@ pub fn run(journal: &Journal, opts: &FlipOpts, hooks: &mut dyn Hooks) -> Result<
         Ok(())
     };
     let abort = |state: &mut FlipState, step: Step, reason: String, hooks: &mut dyn Hooks| -> FlipError {
-        let restarted = if opts.dry_run { Ok(()) } else { hooks.start_v1() };
+        // v1 starts again on its untouched database, where the pause of step 2 is stored: resume it too.
+        let restarted = if opts.dry_run {
+            Ok(())
+        } else {
+            hooks.start_v1().and_then(|()| hooks.resume_v1())
+        };
         state.outcome = Some("aborted".into());
         state.log.push(format!("{step:?}: aborted: {reason}"));
         let _ = save(state);
@@ -478,6 +508,19 @@ pub fn run(journal: &Journal, opts: &FlipOpts, hooks: &mut dyn Hooks) -> Result<
             );
             return Err(abort(&mut state, Step::Acquire, reason, hooks));
         }
+        // A run that died after the authority commit but before its record was saved finds its own open epoch here
+        // and does not take a second one.
+        if let Some(epoch) = open_epoch_of(journal, &opts.holder)? {
+            state.epoch = Some(epoch);
+            finish(
+                &mut state,
+                Step::Acquire,
+                format!("authority epoch {epoch} (found)"),
+                hooks,
+            )?;
+        }
+    }
+    if !state.did(Step::Acquire) {
         let cursor = crate::import::events::cursor(journal).map_err(|e| FlipError::Io(e.to_string()))?;
         let digest = manifest::build(
             &db::open(&mirror, Mode::ReadOnly, opts.import.pragmas.clone())

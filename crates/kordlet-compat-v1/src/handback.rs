@@ -197,22 +197,33 @@ pub fn install(mirror_db: &Path, v1_data_dir: &Path, stamp: &str) -> Result<Inst
     let from = mirror_db.parent().unwrap_or(Path::new("."));
     kordlet_proc::private_dir(v1_data_dir)?;
     let database = v1_data_dir.join(MIRROR_DB);
+    // The new database is complete beside the old one before anything is moved, so no step leaves the directory
+    // without a database (a Python controller would create an empty one).
+    let incoming = v1_data_dir.join(format!("{MIRROR_DB}.handback-new"));
+    copy_private(mirror_db, &incoming)?;
     let kept = if database.exists() {
         let kept = v1_data_dir.join(format!("{MIRROR_DB}.before-handback-{stamp}"));
         if kept.exists() {
+            let _ = std::fs::remove_file(&incoming);
             return Err(HandbackError::Io(format!("{} already exists", kept.display())));
         }
-        for suffix in ["", "-wal", "-shm"] {
+        // The old WAL belongs to the old database: it goes with the kept copy, never next to the new one.
+        for suffix in ["-wal", "-shm"] {
             let src = PathBuf::from(format!("{}{suffix}", database.display()));
             if src.exists() {
                 std::fs::rename(&src, PathBuf::from(format!("{}{suffix}", kept.display())))?;
             }
         }
+        if std::fs::hard_link(&database, &kept).is_err() {
+            std::fs::copy(&database, &kept)?;
+        }
         Some(kept)
     } else {
         None
     };
-    copy_private(mirror_db, &database)?;
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(&database);
+    std::fs::rename(&incoming, &database)?;
     let artifacts = copy_dir(&from.join("artifacts"), &v1_data_dir.join("artifacts"))?;
     let node_credentials = copy_dir(&from.join("node-credentials"), &v1_data_dir.join("node-credentials"))?;
     Ok(Installed {

@@ -53,7 +53,7 @@ usage: cargo xtask dist [--targets all|<triple>[,<triple>...]] [--spike] [--fall
   --channel       staging or fleet: also write the unsigned release.json and attestation.json
   --version       the release version (with --channel)
   --sequence      the release sequence, which only rises (with --channel)
-  --min-launcher  the oldest launcher that may run the release (default: the version)
+  --min-launcher  the oldest launcher that may run the release (default: 0.0.0, any launcher)
   --builder       this builder's id in the attestation (default: the host name)
 ";
 
@@ -494,7 +494,8 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     let sums_path = out.join("SHA256SUMS");
     std::fs::write(&sums_path, sha256sums(&sums)).map_err(|e| format!("cannot write {}: {e}", sums_path.display()))?;
     if let (Some(channel), Some(version), Some(sequence)) = (&options.channel, &options.version, options.sequence) {
-        let min_launcher = options.min_launcher.clone().unwrap_or_else(|| version.clone());
+        // No launcher update unless one is asked for: a release label need not be a launcher version.
+        let min_launcher = options.min_launcher.clone().unwrap_or_else(|| "0.0.0".to_string());
         let manifest = release_manifest(version, sequence, &min_launcher, &built);
         let branch = run_capture(
             Command::new("git")
