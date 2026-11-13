@@ -19,7 +19,8 @@ pub enum Cmd {
     /// v1 commits `Controller.tick` and the board tick in separate transactions; here they are one decision, so
     /// both commit or neither does. Nothing reads between the two in v1, so the outcome is the same.
     Tick,
-    /// The controller started; `last_alive` is the previous run's last-alive time. Parity mode ignores it.
+    /// The controller started; `last_alive` is the previous run's last-alive time. Parity mode ignores it; with
+    /// `RestartGrace` it extends the leases that were live at the shutdown (`expiry::restart_grace`).
     ///
     /// As v1's `Controller.__init__` (`swarmhub/controller.py:171-174`): the event `controller.started`
     /// `{"version": "0.1.0"}` with no run, then `projects::initialize`, which rehydrates the owner-managed project
@@ -65,8 +66,16 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             Ok(decision)
         }
         Cmd::Started { last_alive } => {
-            let _ = last_alive;
-            Ok(started_with(ctx, crate::projects::initialize))
+            let mut decision = started_with(ctx, crate::projects::initialize);
+            // `RestartGrace`: leases live at the shutdown are extended by the downtime, capped.
+            if ctx.flags.on(kordlet_types::Flag::RestartGrace)
+                && let Some(alive) = last_alive
+            {
+                decision
+                    .leases
+                    .extend(crate::expiry::restart_grace(ctx.view, ctx.config, ctx.now, alive));
+            }
+            Ok(decision)
         }
         Cmd::Record { events } => {
             if let Some(other) = events

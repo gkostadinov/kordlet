@@ -270,6 +270,47 @@ fn expire(work: &mut Work<'_, '_>, seams: &dyn Seams, step: &Step, mut job: Map<
     lease_expired(work, &id, &run_id, &expired_worker);
 }
 
+/// How far past the downtime a restart extends a lease.
+pub const RESTART_MARGIN_US: u64 = 15_000_000;
+/// The partition grace of a workspace-confined phase (`ARCHITECTURE.md` 4.9), the second part of the extension cap.
+pub const PARTITION_GRACE_S: u64 = 1_200;
+
+/// `RestartGrace`: on `System::Started`, every lease that was live when the controller went down is extended by the
+/// downtime (`now - last_alive`) plus 15 s, so a controller restart never expires a lease whose worker kept to its own
+/// deadline. The extension is capped at the lease length plus the partition grace: a ten-hour downtime (a restored
+/// snapshot) does not keep leases alive that ten hours. A lease already past its deadline when the controller went
+/// down is left to the expiry pass.
+pub fn restart_grace(
+    view: &dyn crate::view::View,
+    config: &crate::config::Config,
+    now: kordlet_types::TsUs,
+    last_alive: kordlet_types::TsUs,
+) -> Vec<crate::engine::LeaseOp> {
+    let (Ok(now_us), Ok(alive_us)) = (u64::try_from(now.0), u64::try_from(last_alive.0)) else {
+        return Vec::new();
+    };
+    let downtime = now_us.saturating_sub(alive_us);
+    let lease_us = u64::try_from(config.lease_seconds.max(1)).unwrap_or(90) * 1_000_000;
+    let extension = (downtime + RESTART_MARGIN_US).min(lease_us + PARTITION_GRACE_S * 1_000_000);
+    let mut out = Vec::new();
+    for step in view.running_steps() {
+        let Some(id) = crate::entities::run::V1Entity::doc_id(&step) else {
+            continue;
+        };
+        let Some(lease) = view.lease(&id) else { continue };
+        if lease.lease_until_us <= alive_us {
+            continue;
+        }
+        out.push(crate::engine::LeaseOp::Renew {
+            step: id,
+            attempt: lease.attempt,
+            lease_until_us: lease.lease_until_us.saturating_add(extension),
+            last_beat_us: lease.last_beat_us,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use kordlet_types::{LeaseState, TsUs};
@@ -542,5 +583,55 @@ mod tests {
         pass(&mut w, &fake);
         assert!(fake.called("recover_failure:job-f"));
         let _ = TsUs(0);
+    }
+
+    #[test]
+    fn a_restart_extends_live_leases_by_its_downtime_and_never_past_the_cap() {
+        use kordlet_types::{LeaseState, TsUs};
+
+        use crate::entities::run::V1Entity;
+
+        let mut view = crate::view::MemView::new();
+        let t0: u64 = 1_800_000_000_000_000;
+        for (id, until) in [("live", t0 + 20_000_000), ("dead", t0 - 1)] {
+            let step = crate::entities::step::Step::from_v1(&serde_json::json!({"id": id, "run_id": "run-1",
+                "project": "demo", "stage": "implement", "status": "running", "worker_id": "w1", "attempt": 1}))
+            .unwrap();
+            view.put(&step);
+            assert!(step.doc_id().is_some());
+            view.leases.insert(
+                id.into(),
+                LeaseState {
+                    step: id.into(),
+                    attempt: 1,
+                    token_hash: vec![1],
+                    lease_until_us: until,
+                    last_beat_us: t0 - 5_000_000,
+                },
+            );
+        }
+        let config = crate::config::Config::default();
+        let alive = TsUs(i64::try_from(t0).unwrap());
+        // Three minutes down: the live lease moves by 180 s + 15 s; the one already dead stays dead.
+        let ops = restart_grace(&view, &config, TsUs(alive.0 + 180_000_000), alive);
+        assert_eq!(
+            ops,
+            [crate::engine::LeaseOp::Renew {
+                step: "live".into(),
+                attempt: 1,
+                lease_until_us: t0 + 20_000_000 + 195_000_000,
+                last_beat_us: t0 - 5_000_000,
+            }]
+        );
+        // Ten hours down: capped at the lease length plus the partition grace.
+        let ops = restart_grace(&view, &config, TsUs(alive.0 + 36_000_000_000), alive);
+        let crate::engine::LeaseOp::Renew { lease_until_us, .. } = &ops[0] else {
+            panic!("{ops:?}")
+        };
+        assert_eq!(*lease_until_us, t0 + 20_000_000 + (90 + PARTITION_GRACE_S) * 1_000_000);
+        assert!(
+            *lease_until_us < t0 + 36_000_000_000,
+            "the lease is still expired after a ten-hour downtime"
+        );
     }
 }
