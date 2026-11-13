@@ -852,7 +852,6 @@ mod tests {
             Command::Account(command::account::Cmd),
             Command::Kit(command::kit::Cmd),
             Command::Hub(command::hub::Cmd),
-            Command::Session(command::session::Cmd),
             Command::Campaign(crate::campaign::Cmd),
         ];
         let mut world = World::new(MemView::new());

@@ -1,0 +1,7 @@
+# Rust tests added by work package P4-12, per crate. See docs/v2/README.md.
+package = "P4-12"
+
+[added]
+kordlet-types = 1
+kordlet-domain = 7
+kordlet-compat-v1 = 1

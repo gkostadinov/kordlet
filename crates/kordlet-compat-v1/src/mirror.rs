@@ -548,7 +548,11 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), MirrorError> {
 /// The mappings of the parity-difference flags that are built. A handback refuses while a flag without one is on
 /// ([`crate::handback`]); the others in `mirror_map` join here as their packages build them.
 pub fn maps() -> Vec<Box<dyn MirrorMap>> {
-    vec![crate::mirror_map::waits::map(), crate::mirror_map::landing::map()]
+    vec![
+        crate::mirror_map::waits::map(),
+        crate::mirror_map::landing::map(),
+        crate::mirror_map::gates::map(),
+    ]
 }
 
 /// Applies every built mapping to the rows a mirror writes (and checks against), table by table.
