@@ -1,0 +1,42 @@
+# Visual QA with evidence (ARCHITECTURE.md 8.4): screenshots from the project's own trusted capture command, a
+# read-only vision review, and the owner's acceptance. Done needs the screenshot receipts for the head under test,
+# resolved findings and the acceptance receipt.
+id = "qa-visual"
+version = 1
+lanes = ["inbox", "build", "capture", "review", "accept", "done"]
+done_requires = ["screenshots", "findings_resolved", "acceptance"]
+
+[[phase]]
+id = "build"
+kind = "gate.command"
+role = "trusted_commands"
+lane = "build"
+verifier = "exit_codes"
+produces = ["build_receipt"]
+
+[[phase]]
+id = "capture"
+kind = "gate.command"
+role = "trusted_commands"
+lane = "capture"
+verifier = "screenshot_receipts"
+requires = ["build_receipt"]
+produces = ["screenshots"]
+
+[[phase]]
+id = "review"
+kind = "gate.review"
+role = "vision_reviewer"
+lane = "review"
+verifier = "review_schema"
+requires = ["screenshots"]
+produces = ["findings_resolved"]
+
+[[phase]]
+id = "accept"
+kind = "human"
+role = "owner"
+lane = "accept"
+verifier = "acceptance_record"
+requires = ["findings_resolved"]
+produces = ["acceptance"]

@@ -85,6 +85,7 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("experiment", include_str!("../../../../templates/experiment.toml")),
     ("ops-change", include_str!("../../../../templates/ops-change.toml")),
     ("research", include_str!("../../../../templates/research.toml")),
+    ("qa-visual", include_str!("../../../../templates/qa-visual.toml")),
 ];
 
 /// Parses and lints a template.
