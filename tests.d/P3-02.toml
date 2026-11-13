@@ -3,5 +3,7 @@ package = "P3-02"
 
 [added]
 kordlet-types = 3
-kordlet-worker = 4
-kordlet-cli = 15
+kordlet-worker = 5
+kordlet-cli = 16
+kordlet-controller = 4
+kordlet-api = 1

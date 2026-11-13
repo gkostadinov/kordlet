@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// A configuration that cannot be used. The message names the key, never its value.
@@ -81,6 +81,24 @@ pub struct WorkerConfig {
     /// `"sandboxed"` (Kordlet's OS profile; the default).
     #[serde(default)]
     pub sandbox_default: Option<String>,
+    /// Self-update from the controller's release channel (`kordlet_worker::update`); off when absent.
+    #[serde(default)]
+    pub release: Option<ReleaseSettings>,
+}
+
+/// Where and how the worker updates itself.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ReleaseSettings {
+    /// The release key pinned at enrollment (64 hex characters).
+    pub public_key: String,
+    /// `fleet` (the default) or `staging`.
+    #[serde(default)]
+    pub channel: Option<String>,
+    /// The launcher's install directory (absolute).
+    pub install: PathBuf,
+    /// Minutes between checks while idle (30 by default).
+    #[serde(default)]
+    pub check_minutes: Option<u64>,
 }
 
 fn default_retention() -> Value {
@@ -150,6 +168,17 @@ impl WorkerConfig {
             && mode != "sandboxed"
         {
             return err("sandbox_default must be \"bypass\" or \"sandboxed\"");
+        }
+        if let Some(release) = &self.release {
+            if kordlet_secrets::sign::PublicKey::from_hex(&release.public_key).is_none() {
+                return err("release.public_key must be 64 hex characters");
+            }
+            if !matches!(release.channel.as_deref(), None | Some("fleet") | Some("staging")) {
+                return err("release.channel must be \"fleet\" or \"staging\"");
+            }
+            if !release.install.is_absolute() {
+                return err("release.install must be absolute");
+            }
         }
         if let Some(dir) = &self.worktree_dir {
             match dir.as_str() {
@@ -411,6 +440,21 @@ mod tests {
         m.insert("controller".into(), Value::from("http://ctl.example.com"));
         m.insert("allow_insecure_http".into(), Value::Bool(true));
         assert!(parse(m).is_ok());
+    }
+
+    #[test]
+    fn release_settings_need_a_key_a_known_channel_and_an_absolute_install() {
+        let with = |release: Value| {
+            let mut m = base();
+            m.insert("release".into(), release);
+            parse(m)
+        };
+        let key = kordlet_secrets::sign::Signer::from_seed(&[1; 32]).public_key().to_hex();
+        assert!(with(serde_json::json!({"public_key": key, "install": "/opt/kordlet"})).is_ok());
+        assert!(with(serde_json::json!({"public_key": "short", "install": "/opt/kordlet"})).is_err());
+        assert!(with(serde_json::json!({"public_key": key, "install": "relative"})).is_err());
+        assert!(with(serde_json::json!({"public_key": key, "install": "/opt/kordlet", "channel": "nightly"})).is_err());
+        assert_eq!(parse(base()).unwrap().release, None);
     }
 
     #[cfg(unix)]

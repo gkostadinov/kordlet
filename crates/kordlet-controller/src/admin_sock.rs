@@ -12,6 +12,8 @@
 //! | `{"op": "status"}` | `{"ok": true, "paused", "last_seq", "read_only", "clock_failed", "degraded": [...]}` |
 //! | `{"op": "pause"}`, `{"op": "resume"}` | `{"ok": true, "reply": <v1 body>}` (v1's `POST /api/v1/control`) |
 //! | `{"op": "redact-event", "seq", "reason", "by"?}` | `{"ok": true, "seq": <the system.event_redacted seq>}` |
+//! | `{"op": "publish-release", "channel": "staging", "signed", "artifacts"}` | `{"ok": true, "manifest_sha256"}` |
+//! | `{"op": "sign-release", "request"}` | `{"ok": true, "signed"}` (`crate::release::sign_fleet`) |
 //!
 //! A failure answers `{"ok": false, "error": "<cause>"}`.
 
@@ -93,6 +95,19 @@ pub fn handle_request(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value)
                 Ok(Ok(seq)) => json!({"ok": true, "seq": seq}),
                 Ok(Err(e)) => error(e),
                 Err(_) => error("the writer did not answer in time"),
+            }
+        }
+        "publish-release" | "sign-release" => {
+            let journal = handle.journal().clone();
+            let now = journal.clock().now();
+            let req = req.clone();
+            match rt.block_on(tokio::time::timeout(
+                COMMAND_TIMEOUT,
+                tokio::task::spawn_blocking(move || crate::release::admin_op(&journal, &req, now)),
+            )) {
+                Ok(Ok(reply)) => reply,
+                Ok(Err(e)) => error(e),
+                Err(_) => error("the release service did not answer in time"),
             }
         }
         "" => error("the request has no op"),

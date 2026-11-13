@@ -109,6 +109,94 @@ pub trait ReleaseSource {
     fn artifact(&self, triple: &str) -> Result<Vec<u8>, String>;
 }
 
+/// The controller's `/api/v2/release/` over HTTP through `kordlet-net`, with the worker's token. Blocks on the
+/// runtime handle, so it is called from a plain thread.
+pub struct HttpSource {
+    grant: kordlet_net::LiveGrant,
+    client: kordlet_net::Client,
+    base: String,
+    token: String,
+    channel: String,
+    runtime: tokio::runtime::Handle,
+}
+
+/// The largest binary downloaded.
+pub const MAX_ARTIFACT_BYTES: usize = 512 * 1024 * 1024;
+
+impl HttpSource {
+    /// A source at `base` (the worker's validated controller URL) on `channel`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        grant: kordlet_net::LiveGrant,
+        base: &str,
+        token: String,
+        channel: &str,
+        allow_http_host: Option<(String, Option<u16>)>,
+        ca_pem: Option<Vec<u8>>,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<Self, kordlet_net::NetError> {
+        let mut policy = kordlet_net::NetPolicy::new()
+            .with_timeout(std::time::Duration::from_secs(600))
+            .with_max_body(MAX_ARTIFACT_BYTES)
+            .with_user_agent("kordlet-worker-update");
+        if let Some((host, port)) = allow_http_host {
+            policy = policy.allow_http(&host, port);
+        }
+        if let Some(pem) = ca_pem {
+            policy = policy.with_ca_pem(pem);
+        }
+        Ok(HttpSource {
+            grant,
+            client: kordlet_net::Client::try_new(policy)?,
+            base: base.trim_end_matches('/').to_string(),
+            token,
+            channel: channel.to_string(),
+            runtime,
+        })
+    }
+
+    /// GETs a release path; `None` on 404.
+    fn get(&self, path: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
+        let url = format!("{}{path}", self.base);
+        let req = kordlet_net::Request::get(&url)
+            .and_then(|r| r.bearer(&self.token))
+            .map_err(|e| e.to_string())?
+            .max_body(max);
+        let resp = self
+            .runtime
+            .block_on(self.client.send(&self.grant, req))
+            .map_err(|e| e.to_string())?;
+        match resp.status.as_u16() {
+            200 => Ok(Some(resp.body.to_vec())),
+            404 => Ok(None),
+            status => Err(format!("the controller answered {status}")),
+        }
+    }
+}
+
+impl ReleaseSource for HttpSource {
+    fn manifest(&self) -> Result<Option<SignedManifest>, String> {
+        let path = format!("/api/v2/release/manifest?channel={}", self.channel);
+        match self.get(&path, MAX_MANIFEST_BYTES as usize)? {
+            Some(body) => serde_json::from_slice(&body).map(Some).map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+
+    fn rollbacks(&self) -> Result<Vec<SignedRollback>, String> {
+        match self.get("/api/v2/release/rollbacks", MAX_MANIFEST_BYTES as usize)? {
+            Some(body) => serde_json::from_slice(&body).map_err(|e| e.to_string()),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn artifact(&self, triple: &str) -> Result<Vec<u8>, String> {
+        let path = format!("/api/v2/release/artifact/{triple}?channel={}", self.channel);
+        self.get(&path, MAX_ARTIFACT_BYTES)?
+            .ok_or_else(|| format!("the controller has no binary for {triple}"))
+    }
+}
+
 /// Why an update did not happen.
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateError {

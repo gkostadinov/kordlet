@@ -10,7 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use kordlet_net::LiveGrant;
@@ -101,6 +102,117 @@ fn worktree_dir(cfg: &WorkerConfig, state: &Path) -> PathBuf {
     }
 }
 
+/// Counts the jobs a runner is executing, so the updater acts only while the worker is idle.
+struct Counting<R> {
+    inner: R,
+    busy: Arc<AtomicUsize>,
+}
+
+impl<R: run_loop::JobRunner> run_loop::JobRunner for Counting<R> {
+    fn execute(&mut self, job: run_loop::Job, ctx: run_loop::JobCtx) -> run_loop::JobResult {
+        self.busy.fetch_add(1, Ordering::SeqCst);
+        let result = self.inner.execute(job, ctx);
+        self.busy.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+}
+
+/// What the self-update thread needs.
+struct Updater {
+    release: kordlet_worker::config::ReleaseSettings,
+    config: PathBuf,
+    base: String,
+    token: String,
+    allow_insecure_http: bool,
+    ca_pem: Option<Vec<u8>>,
+    grant: LiveGrant,
+    runtime: tokio::runtime::Handle,
+    busy: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+}
+
+/// How long a new self-check may take.
+const SELF_CHECK_DEADLINE: Duration = Duration::from_secs(120);
+/// The first check waits this long, so a version on trial commits before it looks for the next one.
+const FIRST_CHECK_AFTER: Duration = Duration::from_secs(300);
+
+/// Checks for a release every `check_minutes` while idle; once one is staged as `pending`, stops the worker so the
+/// launcher starts it. A failure is logged and retried at the next turn.
+fn start_updater(u: Updater) {
+    let Some(key) = kordlet_secrets::sign::PublicKey::from_hex(&u.release.public_key) else {
+        return;
+    };
+    let channel = u.release.channel.clone().unwrap_or_else(|| "fleet".to_string());
+    let allow_http = if u.allow_insecure_http {
+        kordlet_worker::v1_client::url_host_port(&u.base)
+    } else {
+        None
+    };
+    let source = match kordlet_worker::update::HttpSource::new(
+        u.grant.clone(),
+        &u.base,
+        u.token.clone(),
+        &channel,
+        allow_http,
+        u.ca_pem.clone(),
+        u.runtime.clone(),
+    ) {
+        Ok(source) => source,
+        Err(e) => {
+            tracing::warn!(target: "kordlet::update", error = %e, "the release client could not be built");
+            return;
+        }
+    };
+    let every = Duration::from_secs(u.release.check_minutes.unwrap_or(30).max(1) * 60);
+    let _ = std::thread::Builder::new()
+        .name("kordlet-update".into())
+        .spawn(move || {
+            let mut wait = FIRST_CHECK_AFTER;
+            loop {
+                let mut waited = Duration::ZERO;
+                while waited < wait {
+                    if u.stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(5));
+                    waited += Duration::from_secs(5);
+                }
+                wait = every;
+                if u.busy.load(Ordering::SeqCst) > 0 {
+                    continue;
+                }
+                let config = u.config.clone();
+                let self_check = move |binary: &Path| -> Result<(), String> {
+                    let argv = [
+                        binary.as_os_str().to_os_string(),
+                        "self-check".into(),
+                        "--role".into(),
+                        "worker".into(),
+                        "--config".into(),
+                        config.as_os_str().to_os_string(),
+                    ];
+                    let cwd = binary.parent().unwrap_or(Path::new("."));
+                    let cmd = kordlet_proc::BoundedCommand::new(argv, cwd, SELF_CHECK_DEADLINE);
+                    let mut sink = kordlet_proc::run::NullSink;
+                    match kordlet_proc::run(&cmd, &mut sink, &kordlet_proc::CancelToken::new()) {
+                        Ok(r) if r.success() => Ok(()),
+                        Ok(r) => Err(format!("exit {:?}", r.exit_code)),
+                        Err(e) => Err(e.to_string()),
+                    }
+                };
+                match kordlet_worker::update::check(&u.release.install, &key, &source, &self_check) {
+                    Ok(kordlet_worker::update::Checked::Staged { version }) => {
+                        eprintln!("kordlet worker: release {version} is installed; stopping so the launcher starts it");
+                        u.stop.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    Ok(kordlet_worker::update::Checked::UpToDate) => {}
+                    Err(e) => tracing::warn!(target: "kordlet::update", error = %e, "the release check failed"),
+                }
+            }
+        });
+}
+
 fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     let cfg = WorkerConfig::load(path).map_err(|e| e.0)?;
     cfg.validate().map_err(|e| e.0)?;
@@ -132,12 +244,13 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         .build()
         .map_err(|e| format!("cannot start the async runtime: {e}"))?;
     let secrets = vec![token.clone()];
+    let update_token = token.clone();
     let transport = HttpTransport::new(
         grant.clone(),
         &base,
         token,
         cfg.allow_insecure_http,
-        ca_pem,
+        ca_pem.clone(),
         Vec::new(),
         runtime.handle().clone(),
     )
@@ -202,6 +315,21 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     // The hub is tried before the first registration, so the worker advertises what it can really do.
     live.hub_heartbeat("active", false);
     let register_body = live.advertise();
+    let busy = Arc::new(AtomicUsize::new(0));
+    if let Some(release) = cfg.release.clone() {
+        start_updater(Updater {
+            release,
+            config: path.to_path_buf(),
+            base: base.clone(),
+            token: update_token,
+            allow_insecure_http: cfg.allow_insecure_http,
+            ca_pem,
+            grant: grant.clone(),
+            runtime: runtime.handle().clone(),
+            busy: busy.clone(),
+            stop: stop.clone(),
+        });
+    }
     let gc_host = host.clone();
     let last_gc: Arc<std::sync::Mutex<Option<std::time::Instant>>> = Arc::new(std::sync::Mutex::new(None));
     let deps = Deps {
@@ -209,9 +337,15 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         clock: Arc::new(kordlet_proc::clock::SystemClock),
         waiter: Arc::new(RealWaiter),
         runtime: runtime.handle().clone(),
-        runner: Box::new(host.clone()),
+        runner: Box::new(Counting {
+            inner: host.clone(),
+            busy: busy.clone(),
+        }),
         interactive_runner: cfg.interactive_lane().then(|| {
-            let lane: Box<dyn run_loop::JobRunner + Send> = Box::new(host.clone());
+            let lane: Box<dyn run_loop::JobRunner + Send> = Box::new(Counting {
+                inner: host.clone(),
+                busy: busy.clone(),
+            });
             lane
         }),
         stop: stop.clone(),

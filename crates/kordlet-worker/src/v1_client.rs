@@ -150,7 +150,7 @@ impl HttpTransport {
     }
 }
 
-fn url_host_port(base: &str) -> Option<(String, Option<u16>)> {
+pub fn url_host_port(base: &str) -> Option<(String, Option<u16>)> {
     let rest = base.strip_prefix("http://").or_else(|| base.strip_prefix("https://"))?;
     let authority = rest.split('/').next()?;
     if let Some(v6) = authority.strip_prefix('[') {
