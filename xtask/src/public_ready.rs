@@ -1378,7 +1378,7 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
-const USAGE: &str = "usage: public-ready [--history <rev-range>] [--stdin] [--denylist <path>] [--suggest-allow]";
+const USAGE: &str = "usage: public-ready [--history <rev-range> [--report <private path>]] [--stdin] [--denylist <path>] [--suggest-allow]";
 
 #[derive(Default)]
 struct Options {
@@ -1386,6 +1386,7 @@ struct Options {
     stdin: bool,
     denylist: Option<String>,
     suggest: bool,
+    report: Option<String>,
 }
 
 fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
@@ -1403,6 +1404,7 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
             "--stdin" => options.stdin = true,
             "--denylist" => options.denylist = Some(iter.next().ok_or("--denylist needs a path")?.clone()),
             "--suggest-allow" => options.suggest = true,
+            "--report" => options.report = Some(iter.next().ok_or("--report needs a path")?.clone()),
             "--help" | "-h" => {
                 println!("{USAGE}\n\nrules: {}", Rule::ALL.map(Rule::name).join(", "));
                 return Ok(None);
@@ -1412,6 +1414,9 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
     }
     if options.stdin && options.history.is_some() {
         return Err(format!("--stdin and --history exclude each other\n{USAGE}"));
+    }
+    if options.report.is_some() && options.history.is_none() {
+        return Err(format!("--report goes with --history\n{USAGE}"));
     }
     Ok(Some(options))
 }
@@ -1438,6 +1443,12 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
         (findings, "standard input".to_string())
     } else if let Some(range) = &options.history {
         let (findings, commits) = scan_history(&root, range, &scanner, &mut suggestions)?;
+        if let Some(path) = &options.report {
+            let path = private_path(&root, path)?;
+            let text = history_report(range, commits, &findings, denylist.is_some());
+            write_private(&path, &text)?;
+            eprintln!("public-ready: history report written ({} findings)", findings.len());
+        }
         (findings, format!("{commits} commits"))
     } else {
         let (findings, files) = scan_tree(&root, &scanner, &mut suggestions)?;
@@ -1463,6 +1474,128 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
         );
         Ok(ExitCode::FAILURE)
     }
+}
+
+/// A report path must be private: absolute, and outside the repository (a report in the tree could be committed).
+pub fn private_path(root: &Path, path: &str) -> Result<PathBuf, String> {
+    let p = PathBuf::from(path);
+    if !p.is_absolute() {
+        return Err("--report needs an absolute path outside the repository".to_string());
+    }
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let parent = p.parent().ok_or("--report needs a file path")?;
+    let canon_parent = parent
+        .canonicalize()
+        .map_err(|_| "the report's directory does not exist".to_string())?;
+    if canon_parent.starts_with(&canon_root) || p.starts_with(root) {
+        return Err("--report must be outside the repository".to_string());
+    }
+    Ok(p)
+}
+
+fn write_private(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("cannot write the report: {e}"))?;
+    file.write_all(text.as_bytes())
+        .map_err(|e| format!("cannot write the report: {e}"))
+}
+
+/// The history report: per rule, the commits, files and lines that publishing the kept history would publish, and
+/// the commit messages; never the text that matched. It ends with the owner's one open question.
+pub fn history_report(range: &str, commits: usize, findings: &[Finding], denylist_checked: bool) -> String {
+    use std::collections::BTreeSet;
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "# History scan report\n");
+    let _ = writeln!(
+        out,
+        "Range `{range}`: {commits} commits scanned, {} findings. A finding is a place (commit, file, line and rule); \
+         the text that matched is never shown.\n",
+        findings.len()
+    );
+    let _ = writeln!(
+        out,
+        "History is kept as it is, by the owner's decision of 2026-10-30: this report states exactly what publishing \
+         the kept history would publish. Nothing here rewrites history or exports a fresh tree.\n"
+    );
+    if !denylist_checked {
+        let _ = writeln!(
+            out,
+            "**The private denylist was not configured for this run: private names were not checked.**\n"
+        );
+    }
+    let _ = writeln!(out, "## Summary by rule\n");
+    let _ = writeln!(out, "| Rule | Findings | Commits | Files | In commit messages |");
+    let _ = writeln!(out, "|---|---:|---:|---:|---:|");
+    for rule in Rule::ALL {
+        let of: Vec<&Finding> = findings.iter().filter(|f| f.rule == rule).collect();
+        if of.is_empty() {
+            continue;
+        }
+        let commits: BTreeSet<&str> = of.iter().filter_map(|f| f.commit.as_deref()).collect();
+        let files: BTreeSet<&str> = of
+            .iter()
+            .filter(|f| f.path != "@message")
+            .map(|f| f.path.as_str())
+            .collect();
+        let messages = of.iter().filter(|f| f.path == "@message").count();
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {} | {} | {} |",
+            rule.name(),
+            of.len(),
+            commits.len(),
+            files.len(),
+            messages
+        );
+    }
+    let _ = writeln!(out, "\n## Findings\n");
+    for rule in Rule::ALL {
+        let of: Vec<&Finding> = findings.iter().filter(|f| f.rule == rule).collect();
+        if of.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "### `{}`\n", rule.name());
+        for f in of {
+            let commit = f.commit.as_deref().unwrap_or("-");
+            let short = &commit[..commit.len().min(12)];
+            let _ = writeln!(out, "- `{short}` `{}:{}`", f.path, f.line);
+        }
+        let _ = writeln!(out);
+    }
+    let named: Vec<&Finding> = findings.iter().filter(|f| f.rule == Rule::Denylist).collect();
+    let commits: BTreeSet<&str> = named.iter().filter_map(|f| f.commit.as_deref()).collect();
+    let files: BTreeSet<&str> = named
+        .iter()
+        .filter(|f| f.path != "@message")
+        .map(|f| f.path.as_str())
+        .collect();
+    let messages = named.iter().filter(|f| f.path == "@message").count();
+    let _ = writeln!(out, "## The open question for the owner\n");
+    let _ = writeln!(
+        out,
+        "{} lines, in {} commits, {} files and {} commit messages, name the private product (rule `denylist`). \
+         Publishing the kept history publishes them. Two options:\n",
+        named.len(),
+        commits.len(),
+        files.len(),
+        messages
+    );
+    let _ = writeln!(out, "1. **Accept them**: the history is published as it is.");
+    let _ = writeln!(
+        out,
+        "2. **A targeted rewrite** of those commits only, which the owner authorises separately; nothing here does it."
+    );
+    out
 }
 
 /// The root of the repository the working directory is in.
@@ -2283,5 +2416,72 @@ mod tests {
         let planted = join(&["10", ".9.8.", "7"]);
         let suggested = suggestion(Rule::Ipv4, &planted);
         assert!(!suggested.contains(&planted) && suggested.contains(&line_hash(&planted)));
+    }
+
+    #[test]
+    fn the_history_report_counts_places_never_text_and_ends_with_the_owners_question() {
+        let finding = |commit: &str, path: &str, line: u32, rule: Rule| Finding {
+            commit: Some(commit.to_string()),
+            path: path.to_string(),
+            line,
+            rule,
+        };
+        let findings = vec![
+            finding("aaaaaaaaaaaaaaaaaaaa", "docs/a.md", 3, Rule::Denylist),
+            finding("aaaaaaaaaaaaaaaaaaaa", "@message", 1, Rule::Denylist),
+            finding("bbbbbbbbbbbbbbbbbbbb", "src/b.rs", 9, Rule::Denylist),
+            finding("bbbbbbbbbbbbbbbbbbbb", "src/b.rs", 10, Rule::Ipv4),
+        ];
+        let report = history_report("origin/main..HEAD", 7, &findings, true);
+        assert!(report.contains("7 commits scanned, 4 findings"));
+        assert!(report.contains("| `denylist` | 3 | 2 | 2 | 1 |"), "{report}");
+        assert!(report.contains("| `ipv4` | 1 | 1 | 1 | 0 |"));
+        assert!(
+            report.contains("- `aaaaaaaaaaaa` `docs/a.md:3`"),
+            "short commits and places"
+        );
+        assert!(
+            report.contains("3 lines, in 2 commits, 2 files and 1 commit messages, name the private product"),
+            "{report}"
+        );
+        assert!(report.contains("**Accept them**") && report.contains("**A targeted rewrite**"));
+        assert!(
+            report.trim_end().ends_with("nothing here does it."),
+            "the question ends the report"
+        );
+        let unchecked = history_report("all", 0, &[], false);
+        assert!(unchecked.contains("private names were not checked"));
+    }
+
+    #[test]
+    fn the_report_goes_only_to_a_private_path_and_only_with_history() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(
+            parse_args(&args(&["--report", "/tmp/r.md"])).is_err(),
+            "only with --history"
+        );
+        let parsed = parse_args(&args(&["--history", "all", "--report", "/tmp/r.md"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.report.as_deref(), Some("/tmp/r.md"));
+        let base = std::env::temp_dir().join(format!("public-ready-report-{}", std::process::id()));
+        let (repo, outside) = (base.join("repo"), base.join("outside"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(private_path(&repo, "relative.md").is_err());
+        let inside = repo.join("report.md");
+        assert!(
+            private_path(&repo, &inside.to_string_lossy()).is_err(),
+            "never inside the repository"
+        );
+        let fine = outside.join("report.md");
+        assert_eq!(private_path(&repo, &fine.to_string_lossy()).unwrap(), fine);
+        write_private(&fine, "x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&fine).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
