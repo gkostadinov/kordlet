@@ -98,7 +98,8 @@ pub fn compile(
         core_facts.extend(
             facts
                 .into_iter()
-                .filter(|f| &f.subject == subject && f.trust != Trust::UntrustedSource),
+                .filter(|f| &f.subject == subject && f.trust != Trust::UntrustedSource)
+                .filter(|f| crate::retrieve::may_read(principal, f)),
         );
     }
     core_facts.sort_by(|a, b| (a.scope.key(), &a.subject, &a.id).cmp(&(b.scope.key(), &b.subject, &b.id)));

@@ -64,8 +64,9 @@ pub fn hub() -> Arc<DeltaHub> {
     HUB.get_or_init(|| Arc::new(DeltaHub::default())).clone()
 }
 
-/// Reads a deltas body `{"deltas": [{step_id, item_id, text}]}` from a worker and fans it out; answers how many.
-pub fn accept(worker: &str, body: &Value) -> usize {
+/// Reads a deltas body `{"deltas": [{step_id, item_id, text}]}` from a worker and fans out the deltas of steps it
+/// runs now (`runs(step_id)`); answers how many. A delta for another worker's step, or a step not running, is dropped.
+pub fn accept(worker: &str, body: &Value, runs: &dyn Fn(&str) -> bool) -> usize {
     let hub = hub();
     let mut n = 0;
     for d in body
@@ -77,7 +78,7 @@ pub fn accept(worker: &str, body: &Value) -> usize {
     {
         let s = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let text = s("text");
-        if text.is_empty() || text.len() > 64 * 1024 {
+        if text.is_empty() || text.len() > 64 * 1024 || !runs(&s("step_id")) {
             continue;
         }
         hub.publish(Delta {
@@ -163,11 +164,14 @@ mod tests {
 
     #[test]
     fn a_deltas_body_is_bounded_and_empty_text_is_dropped() {
+        let mine = |s: &str| s == "s";
         let n = accept(
             "w1",
-            &json!({"deltas": [{"step_id": "s", "item_id": "i", "text": "hi"}, {"text": ""}]}),
+            &json!({"deltas": [{"step_id": "s", "item_id": "i", "text": "hi"}, {"text": ""},
+                {"step_id": "other", "item_id": "i", "text": "not mine"}]}),
+            &mine,
         );
-        assert_eq!(n, 1);
-        assert_eq!(accept("w1", &json!({})), 0);
+        assert_eq!(n, 1, "only the worker's own running step");
+        assert_eq!(accept("w1", &json!({}), &mine), 0);
     }
 }

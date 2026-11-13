@@ -78,13 +78,42 @@ impl BareMirror {
         Ok(())
     }
 
-    /// Removes a worktree and forgets it.
+    /// Removes a worktree and forgets it. A directory git would not remove is deleted only when it is one of this
+    /// mirror's worktrees (its `.git` file points into the mirror); anything else is left and reported.
     pub fn remove_worktree(&self, dir: &Path) -> Result<(), FailureCode> {
-        let _ = self
+        let removed = self
             .git
-            .try_git(&self.path, &["worktree", "remove", "--force", &path_arg(dir)])?;
-        let _ = std::fs::remove_dir_all(dir);
+            .try_git(&self.path, &["worktree", "remove", "--force", &path_arg(dir)])?
+            .ok();
+        if !removed && dir.exists() {
+            if !self.owns(dir) {
+                return Err(checkout_failed(
+                    "The directory is not a worktree of this mirror; it was left in place",
+                ));
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
         self.git.git(&self.path, &["worktree", "prune"])?;
         Ok(())
+    }
+
+    /// Whether `dir` is a worktree of this mirror: its `.git` is a file whose `gitdir:` lies under the mirror.
+    fn owns(&self, dir: &Path) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(dir.join(".git")) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let Ok(text) = std::fs::read_to_string(dir.join(".git")) else {
+            return false;
+        };
+        let Some(gitdir) = text.trim().strip_prefix("gitdir:").map(str::trim) else {
+            return false;
+        };
+        let (Ok(gd), Ok(mirror)) = (Path::new(gitdir).canonicalize(), self.path.canonicalize()) else {
+            return false;
+        };
+        gd.starts_with(mirror)
     }
 }

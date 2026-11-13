@@ -91,15 +91,17 @@ impl Broker {
         Broker::default()
     }
 
-    /// Takes a lease; a second lease for the same session replaces the first (and drops its key).
-    pub fn lease(&mut self, lease: KeyLease) {
-        self.sessions.insert(
-            lease.session_id.clone(),
-            Session {
-                lease,
-                usage: SessionUsage::default(),
-            },
-        );
+    /// Takes a lease; a second lease for the same session replaces the first key (dropping it) but keeps what the
+    /// session already used, and its cap never rises above the first lease's: a re-lease is not a fresh budget.
+    pub fn lease(&mut self, mut lease: KeyLease) {
+        let usage = match self.sessions.remove(&lease.session_id) {
+            Some(prev) => {
+                lease.spend_cap_usd = lease.spend_cap_usd.min(prev.lease.spend_cap_usd);
+                prev.usage
+            }
+            None => SessionUsage::default(),
+        };
+        self.sessions.insert(lease.session_id.clone(), Session { lease, usage });
     }
 
     /// The key for one request of `session` to `model`, if the lease allows it: the model is on the allowlist and the
@@ -209,6 +211,15 @@ mod tests {
             &[("anthropic-ratelimit-requests-remaining".into(), "49".into())],
         );
         b.record("sess-1", 50, 10, 0.3, &[]);
+        assert!(matches!(
+            b.authorize("sess-1", "model-a", 0.2),
+            Err(BrokerRefusal::SpendCap { .. })
+        ));
+        // A re-lease keeps the spend and cannot raise the cap.
+        b.lease(KeyLease {
+            spend_cap_usd: 50.0,
+            ..lease()
+        });
         assert!(matches!(
             b.authorize("sess-1", "model-a", 0.2),
             Err(BrokerRefusal::SpendCap { .. })

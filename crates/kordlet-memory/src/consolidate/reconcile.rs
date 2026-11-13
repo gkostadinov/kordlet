@@ -37,12 +37,16 @@ pub fn reconcile(checked: Checked, current: &[Fact]) -> MemoryDelta {
     if let Some(f) = same.iter().find(|f| f.statement == checked.candidate.statement) {
         return MemoryDelta::NoOp { fact: f.id.clone() };
     }
-    match same.first() {
-        None => MemoryDelta::Add { checked },
-        Some(f) if f.trust == Trust::OwnerStated => MemoryDelta::Dispute {
+    // An owner-stated fact anywhere among the current ones wins: the candidate disputes it, never supersedes a sibling.
+    if let Some(f) = same.iter().find(|f| f.trust == Trust::OwnerStated) {
+        return MemoryDelta::Dispute {
             with: f.id.clone(),
             checked,
-        },
+        };
+    }
+    // Otherwise the newest current fact is the one updated.
+    match same.iter().max_by(|a, b| (a.system.0, &a.id).cmp(&(b.system.0, &b.id))) {
+        None => MemoryDelta::Add { checked },
         Some(f) => MemoryDelta::Update {
             supersedes: f.id.clone(),
             checked,
@@ -112,6 +116,12 @@ mod tests {
         assert!(
             matches!(reconcile(checked("big commits"), &owner), MemoryDelta::Dispute { with, .. } if with == "F-1")
         );
+        // An owner-stated sibling behind an inferred one still wins.
+        let both = [
+            fact("F-3", "tiny commits", Trust::ModelInferred),
+            fact("F-1", "small commits", Trust::OwnerStated),
+        ];
+        assert!(matches!(reconcile(checked("big commits"), &both), MemoryDelta::Dispute { with, .. } if with == "F-1"));
         let inferred = [fact("F-2", "big commits", Trust::ModelInferred)];
         assert!(
             matches!(reconcile(checked("medium commits"), &inferred), MemoryDelta::Update { supersedes, .. } if supersedes == "F-2")

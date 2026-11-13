@@ -1,7 +1,8 @@
 //! The API tool loop's tools: `read`, `search`, `edit`, `run` (P5-03), executed in the session's workspace.
 //!
-//! Every path is confined to the workspace: an absolute path, a `..` that leaves it, or a symbolic link that points
-//! out of it is refused. `edit` replaces one exact, unique occurrence of a text (or creates a file). `run` executes an
+//! Every path is confined to the workspace: an absolute path, a `..` that leaves it, or a path through any symbolic
+//! link (inside or out, dangling or not) is refused, so `edit` can never write through a link `run` made. `search`
+//! walks real files only, never a link, and stops after [`MAX_WALK`] entries. `edit` replaces one exact, unique occurrence of a text (or creates a file). `run` executes an
 //! argv (no shell) under the session's bounded runner and reports the exit code, which `finish` can require. Outputs
 //! are clipped. A read-only session gets `read` and `search` only.
 
@@ -15,6 +16,10 @@ use serde_json::{Value, json};
 
 /// The most bytes a tool's output carries back to the model.
 pub const MAX_OUTPUT: usize = 32 * 1024;
+/// The most directory entries one `search` looks at.
+pub const MAX_WALK: usize = 50_000;
+/// The largest file `search` reads.
+pub const MAX_SEARCH_FILE: u64 = 4 * 1024 * 1024;
 /// The longest a `run` takes.
 pub const RUN_DEADLINE: Duration = Duration::from_secs(600);
 
@@ -87,18 +92,19 @@ pub fn confined(root: &Path, rel: &str) -> Result<PathBuf, String> {
             _ => return Err(format!("{rel:?} leaves the workspace")),
         }
     }
-    // A link (the file or a parent) that points out of the workspace is refused.
-    let root_real = root.canonicalize().map_err(|e| e.to_string())?;
-    let mut probe = out.clone();
-    while !probe.exists() {
-        match probe.parent() {
-            Some(p) => probe = p.to_path_buf(),
-            None => break,
+    // No component below the root may be a link: one pointing out leaks, and one pointing in can be swapped later.
+    let mut probe = root.to_path_buf();
+    for c in rel_path.components() {
+        let Component::Normal(part) = c else { continue };
+        probe.push(part);
+        match std::fs::symlink_metadata(&probe) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!("{rel:?} goes through a symbolic link"));
+            }
+            Ok(_) => {}
+            // Nothing exists from here on, so nothing below can be a link.
+            Err(_) => break,
         }
-    }
-    let real = probe.canonicalize().map_err(|e| e.to_string())?;
-    if !real.starts_with(&root_real) {
-        return Err(format!("{rel:?} resolves outside the workspace"));
     }
     Ok(out)
 }
@@ -145,16 +151,27 @@ pub fn run_tool(root: &Path, name: &str, input: &Value, runner: &Arc<dyn Runner>
             };
             let mut hits = Vec::new();
             let mut stack = vec![start];
-            while let Some(dir) = stack.pop() {
+            let mut seen = 0usize;
+            'walk: while let Some(dir) = stack.pop() {
                 let Ok(entries) = std::fs::read_dir(&dir) else { continue };
                 for e in entries.flatten() {
+                    seen += 1;
+                    if seen > MAX_WALK {
+                        hits.push(format!("[search stopped after {MAX_WALK} entries; narrow the path]"));
+                        break 'walk;
+                    }
                     let p = e.path();
                     if p.file_name().is_some_and(|n| n == ".git") {
                         continue;
                     }
-                    if p.is_dir() {
+                    // The entry's own type: a link is never followed.
+                    let Ok(kind) = e.file_type() else { continue };
+                    if kind.is_dir() {
                         stack.push(p);
-                    } else if let Ok(content) = std::fs::read_to_string(&p) {
+                    } else if kind.is_file()
+                        && e.metadata().is_ok_and(|m| m.len() <= MAX_SEARCH_FILE)
+                        && let Ok(content) = std::fs::read_to_string(&p)
+                    {
                         for (n, line) in content.lines().enumerate() {
                             if line.contains(pattern) {
                                 let rel = p.strip_prefix(root).unwrap_or(&p).display().to_string();
@@ -221,15 +238,21 @@ pub fn run_tool(root: &Path, name: &str, input: &Value, runner: &Arc<dyn Runner>
                     } else {
                         result.exit_code.unwrap_or(-1)
                     };
+                    let no_op = super::finish::is_no_op(&argv);
                     let out = format!(
-                        "exit {code}\n{}{}",
+                        "exit {code}{}\n{}{}",
+                        if no_op {
+                            " (shows nothing about the work; not evidence for finish)"
+                        } else {
+                            ""
+                        },
                         String::from_utf8_lossy(&sink.stdout),
                         String::from_utf8_lossy(&sink.stderr)
                     );
                     ToolOutcome {
                         output: clip(&out),
                         is_error: code != 0,
-                        observed: Some((argv.join(" "), code)),
+                        observed: (!no_op).then(|| (super::finish::command_key(&argv), code)),
                     }
                 }
                 Err(e) => fail(format!("the command could not run: {e:?}")),
@@ -260,10 +283,27 @@ mod tests {
             assert!(go("read", json!({"path": bad})).is_error, "{bad}");
         }
         #[cfg(unix)]
-        assert!(
-            go("read", json!({"path": "link.txt"})).is_error,
-            "a link out of the workspace"
-        );
+        {
+            assert!(
+                go("read", json!({"path": "link.txt"})).is_error,
+                "a link out of the workspace"
+            );
+            // A dangling link out, and a link to a directory out: neither is written through or searched.
+            std::os::unix::fs::symlink(tmp.path().join("later.txt"), root.join("dangling.txt")).unwrap();
+            assert!(go("edit", json!({"path": "dangling.txt", "new": "x"})).is_error);
+            assert!(!tmp.path().join("later.txt").exists(), "nothing was written outside");
+            std::fs::create_dir_all(tmp.path().join("outside")).unwrap();
+            std::fs::write(tmp.path().join("outside/o.txt"), "beta outside").unwrap();
+            std::os::unix::fs::symlink(tmp.path().join("outside"), root.join("out")).unwrap();
+            std::os::unix::fs::symlink(&root, root.join("src/loop")).unwrap();
+            assert!(go("edit", json!({"path": "out/new.txt", "new": "x"})).is_error);
+            assert!(
+                go("read", json!({"path": "src/loop/a.txt"})).is_error,
+                "a link inside is refused too"
+            );
+            let found = go("search", json!({"pattern": "beta"})).output;
+            assert!(!found.contains("outside") && !found.contains("loop"), "{found}");
+        }
         assert!(
             go("search", json!({"pattern": "beta"}))
                 .output
@@ -277,7 +317,12 @@ mod tests {
                 .contains("gamma")
         );
         let ok = go("run", json!({"argv": ["git", "--version"]}));
-        assert_eq!(ok.observed.as_ref().map(|o| o.1), Some(0));
+        assert_eq!(ok.observed, Some(("git --version".to_string(), 0)));
+        assert_eq!(
+            go("run", json!({"argv": ["true"]})).observed,
+            None,
+            "a no-op is not evidence"
+        );
         let bad = go("run", json!({"argv": ["git", "no-such-command"]}));
         assert!(bad.is_error && bad.observed.as_ref().is_some_and(|o| o.1 != 0));
         assert_eq!(ToolName::for_session(true), [ToolName::Read, ToolName::Search]);

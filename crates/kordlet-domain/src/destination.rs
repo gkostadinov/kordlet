@@ -585,7 +585,9 @@ pub fn update_reads_with(
 pub fn start_update(ctx: &mut Ctx<'_>, run_id: &str, body: &Map<String, Value>) -> Result<Decision, Rejection> {
     let waits = crate::wait::clear_run(ctx.view, run_id, "owner");
     let mut decision = start_update_with(ctx, run_id, body, &SEAMS)?;
-    // The owner's update replaces a parked run's waits.
+    // The owner's update replaces a parked run's waits. It also closes an unverifiable stop: the update proceeds only
+    // on GitHub's own reads that the tested head is in no destination and no open or merged pull request, which is the
+    // reconcile such a stop waits for.
     decision.events.extend(waits);
     Ok(decision)
 }

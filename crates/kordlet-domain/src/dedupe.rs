@@ -16,6 +16,9 @@ use crate::view::View;
 pub const RECENT_DAYS: i64 = 30;
 /// The title similarity (word overlap) at which two titles are a likely duplicate.
 pub const TITLE_THRESHOLD: f64 = 0.6;
+/// The weaker title similarity that, with most of the proposal's files already touched by the card, also holds it:
+/// the same change under another name.
+pub const TOUCH_TITLE_THRESHOLD: f64 = 0.25;
 
 /// One proposed item.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,7 +115,12 @@ pub fn check(view: &dyn View, proposal: &Proposal, now: kordlet_types::TsUs) -> 
 
 /// The verdict and the explain record, written whether or not anything overlaps.
 pub fn decide(proposal: &Proposal, overlaps: &[Overlap]) -> (Verdict, Value) {
-    let verdict = if overlaps.iter().any(|o| o.title_similarity >= TITLE_THRESHOLD) {
+    let files = proposal.touch_set.len().max(1);
+    let likely = |o: &Overlap| {
+        o.title_similarity >= TITLE_THRESHOLD
+            || (o.title_similarity >= TOUCH_TITLE_THRESHOLD && o.shared_files.len() * 2 >= files)
+    };
+    let verdict = if overlaps.iter().any(likely) {
         Verdict::Hold
     } else {
         Verdict::Start
@@ -162,6 +170,17 @@ mod tests {
         assert_eq!(verdict, Verdict::Hold);
         assert_eq!(explain["owner_actions"], json!(["start_anyway", "discard"]));
         assert_eq!(explain["checked_head"], "abc1234");
+    }
+
+    #[test]
+    fn the_same_files_under_a_reworded_title_are_held_but_a_shared_file_alone_is_not() {
+        let reworded = proposal("Reports: export rows as comma separated values", &["src/export.py"]);
+        let overlaps = check(&view(), &reworded, fixture::now());
+        assert!(overlaps[0].title_similarity < TITLE_THRESHOLD);
+        assert_eq!(decide(&reworded, &overlaps).0, Verdict::Hold);
+        let unrelated = proposal("Speed up the login page", &["src/export.py", "src/a.py", "src/b.py"]);
+        let overlaps = check(&view(), &unrelated, fixture::now());
+        assert_eq!(decide(&unrelated, &overlaps).0, Verdict::Start);
     }
 
     #[test]

@@ -60,8 +60,10 @@ pub struct Loop {
     pub tools: Vec<ToolName>,
     pub finish: FinishCheck,
     turns: usize,
-    /// Commands the session ran and their exit codes.
+    /// Commands the session ran since its last edit and their exit codes.
     pub observed: Vec<(String, i32)>,
+    /// The phase's own check commands ([`super::finish::command_key`] form): a finish must name each of them.
+    pub required: Vec<String>,
 }
 
 impl Loop {
@@ -72,6 +74,7 @@ impl Loop {
             finish,
             turns: 0,
             observed: Vec::new(),
+            required: Vec::new(),
         }
     }
 
@@ -89,7 +92,7 @@ impl Loop {
         };
         self.messages.push(Message::Assistant(turn));
         if call.name == "finish" {
-            return match check_finish(&self.finish, &call.input, &self.observed) {
+            return match check_finish(&self.finish, &call.input, &self.observed, &self.required) {
                 Ok(result) => Next::Finished(result),
                 Err(why) => {
                     // The model is told why and may continue; the turn budget still bounds it.
@@ -114,7 +117,8 @@ impl Loop {
         Next::RunTool(call)
     }
 
-    /// Takes a tool's result. A `run` result carries the command and its exit code, which `finish` can require.
+    /// Takes a tool's result. A `run` result carries the command and its exit code, which `finish` can require; an edit
+    /// clears what was observed before it.
     pub fn on_tool_result(
         &mut self,
         call: &ToolCall,
@@ -122,6 +126,10 @@ impl Loop {
         is_error: bool,
         observed: Option<(String, i32)>,
     ) -> Next {
+        if call.name == "edit" && !is_error {
+            // An edit makes every earlier result stale: evidence must come after the last change.
+            self.observed.clear();
+        }
         if let Some(o) = observed {
             self.observed.push(o);
         }

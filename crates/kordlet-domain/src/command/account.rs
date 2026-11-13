@@ -80,11 +80,13 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             let id = a.account_id.clone();
             Ok(answer(&id, AccountEvent::Defined(a)))
         }
-        Cmd::Read(r) => {
+        Cmd::Read(mut r) => {
             window_known(ctx.view, &r.account_id, &r.window)?;
-            if r.utilization_pct.is_some_and(|p| !pct_ok(p)) {
+            if r.utilization_pct.is_some_and(|p| !p.is_finite() || p < 0.0) {
                 return Err(Rejection::BadRequest("utilization is a percentage".into()));
             }
+            // A provider reports more than 100% when a window is overdrawn: that is a full window, not a bad reading.
+            r.utilization_pct = r.utilization_pct.map(|p| p.min(100.0));
             let id = r.account_id.clone();
             Ok(answer(&id, AccountEvent::WindowRead(r)))
         }
@@ -98,6 +100,9 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         }
         Cmd::TrueUp(t) => {
             window_known(ctx.view, &t.account_id, &t.window)?;
+            if !pct_ok(t.used_pct) {
+                return Err(Rejection::BadRequest("what an attempt used is a percentage".into()));
+            }
             let id = t.account_id.clone();
             Ok(answer(&id, AccountEvent::TruedUp(t)))
         }
@@ -138,7 +143,10 @@ pub(crate) fn apply(doc: &mut EntityDoc, event: &AccountEvent) {
         }
         AccountEvent::WindowRead(r) => {
             let mut w = window(&mut map, &r.window);
+            // A reading replaces every local estimate made before it.
             w.insert("utilization_pct".into(), json!(r.utilization_pct));
+            w.insert("read_pct".into(), json!(r.utilization_pct));
+            w.insert("burn_pct".into(), json!(0.0));
             w.insert("reset_at".into(), json!(r.reset_at));
             w.insert("source".into(), json!(r.source));
             put(&mut map, &r.window, w);
@@ -153,13 +161,22 @@ pub(crate) fn apply(doc: &mut EntityDoc, event: &AccountEvent) {
         }
         AccountEvent::TruedUp(t) => {
             let mut w = window(&mut map, &t.window);
-            if let Some(res) = w.get_mut("reservations").and_then(Value::as_object_mut) {
-                res.remove(&t.attempt);
-            }
-            // What the attempt used counts as local burn until the next reading replaces the estimate.
-            let known = w.get("utilization_pct").and_then(Value::as_f64);
-            if let Some(u) = known {
-                w.insert("utilization_pct".into(), json!((u + t.used_pct).min(100.0)));
+            let held = w
+                .get_mut("reservations")
+                .and_then(Value::as_object_mut)
+                .and_then(|res| res.remove(&t.attempt))
+                .is_some();
+            // What the attempt used counts as local burn on top of the last reading until the next reading replaces
+            // the estimate. An attempt is trued up once: a repeat finds no reservation and adds nothing.
+            let read = w
+                .get("read_pct")
+                .and_then(Value::as_f64)
+                .or_else(|| w.get("utilization_pct").and_then(Value::as_f64));
+            if let (true, Some(read)) = (held, read) {
+                let burn = w.get("burn_pct").and_then(Value::as_f64).unwrap_or(0.0) + t.used_pct;
+                w.insert("read_pct".into(), json!(read));
+                w.insert("burn_pct".into(), json!(burn));
+                w.insert("utilization_pct".into(), json!((read + burn).min(100.0)));
             }
             put(&mut map, &t.window, w);
         }
@@ -266,8 +283,14 @@ mod tests {
                 source: "provider".into(),
             })
         };
+        run(&mut view, &flags, read(140.0)).unwrap();
+        assert_eq!(
+            doc(&view)["windows"]["five_hour"]["utilization_pct"],
+            100.0,
+            "an overdrawn window reads full"
+        );
+        assert!(run(&mut view, &flags, read(-1.0)).is_err());
         run(&mut view, &flags, read(40.0)).unwrap();
-        assert!(run(&mut view, &flags, read(140.0)).is_err());
         run(
             &mut view,
             &flags,
@@ -294,6 +317,20 @@ mod tests {
         let w = &doc(&view)["windows"]["five_hour"];
         assert_eq!(w["reservations"], json!({}));
         assert_eq!(w["utilization_pct"], 43.0);
+        // A repeated true-up adds nothing; a bad one is refused; the next reading replaces the local burn.
+        let true_up = |used: f64| {
+            Cmd::TrueUp(TruedUp {
+                account_id: "max".into(),
+                window: "five_hour".into(),
+                attempt: "s1:1".into(),
+                used_pct: used,
+            })
+        };
+        run(&mut view, &flags, true_up(3.0)).unwrap();
+        assert_eq!(doc(&view)["windows"]["five_hour"]["utilization_pct"], 43.0);
+        assert!(run(&mut view, &flags, true_up(f64::NAN)).is_err());
+        run(&mut view, &flags, read(50.0)).unwrap();
+        assert_eq!(doc(&view)["windows"]["five_hour"]["burn_pct"], 0.0);
         assert!(matches!(
             run(
                 &mut view,

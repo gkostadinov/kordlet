@@ -282,8 +282,9 @@ pub const PARTITION_GRACE_S: u64 = 1_200;
 /// `RestartGrace`: on `System::Started`, every lease that was live when the controller went down is extended by the
 /// downtime (`now - last_alive`) plus 15 s, so a controller restart never expires a lease whose worker kept to its own
 /// deadline. The extension is capped at the lease length plus the partition grace: a ten-hour downtime (a restored
-/// snapshot) does not keep leases alive that ten hours. A lease already past its deadline when the controller went
-/// down is left to the expiry pass.
+/// snapshot) does not keep leases alive that ten hours. A merge or deploy is not workspace-confined, so it gets no
+/// partition grace: its extension is capped at one lease length. A lease already past its deadline when the controller
+/// went down is left to the expiry pass.
 pub fn restart_grace(
     view: &dyn crate::view::View,
     config: &crate::config::Config,
@@ -300,6 +301,11 @@ pub fn restart_grace(
     for step in view.running_steps() {
         let Some(id) = crate::entities::run::V1Entity::doc_id(&step) else {
             continue;
+        };
+        let extension = if matches!(step.stage(), "merge" | "deploy") {
+            extension.min(lease_us)
+        } else {
+            extension
         };
         let Some(lease) = view.lease(&id) else { continue };
         if lease.lease_until_us <= alive_us {
@@ -637,5 +643,15 @@ mod tests {
             *lease_until_us < t0 + 36_000_000_000,
             "the lease is still expired after a ten-hour downtime"
         );
+        // A merge gets no partition grace: one lease length at most.
+        let merge = crate::entities::step::Step::from_v1(&serde_json::json!({"id": "live", "run_id": "run-1",
+            "project": "demo", "stage": "merge", "status": "running", "worker_id": "w1", "attempt": 1}))
+        .unwrap();
+        view.put(&merge);
+        let ops = restart_grace(&view, &config, TsUs(alive.0 + 36_000_000_000), alive);
+        let crate::engine::LeaseOp::Renew { lease_until_us, .. } = &ops[0] else {
+            panic!("{ops:?}")
+        };
+        assert_eq!(*lease_until_us, t0 + 20_000_000 + 90 * 1_000_000);
     }
 }

@@ -96,13 +96,28 @@ impl Pool {
         }
         std::fs::create_dir_all(self.root.join("cards"))
             .map_err(|e| checkout_failed(&format!("Cannot make the card directory: {e}")))?;
-        if let Some(warm) = self.prepared().into_iter().next() {
-            self.mirror.git().git(
-                self.mirror.path(),
-                &["worktree", "move", &path_arg(&warm), &path_arg(&dir)],
-            )?;
-            self.checkout(&dir, rev)?;
-            return Ok(dir);
+        // Another allocation may take the same warm worktree first: a move that fails because its source is gone
+        // tries the next one, and with none left a new worktree is made.
+        for warm in self.prepared() {
+            let moved = self
+                .mirror
+                .git()
+                .try_git(
+                    self.mirror.path(),
+                    &["worktree", "move", &path_arg(&warm), &path_arg(&dir)],
+                )?
+                .ok();
+            if moved {
+                self.checkout(&dir, rev)?;
+                return Ok(dir);
+            }
+            if warm.exists() && !dir.exists() {
+                return Err(checkout_failed("A prepared worktree could not be moved into place"));
+            }
+            if dir.join(".git").exists() {
+                self.checkout(&dir, rev)?;
+                return Ok(dir);
+            }
         }
         self.mirror.add_worktree(&dir, rev)?;
         Ok(dir)

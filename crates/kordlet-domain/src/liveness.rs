@@ -3,7 +3,8 @@
 //! For every run that is not terminal, at least one holds:
 //!
 //! - **L1** a step has a live attempt: a running step whose lease has not passed and whose worker was seen within the
-//!   freshness window;
+//!   freshness window, or one inside its partition grace (`PartitionGrace`: the worker is unseen on purpose, and
+//!   expiry fences it when the grace ends);
 //! - **L2** something will re-evaluate the run: a recovery or publication wait with a time (v1 keeps these in the
 //!   run's `recovery` and `publication_wait` sub-objects, which the two-second clock looks at);
 //! - **L3** an open `wait` exists whose clearing party is known (every wait names one, `crate::wait`);
@@ -34,6 +35,9 @@ fn live_attempt(view: &dyn View, run_id: &str, now: TsUs) -> bool {
         let doc = s.to_v1();
         if doc.get("status").and_then(Value::as_str) != Some("running") {
             return false;
+        }
+        if crate::lease::attempt_state(view, s, now) == "disconnected" {
+            return true;
         }
         let id = doc.get("id").and_then(Value::as_str).unwrap_or_default();
         let leased = view.lease(id).is_some_and(|l| l.lease_until_us as i64 > now.0);

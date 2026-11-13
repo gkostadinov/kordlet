@@ -247,18 +247,32 @@ impl Memory {
         }
         let fact = self.get(id).ok_or(Rejected::Unknown)?;
         let tombstone = kordlet_types::hash::sha256_hex(format!("{}\n{}", fact.subject, fact.statement).as_bytes());
-        self.conn
-            .execute(
-                "UPDATE facts SET subject = '', statement = '', tombstone = ?2 WHERE id = ?1",
-                params![id, tombstone],
-            )
-            .map_err(store)?;
-        self.conn
-            .execute("DELETE FROM fact_evidence WHERE fact_id = ?1", [id])
-            .map_err(store)?;
-        self.conn
-            .execute("DELETE FROM memory_fts WHERE fact_id = ?1", [id])
-            .map_err(store)?;
+        // The fact and every predecessor it superseded: an older wording of the same thing goes with it.
+        let mut chain = vec![(id.to_string(), tombstone.clone())];
+        let mut next = fact.supersedes.clone();
+        while let Some(prev) = next.take() {
+            if chain.iter().any(|(c, _)| *c == prev) {
+                break;
+            }
+            let Some(p) = self.get(&prev) else { break };
+            let t = kordlet_types::hash::sha256_hex(format!("{}\n{}", p.subject, p.statement).as_bytes());
+            next = p.supersedes.clone();
+            chain.push((prev, t));
+        }
+        for (fid, t) in &chain {
+            self.conn
+                .execute(
+                    "UPDATE facts SET subject = '', statement = '', tombstone = ?2 WHERE id = ?1",
+                    params![fid, t],
+                )
+                .map_err(store)?;
+            self.conn
+                .execute("DELETE FROM fact_evidence WHERE fact_id = ?1", [fid])
+                .map_err(store)?;
+            self.conn
+                .execute("DELETE FROM memory_fts WHERE fact_id = ?1", [fid])
+                .map_err(store)?;
+        }
         Ok(tombstone)
     }
 
@@ -303,9 +317,13 @@ impl Memory {
 fn row_to_fact(r: &rusqlite::Row<'_>) -> rusqlite::Result<Fact> {
     let scope: String = r.get(1)?;
     let trust: String = r.get(4)?;
+    // A scope that does not parse is never read as global: the row is not a fact anyone but a repair sees.
+    let scope = Scope::parse(&scope).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, "unparseable scope".into())
+    })?;
     Ok(Fact {
         id: r.get(0)?,
-        scope: Scope::parse(&scope).unwrap_or(Scope::Global),
+        scope,
         subject: r.get(2)?,
         statement: r.get(3)?,
         trust: Trust::parse(&trust).unwrap_or(Trust::UntrustedSource),
@@ -429,6 +447,26 @@ mod tests {
         let stone = m.purge(&Principal::Owner, &owner).unwrap();
         assert_eq!(m.tombstone(&owner), Some(stone));
         assert!(m.get(&owner).is_none(), "only the tombstone is left");
+        let fts: i64 = m
+            .conn
+            .query_row("SELECT count(*) FROM memory_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts, 0);
+        // A purge takes the older wordings the fact superseded with it.
+        let old = m
+            .assert(&candidate("deploys on Fridays", Trust::ModelInferred), &ev, &resolve, 3)
+            .unwrap();
+        let new = m
+            .supersede(
+                &old,
+                &candidate("deploys on Thursdays", Trust::ModelInferred),
+                &ev,
+                &resolve,
+                4,
+            )
+            .unwrap();
+        m.purge(&Principal::Owner, &new).unwrap();
+        assert!(m.tombstone(&old).is_some(), "the predecessor is purged too");
         let fts: i64 = m
             .conn
             .query_row("SELECT count(*) FROM memory_fts", [], |r| r.get(0))

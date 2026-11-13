@@ -205,6 +205,40 @@ fn event(wait_id: &str, e: WaitEvent, actor: &str) -> NewEvent {
     }
 }
 
+/// Whether a step publishes (a merge or a deploy): its outcome may be on the remote already, so only the owner may
+/// run it again.
+fn publishes(step: &crate::entities::step::Step) -> bool {
+    matches!(step.stage(), "merge" | "deploy")
+        || step.to_v1().get("environment").is_some_and(|v| !v.is_null() && v != "")
+}
+
+/// A wait cleared without the owner (its timer or poll): a parked merge or deploy is not repeated, as v1 never repeats
+/// one on its own; the run stays parked behind an owner stop that says the outcome is unconfirmed. Anything else
+/// reopens.
+fn reopen_or_stop(ctx: &mut Ctx<'_>, doc: &Value) -> Vec<NewEvent> {
+    let owner_wait = doc.get("stop").is_some_and(|s| !s.is_null());
+    let run_id = doc.get("run_id").and_then(Value::as_str).unwrap_or_default();
+    let step = doc
+        .get("step_id")
+        .and_then(Value::as_str)
+        .and_then(|id| ctx.view.step(id))
+        .or_else(|| blocking_step(ctx.view, run_id).and_then(|id| ctx.view.step(&id)));
+    let parked = ctx
+        .view
+        .run(run_id)
+        .is_some_and(|r| r.status() == Some(crate::entities::run::RunStatus::Parked));
+    if !owner_wait && parked && step.as_ref().is_some_and(publishes) {
+        let resume = doc
+            .get("resume_status")
+            .and_then(Value::as_str)
+            .unwrap_or("running")
+            .to_string();
+        let summary = "The merge or deploy did not confirm while it waited; it was not repeated.";
+        return vec![open(ctx, run_id, BlockCause::OutcomeUnconfirmed, summary, &resume)];
+    }
+    reopen(ctx, doc)
+}
+
 /// Reopens a parked run: its status goes back to what it was before it parked, and its blocking step is retried, as
 /// the owner's retry of a `blocked` run does in v1.
 fn reopen(ctx: &mut Ctx<'_>, doc: &Value) -> Vec<NewEvent> {
@@ -279,7 +313,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
                 }),
                 &by,
             )];
-            out.extend(reopen(ctx, &doc));
+            out.extend(reopen_or_stop(ctx, &doc));
             let mut d = Decision::events(out);
             d.reply = crate::Reply::Wait(Reply::Cleared { run_id });
             Ok(d)

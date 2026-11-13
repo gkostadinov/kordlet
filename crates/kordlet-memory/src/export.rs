@@ -27,6 +27,7 @@ pub fn export(mem: &Memory, dir: &Path, scope: &Scope, now_us: i64) -> Result<Ve
             .push(format!("- {} (verified {verified}) [{}]", f.statement, f.id));
     }
     let mut written = Vec::new();
+    let mut used = std::collections::BTreeSet::new();
     for (subject, lines) in by_subject {
         let safe: String = subject
             .chars()
@@ -38,7 +39,14 @@ pub fn export(mem: &Memory, dir: &Path, scope: &Scope, now_us: i64) -> Result<Ve
                 }
             })
             .collect();
-        let name = format!("{safe}.md");
+        // Two subjects never share a file: a name that had to change, or that a case-insensitive disk would merge
+        // with one already written, carries a short hash of the subject.
+        let mut name = format!("{safe}.md");
+        if safe != subject || used.contains(&name.to_lowercase()) {
+            let h = kordlet_types::hash::sha256_hex(subject.as_bytes());
+            name = format!("{safe}-{}.md", &h[..8]);
+        }
+        used.insert(name.to_lowercase());
         let body = format!("# {subject}\n\n{}\n", lines.join("\n"));
         std::fs::write(dir.join(&name), body).map_err(|e| e.to_string())?;
         written.push(name);

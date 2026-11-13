@@ -3128,6 +3128,56 @@ mod tests {
     }
 
     #[test]
+    fn a_timer_never_repeats_a_parked_merge_it_asks_the_owner() {
+        use kordlet_types::events::wait::StopClass;
+        let mut world = World::new();
+        world.flags.set(kordlet_types::Flag::WaitsStops, true);
+        let run = Run::from_v1(&json!({"id": "run-3", "status": "merging", "project": "demo"})).unwrap();
+        world.view.put(&run);
+        let step = Step::from_v1(
+            &json!({"id": "job-3", "run_id": "run-3", "project": "demo", "stage": "merge",
+            "status": "blocked", "attempt": 1, "max_attempts": 3, "harness": "codex"}),
+        )
+        .unwrap();
+        world.view.put(&step);
+        let events = finish_run(
+            &mut world.ctx(),
+            &run,
+            RunStatus::Blocked,
+            "Worker disconnected during merge",
+            Some(BlockCause::LeaseExpired),
+        );
+        world.apply(&events);
+        let open = |world: &World| {
+            world.view.query(
+                crate::entities::wait::OPEN_INDEX,
+                &[kordlet_types::IndexArg::from("open")],
+            )
+        };
+        let wait_id = open(&world)[0].id.clone();
+        world.now = TsUs(world.now.0 + 301 * TsUs::SECOND);
+        let cleared = world
+            .decide(Command::Wait(crate::wait::Cmd::Clear {
+                wait_id,
+                by: "timer".into(),
+            }))
+            .unwrap();
+        assert!(
+            !kinds(&cleared.events)
+                .iter()
+                .any(|k| k.starts_with("job.") || k.starts_with("step.")),
+            "the merge was not repeated: {:?}",
+            kinds(&cleared.events)
+        );
+        world.apply(&cleared.events);
+        assert_eq!(world.run("run-3").status(), Some(RunStatus::Parked));
+        let now_open = open(&world);
+        assert_eq!(now_open.len(), 1, "one owner stop holds the run");
+        assert_eq!(now_open[0].doc["stop"]["class"], json!(StopClass::Unverifiable));
+        assert_eq!(now_open[0].doc["stop"]["primary"]["id"], "check_again");
+    }
+
+    #[test]
     fn an_unconfirmed_outcome_is_an_owner_stop_with_one_primary_action() {
         use kordlet_types::events::wait::StopClass;
         let mut world = World::new();

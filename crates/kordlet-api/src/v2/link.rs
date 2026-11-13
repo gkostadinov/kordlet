@@ -266,7 +266,21 @@ async fn post_deltas(
     require_worker(&caller, &id)?;
     hub(&state)?;
     // Ephemeral: fanned out from memory, never journaled (`v2::stream`).
-    let accepted = super::stream::accept(&id, &body);
+    // Only deltas of steps this worker runs now: a worker cannot write into another card's live view.
+    let live = state.controller.live();
+    let worker = id.clone();
+    let accepted = tokio::task::spawn_blocking(move || {
+        let runs = |step: &str| {
+            kordlet_domain::view::View::step(&*live, step).is_some_and(|s| {
+                let row = s.to_v1();
+                row.get("status").and_then(Value::as_str) == Some("running")
+                    && row.get("worker_id").and_then(Value::as_str) == Some(worker.as_str())
+            })
+        };
+        super::stream::accept(&worker, &body, &runs)
+    })
+    .await
+    .map_err(|_| ApiError::Internal)?;
     Ok(json_reply(
         StatusCode::ACCEPTED,
         &json!({"ok": true, "accepted": accepted}),

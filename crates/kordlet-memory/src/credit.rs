@@ -1,6 +1,6 @@
 //! Credit (P6-02): which retrieved facts helped. When a step ends, every fact its session was shown gets a share of
 //! the outcome (helpful, harmful or neutral), weighted down when many items were shown, so a long brief does not earn
-//! each item full credit.
+//! each item full credit. A retrieval is credited once: a repeated outcome (a retried report) changes nothing.
 
 use rusqlite::params;
 
@@ -26,20 +26,35 @@ pub fn apply(mem: &Memory, retrieval_id: &str, outcome: Outcome) -> Result<f64, 
     if ids.is_empty() {
         return Ok(0.0);
     }
+    let tx = mem.conn().unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "CREATE TABLE IF NOT EXISTS retrieval_credit(retrieval_id TEXT PRIMARY KEY, outcome TEXT NOT NULL)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
     let weight = 1.0 / (ids.len() as f64).sqrt();
     let column = match outcome {
         Outcome::Helpful => "helpful",
         Outcome::Harmful => "harmful",
         Outcome::Neutral => "neutral",
     };
-    for id in &ids {
-        mem.conn()
-            .execute(
-                &format!("UPDATE facts SET {column} = {column} + ?2 WHERE id = ?1"),
-                params![id, weight],
-            )
-            .map_err(|e| e.to_string())?;
+    let first = tx
+        .execute(
+            "INSERT OR IGNORE INTO retrieval_credit(retrieval_id, outcome) VALUES (?1, ?2)",
+            params![retrieval_id, column],
+        )
+        .map_err(|e| e.to_string())?;
+    if first == 0 {
+        return Ok(0.0);
     }
+    for id in &ids {
+        tx.execute(
+            &format!("UPDATE facts SET {column} = {column} + ?2 WHERE id = ?1"),
+            params![id, weight],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(weight)
 }
 
@@ -94,6 +109,16 @@ mod tests {
             .query_row("SELECT sum(helpful) FROM facts", [], |r| r.get(0))
             .unwrap();
         assert!((total - 2.0).abs() < 1e-9);
+        assert_eq!(
+            apply(&mem, &c.retrieval_id, Outcome::Helpful).unwrap(),
+            0.0,
+            "credited once"
+        );
+        let again: f64 = mem
+            .conn()
+            .query_row("SELECT sum(helpful) FROM facts", [], |r| r.get(0))
+            .unwrap();
+        assert!((again - 2.0).abs() < 1e-9);
         assert!(apply(&mem, "R-none", Outcome::Neutral).is_err());
     }
 }
