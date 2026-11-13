@@ -193,10 +193,6 @@ impl PlannedServer {
         let mut line = String::new();
         BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
         let port = serde_json::from_str::<Value>(&line).ok()?["port"].as_u64()? as u16;
-        // A host network filter (LuLu, Little Snitch) may hold a freshly built test binary's first connection for
-        // seconds, longer than the reads' timeouts; one bare connection first keeps that out of the test. It sends no
-        // request, so the server logs nothing.
-        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
         Some(PlannedServer { child, port, log })
     }
 
