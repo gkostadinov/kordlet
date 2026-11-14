@@ -1,7 +1,7 @@
 //! `kordlet schema-dump`: writes the JSON schemas that `cargo xtask gen` turns into TypeScript.
 //!
 //! `--out <DIR>` receives `schemas.json` (the `$defs` of every `/api/v2` shape, draft 2020-12) and `openapi.json`
-//! (OpenAPI 3.1 of the typed routes). Both are written with sorted keys and a final newline, so a second run with the
+//! (OpenAPI 3.1 of the typed routes), and `config.json` (the reference of `kordlet.toml`, `crate::config::reference`). Both are written with sorted keys and a final newline, so a second run with the
 //! same binary writes the same bytes and `gen --check` can compare them.
 
 use std::path::PathBuf;
@@ -41,6 +41,7 @@ pub fn documents() -> Vec<(&'static str, Value)> {
     vec![
         ("schemas.json", sorted(&kordlet_types::api::common::schemas())),
         ("openapi.json", sorted(&kordlet_api::v2::cards::openapi())),
+        ("config.json", sorted(&crate::config::reference())),
     ]
 }
 

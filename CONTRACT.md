@@ -1,5 +1,9 @@
 # Implementation contract (v1)
 
+> This is the contract of v1, the Python package `swarmhub`. The Rust controller (v2) serves this `/api/v1` unchanged
+> through its compatibility facade while the compatibility window is open. v2's own contract is `/api/v2`, described
+> in [`docs/v2/api.md`](docs/v2/api.md) and [`docs/v2/openapi.json`](docs/v2/openapi.json).
+
 Package `swarmhub`, Python >=3.10, standard library. Each module can be imported independently.
 JSON API `/api/v1`, Bearer token; browser stores token in sessionStorage. All GET responses `no-store`.
 

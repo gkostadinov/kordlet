@@ -125,26 +125,42 @@ fn scrub(message: &str) -> String {
 
 // ---------------------------------------------------------------------------------------------------- the schema
 
-#[derive(Debug, Deserialize)]
+/// `kordlet.toml`. Relative paths are resolved against the file's directory; `~/` is the home directory.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Raw {
+    /// The schema version of the file. Optional; this build reads `1`.
     schema: Option<i64>,
+    /// Where the controller listens and keeps its data.
     #[serde(default)]
     server: RawServer,
+    /// The controller's own secrets, by path.
     secrets: RawSecrets,
+    /// Worker machines that authenticate with a static token (v1 `worker_tokens` and `worker_projects`), by worker id.
+    /// Enrolled nodes need no entry here.
     #[serde(default)]
     workers: BTreeMap<String, RawWorker>,
+    /// Scoped automation clients (v1 `brain_tokens`), by name.
     #[serde(default)]
     brains: BTreeMap<String, RawBrain>,
+    /// Passkey sign-in for the web and mobile clients.
     #[serde(default)]
     auth: RawAuth,
+    /// Resource limits of the controller.
     #[serde(default)]
     limits: RawLimits,
+    /// The v1 controller keys the scheduler and the services read, verbatim. Only the keys listed in this reference
+    /// are accepted.
     #[serde(default)]
+    #[schemars(with = "serde_json::Map<String, serde_json::Value>")]
     policy: toml::Table,
+    /// Each project's policy (v1 project keys), by project id. Only the keys listed in this reference are accepted.
     #[serde(default)]
+    #[schemars(with = "BTreeMap<String, serde_json::Map<String, serde_json::Value>>")]
     projects: BTreeMap<String, toml::Table>,
+    /// Anything this schema has no place for, kept and never read (the v1 translator fills it).
     #[serde(default)]
+    #[schemars(with = "serde_json::Map<String, serde_json::Value>")]
     passthrough: toml::Table,
     /// The parity-difference flags that are on (`kordlet_types::Flag` names). Off by default: the controller behaves
     /// as v1 until the owner turns one on.
@@ -152,15 +168,24 @@ struct Raw {
     flags: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+/// `[server]`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 struct RawServer {
+    /// The address to listen on.
     host: String,
+    /// The port. `0` picks a free one.
     port: u16,
+    /// The data directory: the journal, `memory.db`, `transcript.db`. Local private storage only, never a network
+    /// share.
     data_dir: PathBuf,
+    /// Where the admin socket and the lock live. Default: inside the data directory.
     run_dir: Option<PathBuf>,
+    /// Allow an address other than loopback. Off: put a TLS proxy or an SSH tunnel in front instead.
     listen_beyond_loopback: bool,
+    /// Proxies whose `X-Forwarded-For` the sign-in throttle believes.
     trusted_proxies: Vec<String>,
+    /// A second listener, with TLS, for worker machines.
     worker_listener: Option<RawListener>,
 }
 
@@ -178,46 +203,68 @@ impl Default for RawServer {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// `[server.worker_listener]`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawListener {
+    /// The address workers connect to.
     host: String,
+    /// Its port.
     port: u16,
+    /// The certificate chain, PEM.
     cert_file: PathBuf,
+    /// The private key, PEM; a private file.
     key_file: PathBuf,
 }
 
-#[derive(Debug, Deserialize)]
+/// `[secrets]`. Every secret file is a private regular file (mode 600), not a symlink, holding one line of 20 to
+/// 8,192 characters.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawSecrets {
+    /// The owner's bearer token.
     admin_token_file: PathBuf,
+    /// The key that signs the journal's head, so a replaced journal is noticed. Optional.
     head_key_file: Option<PathBuf>,
 }
 
-#[derive(Debug, Deserialize)]
+/// `[workers.<id>]`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawWorker {
+    /// The worker's static bearer token.
     token_file: Option<PathBuf>,
+    /// The projects it may serve.
     projects: Option<Vec<String>>,
 }
 
-#[derive(Debug, Deserialize)]
+/// `[brains.<name>]`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawBrain {
+    /// The brain's bearer token.
     token_file: PathBuf,
+    /// What it may do, such as `runs:read` or `participants:register`.
     #[serde(default)]
     scopes: Vec<String>,
+    /// The projects it may touch.
     #[serde(default)]
     projects: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+/// `[auth]`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 struct RawAuth {
+    /// Passkey sign-in on. With it off, only bearer tokens authenticate.
     enabled: bool,
+    /// The WebAuthn relying party id: the host name the clients use.
     rp_id: String,
+    /// The exact origin of the web client; every mutation must carry it.
     origin: String,
+    /// The name a passkey prompt shows.
     rp_name: String,
+    /// How long a signed-in session lasts, in days.
     session_days: i64,
 }
 
@@ -234,12 +281,17 @@ impl Default for RawAuth {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// `[limits]`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 struct RawLimits {
+    /// Free disk the journal keeps; below it, writes are refused.
     disk_floor_mib: u64,
+    /// Commands that may wait for the single writer.
     ingress_queue: usize,
+    /// Journal rows checked against the hash chain at start.
     tail_check: usize,
+    /// How long an idempotency key is remembered, in days.
     idem_ttl_days: u64,
 }
 
@@ -311,6 +363,18 @@ const POLICY: &[(&str, Kind)] = &[
     ("session_history", Kind::Table),
     ("usage", Kind::Table),
 ];
+
+/// The configuration reference `cargo xtask gen` turns into `docs/v2/configuration-reference.md`: the JSON schema
+/// of the file (from the structs that parse it, so the two cannot drift), the `[policy]` keys with what each holds,
+/// and the project keys.
+pub fn reference() -> Value {
+    let schema = serde_json::to_value(schemars::schema_for!(Raw)).unwrap_or(Value::Null);
+    let policy: Vec<Value> = POLICY
+        .iter()
+        .map(|(key, kind)| serde_json::json!({"key": key, "holds": kind.expected()}))
+        .collect();
+    serde_json::json!({"schema": schema, "policy": policy, "projects": PROJECT_KEYS})
+}
 
 /// The keys of a v1 project policy.
 const PROJECT_KEYS: &[&str] = &[

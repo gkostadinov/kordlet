@@ -1,0 +1,96 @@
+# API
+
+Every client (web, mobile, CLI, MCP) uses one contract: `/api/v2`. The typed routes are described in
+[`openapi.json`](openapi.json), generated from the code and checked for drift by `cargo xtask gen --check`. The v1
+API (`/api/v1`) stays served unchanged by the compatibility facade while v1 clients use it; see
+[`CONTRACT.md`](../../CONTRACT.md).
+
+## Conventions
+
+- **Authentication.** A passkey session cookie (web, mobile) or `Authorization: Bearer <token>`.
+- **Mutations** carry the exact configured `Origin` (when sent from a browser) and an `Idempotency-Key` header of 8
+  to 128 plain characters. A retry with the same key answers what the first request did; the same key with a
+  different body is `409 idempotency_mismatch`.
+- **Errors** have one shape: `{"error": {"code", "message", "detail"}}`. `code` is stable (`bad_request`,
+  `not_found`, `conflict`, `forbidden`, `idempotency_mismatch`, `memory_unavailable`, ...); `message` is a sentence
+  for people.
+- **Lists** are pages: `{"items", "next", "seq"}`. Pass `next` as `cursor` for the next page. `seq` is the journal
+  sequence the page was read at: follow the stream from it and nothing committed in between is lost.
+
+## The stream
+
+`GET /api/v2/stream` is one resumable server-sent event stream. `Last-Event-ID` is the journal sequence.
+
+| Event | Data |
+|---|---|
+| `card.patched` | A card view. Apply it if its `revision` is higher than the one you hold. |
+| `run.patched` | A run view with its steps. |
+| `step.progress` | `{run_id, step}`. |
+| `approval.patched` | `{approval_id, kind}`. |
+| `delta` | `{step_id, item_id, text}`: tokens an agent produced. Ephemeral: no `id`, never replayed. |
+| `delta.resync` | Some deltas were lost; read the step's stored transcript again. |
+| `resync` | The patch stream ended; reload and follow again from `last_seq`. |
+
+The server state is authoritative. A client loads the board once and then applies patches; it never moves a card
+optimistically.
+
+## Main routes
+
+| Route | What |
+|---|---|
+| `GET/POST /api/v2/cards`, `GET /api/v2/cards/<id>` | Cards; create one with `{project, title, description, lane?}` (`backlog` waits, `plan` starts). |
+| `GET /api/v2/cards/<id>/runs`, `GET /api/v2/runs/<id>` | Runs with their steps. |
+| `POST /api/v2/cards/<id>/steers` | Guidance for the running step: `{text, mode: queue | interrupt | redirect}`, answered with its delivery. |
+| `POST /api/v2/cards/<id>/move` | Move a card to a lane. |
+| `GET /api/v2/ask?q=` | A question answered from live state. |
+| `GET /api/v2/stops`, `POST /api/v2/stops/<id>/act` | What is stopped, one cause each, and its action. |
+| `GET /api/v2/approvals`, `POST .../decide`, `.../passkey/begin`, `.../passkey/complete` | Approvals; tier 3 and 4 accept only through the passkey ceremony. |
+| `GET /api/v2/time?card=|week=` | Where the time went. |
+| `GET /api/v2/landing/<target>` | A target's landing train (`owner/repo#branch`, URL-encoded). |
+| `GET /api/v2/accounts` | Accounts and their quota windows. |
+| `GET /api/v2/memory/search?q=`, `/facts/<id>`, `/disputes`, `/notes` | Memory. |
+| `GET /api/v2/learning/<list>`, `POST /api/v2/learning/<id>/undo` | What the self-improvement loop changed, and undo. |
+| `GET /api/v2/campaigns`, `/campaigns/<id>/brief` | Campaigns and their briefs. |
+| `GET /api/v2/machines` | Workers: status, slots, harnesses and permission modes. |
+| `GET /api/v2/hub/<listing>` | What the hub-v1 indexer sees. |
+
+Most read routes are for the owner only.
+
+## MCP
+
+Kordlet is an MCP server in two ways:
+
+- **`kordlet mcp`** (stdio), for a Claude Code or Codex session. `--profile brain-v1` serves v1's 28 brain tools with
+  their closed schemas, each answered by the v1 API under the client's own token. `--profile kordlet` registers a
+  participant and forwards to the controller's MCP endpoint.
+- **`POST /api/v2/mcp`** (MCP over HTTP, answered as JSON). The `initialize` answer names the session in
+  `Mcp-Session-Id`; later requests carry it. A session belongs to the caller that opened it.
+
+### Participants
+
+A participant is an app session acting under a scoped token. A registrar (the owner, a worker, or a brain with
+`participants:register`) registers one with `POST /api/v2/participants`
+`{label, machine?, projects?, card_id?, ttl_s?}` and receives its token once. The token:
+
+- holds a subset of the registrar's projects and is bound to the machine (a worker's participants run on that
+  worker; a brain's get the brain's own pseudo-machine);
+- expires (12 hours by default, 7 days at most) and dies with a revoked worker or a removed brain;
+- works only on the MCP endpoint.
+
+A registrar may also open an MCP session directly; the session then registers its own participant on its first
+tool call, and the model never sees a token.
+
+### The `kordlet` profile
+
+| Tool | Does |
+|---|---|
+| `participant_register` | Names the session: a label, fewer projects, the card it works on. |
+| `memory_search`, `memory_get` | Read memory within the participant's scope. |
+| `memory_note` | Leave a note for consolidation. A note is never a fact. |
+| `atlas_lookup` | A subtree's summary, only for the tree hash given. |
+| `cards_list`, `card_get`, `run_get` | Read cards and runs of the participant's projects. |
+| `card_create` | Hand work to the swarm. A participant's card may not merge or deploy without the owner. |
+| `card_steer` | Guide a running card. |
+| `campaign_brief` | For a participant the owner registered with every project. |
+
+No tool approves, publishes, merges, deletes or changes a machine.

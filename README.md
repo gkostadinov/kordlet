@@ -123,3 +123,12 @@ part of this repository; leave them out of the config and their features stay of
 [GitHub publication](docs/github-publication.md) · [External brains](docs/external-brains.md) ·
 [Sessions](docs/sessions.md) · [Passkeys](docs/auth.md) · [Migration and Docker](docs/migration.md) ·
 [Services and tunnels](docs/services.md) · [Mobile](docs/mobile.md) · [Security](SECURITY.md)
+
+## Kordlet v2
+
+The orchestration core is being rewritten in Rust: one `kordlet` binary for the controller, workers, the owner CLI,
+the hub verbs and an MCP bridge, with an append-only journal, a typed `/api/v2` and a new mission-control web
+client at `/app/`. It serves this v1 API unchanged while the two run side by side. Start at
+[`docs/v2/README.md`](docs/v2/README.md): [architecture](docs/v2/architecture.md) · [security](docs/v2/security.md) ·
+[configuration](docs/v2/configuration.md) · [API and MCP](docs/v2/api.md) · [providers](docs/v2/providers.md) ·
+[hub compatibility](docs/v2/hub-compat.md) · [migration from v1](docs/v2/migration.md).

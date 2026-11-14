@@ -95,6 +95,14 @@ fn generate(root: &Path) -> Result<BTreeMap<PathBuf, String>, String> {
     .map_err(|e| format!("web/core/tokens.json: {e}"))?;
     files.insert(PathBuf::from("web/styles/tokens.css"), tokens_css(&tokens)?);
     files.insert(PathBuf::from("mobile/src/theme/tokens.ts"), tokens_ts(&tokens));
+    let config: Value = serde_json::from_str(
+        &std::fs::read_to_string(dump.join("config.json")).map_err(|e| format!("config.json: {e}"))?,
+    )
+    .map_err(|e| format!("config.json: {e}"))?;
+    files.insert(
+        PathBuf::from("docs/v2/configuration-reference.md"),
+        config_markdown(&config),
+    );
     let _ = std::fs::remove_dir_all(&dump);
     Ok(files)
 }
@@ -144,6 +152,129 @@ fn schema_dump(root: &Path) -> Result<PathBuf, String> {
         return Err("kordlet schema-dump failed".into());
     }
     Ok(dump)
+}
+
+// ------------------------------------------------------------------------------------- configuration reference
+
+/// A cell of a Markdown table: one line, pipes escaped.
+fn cell(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('|', "\\|")
+}
+
+/// The type of a property in words, and the `$defs` table it opens, if any.
+fn config_type(prop: &Value) -> (String, Option<String>) {
+    let def = |r: &str| r.trim_start_matches("#/$defs/").to_string();
+    if let Some(r) = prop.get("$ref").and_then(Value::as_str) {
+        return ("table".into(), Some(def(r)));
+    }
+    if let Some(any) = prop.get("anyOf").and_then(Value::as_array) {
+        for alt in any {
+            if let Some(r) = alt.get("$ref").and_then(Value::as_str) {
+                return ("table (optional)".into(), Some(def(r)));
+            }
+        }
+    }
+    if let Some(r) = prop.pointer("/additionalProperties/$ref").and_then(Value::as_str) {
+        return ("tables by name".into(), Some(def(r)));
+    }
+    let types: Vec<String> = match prop.get("type") {
+        Some(Value::String(t)) => vec![t.clone()],
+        Some(Value::Array(ts)) => ts.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+        _ => Vec::new(),
+    };
+    let optional = types.iter().any(|t| t == "null");
+    let base = types.into_iter().find(|t| t != "null").unwrap_or_else(|| "any".into());
+    let base = match base.as_str() {
+        "array" => {
+            let item = prop.pointer("/items/type").and_then(Value::as_str).unwrap_or("any");
+            format!("list of {item}")
+        }
+        "object" => "table".into(),
+        other => other.to_string(),
+    };
+    (if optional { format!("{base} (optional)") } else { base }, None)
+}
+
+fn config_section(out: &mut String, title: &str, schema: &Value, defs: &Value, nested: &mut Vec<(String, String)>) {
+    out.push_str(&format!("\n## `{title}`\n\n"));
+    if let Some(d) = schema.get("description").and_then(Value::as_str) {
+        out.push_str(&cell(d));
+        out.push_str("\n\n");
+    }
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|r| r.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    out.push_str("| Key | Type | Default | Description |\n|---|---|---|---|\n");
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return;
+    };
+    for (key, prop) in props {
+        let (kind, opens) = config_type(prop);
+        let default = match prop.get("default") {
+            None if required.contains(&key.as_str()) => "required".to_string(),
+            None | Some(Value::Null) => String::new(),
+            Some(v) => format!("`{v}`"),
+        };
+        let description = prop.get("description").and_then(Value::as_str).unwrap_or_default();
+        out.push_str(&format!("| `{key}` | {kind} | {default} | {} |\n", cell(description)));
+        if let Some(def) = opens
+            && defs.get(&def).is_some()
+        {
+            let child = if kind == "tables by name" {
+                format!("{}.<name>", nest(title, key))
+            } else {
+                nest(title, key)
+            };
+            nested.push((child, def));
+        }
+    }
+}
+
+fn nest(parent: &str, key: &str) -> String {
+    if parent == "kordlet.toml" {
+        key.to_string()
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
+/// `docs/v2/configuration-reference.md` from the reference `kordlet schema-dump` writes.
+pub fn config_markdown(reference: &Value) -> String {
+    let schema = &reference["schema"];
+    let defs = schema.get("$defs").cloned().unwrap_or(Value::Null);
+    let mut out = format!(
+        "<!-- {HEADER} the configuration schema of `kordlet-cli` (`config::reference`). Do not edit. -->\n\n\
+         # `kordlet.toml` reference\n\n\
+         The controller's configuration, every table and key. The schema is strict: an unknown table or key is an error\n\
+         that names its place, so a typo never turns a safety setting off. Secrets are named by path, never written here.\n\
+         See [configuration](configuration.md) for how the pieces fit together.\n"
+    );
+    let mut nested = Vec::new();
+    config_section(&mut out, "kordlet.toml", schema, &defs, &mut nested);
+    let mut i = 0;
+    while i < nested.len() {
+        let (title, def) = nested[i].clone();
+        config_section(&mut out, &title, &defs[&def], &defs, &mut nested);
+        i += 1;
+    }
+    out.push_str("\n## `[policy]` keys\n\nThe v1 controller keys the scheduler and the services read, verbatim.\n\n| Key | Holds |\n|---|---|\n");
+    for p in reference["policy"].as_array().into_iter().flatten() {
+        out.push_str(&format!(
+            "| `{}` | {} |\n",
+            p["key"].as_str().unwrap_or_default(),
+            p["holds"].as_str().unwrap_or_default()
+        ));
+    }
+    out.push_str("\n## `[projects.<id>]` keys\n\nA project's policy, as v1 names it.\n\n");
+    for k in reference["projects"].as_array().into_iter().flatten() {
+        out.push_str(&format!("- `{}`\n", k.as_str().unwrap_or_default()));
+    }
+    out
 }
 
 // ------------------------------------------------------------------------------------------------ TypeScript
@@ -354,6 +485,31 @@ mod tests {
         assert!(ts.contains("export type Lane = \"plan\" | \"done\";"));
         assert!(ts.contains("export type Mode = \"queue\" | \"interrupt\";"));
         assert_eq!(typescript(&schemas), ts, "stable output");
+    }
+
+    #[test]
+    fn the_configuration_reference_has_a_table_per_section_with_types_and_defaults() {
+        let reference = serde_json::json!({
+            "schema": {"properties": {
+                "server": {"$ref": "#/$defs/S", "description": "Where it listens."},
+                "workers": {"additionalProperties": {"$ref": "#/$defs/W"}, "type": "object"},
+                "secrets": {"$ref": "#/$defs/K"}},
+              "required": ["secrets"],
+              "$defs": {
+                "S": {"properties": {"port": {"type": "integer", "default": 8787, "description": "The port | number."},
+                    "run_dir": {"type": ["string", "null"], "default": null}}},
+                "W": {"properties": {"projects": {"type": ["array", "null"], "items": {"type": "string"}}}},
+                "K": {"properties": {"admin_token_file": {"type": "string"}}, "required": ["admin_token_file"]}}},
+            "policy": [{"key": "router", "holds": "a table"}],
+            "projects": ["authorization"]
+        });
+        let md = config_markdown(&reference);
+        assert!(md.contains("## `server`") && md.contains("| `port` | integer | `8787` | The port \\| number. |"));
+        assert!(md.contains("| `run_dir` | string (optional) |  |"));
+        assert!(md.contains("| `secrets` | table | required |"));
+        assert!(md.contains("## `workers.<name>`") && md.contains("| `projects` | list of string (optional) |"));
+        assert!(md.contains("## `secrets`") && md.contains("| `admin_token_file` | string | required |"));
+        assert!(md.contains("| `router` | a table |") && md.contains("- `authorization`"));
     }
 
     #[test]

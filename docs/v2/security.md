@@ -1,0 +1,84 @@
+# Security
+
+Kordlet runs agents that change code and machines on your behalf. This page says what it protects, how, and what
+it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../../SECURITY.md).
+
+## Trust model
+
+- **One owner.** The owner signs in with a passkey verified by Kordlet's own WebAuthn code. Sessions are opaque
+  tokens stored hashed, in an `HttpOnly`, `Secure`, `SameSite=Strict` cookie. Every state-changing `/api/v2` request
+  must carry the exact configured `Origin` and an `Idempotency-Key`.
+- **Everything an agent produces is data.** Task text, retrieved documents, model output, transcripts, peer
+  messages and hub messages never grant authority. A planner cannot change authorization, enroll a machine, supply
+  a command, or approve anything.
+- **Trusted commands come from configuration.** Test, evidence, merge and deploy commands are argv arrays in the
+  private project profile. No shell; model output never becomes a command.
+- **Credentials are scoped.** Workers, brains (automation clients) and MCP participants each have their own
+  token. Brain and participant tokens are limited to projects and capabilities; a participant token works only on
+  the MCP endpoint and cannot approve, publish, merge, deploy, delete or change machines. No token appears in a URL.
+
+## Execution security
+
+- **Sandboxed by default; bypass is an explicit enrollment.** A new enrollment runs read-only phases with no write
+  access and implement phases in a workspace-write sandbox with a constructed environment. One sandbox layer is
+  used per session, either the agent CLI's own tool sandbox or Kordlet's OS profile (Seatbelt on macOS, Landlock on
+  Linux), and the attestation records which. Bypass (no sandbox) is opted into per project and machine, at tier 3,
+  shown as a badge on every card that uses it, and recorded on every attempt. Windows runs no phase that requires a
+  sandbox until its hardening lands.
+- **Constructed environment.** Agent processes start from an empty environment plus an allowlist (`PATH`, locale,
+  the project's declared variables, `KORDLET_*` metadata). Provider keys and other key-shaped variables are removed.
+- **Egress.** Each phase gets a host allowlist enforced by a loopback CONNECT proxy, because OS sandboxes cannot
+  filter by host name. Replays and gates run only on machines that passed the egress canary.
+- **Evidence-only work** runs in an empty ephemeral directory with no Git and no tools.
+- **Structural dry run.** Every side effect, including reading a credential, needs a `LiveGrant`; the test suites
+  run with trap listeners that fail on any non-loopback socket.
+- **Redaction** runs on the worker and again on the controller; canary tests assert that planted markers never
+  reach events, results, transcripts, memory or exports.
+
+## Approvals
+
+Effects are classified into tiers. Tier 0 and 1 need nothing; tier 2 needs the owner's tap; tier 3 needs a passkey
+assertion whose challenge the controller derives from the approval's id and payload hash, so the passkey signs
+exactly what is shown; tier 4 is a human action Kordlet never performs. An approval's id is bound to its payload: a
+new payload is a new approval that supersedes the old one. The approval page shows what the controller derived
+from the payload first, and the requester's own words separately, labelled as theirs.
+
+## Secrets
+
+macOS Keychain, Windows DPAPI-protected files, and on Linux one `0600` file per slot in `0700` directories with a
+slot grammar that cannot traverse. A secret file named in configuration must be a private regular file, not a
+symlink, holding one line of 20 to 8,192 characters. Secrets never appear in argv, URLs, events, receipts or logs.
+macOS builds are signed with one stable identity, so Keychain access survives an update.
+
+## Custody isolation
+
+The keys that sign permits and releases, and metered provider keys, live in the custody process. The controller
+records `custody_isolation`: `isolated` when the custody store belongs to an OS user no agent enrollment runs as on
+that host, and a canary on every bypass enrollment fails to read it; otherwise `shared_user`. On a `shared_user`
+host the controller issues no tier 2 or higher permit, signs no fleet release, holds no metered key, refuses new
+agent enrollments under its own user, and keeps learning in `observe`.
+
+## Residual risks
+
+- **Subscription logins.** An agent CLI on a subscription login keeps its token where a process running as the
+  same OS user can read it. Kordlet's OS profile cannot close this, because the CLI must read its own login and its
+  tool children inherit the same profile. Only a separate OS user, or the CLI's own tool sandbox, protects the
+  login. Under Kordlet's OS profile, the egress proxy limits where a stolen token could be sent.
+- **Bypass enrollments** run agents without a sandbox. A prompt-injected session there can do anything the OS user
+  can. Use a dedicated unprivileged user, or a VM, for untrusted repositories.
+- **Worktrees are not a security boundary.** They keep changes attributable, not contained.
+- **The hub-v1 file layout carries no signatures.** It assumes one trusted user on a private share.
+- **An effect whose outcome cannot be proven** (a deploy that lost its connection) stays uncertain until it is
+  reconciled; Kordlet does not retry it blindly.
+
+## Provider terms
+
+Pooling several subscription accounts and rotating work across them is meant for accounts you personally hold, on
+your own machines. Provider terms may forbid sharing or pooling subscriptions. The defaults are one account per
+provider and rotation across subscriptions off. Kordlet never proxies a subscription credential.
+
+## Defaults
+
+A fresh install has the sandbox on and bypass off, one account per provider, rotation off, external routing off,
+learning in `observe`, push notifications without task text, no telemetry, and fleet releases that need the
+owner's signature.

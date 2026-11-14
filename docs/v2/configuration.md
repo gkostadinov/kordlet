@@ -1,0 +1,84 @@
+# Configuration
+
+The controller reads one file, `kordlet.toml`. Every table and key is listed, with its type and default, in the
+[generated reference](configuration-reference.md); this page explains how the pieces fit together. Start from
+[`examples/kordlet.example.toml`](../../examples/kordlet.example.toml) and check a file with `kordlet doctor`.
+
+## Rules
+
+- **Strict.** An unknown table or key is an error that names its place (`projects.demo.merge_polcy`), so a typo
+  never turns a safety setting off. What has no place in the schema goes in `[passthrough]`, which nothing reads.
+- **Secrets by path.** The file names secret files; it never holds a secret. Each must be a private regular file
+  (mode `600`), not a symlink, with one line of 20 to 8,192 characters. Error messages never quote a value from the
+  file.
+- **Paths** are relative to the file's directory; `~/` is the home directory.
+- **The data directory** (`server.data_dir`) holds the journal, `transcript.db` and `memory.db`. Keep it on local
+  private storage, never on a network share.
+
+## A minimal controller
+
+```toml
+schema = 1
+
+[server]
+host = "127.0.0.1"
+port = 8787
+data_dir = "data"
+
+[secrets]
+admin_token_file = "keys/admin.key"
+
+[auth]
+rp_id = "kordlet.example"
+origin = "https://kordlet.example"
+
+[projects.demo]
+authorization = "Implement, test and open pull requests on the demo repository."
+allowed_harnesses = ["claude", "codex"]
+```
+
+Put the controller behind a TLS proxy or an SSH tunnel; it listens on loopback unless
+`server.listen_beyond_loopback` is set. Workers on other machines can use a second listener with TLS
+(`[server.worker_listener]`).
+
+## Credentials
+
+| Who | Where | Scope |
+|---|---|---|
+| The owner | `secrets.admin_token_file`, and passkeys (`[auth]`) | Everything |
+| A worker with a static token | `[workers.<id>] token_file` | The projects listed, or configured for it |
+| An enrolled node | enrolled with a one-time pairing key; no entry here | Its enrolled projects |
+| An automation client | `[brains.<name>] token_file` | Its `scopes` and `projects` |
+| An MCP participant | registered at run time by one of the above | A subset of its registrar's projects |
+
+A brain token needs the scope `participants:register` to register MCP participants.
+
+## Projects
+
+`[projects.<id>]` holds a project's policy: its authorization sentence (what agents may do, in plain words),
+allowed harnesses, trusted test and deploy commands as argv arrays, branch and landing settings, and environments.
+The keys are v1's project keys; the reference lists every one.
+
+## Policy and flags
+
+`[policy]` holds the controller-wide keys the scheduler and services read (router, session history, hub intake,
+execution settings, ...), as v1 named them. `flags` turns on behaviours that differ from v1, one at a time; with no
+flags the controller behaves as v1 did.
+
+## Workers
+
+A worker has its own configuration, created by `kordlet worker import-v1` from a v1 worker file or written by hand
+from [`examples/worker.example.toml`](../../examples/worker.example.toml). It names the controller, its token file,
+its state directory, the harnesses it runs and the project roots it serves.
+
+## MCP clients
+
+`kordlet mcp --config <client.json>` is a stdio MCP server for Claude Code, Codex and other MCP clients:
+
+```json
+{"controller": "https://kordlet.example", "token_file": "brain.token", "machine": "laptop", "label": "Claude Code"}
+```
+
+`--profile brain-v1` serves v1's 28 brain tools; `--profile kordlet` registers a participant with the token's
+authority and serves the native tools. `token_file` and `ca_file` are relative to the client file. Plain HTTP is
+accepted only on loopback unless `allow_insecure_http` is set. See [the API](api.md#mcp).

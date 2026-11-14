@@ -4,6 +4,18 @@ Kordlet v2 is a Rust rewrite of the orchestration core. This directory holds its
 Cargo workspace at the repository root. The Python package `swarmhub` is v1 and stays in place, unchanged, until the
 v1 compatibility window closes.
 
+## Documents
+
+| Document | What it covers |
+|---|---|
+| [Architecture](architecture.md) | Processes, the core loop, the journal, crates, memory and self-improvement |
+| [Security](security.md) | The trust model, sandboxing, approvals, secrets, residual risks and provider terms |
+| [Configuration](configuration.md) | How `kordlet.toml` fits together; every key is in the [generated reference](configuration-reference.md) |
+| [API](api.md) | `/api/v2`, the event stream, MCP and participants; the typed routes are in [`openapi.json`](openapi.json) |
+| [Providers](providers.md) | Providers, drivers, attested routes, keys, quota and routing |
+| [Hub compatibility](hub-compat.md) | How Kordlet keeps and takes over the agent-hub v1 contract |
+| [Migration](migration.md) | From the Python controller to the Rust one: sidecar, flip, workers, flags |
+
 ## Layout
 
 | Path | What it holds |
@@ -70,8 +82,9 @@ central file. Those are made on their own, in one small commit, so that parallel
 
 ### Continuous integration
 
-`.github/workflows/rust.yml` runs `cargo test --workspace --locked` on GitHub-hosted Ubuntu, Windows and macOS. The
-macOS job also runs `cargo xtask ci`.
+The workflows in `.github/workflows/` run only when started by hand (`workflow_dispatch`). `rust.yml` runs
+`cargo test --workspace --locked` on GitHub-hosted Ubuntu, Windows and macOS, and its macOS job also runs
+`cargo xtask ci`. Day to day, run `cargo xtask ci` locally.
 
 ## Licence
 
