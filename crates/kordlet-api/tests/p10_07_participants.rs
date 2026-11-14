@@ -386,7 +386,7 @@ async fn a_participant_works_only_within_its_projects_and_cannot_publish_or_make
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 13);
+    assert_eq!(names.len(), 14);
     for forbidden in ["approve", "publish", "merge", "deploy", "delete", "node"] {
         assert!(
             !names.iter().any(|n| n.contains(forbidden)),
@@ -504,6 +504,19 @@ async fn a_participant_works_only_within_its_projects_and_cannot_publish_or_make
         )
         .await
         .is_err()
+    );
+    // A controller that indexes no hub says so; an unknown listing is an argument error.
+    assert!(
+        mcp.tool("hub_view", json!({"which": "agents"}))
+            .await
+            .unwrap_err()
+            .contains("does not index")
+    );
+    assert!(
+        mcp.tool("hub_view", json!({"which": "report"}))
+            .await
+            .unwrap_err()
+            .starts_with("rpc -32602")
     );
     assert!(
         mcp.tool("campaign_brief", json!({"campaign_id": "c1"}))

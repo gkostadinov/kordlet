@@ -3,8 +3,10 @@
 //!
 //! Built: `participant_register`, `memory_search`, `memory_get`, `memory_note`, `atlas_lookup`, `cards_list`,
 //! `card_get`, `card_create`, `card_steer`, `run_get`, `campaign_brief`, `approvals_request` and `approvals_wait`.
+//! `hub_view` reads what the agent-hub indexer sees (agents, tasks, locks, messages), as a non-owner reads it: no
+//! message bodies, no session threads, projects or accounts.
 //! Not yet: `effect_request` (nothing on the controller carries out an effect a participant asks for) and the
-//! successors of the hub verbs.
+//! writing hub verbs (they need hub authority, stage H4).
 //!
 //! `approvals_request` asks the owner a typed, payload-bound question, at no tier below the effect's floor and never
 //! tier 4; `approvals_wait` answers its decision. Neither executes anything. The participant's identity is part of
@@ -139,6 +141,12 @@ pub fn tools() -> &'static Value {
                 "Wait up to timeout_s seconds for the owner's decision on an approval this session requested.",
                 json!({"approval_id": id_schema("Approval id"), "timeout_s": {"type": "integer", "minimum": 0, "maximum": 60}}),
                 &["approval_id"],
+            ),
+            tool(
+                "hub_view",
+                "What the agent hub shows: which agents are present, the open tasks, the locks with their holders, or the recent messages (without their text).",
+                json!({"which": {"type": "string", "enum": ["agents", "tasks", "locks", "messages"]}}),
+                &["which"],
             ),
             tool(
                 "campaign_brief",
@@ -461,6 +469,14 @@ async fn run(state: &AppState, p: &Participant, name: &str, args: &Map<String, V
             let id = s(args, "approval_id").unwrap_or_default().to_string();
             let timeout = args.get("timeout_s").and_then(Value::as_u64).unwrap_or(30);
             return Ok(wait_approval(state, p, &id, timeout).await);
+        }
+        "hub_view" => {
+            let which = s(args, "which").unwrap_or_default();
+            return Ok(match crate::v2::hub::view(state) {
+                Err(_) => Err("This controller does not index an agent hub".into()),
+                Ok(view) => crate::v2::hub::listing(&view.status(), which, false)
+                    .ok_or_else(|| "Unknown hub listing".to_string()),
+            });
         }
         "campaign_brief" => {
             // A campaign belongs to no one project, so its brief is for an owner's session that holds them all.

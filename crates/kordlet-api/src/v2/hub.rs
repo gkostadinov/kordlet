@@ -33,7 +33,7 @@ fn service(state: &AppState) -> Result<Arc<kordlet_controller::hub_svc::HubServi
         .ok_or(ApiError::NotFound)
 }
 
-fn view(state: &AppState) -> Result<Arc<HubView>, ApiError> {
+pub(crate) fn view(state: &AppState) -> Result<Arc<HubView>, ApiError> {
     Ok(service(state)?.view.clone())
 }
 

@@ -93,6 +93,7 @@ tool call, and the model never sees a token.
 | `card_steer` | Guide a running card. |
 | `approvals_request` | Ask the owner to decide on an action the session wants to take itself, at no tier below the action's floor. Kordlet executes nothing; at most five wait per session. |
 | `approvals_wait` | Wait up to a minute for the decision on one of the session's own requests. |
+| `hub_view` | What the agent hub shows (agents, tasks, locks, messages), as a non-owner reads it: no message text, no session threads, projects or accounts. |
 | `campaign_brief` | For a participant the owner registered with every project. |
 
 No tool approves, publishes, merges, deletes or changes a machine. An answer to a session's request carries the
