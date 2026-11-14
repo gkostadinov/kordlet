@@ -7,23 +7,27 @@
 //!   with the challenge derived from the approval's id and payload hash; `POST .../passkey/complete` verifies the
 //!   assertion, consumes the challenge and records the acceptance. An agent, brain or participant token reaches none
 //!   of these routes, and the domain refuses any decision not made by the owner.
+//! - Every decision and passkey step is a mutation (`docs/v2/security.md`): it carries an `Idempotency-Key`, and a
+//!   browser's request (the session cookie) carries the exact configured `Origin`. A bearer client (the phone, the
+//!   CLI) is no target of cross-site requests and need not send them, but what it sends must be valid.
 
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use axum::routing::{get, post};
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use kordlet_domain::approval::{AssertionProof, Channel, Principal};
 use kordlet_domain::command::approval::{Cmd, Reply as ApprovalReply, suggests_grant};
 use kordlet_domain::entities::approval::{KIND, STATUS_INDEX};
 use kordlet_domain::{Actor, Command, Reply, Submission, View};
 use kordlet_types::api::approvals::{ApprovalAnswer, DecideBody};
+use kordlet_types::api::common::{IDEMPOTENCY_HEADER, valid_idempotency_key};
 use kordlet_types::{IndexArg, TsUs, rfc3339};
 use serde_json::{Value, json};
 
 use super::ask::require_owner;
 use crate::auth::identity::Identity;
-use crate::errors::{ApiError, json_reply};
+use crate::errors::{ApiError, V2Error, json_reply};
 use crate::state::AppState;
 
 fn s(doc: &Value, k: &str) -> String {
@@ -100,6 +104,24 @@ async fn submit_decision(
     }
 }
 
+/// The headers an owner mutation of `/api/v2` must carry: from a browser (no bearer token, so the session cookie),
+/// the exact configured `Origin` and an `Idempotency-Key` of 8–128 plain characters; from a bearer client, an
+/// `Origin` it sends must be exact and a key it sends must be valid.
+pub(crate) fn require_mutation_headers(state: &AppState, headers: &HeaderMap) -> Result<(), V2Error> {
+    let browser = !headers.contains_key(http::header::AUTHORIZATION);
+    if browser || headers.contains_key(http::header::ORIGIN) {
+        state.auth.require_exact_origin(headers)?;
+    }
+    let key = headers.get(IDEMPOTENCY_HEADER);
+    if (browser || key.is_some()) && !key.and_then(|k| k.to_str().ok()).is_some_and(valid_idempotency_key) {
+        return Err(V2Error::coded(
+            ApiError::BadRequest("An Idempotency-Key header of 8–128 plain characters is required".into()),
+            "idempotency_key_required",
+        ));
+    }
+    Ok(())
+}
+
 /// Whether a decision may go through `decide` (not the passkey ceremony).
 pub fn plain_decision_allowed(tier: &str, accepted: bool) -> bool {
     !accepted || !matches!(tier, "T3" | "T4")
@@ -108,37 +130,42 @@ pub fn plain_decision_allowed(tier: &str, accepted: bool) -> bool {
 async fn decide(
     State(state): State<AppState>,
     caller: Identity,
+    headers: HeaderMap,
     Path(id): Path<String>,
     axum::Json(body): axum::Json<DecideBody>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, V2Error> {
     require_owner(&caller)?;
+    require_mutation_headers(&state, &headers)?;
     let channel =
         Channel::parse(&body.channel).ok_or_else(|| ApiError::BadRequest("channel is web, mobile or cli".into()))?;
     let doc = state.controller.live().entity(KIND, &id).ok_or(ApiError::NotFound)?;
     if !plain_decision_allowed(&s(&doc, "tier"), body.accepted) {
         return Err(ApiError::BadRequest(
             "A T3 approval is accepted with a passkey: start the ceremony on web or mobile".into(),
-        ));
+        )
+        .into());
     }
-    submit_decision(&state, id, body.accepted, channel, None).await
+    Ok(submit_decision(&state, id, body.accepted, channel, None).await?)
 }
 
 async fn passkey_begin(
     State(state): State<AppState>,
     caller: Identity,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, V2Error> {
     require_owner(&caller)?;
+    require_mutation_headers(&state, &headers)?;
     let doc = state.controller.live().entity(KIND, &id).ok_or(ApiError::NotFound)?;
     if s(&doc, "status") != "pending" {
-        return Err(ApiError::Conflict("The approval is no longer pending".into()));
+        return Err(ApiError::Conflict("The approval is no longer pending".into()).into());
     }
     if doc
         .get("expires_at_us")
         .and_then(Value::as_i64)
         .is_none_or(|t| t <= state.auth.now().0)
     {
-        return Err(ApiError::Conflict("The approval has expired".into()));
+        return Err(ApiError::Conflict("The approval has expired".into()).into());
     }
     let options = state.auth.begin_approval(&id, &s(&doc, "payload_sha256")).await?;
     Ok(json_reply(StatusCode::OK, &options))
@@ -147,15 +174,15 @@ async fn passkey_begin(
 async fn passkey_complete(
     State(state): State<AppState>,
     caller: Identity,
+    headers: HeaderMap,
     Path(id): Path<String>,
     axum::Json(body): axum::Json<Value>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, V2Error> {
     require_owner(&caller)?;
+    require_mutation_headers(&state, &headers)?;
     let ceremony = state.auth.complete_approval(&body).await?;
     if ceremony.approval_id != id {
-        return Err(ApiError::BadRequest(
-            "The ceremony was started for another approval".into(),
-        ));
+        return Err(ApiError::BadRequest("The ceremony was started for another approval".into()).into());
     }
     let challenge: [u8; 32] = ceremony
         .challenge
@@ -171,7 +198,7 @@ async fn passkey_complete(
         nonce: ceremony.nonce,
         started_us: ceremony.started_us,
     };
-    submit_decision(&state, id, true, channel, Some(proof)).await
+    Ok(submit_decision(&state, id, true, channel, Some(proof)).await?)
 }
 
 /// Registration point: the projections this module contributes.

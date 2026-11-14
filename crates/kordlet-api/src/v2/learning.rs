@@ -7,7 +7,8 @@
 //! - `GET /api/v2/learning/changed`: every move, newest first;
 //! - `GET /api/v2/learning/reverted`: rollbacks, by a monitor or the owner;
 //! - `POST /api/v2/learning/<id>/undo`: puts a scope back to what it was before its latest move (`<id>` is
-//!   `<scope>@<microseconds>` of that move; an older move is refused);
+//!   `<scope>@<microseconds>` of that move; an older move is refused). A mutation: it carries an `Idempotency-Key`,
+//!   and the exact `Origin` from a browser (`super::approvals::require_mutation_headers`);
 //! - `GET /api/v2/learning/scopes`: the eval plane's isolation level and, per scope, what it decided and its power
 //!   curve, read from `eval.db` read-only (`KORDLET_EVAL_DIR`). Where the eval directory belongs to its own OS
 //!   user, the controller cannot read it and the answer says so: this view never weakens that isolation.
@@ -16,7 +17,7 @@ use axum::Router;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use axum::routing::{get, post};
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use kordlet_domain::command::kit::{Cmd, KIND, Reply as KitReply};
 use kordlet_domain::{Actor, Command, Reply, Submission};
 use kordlet_types::api::learning::{LearningChange, LearningList, UndoAnswer};
@@ -25,7 +26,7 @@ use serde_json::Value;
 
 use super::ask::require_owner;
 use crate::auth::identity::Identity;
-use crate::errors::{ApiError, json_reply};
+use crate::errors::{ApiError, V2Error, json_reply};
 use crate::state::AppState;
 
 /// How long a promotion is "trying": the canary window.
@@ -131,9 +132,11 @@ async fn get_list(
 async fn post_undo(
     State(state): State<AppState>,
     caller: Identity,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, V2Error> {
     require_owner(&caller)?;
+    super::approvals::require_mutation_headers(&state, &headers)?;
     let cmd = undo_command(&kit_docs(&state), &id)?;
     let reply = state
         .controller
@@ -147,7 +150,7 @@ async fn post_undo(
                 &serde_json::to_value(UndoAnswer { scope, restored }).unwrap_or(Value::Null),
             ))
         }
-        _ => Err(ApiError::Internal),
+        _ => Err(ApiError::Internal.into()),
     }
 }
 

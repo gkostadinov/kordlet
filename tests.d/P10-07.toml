@@ -2,6 +2,6 @@
 package = "P10-07"
 
 [added]
-kordlet-api = 20
+kordlet-api = 21
 kordlet-cli = 5
 kordlet-domain = 2
