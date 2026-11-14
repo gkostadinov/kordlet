@@ -4,3 +4,4 @@ package = "P3-05"
 [added]
 kordlet-compat-v1 = 10
 kordlet-cli = 1
+kordlet-sim = 4

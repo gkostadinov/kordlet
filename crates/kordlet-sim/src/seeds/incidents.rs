@@ -102,10 +102,33 @@ pub fn with_flags<R>(flags: Flags, f: impl FnOnce() -> R) -> R {
     out
 }
 
+thread_local! {
+    /// Before which submissions a flow made on this thread hands authority over: none, except inside
+    /// [`with_handovers_at`].
+    static HANDOVERS_AT: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with every flow it makes on this thread handing authority to another controller
+/// ([`crate::world::Sim::hand_over`]) just before each of its submissions numbered in `at` (counted from 0), so a
+/// seed runs unchanged with a flip, a handback, or both, at those step boundaries (`seeds::handback`).
+pub fn with_handovers_at<R>(at: &[usize], f: impl FnOnce() -> R) -> R {
+    let before = HANDOVERS_AT.with(|cell| cell.replace(at.to_vec()));
+    let out = f();
+    HANDOVERS_AT.with(|cell| cell.replace(before));
+    out
+}
+
 /// A whole flow through the real engine.
 pub struct EngineFlow {
     pub sim: Sim,
     keys: u64,
+    /// How many commands the flow submitted so far.
+    pub submissions: usize,
+    handovers_at: Vec<usize>,
+    /// How many times authority was handed over during the flow.
+    pub handovers: usize,
+    /// How many leases were live at each handover, in order.
+    pub leases_at_handover: Vec<usize>,
 }
 
 impl EngineFlow {
@@ -122,11 +145,24 @@ impl EngineFlow {
         EngineFlow {
             sim: Sim::new(seed, config),
             keys: 0,
+            submissions: 0,
+            handovers_at: HANDOVERS_AT.with(|cell| cell.borrow().clone()),
+            handovers: 0,
+            leases_at_handover: Vec::new(),
         }
     }
 
-    /// Submits one command and checks the cheap invariants.
+    /// Submits one command and checks the cheap invariants. Authority is handed over first when this is a
+    /// submission [`with_handovers_at`] named.
     pub fn submit(&mut self, command: Command, actor: &str) -> Result<Reply, SubmitError> {
+        if self.handovers_at.contains(&self.submissions) {
+            self.leases_at_handover.push(self.sim.world().leases.len());
+            if let Err(violation) = self.sim.hand_over() {
+                panic!("handover before submission {}: {violation}", self.submissions);
+            }
+            self.handovers += 1;
+        }
+        self.submissions += 1;
         let reply = self.sim.submit(Submission::new(command, Actor::new(actor)));
         if let Err(violation) = self.sim.check(false) {
             panic!("invariant broken: {violation}");
@@ -555,14 +591,17 @@ pub fn restart_with_running_jobs(seed: u64) -> Incident {
     let result = success_for("implement");
     let done = flow.complete("worker-1", &job, result.clone());
     assert!(done.is_ok(), "{done:?}");
-    let before = flow.sim.world().log().len();
+    let before = (flow.sim.world().log().len(), flow.handovers);
     let again = flow.complete("worker-1", &job, result);
     assert!(again.is_ok(), "a replayed completion is idempotent: {again:?}");
-    assert_eq!(
-        flow.sim.world().log().len(),
-        before,
-        "a replayed completion journals nothing"
-    );
+    // A handover just before the replay starts a new journal (`seeds::handback`); the receipt still answers it.
+    if flow.handovers == before.1 {
+        assert_eq!(
+            flow.sim.world().log().len(),
+            before.0,
+            "a replayed completion journals nothing"
+        );
+    }
     let stages = drain(&mut flow, &["worker-1"], |job| success_for(text(job, "stage")));
     Incident { flow, run_id, stages }
 }

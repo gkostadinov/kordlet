@@ -570,6 +570,47 @@ impl World {
         Ok(())
     }
 
+    // ---- authority moving to another controller ------------------------------------------------------------------
+
+    /// The world the controller that takes authority from this one starts with: a flip (v1 to Rust) or a handback
+    /// (Rust to v1, `ARCHITECTURE.md` 11.4 and 11.5). It is built only from what moves across:
+    ///
+    /// - every document, imported as one set of field writes, the way an import journals the rows it read;
+    /// - the live leases with their deadlines, so a running job keeps its token (the mirror restores the plaintext
+    ///   token of a live lease, and the import keeps v1's);
+    /// - each worker's last contact and the idempotency receipts, which both controllers keep in their database.
+    ///
+    /// What lives only in one process stays behind: the outbox, the throttle stamps and counters, the timers. The
+    /// forge is outside both controllers, so it is the same forge, observations not yet seen included. The epoch
+    /// moves on.
+    pub fn handed_over(&self) -> Result<World, String> {
+        let mut next = World::new(self.clock.clone(), self.config.clone(), self.flags.clone());
+        next.epoch = self.epoch + 1;
+        next.forge = self.forge.clone();
+        next.pending_observations = self.pending_observations.clone();
+        let rows: Vec<NewEvent> = self
+            .docs
+            .iter()
+            .map(|d| {
+                fields_set(
+                    d.kind.clone(),
+                    &d.id,
+                    d.doc.as_object().cloned().unwrap_or_default(),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        next.commit_events(rows)
+            .map_err(|e| format!("the import was refused: {e:?}"))?;
+        let mut leases = Decision::empty();
+        leases.leases.extend(self.leases.values().cloned().map(LeaseOp::Put));
+        next.commit(&leases)
+            .map_err(|e| format!("the leases were refused: {e:?}"))?;
+        next.seen = self.seen.clone();
+        next.idem = self.idem.clone();
+        Ok(next)
+    }
+
     // ---- facts the invariants judge against -----------------------------------------------------------------------
 
     /// Every lease grant, in grant order.
@@ -1398,6 +1439,22 @@ impl Sim {
     }
 
     /// Restarts the controller: rebuild, a new epoch, and the start command through the decider.
+    /// Authority moves to another controller ([`World::handed_over`]), which then starts as a restarted one does.
+    pub fn hand_over(&mut self) -> Result<(), Violation> {
+        let last_alive = self.world.log().last().map(|e| e.ts);
+        let next = self
+            .world
+            .handed_over()
+            .map_err(|e| self.world_violation("handover", e))?;
+        self.world = next;
+        let started = Submission::new(
+            kordlet_domain::Command::System(kordlet_domain::command::system::Cmd::Started { last_alive }),
+            kordlet_domain::engine::Actor::system(),
+        );
+        let _ = self.submit(started);
+        Ok(())
+    }
+
     pub(crate) fn restart_controller(&mut self) -> Result<(), Violation> {
         let last_alive = self.world.log().last().map(|e| e.ts);
         self.world.restart().map_err(|e| self.world_violation("restart", e))?;
