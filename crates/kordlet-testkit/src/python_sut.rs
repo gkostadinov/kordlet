@@ -308,6 +308,11 @@ impl PythonSut {
     pub(crate) fn database(&self) -> PathBuf {
         self.data_dir.join("controller.sqlite3")
     }
+
+    /// The process workers whose process still runs.
+    pub(crate) fn live_workers(&mut self) -> Vec<String> {
+        crate::rust_controller_sut::live(&mut self.workers)
+    }
 }
 
 fn read_line(stdout: &mut BufReader<ChildStdout>) -> Result<Value, SutError> {

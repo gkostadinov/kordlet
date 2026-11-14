@@ -197,7 +197,14 @@ sides, which is how a handback after M3 leaves them. A flip with Rust workers is
 | Drill | Starts on | Moves with | Finishes on |
 |---|---|---|---|
 | `flip` | v1's controller | `kordlet admin flip --exec-hooks` (its `stop_v1`, `start_v1` and `bind_rust` hooks call back into the runner) | the Rust controller, on v1's port and imported data |
-| `handback` | the Rust controller | pause, stop, `kordlet admin handback --install-to <v1 data dir>` | v1's controller, on the installed mirror and the same port |
+| `handback` | the Rust controller, holding authority | pause, stop, `kordlet admin handback --install-to <v1 data dir>` | v1's controller, on the installed mirror and the same port |
+
+A handback drill's Rust controller starts as a flipped one: before its first start the runner journals what the
+flip's acquire step does (`system.authority_acquired`, epoch 1, by `admin:flip`), so the services that run only under
+authority run, and the handback releases that epoch and runs the mirror maps' `at_handback` of every flag that is on.
+Before either move the runner waits (up to 60 s) until every process worker that still runs has registered with the
+first controller, as a fleet has before an owner moves authority: v1's worker registers once and exits when that
+finds no controller, which its service restarts in production but the runner does not.
 
 The move happens at one step boundary: before step `i` for `i` in `1..=steps`, or after the last step, before the
 final expectations. The boundary comes from the seed and the scenario's name, so one seed moves different scenarios

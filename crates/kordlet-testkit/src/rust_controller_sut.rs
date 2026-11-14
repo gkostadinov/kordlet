@@ -138,6 +138,11 @@ impl RustControllerSut {
         }
     }
 
+    /// The process workers whose process still runs.
+    fn live_workers(&mut self) -> Vec<String> {
+        live(&mut self.workers)
+    }
+
     fn shim_path(&self) -> PathBuf {
         self.repo_root.join("conformance").join("python").join("sut_shim.py")
     }
@@ -447,6 +452,14 @@ impl RustControllerSut {
     }
 }
 
+/// The ids of the processes in `children` that have not exited.
+pub(crate) fn live(children: &mut BTreeMap<String, Child>) -> Vec<String> {
+    children
+        .iter_mut()
+        .filter_map(|(id, child)| matches!(child.try_wait(), Ok(None)).then(|| id.clone()))
+        .collect()
+}
+
 /// The runner's client to the controller on loopback. Its connect limit is the request limit, not the network default:
 /// on a loaded machine the first connection to a freshly built controller can stall past 10 seconds.
 fn new_client() -> Client {
@@ -603,6 +616,9 @@ pub const DRILL_SEED_ENV: &str = "KORDLET_CONFORMANCE_DRILL_SEED";
 
 /// How long one `kordlet admin flip` or `kordlet admin handback` may take in a drill.
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long a drill waits for its running process workers to have registered before it moves authority.
+const REGISTRATION_WAIT: Duration = Duration::from_secs(60);
 
 /// Which way a drill moves authority (`ARCHITECTURE.md` 11.5, "Drills").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -872,6 +888,46 @@ impl Drill {
         Ok(resp.json().unwrap_or(Value::Null))
     }
 
+    /// Waits until every process worker that still runs has registered with the controller holding authority.
+    ///
+    /// A fleet's workers are registered before an owner moves authority. v1's worker registers once at start and exits
+    /// when that finds no controller; in production its service (`Restart=always`, launchd `KeepAlive`) starts it
+    /// again, but the drill supervises nothing. Without the wait, a boundary right after the first step stops the
+    /// controller while a worker is still starting, the worker exits unregistered, and the other controller has no
+    /// worker to run the scenario's jobs. A worker that exits on its own (a refused registration) is not waited for;
+    /// one still unregistered after [`REGISTRATION_WAIT`] is named in the report and the move goes ahead.
+    fn await_registration(&mut self) -> Result<(), SutError> {
+        let deadline = Instant::now() + REGISTRATION_WAIT;
+        loop {
+            let mut pending = match (self.workers, self.kind) {
+                (DrillWorkers::Rust, _) => live(&mut self.rust_workers),
+                (DrillWorkers::Python, DrillKind::Flip) => self.python.live_workers(),
+                (DrillWorkers::Python, DrillKind::Handback) => self.rust.live_workers(),
+            };
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let snapshot = self.admin("GET", "/api/v1/snapshot", None)?;
+            let registered: Vec<&str> = snapshot["workers"]
+                .as_array()
+                .map(|ws| ws.iter().filter_map(|w| w["id"].as_str()).collect())
+                .unwrap_or_default();
+            pending.retain(|id| !registered.contains(&id.as_str()));
+            if pending.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                self.notes.push(format!(
+                    "worker {} had not registered after {} s",
+                    pending.join(", "),
+                    REGISTRATION_WAIT.as_secs()
+                ));
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
     /// Whether the controller holding authority is paused.
     fn paused(&mut self) -> Result<bool, SutError> {
         Ok(self.admin("GET", "/api/v1/snapshot", None)?["paused"] == true)
@@ -1059,6 +1115,70 @@ impl Drill {
     }
 }
 
+/// Makes the journal of `data_dir` hold the write authority before the Rust controller first starts on it, as the
+/// flip's step 6 leaves it (`kordlet_compat_v1::flip`): epoch + 1 taken by `controller:<address>`, and
+/// `system.authority_acquired` journaled by `admin:flip`. A handback drill then releases a real epoch and runs the
+/// mirror maps' `at_handback` in the same transaction, and the services that only run under authority (the custody
+/// fact, the sentinel heartbeat, push) run as they do on a flipped controller. Opened as `kordlet admin flip` opens
+/// it: the domain's indexes, the configuration's chain-head key (a conformance configuration has none).
+fn take_authority(data_dir: &Path, config: &toml::Table) -> Result<i64, SutError> {
+    use kordlet_types::events::system::{AuthorityAcquired, SystemEvent};
+    use kordlet_types::{Clock, Event, NewEvent};
+
+    if config
+        .get("secrets")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|s| s.contains_key("head_key_file"))
+    {
+        return Err(SutError::Start(
+            "a drill cannot take authority on a journal with a chain-head key".into(),
+        ));
+    }
+    let clock: std::sync::Arc<dyn Clock> = std::sync::Arc::new(kordlet_proc::clock::SystemClock);
+    let now = clock.now();
+    let mut opts = kordlet_journal::OpenOpts::new(clock);
+    opts.indexes = kordlet_domain::indexes();
+    let journal = kordlet_journal::Journal::open(data_dir, opts)
+        .map_err(|e| SutError::Start(format!("the drill cannot open the Rust controller's journal: {e}")))?;
+    let server = config.get("server").and_then(toml::Value::as_table);
+    let host = server
+        .and_then(|s| s.get("host"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or("127.0.0.1");
+    let port = server
+        .and_then(|s| s.get("port"))
+        .and_then(toml::Value::as_integer)
+        .unwrap_or(0);
+    let holder = format!("controller:{host}:{port}");
+    let epoch = journal
+        .writer()
+        .submit(move |tx| {
+            let previous = tx.current_epoch()?;
+            let epoch = tx.authority_acquire(&holder, now)?;
+            tx.append(
+                vec![NewEvent {
+                    stream: kordlet_compat_v1::flip::STREAM.to_string(),
+                    event: Event::System(SystemEvent::AuthorityAcquired(AuthorityAcquired {
+                        epoch,
+                        holder: holder.clone(),
+                        previous_epoch: (previous > 0).then_some(previous),
+                        note: Some("conformance drill: the Rust controller starts as a flipped one".into()),
+                    })),
+                    actor: "admin:flip".to_string(),
+                    cause: None,
+                    corr: None,
+                }],
+                now,
+            )?;
+            Ok(epoch)
+        })
+        .wait()
+        .map_err(|e| SutError::Start(format!("the drill cannot take authority: {e}")))?
+        .value;
+    journal.close();
+    Ok(epoch)
+}
+
 /// A hook for `kordlet admin flip --exec-hooks`: it asks the drill to act through a request file and waits for the
 /// drill's answer (`<hook>.done`, or `<hook>.fail`, which fails the hook).
 fn hook_argv(dir: &Path, hook: &str) -> Vec<String> {
@@ -1120,6 +1240,10 @@ impl Sut for Drill {
             DrillKind::Handback => {
                 let endpoints = self.rust.prepare(&rust_fx)?;
                 self.python.prepare(&python_fx)?;
+                let epoch = take_authority(&self.rust.data_dir, &self.rust.config)?;
+                self.notes.push(format!(
+                    "the Rust controller started as a flipped one, holding epoch {epoch}"
+                ));
                 self.rust.start_controller()?;
                 let port = self.rust.port;
                 if rust_workers {
@@ -1189,10 +1313,10 @@ impl Sut for Drill {
         if self.moved_at.is_some() || index < self.planned {
             return Ok(());
         }
-        let moved = match self.kind {
+        let moved = self.await_registration().and_then(|()| match self.kind {
             DrillKind::Flip => self.flip(index),
             DrillKind::Handback => self.handback(index),
-        };
+        });
         moved.map_err(|e| {
             SutError::Protocol(format!(
                 "the {} drill {}: {e}",
@@ -1482,6 +1606,64 @@ mod tests {
             rust.summary()
         );
         assert_eq!(DrillWorkers::Python.sut(), "rust-controller");
+    }
+
+    #[test]
+    fn a_handback_drill_starts_on_a_journal_holding_authority_that_the_handback_releases() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut config = toml::Table::new();
+        let server: toml::Table = toml::from_str("host = \"127.0.0.1\"\nport = 0").expect("toml");
+        config.insert("server".into(), toml::Value::Table(server));
+        assert_eq!(take_authority(dir.path(), &config).expect("authority is taken"), 1);
+
+        let clock: std::sync::Arc<dyn kordlet_types::Clock> = std::sync::Arc::new(kordlet_proc::clock::SystemClock);
+        let journal = kordlet_journal::Journal::open(dir.path(), kordlet_journal::OpenOpts::new(clock.clone()))
+            .expect("the journal opens again");
+        assert_eq!(journal.readers().epoch().expect("epoch"), 1);
+        let first = journal.readers().event(1).expect("read").expect("an event");
+        assert_eq!(first.actor, "admin:flip");
+        assert_eq!(first.stream, kordlet_compat_v1::flip::STREAM);
+
+        // The real handback now has an epoch to release, as after a flip.
+        let report = kordlet_compat_v1::handback::handback(
+            &journal,
+            &kordlet_compat_v1::handback::HandbackOpts {
+                now: clock.now(),
+                ..Default::default()
+            },
+        )
+        .expect("the handback runs");
+        assert_eq!(report.released_epoch, Some(1));
+        assert_eq!(journal.readers().epoch().expect("epoch"), 1);
+
+        let mut keyed = toml::Table::new();
+        let secrets: toml::Table = toml::from_str("head_key_file = \"k\"").expect("toml");
+        keyed.insert("secrets".into(), toml::Value::Table(secrets));
+        assert!(
+            take_authority(dir.path(), &keyed).is_err(),
+            "a chain-head key is refused"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_drill_waits_only_for_worker_processes_that_still_run() {
+        let mut children = BTreeMap::new();
+        let mut done = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().expect("sh runs");
+        let _ = done.wait();
+        children.insert("exited".to_string(), done);
+        children.insert(
+            "running".to_string(),
+            Command::new("/bin/sh")
+                .args(["-c", "sleep 30"])
+                .spawn()
+                .expect("sh runs"),
+        );
+        assert_eq!(live(&mut children), vec!["running".to_string()]);
+        for (_, mut child) in children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     #[cfg(unix)]
