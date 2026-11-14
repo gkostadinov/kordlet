@@ -451,3 +451,63 @@ fn import_v1_dry_run_reports_without_writing_and_translates_the_configuration() 
     assert!(!again.status.success());
     assert!(stderr(&again).contains("already exists"), "{}", stderr(&again));
 }
+
+/// P10-07: `kordlet mcp --profile kordlet` registers a participant with its registrar token and speaks MCP on stdio
+/// against a real controller: the handshake, the profile's tools, a note that stays a note, and a card of its project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_kordlet_mcp_bridge_registers_and_forwards_to_a_real_controller() {
+    use std::io::Write;
+    let site = Site::new(
+        "[projects.demo]\nauthorization = \"Bridge test project\"\nallowed_harnesses = [\"claude\", \"codex\"]\n",
+    );
+    let controller = Controller::start(&site);
+    let client = site.dir.path().join("mcp-client.json");
+    write_private(
+        &client,
+        &json!({"controller": controller.url(""), "token_file": "keys/admin.key", "machine": "test-mac",
+            "label": "bridge test"})
+        .to_string(),
+    );
+    let lines = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "clientInfo": {"name": "test"}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "memory_note",
+            "arguments": {"project": "demo", "subject": "bridge", "text": "the bridge forwards notes"}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "card_create",
+            "arguments": {"project": "demo", "title": "From the bridge", "description": "Made over MCP",
+                "lane": "backlog", "idempotency_key": "bridge-key-0001"}}}),
+    ];
+    let mut child = Command::new(BIN)
+        .args(["mcp", "--profile", "kordlet", "--config", client.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the bridge");
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for line in &lines {
+            writeln!(stdin, "{line}").unwrap();
+        }
+    }
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let answers: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(answers.len(), 4, "stderr: {}", stderr(&output));
+    assert_eq!(answers[0]["result"]["serverInfo"]["name"], "kordlet");
+    assert_eq!(answers[1]["result"]["tools"].as_array().unwrap().len(), 11);
+    let note: Value = serde_json::from_str(answers[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(note["fact"], false, "{}", answers[2]);
+    let card: Value = serde_json::from_str(answers[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(card["project"], "demo", "{}", answers[3]);
+    let (status, body) = get(&controller.url("/api/v2/memory/notes"), Some(ADMIN_TOKEN)).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("the bridge forwards notes"));
+}

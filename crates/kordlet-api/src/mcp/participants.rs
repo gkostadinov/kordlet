@@ -1,4 +1,275 @@
-//! Participants. Not built yet.
+//! Participants (`ARCHITECTURE.md` 9.5, BUILD_PLAN P10-07): a Claude Code or Codex app session the owner pointed at
+//! Kordlet, acting under a token scoped to some projects and bound to the machine it runs on.
+//!
+//! **Who registers.** A registrar, never a participant: the owner (any configured project, the machine named), an
+//! enrolled or configured worker (the projects that worker may serve, the machine is the worker itself), or a brain
+//! token with the `participants:register` scope (its own projects, the machine named). A participant can never widen
+//! what its registrar has.
+//!
+//! **The token.** `kpt.<id>.<secret>`: only its SHA-256 is kept, in the journal's volatile store, so the record is
+//! found by id and the secret compared in constant time. It expires (12 hours unless asked otherwise, at most 7 days),
+//! and it dies with its worker when that node is revoked. The token is shown once, to the registrar; it is accepted
+//! only by the MCP endpoint, never by `/api/v1` or the rest of `/api/v2`, so a participant can do exactly what the
+//! `kordlet` profile's tools let it do and nothing else: it cannot approve, publish, delete or change nodes.
+
+use axum::Router;
+use axum::extract::State;
+use axum::response::Response;
+use axum::routing::post;
+use http::{HeaderMap, StatusCode};
+use kordlet_domain::View;
+use kordlet_types::EntityKind;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::auth::identity::{Identity, Role, token_hash, token_urlsafe};
+use crate::auth::webauthn::ct_eq;
+use crate::errors::{ApiError, V2Error, json_reply};
+use crate::state::AppState;
+
+/// The volatile kind of participant records.
+pub const KIND: EntityKind = EntityKind::new("participant");
+const RECORD: &str = "record";
+/// Every participant token starts with this.
+pub const PREFIX: &str = "kpt.";
+/// How long a participant lives unless asked otherwise.
+pub const DEFAULT_TTL_S: i64 = 12 * 3600;
+/// The longest a participant lives.
+pub const MAX_TTL_S: i64 = 7 * 86_400;
+/// The scope a brain token needs to register participants.
+pub const BRAIN_SCOPE: &str = "participants:register";
+/// The most projects one participant holds.
+pub const MAX_PROJECTS: usize = 20;
+
+/// A registered participant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Participant {
+    pub id: String,
+    pub label: String,
+    pub machine: String,
+    pub projects: Vec<String>,
+    /// The registrar: `owner`, `worker:<id>` or `brain:<name>`.
+    pub registered_by: String,
+    /// The card the session works on, when it said.
+    pub card_id: Option<String>,
+    pub created_us: i64,
+    pub expires_us: i64,
+    token_sha256: String,
+}
+
+impl Participant {
+    /// The actor name of its journal writes.
+    pub fn actor(&self) -> String {
+        format!("participant:{}", self.id)
+    }
+
+    /// Whether it may touch `project`.
+    pub fn may(&self, project: &str) -> bool {
+        self.projects.iter().any(|p| p == project)
+    }
+
+    /// The view a registrar or the owner is shown (never the token's hash).
+    pub fn view(&self) -> Value {
+        json!({"id": self.id, "label": self.label, "machine": self.machine, "projects": self.projects,
+            "registered_by": self.registered_by, "card_id": self.card_id,
+            "created_us": self.created_us, "expires_us": self.expires_us})
+    }
+}
+
+/// What a registrar asks for.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Registration {
+    /// What the session calls itself, 1 to 80 printable characters.
+    pub label: String,
+    /// The machine it runs on; a worker registrar's own id is used whatever is given.
+    #[serde(default)]
+    pub machine: Option<String>,
+    /// The projects, a subset of the registrar's; all of them when absent.
+    #[serde(default)]
+    pub projects: Option<Vec<String>>,
+    #[serde(default)]
+    pub card_id: Option<String>,
+    #[serde(default)]
+    pub ttl_s: Option<i64>,
+}
+
+fn bad(text: &str) -> V2Error {
+    V2Error::coded(ApiError::BadRequest(text.into()), "invalid_registration")
+}
+
+/// The registrar's name, the projects it may hand out and the machine it fixes, if any.
+fn grantable(state: &AppState, registrar: &Identity) -> Result<(String, Vec<String>, Option<String>), V2Error> {
+    let live = state.controller.live();
+    let config = state.controller.config();
+    let configured: Vec<String> = kordlet_domain::config::effective_projects(&*live, &config.domain)
+        .into_keys()
+        .collect();
+    let name = registrar.name.clone().unwrap_or_default();
+    match registrar.role {
+        Role::Admin => Ok(("owner".into(), configured, None)),
+        Role::Worker => {
+            let now = state.auth.now();
+            let mut projects = kordlet_domain::projects::effective_worker_projects(&*live, &config.domain, now)
+                .remove(&name)
+                .unwrap_or_default();
+            if let Some(node) = live.node(&name) {
+                projects.extend(node.projects.clone().into_option().unwrap_or_default());
+            }
+            projects.retain(|p| configured.contains(p));
+            projects.sort();
+            projects.dedup();
+            Ok((format!("worker:{name}"), projects, Some(name)))
+        }
+        Role::Brain => {
+            let (scopes, projects) = state
+                .auth
+                .brain(&name)
+                .ok_or(ApiError::Forbidden("Unknown brain".into()))?;
+            if !scopes.iter().any(|s| s == BRAIN_SCOPE) {
+                return Err(ApiError::Forbidden(format!("Brain token lacks {BRAIN_SCOPE}")).into());
+            }
+            let projects = projects.iter().filter(|p| configured.contains(p)).cloned().collect();
+            Ok((format!("brain:{name}"), projects, None))
+        }
+    }
+}
+
+/// Registers a participant for `registrar`; answers it with its token, which is never shown again.
+pub async fn register(
+    state: &AppState,
+    registrar: &Identity,
+    r: Registration,
+) -> Result<(Participant, String), V2Error> {
+    let (by, allowed, fixed_machine) = grantable(state, registrar)?;
+    let label = r.label.trim().to_string();
+    if !(1..=80).contains(&label.chars().count()) || !crate::mcp::tools_v1::printable(&label) {
+        return Err(bad("label must be 1–80 printable characters"));
+    }
+    let id_ok = |s: &str| s.len() <= 96 && kordlet_domain::projects::support::is_identifier(s);
+    let machine = match (fixed_machine, r.machine) {
+        (Some(own), _) => own,
+        (None, Some(m)) if id_ok(&m) => m,
+        _ => return Err(bad("machine must name the machine the session runs on")),
+    };
+    let projects = match r.projects {
+        None => allowed.clone(),
+        Some(asked) => {
+            if let Some(p) = asked.iter().find(|p| !allowed.contains(p)) {
+                return Err(ApiError::Forbidden(format!("Project {p} is outside the registrar's scope")).into());
+            }
+            let mut asked = asked;
+            asked.sort();
+            asked.dedup();
+            asked
+        }
+    };
+    if projects.is_empty() || projects.len() > MAX_PROJECTS {
+        return Err(bad("a participant needs 1–20 projects within the registrar's scope"));
+    }
+    if let Some(card) = &r.card_id {
+        let project = state
+            .controller
+            .live()
+            .card(card)
+            .map(|c| c.to_v1())
+            .and_then(|c| c.get("project").and_then(Value::as_str).map(str::to_string));
+        if !project.is_some_and(|p| projects.contains(&p)) {
+            return Err(bad("card_id must name a card of the participant's projects"));
+        }
+    }
+    let ttl = r.ttl_s.unwrap_or(DEFAULT_TTL_S);
+    if !(60..=MAX_TTL_S).contains(&ttl) {
+        return Err(bad("ttl_s must be 60 to 604800 seconds"));
+    }
+    let id = hex::encode(crate::auth::identity::random_bytes(8)?);
+    let token = format!("{PREFIX}{id}.{}", token_urlsafe(32)?);
+    let now = state.auth.now().0;
+    let participant = Participant {
+        id: id.clone(),
+        label,
+        machine,
+        projects,
+        registered_by: by,
+        card_id: r.card_id,
+        created_us: now,
+        expires_us: now + ttl * 1_000_000,
+        token_sha256: token_hash(&token),
+    };
+    let value = serde_json::to_value(&participant).map_err(|_| ApiError::Internal)?;
+    state
+        .journal
+        .writer()
+        .submit(move |tx| tx.volatile_put(KIND, &id, RECORD, Some(&value)))
+        .await
+        .map_err(ApiError::from)?;
+    Ok((participant, token))
+}
+
+/// The live participant `id`: unexpired, and its worker not revoked.
+pub async fn load(state: &AppState, id: &str) -> Result<Option<Participant>, ApiError> {
+    if id.len() != 16 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    let pool = state.journal.readers();
+    let key = id.to_string();
+    let value = tokio::task::spawn_blocking(move || pool.volatile(KIND, &key, RECORD))
+        .await
+        .map_err(|_| ApiError::Internal)??;
+    let Some(p) = value.and_then(|v| serde_json::from_value::<Participant>(v).ok()) else {
+        return Ok(None);
+    };
+    if p.expires_us <= state.auth.now().0 {
+        return Ok(None);
+    }
+    if let Some(worker) = p.registered_by.strip_prefix("worker:")
+        && state
+            .controller
+            .live()
+            .node(worker)
+            .is_some_and(|n| n.revoked.clone().into_option() == Some(true))
+    {
+        return Ok(None);
+    }
+    Ok(Some(p))
+}
+
+/// The participant a bearer token belongs to, if it is a live participant token.
+pub async fn resolve(state: &AppState, token: &str) -> Result<Option<Participant>, ApiError> {
+    let Some(rest) = token.strip_prefix(PREFIX) else {
+        return Ok(None);
+    };
+    let Some((id, _)) = rest.split_once('.') else {
+        return Ok(None);
+    };
+    let Some(p) = load(state, id).await? else {
+        return Ok(None);
+    };
+    Ok(ct_eq(token_hash(token).as_bytes(), p.token_sha256.as_bytes()).then_some(p))
+}
+
+/// `POST /api/v2/participants`: a registrar (by bearer token only, so a browser can never be made to do it) registers
+/// a participant and receives its token once.
+async fn post_participant(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, V2Error> {
+    if !headers.contains_key(http::header::AUTHORIZATION) {
+        return Err(ApiError::Forbidden("A registrar's bearer token is required".into()).into());
+    }
+    if headers.contains_key(http::header::ORIGIN) {
+        state.auth.require_exact_origin(&headers)?;
+    }
+    let registrar = state.auth.identify(&headers).await?;
+    let registration: Registration =
+        serde_json::from_slice(&body).map_err(|_| bad("The body does not match the request schema"))?;
+    let (participant, token) = register(&state, &registrar, registration).await?;
+    Ok(json_reply(
+        StatusCode::CREATED,
+        &json!({"participant": participant.view(), "token": token}),
+    ))
+}
 
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
@@ -12,5 +283,5 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 
 /// Registration point: the routes this module serves.
 pub fn routes() -> axum::Router<crate::state::AppState> {
-    axum::Router::new()
+    Router::new().route("/api/v2/participants", post(post_participant))
 }

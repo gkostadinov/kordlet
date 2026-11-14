@@ -249,6 +249,18 @@ fn v1_classify(result: &Value, stage: &str) -> (Option<FailureCode>, Option<Gate
     (classified.failure, classified.gate)
 }
 
+/// The memory store beside the journal (`memory.db`). A store that does not open leaves the controller running
+/// without memory, and says so.
+fn open_memory(data_dir: &Path) -> Option<kordlet_api::state::MemoryStore> {
+    match kordlet_api::state::MemoryStore::open(&data_dir.join("memory.db")) {
+        Ok(store) => Some(store),
+        Err(e) => {
+            tracing::warn!(target: "kordlet::memory", error = %e, "memory is off");
+            None
+        }
+    }
+}
+
 /// Resolves when the process is asked to stop.
 async fn stop_signal() {
     #[cfg(unix)]
@@ -345,6 +357,10 @@ async fn run_controller(boot: Boot) -> Result<(), Failure> {
         auth,
         cfg: Arc::new(ApiConfig::default()),
         v1_classify: Some(v1_classify),
+        services: Arc::new(kordlet_api::state::Services {
+            memory: open_memory(&config.server.data_dir),
+            ..Default::default()
+        }),
     };
     let app = server::app(state, vec![kordlet_compat_v1::routes()]);
     println!("Kordlet controller listening on {bound}");

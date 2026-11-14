@@ -137,6 +137,7 @@ impl Server {
             auth,
             cfg: Arc::new(ApiConfig::default()),
             v1_classify: None,
+            services: Default::default(),
         };
         let app = kordlet_api::server::app(state, vec![kordlet_compat_v1::api::routes()]);
         let public = kordlet_net::listen::tcp(SocketAddr::from(([127, 0, 0, 1], 0)), NetPolicy::new()).unwrap();

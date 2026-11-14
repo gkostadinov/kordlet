@@ -2,5 +2,5 @@
 package = "P10-07"
 
 [added]
-kordlet-api = 8
-kordlet-cli = 3
+kordlet-api = 12
+kordlet-cli = 5

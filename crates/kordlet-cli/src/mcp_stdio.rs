@@ -6,6 +6,11 @@
 //! The private client file is v1's: `{"controller": "<https URL, or http on loopback>", "token_file": "<path>",
 //! "ca_file": "<optional PEM>", "allow_insecure_http": false}`. A request line over 256 KiB stops the bridge rather than
 //! being read as several calls.
+//!
+//! With `--profile kordlet` the token is a registrar's (the owner's, a worker's or a brain's with
+//! `participants:register`). The bridge registers one participant at start (`POST /api/v2/participants`, with the
+//! client file's optional `machine`, `label` and `projects`), keeps its token in memory only, and forwards each line
+//! to the controller's MCP endpoint (`/api/v2/mcp`) under it, carrying the session the controller names.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -33,7 +38,7 @@ pub fn command() -> Command {
             Arg::new("profile")
                 .long("profile")
                 .value_name("NAME")
-                .value_parser(["brain-v1"])
+                .value_parser(["brain-v1", "kordlet"])
                 .default_value("brain-v1")
                 .help("MCP profile to expose"),
         )
@@ -151,6 +156,127 @@ impl Dispatch for Http {
     }
 }
 
+/// The `kordlet` profile: each line goes to the controller's MCP endpoint under the participant's token.
+struct Forward {
+    url: String,
+    token: String,
+    session: Option<String>,
+    client: Client,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Forward {
+    /// The controller's answer to one line, `None` for a notification it accepted.
+    fn forward(&mut self, line: &[u8]) -> Option<Value> {
+        let failed =
+            |text: &str| Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32603, "message": text}}));
+        let mut request = match Request::post(&self.url).and_then(|r| r.bearer(&self.token)) {
+            Ok(r) => r,
+            Err(_) => return failed(UNAVAILABLE),
+        };
+        if let Some(session) = &self.session {
+            request = match request.header("mcp-session-id", session) {
+                Ok(r) => r,
+                Err(_) => return failed(UNAVAILABLE),
+            };
+        }
+        let request = match request.header("content-type", "application/json") {
+            Ok(r) => r.body(line.to_vec()).timeout(Duration::from_secs(60)),
+            Err(_) => return failed(UNAVAILABLE),
+        };
+        let grant = LiveGrant::issue("kordlet MCP bridge");
+        let Ok(response) = self.runtime.block_on(self.client.send(&grant, request)) else {
+            return failed(UNAVAILABLE);
+        };
+        if let Some(session) = response.headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+            self.session = Some(session.to_string());
+        }
+        if response.status.as_u16() == 202 {
+            return None;
+        }
+        match response.json::<Value>() {
+            // Only a JSON-RPC answer passes; a REST error envelope (an expired participant, say) becomes one.
+            Ok(v @ Value::Array(_)) => Some(v),
+            Ok(v @ Value::Object(_)) if v.get("jsonrpc").and_then(Value::as_str) == Some("2.0") => Some(v),
+            _ => failed(&format!(
+                "Controller rejected the request (HTTP {}); check granted scope and project access",
+                response.status.as_u16()
+            )),
+        }
+    }
+}
+
+/// Registers the bridge's participant with the registrar `token`; answers the participant's token.
+fn register(
+    base: &str,
+    token: &str,
+    config: &Value,
+    client: &Client,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<String, String> {
+    let mut body = serde_json::Map::new();
+    let label = config
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("Kordlet MCP bridge");
+    body.insert("label".into(), json!(label));
+    for key in ["machine", "projects", "card_id"] {
+        if let Some(v) = config.get(key) {
+            body.insert(key.into(), v.clone());
+        }
+    }
+    let request = Request::post(&format!("{base}/api/v2/participants"))
+        .and_then(|r| r.bearer(token))
+        .map_err(|_| UNAVAILABLE.to_string())?
+        .json(&Value::Object(body))
+        .timeout(Duration::from_secs(30));
+    let grant = LiveGrant::issue("kordlet MCP bridge");
+    let response = runtime
+        .block_on(client.send(&grant, request))
+        .map_err(|_| UNAVAILABLE.to_string())?;
+    let answer: Value = response.json().map_err(|_| UNAVAILABLE.to_string())?;
+    if response.status.as_u16() != 201 {
+        let why = answer["error"]["message"].as_str().unwrap_or("refused");
+        return Err(format!("the controller refused the registration: {why}"));
+    }
+    answer["token"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| UNAVAILABLE.to_string())
+}
+
+/// Forwards lines from `input` to `forward` and writes the answers, until the input ends or a line is too long.
+fn serve_forward<R: BufRead, W: Write>(forward: &mut dyn FnMut(&[u8]) -> Option<Value>, input: &mut R, output: &mut W) {
+    loop {
+        let mut line = Vec::new();
+        let read = std::io::Read::take(&mut *input, MAX_LINE as u64 + 1).read_until(b'\n', &mut line);
+        match read {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if line.len() > MAX_LINE {
+            let _ = writeln!(
+                output,
+                "{}",
+                json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "Request exceeded bridge limit"}})
+            );
+            let _ = output.flush();
+            return;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let answer = match serde_json::from_slice::<Value>(&line) {
+            Ok(_) => forward(&line),
+            Err(_) => Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Invalid JSON"}})),
+        };
+        if let Some(answer) = answer {
+            let _ = writeln!(output, "{answer}");
+            let _ = output.flush();
+        }
+    }
+}
+
 /// Reads requests from `input` and writes answers to `output` until the input ends or a line is too long.
 pub fn serve<R: BufRead, W: Write>(session: &mut Session, dispatch: &mut dyn Dispatch, input: &mut R, output: &mut W) {
     loop {
@@ -210,14 +336,33 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
     ) else {
         return unavailable();
     };
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    if matches.get_one::<String>("profile").map(String::as_str) == Some("kordlet") {
+        let client = Client::new(policy);
+        let participant = match register(&base, &token, &config, &client, &runtime) {
+            Ok(t) => t,
+            Err(why) => {
+                eprintln!("Kordlet MCP bridge: {why}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut forward = Forward {
+            url: format!("{base}/api/v2/mcp"),
+            token: participant,
+            session: None,
+            client,
+            runtime,
+        };
+        serve_forward(&mut |line| forward.forward(line), &mut stdin.lock(), &mut stdout.lock());
+        return ExitCode::SUCCESS;
+    }
     let mut http = Http {
         base,
         token,
         client: Client::new(policy),
         runtime,
     };
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
     serve(&mut Session::new(), &mut http, &mut stdin.lock(), &mut stdout.lock());
     ExitCode::SUCCESS
 }
@@ -275,6 +420,35 @@ mod tests {
         std::fs::write(dir.path().join("short.token"), "short").unwrap();
         std::fs::set_permissions(dir.path().join("short.token"), std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(read("short.token").is_err(), "fewer than 20 characters is refused");
+    }
+
+    #[test]
+    fn the_kordlet_bridge_forwards_json_lines_and_answers_bad_ones_itself() {
+        let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\nnot json\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        serve_forward(
+            &mut |line| {
+                let v: Value = serde_json::from_slice(line).unwrap();
+                seen.push(v.clone());
+                v.get("id").map(|id| json!({"jsonrpc": "2.0", "id": id, "result": {}}))
+            },
+            &mut input.as_bytes(),
+            &mut out,
+        );
+        assert_eq!(
+            seen.len(),
+            2,
+            "the blank line and the bad line never reach the controller"
+        );
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "an accepted notification has no answer");
+        assert_eq!(lines[0]["id"], 1);
+        assert_eq!(lines[1]["error"]["code"], -32700);
     }
 
     struct Echo;

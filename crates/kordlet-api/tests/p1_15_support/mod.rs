@@ -129,6 +129,7 @@ impl Rig {
             auth: self.auth.clone(),
             cfg: Arc::new(ApiConfig::default()),
             v1_classify: None,
+            services: Default::default(),
         }
     }
 

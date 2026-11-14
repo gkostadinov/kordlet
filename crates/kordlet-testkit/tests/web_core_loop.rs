@@ -114,6 +114,7 @@ async fn the_core_loop_runs_in_a_browser_against_a_rust_controller() {
         auth,
         cfg: Arc::new(ApiConfig::default()),
         v1_classify: Some(classify as kordlet_api::state::V1Classify),
+        services: Default::default(),
     };
     let router = app(state, vec![kordlet_compat_v1::routes()]);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

@@ -1,0 +1,541 @@
+//! P10-07 (part 2) and the memory API of P6-05: participants registered by a registrar, the `kordlet` MCP profile
+//! over HTTP under a participant's scope, and the owner's memory routes.
+
+mod p1_15_support;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use kordlet_api::auth::identity::{Auth, BrainToken, Tokens};
+use kordlet_api::server::app;
+use kordlet_api::state::{ApiConfig, AppState, MemoryStore, Services};
+use kordlet_domain::View;
+use kordlet_domain::entities::card::Card;
+use kordlet_domain::entities::run::V1Entity;
+use kordlet_journal::Journal;
+use kordlet_memory::acl::Scope;
+use kordlet_memory::evidence::EvidenceLink;
+use kordlet_memory::facts::{FactCandidate, Memory, Trust};
+use kordlet_secrets::Secret;
+use kordlet_types::{TsUs, rfc3339};
+use p1_15_support::{ADMIN, ManualClock, open_journal, settings};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const ORIGIN: &str = "http://localhost:8788";
+const REGISTRAR: &str = "registrar-brain-token-0123456789abcdef";
+const READER: &str = "reader-brain-token-0123456789abcdef0";
+
+fn iso(seconds: i64) -> String {
+    rfc3339(TsUs((1_800_000_000 - 3600 + seconds) * TsUs::SECOND))
+}
+
+fn put_card(journal: &Journal, id: &str, project: &str) {
+    let card = Card::from_v1(&json!({"id": id, "project": project, "title": format!("Card {id}"),
+        "lane": "backlog", "revision": 1, "run_history": [], "created_at": iso(0), "updated_at": iso(10)}))
+    .unwrap();
+    let doc = card.to_doc(id, 1);
+    journal.writer().submit(move |tx| tx.put_entity(&doc)).wait().unwrap();
+}
+
+/// A fact per project, with real evidence.
+fn seeded_memory(dir: &std::path::Path) -> MemoryStore {
+    let memory = Memory::new(kordlet_memory::schema::open(&dir.join("memory.db")).unwrap());
+    for (project, statement) in [
+        ("demo", "the exporter of demo writes CSV files"),
+        ("other", "the exporter of other writes parquet files"),
+    ] {
+        let bytes = statement.as_bytes().to_vec();
+        let link = EvidenceLink {
+            locator: format!("file:{project}.md@abc"),
+            sha256: kordlet_types::hash::sha256_hex(&bytes),
+        };
+        let candidate = FactCandidate {
+            scope: Scope::Project(project.into()),
+            subject: "exporter".into(),
+            statement: statement.into(),
+            trust: Trust::Verified,
+            sensitivity: "normal".into(),
+            world_from: None,
+        };
+        memory
+            .assert(
+                &candidate,
+                &[link],
+                &|_| Some(bytes.clone()),
+                1_800_000_000 * TsUs::SECOND - 10,
+            )
+            .unwrap();
+    }
+    MemoryStore::new(memory)
+}
+
+struct Rig {
+    _dir: tempfile::TempDir,
+    state: AppState,
+    router: Router,
+    memory: MemoryStore,
+}
+
+fn rig(with_memory: bool) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new();
+    let journal = open_journal(dir.path(), clock.clone());
+    put_card(&journal, "card-demo", "demo");
+    put_card(&journal, "card-other", "other");
+    let mut config = kordlet_controller::Config::default();
+    for project in ["demo", "other"] {
+        config.domain.projects.insert(
+            project.into(),
+            json!({"authorization": "Test project", "allowed_harnesses": ["claude", "codex"]}),
+        );
+    }
+    let handle = kordlet_testkit::sut::start_controller_with(config, journal.clone(), clock.clone());
+    let tokens = Tokens {
+        admin: Some(Secret::from_string(ADMIN.into())),
+        workers: Vec::new(),
+        brains: vec![
+            BrainToken {
+                name: "registrar".into(),
+                token: Secret::from_string(REGISTRAR.into()),
+                scopes: vec!["participants:register".into()],
+                projects: vec!["demo".into()],
+            },
+            BrainToken {
+                name: "reader".into(),
+                token: Secret::from_string(READER.into()),
+                scopes: vec!["runs:read".into()],
+                projects: vec!["demo".into()],
+            },
+        ],
+    };
+    let auth = Auth::new(
+        journal.clone(),
+        clock.clone(),
+        settings("localhost", ORIGIN),
+        tokens,
+        vec!["127.0.0.1".parse().unwrap()],
+    );
+    let memory = seeded_memory(dir.path());
+    let state = AppState {
+        controller: handle,
+        journal,
+        auth,
+        cfg: Arc::new(ApiConfig::default()),
+        v1_classify: None,
+        services: Arc::new(Services {
+            memory: with_memory.then(|| memory.clone()),
+            ..Default::default()
+        }),
+    };
+    let router = app(state.clone(), Vec::new());
+    Rig {
+        _dir: dir,
+        state,
+        router,
+        memory,
+    }
+}
+
+async fn send(
+    router: &Router,
+    method: &str,
+    path: &str,
+    token: &str,
+    session: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value, Option<String>) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "localhost:8788")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"));
+    if let Some(s) = session {
+        builder = builder.header("mcp-session-id", s);
+    }
+    let mut request = builder
+        .body(body.map_or(Body::empty(), |b| Body::from(b.to_string())))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40_000))));
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let header = response
+        .headers()
+        .get("mcp-session-id")
+        .map(|v| v.to_str().unwrap().to_string());
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null), header)
+}
+
+/// An MCP client of the HTTP transport.
+struct Mcp<'a> {
+    router: &'a Router,
+    token: String,
+    session: String,
+    next: i64,
+}
+
+impl<'a> Mcp<'a> {
+    async fn open(router: &'a Router, token: &str) -> Mcp<'a> {
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "clientInfo": {"name": "test"}}});
+        let (status, answer, session) = send(router, "POST", "/api/v2/mcp", token, None, Some(init)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["result"]["serverInfo"]["name"], "kordlet");
+        let session = session.expect("initialize names the session");
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        let (status, _, _) = send(router, "POST", "/api/v2/mcp", token, Some(&session), Some(note)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        Mcp {
+            router,
+            token: token.into(),
+            session,
+            next: 2,
+        }
+    }
+
+    async fn rpc(&mut self, method: &str, params: Value) -> Value {
+        self.next += 1;
+        let message = json!({"jsonrpc": "2.0", "id": self.next, "method": method, "params": params});
+        let (status, answer, _) = send(
+            self.router,
+            "POST",
+            "/api/v2/mcp",
+            &self.token,
+            Some(&self.session),
+            Some(message),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer
+    }
+
+    /// A tool's answer: `Ok` with the parsed content, or `Err` with the refusal text.
+    async fn tool(&mut self, name: &str, args: Value) -> Result<Value, String> {
+        let answer = self.rpc("tools/call", json!({"name": name, "arguments": args})).await;
+        if let Some(e) = answer.get("error") {
+            return Err(format!("rpc {}: {}", e["code"], e["message"]));
+        }
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap().to_string();
+        if answer["result"]["isError"] == true {
+            Err(text)
+        } else {
+            Ok(serde_json::from_str(&text).unwrap())
+        }
+    }
+}
+
+async fn register(router: &Router, token: &str, body: Value) -> (StatusCode, Value) {
+    let (status, answer, _) = send(router, "POST", "/api/v2/participants", token, None, Some(body)).await;
+    (status, answer)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_owner_reads_memory_and_a_controller_without_memory_says_so() {
+    let r = rig(true);
+    let (status, found, _) = send(&r.router, "GET", "/api/v2/memory/search?q=exporter", ADMIN, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(
+        found["items"].as_array().unwrap().len(),
+        2,
+        "the owner reads every project"
+    );
+    let id = found["items"][0]["fact"]["id"].as_str().unwrap().to_string();
+    let (status, fact, _) = send(
+        &r.router,
+        "GET",
+        &format!("/api/v2/memory/facts/{id}"),
+        ADMIN,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!((status, fact["id"].as_str()), (StatusCode::OK, Some(id.as_str())));
+    let (status, disputes, _) = send(&r.router, "GET", "/api/v2/memory/disputes", ADMIN, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(disputes["items"].as_array().unwrap().is_empty());
+    let (status, _, _) = send(&r.router, "GET", "/api/v2/memory/search?q=exporter", READER, None, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "memory routes are the owner's");
+    let (status, _, _) = send(
+        &r.router,
+        "GET",
+        "/api/v2/memory/search?q=exporter&limit=500",
+        ADMIN,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let bare = rig(false);
+    let (status, answer, _) = send(&bare.router, "GET", "/api/v2/memory/search?q=x1y", ADMIN, None, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(answer["error"]["code"], "memory_unavailable");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registrar_hands_out_no_more_than_it_has_and_the_token_works_only_on_mcp() {
+    let r = rig(true);
+    let (status, refused) = register(&r.router, READER, json!({"label": "s", "machine": "mac"})).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a brain needs participants:register: {refused}"
+    );
+    let (status, refused) = register(
+        &r.router,
+        REGISTRAR,
+        json!({"label": "s", "machine": "mac", "projects": ["other"]}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "no project beyond the registrar's: {refused}"
+    );
+    let (status, refused) = register(&r.router, REGISTRAR, json!({"label": "s"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a brain names the machine: {refused}");
+    let (status, made) = register(
+        &r.router,
+        REGISTRAR,
+        json!({"label": "Claude on the mac", "machine": "mac"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(made["participant"]["projects"], json!(["demo"]));
+    assert_eq!(made["participant"]["registered_by"], "brain:registrar");
+    let token = made["token"].as_str().unwrap().to_string();
+    assert!(token.starts_with("kpt."));
+    // The participant token is not a credential of the REST API: no approvals, nodes, cards or v1 routes.
+    for (method, path) in [
+        ("GET", "/api/v2/cards?project=demo"),
+        ("GET", "/api/v2/approvals"),
+        ("POST", "/api/v2/approvals/a1/decide"),
+        ("GET", "/api/v1/board"),
+        ("GET", "/api/v1/nodes"),
+        ("POST", "/api/v2/participants"),
+    ] {
+        let (status, _, _) = send(&r.router, method, path, &token, None, Some(json!({"label": "x"}))).await;
+        assert!(
+            status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED,
+            "{method} {path} answered {status}"
+        );
+    }
+    // A participant's session is its own: another caller cannot use it.
+    let mcp = Mcp::open(&r.router, &token).await;
+    let ping = json!({"jsonrpc": "2.0", "id": 9, "method": "ping"});
+    let (status, _, _) = send(&r.router, "POST", "/api/v2/mcp", ADMIN, Some(&mcp.session), Some(ping)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = send(
+        &r.router,
+        "POST",
+        "/api/v2/mcp",
+        "kpt.0123456789abcdef.wrong",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a forged participant token is refused");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_participant_works_only_within_its_projects_and_cannot_publish_or_make_facts() {
+    let r = rig(true);
+    let (_, made) = register(
+        &r.router,
+        REGISTRAR,
+        json!({"label": "Claude on the mac", "machine": "mac"}),
+    )
+    .await;
+    let token = made["token"].as_str().unwrap().to_string();
+    let mut mcp = Mcp::open(&r.router, &token).await;
+    let listed = mcp.rpc("tools/list", json!({})).await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 11);
+    for forbidden in ["approve", "publish", "merge", "deploy", "delete", "node"] {
+        assert!(
+            !names.iter().any(|n| n.contains(forbidden)),
+            "no tool may {forbidden}: {names:?}"
+        );
+    }
+    // Memory: its own project's facts only.
+    let hits = mcp
+        .tool("memory_search", json!({"question": "exporter files"}))
+        .await
+        .unwrap();
+    let statements: Vec<&str> = hits["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["statement"].as_str().unwrap())
+        .collect();
+    assert_eq!(statements, ["the exporter of demo writes CSV files"]);
+    assert!(
+        mcp.tool("memory_search", json!({"question": "exporter", "project": "other"}))
+            .await
+            .is_err()
+    );
+    // A note is kept as a note; the number of facts does not change.
+    let facts_before: i64 = r
+        .memory
+        .with(|m| {
+            m.conn()
+                .query_row("SELECT count(*) FROM facts", [], |row| row.get(0))
+                .unwrap()
+        })
+        .await
+        .unwrap();
+    let noted = mcp
+        .tool(
+            "memory_note",
+            json!({"subject": "exporter", "text": "the exporter also writes JSON since today"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (noted["kept_as"].as_str(), noted["fact"].as_bool()),
+        (Some("note"), Some(false))
+    );
+    let facts_after: i64 = r
+        .memory
+        .with(|m| {
+            m.conn()
+                .query_row("SELECT count(*) FROM facts", [], |row| row.get(0))
+                .unwrap()
+        })
+        .await
+        .unwrap();
+    assert_eq!(facts_before, facts_after, "memory_note never creates a fact");
+    let (_, notes, _) = send(&r.router, "GET", "/api/v2/memory/notes", ADMIN, None, None).await;
+    assert_eq!(
+        notes["items"][0]["author"],
+        format!("participant:{}", made["participant"]["id"].as_str().unwrap())
+    );
+    // Cards: its project only; a card it creates may not merge or deploy.
+    assert!(mcp.tool("card_get", json!({"card_id": "card-demo"})).await.is_ok());
+    assert!(mcp.tool("card_get", json!({"card_id": "card-other"})).await.is_err());
+    assert!(
+        mcp.tool("card_get", json!({"card_id": "../card-demo"}))
+            .await
+            .unwrap_err()
+            .starts_with("rpc -32602"),
+        "an argument that is not an identifier never reaches a lookup"
+    );
+    assert!(
+        mcp.tool(
+            "atlas_lookup",
+            json!({"path": "src/../../etc", "base_tree": "a".repeat(40)})
+        )
+        .await
+        .unwrap_err()
+        .starts_with("rpc -32602")
+    );
+    let created = mcp
+        .tool(
+            "card_create",
+            json!({"title": "Add JSON export", "description": "Export JSON as well", "lane": "backlog",
+                "idempotency_key": "participant-key-1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["project"], "demo");
+    let again = mcp
+        .tool(
+            "card_create",
+            json!({"title": "Add JSON export", "description": "Export JSON as well", "lane": "backlog",
+                "idempotency_key": "participant-key-1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["id"], again["id"], "the same key never creates twice");
+    let card = r
+        .state
+        .controller
+        .live()
+        .card(created["id"].as_str().unwrap())
+        .unwrap()
+        .to_v1();
+    let permissions = &card["terminal_permissions"];
+    assert_eq!(
+        (permissions["merge"].as_bool(), permissions["deploy"].as_bool()),
+        (Some(false), Some(false)),
+        "{card}"
+    );
+    assert!(
+        mcp.tool(
+            "card_create",
+            json!({"project": "other", "title": "t", "description": "d",
+            "idempotency_key": "participant-key-2"})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        mcp.tool("campaign_brief", json!({"campaign_id": "c1"}))
+            .await
+            .unwrap_err()
+            .contains("owner registered")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registrar_session_registers_itself_once_and_keeps_its_participant() {
+    let r = rig(true);
+    let mut mcp = Mcp::open(&r.router, REGISTRAR).await;
+    let me = mcp
+        .tool(
+            "participant_register",
+            json!({"label": "Codex on the mac", "machine": "mac"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(me["projects"], json!(["demo"]));
+    assert!(
+        me.get("token").is_none(),
+        "the session's token is never shown to the model"
+    );
+    assert!(
+        mcp.tool("participant_register", json!({"label": "again"}))
+            .await
+            .unwrap_err()
+            .contains("already")
+    );
+    assert!(mcp.tool("card_get", json!({"card_id": "card-demo"})).await.is_ok());
+    // The owner's session registers with defaults on its first tool call.
+    let mut owner = Mcp::open(&r.router, ADMIN).await;
+    let cards = owner.tool("cards_list", json!({"project": "other"})).await.unwrap();
+    assert_eq!(cards["items"][0]["id"], "card-other");
+    assert!(
+        owner
+            .tool("cards_list", json!({}))
+            .await
+            .unwrap_err()
+            .contains("project is required"),
+        "an owner's participant holds every project, so it names one"
+    );
+    let ended = send(&r.router, "DELETE", "/api/v2/mcp", ADMIN, Some(&owner.session), None).await;
+    assert_eq!(ended.0, StatusCode::NO_CONTENT);
+    let ping = json!({"jsonrpc": "2.0", "id": 9, "method": "ping"});
+    let (status, _, _) = send(
+        &r.router,
+        "POST",
+        "/api/v2/mcp",
+        ADMIN,
+        Some(&owner.session),
+        Some(ping),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

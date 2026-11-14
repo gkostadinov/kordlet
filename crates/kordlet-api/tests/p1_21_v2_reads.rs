@@ -143,6 +143,7 @@ fn seeded(with_classifier: bool) -> (tempfile::TempDir, AppState, Router) {
         auth,
         cfg: Arc::new(ApiConfig::default()),
         v1_classify: with_classifier.then_some(classify as kordlet_api::state::V1Classify),
+        services: Default::default(),
     };
     let router = app(state.clone(), Vec::new());
     (dir, state, router)

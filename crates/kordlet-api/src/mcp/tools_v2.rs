@@ -1,4 +1,445 @@
-//! Tools v2. Not built yet.
+//! Profile `kordlet` (`ARCHITECTURE.md` 9.5, BUILD_PLAN P10-07): the native tools a participant uses, answered in
+//! the controller under the participant's own scope.
+//!
+//! Stage 1 (this module): `participant_register`, `memory_search`, `memory_get`, `memory_note`, `atlas_lookup`,
+//! `cards_list`, `card_get`, `card_create`, `card_steer`, `run_get` and `campaign_brief`. Later stages add
+//! `effect_request`, `approvals_request` and `approvals_wait`, and the successors of the hub verbs. Names use `_`, not
+//! `.`, because model APIs accept only `[A-Za-z0-9_-]` in a tool name.
+//!
+//! Every schema is closed and validated with v1's validator before anything runs. Every tool checks the project of
+//! what it touches against the participant's projects. There is no tool that approves, publishes, merges, deletes or
+//! changes a node, and a card a participant creates may not merge or deploy without the owner. `memory_note` keeps a
+//! note, never a fact: a fact needs evidence and goes through consolidation.
+
+use serde_json::{Map, Value, json};
+
+use super::participants::{self, Participant, Registration};
+use crate::auth::identity::{Identity, Role};
+use crate::errors::{ApiError, V2Error};
+use crate::state::AppState;
+use kordlet_domain::View;
+
+const ID: &str = "^[A-Za-z0-9][A-Za-z0-9_.-]*$";
+
+fn id_schema(description: &str) -> Value {
+    json!({"type": "string", "minLength": 1, "maxLength": 96, "pattern": ID, "description": description})
+}
+
+fn text_schema(min: i64, max: i64, description: &str) -> Value {
+    json!({"type": "string", "minLength": min, "maxLength": max, "description": description})
+}
+
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({"name": name, "description": description, "inputSchema": {"type": "object", "properties": properties,
+        "required": required, "additionalProperties": false}})
+}
+
+/// The tool table of the profile.
+pub fn tools() -> &'static Value {
+    static TOOLS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    TOOLS.get_or_init(|| {
+        let project = id_schema("Project id; needed when the participant holds more than one project");
+        let key = text_schema(8, 128, "Idempotency key: the same key retried never acts twice");
+        Value::Array(vec![
+            tool(
+                "participant_register",
+                "Say who this session is: a label, and optionally fewer projects or the card it works on. Without it the session registers with defaults on its first tool call.",
+                json!({"label": text_schema(1, 80, "What this session calls itself"),
+                    "projects": {"type": "array", "minItems": 1, "maxItems": 20, "items": id_schema("Project id")},
+                    "card_id": id_schema("The card this session works on"),
+                    "machine": id_schema("The machine this session runs on (a worker registrar's own id wins)")}),
+                &["label"],
+            ),
+            tool(
+                "memory_search",
+                "Search Kordlet's memory for facts relevant to a question, within this participant's scope.",
+                json!({"question": text_schema(1, 500, "The question"), "project": project,
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 20}}),
+                &["question"],
+            ),
+            tool(
+                "memory_get",
+                "Read one fact by id, if it is within this participant's scope.",
+                json!({"fact_id": id_schema("Fact id")}),
+                &["fact_id"],
+            ),
+            tool(
+                "memory_note",
+                "Ask memory to remember something. It is kept as a note for consolidation, never as a fact.",
+                json!({"subject": text_schema(1, 200, "What the note is about"),
+                    "text": text_schema(1, 4000, "What to remember, with where it was seen"),
+                    "project": project.clone(),
+                    "scope": {"type": "string", "enum": ["project", "machine", "task"],
+                        "description": "Where the note belongs (default project; task needs the session's card)"}}),
+                &["subject", "text"],
+            ),
+            tool(
+                "atlas_lookup",
+                "The summary of a subtree of a project, only if it was made for the given Git tree hash.",
+                json!({"project": project.clone(), "path": text_schema(1, 500, "Path of the subtree, relative to the repository root"),
+                    "base_tree": {"type": "string", "pattern": "^[0-9a-fA-F]{40,64}$", "description": "The tree hash of that path at the session's base"}}),
+                &["path", "base_tree"],
+            ),
+            tool(
+                "cards_list",
+                "The cards of a project, most recently changed first, paged.",
+                json!({"project": project.clone(), "lane": id_schema("Only cards in this lane"),
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                    "cursor": text_schema(1, 200, "The next value of the previous page")}),
+                &[],
+            ),
+            tool(
+                "card_get",
+                "One card with its current run and step.",
+                json!({"card_id": id_schema("Card id")}),
+                &["card_id"],
+            ),
+            tool(
+                "card_create",
+                "Hand work to the swarm: create a card. It may not merge or deploy without the owner.",
+                json!({"project": project.clone(), "title": text_schema(1, 200, "Title"),
+                    "description": text_schema(1, 20000, "What the card asks for"),
+                    "lane": {"type": "string", "enum": ["plan", "backlog"], "description": "plan starts at once (default); backlog waits"},
+                    "idempotency_key": key.clone()}),
+                &["title", "description", "idempotency_key"],
+            ),
+            tool(
+                "card_steer",
+                "Give guidance to the running step of a card.",
+                json!({"card_id": id_schema("Card id"), "text": text_schema(1, 8000, "The guidance"),
+                    "mode": {"type": "string", "enum": ["queue", "interrupt", "redirect"]},
+                    "idempotency_key": key}),
+                &["card_id", "text", "mode", "idempotency_key"],
+            ),
+            tool(
+                "run_get",
+                "One run with its steps.",
+                json!({"run_id": id_schema("Run id")}),
+                &["run_id"],
+            ),
+            tool(
+                "campaign_brief",
+                "What a session of a campaign is told at its start. Only for participants the owner registered.",
+                json!({"campaign_id": id_schema("Campaign id")}),
+                &["campaign_id"],
+            ),
+        ])
+    })
+}
+
+/// The input schema of a tool.
+pub fn schema(name: &str) -> Option<&'static Value> {
+    tools()
+        .as_array()?
+        .iter()
+        .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
+        .and_then(|t| t.get("inputSchema"))
+}
+
+/// Who a session acts as: a participant, or a registrar whose session has not registered yet.
+#[derive(Debug, Clone)]
+pub enum Actor {
+    Participant(Participant),
+    Registrar(Identity),
+}
+
+/// What a tool call does: `Err` is a JSON-RPC `-32602` (the arguments), `Ok(Err)` a refusal the model sees.
+pub type Outcome = Result<Result<Value, String>, String>;
+
+fn s<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str)
+}
+
+fn refusal(e: V2Error) -> String {
+    let code = e.code();
+    format!("{} ({code})", e.cause.message())
+}
+
+/// The project a call is about: the one asked for, which must be the participant's, or its only one.
+fn project_of(p: &Participant, args: &Map<String, Value>) -> Result<Result<String, String>, String> {
+    match s(args, "project") {
+        Some(project) if p.may(project) => Ok(Ok(project.to_string())),
+        Some(project) => Ok(Err(format!("Project {project} is outside this participant's projects"))),
+        None if p.projects.len() == 1 => Ok(Ok(p.projects[0].clone())),
+        None => Err("project is required: this participant holds more than one".into()),
+    }
+}
+
+fn principal(p: &Participant, project: &str) -> kordlet_memory::acl::Principal {
+    kordlet_memory::acl::Principal::Session {
+        project: project.to_string(),
+        machine: p.machine.clone(),
+        target: String::new(),
+        task: p.card_id.clone().unwrap_or_default(),
+        grants: Vec::new(),
+    }
+}
+
+fn card_project(state: &AppState, card_id: &str) -> Option<String> {
+    let card = state.controller.live().card(card_id)?.to_v1();
+    card.get("project").and_then(Value::as_str).map(str::to_string)
+}
+
+/// Runs one tool for a session that acts as `actor`. A registrar's session is registered first (with defaults, unless
+/// the call is `participant_register`), and `actor` then holds the participant.
+pub async fn call(state: &AppState, actor: &mut Actor, name: &str, args: &Value) -> Outcome {
+    let schema = schema(name).ok_or_else(|| "Unknown tool".to_string())?;
+    super::tools_v1::validate(args, schema)?;
+    let args = args.as_object().cloned().unwrap_or_default();
+    if name == "participant_register" {
+        return Ok(register(state, actor, &args).await);
+    }
+    if let Actor::Registrar(_) = actor {
+        let label = json!({"label": "MCP session"});
+        if let Err(text) = register(state, actor, label.as_object().unwrap_or(&Map::new())).await {
+            return Ok(Err(text));
+        }
+    }
+    let Actor::Participant(p) = actor else {
+        return Ok(Err("This session is not registered".into()));
+    };
+    let p = p.clone();
+    run(state, &p, name, &args).await
+}
+
+async fn register(state: &AppState, actor: &mut Actor, args: &Map<String, Value>) -> Result<Value, String> {
+    let Actor::Registrar(registrar) = actor else {
+        return Err("This session already acts as a registered participant".into());
+    };
+    let registration = Registration {
+        label: s(args, "label").unwrap_or_default().to_string(),
+        machine: s(args, "machine").map(str::to_string),
+        projects: args
+            .get("projects")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()),
+        card_id: s(args, "card_id").map(str::to_string),
+        ttl_s: None,
+    };
+    let registrar = registrar.clone();
+    // The owner names no machine of its own: a session it registers runs where the owner's client runs.
+    let registration = if registrar.role == Role::Admin && registration.machine.is_none() {
+        Registration {
+            machine: Some("owner-client".into()),
+            ..registration
+        }
+    } else {
+        registration
+    };
+    let (participant, _token) = participants::register(state, &registrar, registration)
+        .await
+        .map_err(refusal)?;
+    let view = participant.view();
+    *actor = Actor::Participant(participant);
+    Ok(view)
+}
+
+async fn run(state: &AppState, p: &Participant, name: &str, args: &Map<String, Value>) -> Outcome {
+    let now = state.auth.now().0;
+    Ok(match name {
+        "memory_search" => {
+            let project = match project_of(p, args)? {
+                Ok(project) => project,
+                Err(text) => return Ok(Err(text)),
+            };
+            let question = s(args, "question").unwrap_or_default().to_string();
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
+            let store = crate::v2::memory::store(state).map_err(refusal);
+            match store {
+                Err(text) => Err(text),
+                Ok(store) => {
+                    let who = principal(p, &project);
+                    let hits = store
+                        .with(move |m| {
+                            kordlet_memory::retrieve::search(
+                                m,
+                                &who,
+                                &question,
+                                kordlet_memory::asof::AsOf::now(now),
+                                limit,
+                            )
+                        })
+                        .await
+                        .map_err(|e| e.message())?;
+                    Ok(
+                        json!({"items": hits.iter().map(|h| json!({"id": h.fact.id, "scope": h.fact.scope.key(),
+                        "subject": h.fact.subject, "statement": h.fact.statement, "trust": h.fact.trust.as_str()}))
+                        .collect::<Vec<_>>()}),
+                    )
+                }
+            }
+        }
+        "memory_get" => {
+            let id = s(args, "fact_id").unwrap_or_default().to_string();
+            let store = match crate::v2::memory::store(state) {
+                Ok(store) => store,
+                Err(e) => return Ok(Err(refusal(e))),
+            };
+            let readers: Vec<_> = p.projects.iter().map(|project| principal(p, project)).collect();
+            let fact = store
+                .with(move |m| {
+                    m.get(&id)
+                        .filter(|f| readers.iter().any(|r| kordlet_memory::retrieve::may_read(r, f)))
+                })
+                .await
+                .map_err(|e| e.message())?;
+            fact.map(|f| crate::v2::memory::fact_json(&f))
+                .ok_or_else(|| "No such fact within this participant's scope".to_string())
+        }
+        "memory_note" => {
+            let project = match project_of(p, args)? {
+                Ok(project) => project,
+                Err(text) => return Ok(Err(text)),
+            };
+            use kordlet_memory::acl::Scope;
+            let scope = match s(args, "scope").unwrap_or("project") {
+                "machine" => Scope::Machine(p.machine.clone()),
+                "task" => match &p.card_id {
+                    Some(card) => Scope::Task(card.clone()),
+                    None => {
+                        return Ok(Err(
+                            "A task note needs the session's card (participant_register card_id)".into(),
+                        ));
+                    }
+                },
+                _ => Scope::Project(project.clone()),
+            };
+            let store = match crate::v2::memory::store(state) {
+                Ok(store) => store,
+                Err(e) => return Ok(Err(refusal(e))),
+            };
+            let (who, author) = (principal(p, &project), p.actor());
+            let (subject, text) = (
+                s(args, "subject").unwrap_or_default().to_string(),
+                s(args, "text").unwrap_or_default().to_string(),
+            );
+            let noted = store
+                .with(move |m| m.note(&who, &scope, &subject, &text, &author, now))
+                .await
+                .map_err(|e| e.message())?;
+            noted
+                .map(|id| json!({"note_id": id, "kept_as": "note", "fact": false}))
+                .map_err(|e| e.to_string())
+        }
+        "atlas_lookup" => {
+            let project = match project_of(p, args)? {
+                Ok(project) => project,
+                Err(text) => return Ok(Err(text)),
+            };
+            let path = s(args, "path").unwrap_or_default().to_string();
+            if path.starts_with('/') || path.split('/').any(|seg| seg == "..") || path.chars().any(char::is_control) {
+                return Err("path must be relative, inside the repository, without control characters".into());
+            }
+            let base = s(args, "base_tree").unwrap_or_default().to_ascii_lowercase();
+            let store = match crate::v2::memory::store(state) {
+                Ok(store) => store,
+                Err(e) => return Ok(Err(refusal(e))),
+            };
+            let summary = store
+                .with(move |m| kordlet_memory::atlas::lookup(m.conn(), &project, &path, &base))
+                .await
+                .map_err(|e| e.message())?;
+            Ok(json!({"summary": summary}))
+        }
+        "cards_list" => {
+            let project = match project_of(p, args)? {
+                Ok(project) => project,
+                Err(text) => return Ok(Err(text)),
+            };
+            let q = crate::v2::cards::ListQuery {
+                project: Some(project),
+                lane: s(args, "lane").map(str::to_string),
+                limit: args.get("limit").and_then(Value::as_u64).map(|n| n as usize),
+                cursor: s(args, "cursor").map(str::to_string),
+            };
+            let (live, config) = (state.controller.live(), state.controller.config());
+            let page = tokio::task::spawn_blocking(move || crate::v2::cards::list(&*live, &config.domain, &q))
+                .await
+                .map_err(|_| ApiError::Internal.message())?;
+            page.map(|page| serde_json::to_value(page).unwrap_or(Value::Null))
+                .map_err(refusal)
+        }
+        "card_get" => {
+            let id = s(args, "card_id").unwrap_or_default();
+            match card_project(state, id) {
+                Some(project) if p.may(&project) => {
+                    let live = state.controller.live();
+                    let card = live.card(id).map(|c| c.to_v1()).unwrap_or(Value::Null);
+                    Ok(serde_json::to_value(crate::v2::cards::card_view(&*live, &card)).unwrap_or(Value::Null))
+                }
+                _ => Err("No such card within this participant's projects".into()),
+            }
+        }
+        "card_create" => {
+            let project = match project_of(p, args)? {
+                Ok(project) => project,
+                Err(text) => return Ok(Err(text)),
+            };
+            let key = s(args, "idempotency_key").unwrap_or_default();
+            if !kordlet_types::api::common::valid_idempotency_key(key) {
+                return Err("idempotency_key must be 8–128 plain characters".into());
+            }
+            let create = kordlet_types::api::cards::CardCreate {
+                project,
+                title: s(args, "title").unwrap_or_default().to_string(),
+                description: s(args, "description").unwrap_or_default().to_string(),
+                lane: s(args, "lane").map(str::to_string),
+                target_branch: None,
+            };
+            let mut permissions = Map::new();
+            permissions.insert("merge".into(), Value::Bool(false));
+            permissions.insert("deploy".into(), Value::Bool(false));
+            let key = format!("{}:{key}", p.actor());
+            crate::v2::cards::create_card(state, &p.actor(), create, &key, permissions)
+                .await
+                .map(|card| serde_json::to_value(card).unwrap_or(Value::Null))
+                .map_err(refusal)
+        }
+        "card_steer" => {
+            let id = s(args, "card_id").unwrap_or_default().to_string();
+            if !card_project(state, &id).is_some_and(|project| p.may(&project)) {
+                return Ok(Err("No such card within this participant's projects".into()));
+            }
+            let key = s(args, "idempotency_key").unwrap_or_default();
+            if !kordlet_types::api::common::valid_idempotency_key(key) {
+                return Err("idempotency_key must be 8–128 plain characters".into());
+            }
+            let mode = match s(args, "mode") {
+                Some("interrupt") => kordlet_types::api::cards::SteerMode::Interrupt,
+                Some("redirect") => kordlet_types::api::cards::SteerMode::Redirect,
+                _ => kordlet_types::api::cards::SteerMode::Queue,
+            };
+            let request = kordlet_types::api::cards::SteerRequest {
+                text: s(args, "text").unwrap_or_default().to_string(),
+                mode,
+            };
+            let key = format!("{}:{key}", p.actor());
+            crate::v2::cards::steer_card(state, &p.actor(), id, request, &key)
+                .await
+                .map(|steer| serde_json::to_value(steer).unwrap_or(Value::Null))
+                .map_err(refusal)
+        }
+        "run_get" => {
+            let id = s(args, "run_id").unwrap_or_default();
+            let live = state.controller.live();
+            match crate::v2::cards::run_view(&*live, id) {
+                Some(run) if p.may(&run.project) => Ok(serde_json::to_value(run).unwrap_or(Value::Null)),
+                _ => Err("No such run within this participant's projects".into()),
+            }
+        }
+        "campaign_brief" => {
+            if p.registered_by != "owner" {
+                return Ok(Err("Campaign briefs are for participants the owner registered".into()));
+            }
+            let id = s(args, "campaign_id").unwrap_or_default();
+            let live = state.controller.live();
+            kordlet_domain::campaign::brief(&*live, id)
+                .map(|b| crate::v2::campaigns::brief_json(&b))
+                .ok_or_else(|| "No such campaign".to_string())
+        }
+        _ => return Err("Unknown tool".into()),
+    })
+}
 
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {

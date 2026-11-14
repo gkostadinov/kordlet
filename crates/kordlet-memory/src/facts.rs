@@ -90,8 +90,25 @@ pub enum Rejected {
     NotOwner,
     #[error("the fact is no longer current")]
     NotCurrent,
+    #[error(transparent)]
+    Denied(#[from] Denied),
+    #[error("a note needs a subject of 1 to 200 characters and a text of 1 to 4000")]
+    InvalidNote,
     #[error("the store: {0}")]
     Store(String),
+}
+
+/// What a session asked memory to remember. A note is never a fact: consolidation may turn it into a candidate,
+/// which needs evidence like any other before it is asserted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Note {
+    pub id: String,
+    pub scope: Scope,
+    pub subject: String,
+    pub text: String,
+    /// Who wrote it (`participant:<id>`, `session:<id>`, `owner`).
+    pub author: String,
+    pub at_us: i64,
 }
 
 fn store(e: rusqlite::Error) -> Rejected {
@@ -303,6 +320,104 @@ impl Memory {
             .collect())
     }
 
+    /// Keeps a note in `scope`. A session notes only into its own project, machine, target or task, never into
+    /// global memory or another project, grant or not.
+    pub fn note(
+        &self,
+        principal: &Principal,
+        scope: &Scope,
+        subject: &str,
+        text: &str,
+        author: &str,
+        now_us: i64,
+    ) -> Result<String, Rejected> {
+        let (subject, text) = (subject.trim(), text.trim());
+        if !(1..=200).contains(&subject.chars().count()) || !(1..=4000).contains(&text.chars().count()) {
+            return Err(Rejected::InvalidNote);
+        }
+        if matches!(principal, Principal::Session { .. }) && *scope == Scope::Global {
+            return Err(Denied(scope.key()).into());
+        }
+        check(principal, scope, None)?;
+        let n: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM notes", [], |r| r.get(0))
+            .map_err(store)?;
+        let digest = kordlet_types::hash::sha256_hex(format!("{now_us}:{n}:{author}:{text}").as_bytes());
+        let id = format!("N-{}", &digest[..12]);
+        self.conn
+            .execute(
+                "INSERT INTO notes(id, scope, subject, text, author, at_us) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, scope.key(), subject, text, author, now_us],
+            )
+            .map_err(store)?;
+        Ok(id)
+    }
+
+    /// The newest notes, at most `limit`, of `scope` or of every scope `principal` may read.
+    pub fn notes(&self, principal: &Principal, scope: Option<&Scope>, limit: usize) -> Result<Vec<Note>, Denied> {
+        if let Some(s) = scope {
+            check(principal, s, None)?;
+        }
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT id, scope, subject, text, author, at_us FROM notes ORDER BY at_us DESC, id DESC")
+        else {
+            return Ok(Vec::new());
+        };
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })
+            .map(|rows| rows.flatten().collect::<Vec<_>>())
+            .unwrap_or_default();
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, key, subject, text, author, at_us)| {
+                let note_scope = Scope::parse(&key)?;
+                let wanted = scope.is_none_or(|s| *s == note_scope);
+                (wanted && check(principal, &note_scope, None).is_ok()).then_some(Note {
+                    id,
+                    scope: note_scope,
+                    subject,
+                    text,
+                    author,
+                    at_us,
+                })
+            })
+            .take(limit)
+            .collect())
+    }
+
+    /// The current facts that contradict another current fact, each pair once, for the owner to settle.
+    pub fn disputes(&self, limit: usize) -> Vec<(Fact, Fact)> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, disputed_with FROM facts WHERE disputed_with IS NOT NULL AND id < disputed_with
+             AND tombstone IS NULL AND system_to_us IS NULL ORDER BY system_from_us DESC, id",
+        ) else {
+            return Vec::new();
+        };
+        let pairs: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default();
+        pairs
+            .into_iter()
+            .filter_map(|(a, b)| {
+                let (a, b) = (self.get(&a)?, self.get(&b)?);
+                (b.system.1.is_none() && b.disputed_with.as_deref() == Some(a.id.as_str())).then_some((a, b))
+            })
+            .take(limit)
+            .collect()
+    }
+
     /// A purged fact's tombstone.
     pub fn tombstone(&self, id: &str) -> Option<String> {
         self.conn
@@ -502,5 +617,74 @@ mod tests {
             m.query(&session, &Scope::Project("demo".into()), None, AsOf::now(6))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_note_is_never_a_fact_and_a_session_notes_only_into_its_own_scopes() {
+        let (_d, m) = memory();
+        let session = Principal::Session {
+            project: "demo".into(),
+            machine: "mac".into(),
+            target: "t".into(),
+            task: "c1".into(),
+            grants: vec![crate::acl::Grant {
+                project: "other".into(),
+                digest: "d".into(),
+            }],
+        };
+        let demo = Scope::Project("demo".into());
+        let id = m
+            .note(
+                &session,
+                &demo,
+                "exporter",
+                "the exporter now writes JSON too",
+                "participant:p1",
+                5,
+            )
+            .unwrap();
+        assert!(id.starts_with("N-"));
+        let facts: i64 = m
+            .conn()
+            .query_row("SELECT count(*) FROM facts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(facts, 0, "a note creates no fact");
+        assert!(crate::retrieve::search(&m, &session, "exporter JSON", AsOf::now(6), 10).is_empty());
+        for scope in [Scope::Global, Scope::Project("other".into())] {
+            assert!(matches!(
+                m.note(&session, &scope, "s", "t", "participant:p1", 6),
+                Err(Rejected::Denied(_))
+            ));
+        }
+        assert!(matches!(
+            m.note(&session, &demo, " ", "t", "participant:p1", 6),
+            Err(Rejected::InvalidNote)
+        ));
+        assert!(
+            m.note(&Principal::Owner, &Scope::Global, "owner", "a global note", "owner", 7)
+                .is_ok()
+        );
+        let seen = m.notes(&session, None, 10).unwrap();
+        assert_eq!(seen.len(), 2, "a session sees its own scopes' notes and global ones");
+        assert_eq!(m.notes(&Principal::Owner, None, 10).unwrap().len(), 2);
+        assert!(m.notes(&session, Some(&Scope::Project("other".into())), 10).is_err());
+    }
+
+    #[test]
+    fn disputes_list_each_current_pair_once() {
+        let (_d, m) = memory();
+        let (ev, resolve) = evidence("the exporter writes CSV");
+        let a = m
+            .assert(&candidate("writes CSV", Trust::Verified), &ev, &resolve, 10)
+            .unwrap();
+        let b = m
+            .assert(&candidate("writes JSON", Trust::Verified), &ev, &resolve, 11)
+            .unwrap();
+        assert!(m.disputes(10).is_empty());
+        m.dispute(&a, &b).unwrap();
+        let pairs = m.disputes(10);
+        assert_eq!(pairs.len(), 1);
+        let ids = [pairs[0].0.id.clone(), pairs[0].1.id.clone()];
+        assert!(ids.contains(&a) && ids.contains(&b));
     }
 }

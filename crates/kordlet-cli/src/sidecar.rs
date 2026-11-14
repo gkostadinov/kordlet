@@ -432,6 +432,7 @@ impl Sidecar {
             auth,
             cfg: Arc::new(ApiConfig::default()),
             v1_classify: Some(classify),
+            services: Default::default(),
         };
         let listener = kordlet_net::listen::tcp(opts.listen, NetPolicy::new())?;
         let addr = listener

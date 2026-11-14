@@ -240,6 +240,21 @@ async fn post_card(
     require_owner(&caller)?;
     let key = mutation_key(&state, &headers)?;
     let create: CardCreate = strict(&body)?;
+    let mut permissions = Map::new();
+    permissions.insert("merge".into(), Value::Bool(true));
+    permissions.insert("deploy".into(), Value::Bool(true));
+    let card = create_card(&state, "owner", create, &key, permissions).await?;
+    Ok(json_ok(StatusCode::CREATED, &card))
+}
+
+/// Creates a card for `actor` under the idempotency key, with the terminal permissions it may land with.
+pub(crate) async fn create_card(
+    state: &AppState,
+    actor: &str,
+    create: CardCreate,
+    key: &str,
+    permissions: Map<String, Value>,
+) -> Result<CardView, V2Error> {
     let mut v1 = Map::new();
     v1.insert("project".into(), json!(create.project));
     v1.insert("title".into(), json!(create.title));
@@ -259,18 +274,15 @@ async fn post_card(
         v1.insert("target_branch".into(), json!(branch));
     }
     v1.insert("idempotency_key".into(), json!(format!("v2:{key}")));
-    let mut permissions = Map::new();
-    permissions.insert("merge".into(), Value::Bool(true));
-    permissions.insert("deploy".into(), Value::Bool(true));
     let reply = state
         .controller
         .submit(Submission::new(
             Command::Card(kordlet_domain::command::card::Cmd::Create {
                 body: v1,
-                actor: "owner".into(),
+                actor: actor.into(),
                 terminal_permissions: permissions,
             }),
-            Actor::new("owner"),
+            Actor::new(actor),
         ))
         .await
         .map_err(ApiError::from)?;
@@ -280,7 +292,7 @@ async fn post_card(
     let live = state.controller.live();
     let id = text(&card, "id").to_string();
     let stored = live.card(&id).map(|c| c.to_v1()).unwrap_or(card);
-    Ok(json_ok(StatusCode::CREATED, &card_view(&*live, &stored)))
+    Ok(card_view(&*live, &stored))
 }
 
 /// The moves made under recent idempotency keys: key to (card, lane, answer). The domain's move has no idempotency
@@ -431,6 +443,18 @@ async fn post_steer(
     require_owner(&caller)?;
     let key = mutation_key(&state, &headers)?;
     let request: SteerRequest = strict(&body)?;
+    let view = steer_card(&state, "owner", card_id, request, &key).await?;
+    Ok(json_ok(StatusCode::ACCEPTED, &view))
+}
+
+/// Steers the running step of a card for `actor` under the idempotency key.
+pub(crate) async fn steer_card(
+    state: &AppState,
+    actor: &str,
+    card_id: String,
+    request: SteerRequest,
+    key: &str,
+) -> Result<SteerView, V2Error> {
     let guidance = request.text.trim();
     if !(1..=8000).contains(&guidance.chars().count()) {
         return Err(ApiError::BadRequest("Steering text must contain 1–8000 characters".into()).into());
@@ -464,7 +488,7 @@ async fn post_steer(
             delivery: delivery_of(text(&steer, "status")),
             reason: opt(&steer, "reason").or_else(|| opt(&steer, "error")),
         };
-        return Ok(json_ok(StatusCode::ACCEPTED, &view));
+        return Ok(view);
     }
     let step_id = {
         let live = state.controller.live();
@@ -481,7 +505,7 @@ async fn post_steer(
                 job_id: step_id.clone(),
                 body: v1,
             }),
-            Actor::new("owner"),
+            Actor::new(actor),
         ))
         .await
         .map_err(ApiError::from)?;
@@ -498,7 +522,7 @@ async fn post_steer(
         delivery: delivery_of(status),
         reason: opt(&steer, "reason").or_else(|| opt(&steer, "error")),
     };
-    Ok(json_ok(StatusCode::ACCEPTED, &view))
+    Ok(view)
 }
 
 /// The OpenAPI 3.1 document of the typed `/api/v2` routes: the shapes of `kordlet_types::api` as components, the

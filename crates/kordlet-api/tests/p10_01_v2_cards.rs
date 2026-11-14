@@ -92,6 +92,7 @@ fn seeded() -> (tempfile::TempDir, AppState, Router) {
         auth,
         cfg: Arc::new(ApiConfig::default()),
         v1_classify: None,
+        services: Default::default(),
     };
     let router = app(state.clone(), Vec::new());
     (dir, state, router)

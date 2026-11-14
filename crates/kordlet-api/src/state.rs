@@ -43,6 +43,49 @@ pub struct AppState {
     pub auth: Auth,
     pub cfg: Arc<ApiConfig>,
     pub v1_classify: Option<V1Classify>,
+    /// The services beyond the controller and the journal.
+    pub services: Arc<Services>,
+}
+
+/// The services the API reaches beyond the controller and the journal. The default has none of them, and the routes
+/// that need one answer that it is unavailable.
+#[derive(Default)]
+pub struct Services {
+    /// `memory.db`, when the controller opened one.
+    pub memory: Option<MemoryStore>,
+    /// The MCP sessions of the HTTP transport.
+    pub mcp: crate::mcp::server::HttpSessions,
+}
+
+/// The memory store, one connection behind a lock, used off the async threads.
+#[derive(Clone)]
+pub struct MemoryStore(Arc<std::sync::Mutex<kordlet_memory::facts::Memory>>);
+
+impl MemoryStore {
+    pub fn new(memory: kordlet_memory::facts::Memory) -> MemoryStore {
+        MemoryStore(Arc::new(std::sync::Mutex::new(memory)))
+    }
+
+    /// Opens (and creates) `memory.db` at `path`.
+    pub fn open(path: &std::path::Path) -> Result<MemoryStore, String> {
+        Ok(MemoryStore::new(kordlet_memory::facts::Memory::new(
+            kordlet_memory::schema::open(path)?,
+        )))
+    }
+
+    /// Runs `job` on the store on a blocking thread.
+    pub async fn with<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&kordlet_memory::facts::Memory) -> R + Send + 'static,
+    ) -> Result<R, crate::errors::ApiError> {
+        let inner = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let memory = inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            job(&memory)
+        })
+        .await
+        .map_err(|_| crate::errors::ApiError::Internal)
+    }
 }
 
 /// Registration point: the projections this module contributes.
