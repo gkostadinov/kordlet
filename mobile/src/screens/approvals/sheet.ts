@@ -1,6 +1,7 @@
 // The tier 3 approval sheet (BUILD_PLAN P10-05): the controller's own approval page opens in an in-app browser
 // sheet (SFSafariViewController on iOS, a Custom Tab on Android), where the passkey signs exactly the payload the
-// page shows. The app never sees the passkey or the decision; it reloads what waits once the sheet closes.
+// page shows. The app never sees the passkey or the decision: the decision reaches the inbox through the live
+// stream, which resumes when the app is in front again (on Android the call below returns as soon as the tab opens).
 
 import { Linking, Platform } from "react-native";
 import * as WebBrowser from "expo-web-browser";

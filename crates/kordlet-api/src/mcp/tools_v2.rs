@@ -609,6 +609,42 @@ async fn request_approval(
     }
 }
 
+/// The runs each participant asked to deploy (this process), so its waiting deploy approvals can be counted.
+fn deploy_asks() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::collections::BTreeSet<String>>> {
+    static ASKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::collections::BTreeSet<String>>>,
+    > = std::sync::OnceLock::new();
+    ASKS.get_or_init(Default::default)
+}
+
+/// The deploy approvals of `p` that wait for the owner, as `(run, environment, head)`.
+fn own_pending_deploys(state: &AppState, p: &Participant) -> Vec<(String, String, Value)> {
+    let me = requested_by(p);
+    let runs: Vec<String> = deploy_asks()
+        .lock()
+        .map(|asks| asks.get(&p.id).map(|r| r.iter().cloned().collect()).unwrap_or_default())
+        .unwrap_or_default();
+    let live = state.controller.live();
+    let mut pending = Vec::new();
+    for run_id in runs {
+        let Some(run) = live.run(&run_id) else { continue };
+        let doc = run.to_v1();
+        for a in doc.get("approvals").and_then(Value::as_array).into_iter().flatten() {
+            if a.get("status").and_then(Value::as_str) == Some("pending")
+                && a.get("requested_by").and_then(Value::as_str) == Some(me.as_str())
+            {
+                let env = a
+                    .get("environment")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                pending.push((run_id.clone(), env, a.get("head").cloned().unwrap_or(Value::Null)));
+            }
+        }
+    }
+    pending
+}
+
 /// `effect_request`: a deploy of a run's verified head, as a pending approval only the owner decides.
 async fn request_deploy(state: &AppState, p: &Participant, args: &Map<String, Value>) -> Result<Value, String> {
     let run_id = s(args, "run_id").unwrap_or_default().to_string();
@@ -635,6 +671,31 @@ async fn request_deploy(state: &AppState, p: &Participant, args: &Map<String, Va
         return Err(format!(
             "This session asked {MAX_REQUESTS_PER_HOUR} times in the last hour; wait before asking again"
         ));
+    }
+    // At most five deploys wait for the owner per session; asking again for one that waits is not a new one.
+    let pending = own_pending_deploys(state, p);
+    let head = state
+        .controller
+        .live()
+        .run(&run_id)
+        .and_then(|run| run.to_v1().get("verified_commit").cloned())
+        .unwrap_or(Value::Null);
+    let waiting = pending
+        .iter()
+        .any(|(run, env, h)| *run == run_id && *env == environment && *h == head);
+    if !waiting && pending.len() >= MAX_PENDING_PER_PARTICIPANT {
+        return Err(format!(
+            "This session already has {MAX_PENDING_PER_PARTICIPANT} deploys waiting; wait for a decision first"
+        ));
+    }
+    if let Ok(mut asks) = deploy_asks().lock() {
+        let mine = asks.entry(p.id.clone()).or_default();
+        // A run whose requests were all decided no longer counts; keep the set small.
+        if mine.len() >= 4 * MAX_PENDING_PER_PARTICIPANT {
+            let waiting_runs: std::collections::BTreeSet<String> = pending.iter().map(|(r, _, _)| r.clone()).collect();
+            mine.retain(|r| waiting_runs.contains(r));
+        }
+        mine.insert(run_id.clone());
     }
     let reply = state
         .controller

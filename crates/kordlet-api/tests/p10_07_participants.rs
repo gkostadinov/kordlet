@@ -103,6 +103,9 @@ fn rig(with_memory: bool) -> Rig {
     put_card(&journal, "card-other", "other");
     put_run(&journal, "run-demo", "demo");
     put_run(&journal, "run-other", "other");
+    for i in 2..=6 {
+        put_run(&journal, &format!("run-demo-{i}"), "demo");
+    }
     let mut config = kordlet_controller::Config::default();
     for project in ["demo", "other"] {
         // Staging deploys on its own for the owner (no approval), which a participant's request must not.
@@ -837,4 +840,29 @@ async fn a_participant_asks_for_a_deploy_and_only_the_owner_can_start_it() {
         .await
         .unwrap_err();
     assert!(missing.contains("No production environment is enrolled"), "{missing}");
+    // At most five deploys wait per session; asking again for one that waits still answers it.
+    for i in 2..=5 {
+        mcp.tool(
+            "effect_request",
+            json!({"run_id": format!("run-demo-{i}"), "environment": "staging"}),
+        )
+        .await
+        .unwrap();
+    }
+    let sixth = mcp
+        .tool(
+            "effect_request",
+            json!({"run_id": "run-demo-6", "environment": "staging"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(sixth.contains("5 deploys waiting"), "{sixth}");
+    let same = mcp
+        .tool(
+            "effect_request",
+            json!({"run_id": "run-demo", "environment": "staging"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same["approval_id"], asked["approval_id"]);
 }

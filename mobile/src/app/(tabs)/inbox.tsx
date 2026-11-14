@@ -91,7 +91,8 @@ export default function Inbox() {
               key,
             });
           } else if (how.kind === "sheet") {
-            // The page signs in with its own passkey; once the sheet closes, `load()` below shows what is left.
+            // The page signs in with its own passkey. On iOS this returns when the sheet closes and `load()` below
+            // shows what is left; on Android it returns at once, and the stream brings the decision when it lands.
             await openApprovalSheet(how.url);
           } else {
             throw new Error(how.kind === "human" || how.kind === "unlock" ? how.reason : "This approval cannot be taken here.");
