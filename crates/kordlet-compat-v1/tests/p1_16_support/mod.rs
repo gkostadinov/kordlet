@@ -90,7 +90,19 @@ impl Server {
         leases: Vec<kordlet_types::LeaseState>,
         flags: kordlet_types::Flags,
     ) -> Server {
+        Server::start_prepared(seed, leases, flags, |_| {}).await
+    }
+
+    /// [`Server::start_flagged`] with `prepare` run on the data directory before the controller starts (a
+    /// `memory.db` beside the journal, say).
+    pub async fn start_prepared(
+        seed: Vec<EntityDoc>,
+        leases: Vec<kordlet_types::LeaseState>,
+        flags: kordlet_types::Flags,
+        prepare: impl FnOnce(&std::path::Path),
+    ) -> Server {
         let dir = tempfile::tempdir().unwrap();
+        prepare(dir.path());
         let clock = Arc::new(Fixed(AtomicI64::new(NOW_S * TsUs::SECOND)));
         let mut opts = OpenOpts::new(clock.clone());
         opts.reserve_bytes = 4096;

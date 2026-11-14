@@ -240,6 +240,35 @@ pub fn parse_duration(text: &str) -> Result<Duration, String> {
     Ok(total)
 }
 
+/// Writes `memory.db` in `dir` (a controller's data directory) with one verified fact per
+/// `(project, subject, statement)`, for tests of what memory reaches a session (P6-02).
+pub fn seed_memory(dir: &std::path::Path, facts: &[(&str, &str, &str)]) {
+    use kordlet_memory::acl::Scope;
+    use kordlet_memory::evidence::EvidenceLink;
+    use kordlet_memory::facts::{FactCandidate, Memory, Trust};
+    let memory = Memory::new(kordlet_memory::schema::open(&dir.join("memory.db")).expect("memory.db opens"));
+    for (project, subject, statement) in facts {
+        memory
+            .assert(
+                &FactCandidate {
+                    scope: Scope::Project((*project).to_string()),
+                    subject: (*subject).to_string(),
+                    statement: (*statement).to_string(),
+                    trust: Trust::Verified,
+                    sensitivity: "normal".into(),
+                    world_from: Some(0),
+                },
+                &[EvidenceLink {
+                    locator: "seed".into(),
+                    sha256: kordlet_types::hash::sha256_hex(b"seed"),
+                }],
+                &|_: &str| Some(b"seed".to_vec()),
+                1,
+            )
+            .expect("a seeded fact");
+    }
+}
+
 /// A network grant for tests, so tests of other crates can exercise code that takes a [`kordlet_net::LiveGrant`].
 /// Only the test kit and the CLI role entry points may issue grants (rule R7).
 pub fn test_grant() -> kordlet_net::LiveGrant {

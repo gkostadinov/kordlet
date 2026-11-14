@@ -106,7 +106,7 @@ async fn claim(state: &AppState, worker: &str, interactive: bool) -> Result<Resp
     // Listen before the first claim, so the answer's commit cannot slip between the claim and the wait.
     let mut stream = state.controller.subscribe(state.controller.live().last_seq());
     let mut ticket: Option<String> = None;
-    let reply = loop {
+    let mut reply = loop {
         let command = Command::Worker(Cmd::Claim {
             worker_id: worker.to_string(),
             interactive,
@@ -131,6 +131,10 @@ async fn claim(state: &AppState, worker: &str, interactive: bool) -> Result<Resp
         && let Some((id, attempt, token)) = grant_of(Some(job))
     {
         keep_token(state, id, attempt, token).await?;
+    }
+    // With `MemoryBriefs` on, the job carries its scope-checked memory brief (P6-02); otherwise it is unchanged.
+    if let Reply::Claim { job: Some(job) } = &mut reply {
+        kordlet_controller::memory_svc::attach_brief(&state.controller, job).await;
     }
     reply_response(reply)
 }
