@@ -1,7 +1,27 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { needsPasskey, splitPreview } from "./index.js";
+import { holdButtons, needsPasskey, splitPreview } from "./index.js";
+
+/** A button as far as `holdButtons` reads it. @param {boolean} disabled */
+const button = (disabled) => {
+  const attrs = new Set(disabled ? ["disabled"] : []);
+  return {
+    hasAttribute: (/** @type {string} */ n) => attrs.has(n),
+    setAttribute: (/** @type {string} */ n) => void attrs.add(n),
+    removeAttribute: (/** @type {string} */ n) => void attrs.delete(n),
+  };
+};
+
+test("a failed decision on an expired approval leaves Approve disabled", () => {
+  const approve = button(true); // expired
+  const decline = button(false);
+  const release = holdButtons([approve, decline]);
+  assert.deepEqual([approve.hasAttribute("disabled"), decline.hasAttribute("disabled")], [true, true], "both held in flight");
+  release(); // the Decline failed
+  assert.equal(approve.hasAttribute("disabled"), true, "Approve stays off: the approval has expired");
+  assert.equal(decline.hasAttribute("disabled"), false, "Decline can be tried again");
+});
 
 const a = (/** @type {Record<string, unknown>} */ o) => ({ tier: "T2", kind: "deploy.run", targets: ["staging/demo"], ...o });
 

@@ -58,6 +58,20 @@ export async function approveWithPasskey(app, id, channel = "web") {
 }
 
 /**
+ * Disables `buttons` for a decision in flight and answers how to put them back as they were: a button that was
+ * disabled before (Approve on an expired approval) stays disabled.
+ * @param {Pick<Element, "hasAttribute" | "setAttribute" | "removeAttribute">[]} buttons
+ * @returns {() => void}
+ */
+export function holdButtons(buttons) {
+  const enabled = buttons.filter((b) => !b.hasAttribute("disabled"));
+  for (const b of buttons) b.setAttribute("disabled", "");
+  return () => {
+    for (const b of enabled) b.removeAttribute("disabled");
+  };
+}
+
+/**
  * One approval with its decision buttons.
  * @param {App} app @param {any} a the approval as the route answers it @param {() => void} done
  * @param {string} [channel]
@@ -73,7 +87,7 @@ export function approvalView(app, a, done, channel = "web") {
   const status = el("p", { class: "approval-status", role: "status" });
   /** @param {() => Promise<unknown>} act @param {string} words */
   const run = async (act, words) => {
-    for (const b of [approve, decline]) b.setAttribute("disabled", "");
+    const release = holdButtons([approve, decline]);
     status.textContent = "";
     status.classList.remove("error");
     view.setAttribute("data-busy", "");
@@ -83,7 +97,7 @@ export function approvalView(app, a, done, channel = "web") {
       view.setAttribute("data-decided", words);
       toast(app, words);
     } catch (e) {
-      for (const b of [approve, decline]) b.removeAttribute("disabled");
+      release();
       status.textContent = e instanceof Error ? e.message : String(e);
       status.classList.add("error");
     } finally {
