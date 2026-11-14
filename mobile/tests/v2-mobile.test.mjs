@@ -169,3 +169,24 @@ test("a question is sent encoded and bounded, and an answer is read defensively"
   });
   assert.deepEqual(answerOf(null), { text: "", source: "Answered from live state (T0).", limit: null });
 });
+
+import { deliveryWords, lineOf, steerBody, TranscriptModel } from "../src/screens/live/model.ts";
+
+test("the phone shows the web client's transcript model and steers within bounds", () => {
+  const m = new TranscriptModel();
+  m.applyPage([
+    { id: "t1", kind: "tool", ts: 1, seq: 1, status: "running", tool: { name: "Bash", title: "npm test" } },
+    { id: "e1", kind: "tool", ts: 2, seq: 2, status: "ok", files: [{ path: "a.rs" }], tool: { name: "Edit", title: "a.rs" } },
+  ]);
+  m.applyDelta("m1", "Working on it");
+  const lines = m.ordered().map(lineOf);
+  assert.deepEqual(lines.map((l) => l.label), ["Bash", "Edit", "Agent"]);
+  assert.equal(lines[0].running, true);
+  assert.equal(lines[1].text, "a.rs · 1 file");
+  assert.equal(lines[2].running, true, "a message still growing from deltas shows as running");
+  assert.deepEqual(steerBody("  use the cache  ", "interrupt"), { text: "use the cache", mode: "interrupt" });
+  assert.ok("error" in steerBody("   ", "queue"));
+  assert.ok("error" in steerBody("x".repeat(8001), "queue"));
+  assert.equal(deliveryWords("queued", "interrupt"), "Interrupting…");
+  assert.equal(deliveryWords("applied", "queue"), "Delivered");
+});

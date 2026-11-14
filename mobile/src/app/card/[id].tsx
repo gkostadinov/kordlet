@@ -166,6 +166,7 @@ export default function CardScreen() {
           >
             {card.title}
           </Text>
+          <Button title="Watch live and steer" icon="play" variant="secondary" onPress={() => router.push({ pathname: "/live/[id]", params: { id: card.id } })} />
           {card.origin?.source === "brainstorm" && card.origin.draft_id && <Button title="Back to plan conversation" variant="secondary" onPress={() => router.push({ pathname: "/brainstorm/[id]", params: { id: card.origin!.draft_id! } })} />}
           {(card.deleted_at || card.restore_paused) && <Note>{card.deleted_at ? "This task is in Trash. Its source, evidence, pull requests and provider history are retained." : "Restored paused. Restart creates a new manual run; the previous run and evidence stay recorded."}</Note>}
           {card.deletion?.status === "cancellation_requested" && <Note>Cancellation requested. The previous worker has not yet acknowledged stopping.</Note>}
