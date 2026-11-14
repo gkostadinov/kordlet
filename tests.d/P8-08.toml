@@ -3,6 +3,6 @@ package = "P8-08"
 
 [added]
 kordlet-kit = 2
-kordlet-exec = 3
+kordlet-exec = 4
 kordlet-worker = 2
-kordlet-domain = 2
+kordlet-domain = 3

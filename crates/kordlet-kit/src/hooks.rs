@@ -339,6 +339,9 @@ pub struct Envelope {
     pub decisions: Vec<Vec<String>>,
     /// Hosts on the phase's egress list.
     pub hosts: Vec<String>,
+    /// Exact commands the owner approved for this session (an accepted permission approval): allowed although a
+    /// decision class names them, and only exactly, never as a prefix.
+    pub granted: Vec<Vec<String>>,
 }
 
 /// How a permission prompt is answered.
@@ -447,7 +450,7 @@ fn tail_arg_ok(a: &str, roots: &[String]) -> bool {
 
 /// Whether `decision` names this command: its program, then its words in order among the arguments that are not
 /// options (`git -C . push` and `git -c x=y push` are still a push). Over-matching only asks for a decision.
-fn names_decision(decision: &[String], argv: &[String]) -> bool {
+pub fn names_decision(decision: &[String], argv: &[String]) -> bool {
     let Some((prog, words)) = decision.split_first() else {
         return false;
     };
@@ -481,10 +484,15 @@ pub fn classify_permission(ask: &PermissionAsk, env: &Envelope) -> PermissionAns
             if argv.is_empty() || !argv.iter().all(|a| plain_arg(a)) || argv.iter().any(|a| is_credential_path(a)) {
                 return decline();
             }
+            let in_roots = cwd.as_deref().is_some_and(|c| inside(c, &env.roots));
+            // An approved command, exactly as approved, in the session's directory.
+            if in_roots && env.granted.iter().any(|g| g == argv) {
+                return PermissionAnswer::Allow;
+            }
             if env.decisions.iter().any(|d| names_decision(d, argv)) {
                 return PermissionAnswer::NeedsDecision(argv.join(" ").chars().take(200).collect());
             }
-            if !cwd.as_deref().is_some_and(|c| inside(c, &env.roots)) {
+            if !in_roots {
                 return decline();
             }
             let allowed = env.commands.iter().any(|p| {
@@ -600,6 +608,7 @@ text = "Prefer small commits."
             commands: vec![vec!["cargo".into(), "test".into()]],
             decisions: vec![vec!["git".into(), "push".into()]],
             hosts: vec!["api.example.com".into()],
+            granted: vec![],
         };
         let files = |p: &[&str]| PermissionAsk::FileChange {
             paths: p.iter().map(|s| s.to_string()).collect(),
@@ -677,6 +686,19 @@ text = "Prefer small commits."
                 "{cwd:?}"
             );
         }
+        // An approved command is allowed exactly, and only that command.
+        let granted = Envelope {
+            granted: vec![vec!["git".into(), "push".into(), "origin".into(), "main".into()]],
+            ..env.clone()
+        };
+        assert_eq!(
+            classify_permission(&cmd(&["git", "push", "origin", "main"]), &granted),
+            PermissionAnswer::Allow
+        );
+        assert!(matches!(
+            classify_permission(&cmd(&["git", "push", "origin", "main", "--force"]), &granted),
+            PermissionAnswer::NeedsDecision(_)
+        ));
         // Options before the decision's words do not hide it.
         for push in [
             &["git", "-C", ".", "push", "origin"][..],

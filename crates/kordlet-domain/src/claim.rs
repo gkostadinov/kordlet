@@ -654,19 +654,26 @@ fn grant(
         project_config.insert("environment".into(), environment);
     }
     // `RoutedPermissionPrompts`: an implement session gets the project's permission policy; without the flag, or for
-    // any other phase, the job carries none and every permission prompt is declined, as v1 does.
+    // any other phase, the job carries none (whatever the stored step held) and every permission prompt is declined,
+    // as v1 does.
+    claimed.remove("permission_envelope");
     if work.ctx.flags.on(kordlet_types::Flag::RoutedPermissionPrompts) && !evidence && step.stage() == "implement" {
         let mut envelope = permission_envelope(&live);
-        // Commands the owner approved for this project are allowed for as long as their approval is usable.
-        let granted = work.with(|c| crate::command::approval::granted_commands(c.view, run.project(), c.now));
-        if let Some(commands) = envelope.get_mut("commands").and_then(Value::as_array_mut) {
-            for argv in granted {
-                let argv = Value::from(argv);
-                if !commands.contains(&argv) {
-                    commands.push(argv);
-                }
-            }
-        }
+        let decisions: Vec<Vec<String>> = envelope["decisions"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|d| {
+                        d.as_array()
+                            .map(|w| w.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // The commands the owner approved for this run, exactly as approved, while their approval is usable.
+        let granted = work
+            .with(|c| crate::command::approval::granted_commands(c.view, run.project(), run.id(), &decisions, c.now));
+        envelope["granted"] = Value::from(granted);
         claimed.insert("permission_envelope".into(), envelope);
     }
     if evidence {
@@ -721,12 +728,21 @@ pub fn permission_envelope(project: &Map<String, Value>) -> Value {
             .unwrap_or_default()
     };
     match project.get("permissions").and_then(Value::as_object) {
-        Some(p) => serde_json::json!({
-            "commands": lists(p.get("commands")),
-            "decisions": lists(p.get("decisions")),
-            "hosts": flat(p.get("hosts")),
-            "roots": flat(p.get("roots")).into_iter().filter(|r| r.as_str().is_some_and(|r| r.starts_with('/'))).collect::<Vec<_>>(),
-        }),
+        Some(p) => {
+            // `git push` always needs a decision, whatever the project lists.
+            let mut decisions = lists(p.get("decisions"));
+            let push = serde_json::json!(["git", "push"]);
+            if !decisions.contains(&push) {
+                decisions.push(push);
+            }
+            let root_ok = |r: &str| r.starts_with('/') && r != "/" && !r.split('/').any(|seg| seg == "..");
+            serde_json::json!({
+                "commands": lists(p.get("commands")),
+                "decisions": decisions,
+                "hosts": flat(p.get("hosts")),
+                "roots": flat(p.get("roots")).into_iter().filter(|r| r.as_str().is_some_and(root_ok)).collect::<Vec<_>>(),
+            })
+        }
         None => serde_json::json!({
             "commands": lists(project.get("test_commands")),
             "decisions": [["git", "push"]],
@@ -1177,9 +1193,14 @@ mod tests {
         assert_eq!(default["hosts"], serde_json::json!([]));
         let set = permission_envelope(&project(serde_json::json!({"permissions": {
             "commands": [["npm", "test"], []], "decisions": [["npm", "publish"]], "hosts": ["registry.npmjs.org"],
-            "roots": ["/cache/npm", "relative"]}})));
+            "roots": ["/cache/npm", "relative", "/", "/cache/../etc"]}})));
         assert_eq!(set["commands"], serde_json::json!([["npm", "test"]]));
         assert_eq!(set["hosts"], serde_json::json!(["registry.npmjs.org"]));
         assert_eq!(set["roots"], serde_json::json!(["/cache/npm"]));
+        assert_eq!(
+            set["decisions"],
+            serde_json::json!([["npm", "publish"], ["git", "push"]]),
+            "git push always asks"
+        );
     }
 }

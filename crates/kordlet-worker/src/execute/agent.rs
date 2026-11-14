@@ -1196,7 +1196,8 @@ impl WorkerHost {
                     steerable: STEERABLE_STAGES.contains(&stage) && ctx.steering.is_some(),
                     private: false,
                     extra_secrets: Vec::new(),
-                    permission: permission_policy(spec),
+                    // Only an implement session gets a policy; every other stage declines every prompt.
+                    permission: (stage == "implement").then(|| permission_policy(spec)).flatten(),
                 },
                 ctx,
             )
@@ -1280,7 +1281,10 @@ pub fn permission_policy(spec: &Value) -> Option<kordlet_kit::hooks::Envelope> {
         }
     };
     let roots = flat("roots")?;
-    if roots.iter().any(|r| !r.starts_with('/')) {
+    if roots
+        .iter()
+        .any(|r| !r.starts_with('/') || r == "/" || r.split('/').any(|seg| seg == ".."))
+    {
         return None;
     }
     Some(kordlet_kit::hooks::Envelope {
@@ -1288,6 +1292,7 @@ pub fn permission_policy(spec: &Value) -> Option<kordlet_kit::hooks::Envelope> {
         commands: lists("commands")?,
         decisions: lists("decisions")?,
         hosts: flat("hosts")?,
+        granted: lists("granted")?,
     })
 }
 
@@ -2548,10 +2553,32 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(policy.commands, vec![vec!["cargo".to_string(), "test".to_string()]]);
         assert_eq!(policy.roots, vec!["/cache/deps".to_string()]);
+        // A command the owner approved is allowed exactly, although its decision class still asks for anything else.
+        let granted = super::permission_policy(&json!({"permission_envelope": {
+            "decisions": [["git", "push"]], "granted": [["git", "push", "origin", "main"]]}}))
+        .unwrap();
+        let ask = |argv: &[&str]| kordlet_kit::hooks::PermissionAsk::Command {
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            cwd: Some("/work".into()),
+        };
+        let env = kordlet_kit::hooks::Envelope {
+            roots: vec!["/work".into()],
+            ..granted
+        };
+        assert_eq!(
+            kordlet_kit::hooks::classify_permission(&ask(&["git", "push", "origin", "main"]), &env),
+            kordlet_kit::hooks::PermissionAnswer::Allow
+        );
+        assert!(matches!(
+            kordlet_kit::hooks::classify_permission(&ask(&["git", "push", "origin", "dev"]), &env),
+            kordlet_kit::hooks::PermissionAnswer::NeedsDecision(_)
+        ));
         for bad in [
             json!({"permission_envelope": {"commands": [["cargo", 1]]}}),
             json!({"permission_envelope": {"commands": [[]]}}),
             json!({"permission_envelope": {"roots": ["relative"]}}),
+            json!({"permission_envelope": {"roots": ["/"]}}),
+            json!({"permission_envelope": {"roots": ["/cache/../etc"]}}),
             json!({"permission_envelope": "all"}),
         ] {
             assert_eq!(super::permission_policy(&bad), None, "{bad}");

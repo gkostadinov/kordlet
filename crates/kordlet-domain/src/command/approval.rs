@@ -656,38 +656,59 @@ fn agent_command_run(doc: &Value) -> Option<&str> {
         .flatten()
 }
 
+/// How many times one step may park on permission decisions before it stops for the owner instead.
+pub const MAX_PERMISSION_ROUNDS: u64 = 3;
+
+fn agent_command_param<'v>(doc: &'v Value, key: &str) -> Option<&'v Value> {
+    let payload = doc.get("payload")?;
+    (payload.get("effect_type").and_then(Value::as_str) == Some(AGENT_COMMAND))
+        .then(|| payload.get("params").and_then(|p| p.get(key)))
+        .flatten()
+}
+
 /// `RoutedPermissionPrompts`: the commands an implement session asked to run that need the owner's decision become
-/// T2 approval records (`agent.command`, targets `project:<id>`), and the run parks on them with the step to retry.
-/// An accepted one is a grant for that project: the next session's policy allows the command (`crate::claim`).
+/// T2 approval records (`agent.command`, targets `project:<id>`, the argv, run, step and round in their parameters),
+/// and the run parks on them with the step to retry. Nothing parks unless at least one approval was opened; a step
+/// past [`MAX_PERMISSION_ROUNDS`] stops for the owner instead of asking again.
 pub fn request_permissions(
     ctx: &mut Ctx<'_>,
     run_id: &str,
     project: &str,
     step_id: &str,
+    round: u64,
     commands: &[String],
 ) -> Vec<NewEvent> {
+    if round > MAX_PERMISSION_ROUNDS {
+        let summary = "The session asked again for commands that need your decision; retry the step or cancel the run.";
+        return crate::wait::park_with_stop(ctx, run_id, summary);
+    }
     let mut out: Vec<NewEvent> = Vec::new();
+    let mut opened = 0;
     for (n, command) in commands.iter().enumerate() {
         let argv: Vec<String> = command.split_whitespace().map(str::to_string).collect();
         if argv.is_empty() {
             continue;
         }
         let payload = json!({"effect_type": AGENT_COMMAND, "targets": [format!("project:{project}")],
-            "params": {"argv": argv, "run_id": run_id, "step_id": step_id}});
+            "params": {"argv": argv, "run_id": run_id, "step_id": step_id, "round": round}});
         let args = RequestArgs {
             kind: "permission".into(),
             tier: Tier::T2,
-            subject: format!("permission:{run_id}:{n}"),
+            subject: format!("permission:{run_id}:{round}:{n}"),
             payload,
-            preview: format!("Allow `{command}` in {project}"),
+            preview: format!("Allow exactly `{command}` for this run of {project}"),
             targets: vec![format!("project:{project}")],
             blast_radius: "project".into(),
             requested_by: "system".into(),
             ttl_s: 7 * 86_400,
         };
         if let Ok(d) = crate::engine::on_top(ctx, &out, |ctx| handle(ctx, Cmd::Request(Box::new(args)))) {
+            opened += usize::from(!d.events.is_empty());
             out.extend(d.events);
         }
+    }
+    if opened == 0 {
+        return out;
     }
     let summary = "A command the session asked to run needs your decision; the step resumes once you approve it.";
     let more = crate::engine::on_top(ctx, &out, |ctx| {
@@ -697,9 +718,10 @@ pub fn request_permissions(
     out
 }
 
-/// Registration point: submissions this family reacts with after events were applied. An accepted `agent.command`
-/// approval clears its run's permission wait once no other permission approval of that run is pending, so the
-/// step is retried with the grant in its policy. A declined one leaves the run parked for the owner.
+/// Registration point: submissions this family reacts with after events were applied. When an `agent.command`
+/// approval is decided or expires and no approval of its round is pending any more: every one accepted clears the
+/// run's permission wait (the step is retried with the grants in its policy); any declined or expired turns the
+/// wait into an owner stop (Retry or Cancel), so the run is never left parked with nothing to do.
 pub(crate) fn react(
     view: &dyn View,
     applied: &[Envelope],
@@ -712,29 +734,55 @@ pub(crate) fn react(
         return Vec::new();
     }
     let mut out = Vec::new();
-    for env in applied.iter().filter(|e| e.kind == "approval.decided") {
-        if env.payload.get("accepted") != Some(&Value::Bool(true)) {
-            continue;
-        }
+    let mut done: Vec<(String, u64)> = Vec::new();
+    for env in applied
+        .iter()
+        .filter(|e| e.kind == "approval.decided" || e.kind == "approval.expired")
+    {
         let Some(id) = env.payload.get("id").and_then(Value::as_str) else {
             continue;
         };
         let Some(doc) = view.entity(KIND, id) else { continue };
-        let Some(run_id) = agent_command_run(&doc) else {
+        let Some(run_id) = agent_command_run(&doc).map(str::to_string) else {
             continue;
         };
-        let waiting = pending(view)
-            .iter()
-            .any(|p| p.id != id && agent_command_run(&p.doc) == Some(run_id));
-        if waiting {
+        let round = agent_command_param(&doc, "round").and_then(Value::as_u64).unwrap_or(0);
+        if done.contains(&(run_id.clone(), round)) {
             continue;
         }
-        for wait_id in crate::wait::open_approval_waits(view, run_id) {
-            out.push(Submission::new(
-                crate::engine::Command::Wait(crate::wait::Cmd::Clear {
+        let of_round: Vec<kordlet_types::EntityDoc> = view
+            .query(STATUS_INDEX, &[IndexArg::from("pending")])
+            .into_iter()
+            .chain(view.query(STATUS_INDEX, &[IndexArg::from("accepted")]))
+            .chain(view.query(STATUS_INDEX, &[IndexArg::from("declined")]))
+            .chain(view.query(STATUS_INDEX, &[IndexArg::from("expired")]))
+            .filter(|d| {
+                agent_command_run(&d.doc) == Some(run_id.as_str())
+                    && agent_command_param(&d.doc, "round")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        == round
+            })
+            .collect();
+        if of_round.iter().any(|d| s(&d.doc, "status") == "pending") {
+            continue;
+        }
+        done.push((run_id.clone(), round));
+        let all_accepted = !of_round.is_empty() && of_round.iter().all(|d| s(&d.doc, "status") == "accepted");
+        for wait_id in crate::wait::open_approval_waits(view, &run_id) {
+            let cmd = if all_accepted {
+                crate::wait::Cmd::Clear {
                     wait_id,
                     by: "approval".into(),
-                }),
+                }
+            } else {
+                crate::wait::Cmd::ToStop {
+                    wait_id,
+                    summary: "A command the session asked to run was declined or not decided in time; retry the step (it will not get that command) or cancel the run.".into(),
+                }
+            };
+            out.push(Submission::new(
+                crate::engine::Command::Wait(cmd),
                 crate::engine::Actor::new("system"),
             ));
         }
@@ -742,14 +790,50 @@ pub(crate) fn react(
     out
 }
 
-/// The commands the accepted, still usable `agent.command` approvals grant for `project` at `now`.
-pub fn granted_commands(view: &dyn View, project: &str, now: TsUs) -> Vec<Vec<String>> {
+/// Whether `decision` names `argv`: its program, then its words in order among the arguments that are not options
+/// (the same rule as the session's classifier, `kordlet_kit::hooks::names_decision`).
+fn names_decision(decision: &[String], argv: &[String]) -> bool {
+    let Some((prog, words)) = decision.split_first() else {
+        return false;
+    };
+    if argv.first() != Some(prog) {
+        return false;
+    }
+    let mut want = words.iter().peekable();
+    for a in argv.iter().skip(1).filter(|a| !a.starts_with('-')) {
+        if want.peek() == Some(&a) {
+            want.next();
+        }
+    }
+    want.peek().is_none()
+}
+
+/// The exact commands the owner approved for run `run_id` of `project`, still usable at `now`: accepted
+/// `agent.command` approvals the system requested for that run (subject `permission:<run>:*`) whose argv is plain
+/// words named by one of the project's `decisions`. Each is allowed exactly, never as a prefix.
+pub fn granted_commands(
+    view: &dyn View,
+    project: &str,
+    run_id: &str,
+    decisions: &[Vec<String>],
+    now: TsUs,
+) -> Vec<Vec<String>> {
     let target = format!("project:{project}");
+    let subject = format!("permission:{run_id}:");
+    let plain = |a: &str| {
+        !a.is_empty()
+            && a.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ',' | ':' | '=' | '+' | '@' | '%')
+            })
+    };
     view.query(STATUS_INDEX, &[IndexArg::from("accepted")])
         .into_iter()
         .filter(|d| {
             let p = d.doc.get("payload");
             p.and_then(|p| p.get("effect_type")).and_then(Value::as_str) == Some(AGENT_COMMAND)
+                && s(&d.doc, "requested_by") == "system"
+                && s(&d.doc, "subject").starts_with(&subject)
+                && agent_command_run(&d.doc) == Some(run_id)
                 && p.and_then(|p| p.get("targets"))
                     .and_then(Value::as_array)
                     .is_some_and(|t| t.iter().any(|x| x.as_str() == Some(target.as_str())))
@@ -761,7 +845,7 @@ pub fn granted_commands(view: &dyn View, project: &str, now: TsUs) -> Vec<Vec<St
                 .map(|a| a.as_str().map(str::to_string))
                 .collect::<Option<Vec<_>>>()
         })
-        .filter(|a| !a.is_empty())
+        .filter(|a| !a.is_empty() && a.iter().all(|w| plain(w)) && decisions.iter().any(|d| names_decision(d, a)))
         .collect()
 }
 

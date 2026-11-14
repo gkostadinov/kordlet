@@ -535,6 +535,10 @@ echo '{{"type":"control_request","request_id":"p2","request":{{"subtype":"can_us
 IFS= read -r a2; echo "$a2" >> '{record}'
 echo '{{"type":"control_request","request_id":"p3","request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{{"command":"git push origin main"}}}}}}'
 IFS= read -r a3; echo "$a3" >> '{record}'
+echo '{{"type":"control_request","request_id":"p4","request":{{"subtype":"hook_callback","callback_id":"x"}}}}'
+IFS= read -r a4; echo "$a4" >> '{record}'
+echo '{{"type":"control_request","request_id":"p5","request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{{"command":"cargo test","dangerouslyDisableSandbox":true}}}}}}'
+IFS= read -r a5; echo "$a5" >> '{record}'
 echo '{{"type":"result","subtype":"success","session_id":"'"$sid"'","result":"done","usage":{{"input_tokens":1}}}}'
 cat >/dev/null
 "#,
@@ -552,6 +556,7 @@ cat >/dev/null
         commands: vec![vec!["cargo".into(), "test".into()]],
         decisions: vec![vec!["git".into(), "push".into()]],
         hosts: vec![],
+        granted: vec![],
     });
     let mut opts = ClaudeOptions::system(config, SandboxLayer::None, None);
     opts.env = Env {
@@ -581,7 +586,7 @@ cat >/dev/null
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(answers.len(), 3);
+    assert_eq!(answers.len(), 5);
     let behavior = |i: usize| answers[i]["response"]["response"]["behavior"].clone();
     assert_eq!(answers[0]["type"], "control_response");
     assert_eq!(answers[0]["response"]["request_id"], "p1");
@@ -594,6 +599,16 @@ cat >/dev/null
             .contains("effect.request")
     );
     assert_eq!(behavior(2), "deny", "a decision class is never allowed by the session");
+    assert_eq!(
+        answers[3]["response"]["subtype"], "error",
+        "another request is answered, never left waiting"
+    );
+    assert_eq!(answers[3]["response"]["request_id"], "p4");
+    assert_eq!(
+        behavior(4),
+        "deny",
+        "a command that asks to leave the sandbox is declined"
+    );
     let asked: Vec<String> = events
         .iter()
         .filter_map(|e| match e {
@@ -603,7 +618,12 @@ cat >/dev/null
         .collect();
     assert_eq!(
         asked,
-        vec![String::new(), String::new(), "git push origin main".to_string()]
+        vec![
+            String::new(),
+            String::new(),
+            "git push origin main".to_string(),
+            String::new()
+        ]
     );
     let _ = exec.close(Close::Graceful).await;
 }

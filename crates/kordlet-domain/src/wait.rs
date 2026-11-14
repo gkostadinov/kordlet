@@ -181,6 +181,9 @@ pub enum Cmd {
     },
     /// An owner wait went unanswered: remind, and look again later.
     Escalate { wait_id: String },
+    /// A permission wait whose approvals were not all accepted (declined or expired): it closes without reopening the
+    /// run, and an owner stop (Retry or Cancel) takes its place.
+    ToStop { wait_id: String, summary: String },
 }
 
 /// Replies of the `wait` family.
@@ -309,6 +312,28 @@ pub fn park_for_approval(ctx: &mut Ctx<'_>, run_id: &str, step_id: &str, summary
     out
 }
 
+/// Parks run `run_id` behind an owner stop (Retry or Cancel) with `summary`: a permission decision that was asked
+/// too often.
+pub fn park_with_stop(ctx: &mut Ctx<'_>, run_id: &str, summary: &str) -> Vec<NewEvent> {
+    let Some(run) = ctx.view.run(run_id) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let resume = run
+        .status()
+        .map(|s| s.as_str().to_string())
+        .unwrap_or_else(|| "running".into());
+    let mut row = crate::pipeline::Row::of_run(&run);
+    row.set("status", json!("parked"));
+    row.set("summary", json!(summary.chars().take(600).collect::<String>()));
+    row.put(&mut out);
+    let stop = crate::engine::on_top(ctx, &out, |ctx| {
+        open(ctx, run_id, BlockCause::WorkBlocked, summary, &resume)
+    });
+    out.push(stop);
+    out
+}
+
 /// The open permission-decision waits of a run.
 pub fn open_approval_waits(view: &dyn View, run_id: &str) -> Vec<String> {
     view.query(
@@ -421,6 +446,42 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             }
             let mut d = Decision::events(out);
             d.reply = crate::Reply::Wait(Reply::Acted { run_id, action });
+            Ok(d)
+        }
+        Cmd::ToStop { wait_id, summary } => {
+            let doc = wait_doc(ctx.view, &wait_id).ok_or(Rejection::NotFound)?;
+            if doc.get("status").and_then(Value::as_str) != Some("open")
+                || doc.get("cause").and_then(Value::as_str) != Some(PERMISSION_DECISION)
+            {
+                return Err(Rejection::Conflict(
+                    "Only an open permission wait becomes a stop".into(),
+                ));
+            }
+            let run_id = doc
+                .get("run_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let resume = doc
+                .get("resume_status")
+                .and_then(Value::as_str)
+                .unwrap_or("running")
+                .to_string();
+            let mut out = vec![event(
+                &wait_id,
+                WaitEvent::Cleared(WaitCleared {
+                    wait_id: wait_id.clone(),
+                    run_id: run_id.clone(),
+                    by: "approval".into(),
+                }),
+                "system",
+            )];
+            let stop = crate::engine::on_top(ctx, &out, |ctx| {
+                open(ctx, &run_id, BlockCause::WorkBlocked, &summary, &resume)
+            });
+            out.push(stop);
+            let mut d = Decision::events(out);
+            d.reply = crate::Reply::Wait(Reply::Cleared { run_id });
             Ok(d)
         }
         Cmd::Escalate { wait_id } => {

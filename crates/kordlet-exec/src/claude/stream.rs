@@ -328,20 +328,72 @@ pub fn claude_permission_ask(tool: &str, input: &Value, cwd: &str) -> Option<kor
         "NotebookEdit" => Some(PermissionAsk::FileChange {
             paths: vec![path("notebook_path")?],
         }),
-        "Read" | "Grep" | "Glob" => Some(PermissionAsk::FileChange {
-            paths: vec![
-                path("file_path")
-                    .or_else(|| path("path"))
-                    .unwrap_or_else(|| cwd.to_string()),
-            ],
-        }),
+        "Read" | "Grep" | "Glob" => {
+            // A glob pattern that is absolute or climbs out would read outside the path that is classified.
+            if let Some(pattern) = path("pattern")
+                && (pattern.starts_with('/') || pattern.starts_with('~') || pattern.split('/').any(|s| s == ".."))
+            {
+                return None;
+            }
+            Some(PermissionAsk::FileChange {
+                paths: vec![
+                    path("file_path")
+                        .or_else(|| path("path"))
+                        .unwrap_or_else(|| cwd.to_string()),
+                ],
+            })
+        }
         "WebFetch" => {
             let url = path("url")?;
-            let host = url.split("://").nth(1)?.split(['/', ':', '?', '#']).next()?.to_string();
+            let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+            let authority = rest.split(['/', '?', '#', '\\']).next()?;
+            // Userinfo (`user:pass@host`) is declined: the host is what follows it, not what precedes it.
+            if authority.contains('@') {
+                return None;
+            }
+            let host = match authority.strip_prefix('[') {
+                Some(v6) => v6.split(']').next()?.to_string(),
+                None => authority.split(':').next()?.to_string(),
+            };
             (!host.is_empty()).then_some(PermissionAsk::Network { host })
         }
         _ => None,
     }
+}
+
+/// The keys each tool's input may carry when it is allowed; `None` for a tool not handled or an input with any
+/// other key (a request to leave the sandbox among them).
+pub fn clean_tool_input(tool: &str, input: &Value) -> Option<Value> {
+    let keys: &[&str] = match tool {
+        "Bash" => &["command", "description", "timeout"],
+        "Edit" => &["file_path", "old_string", "new_string", "replace_all"],
+        "Write" => &["file_path", "content"],
+        "MultiEdit" => &["file_path", "edits"],
+        "NotebookEdit" => &["notebook_path", "new_source", "cell_id", "cell_type", "edit_mode"],
+        "Read" => &["file_path", "offset", "limit"],
+        "Grep" => &[
+            "pattern",
+            "path",
+            "glob",
+            "type",
+            "output_mode",
+            "-i",
+            "-n",
+            "-A",
+            "-B",
+            "-C",
+            "multiline",
+            "head_limit",
+        ],
+        "Glob" => &["pattern", "path"],
+        "WebFetch" => &["url", "prompt"],
+        _ => return None,
+    };
+    let map = input.as_object()?;
+    if map.keys().any(|k| !keys.contains(&k.as_str())) {
+        return None;
+    }
+    Some(Value::Object(map.clone()))
 }
 
 fn secs(us: i64) -> f64 {
@@ -427,10 +479,15 @@ impl Core {
             .unwrap_or_default()
             .to_string();
         let input = request.get("input").cloned().unwrap_or(Value::Null);
-        let answer = match (&self.envelope, claude_permission_ask(&tool, &input, &self.cwd)) {
+        // What is allowed is exactly the input that was classified: the tool's known keys, nothing that changes how
+        // it runs (a key outside the list, or a request to leave the sandbox, is declined).
+        let clean = clean_tool_input(&tool, &input);
+        let ask = clean.as_ref().and_then(|c| claude_permission_ask(&tool, c, &self.cwd));
+        let answer = match (&self.envelope, ask) {
             (Some(env), Some(ask)) => classify_permission(&ask, env),
             _ => PermissionAnswer::Decline(OUTSIDE_ENVELOPE.into()),
         };
+        let input = clean.unwrap_or(Value::Null);
         let (response, title, decision) = match answer {
             PermissionAnswer::Allow => (
                 json!({"behavior": "allow", "updatedInput": input}),
@@ -719,11 +776,17 @@ impl Core {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                if let Some(request) = event
-                    .get("request")
-                    .filter(|r| r.get("subtype").and_then(Value::as_str) == Some("can_use_tool"))
-                {
-                    self.permission(&id, request);
+                match event.get("request") {
+                    Some(request) if request.get("subtype").and_then(Value::as_str) == Some("can_use_tool") => {
+                        self.permission(&id, request);
+                    }
+                    // Any other request of the CLI is answered, so it never waits on Kordlet.
+                    _ => {
+                        let line = json!({"type": "control_response", "response": {"subtype": "error",
+                            "request_id": id, "error": "not supported by this session"}})
+                        .to_string();
+                        self.write(&line);
+                    }
                 }
             }
             "control_response" => {
@@ -1669,5 +1732,57 @@ impl Core {
         if transport == Transport::Exec {
             self.session_id = self.session_id.clone().filter(|s| valid_session_id(s));
         }
+    }
+}
+
+#[cfg(test)]
+mod permission_input_tests {
+    use super::*;
+    use kordlet_kit::hooks::PermissionAsk;
+
+    #[test]
+    fn only_the_tools_known_input_is_allowed_and_hosts_and_patterns_cannot_escape() {
+        let bash = json!({"command": "cargo test", "description": "run the tests"});
+        assert_eq!(clean_tool_input("Bash", &bash), Some(bash.clone()));
+        for bad in [
+            json!({"command": "cargo test", "dangerouslyDisableSandbox": true}),
+            json!({"command": "cargo test", "run_in_background": true}),
+            json!("cargo test"),
+        ] {
+            assert_eq!(clean_tool_input("Bash", &bad), None, "{bad}");
+        }
+        assert_eq!(clean_tool_input("Task", &json!({})), None, "a tool not handled");
+        let host = |url: &str| claude_permission_ask("WebFetch", &json!({"url": url}), "/w");
+        assert_eq!(
+            host("https://api.example.com/x"),
+            Some(PermissionAsk::Network {
+                host: "api.example.com".into()
+            })
+        );
+        assert_eq!(
+            host("https://api.example.com:8443/x"),
+            Some(PermissionAsk::Network {
+                host: "api.example.com".into()
+            })
+        );
+        assert_eq!(
+            host("https://api.example.com:x@evil.example/"),
+            None,
+            "userinfo is declined"
+        );
+        assert_eq!(host("ftp://api.example.com/"), None);
+        let glob = |pattern: &str| claude_permission_ask("Glob", &json!({"pattern": pattern}), "/w");
+        assert!(glob("src/**/*.rs").is_some());
+        for escape in ["/etc/**", "../../**", "~/x"] {
+            assert_eq!(glob(escape), None, "{escape}");
+        }
+        assert_eq!(
+            claude_permission_ask("Bash", &json!({"command": ["cargo", "test"]}), "/w"),
+            Some(PermissionAsk::Command {
+                argv: vec!["cargo".into(), "test".into()],
+                cwd: Some("/w".into())
+            }),
+            "an argv array is read as argv"
+        );
     }
 }

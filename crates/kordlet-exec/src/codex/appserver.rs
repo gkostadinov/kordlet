@@ -995,6 +995,7 @@ mod permission_tests {
             commands: vec![vec!["cargo".into(), "test".into()]],
             decisions: vec![vec!["git".into(), "push".into()]],
             hosts: vec![],
+            granted: vec![],
         };
         let decline = json!({"decision": "decline"});
         let cmd = |c: Value| json!({"threadId": "t", "command": c, "cwd": "/work/card-1"});

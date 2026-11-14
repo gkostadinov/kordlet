@@ -583,11 +583,15 @@ pub(crate) fn complete_with(
             && let (Some(run), Some(step)) = (work.run(run.id()), work.step(fresh.id()))
         {
             let mut job = dict(&step);
+            let round = job.get("permission_rounds").and_then(Value::as_u64).unwrap_or(0) + 1;
             job.insert("status".into(), Value::from("blocked"));
             job.insert("permission_decisions".into(), Value::from(decisions.clone()));
+            job.insert("permission_rounds".into(), Value::from(round));
             work.put::<Step>(step.id(), &job);
             let (run_id, project, step_id) = (run.id().to_string(), run.project().to_string(), step.id().to_string());
-            work.part(|c| crate::command::approval::request_permissions(c, &run_id, &project, &step_id, &decisions));
+            work.part(|c| {
+                crate::command::approval::request_permissions(c, &run_id, &project, &step_id, round, &decisions)
+            });
             return Ok(finish(work, outbox, None));
         }
         if let (Some(run), Some(step)) = (work.run(run.id()), work.step(fresh.id())) {
@@ -1602,11 +1606,103 @@ mod tests {
             "the step is retried"
         );
         assert_ne!(w.view.run("run-1").unwrap().to_v1()["status"], "parked");
-        // The next session's policy allows the command.
+        // The next session of this run gets exactly that command as granted; another run or project gets nothing.
+        let decisions = vec![vec!["git".to_string(), "push".into()]];
+        let granted = |w: &World, project: &str, run: &str| {
+            crate::command::approval::granted_commands(&w.view, project, run, &decisions, w.now)
+        };
         assert_eq!(
-            crate::command::approval::granted_commands(&w.view, "demo", w.now),
+            granted(&w, "demo", "run-1"),
             vec![vec!["git".to_string(), "push".into(), "origin".into(), "main".into()]]
         );
-        assert!(crate::command::approval::granted_commands(&w.view, "other", w.now).is_empty());
+        assert!(granted(&w, "other", "run-1").is_empty());
+        assert!(
+            granted(&w, "demo", "run-2").is_empty(),
+            "a grant is for the run that asked"
+        );
+        assert!(
+            crate::command::approval::granted_commands(&w.view, "demo", "run-1", &[], w.now).is_empty(),
+            "only a command a decision class names"
+        );
+    }
+
+    #[test]
+    fn a_declined_permission_turns_the_wait_into_a_stop_and_a_step_asking_too_often_stops() {
+        use kordlet_types::events::approval::{ApprovalDecided, ApprovalEvent};
+        use kordlet_types::{Envelope, Event, Flag, Flags, NewEvent};
+        let mut w = world();
+        w.flags = Flags::from_iter([Flag::RoutedPermissionPrompts]);
+        let fake = Fake::default();
+        let asks = json!({"ok": true, "summary": "done", "data": {"permission_decisions": ["git push origin main"]}});
+        finish(&mut w, &done(asks), &fake).unwrap();
+        let id = crate::command::approval::pending(&w.view)[0].id.clone();
+        let decided = ApprovalDecided {
+            id: id.clone(),
+            accepted: false,
+            channel: "web".into(),
+            by: "owner".into(),
+            assertion: false,
+            at_us: w.now.0,
+        };
+        w.view.apply_events(&[NewEvent {
+            stream: format!("approval:{id}"),
+            event: Event::Approval(ApprovalEvent::Decided(decided)),
+            actor: "owner".into(),
+            cause: None,
+            corr: None,
+        }]);
+        let envelope = Envelope {
+            seq: 1,
+            v1_cursor: None,
+            id: "e1".into(),
+            ts: w.now,
+            stream: format!("approval:{id}"),
+            stream_rev: 2,
+            kind: "approval.decided".into(),
+            ver: 1,
+            actor: "owner".into(),
+            cause: None,
+            corr: None,
+            epoch: 1,
+            payload: json!({"id": id, "accepted": false}),
+            payload_sha256: [0; 32],
+            prev_hash: [0; 32],
+            hash: [0; 32],
+        };
+        let (config, flags) = (w.config.clone(), w.flags.clone());
+        let subs = crate::command::approval::react(&w.view, std::slice::from_ref(&envelope), w.now, &flags, &config);
+        assert!(
+            matches!(&subs[..], [s] if matches!(s.command, crate::engine::Command::Wait(crate::wait::Cmd::ToStop { .. })))
+        );
+        let decision = crate::engine::decide(&mut w.ctx(), subs[0].clone()).unwrap();
+        w.commit(&decision);
+        assert!(crate::wait::open_approval_waits(&w.view, "run-1").is_empty());
+        let stop = w
+            .view
+            .query(
+                crate::entities::wait::RUN_INDEX,
+                &[kordlet_types::IndexArg::from("run-1")],
+            )
+            .into_iter()
+            .find(|d| d.doc["status"] == "open")
+            .expect("an owner stop replaces the wait");
+        assert_eq!(
+            stop.doc["stop"]["primary"]["id"], "retry",
+            "the owner can retry or cancel"
+        );
+        // Asking again and again: after the third round the step stops instead of opening more approvals.
+        let mut ctx = w.ctx();
+        let events = crate::command::approval::request_permissions(
+            &mut ctx,
+            "run-1",
+            "demo",
+            "job-1",
+            crate::command::approval::MAX_PERMISSION_ROUNDS + 1,
+            &["git push origin main".to_string()],
+        );
+        assert!(
+            events.iter().all(|e| !e.stream.starts_with("approval:")),
+            "no fourth round of approvals"
+        );
     }
 }
