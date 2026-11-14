@@ -40,26 +40,45 @@ export function createApp(o = {}) {
   const store = new Store();
   /** @type {null | (() => void)} */
   let unfollow = null;
+  /** Every card, page by page, and the journal sequence the first page was read at. */
+  async function board() {
+    /** @type {import("./core/types").CardView[]} */
+    const items = [];
+    let page = await api.listCards({ limit: 200 });
+    const seq = page.seq ?? null;
+    items.push(...page.items);
+    while (page.next) {
+      page = await api.listCards({ limit: 200, cursor: page.next });
+      items.push(...page.items);
+    }
+    return { items, seq };
+  }
+
+  /**
+   * Loads the board and follows the stream from the sequence it was read at: nothing committed in between is lost,
+   * and a patch applied twice changes nothing. A `resync` from the server reloads and follows again.
+   */
+  async function reload() {
+    unfollow?.();
+    const { items, seq } = await board();
+    store.load(items, seq);
+    unfollow = follow({
+      base: o.base,
+      after: seq,
+      onFrame: (f) => {
+        store.apply(f);
+        if (f.event === "resync") void reload();
+      },
+    });
+  }
+
   /** @type {App} */
   const app = {
     api,
     store,
     root: o.root ?? null,
     async start() {
-      // The stream opens first and its frames wait until the board is loaded, so nothing committed in between is
-      // lost; a card patch never replaces a newer revision, so applying them after the load is safe.
-      /** @type {import("./core/protocol.js").StreamFrame[] | null} */
-      let waiting = [];
-      unfollow = follow({
-        base: o.base,
-        after: null,
-        onFrame: (f) => (waiting ? waiting.push(f) : store.apply(f)),
-      });
-      const page = await api.listCards({ limit: 200 });
-      store.load(page.items, null);
-      const held = waiting;
-      waiting = null;
-      for (const f of held) store.apply(f);
+      await reload();
     },
     stop() {
       unfollow?.();

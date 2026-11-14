@@ -62,6 +62,9 @@ pub struct Page<T> {
     /// Pass as `cursor` for the next page; absent on the last one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
+    /// The journal sequence the page was read at or after: following the stream from it misses nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
 }
 
 /// The answer to a mutation: what it changed, and the journal position a client's stream will have seen it at.
@@ -78,7 +81,7 @@ pub struct MutationAck {
 /// The JSON Schemas of every `/api/v2` shape, as one document of `$defs` (draft 2020-12, the serialized form).
 /// `kordlet schema-dump` writes it; `cargo xtask gen` turns it into the TypeScript of the client core.
 pub fn schemas() -> Value {
-    use crate::api::cards::{CardCreate, CardView, SteerDelivery, SteerMode, SteerRequest, SteerView};
+    use crate::api::cards::{CardCreate, CardMove, CardView, SteerDelivery, SteerMode, SteerRequest, SteerView};
     use crate::api::runs::{RunView, StepView};
     let mut generator = schemars::generate::SchemaSettings::draft2020_12()
         .for_serialize()
@@ -89,6 +92,7 @@ pub fn schemas() -> Value {
     let _ = generator.subschema_for::<Page<RunView>>();
     let _ = generator.subschema_for::<CardView>();
     let _ = generator.subschema_for::<CardCreate>();
+    let _ = generator.subschema_for::<CardMove>();
     let _ = generator.subschema_for::<SteerMode>();
     let _ = generator.subschema_for::<SteerRequest>();
     let _ = generator.subschema_for::<SteerDelivery>();

@@ -11,6 +11,12 @@ export interface CardCreate {
   title: string;
 }
 
+/** `POST /api/v2/cards/<id>/move`. */
+export interface CardMove {
+  /** The lane to move the card to. */
+  lane: string;
+}
+
 /** A card as the board and the card page show it. */
 export interface CardView {
   created_at: string;
@@ -36,6 +42,8 @@ export interface CardViewPage {
   items: CardView[];
   /** Pass as `cursor` for the next page; absent on the last one. */
   next?: string | null;
+  /** The journal sequence the page was read at or after: following the stream from it misses nothing. */
+  seq?: number | null;
 }
 
 /** What went wrong: a stable code for programs, a sentence for people, and structured detail when there is some. */
@@ -79,6 +87,8 @@ export interface RunViewPage {
   items: RunView[];
   /** Pass as `cursor` for the next page; absent on the last one. */
   next?: string | null;
+  /** The journal sequence the page was read at or after: following the stream from it misses nothing. */
+  seq?: number | null;
 }
 
 /** Where a steer stands. */

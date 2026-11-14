@@ -180,7 +180,23 @@ async fn cards_are_listed_newest_first_with_their_run_and_filtered_by_lane() {
     let (_, backlog) = Call::get("/api/v2/cards?project=demo&lane=backlog").send(&router).await;
     assert_eq!(backlog["items"].as_array().unwrap().len(), 1);
     let (_, first) = Call::get("/api/v2/cards?project=demo&limit=1").send(&router).await;
-    assert_eq!(first["next"], "1");
+    assert_eq!(first["items"][0]["id"], "card-1");
+    assert!(
+        first["seq"].as_i64().is_some(),
+        "a page says the sequence it was read at"
+    );
+    let cursor = first["next"].as_str().unwrap().to_string();
+    let (_, second) = Call::get(&format!(
+        "/api/v2/cards?project=demo&limit=1&cursor={}",
+        cursor.replace(':', "%3A").replace('+', "%2B")
+    ))
+    .send(&router)
+    .await;
+    assert_eq!(
+        second["items"][0]["id"], "card-2",
+        "the keyset cursor continues after card-1"
+    );
+    assert!(second["next"].is_null(), "the last page has no cursor");
     let (status, bad) = Call::get("/api/v2/cards?limit=0").send(&router).await;
     assert_eq!((status, envelope(&bad).0), (StatusCode::BAD_REQUEST, "bad_request"));
 }
@@ -433,4 +449,42 @@ async fn a_resume_point_beyond_the_journal_is_told_to_resync() {
         .find(|f| f.event.as_deref() == Some("resync"))
         .expect("a resync frame");
     assert_eq!(resync.data["last_seq"], head(&state));
+}
+
+#[tokio::test]
+async fn a_card_moves_lanes_and_a_replayed_steer_answers_the_first_even_after_its_step_ended() {
+    let (_dir, state, router) = seeded();
+    let (status, moved) = Call::post("/api/v2/cards/card-2/move", "move-00001", json!({"lane": "plan"}))
+        .send(&router)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(moved["lane"], "plan");
+    let body = json!({"text": "Prefer the streaming writer", "mode": "queue"});
+    let (status, first) = Call::post("/api/v2/cards/card-1/steers", "steer-replay1", body.clone())
+        .send(&router)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+    // The step ends; the same key still answers the steer it made.
+    let mut step = state.controller.live().step("job-1").unwrap().to_v1();
+    step["status"] = json!("succeeded");
+    let doc = Step::from_v1(&step).unwrap();
+    put(&state.journal, &doc);
+    let (status, again) = Call::post("/api/v2/cards/card-1/steers", "steer-replay1", body)
+        .send(&router)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{again}");
+    assert_eq!(again["id"], first["id"]);
+    let steering = state.controller.live().step("job-1").unwrap().to_v1()["steering"].clone();
+    assert_eq!(steering.as_array().unwrap().len(), 1, "delivered once");
+    let (status, clash) = Call::post(
+        "/api/v2/cards/card-1/steers",
+        "steer-replay1",
+        json!({"text": "Something else entirely", "mode": "queue"}),
+    )
+    .send(&router)
+    .await;
+    assert_eq!(
+        (status, envelope(&clash).0),
+        (StatusCode::CONFLICT, "idempotency_mismatch")
+    );
 }

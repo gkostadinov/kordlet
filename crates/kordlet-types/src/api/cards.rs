@@ -48,6 +48,14 @@ pub struct CardCreate {
     pub target_branch: Option<String>,
 }
 
+/// `POST /api/v2/cards/<id>/move`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CardMove {
+    /// The lane to move the card to.
+    pub lane: String,
+}
+
 /// How a steer reaches the work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

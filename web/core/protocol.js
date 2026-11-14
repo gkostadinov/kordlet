@@ -191,6 +191,8 @@ export function follow(o) {
       buffer = rest;
       for (const f of frames) {
         if (f.event === "resync") {
+          // The patch stream ended: resume from the server's last sequence (`delta.resync` is only about deltas
+          // and passes through as an ordinary frame).
           const last = /** @type {any} */ (f.data)?.last_seq;
           if (typeof last === "number") cursor = last;
           o.onFrame(f);

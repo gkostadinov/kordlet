@@ -36,6 +36,20 @@
         ],
         "type": "object"
       },
+      "CardMove": {
+        "additionalProperties": false,
+        "description": "`POST /api/v2/cards/<id>/move`.",
+        "properties": {
+          "lane": {
+            "description": "The lane to move the card to.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "lane"
+        ],
+        "type": "object"
+      },
       "CardView": {
         "description": "A card as the board and the card page show it.",
         "properties": {
@@ -117,6 +131,14 @@
             "description": "Pass as `cursor` for the next page; absent on the last one.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "description": "The journal sequence the page was read at or after: following the stream from it misses nothing.",
+            "format": "int64",
+            "type": [
+              "integer",
               "null"
             ]
           }
@@ -246,6 +268,14 @@
             "description": "Pass as `cursor` for the next page; absent on the last one.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "description": "The journal sequence the page was read at or after: following the stream from it misses nothing.",
+            "format": "int64",
+            "type": [
+              "integer",
               "null"
             ]
           }
@@ -565,6 +595,70 @@
               }
             },
             "description": "The card"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The v2 error envelope"
+          }
+        }
+      }
+    },
+    "/api/v2/cards/{id}/move": {
+      "post": {
+        "operationId": "moveCard",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CardMove"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardView"
+                }
+              }
+            },
+            "description": "The card in its new lane"
           },
           "default": {
             "content": {

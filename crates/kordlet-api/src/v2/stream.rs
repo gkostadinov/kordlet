@@ -13,7 +13,7 @@
 //! **Ephemeral frames.** Token deltas (`delta`) fan out from memory and carry no `id`: they are never replayed.
 //! Drivers emit deltas; the worker coalesces them every 30 to 50 ms and posts them to `/api/v2/workers/<id>/deltas`;
 //! nothing per delta is written to SQLite. A subscriber that falls behind on deltas loses them and gets `resync` for
-//! deltas only, after which it reloads the item's snapshot.
+//! deltas only (`delta.resync`), after which it reloads the item's snapshot; the patch stream goes on.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -103,7 +103,7 @@ pub fn accept(worker: &str, body: &Value, runs: &dyn Fn(&str) -> bool) -> usize 
     n
 }
 
-/// The next SSE text for a subscriber: a delta, or a `resync` when it fell behind.
+/// The next SSE text for a subscriber: a delta, or a `delta.resync` when it fell behind on deltas.
 pub async fn next_event(rx: &mut broadcast::Receiver<Delta>) -> Option<String> {
     match tokio::time::timeout(Duration::from_secs(15), rx.recv()).await {
         Err(_) => Some(": keep-alive\n\n".into()),
@@ -112,7 +112,7 @@ pub async fn next_event(rx: &mut broadcast::Receiver<Delta>) -> Option<String> {
             Some(format!("event: delta\ndata: {data}\n\n"))
         }
         Ok(Err(broadcast::error::RecvError::Lagged(missed))) => {
-            Some(format!("event: resync\ndata: {}\n\n", json!({"missed": missed})))
+            Some(format!("event: delta.resync\ndata: {}\n\n", json!({"missed": missed})))
         }
         Ok(Err(broadcast::error::RecvError::Closed)) => None,
     }
@@ -180,7 +180,10 @@ pub fn sse_for(view: &dyn kordlet_domain::View, event: &kordlet_types::Envelope)
 
 /// Where the client resumes: `Last-Event-ID`, else the journal head (live from now).
 fn resume_after(state: &AppState, headers: &http::HeaderMap) -> Result<i64, ApiError> {
-    if let Some(v) = headers.get("last-event-id") {
+    if let Some(v) = headers
+        .get("last-event-id")
+        .filter(|v| !v.as_bytes().iter().all(u8::is_ascii_whitespace))
+    {
         return v
             .to_str()
             .ok()
@@ -194,6 +197,8 @@ fn resume_after(state: &AppState, headers: &http::HeaderMap) -> Result<i64, ApiE
 enum Source {
     Patch(kordlet_controller::bus::StreamItem),
     Delta(Option<String>),
+    /// The bus ended: so does the response, and the client reconnects.
+    End,
 }
 
 async fn get_stream(
@@ -203,7 +208,11 @@ async fn get_stream(
 ) -> Result<Response, ApiError> {
     require_owner(&caller)?;
     let after = resume_after(&state, &headers)?;
-    let patches = state.controller.subscribe(after).map(Source::Patch);
+    let patches = state
+        .controller
+        .subscribe(after)
+        .map(Source::Patch)
+        .chain(futures_util::stream::once(async { Source::End }));
     let deltas = futures_util::stream::unfold(hub().subscribe(), |mut rx| async move {
         let text = next_event(&mut rx).await;
         let done = text.is_none();
@@ -226,6 +235,7 @@ async fn get_stream(
                 true,
             ),
             Source::Delta(text) => (text.unwrap_or_default(), false),
+            Source::End => return None,
         };
         Some((Ok::<_, std::io::Error>(text), (merged, live, end)))
     });
@@ -273,7 +283,7 @@ mod tests {
             hub.publish(d(n));
         }
         let first = next_event(&mut slow).await.unwrap();
-        assert!(first.starts_with("event: resync"), "{first}");
+        assert!(first.starts_with("event: delta.resync"), "{first}");
         assert!(next_event(&mut slow).await.unwrap().starts_with("event: delta"));
     }
 

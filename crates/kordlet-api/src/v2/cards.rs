@@ -7,7 +7,8 @@
 //! - `GET /api/v2/cards/<id>/runs`: the card's runs with their steps.
 //! - `POST /api/v2/cards/<id>/steers`: the owner's guidance, addressed to the card. It goes to the step of the card's
 //!   run that is running a steerable stage now; `redirect` is an interrupt whose text says to drop the current
-//!   approach. With nothing running, 409 `not_running`.
+//!   approach. With nothing running, 409 `not_running`. A key seen before answers that steer again (even after its
+//!   step ended); the same key with other guidance is 409 `idempotency_mismatch`.
 //!
 //! Every answer is a typed shape of `kordlet_types::api`; every failure is the v2 error envelope.
 
@@ -17,7 +18,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use http::{HeaderMap, StatusCode};
 use kordlet_domain::{Actor, Command, Reply, Submission, View};
-use kordlet_types::api::cards::{CardCreate, CardView, SteerDelivery, SteerMode, SteerRequest, SteerView};
+use kordlet_types::api::cards::{CardCreate, CardMove, CardView, SteerDelivery, SteerMode, SteerRequest, SteerView};
 use kordlet_types::api::common::{IDEMPOTENCY_HEADER, Page, valid_idempotency_key};
 use kordlet_types::api::runs::{RunView, StepView};
 use serde::Deserialize;
@@ -129,11 +130,16 @@ pub(crate) fn list(
     if !(1..=MAX_PAGE).contains(&limit) {
         return Err(ApiError::BadRequest(format!("limit must be 1–{MAX_PAGE}")).into());
     }
-    let offset = match &q.cursor {
-        None => 0,
-        Some(c) => c
-            .parse::<usize>()
-            .map_err(|_| V2Error::from(ApiError::BadRequest("Invalid cursor".into())))?,
+    // A keyset cursor, `<updated_at>~<id>` of the last card of the previous page, so a card that changes between
+    // two page reads never shifts the rest.
+    let after: Option<(String, String)> = match &q.cursor {
+        None => None,
+        Some(c) => {
+            let (at, id) = c
+                .rsplit_once('~')
+                .ok_or_else(|| V2Error::from(ApiError::BadRequest("Invalid cursor".into())))?;
+            Some((at.to_string(), id.to_string()))
+        }
     };
     let projects: Vec<String> = match &q.project {
         Some(p) => vec![p.clone()],
@@ -155,10 +161,19 @@ pub(crate) fn list(
         }
     }
     cards.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(b.id.cmp(&a.id)));
-    let total = cards.len();
-    let items: Vec<CardView> = cards.into_iter().skip(offset).take(limit).collect();
-    let next = (offset + items.len() < total).then(|| (offset + items.len()).to_string());
-    Ok(Page { items, next })
+    let rest: Vec<CardView> = cards
+        .into_iter()
+        .filter(|c| match &after {
+            None => true,
+            Some((at, id)) => (c.updated_at.as_str(), c.id.as_str()) < (at.as_str(), id.as_str()),
+        })
+        .collect();
+    let more = rest.len() > limit;
+    let items: Vec<CardView> = rest.into_iter().take(limit).collect();
+    let next = more
+        .then(|| items.last().map(|c| format!("{}~{}", c.updated_at, c.id)))
+        .flatten();
+    Ok(Page { items, next, seq: None })
 }
 
 async fn get_cards(
@@ -167,10 +182,14 @@ async fn get_cards(
     Query(q): Query<ListQuery>,
 ) -> Result<Response, V2Error> {
     require_owner(&caller)?;
+    // The head is read before the state: the state then holds at least everything up to it, and a patch the
+    // client applies twice changes nothing (revisions only rise).
+    let seq = state.journal.readers().head().ok().flatten().map_or(0, |c| c.seq);
     let (live, config) = (state.controller.live(), state.controller.config());
-    let page = tokio::task::spawn_blocking(move || list(&*live, &config.domain, &q))
+    let mut page = tokio::task::spawn_blocking(move || list(&*live, &config.domain, &q))
         .await
         .map_err(|_| ApiError::Internal)??;
+    page.seq = Some(seq);
     Ok(json_ok(StatusCode::OK, &page))
 }
 
@@ -256,6 +275,35 @@ async fn post_card(
     Ok(json_ok(StatusCode::CREATED, &card_view(&*live, &stored)))
 }
 
+async fn post_move(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    let _key = mutation_key(&state, &headers)?;
+    let request: CardMove = strict(&body)?;
+    state.controller.live().card(&id).ok_or(ApiError::NotFound)?;
+    let mut v1 = Map::new();
+    v1.insert("lane".into(), json!(request.lane));
+    state
+        .controller
+        .submit(Submission::new(
+            Command::Card(kordlet_domain::command::card::Cmd::Move {
+                card_id: id.clone(),
+                body: v1,
+            }),
+            Actor::new("owner"),
+        ))
+        .await
+        .map_err(ApiError::from)?;
+    let live = state.controller.live();
+    let card = live.card(&id).ok_or(ApiError::NotFound)?.to_v1();
+    Ok(json_ok(StatusCode::OK, &card_view(&*live, &card)))
+}
+
 async fn get_card_runs(
     State(state): State<AppState>,
     caller: Identity,
@@ -275,6 +323,7 @@ async fn get_card_runs(
         &Page {
             items: runs,
             next: None,
+            seq: None,
         },
     ))
 }
@@ -296,6 +345,25 @@ fn steer_target(view: &dyn View, card_id: &str) -> Result<String, V2Error> {
         .find(|s| text(s, "status") == "running" && STEERABLE.contains(&text(s, "stage")))
         .map(|s| text(&s, "id").to_string())
         .ok_or_else(not_running)
+}
+
+/// A steer of this card already made with this idempotency key, with the step it went to.
+fn prior_steer(view: &dyn View, card_id: &str, key: &str) -> Option<(String, Value)> {
+    for run in view.query("run_card", &[kordlet_types::IndexArg::from(card_id)]) {
+        for step in view.steps_of_run(&run.id) {
+            let step = step.to_v1();
+            if let Some(found) = step
+                .get("steering")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|s| s.get("key").and_then(Value::as_str) == Some(key))
+            {
+                return Some((text(&step, "id").to_string(), found.clone()));
+            }
+        }
+    }
+    None
 }
 
 /// v1's steering status as a v2 delivery state.
@@ -322,10 +390,6 @@ async fn post_steer(
     if !(1..=8000).contains(&guidance.chars().count()) {
         return Err(ApiError::BadRequest("Steering text must contain 1–8000 characters".into()).into());
     }
-    let step_id = {
-        let live = state.controller.live();
-        steer_target(&*live, &card_id)?
-    };
     let (mode, text_out) = match request.mode {
         SteerMode::Queue => ("queue", guidance.to_string()),
         SteerMode::Interrupt => ("interrupt", guidance.to_string()),
@@ -334,10 +398,37 @@ async fn post_steer(
             format!("Redirect: drop the current approach and follow this instead.\n\n{guidance}"),
         ),
     };
+    let stored_key = format!("v2:{key}");
+    // A key seen before answers what it did then, whatever runs now; the same key with other guidance is refused.
+    let prior = {
+        let live = state.controller.live();
+        prior_steer(&*live, &card_id, &stored_key)
+    };
+    if let Some((step_id, steer)) = prior {
+        if text(&steer, "text") != text_out || text(&steer, "mode") != mode {
+            return Err(V2Error::coded(
+                ApiError::Conflict("This idempotency key was used for other guidance".into()),
+                "idempotency_mismatch",
+            ));
+        }
+        let view = SteerView {
+            id: opt(&steer, "id").unwrap_or_else(|| stored_key.clone()),
+            card_id,
+            step_id: Some(step_id),
+            mode: request.mode,
+            delivery: delivery_of(text(&steer, "status")),
+            reason: opt(&steer, "reason").or_else(|| opt(&steer, "error")),
+        };
+        return Ok(json_ok(StatusCode::ACCEPTED, &view));
+    }
+    let step_id = {
+        let live = state.controller.live();
+        steer_target(&*live, &card_id)?
+    };
     let mut v1 = Map::new();
     v1.insert("text".into(), json!(text_out));
     v1.insert("mode".into(), json!(mode));
-    v1.insert("idempotency_key".into(), json!(format!("v2:{key}")));
+    v1.insert("idempotency_key".into(), json!(stored_key));
     let reply = state
         .controller
         .submit(Submission::new(
@@ -422,6 +513,9 @@ pub fn openapi() -> Value {
             },
             "/api/v2/cards/{id}": {"get": {"operationId": "getCard", "parameters": id,
                 "responses": with_failure(answer("200", "CardView", "The card"))}},
+            "/api/v2/cards/{id}/move": {"post": {"operationId": "moveCard", "parameters": both(&id, &mutation),
+                "requestBody": body("CardMove"),
+                "responses": with_failure(answer("200", "CardView", "The card in its new lane"))}},
             "/api/v2/cards/{id}/runs": {"get": {"operationId": "listCardRuns", "parameters": id,
                 "responses": with_failure(answer("200", "RunViewPage", "The card's runs, newest first"))}},
             "/api/v2/cards/{id}/steers": {"post": {"operationId": "steerCard", "parameters": both(&id, &mutation),
@@ -454,5 +548,6 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
         .route("/api/v2/cards", get(get_cards).post(post_card))
         .route("/api/v2/cards/{id}", get(get_card))
         .route("/api/v2/cards/{id}/runs", get(get_card_runs))
+        .route("/api/v2/cards/{id}/move", post(post_move))
         .route("/api/v2/cards/{id}/steers", post(post_steer))
 }
