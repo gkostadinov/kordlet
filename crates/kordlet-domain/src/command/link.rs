@@ -88,8 +88,9 @@ pub enum Cmd {
 /// Replies of the `link` family.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
-    /// The steps whose leases the beat renewed.
-    Beat { renewed: Vec<String> },
+    /// The steps whose leases the beat renewed, and the deadline they were renewed to (wall-clock microseconds), so
+    /// the worker moves its own deadline as a v1 heartbeat's `lease_until` does.
+    Beat { renewed: Vec<String>, lease_until_us: u64 },
     /// The frame's acknowledgement; `duplicate` when it had been applied before. `answer` is the v1 route's answer.
     Frame {
         sequence: u64,
@@ -191,7 +192,10 @@ fn beat(
         key: "beat".into(),
         value: Some(json!({"boot": boot, "sequence": sequence, "at": ctx.now.0})),
     });
-    d.reply = crate::Reply::Link(Reply::Beat { renewed });
+    d.reply = crate::Reply::Link(Reply::Beat {
+        renewed,
+        lease_until_us: until,
+    });
     Ok(d)
 }
 
@@ -377,7 +381,8 @@ mod tests {
         assert_eq!(
             d.reply,
             crate::Reply::Link(Reply::Beat {
-                renewed: vec!["s1".into()]
+                renewed: vec!["s1".into()],
+                lease_until_us: u64::try_from(NOW).unwrap() + 90_000_000,
             })
         );
         let renew = d.leases.iter().find_map(|l| match l {
@@ -405,7 +410,10 @@ mod tests {
         };
         assert_eq!(
             decide(&view, &flags, wrong).unwrap().reply,
-            crate::Reply::Link(Reply::Beat { renewed: vec![] })
+            crate::Reply::Link(Reply::Beat {
+                renewed: vec![],
+                lease_until_us: u64::try_from(NOW).unwrap() + 90_000_000,
+            })
         );
         assert!(decide(&view, &flags, beat(7, 2)).is_ok());
         assert!(

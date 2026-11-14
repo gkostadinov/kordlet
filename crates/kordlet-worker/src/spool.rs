@@ -58,7 +58,34 @@ fn file_name(boot: u64, sequence: u64) -> String {
     format!("{boot:020}-{sequence:020}.json")
 }
 
+/// The file under the spool directory that keeps the last boot number.
+const BOOT_FILE: &str = "boot";
+
 impl Spool {
+    /// Takes the boot number of a worker start and records it: above every boot recorded or still pending in `dir`,
+    /// and at least `floor` (the wall clock in milliseconds), so a beat of this start never goes back even when the
+    /// state directory was lost. The controller refuses a beat whose boot went back (`command::link`).
+    pub fn next_boot(dir: &Path, floor: u64) -> io::Result<u64> {
+        kordlet_proc::private_dir(dir)?;
+        let recorded = std::fs::read_to_string(dir.join(BOOT_FILE))
+            .ok()
+            .and_then(|t| t.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let pending = Spool {
+            dir: dir.to_path_buf(),
+            boot: 0,
+            next: 1,
+        }
+        .pending()?
+        .iter()
+        .map(|f| f.boot)
+        .max()
+        .unwrap_or(0);
+        let boot = recorded.max(pending).saturating_add(1).max(floor);
+        kordlet_proc::fs::atomic_write(&dir.join(BOOT_FILE), boot.to_string().as_bytes(), true)?;
+        Ok(boot)
+    }
+
     /// Opens the spool in `dir` for this boot; frames of earlier boots stay pending with their own numbers.
     pub fn open(dir: &Path, boot: u64) -> io::Result<Spool> {
         kordlet_proc::private_dir(dir)?;
@@ -149,5 +176,23 @@ mod tests {
         next.ack(5, 1).unwrap();
         next.ack(5, 1).unwrap();
         assert_eq!(next.pending().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn every_start_takes_a_boot_above_the_last_and_the_pending_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Spool::next_boot(dir.path(), 0).unwrap(), 1);
+        assert_eq!(Spool::next_boot(dir.path(), 0).unwrap(), 2);
+        // A wall clock ahead of the counter wins; a clock that went back does not take the boot back.
+        assert_eq!(Spool::next_boot(dir.path(), 1_000).unwrap(), 1_000);
+        assert_eq!(Spool::next_boot(dir.path(), 10).unwrap(), 1_001);
+        // Frames still pending from a later boot (the counter file was lost) keep the boot above them.
+        Spool::open(dir.path(), 5_000)
+            .unwrap()
+            .append("event", json!({}))
+            .unwrap();
+        std::fs::remove_file(dir.path().join(BOOT_FILE)).unwrap();
+        assert_eq!(Spool::next_boot(dir.path(), 0).unwrap(), 5_001);
+        assert_eq!(Spool::open(dir.path(), 5_001).unwrap().pending().unwrap().len(), 1);
     }
 }

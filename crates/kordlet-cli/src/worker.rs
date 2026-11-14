@@ -23,7 +23,9 @@ use kordlet_worker::config::WorkerConfig;
 use kordlet_worker::evidence::FetchError;
 use kordlet_worker::execute::agent::{self, ControllerArtifacts, HostParts, SystemDrivers, WorkerHost};
 use kordlet_worker::hub_bridge::HubLink;
-use kordlet_worker::run_loop::{self, Deps, ExitReason, RealWaiter, STARTUP_LOCK_WAIT};
+use kordlet_worker::link::{HttpLink, LinkClient};
+use kordlet_worker::run_loop::{self, Deps, ExitReason, LinkDeps, RealWaiter, STARTUP_LOCK_WAIT};
+use kordlet_worker::spool::Spool;
 use kordlet_worker::v1_client::{HttpTransport, V1Client};
 use serde_json::Value;
 
@@ -307,6 +309,7 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         .map_err(|e| format!("cannot start the async runtime: {e}"))?;
     let secrets = vec![token.clone()];
     let update_token = token.clone();
+    let link_token = token.clone();
     let transport = HttpTransport::new(
         grant.clone(),
         &base,
@@ -320,6 +323,36 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     let transport = Arc::new(transport);
     let client = V1Client::new(transport.clone(), &cfg.id);
     let state = cfg.prepare_state_dir().map_err(|e| e.0)?;
+    // Link v2, when configured: the down link, beats and the spool of journaled frames. Each start takes a boot
+    // above the last, so its beats never go back. A controller without link v2 sends the worker back to v1.
+    let link_client = match &cfg.link {
+        Some(settings) => {
+            let spool_dir = state.join("spool");
+            let wall_ms =
+                u64::try_from(kordlet_types::Clock::now(&kordlet_proc::clock::SystemClock).0 / 1000).unwrap_or(0);
+            let boot = Spool::next_boot(&spool_dir, wall_ms).map_err(|e| format!("cannot open the link spool: {e}"))?;
+            let spool = Spool::open(&spool_dir, boot).map_err(|e| format!("cannot open the link spool: {e}"))?;
+            let http = HttpLink::new(
+                grant.clone(),
+                &base,
+                link_token,
+                cfg.allow_insecure_http,
+                ca_pem.clone(),
+                runtime.handle().clone(),
+            )
+            .map_err(|e| format!("cannot build the link client: {e}"))?;
+            let client = LinkClient::new(&cfg.id, Arc::new(http), spool);
+            Some((
+                if settings.stream {
+                    client
+                } else {
+                    client.long_poll_only()
+                },
+                settings.slots,
+            ))
+        }
+        None => None,
+    };
     let worktrees = worktree_dir(&cfg, &state);
     let helper = std::env::current_exe().map_err(|e| format!("cannot find the kordlet binary: {e}"))?;
     let history_client = client.clone();
@@ -444,9 +477,20 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         secrets,
         once,
         lock_wait: STARTUP_LOCK_WAIT,
-        // Link v2 is chosen by the worker configuration once the controller turns `LinkV2` on; until then the
-        // v1 protocol, unchanged.
-        link: None,
+        // Link v2 is chosen by the worker configuration (`link`); against a controller without `LinkV2` the worker
+        // keeps the v1 protocol, unchanged. One runner per slot.
+        link: link_client.map(|(client, slots)| LinkDeps {
+            client,
+            runners: (1..slots)
+                .map(|_| {
+                    let runner: Box<dyn run_loop::JobRunner + Send> = Box::new(Counting {
+                        inner: host.clone(),
+                        busy: busy.clone(),
+                    });
+                    runner
+                })
+                .collect(),
+        }),
     };
     let reason = run_loop::run(&cfg, deps);
     stop.store(true, Ordering::SeqCst);

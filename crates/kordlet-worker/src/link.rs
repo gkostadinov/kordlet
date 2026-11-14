@@ -1,15 +1,18 @@
 //! The worker side of link v2 (`ARCHITECTURE.md` 2.2, 4.9, P4-09). Flag `LinkV2`.
 //!
-//! [`LinkClient`] beats every 5 seconds (`boot` and a growing `sequence`, the free slots and telemetry), long-polls
-//! the down link for frames (an `offer` to accept, `steer`, `cancel`, `probe`, ...), accepts offers, and sends the
-//! journaled frames of its [`Spool`] until each is acknowledged. A controller that answers 404 on a link route, or
-//! sends `use_v1`, has no link v2: the client says [`LinkError::UseV1`] and the worker keeps the v1 protocol with
-//! capacity 1. Every deadline here is the caller's, measured on `Clock::continuous_us`.
+//! [`LinkClient`] beats every 5 seconds (`boot` and a growing `sequence`, the free slots, telemetry and the leases it
+//! holds), reads the down link for frames (an `offer` to accept, `steer`, `cancel`, `probe`, ...), accepts offers,
+//! and sends the journaled frames of its [`Spool`] until each is acknowledged. The down link is read as an event
+//! stream (SSE, resumed with `Last-Event-ID`); where the controller or a proxy does not serve one, as a long poll,
+//! which passes any reverse proxy and delivers the same frames.
 //!
-//! The down link is read as a long poll, which passes any reverse proxy; the controller serves the same frames as
-//! SSE for clients that keep a stream open.
+//! A controller that answers 404 on a link route, or sends `use_v1`, has no link v2: the client says
+//! [`LinkError::UseV1`] and the worker goes back to the v1 protocol with capacity 1. Spooled frames then leave over the
+//! v1 routes ([`LinkClient::flush_v1`]), so a handback loses none of them. Every deadline here is the caller's,
+//! measured on `Clock::continuous_us`.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kordlet_net::client::Request;
@@ -17,10 +20,16 @@ use kordlet_net::{Client, LiveGrant, NetError, NetPolicy};
 use serde_json::{Value, json};
 
 use crate::spool::{Spool, SpoolFrame};
-use crate::v1_client::ControllerError;
+use crate::v1_client::{ControllerError, V1Client, url_host_port};
 
 /// How often a worker beats.
 pub const BEAT_EVERY: Duration = Duration::from_secs(5);
+/// How long an offer stands at the controller (`link_svc::OFFER_TTL`), when the offer does not say.
+pub const OFFER_TTL: Duration = Duration::from_secs(1);
+/// The longest a long poll waits at the controller (`link_svc::LONG_POLL`).
+pub const LONG_POLL: Duration = Duration::from_secs(20);
+/// The most frames one frames request carries (`v2::link::MAX_FRAMES`).
+pub const MAX_FRAMES: usize = 256;
 
 /// Why a link request did not do its work.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -48,10 +57,24 @@ impl From<ControllerError> for LinkError {
     }
 }
 
-/// Sends link requests: GETs with a query, and POSTs of JSON.
+/// Sends link requests: GETs with a query, POSTs of JSON, and the down link as an event stream.
 pub trait LinkTransport: Send + Sync {
     fn get(&self, path_and_query: &str, timeout: Duration) -> Result<Value, ControllerError>;
     fn post(&self, path: &str, body: &Value) -> Result<Value, ControllerError>;
+
+    /// Reads `path` as an event stream resuming after frame `last_id`, for at most `budget`, handing every frame to
+    /// `on`, which answers whether to keep reading. `Ok` when the budget ran out, `on` stopped or the server closed
+    /// the stream. A transport without event streams answers 406, and the client long-polls.
+    fn stream(
+        &self,
+        path: &str,
+        last_id: u64,
+        budget: Duration,
+        on: &mut dyn FnMut(DownFrame) -> bool,
+    ) -> Result<(), ControllerError> {
+        let _ = (path, last_id, budget, on);
+        Err(ControllerError::rejected(406, ""))
+    }
 }
 
 /// The link over HTTP through `kordlet-net`. Blocks on the runtime handle, so it is called from plain threads.
@@ -63,18 +86,36 @@ pub struct HttpLink {
     runtime: tokio::runtime::Handle,
 }
 
+fn net_error(e: NetError) -> ControllerError {
+    match e {
+        NetError::Timeout | NetError::Connect | NetError::Transport => ControllerError::transport(),
+        NetError::Redirect { status } | NetError::Status { status } => ControllerError::rejected(status, ""),
+        NetError::ContentType { .. } => ControllerError::rejected(415, ""),
+        _ => ControllerError::invalid(),
+    }
+}
+
 impl HttpLink {
-    /// A link to `base` with the worker token; `allow_http` names a plain-HTTP host (loopback or configured).
+    /// A link to `base` (already validated by the configuration) with the worker token, under the same rules as the
+    /// v1 transport: `allow_insecure_http` lets plain HTTP reach a host that is not loopback; `ca_pem` replaces the
+    /// bundled roots.
     pub fn new(
         grant: LiveGrant,
         base: &str,
         token: String,
-        allow_http: Option<(String, Option<u16>)>,
+        allow_insecure_http: bool,
+        ca_pem: Option<Vec<u8>>,
         runtime: tokio::runtime::Handle,
     ) -> Result<HttpLink, NetError> {
-        let mut policy = NetPolicy::new();
-        if let Some((host, port)) = allow_http {
-            policy = policy.allow_http(&host, port);
+        let mut policy = NetPolicy::new()
+            .with_max_body(crate::v1_client::MAX_RESPONSE)
+            .with_user_agent("kordlet-worker");
+        if allow_insecure_http {
+            let url = url_host_port(base).ok_or(NetError::InvalidUrl)?;
+            policy = policy.allow_http(&url.0, url.1);
+        }
+        if let Some(pem) = ca_pem {
+            policy = policy.with_ca_pem(pem);
         }
         Ok(HttpLink {
             grant,
@@ -94,11 +135,7 @@ impl HttpLink {
         let resp = self
             .runtime
             .block_on(self.client.send(&self.grant, req))
-            .map_err(|e| match e {
-                NetError::Timeout | NetError::Connect | NetError::Transport => ControllerError::transport(),
-                NetError::Redirect { status } => ControllerError::rejected(status, ""),
-                _ => ControllerError::invalid(),
-            })?;
+            .map_err(net_error)?;
         if !resp.is_success() {
             return Err(ControllerError::rejected(resp.status.as_u16(), ""));
         }
@@ -107,6 +144,20 @@ impl HttpLink {
             _ => Err(ControllerError::invalid()),
         }
     }
+}
+
+/// A link event (`id: <n>`, `event: <kind>`, `data: {"kind": ..., "data": ...}`) as a frame.
+fn sse_frame(event: &kordlet_net::sse::SseEvent) -> Option<DownFrame> {
+    let data: Value = serde_json::from_str(&event.data).ok()?;
+    Some(DownFrame {
+        id: event.id.parse().ok()?,
+        kind: data
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or(&event.event)
+            .to_string(),
+        data: data.get("data").cloned().unwrap_or(Value::Null),
+    })
 }
 
 impl LinkTransport for HttpLink {
@@ -119,6 +170,45 @@ impl LinkTransport for HttpLink {
             Request::post(&format!("{}{path}", self.base)).map(|r| r.json(body)),
             Duration::from_secs(30),
         )
+    }
+
+    fn stream(
+        &self,
+        path: &str,
+        last_id: u64,
+        budget: Duration,
+        on: &mut dyn FnMut(DownFrame) -> bool,
+    ) -> Result<(), ControllerError> {
+        let mut req = Request::get(&format!("{}{path}", self.base))
+            .and_then(|r| r.bearer(&self.token))
+            .map_err(|_| ControllerError::invalid())?
+            .timeout(Duration::from_secs(30));
+        if last_id > 0 {
+            req = req.last_event_id(&last_id.to_string());
+        }
+        self.runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + budget;
+            let mut events = tokio::time::timeout_at(deadline, self.client.sse(&self.grant, req))
+                .await
+                .map_err(|_| ControllerError::transport())?
+                .map_err(net_error)?;
+            loop {
+                let Ok(next) = tokio::time::timeout_at(deadline, events.next()).await else {
+                    return Ok(());
+                };
+                match next {
+                    None => return Ok(()),
+                    Some(Err(e)) => return Err(net_error(e)),
+                    Some(Ok(event)) => {
+                        if let Some(frame) = sse_frame(&event)
+                            && !on(frame)
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        })
     }
 }
 
@@ -167,13 +257,52 @@ pub struct DownFrame {
     pub data: Value,
 }
 
-/// One worker's link.
+impl DownFrame {
+    fn from_json(f: &Value) -> Option<DownFrame> {
+        Some(DownFrame {
+            id: f.get("id")?.as_u64()?,
+            kind: f.get("kind")?.as_str()?.to_string(),
+            data: f.get("data").cloned().unwrap_or(Value::Null),
+        })
+    }
+}
+
+/// What a beat answered.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BeatReply {
+    /// The jobs whose leases the beat renewed.
+    pub renewed: Vec<String>,
+    /// The deadline they were renewed to, in wall-clock seconds (v1's `lease_until`).
+    pub lease_until: Option<f64>,
+}
+
+/// A journaled frame that left the spool, with what the controller answered for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Acked {
+    pub kind: String,
+    pub body: Value,
+    /// The v1 route's answer (a transcript batch's `cancelled` and `steer`).
+    pub answer: Option<Value>,
+    /// The controller refused the frame as the v1 route would have (its status); it is not sent again.
+    pub refused: Option<u16>,
+}
+
+/// Failed event streams in a row after which the client long-polls for good: a proxy that refuses or buffers SSE
+/// gets the long poll, which passes any proxy.
+pub const SSE_TRIES: u32 = 3;
+
+/// One worker's link. Shared by the threads of the run loop: the down link, the lease keeper and the jobs.
 pub struct LinkClient {
     worker_id: String,
     transport: Arc<dyn LinkTransport>,
-    spool: Spool,
-    sequence: u64,
-    after: u64,
+    boot: u64,
+    spool: Mutex<Spool>,
+    /// Held while frames are sent, so they leave in order and one flush at a time.
+    flushing: Mutex<()>,
+    /// The last beat's sequence; held while a beat is sent, so beats reach the controller in order.
+    sequence: Mutex<u64>,
+    after: AtomicU64,
+    sse_failures: AtomicU32,
 }
 
 impl LinkClient {
@@ -181,64 +310,132 @@ impl LinkClient {
         LinkClient {
             worker_id: worker_id.to_string(),
             transport,
-            spool,
-            sequence: 0,
-            after: 0,
+            boot: spool.boot(),
+            spool: Mutex::new(spool),
+            flushing: Mutex::new(()),
+            sequence: Mutex::new(0),
+            after: AtomicU64::new(0),
+            sse_failures: AtomicU32::new(0),
         }
+    }
+
+    /// The same link, reading the down link by long poll only.
+    pub fn long_poll_only(self) -> LinkClient {
+        self.sse_failures.store(SSE_TRIES, Ordering::SeqCst);
+        self
     }
 
     fn path(&self, action: &str) -> String {
         format!("/api/v2/workers/{}/{action}", self.worker_id)
     }
 
-    /// Beats, naming the jobs it runs with their lease tokens; answers the steps whose leases it renewed.
-    pub fn beat(
-        &mut self,
-        free_slots: u32,
-        telemetry: Value,
-        held: &[(String, String)],
-    ) -> Result<Vec<String>, LinkError> {
-        self.sequence += 1;
+    /// The boot this worker start beats and spools with.
+    pub fn boot(&self) -> u64 {
+        self.boot
+    }
+
+    /// Whether the down link is still read as an event stream.
+    pub fn streaming(&self) -> bool {
+        self.sse_failures.load(Ordering::SeqCst) < SSE_TRIES
+    }
+
+    /// Beats, naming the jobs it runs with their lease tokens; answers the jobs whose leases it renewed and until
+    /// when. Every beat of a boot carries a larger sequence than the one before, also after a lost one.
+    pub fn beat(&self, free_slots: u32, telemetry: Value, held: &[(String, String)]) -> Result<BeatReply, LinkError> {
+        let mut sequence = self.sequence.lock().unwrap_or_else(|p| p.into_inner());
+        *sequence += 1;
         let held: Vec<Value> = held
             .iter()
             .map(|(job, token)| json!({"job_id": job, "lease_token": token}))
             .collect();
-        let body = json!({"boot": self.spool.boot(), "sequence": self.sequence, "free_slots": free_slots,
+        let body = json!({"boot": self.boot, "sequence": *sequence, "free_slots": free_slots,
             "telemetry": telemetry, "held": held});
         let reply = self.transport.post(&self.path("beat"), &body)?;
-        Ok(reply
-            .get("renewed")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-            .unwrap_or_default())
+        Ok(BeatReply {
+            renewed: reply
+                .get("renewed")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default(),
+            lease_until: reply.get("lease_until").and_then(Value::as_f64),
+        })
     }
 
-    /// The frames down after the last one seen, waiting up to `wait` for the first. A `use_v1` frame ends link v2.
-    pub fn poll(&mut self, wait: Duration) -> Result<Vec<DownFrame>, LinkError> {
-        let path = format!("{}?after={}&wait={}", self.path("link"), self.after, wait.as_secs());
+    /// The frames down after the last one seen, by long poll, waiting up to `wait` for the first. A `use_v1` frame
+    /// ends link v2.
+    pub fn poll(&self, wait: Duration) -> Result<Vec<DownFrame>, LinkError> {
+        let path = format!(
+            "{}?after={}&wait={}",
+            self.path("link"),
+            self.after.load(Ordering::SeqCst),
+            wait.as_secs()
+        );
         let reply = self.transport.get(&path, wait + Duration::from_secs(10))?;
         let frames: Vec<DownFrame> = reply
             .get("frames")
             .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|f| {
-                        Some(DownFrame {
-                            id: f.get("id")?.as_u64()?,
-                            kind: f.get("kind")?.as_str()?.to_string(),
-                            data: f.get("data").cloned().unwrap_or(Value::Null),
-                        })
-                    })
-                    .collect()
-            })
+            .map(|a| a.iter().filter_map(DownFrame::from_json).collect())
             .unwrap_or_default();
         if let Some(last) = frames.iter().map(|f| f.id).max() {
-            self.after = self.after.max(last);
+            self.after.fetch_max(last, Ordering::SeqCst);
         }
         if frames.iter().any(|f| f.kind == "use_v1") {
             return Err(LinkError::UseV1);
         }
         Ok(frames)
+    }
+
+    /// Reads the down link for up to `wait` and hands every frame to `on` as it arrives (`on` answers whether to
+    /// keep reading). The link is read as an event stream that resumes after the last frame seen; where no stream is
+    /// served it is long-polled, which delivers the same frames in the same order.
+    pub fn down(&self, wait: Duration, on: &mut dyn FnMut(DownFrame) -> bool) -> Result<(), LinkError> {
+        if self.streaming() {
+            let mut use_v1 = false;
+            let mut got = false;
+            let result = {
+                let mut deliver = |frame: DownFrame| -> bool {
+                    got = true;
+                    self.after.fetch_max(frame.id, Ordering::SeqCst);
+                    if frame.kind == "use_v1" {
+                        use_v1 = true;
+                        return false;
+                    }
+                    on(frame)
+                };
+                self.transport.stream(
+                    &self.path("link"),
+                    self.after.load(Ordering::SeqCst),
+                    wait,
+                    &mut deliver,
+                )
+            };
+            if use_v1 {
+                return Err(LinkError::UseV1);
+            }
+            match result {
+                Ok(()) => {
+                    self.sse_failures.store(0, Ordering::SeqCst);
+                    return Ok(());
+                }
+                Err(e) if e.status == Some(404) => return Err(LinkError::UseV1),
+                Err(e) if e.transient => {
+                    if got {
+                        self.sse_failures.store(0, Ordering::SeqCst);
+                    } else {
+                        self.sse_failures.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return Err(LinkError::Transient(e.message));
+                }
+                // No event stream here (refused, another content type): long poll from now on.
+                Err(_) => self.sse_failures.store(SSE_TRIES, Ordering::SeqCst),
+            }
+        }
+        for frame in self.poll(wait.min(LONG_POLL))? {
+            if !on(frame) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Accepts an offer; `true` when it was still standing (the worker then claims through the v1 claim route).
@@ -253,77 +450,246 @@ impl LinkClient {
         }
     }
 
-    /// Spools a journaled frame; it is sent by [`LinkClient::flush`].
-    pub fn send(&mut self, kind: &str, body: Value) -> Result<SpoolFrame, LinkError> {
+    /// Spools a journaled frame durably; it is sent by [`LinkClient::flush`] (or [`LinkClient::flush_v1`]).
+    pub fn send(&self, kind: &str, body: Value) -> Result<SpoolFrame, LinkError> {
         self.spool
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
             .append(kind, body)
             .map_err(|e| LinkError::Spool(e.to_string()))
     }
 
-    /// Sends every pending frame, in order, and drops the acknowledged ones; answers how many were acknowledged.
-    /// A transport failure leaves the rest pending for the next flush.
-    pub fn flush(&mut self) -> Result<usize, LinkError> {
-        let pending = self.spool.pending().map_err(|e| LinkError::Spool(e.to_string()))?;
-        if pending.is_empty() {
-            return Ok(0);
+    fn pending_frames(&self) -> Result<Vec<SpoolFrame>, LinkError> {
+        self.spool
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending()
+            .map_err(|e| LinkError::Spool(e.to_string()))
+    }
+
+    fn ack(&self, f: &SpoolFrame) -> Result<(), LinkError> {
+        self.spool
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .ack(f.boot, f.sequence)
+            .map_err(|e| LinkError::Spool(e.to_string()))
+    }
+
+    /// Sends the pending frames, in order, over the frames route and drops the acknowledged ones; answers them with
+    /// the controller's answers. A transport failure leaves the rest pending for the next flush; the controller
+    /// applies each (worker, boot, sequence) once, so a frame sent again is acknowledged and not applied twice.
+    pub fn flush(&self) -> Result<Vec<Acked>, LinkError> {
+        let _flushing = self.flushing.lock().unwrap_or_else(|p| p.into_inner());
+        let pending = self.pending_frames()?;
+        let batch = &pending[..pending.len().min(MAX_FRAMES)];
+        if batch.is_empty() {
+            return Ok(Vec::new());
         }
-        let body = json!({"frames": pending.iter().map(SpoolFrame::to_json).collect::<Vec<_>>()});
+        let body = json!({"frames": batch.iter().map(SpoolFrame::to_json).collect::<Vec<_>>()});
         let reply = self.transport.post(&self.path("frames"), &body)?;
-        let mut acked = 0;
+        let mut acked = Vec::new();
         for ack in reply.get("acks").and_then(Value::as_array).into_iter().flatten() {
             let Some(sequence) = ack.get("sequence").and_then(Value::as_u64) else {
                 continue;
             };
             // Acknowledgements are answered in the order sent; match them to the frames by position and sequence.
-            if let Some(f) = pending.get(acked).filter(|f| f.sequence == sequence) {
-                self.spool
-                    .ack(f.boot, f.sequence)
-                    .map_err(|e| LinkError::Spool(e.to_string()))?;
-                acked += 1;
-            }
+            let Some(f) = batch.get(acked.len()).filter(|f| f.sequence == sequence) else {
+                break;
+            };
+            self.ack(f)?;
+            let ok = ack.get("ok").and_then(Value::as_bool).unwrap_or(true);
+            acked.push(Acked {
+                kind: f.kind.clone(),
+                body: f.body.clone(),
+                answer: ack.get("answer").cloned(),
+                refused: (!ok).then_some(409),
+            });
         }
         Ok(acked)
     }
 
+    /// Sends the pending frames over the v1 routes, for a worker whose controller has no link v2 (or no longer has
+    /// it, after a handback): each frame is the v1 request it carries, in spool order. A refusal (a 4xx) is v1's
+    /// answer and drops the frame, as the v1 route would have; a transport failure or a 5xx stops the flush with the
+    /// frame still pending, and is answered beside what was sent.
+    pub fn flush_v1(&self, client: &V1Client) -> (Vec<Acked>, Option<ControllerError>) {
+        let _flushing = self.flushing.lock().unwrap_or_else(|p| p.into_inner());
+        let pending = match self.pending_frames() {
+            Ok(p) => p,
+            Err(_) => return (Vec::new(), Some(ControllerError::invalid())),
+        };
+        let mut acked = Vec::new();
+        for f in pending {
+            let result = match f.kind.as_str() {
+                "complete" => client.complete(&f.body),
+                "event" => client.event(&f.body),
+                "transcript" => client.transcript(&f.body),
+                _ => Err(ControllerError::rejected(400, "")),
+            };
+            let (answer, refused) = match result {
+                Ok(answer) => (Some(answer), None),
+                Err(e) if e.transient || e.status.is_none() => return (acked, Some(e)),
+                Err(e) => {
+                    tracing::warn!(status = e.status, kind = %f.kind, "the controller refused a spooled frame");
+                    (None, e.status)
+                }
+            };
+            if self.ack(&f).is_err() {
+                return (acked, Some(ControllerError::invalid()));
+            }
+            acked.push(Acked {
+                kind: f.kind,
+                body: f.body,
+                answer,
+                refused,
+            });
+        }
+        (acked, None)
+    }
+
     /// Frames still waiting for an acknowledgement.
     pub fn pending(&self) -> usize {
-        self.spool.pending().map(|p| p.len()).unwrap_or(0)
+        self.pending_frames().map(|p| p.len()).unwrap_or(0)
     }
 }
 
+/// Whether an offer received at `received_us` (on `Clock::continuous_us`) still stands at `now_us`: the controller
+/// withdraws an offer not accepted within its `ttl_ms` (one second), so a later accept would only be refused.
+pub fn offer_standing(received_us: u64, now_us: u64, data: &Value) -> bool {
+    let ttl_ms = data
+        .get("ttl_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(OFFER_TTL.as_millis() as u64);
+    now_us.saturating_sub(received_us) < ttl_ms.saturating_mul(1000)
+}
+
+/// A link v2 controller for the tests of this crate: beats, offers, frames and the down link, behind a network that
+/// loses requests and answers on a schedule.
 #[cfg(test)]
-mod tests {
+pub(crate) mod fake {
     use std::collections::BTreeMap;
-    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
 
     use super::*;
 
-    /// A controller that applies frames idempotently on (boot, sequence), as the `link.frame` receipts do, behind a
-    /// network that loses requests and answers on a schedule.
     #[derive(Default)]
-    struct Flaky {
-        applied: Mutex<BTreeMap<(u64, u64), (String, u32)>>,
-        calls: Mutex<u64>,
-        /// Lose the request on every n-th call, the answer on every m-th.
-        lose_request: u64,
-        lose_answer: u64,
-        has_link: bool,
+    pub struct FakeLink {
+        /// Every request: path and body.
+        pub log: Mutex<Vec<(String, Value)>>,
+        /// The down frames, served after the id a client asks from.
+        pub down: Mutex<Vec<DownFrame>>,
+        /// Standing offers.
+        pub offers: Mutex<Vec<String>>,
+        /// Frames applied, by (boot, sequence): payload hash and how often they arrived.
+        pub applied: Mutex<BTreeMap<(u64, u64), (String, u32)>>,
+        /// The last beat taken.
+        pub last_beat: Mutex<Option<(u64, u64)>>,
+        /// Off: every route answers 404, as a controller without link v2.
+        pub gone: AtomicBool,
+        /// Serve the down link as an event stream, dropping it after this many frames.
+        pub stream_drops_after: Option<usize>,
+        /// Lose the request on every n-th post, the answer on every m-th.
+        pub lose_request: u64,
+        pub lose_answer: u64,
+        pub posts: Mutex<u64>,
     }
 
-    impl LinkTransport for Flaky {
-        fn get(&self, _: &str, _: Duration) -> Result<Value, ControllerError> {
-            if !self.has_link {
+    impl FakeLink {
+        pub fn new() -> FakeLink {
+            FakeLink::default()
+        }
+
+        pub fn queue(&self, kind: &str, data: Value) {
+            let mut down = self.down.lock().unwrap();
+            let id = down.len() as u64 + 1;
+            if kind == "offer"
+                && let Some(offer) = data.get("offer_id").and_then(Value::as_str)
+            {
+                self.offers.lock().unwrap().push(offer.to_string());
+            }
+            down.push(DownFrame {
+                id,
+                kind: kind.into(),
+                data,
+            });
+        }
+
+        pub fn bodies(&self, suffix: &str) -> Vec<Value> {
+            self.log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(p, _)| p.ends_with(suffix))
+                .map(|(_, b)| b.clone())
+                .collect()
+        }
+
+        fn after(&self, after: u64) -> Vec<DownFrame> {
+            self.down
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|f| f.id > after)
+                .cloned()
+                .collect()
+        }
+
+        fn frames(&self, body: &Value) -> Value {
+            let mut applied = self.applied.lock().unwrap();
+            let mut acks = Vec::new();
+            for f in body["frames"].as_array().unwrap() {
+                let key = (f["boot"].as_u64().unwrap(), f["sequence"].as_u64().unwrap());
+                let hash = f["payload_sha256"].as_str().unwrap().to_string();
+                assert_eq!(
+                    hash,
+                    crate::spool::payload_sha256(f["kind"].as_str().unwrap(), &f["body"]),
+                    "the hash names the payload"
+                );
+                let entry = applied.entry(key).or_insert((hash.clone(), 0));
+                assert_eq!(entry.0, hash, "a sequence never carries another payload");
+                entry.1 += 1;
+                let mut ack = json!({"sequence": key.1, "ok": true, "duplicate": entry.1 > 1});
+                if f["kind"] == "transcript" {
+                    ack["answer"] = json!({"ok": true});
+                }
+                acks.push(ack);
+            }
+            json!({"acks": acks})
+        }
+
+        /// Frames applied (each once, however often it arrived).
+        pub fn applied_kinds(&self) -> usize {
+            self.applied.lock().unwrap().len()
+        }
+    }
+
+    impl LinkTransport for FakeLink {
+        fn get(&self, path: &str, _: Duration) -> Result<Value, ControllerError> {
+            self.log.lock().unwrap().push((path.to_string(), Value::Null));
+            if self.gone.load(Ordering::SeqCst) {
                 return Err(ControllerError::rejected(404, ""));
             }
-            Ok(json!({"frames": [{"id": 4, "kind": "offer", "data": {"offer_id": "offer-1"}}]}))
+            let after = path
+                .split("after=")
+                .nth(1)
+                .and_then(|r| r.split('&').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            let frames: Vec<Value> = self
+                .after(after)
+                .iter()
+                .map(|f| json!({"id": f.id, "kind": f.kind, "data": f.data}))
+                .collect();
+            Ok(json!({ "frames": frames }))
         }
 
         fn post(&self, path: &str, body: &Value) -> Result<Value, ControllerError> {
-            if !self.has_link {
+            self.log.lock().unwrap().push((path.to_string(), body.clone()));
+            if self.gone.load(Ordering::SeqCst) {
                 return Err(ControllerError::rejected(404, ""));
             }
             let n = {
-                let mut c = self.calls.lock().unwrap();
+                let mut c = self.posts.lock().unwrap();
                 *c += 1;
                 *c
             };
@@ -331,47 +697,92 @@ mod tests {
                 return Err(ControllerError::transport());
             }
             let reply = if path.ends_with("/frames") {
-                let mut applied = self.applied.lock().unwrap();
-                let mut acks = Vec::new();
-                for f in body["frames"].as_array().unwrap() {
-                    let key = (f["boot"].as_u64().unwrap(), f["sequence"].as_u64().unwrap());
-                    let hash = f["payload_sha256"].as_str().unwrap().to_string();
-                    let entry = applied.entry(key).or_insert((hash.clone(), 0));
-                    assert_eq!(entry.0, hash, "a sequence never carries another payload");
-                    entry.1 += 1;
-                    acks.push(json!({"sequence": key.1, "ok": true, "duplicate": entry.1 > 1}));
+                self.frames(body)
+            } else if path.ends_with("/beat") {
+                // A beat that goes back is refused, as `command::link` refuses it.
+                let at = (body["boot"].as_u64().unwrap(), body["sequence"].as_u64().unwrap());
+                let mut last = self.last_beat.lock().unwrap();
+                if last.is_some_and(|l| at <= l) {
+                    return Err(ControllerError::rejected(409, ""));
                 }
-                json!({"acks": acks})
+                *last = Some(at);
+                let renewed: Vec<Value> = body["held"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|h| h["job_id"].clone())
+                    .collect();
+                json!({"ok": true, "renewed": renewed, "lease_until": 2_000_000.0})
+            } else if path.ends_with("/accept") {
+                let mut offers = self.offers.lock().unwrap();
+                let offer = body["offer_id"].as_str().unwrap_or_default();
+                match offers.iter().position(|o| o == offer) {
+                    Some(i) => {
+                        offers.remove(i);
+                        json!({"ok": true})
+                    }
+                    None => return Err(ControllerError::rejected(410, "")),
+                }
             } else {
-                json!({"ok": true, "renewed": ["s1"]})
+                json!({"ok": true})
             };
             if self.lose_answer > 0 && n % self.lose_answer == 0 {
                 return Err(ControllerError::transport());
             }
             Ok(reply)
         }
+
+        fn stream(
+            &self,
+            path: &str,
+            last_id: u64,
+            _: Duration,
+            on: &mut dyn FnMut(DownFrame) -> bool,
+        ) -> Result<(), ControllerError> {
+            self.log.lock().unwrap().push((format!("{path}#sse"), json!(last_id)));
+            if self.gone.load(Ordering::SeqCst) {
+                return Err(ControllerError::rejected(404, ""));
+            }
+            let Some(drop_after) = self.stream_drops_after else {
+                return Err(ControllerError::rejected(406, ""));
+            };
+            for (n, frame) in self.after(last_id).into_iter().enumerate() {
+                if n == drop_after {
+                    return Err(ControllerError::transport());
+                }
+                if !on(frame) {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::FakeLink;
+    use super::*;
 
     #[test]
     fn no_journaled_frame_is_lost_or_applied_twice_across_drops_and_restarts() {
         let dir = tempfile::tempdir().unwrap();
-        let net = Arc::new(Flaky {
+        let net = Arc::new(FakeLink {
             lose_request: 3,
             lose_answer: 4,
-            has_link: true,
-            ..Flaky::default()
+            ..FakeLink::new()
         });
         let mut sent = 0;
         for boot in 1..=3u64 {
             // Each boot is a worker restart on the same spool.
-            let mut link = LinkClient::new("w1", net.clone(), Spool::open(dir.path(), boot).unwrap());
+            let link = LinkClient::new("w1", net.clone(), Spool::open(dir.path(), boot).unwrap());
             for n in 0..10 {
                 link.send("event", json!({"boot": boot, "n": n})).unwrap();
                 sent += 1;
                 let _ = link.flush();
             }
         }
-        let mut link = LinkClient::new("w1", net.clone(), Spool::open(dir.path(), 4).unwrap());
+        let link = LinkClient::new("w1", net.clone(), Spool::open(dir.path(), 4).unwrap());
         for _ in 0..20 {
             if link.pending() == 0 {
                 break;
@@ -389,18 +800,146 @@ mod tests {
     }
 
     #[test]
-    fn beats_number_themselves_and_offers_are_read_and_accepted() {
+    fn frames_spooled_before_a_fallback_leave_over_the_v1_routes_in_order() {
         let dir = tempfile::tempdir().unwrap();
-        let net = Arc::new(Flaky {
-            has_link: true,
-            ..Flaky::default()
+        let net = Arc::new(FakeLink::new());
+        let link = LinkClient::new("w1", net.clone(), Spool::open(dir.path(), 1).unwrap());
+        link.send("event", json!({"job_id": "j1", "n": 1})).unwrap();
+        assert_eq!(link.flush().unwrap().len(), 1);
+        link.send("event", json!({"job_id": "j1", "n": 2})).unwrap();
+        link.send("transcript", json!({"job_id": "j1", "entries": []})).unwrap();
+        link.send("complete", json!({"job_id": "j1", "result": {"ok": true}}))
+            .unwrap();
+        // The controller handed back: link v2 is gone.
+        net.gone.store(true, Ordering::SeqCst);
+        assert_eq!(link.flush(), Err(LinkError::UseV1));
+        let v1 = crate::v1_client::fake::FakeController::new();
+        v1.answer("/transcript", Err(ControllerError::transport()));
+        let client = V1Client::new(v1.clone(), "w1");
+        let (acked, error) = link.flush_v1(&client);
+        assert_eq!(acked.len(), 1, "the event went; the lost transcript stops the flush");
+        assert!(error.is_some_and(|e| e.transient));
+        v1.answer("/transcript", Ok(json!({"cancelled": true})));
+        let (acked, error) = link.flush_v1(&client);
+        assert_eq!(error, None);
+        assert_eq!(
+            acked[0].answer,
+            Some(json!({"cancelled": true})),
+            "the answer goes back to the job"
+        );
+        assert_eq!(link.pending(), 0);
+        let order: Vec<String> = v1
+            .paths()
+            .iter()
+            .map(|p| p.rsplit('/').next().unwrap().to_string())
+            .collect();
+        assert_eq!(order, ["events", "transcript", "transcript", "complete"]);
+        assert_eq!(net.applied_kinds(), 1, "nothing reached both controllers");
+    }
+
+    #[test]
+    fn a_replayed_beat_sequence_is_refused_and_a_restart_never_replays_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = Arc::new(FakeLink::new());
+        let boot = Spool::next_boot(dir.path(), 0).unwrap();
+        let link = LinkClient::new("w1", net.clone(), Spool::open(dir.path(), boot).unwrap());
+        let held = [("j1".to_string(), "tok".to_string())];
+        let beat = link.beat(2, json!({}), &held).unwrap();
+        assert_eq!(beat.renewed, ["j1"]);
+        assert_eq!(beat.lease_until, Some(2_000_000.0));
+        link.beat(2, json!({}), &held).unwrap();
+        // The same body again, as a delayed or replayed request: refused.
+        let replay = net.bodies("/beat")[0].clone();
+        assert_eq!(
+            net.post("/api/v2/workers/w1/beat", &replay).unwrap_err().status,
+            Some(409)
+        );
+        // A lost beat leaves a gap; the next one still goes forward.
+        let lossy = Arc::new(FakeLink {
+            lose_request: 2,
+            ..FakeLink::new()
         });
-        let mut link = LinkClient::new("w1", net, Spool::open(dir.path(), 9).unwrap());
-        assert_eq!(link.beat(1, json!({}), &[("s1".into(), "tok".into())]).unwrap(), ["s1"]);
+        let link2 = LinkClient::new("w2", lossy.clone(), Spool::open(dir.path(), boot).unwrap());
+        assert!(link2.beat(1, json!({}), &[]).is_ok());
+        assert!(link2.beat(1, json!({}), &[]).is_err());
+        assert!(link2.beat(1, json!({}), &[]).is_ok());
+        // A restart takes a later boot, so its first beat (sequence 1) is taken.
+        let restarted = Spool::next_boot(dir.path(), 0).unwrap();
+        assert!(restarted > boot);
+        let again = LinkClient::new("w1", net.clone(), Spool::open(dir.path(), restarted).unwrap());
+        assert!(again.beat(2, json!({}), &[]).is_ok());
+        assert!(link.beat(2, json!({}), &[]).is_err(), "the old boot is behind now");
+    }
+
+    #[test]
+    fn the_long_poll_fallback_delivers_the_same_frames_as_the_stream_across_drops() {
+        let read_all = |net: Arc<FakeLink>| -> (Vec<u64>, bool) {
+            let dir = tempfile::tempdir().unwrap();
+            let link = LinkClient::new("w1", net, Spool::open(dir.path(), 1).unwrap());
+            let mut seen = Vec::new();
+            for _ in 0..20 {
+                let _ = link.down(Duration::from_secs(1), &mut |f| {
+                    seen.push(f.id);
+                    true
+                });
+            }
+            (seen, link.streaming())
+        };
+        let frames = |net: &FakeLink| {
+            for n in 0..10 {
+                net.queue("steer", json!({"job_id": "j1", "n": n}));
+            }
+        };
+        // An event stream that drops after every third frame resumes after the last one it delivered.
+        let streamed = Arc::new(FakeLink {
+            stream_drops_after: Some(3),
+            ..FakeLink::new()
+        });
+        frames(&streamed);
+        let (ids, streaming) = read_all(streamed.clone());
+        assert_eq!(ids, (1..=10).collect::<Vec<u64>>(), "each frame once, in order");
+        assert!(streaming, "a stream that delivers is kept");
+        assert!(
+            streamed
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(p, last)| p.ends_with("#sse") && last == &json!(6))
+        );
+        // A controller (or proxy) without event streams gets the long poll, and the same frames.
+        let polled = Arc::new(FakeLink::new());
+        frames(&polled);
+        let (ids, streaming) = read_all(polled.clone());
+        assert_eq!(ids, (1..=10).collect::<Vec<u64>>());
+        assert!(!streaming);
+        // `use_v1` ends link v2 on either path.
+        polled.queue("use_v1", Value::Null);
+        let dir = tempfile::tempdir().unwrap();
+        let link = LinkClient::new("w1", polled, Spool::open(dir.path(), 1).unwrap()).long_poll_only();
+        assert_eq!(link.down(Duration::from_secs(1), &mut |_| true), Err(LinkError::UseV1));
+    }
+
+    #[test]
+    fn an_offer_not_accepted_within_one_second_is_withdrawn() {
+        let offer = json!({"offer_id": "offer-1", "ttl_ms": 1000});
+        assert!(offer_standing(5_000_000, 5_900_000, &offer));
+        assert!(
+            !offer_standing(5_000_000, 6_000_000, &offer),
+            "a second later it is withdrawn"
+        );
+        assert!(
+            !offer_standing(5_000_000, 6_100_000, &json!({})),
+            "one second when the offer does not say"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let net = Arc::new(FakeLink::new());
+        net.queue("offer", offer);
+        let link = LinkClient::new("w1", net.clone(), Spool::open(dir.path(), 1).unwrap());
         let frames = link.poll(Duration::from_secs(1)).unwrap();
         assert_eq!(frames[0].kind, "offer");
-        assert_eq!(link.after, 4, "the next poll resumes after the last frame");
         assert!(link.accept("offer-1").unwrap());
+        assert!(!link.accept("offer-1").unwrap(), "an offer is taken once");
     }
 
     #[test]
@@ -419,8 +958,12 @@ mod tests {
     #[test]
     fn a_controller_without_link_v2_sends_the_worker_back_to_v1() {
         let dir = tempfile::tempdir().unwrap();
-        let mut link = LinkClient::new("w1", Arc::new(Flaky::default()), Spool::open(dir.path(), 1).unwrap());
+        let net = Arc::new(FakeLink::new());
+        net.gone.store(true, Ordering::SeqCst);
+        let link = LinkClient::new("w1", net, Spool::open(dir.path(), 1).unwrap());
         assert_eq!(link.beat(1, json!({}), &[]), Err(LinkError::UseV1));
         assert_eq!(link.poll(Duration::from_secs(1)), Err(LinkError::UseV1));
+        assert_eq!(link.down(Duration::from_secs(1), &mut |_| true), Err(LinkError::UseV1));
+        assert_eq!(link.accept("offer-1"), Err(LinkError::UseV1));
     }
 }

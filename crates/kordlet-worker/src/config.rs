@@ -84,6 +84,31 @@ pub struct WorkerConfig {
     /// Self-update from the controller's release channel (`kordlet_worker::update`); off when absent.
     #[serde(default)]
     pub release: Option<ReleaseSettings>,
+    /// Link v2 (`LinkV2`): when present the worker asks the controller for `/api/v2/workers/<id>/link` and, where it
+    /// is served, takes offers and runs up to `slots` jobs at once; otherwise (and after a handback) the v1
+    /// protocol with capacity 1. v1 ignores the key.
+    #[serde(default)]
+    pub link: Option<LinkSettings>,
+}
+
+/// How the worker uses link v2.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct LinkSettings {
+    /// The jobs run at once while the controller speaks link v2, 1 to 8 (1 by default); the capacity the worker
+    /// registers with. `capacity` stays 1: it is the v1 protocol's, which a fallback returns to.
+    #[serde(default = "one")]
+    pub slots: u32,
+    /// Read the down link as an event stream (the default); `false` long-polls only, for a proxy that buffers SSE.
+    #[serde(default = "yes")]
+    pub stream: bool,
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Where and how the worker updates itself.
@@ -155,9 +180,14 @@ impl WorkerConfig {
         if !identifier_ok(&self.machine) {
             return err("Invalid machine");
         }
-        // Capacity must be 1 in v1-protocol mode.
+        // Capacity must be 1 in v1-protocol mode; link v2 has its own slots.
         if self.capacity.as_f64() != Some(1.0) || self.capacity.is_boolean() {
             return err("This worker supports capacity 1; run separate worker processes for more capacity");
+        }
+        if let Some(link) = &self.link
+            && !(1..=8).contains(&link.slots)
+        {
+            return err("link.slots must be between 1 and 8");
         }
         self.controller_url()?;
         if !self.evidence_answers.is_boolean() {
@@ -415,8 +445,9 @@ mod tests {
 
     #[test]
     fn admission_refuses_what_v1_refuses() {
-        let cases: [(&str, Value, &str); 6] = [
+        let cases: [(&str, Value, &str); 7] = [
             ("capacity", Value::from(2), "capacity 1"),
+            ("link", serde_json::json!({"slots": 9}), "link.slots"),
             ("controller", Value::from("http://ctl.example.com"), "requires HTTPS"),
             (
                 "controller",
@@ -444,6 +475,11 @@ mod tests {
         m.insert("controller".into(), Value::from("http://ctl.example.com"));
         m.insert("allow_insecure_http".into(), Value::Bool(true));
         assert!(parse(m).is_ok());
+        // Link v2 slots sit beside the v1 capacity, which stays 1.
+        let mut m = base();
+        m.insert("link".into(), serde_json::json!({"slots": 3}));
+        let link = parse(m).unwrap().link.unwrap();
+        assert_eq!((link.slots, link.stream), (3, true));
     }
 
     #[test]

@@ -6,11 +6,13 @@
 //!   `Last-Event-ID` and sends a comment every 15 s; otherwise a long poll that answers `{"frames": [...]}` as soon as
 //!   a frame after `?after=` exists, or empty after at most 20 s (`?wait=` seconds, capped).
 //! * `POST .../beat` `{boot, sequence, free_slots, telemetry, held: [{job_id, lease_token}]}`: every 5 s; renews
-//!   the leases of the jobs it names with their tokens. A beat that goes back is refused (409).
+//!   the leases of the jobs it names with their tokens and answers `{renewed, lease_until}` (wall-clock seconds, as
+//!   v1's heartbeat). A beat that goes back is refused (409).
 //! * `POST .../accept` `{offer_id}`: takes a standing offer; the worker then claims through the v1 claim route, so
 //!   routing, fencing and the token vault are v1's. A lapsed or unknown offer is refused (410).
 //! * `POST .../frames` `{frames: [{boot, sequence, payload_sha256, kind, body}]}`: journaled frames from the spool,
-//!   each acknowledged; idempotent on (worker, boot, sequence). `POST .../report` is the same for one frame.
+//!   each acknowledged with the v1 route's `answer`; idempotent on (worker, boot, sequence). `POST .../report` is
+//!   the same for one frame.
 //! * `POST .../deltas`: ephemeral frames (token deltas, progress); accepted and not journaled.
 
 use std::sync::Arc;
@@ -161,11 +163,17 @@ async fn post_beat(
     )
     .await?;
     hub.beat(&id, free, Instant::now());
-    let renewed = match reply {
-        Reply::Link(LinkReply::Beat { renewed }) => renewed,
-        _ => Vec::new(),
+    let (renewed, until) = match reply {
+        Reply::Link(LinkReply::Beat {
+            renewed,
+            lease_until_us,
+        }) => (renewed, Some(lease_until_us as f64 / 1_000_000.0)),
+        _ => (Vec::new(), None),
     };
-    Ok(json_reply(StatusCode::OK, &json!({"ok": true, "renewed": renewed})))
+    Ok(json_reply(
+        StatusCode::OK,
+        &json!({"ok": true, "renewed": renewed, "lease_until": until}),
+    ))
 }
 
 async fn post_accept(
@@ -216,8 +224,18 @@ async fn apply_frames(state: &AppState, id: &str, frames: &[Value]) -> Result<Va
         };
         match submit(state, id, cmd).await {
             Ok(Reply::Link(LinkReply::Frame {
-                sequence, duplicate, ..
-            })) => acks.push(json!({"sequence": sequence, "duplicate": duplicate, "ok": true})),
+                sequence,
+                duplicate,
+                answer,
+            })) => {
+                // The v1 route's answer goes back with the acknowledgement: a transcript batch's `cancelled` and
+                // `steer` reach the worker exactly as v1's transcript route returns them.
+                let mut ack = json!({"sequence": sequence, "duplicate": duplicate, "ok": true});
+                if let Reply::V1(answer) = *answer {
+                    ack["answer"] = answer;
+                }
+                acks.push(ack);
+            }
             Ok(_) => acks.push(json!({"sequence": sequence, "ok": true})),
             Err(ApiError::Conflict(e)) if e.contains("Another frame") => return Err(ApiError::Conflict(e)),
             Err(e @ (ApiError::Internal | ApiError::RateLimited(_))) => {

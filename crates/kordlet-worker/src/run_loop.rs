@@ -13,8 +13,18 @@
 //!   ([`crate::receipts`]).
 //!
 //! The `release` a heartbeat advertises is logged and never acted on (see [`crate::v1_client`]).
+//!
+//! With link v2 (`LinkV2`, [`LinkDeps`]) the worker registers with its real capacity (one slot per runner) and takes
+//! work from offers: a down-link thread reads the controller's frames (event stream, else long poll), the idle loop
+//! accepts an offer while a slot is free and still within the offer's second, claims it and runs the job on its own
+//! thread, and one lease keeper beats every 5 s for every lease the worker holds. Events, transcript batches and the
+//! completion are journaled frames: spooled on disk, sent until acknowledged ([`crate::spool`]). When the
+//! controller answers 404 on a link route or sends `use_v1` (a controller without link v2, or one that handed back
+//! to v1), the worker registers again with capacity 1, renews every job it still holds with its own v1 heartbeat,
+//! sends what is spooled over the v1 routes, and claims nothing until it holds no job; from then on it is a v1
+//! worker. Every link deadline (the beat period, an offer's second) is measured on `Clock::continuous_us`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -28,6 +38,7 @@ use serde_json::{Map, Value, json};
 use crate::config::{ConfigError, WorkerConfig, identifier_ok};
 use crate::interactive::{self, Handoff, Lane};
 use crate::lease::{CancelCause, CancelSignal, HEARTBEAT_INTERVAL, Lease, absorb_heartbeat};
+use crate::link::{Acked, BEAT_EVERY, DownFrame, LONG_POLL, LinkClient, LinkError, offer_standing};
 use crate::receipts::Receipts;
 use crate::steer_inbox::{STEERABLE_STAGES, Steer, SteerInbox, steer_entry};
 use crate::transcript_buf::{BATCH_BYTES, BATCH_ENTRIES, TranscriptBuffer, transcript_batches, ts_secs};
@@ -256,7 +267,147 @@ pub struct Deps {
     pub lock_wait: Duration,
     /// Link v2, when the worker is configured for it (`LinkV2`): claims wait for an offer, and a controller without
     /// link v2 sends the worker back to the v1 protocol.
-    pub link: Option<crate::link::LinkClient>,
+    pub link: Option<LinkDeps>,
+}
+
+/// The most jobs a worker runs at once; the controller accepts a capacity of 1 to 8.
+pub const MAX_CAPACITY: usize = 8;
+
+/// Link v2 for the run loop (`LinkV2`).
+pub struct LinkDeps {
+    pub client: LinkClient,
+    /// A runner for every slot beyond the first: while the worker speaks link v2 it runs up to `runners.len() + 1`
+    /// jobs at once (at most [`MAX_CAPACITY`]) and registers with that capacity.
+    pub runners: Vec<Box<dyn JobRunner + Send>>,
+}
+
+/// A job the worker holds over link v2: from its claim until the controller acknowledged its completion.
+struct HeldJob {
+    lease: Lease,
+    cancel: CancelSignal,
+    inbox: Arc<SteerInbox>,
+    posting: Arc<AtomicBool>,
+}
+
+/// What the threads of a link v2 worker share.
+pub(crate) struct Linked {
+    client: LinkClient,
+    capacity: usize,
+    /// Set, for good, once the controller answered that it has no link v2.
+    v1: AtomicBool,
+    held: Mutex<BTreeMap<String, HeldJob>>,
+    /// Frames from the down link, each with when it arrived (`Clock::continuous_us`).
+    down: Mutex<VecDeque<(u64, DownFrame)>>,
+    v1_client: V1Client,
+    /// The registration body with capacity 1, sent again when the worker goes back to v1.
+    v1_register: Value,
+    /// The registration with capacity 1 went through; the idle loop tries again until it does.
+    registered_v1: AtomicBool,
+}
+
+impl Linked {
+    fn fell_back(&self) -> bool {
+        self.v1.load(Ordering::SeqCst)
+    }
+
+    /// Goes back to the v1 protocol with capacity 1. The jobs held keep running, each renewed by its own v1
+    /// heartbeat from now on, and no new work is claimed until none is held.
+    fn fall_back(&self) {
+        if self.v1.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        tracing::info!("the controller has no link v2; going back to the v1 protocol with capacity 1");
+        self.down.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.register_v1();
+    }
+
+    /// Registers again with capacity 1 once, after a fallback.
+    fn register_v1(&self) {
+        if !self.fell_back() || self.registered_v1.load(Ordering::SeqCst) {
+            return;
+        }
+        match self.v1_client.register(&self.v1_register) {
+            Ok(_) => self.registered_v1.store(true, Ordering::SeqCst),
+            Err(e) => tracing::warn!(status = e.status, "registering again with capacity 1 did not complete"),
+        }
+    }
+
+    fn held_count(&self) -> usize {
+        self.held.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    fn hold(&self, state: &JobState<'_>) {
+        self.held.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            state.lease.job_id.clone(),
+            HeldJob {
+                lease: state.lease.clone(),
+                cancel: state.cancel.clone(),
+                inbox: state.inbox.clone(),
+                posting: state.posting_enabled.clone(),
+            },
+        );
+    }
+
+    fn release(&self, job_id: &str) {
+        self.held.lock().unwrap_or_else(|p| p.into_inner()).remove(job_id);
+    }
+
+    fn snapshot(&self) -> Vec<(Lease, CancelSignal, Arc<SteerInbox>)> {
+        self.held
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .map(|h| (h.lease.clone(), h.cancel.clone(), h.inbox.clone()))
+            .collect()
+    }
+
+    /// Applies what the controller answered for frames that left the spool: an acknowledged completion ends the
+    /// hold; a transcript answer carries `cancelled` and `steer` as v1's transcript route does.
+    fn absorb(&self, acked: Vec<Acked>) {
+        for a in acked {
+            let Some(job_id) = a.body.get("job_id").and_then(Value::as_str) else {
+                continue;
+            };
+            match a.kind.as_str() {
+                "complete" => self.release(job_id),
+                "transcript" => {
+                    let held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+                    let Some(h) = held.get(job_id) else { continue };
+                    if a.refused.is_some_and(|s| matches!(s, 403 | 404 | 409)) {
+                        h.posting.store(false, Ordering::SeqCst);
+                    }
+                    if let Some(answer) = &a.answer {
+                        if answer.get("cancelled").is_some_and(|v| v == &Value::Bool(true)) {
+                            h.cancel.cancel(CancelCause::Controller);
+                        }
+                        h.inbox.offer(answer.get("steer"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A frame down that concerns a held job: `cancel` and `steer`.
+    fn apply_down(&self, frame: &DownFrame) {
+        let job = frame
+            .data
+            .get("job_id")
+            .or_else(|| frame.data.get("step_id"))
+            .and_then(Value::as_str);
+        let held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(h) = job.and_then(|j| held.get(j)) else {
+            return;
+        };
+        match frame.kind.as_str() {
+            "cancel" => h.cancel.cancel(CancelCause::Controller),
+            "steer" => match frame.data.get("steer") {
+                Some(list) => h.inbox.offer(Some(list)),
+                None => h.inbox.offer(Some(&json!([frame.data]))),
+            },
+            _ => {}
+        }
+    }
 }
 
 /// The registration body (v1 `_advertise`, `swarmhub/worker.py:641-684`). `available` are the harnesses whose
@@ -336,6 +487,8 @@ pub struct JobState<'a> {
     posting_enabled: Arc<AtomicBool>,
     posting: Mutex<Posting>,
     refusal: Option<String>,
+    /// Link v2: the job's events, transcript and completion are journaled frames of the link's spool.
+    link: Option<&'a Linked>,
 }
 
 fn steer_refusal(job: &Job) -> Option<String> {
@@ -370,6 +523,19 @@ impl<'a> JobState<'a> {
             posting_enabled: Arc::new(AtomicBool::new(true)),
             posting: Mutex::new(Posting::default()),
             refusal: steer_refusal(job),
+            link: None,
+        }
+    }
+
+    fn post_transcript(&self, body: &Value) -> Result<Value, ControllerError> {
+        match self.link {
+            // Spooled: the lease keeper sends it and hands the answer back (`Linked::absorb`).
+            Some(link) => link
+                .client
+                .send("transcript", body.clone())
+                .map(|_| Value::Null)
+                .map_err(|_| ControllerError::transport()),
+            None => self.sup.client.transcript(body),
         }
     }
 
@@ -405,7 +571,7 @@ impl<'a> JobState<'a> {
         }
         let batches = transcript_batches(self.transcript.take(self.sup.clock.now()), BATCH_ENTRIES, BATCH_BYTES);
         for (index, batch) in batches.iter().enumerate() {
-            match self.sup.client.transcript(&self.lease.with(json!({"entries": batch}))) {
+            match self.post_transcript(&self.lease.with(json!({"entries": batch}))) {
                 Ok(reply) => {
                     posting.failures = 0;
                     self.absorb(&reply);
@@ -444,10 +610,15 @@ impl<'a> JobState<'a> {
     }
 
     fn post_event(&self, kind: String, data: Value) {
-        let _ = self
-            .sup
-            .client
-            .event(&self.lease.with(json!({"kind": kind, "data": data})));
+        let body = self.lease.with(json!({"kind": kind, "data": data}));
+        match self.link {
+            Some(link) => {
+                let _ = link.client.send("event", body);
+            }
+            None => {
+                let _ = self.sup.client.event(&body);
+            }
+        }
     }
 }
 
@@ -459,8 +630,18 @@ impl Supervisor {
     /// Runs one leased job to completion: heartbeat and reporter threads around the runner, then the receipt and
     /// `complete`. An error from `complete` leaves the receipt for the next loop.
     pub fn run_job(&self, raw: Value, runner: &mut dyn JobRunner) -> Result<(), ControllerError> {
+        self.run_job_on(raw, runner, None)
+    }
+
+    /// [`Supervisor::run_job`], over link v2 when `link` is given: the job is held from its claim until its
+    /// completion is acknowledged, the lease keeper renews its lease, and its reports are journaled frames.
+    fn run_job_on(&self, raw: Value, runner: &mut dyn JobRunner, link: Option<&Linked>) -> Result<(), ControllerError> {
         let job = Job::from_claim(raw)?;
-        let state = JobState::new(self, &job);
+        let mut state = JobState::new(self, &job);
+        if let Some(link) = link {
+            state.link = Some(link);
+            link.hold(&state);
+        }
         let (tx, rx) = sync_channel::<(String, Value)>(PROGRESS_QUEUE);
         let emitter = Emitter {
             transcript: state.transcript.clone(),
@@ -473,8 +654,10 @@ impl Supervisor {
         let drained = AtomicBool::new(false);
         self.receipts.set_inflight(&job.id, true);
         let outcome = std::thread::scope(|scope| {
+            // Over link v2 the lease keeper renews every held lease (one beat, or a v1 heartbeat per job after a
+            // fallback); otherwise the job heartbeats itself.
             scope.spawn(|| {
-                loop {
+                while state.link.is_none() {
                     self.waiter.wait(HEARTBEAT_INTERVAL, &|| done.load(Ordering::SeqCst));
                     if done.load(Ordering::SeqCst) {
                         break;
@@ -516,6 +699,16 @@ impl Supervisor {
         state.refuse_steers(result.steering_turns(), Some(&reason));
         state.flush(true);
         let body = state.lease.with(json!({"result": result.to_json()}));
+        if let Some(link) = state.link {
+            // The spooled frame is the receipt: it stays on disk until the controller acknowledged it.
+            match link.client.send("complete", body.clone()) {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    tracing::warn!(error = %e, "the completion could not be spooled; completing over v1");
+                    link.release(&job.id);
+                }
+            }
+        }
         if self.receipts.write(&job.id, &body).is_err() {
             tracing::warn!("the completion receipt could not be written");
             return Err(ControllerError::invalid());
@@ -593,8 +786,16 @@ pub fn run(cfg: &WorkerConfig, deps: Deps) -> ExitReason {
         secrets,
         once,
         lock_wait: _,
-        mut link,
+        link,
     } = deps;
+    // Link v2 registers the worker's real capacity: one slot per runner. A fallback registers again with 1.
+    let mut register_body = register_body;
+    let link = link.map(|mut l| {
+        l.runners.truncate(MAX_CAPACITY - 1);
+        let capacity = l.runners.len() + 1;
+        register_body["capacity"] = json!(capacity);
+        (l, capacity)
+    });
     if let Err(e) = client.register(&register_body) {
         return ExitReason::Rejected(e);
     }
@@ -619,42 +820,29 @@ pub fn run(cfg: &WorkerConfig, deps: Deps) -> ExitReason {
             let (sup, handoff, lane, lane_done) = (&sup, &handoff, &lane, &lane_done);
             scope.spawn(move || interactive::run_lane(sup, lane_runner.as_mut(), poll, lane_done, handoff, lane));
         }
-        let reason = idle_loop(&sup, runner.as_mut(), &disk_ok, poll, once, &handoff, &mut link);
+        let reason = match link {
+            Some((l, capacity)) => {
+                let mut v1_register = register_body.clone();
+                v1_register["capacity"] = json!(1);
+                let linked = Arc::new(Linked {
+                    client: l.client,
+                    capacity,
+                    v1: AtomicBool::new(false),
+                    held: Mutex::new(BTreeMap::new()),
+                    down: Mutex::new(VecDeque::new()),
+                    v1_client: sup.client.clone(),
+                    v1_register,
+                    registered_v1: AtomicBool::new(false),
+                });
+                let mut runners = l.runners;
+                runners.push(runner);
+                linked_loop(&sup, &linked, runners, &disk_ok, poll, once, &handoff)
+            }
+            None => idle_loop(&sup, runner.as_mut(), &disk_ok, poll, once, &handoff),
+        };
         lane_done.store(true, Ordering::SeqCst);
         reason
     })
-}
-
-/// With link v2: flushes the spool, beats, and waits up to `poll` for an offer. Answers whether to claim now: an
-/// accepted offer, or the link failing this round (the v1 claim then decides). A controller without link v2 drops
-/// the link for good.
-fn link_round(link: &mut Option<crate::link::LinkClient>, poll: Duration) -> bool {
-    use crate::link::LinkError;
-    let Some(client) = link.as_mut() else {
-        return true;
-    };
-    let round = (|| -> Result<bool, LinkError> {
-        let _ = client.flush()?;
-        client.beat(1, Value::Null, &[])?;
-        for frame in client.poll(poll.min(Duration::from_secs(20)))? {
-            if frame.kind == "offer"
-                && let Some(offer) = frame.data.get("offer_id").and_then(Value::as_str)
-                && client.accept(offer)?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    })();
-    match round {
-        Ok(claim) => claim,
-        Err(LinkError::UseV1) => {
-            tracing::info!("the controller has no link v2; keeping the v1 protocol");
-            *link = None;
-            true
-        }
-        Err(_) => true,
-    }
 }
 
 fn idle_loop(
@@ -664,24 +852,15 @@ fn idle_loop(
     poll: Duration,
     once: bool,
     handoff: &Handoff,
-    link: &mut Option<crate::link::LinkClient>,
 ) -> ExitReason {
     let mut announced: Option<String> = None;
     while !sup.stop.load(Ordering::SeqCst) {
         let step = (|| -> Result<(), ControllerError> {
-            sup.receipts.flush(&sup.client, sup.now_ns())?;
-            let beat = sup.client.heartbeat(&Value::Object((sup.heartbeat_fields)()))?;
-            if let Some(release) = reported_release(&beat)
-                && announced.as_deref() != Some(release)
-            {
-                // Reported only: a Rust worker updates through signed manifests, never from a heartbeat.
-                tracing::info!("the controller advertises another release; not following it");
-                announced = Some(release.to_string());
-            }
+            idle_heartbeat(sup, &mut announced)?;
             let handed = handoff.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
             let job = match handed {
                 Some(job) => Some(job),
-                None if disk_ok() && link_round(link, poll) => sup.client.claim(None)?,
+                None if disk_ok() => sup.client.claim(None)?,
                 None => None,
             };
             if let Some(job) = job {
@@ -693,14 +872,8 @@ fn idle_loop(
             Ok(()) if once => return ExitReason::Once,
             Ok(()) => {}
             Err(e) => {
-                tracing::warn!(status = e.status, "worker API request did not complete");
-                // A rejected optional observation must not crash-loop the worker; revoked or unknown credentials
-                // still stop it.
-                if once || matches!(e.status, Some(403 | 404)) {
-                    return ExitReason::Rejected(e);
-                }
-                if matches!(e.status, Some(400 | 409)) {
-                    idle(sup, (poll * 10).min(Duration::from_secs(60)), handoff);
+                if let Some(reason) = refused(sup, e, once, poll, handoff) {
+                    return reason;
                 }
             }
         }
@@ -709,10 +882,288 @@ fn idle_loop(
     ExitReason::Stopped
 }
 
+/// Re-posts waiting receipts and heartbeats the worker (no lease): v1's idle round, kept over link v2 for the
+/// worker's own fields (accounts, hub status, enrollment observations) and the release report.
+fn idle_heartbeat(sup: &Supervisor, announced: &mut Option<String>) -> Result<(), ControllerError> {
+    sup.receipts.flush(&sup.client, sup.now_ns())?;
+    let beat = sup.client.heartbeat(&Value::Object((sup.heartbeat_fields)()))?;
+    if let Some(release) = reported_release(&beat)
+        && announced.as_deref() != Some(release)
+    {
+        // Reported only: a Rust worker updates through signed manifests, never from a heartbeat.
+        tracing::info!("the controller advertises another release; not following it");
+        *announced = Some(release.to_string());
+    }
+    Ok(())
+}
+
+/// What a failed idle round means: the reason to stop, or `None` after backing off.
+fn refused(sup: &Supervisor, e: ControllerError, once: bool, poll: Duration, handoff: &Handoff) -> Option<ExitReason> {
+    tracing::warn!(status = e.status, "worker API request did not complete");
+    // A rejected optional observation must not crash-loop the worker; revoked or unknown credentials still stop it.
+    if once || matches!(e.status, Some(403 | 404)) {
+        return Some(ExitReason::Rejected(e));
+    }
+    if matches!(e.status, Some(400 | 409)) {
+        idle(sup, (poll * 10).min(Duration::from_secs(60)), handoff);
+    }
+    None
+}
+
 fn idle(sup: &Supervisor, d: Duration, handoff: &Handoff) {
     sup.waiter.wait(d, &|| {
         sup.stop.load(Ordering::SeqCst) || !handoff.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     });
+}
+
+type Pool = Mutex<Vec<Box<dyn JobRunner + Send>>>;
+
+/// The idle loop over link v2: offers start jobs on their own threads while a slot is free; after a fallback, the v1
+/// loop with capacity 1, which claims only once no job is held.
+fn linked_loop(
+    sup: &Supervisor,
+    linked: &Arc<Linked>,
+    runners: Vec<Box<dyn JobRunner + Send>>,
+    disk_ok: &Arc<dyn Fn() -> bool + Send + Sync>,
+    poll: Duration,
+    once: bool,
+    handoff: &Handoff,
+) -> ExitReason {
+    let slots = runners.len();
+    let pool: Pool = Mutex::new(runners);
+    let done = Arc::new(AtomicBool::new(false));
+    {
+        // Detached: a long poll in flight must not hold up the worker's exit.
+        let (linked, clock, done) = (linked.clone(), sup.clock.clone(), done.clone());
+        std::thread::spawn(move || read_down(&linked, clock.as_ref(), &done));
+    }
+    let free_runners = || pool.lock().unwrap_or_else(|p| p.into_inner()).len();
+    let woken = || {
+        sup.stop.load(Ordering::SeqCst)
+            || !handoff.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || !linked.down.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+    };
+    std::thread::scope(|scope| {
+        let keeper_done = done.clone();
+        scope.spawn(move || keep_leases(sup, linked, &keeper_done));
+        let mut announced: Option<String> = None;
+        let mut started = 0usize;
+        let mut rounds = 0usize;
+        let reason = loop {
+            if sup.stop.load(Ordering::SeqCst) {
+                break ExitReason::Stopped;
+            }
+            let step = (|| -> Result<(), ControllerError> {
+                idle_heartbeat(sup, &mut announced)?;
+                let mut jobs: Vec<Value> = handoff.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
+                if linked.fell_back() {
+                    linked.register_v1();
+                    // v1 with capacity 1: no new work while a job is still held.
+                    if jobs.is_empty() && linked.held_count() == 0 && free_runners() == slots && disk_ok() {
+                        jobs.extend(sup.client.claim(None)?);
+                    }
+                    for job in jobs {
+                        let mut runner = pool.lock().unwrap_or_else(|p| p.into_inner()).pop();
+                        let Some(r) = runner.as_mut() else {
+                            handoff.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
+                            continue;
+                        };
+                        started += 1;
+                        let outcome = sup.run_job(job, r.as_mut());
+                        pool.lock().unwrap_or_else(|p| p.into_inner()).extend(runner);
+                        outcome?;
+                    }
+                    return Ok(());
+                }
+                jobs.extend(take_offers(sup, linked, slots - free_runners() + jobs.len(), disk_ok)?);
+                for job in jobs {
+                    let Some(mut runner) = pool.lock().unwrap_or_else(|p| p.into_inner()).pop() else {
+                        handoff.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
+                        continue;
+                    };
+                    started += 1;
+                    let pool = &pool;
+                    scope.spawn(move || {
+                        if let Err(e) = sup.run_job_on(job, runner.as_mut(), Some(linked)) {
+                            tracing::warn!(status = e.status, "a job did not complete");
+                        }
+                        pool.lock().unwrap_or_else(|p| p.into_inner()).push(runner);
+                    });
+                }
+                Ok(())
+            })();
+            if let Err(e) = step
+                && let Some(reason) = refused(sup, e, once, poll, handoff)
+            {
+                break reason;
+            }
+            rounds += 1;
+            // `--once`: at most one lease, given one poll interval to arrive.
+            if once && (started > 0 || rounds > 1) {
+                break ExitReason::Once;
+            }
+            sup.waiter.wait(poll, &woken);
+        };
+        // The jobs end (a stop cancels them; a refused worker stops them), then the keeper sends what they spooled
+        // and stops.
+        if matches!(reason, ExitReason::Rejected(_)) {
+            sup.stop.store(true, Ordering::SeqCst);
+        }
+        while free_runners() < slots {
+            sup.waiter.wait(Duration::from_millis(100), &|| free_runners() == slots);
+        }
+        done.store(true, Ordering::SeqCst);
+        reason
+    })
+}
+
+/// Accepts the offers that came down while a slot is free, each within its second, and claims a job for each one
+/// accepted (the claim decides which job; routing and fencing are v1's). `busy` slots are taken already. Answers the
+/// claimed jobs. `cancel` and `steer` frames go to the jobs they name.
+fn take_offers(
+    sup: &Supervisor,
+    linked: &Linked,
+    busy: usize,
+    disk_ok: &Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<Vec<Value>, ControllerError> {
+    let frames: Vec<(u64, DownFrame)> = linked
+        .down
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .drain(..)
+        .collect();
+    let mut jobs = Vec::new();
+    let mut disk: Option<bool> = None;
+    for (received_us, frame) in frames {
+        if frame.kind != "offer" {
+            linked.apply_down(&frame);
+            continue;
+        }
+        let Some(offer) = frame.data.get("offer_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let held = linked.held_count().max(busy) + jobs.len();
+        if held >= linked.capacity
+            || !offer_standing(received_us, sup.clock.continuous_us(), &frame.data)
+            || !*disk.get_or_insert_with(|| disk_ok())
+        {
+            continue;
+        }
+        match linked.client.accept(offer) {
+            Ok(true) => jobs.extend(sup.client.claim(None)?),
+            Ok(false) => {}
+            Err(LinkError::UseV1) => {
+                linked.fall_back();
+                break;
+            }
+            Err(e) => tracing::warn!(error = %e, "accepting an offer did not complete"),
+        }
+    }
+    Ok(jobs)
+}
+
+/// The lease keeper of a link v2 worker: every 400 ms it sends what is spooled; every 5 s (on the continuous clock)
+/// it renews every held lease: with one beat, or after a fallback with one v1 heartbeat per job.
+fn keep_leases(sup: &Supervisor, linked: &Linked, done: &AtomicBool) {
+    let mut last_beat: Option<u64> = None;
+    loop {
+        deliver(sup, linked);
+        let now = sup.clock.continuous_us();
+        if last_beat.is_none_or(|t| now.saturating_sub(t) >= BEAT_EVERY.as_micros() as u64) {
+            last_beat = Some(now);
+            renew(sup, linked);
+        }
+        if done.load(Ordering::SeqCst) {
+            break;
+        }
+        sup.waiter.wait(TRANSCRIPT_FLUSH, &|| done.load(Ordering::SeqCst));
+    }
+    deliver(sup, linked);
+}
+
+/// Sends the spooled frames (over the frames route, or the v1 routes after a fallback) and applies the answers.
+fn deliver(sup: &Supervisor, linked: &Linked) {
+    if linked.fell_back() {
+        let (acked, _) = linked.client.flush_v1(&sup.client);
+        linked.absorb(acked);
+        return;
+    }
+    match linked.client.flush() {
+        Ok(acked) => linked.absorb(acked),
+        Err(LinkError::UseV1) => linked.fall_back(),
+        Err(_) => {}
+    }
+}
+
+/// Renews every held lease. A beat names each lease with its token; a lease it did not renew is gone (fenced,
+/// expired or cancelled), as v1's 409. A beat that did not get through is a transport failure: each job keeps its
+/// deadline and cancels itself before it.
+fn renew(sup: &Supervisor, linked: &Linked) {
+    let held = linked.snapshot();
+    if linked.fell_back() {
+        for (lease, cancel, inbox) in held {
+            let mut body = (sup.heartbeat_fields)();
+            body.extend(lease.body());
+            let result = sup.client.heartbeat(&Value::Object(body));
+            if let Ok(reply) = &result {
+                inbox.offer(reply.get("steer"));
+            }
+            absorb_heartbeat(&cancel, &result);
+        }
+        return;
+    }
+    let tokens: Vec<(String, String)> = held
+        .iter()
+        .map(|(l, _, _)| (l.job_id.clone(), l.lease_token.clone()))
+        .collect();
+    let free = u32::try_from(linked.capacity.saturating_sub(held.len())).unwrap_or(0);
+    let telemetry = json!({"capacity": linked.capacity, "held": held.len(), "stream": linked.client.streaming()});
+    match linked.client.beat(free, telemetry, &tokens) {
+        Ok(reply) => {
+            for (lease, cancel, _) in &held {
+                let result = if reply.renewed.contains(&lease.job_id) {
+                    Ok(reply
+                        .lease_until
+                        .map_or_else(|| json!({}), |until| json!({"lease_until": until})))
+                } else {
+                    Err(ControllerError::rejected(409, ""))
+                };
+                absorb_heartbeat(cancel, &result);
+            }
+        }
+        Err(LinkError::UseV1) => {
+            linked.fall_back();
+            renew(sup, linked);
+        }
+        Err(_) => {
+            for (_, cancel, _) in &held {
+                absorb_heartbeat(cancel, &Err(ControllerError::transport()));
+            }
+        }
+    }
+}
+
+/// The down-link reader: frames go to the idle loop's queue as they arrive, until the worker stops or falls back.
+fn read_down(linked: &Linked, clock: &dyn Clock, done: &AtomicBool) {
+    while !done.load(Ordering::SeqCst) && !linked.fell_back() {
+        let mut got = false;
+        let result = linked.client.down(LONG_POLL, &mut |frame| {
+            got = true;
+            linked
+                .down
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push_back((clock.continuous_us(), frame));
+            !done.load(Ordering::SeqCst)
+        });
+        match result {
+            Err(LinkError::UseV1) => linked.fall_back(),
+            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+            // A link that answered at once with nothing (a test double) is not read in a busy loop.
+            Ok(()) if !got => std::thread::sleep(Duration::from_millis(20)),
+            Ok(()) => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -998,5 +1449,244 @@ pub(crate) mod tests {
         let last = posted.last().unwrap();
         assert_eq!(last["entries"][0]["id"], "t1");
         assert_eq!(last["job_id"], "j1");
+    }
+
+    /// Holds every job it runs until the gate opens, counting how many run at once and how many were cancelled.
+    #[derive(Clone, Default)]
+    struct Gate {
+        running: Arc<AtomicUsize>,
+        most: Arc<AtomicUsize>,
+        open: Arc<AtomicBool>,
+        cancelled: Arc<AtomicUsize>,
+        ran: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl JobRunner for Gate {
+        fn execute(&mut self, job: Job, ctx: JobCtx) -> JobResult {
+            let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            self.ran.lock().unwrap().push(job.id.clone());
+            ctx.emit("progress", json!({"job": job.id}));
+            ctx.emit(
+                "transcript",
+                json!({"id": format!("t-{}", job.id), "kind": "assistant"}),
+            );
+            wait_until(20, || self.open.load(Ordering::SeqCst) || ctx.cancelled());
+            if ctx.cancelled() {
+                self.cancelled.fetch_add(1, Ordering::SeqCst);
+            }
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            JobResult {
+                ok: true,
+                summary: "done".into(),
+                extra: Map::new(),
+            }
+        }
+    }
+
+    /// Waits up to `secs` of real time for `cond`; answers whether it held.
+    fn wait_until(secs: u64, cond: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+        while !cond() {
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    fn far_job(id: &str) -> Value {
+        // A deadline far beyond the manual clock, which every waiting thread moves.
+        json!({"id": id, "stage": "implement", "lease_token": format!("tok-{id}"), "lease_until": 9.0e9})
+    }
+
+    /// A worker with link v2 and `slots` runners against `net` (link v2) and `fake` (v1), running on its own thread.
+    fn linked_worker(
+        dir: &std::path::Path,
+        fake: &Arc<FakeController>,
+        net: &Arc<crate::link::fake::FakeLink>,
+        gate: &Gate,
+        slots: usize,
+    ) -> (Arc<AtomicBool>, std::thread::JoinHandle<ExitReason>) {
+        let clock = ManualClock::at_secs(1_000_000);
+        let mut d = deps(fake, &clock, Box::new(gate.clone()), false);
+        let spool = crate::spool::Spool::open(&dir.join("spool"), 1).unwrap();
+        d.link = Some(LinkDeps {
+            client: LinkClient::new("worker-1", net.clone(), spool),
+            runners: (1..slots)
+                .map(|_| Box::new(gate.clone()) as Box<dyn JobRunner + Send>)
+                .collect(),
+        });
+        let stop = d.stop.clone();
+        let cfg = config(dir);
+        (stop, std::thread::spawn(move || run(&cfg, d)))
+    }
+
+    fn held_in_beats(net: &crate::link::fake::FakeLink) -> usize {
+        net.bodies("/beat")
+            .iter()
+            .map(|b| b["held"].as_array().map_or(0, Vec::len))
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn over_link_v2_offers_start_jobs_side_by_side_and_one_beat_renews_them_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeController::new();
+        let net = Arc::new(crate::link::fake::FakeLink::new());
+        for (n, id) in ["j1", "j2"].iter().enumerate() {
+            net.queue(
+                "offer",
+                json!({"offer_id": format!("offer-{n}"), "ttl_ms": 1_000_000_000u64}),
+            );
+            fake.answer("/claim", Ok(json!({"job": far_job(id)})));
+        }
+        let gate = Gate::default();
+        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 2);
+        assert!(
+            wait_until(10, || gate.running.load(Ordering::SeqCst) == 2),
+            "both offers run at once"
+        );
+        assert!(
+            wait_until(10, || held_in_beats(&net) == 2),
+            "one beat names both leases"
+        );
+        gate.open.store(true, Ordering::SeqCst);
+        let completes = || {
+            net.bodies("/frames")
+                .iter()
+                .flat_map(|b| b["frames"].as_array().unwrap().clone())
+                .filter(|f| f["kind"] == "complete")
+                .count()
+                >= 2
+        };
+        assert!(
+            wait_until(10, completes),
+            "events, transcripts and completions arrive as frames"
+        );
+        assert!(wait_until(10, || held_in_beats_after_completion(&net)));
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
+        assert_eq!(
+            fake.bodies("/register")[0]["capacity"],
+            2,
+            "the real capacity is advertised"
+        );
+        assert!(fake.bodies("/complete").is_empty(), "nothing completed over v1");
+        assert!(fake.bodies("/events").is_empty() && fake.bodies("/transcript").is_empty());
+        let frames: Vec<Value> = net
+            .bodies("/frames")
+            .iter()
+            .flat_map(|b| b["frames"].as_array().unwrap().clone())
+            .collect();
+        for job in ["j1", "j2"] {
+            let kinds: Vec<&str> = frames
+                .iter()
+                .filter(|f| f["body"]["job_id"] == job)
+                .map(|f| f["kind"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                kinds.last(),
+                Some(&"complete"),
+                "{job}: the completion is the last frame"
+            );
+            assert!(
+                kinds.contains(&"event") && kinds.contains(&"transcript"),
+                "{job}: {kinds:?}"
+            );
+        }
+        assert_eq!(gate.cancelled.load(Ordering::SeqCst), 0);
+        assert!(
+            !dir.path().join("spool").read_dir().unwrap().any(|e| e
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "json")),
+            "the spool is empty"
+        );
+    }
+
+    /// The last beat names no lease once every completion was acknowledged.
+    fn held_in_beats_after_completion(net: &crate::link::fake::FakeLink) -> bool {
+        net.bodies("/beat")
+            .last()
+            .is_some_and(|b| b["held"].as_array().is_some_and(Vec::is_empty))
+            && net.bodies("/beat").len() > 2
+    }
+
+    #[test]
+    fn handback_with_three_attempts_keeps_every_lease_on_v1_heartbeats_and_drains_to_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeController::new();
+        let net = Arc::new(crate::link::fake::FakeLink::new());
+        for (n, id) in ["j1", "j2", "j3"].iter().enumerate() {
+            net.queue(
+                "offer",
+                json!({"offer_id": format!("offer-{n}"), "ttl_ms": 1_000_000_000u64}),
+            );
+            fake.answer("/claim", Ok(json!({"job": far_job(id)})));
+        }
+        let gate = Gate::default();
+        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 3);
+        assert!(
+            wait_until(10, || gate.running.load(Ordering::SeqCst) == 3),
+            "three attempts held at once"
+        );
+        assert!(wait_until(10, || held_in_beats(&net) == 3));
+        // The controller hands back to v1: every link route answers 404 from now on.
+        net.gone.store(true, Ordering::SeqCst);
+        let beaten = |job: &str| fake.bodies("/heartbeat").iter().any(|b| b["job_id"] == job);
+        assert!(
+            wait_until(10, || ["j1", "j2", "j3"].iter().all(|j| beaten(j))),
+            "each held lease is renewed with its own v1 heartbeat"
+        );
+        assert!(wait_until(10, || fake.bodies("/register").len() == 2));
+        let claims_before = fake.paths().iter().filter(|p| p.ends_with("/claim")).count();
+        gate.open.store(true, Ordering::SeqCst);
+        assert!(
+            wait_until(10, || fake.bodies("/complete").len() == 3),
+            "every attempt completes over v1"
+        );
+        let claimed_again = || fake.paths().iter().filter(|p| p.ends_with("/claim")).count() > claims_before;
+        assert!(
+            wait_until(10, claimed_again),
+            "with nothing held it claims again, as a v1 worker"
+        );
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
+
+        let registered = fake.bodies("/register");
+        assert_eq!(
+            (registered[0]["capacity"].clone(), registered[1]["capacity"].clone()),
+            (json!(3), json!(1))
+        );
+        assert_eq!(gate.most.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            gate.cancelled.load(Ordering::SeqCst),
+            0,
+            "no attempt was fenced or ran out of lease"
+        );
+        let mut ran = gate.ran.lock().unwrap().clone();
+        ran.sort();
+        assert_eq!(ran, ["j1", "j2", "j3"], "each attempt ran once");
+        let mut completed: Vec<String> = fake
+            .bodies("/complete")
+            .iter()
+            .map(|b| b["job_id"].as_str().unwrap().to_string())
+            .collect();
+        completed.sort();
+        assert_eq!(completed, ["j1", "j2", "j3"], "each completed once");
+        // No claim while any attempt was held: the first claim after the fallback follows the last completion.
+        let paths = fake.paths();
+        let fallback = paths.iter().rposition(|p| p.ends_with("/register")).unwrap();
+        let last_complete = paths.iter().rposition(|p| p.ends_with("/complete")).unwrap();
+        assert!(!paths[fallback..last_complete].iter().any(|p| p.ends_with("/claim")));
+        assert_eq!(
+            paths[..fallback].iter().filter(|p| p.ends_with("/claim")).count(),
+            3,
+            "one claim per offer"
+        );
     }
 }
