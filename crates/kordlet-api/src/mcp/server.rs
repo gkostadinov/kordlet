@@ -369,77 +369,112 @@ async fn post_mcp(
         .map(str::to_string);
     let initializing = message.get("method").and_then(Value::as_str) == Some("initialize");
     let key = who.key();
-    // The stored session is marked busy while the request runs on a copy, so a concurrent request on it is refused
-    // rather than interleaved; the work runs in its own task, so a client that goes away cannot leave it busy.
-    let (id, entry) = {
-        let mut map = state.services.mcp.lock();
-        map.retain(|_, e| e.busy || now - e.last_us < SESSION_IDLE_US);
-        match asked.as_deref().filter(|id| map.contains_key(*id)) {
-            None if !initializing => {
-                return match asked {
-                    None => reply(
-                        http::StatusCode::BAD_REQUEST,
-                        Some(&error(Value::Null, -32600, "Mcp-Session-Id header required")),
-                        None,
-                    ),
-                    Some(_) => not_found("Session not found; initialize again"),
-                };
-            }
-            None => {
-                let mine: Vec<(String, u64)> = map
-                    .iter()
-                    .filter(|(_, e)| e.caller == key && !e.busy)
-                    .map(|(k, e)| (k.clone(), e.touched))
-                    .collect();
-                if mine.len() >= MAX_SESSIONS_PER_CALLER
-                    && let Some((oldest, _)) = mine.iter().min_by_key(|(_, at)| *at)
-                {
-                    map.remove(oldest);
-                }
-                if map.len() >= MAX_SESSIONS {
-                    return reply(
-                        http::StatusCode::SERVICE_UNAVAILABLE,
-                        Some(&error(Value::Null, -32000, "Too many MCP sessions; retry later")),
-                        None,
-                    );
-                }
-                let id = match crate::auth::identity::random_bytes(16) {
-                    Ok(bytes) => hex::encode(bytes),
-                    Err(e) => return refused(crate::errors::ApiError::from(e)),
-                };
-                let entry = HttpSession {
-                    session: Session::named("kordlet", KORDLET_INSTRUCTIONS),
-                    busy: true,
-                    caller: key.clone(),
-                    participant: None,
-                    last_us: now,
-                    touched: state.services.mcp.tick(),
-                };
-                map.insert(id.clone(), entry.clone());
-                (id, entry)
-            }
-            Some(id) => {
-                let entry = map.get_mut(id).expect("the session is in the map");
-                if entry.caller != key {
-                    return refused(crate::errors::ApiError::Forbidden(
-                        "This session belongs to another caller".into(),
-                    ));
-                }
-                if entry.busy {
-                    return reply(
-                        http::StatusCode::CONFLICT,
-                        Some(&error(Value::Null, -32000, "Session busy with another request; retry")),
-                        None,
-                    );
-                }
-                entry.busy = true;
-                (id.to_string(), entry.clone())
-            }
-        }
+    // Sessions dropped here (idle, or a caller's oldest) take the participants they registered for themselves.
+    let mut orphans = Vec::new();
+    let opened = open_session(&state, asked, initializing, &key, now, &mut orphans);
+    for pid in &orphans {
+        let _ = super::participants::remove(&state, pid).await;
+    }
+    let (id, entry) = match opened {
+        Ok(opened) => opened,
+        Err(response) => return *response,
     };
     let task = tokio::spawn(run(state, who, id, entry, message, now));
     task.await
         .unwrap_or_else(|_| refused(crate::errors::ApiError::Internal))
+}
+
+/// The participant a session registered for itself, if any: a registrar's session's own. A participant that was
+/// registered explicitly, whose token was handed out, opens its sessions as itself and is never one.
+fn own_participant(entry: &HttpSession) -> Option<String> {
+    entry
+        .participant
+        .clone()
+        .filter(|_| !entry.caller.starts_with("participant:"))
+}
+
+/// Finds the session a request names, or opens one for an `initialize`, and marks it busy. Idle sessions are
+/// forgotten first, and a caller's oldest one when it opens one too many; their own participants go into `orphans`
+/// for the caller to remove.
+fn open_session(
+    state: &crate::state::AppState,
+    asked: Option<String>,
+    initializing: bool,
+    key: &str,
+    now: i64,
+    orphans: &mut Vec<String>,
+) -> Result<(String, HttpSession), Box<Response>> {
+    // The stored session is marked busy while the request runs on a copy, so a concurrent request on it is refused
+    // rather than interleaved; the work runs in its own task, so a client that goes away cannot leave it busy.
+    let mut map = state.services.mcp.lock();
+    map.retain(|_, e| {
+        let keep = e.busy || now - e.last_us < SESSION_IDLE_US;
+        if !keep {
+            orphans.extend(own_participant(e));
+        }
+        keep
+    });
+    match asked.as_deref().filter(|id| map.contains_key(*id)) {
+        None if !initializing => Err(Box::new(match asked {
+            None => reply(
+                http::StatusCode::BAD_REQUEST,
+                Some(&error(Value::Null, -32600, "Mcp-Session-Id header required")),
+                None,
+            ),
+            Some(_) => not_found("Session not found; initialize again"),
+        })),
+        None => {
+            let mine: Vec<(String, u64)> = map
+                .iter()
+                .filter(|(_, e)| e.caller == key && !e.busy)
+                .map(|(k, e)| (k.clone(), e.touched))
+                .collect();
+            if mine.len() >= MAX_SESSIONS_PER_CALLER
+                && let Some((oldest, _)) = mine.iter().min_by_key(|(_, at)| *at)
+                && let Some(evicted) = map.remove(oldest)
+            {
+                orphans.extend(own_participant(&evicted));
+            }
+            if map.len() >= MAX_SESSIONS {
+                return Err(Box::new(reply(
+                    http::StatusCode::SERVICE_UNAVAILABLE,
+                    Some(&error(Value::Null, -32000, "Too many MCP sessions; retry later")),
+                    None,
+                )));
+            }
+            let id = match crate::auth::identity::random_bytes(16) {
+                Ok(bytes) => hex::encode(bytes),
+                Err(e) => return Err(Box::new(refused(crate::errors::ApiError::from(e)))),
+            };
+            let entry = HttpSession {
+                session: Session::named("kordlet", KORDLET_INSTRUCTIONS),
+                busy: true,
+                caller: key.to_string(),
+                participant: None,
+                last_us: now,
+                touched: state.services.mcp.tick(),
+            };
+            map.insert(id.clone(), entry.clone());
+            Ok((id, entry))
+        }
+        Some(id) => {
+            let entry = map.get_mut(id).expect("the session is in the map");
+            if entry.caller != key {
+                return Err(Box::new(refused(crate::errors::ApiError::Forbidden(
+                    "This session belongs to another caller".into(),
+                ))));
+            }
+            if entry.busy {
+                return Err(Box::new(reply(
+                    http::StatusCode::CONFLICT,
+                    Some(&error(Value::Null, -32000, "Session busy with another request; retry")),
+                    None,
+                )));
+            }
+            entry.busy = true;
+            Ok((id.to_string(), entry.clone()))
+        }
+    }
 }
 
 /// Runs the messages of one request on a session and stores the session again (unless it was ended meanwhile).
@@ -526,7 +561,7 @@ async fn finish_session(state: &crate::state::AppState, id: &str, mut entry: Htt
                 *stored = entry;
                 return true;
             }
-            None => entry.participant.filter(|_| !entry.caller.starts_with("participant:")),
+            None => own_participant(&entry),
         }
     };
     if let Some(pid) = &orphan {

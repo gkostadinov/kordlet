@@ -512,13 +512,65 @@ pub const MAX_PENDING_PER_PARTICIPANT: usize = 5;
 /// The most approvals one participant may ask for in an hour, whatever became of them.
 pub const MAX_REQUESTS_PER_HOUR: usize = 20;
 
-/// The times of each participant's recent requests (this process), and the lock that makes a request's check and
-/// its submission one step, so parallel calls cannot get past the caps.
-fn request_log() -> &'static tokio::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<i64>>> {
-    static LOG: std::sync::OnceLock<
-        tokio::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<i64>>>,
-    > = std::sync::OnceLock::new();
+const HOUR_US: i64 = 3600 * 1_000_000;
+/// Once the request log holds this many participants, it is swept of those that asked nothing in the last hour, and
+/// then, if still that full, of those that are no longer live: it never holds much more than the live participants.
+const LOG_SWEEP_AT: usize = 1024;
+
+/// One participant's recent request times, behind its own lock: the lock makes a request's checks and its
+/// submission one step, so its parallel calls cannot get past the caps, and never holds up another participant.
+type Requests = std::sync::Arc<tokio::sync::Mutex<std::collections::VecDeque<i64>>>;
+
+/// The request times of each participant that asked recently (this process).
+fn request_log() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Requests>> {
+    static LOG: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Requests>>> =
+        std::sync::OnceLock::new();
     LOG.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether an entry of the request log must stay: a call holds it, or its participant asked in the last hour.
+fn wanted(requests: &Requests, now: i64) -> bool {
+    std::sync::Arc::strong_count(requests) > 1
+        || requests
+            .try_lock()
+            .map_or(true, |times| times.back().is_some_and(|t| now - *t <= HOUR_US))
+}
+
+/// The request times of `p`, swept of idle and departed participants' when the log is full.
+async fn requests_of(state: &AppState, p: &Participant) -> Requests {
+    let now = state.auth.now().0;
+    let crowded = {
+        let mut log = request_log();
+        if log.len() >= LOG_SWEEP_AT {
+            log.retain(|id, requests| *id == p.id || wanted(requests, now));
+        }
+        log.len() >= LOG_SWEEP_AT
+    };
+    if crowded && let Ok(live) = participants::live_ids(state).await {
+        request_log()
+            .retain(|id, requests| *id == p.id || std::sync::Arc::strong_count(requests) > 1 || live.contains(id));
+    }
+    request_log().entry(p.id.clone()).or_default().clone()
+}
+
+/// Locks the request times of `p` and answers them, or the refusal when it asked too often in the last hour.
+async fn within_hourly_cap(
+    state: &AppState,
+    p: &Participant,
+) -> Result<tokio::sync::OwnedMutexGuard<std::collections::VecDeque<i64>>, String> {
+    let mut recent = requests_of(state, p).await.lock_owned().await;
+    let now = state.auth.now().0;
+    while recent.front().is_some_and(|t| now - *t > HOUR_US) {
+        recent.pop_front();
+    }
+    if recent.len() >= MAX_REQUESTS_PER_HOUR {
+        return Err(format!(
+            "This session asked {MAX_REQUESTS_PER_HOUR} times in the last hour; wait before asking again"
+        ));
+    }
+    Ok(recent)
 }
 
 fn requested_by(p: &Participant) -> String {
@@ -546,17 +598,8 @@ async fn request_approval(
     use kordlet_domain::command::approval::{
         Cmd, PARTICIPANT_REQUEST, Reply as ApprovalReply, RequestArgs, tier_floor,
     };
-    let mut log = request_log().lock().await;
+    let mut recent = within_hourly_cap(state, p).await?;
     let now = state.auth.now().0;
-    let recent = log.entry(p.id.clone()).or_default();
-    while recent.front().is_some_and(|t| now - *t > 3600 * 1_000_000) {
-        recent.pop_front();
-    }
-    if recent.len() >= MAX_REQUESTS_PER_HOUR {
-        return Err(format!(
-            "This session asked {MAX_REQUESTS_PER_HOUR} times in the last hour; wait before asking again"
-        ));
-    }
     if own_approvals(state, p, "pending").len() >= MAX_PENDING_PER_PARTICIPANT {
         return Err(format!(
             "This session already has {MAX_PENDING_PER_PARTICIPANT} approvals waiting; wait for a decision first"
@@ -609,25 +652,14 @@ async fn request_approval(
     }
 }
 
-/// The runs each participant asked to deploy (this process), so its waiting deploy approvals can be counted.
-fn deploy_asks() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::collections::BTreeSet<String>>> {
-    static ASKS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, std::collections::BTreeSet<String>>>,
-    > = std::sync::OnceLock::new();
-    ASKS.get_or_init(Default::default)
-}
-
-/// The deploy approvals of `p` that wait for the owner, as `(run, environment, head)`.
-fn own_pending_deploys(state: &AppState, p: &Participant) -> Vec<(String, String, Value)> {
+/// The deploy approvals of `p` that wait for the owner, as `(run, environment, head)`, read from the documents of
+/// `runs` (the runs it asked to deploy, which `participants` keeps beside its record).
+fn own_pending_deploys(state: &AppState, p: &Participant, runs: &[String]) -> Vec<(String, String, Value)> {
     let me = requested_by(p);
-    let runs: Vec<String> = deploy_asks()
-        .lock()
-        .map(|asks| asks.get(&p.id).map(|r| r.iter().cloned().collect()).unwrap_or_default())
-        .unwrap_or_default();
     let live = state.controller.live();
     let mut pending = Vec::new();
     for run_id in runs {
-        let Some(run) = live.run(&run_id) else { continue };
+        let Some(run) = live.run(run_id) else { continue };
         let doc = run.to_v1();
         for a in doc.get("approvals").and_then(Value::as_array).into_iter().flatten() {
             if a.get("status").and_then(Value::as_str) == Some("pending")
@@ -661,19 +693,15 @@ async fn request_deploy(state: &AppState, p: &Participant, args: &Map<String, Va
         .iter()
         .find(|(alias, _)| *alias == asked)
         .map_or(asked.clone(), |(_, name)| (*name).to_string());
-    let mut log = request_log().lock().await;
+    let mut recent = within_hourly_cap(state, p).await?;
     let now = state.auth.now().0;
-    let recent = log.entry(p.id.clone()).or_default();
-    while recent.front().is_some_and(|t| now - *t > 3600 * 1_000_000) {
-        recent.pop_front();
-    }
-    if recent.len() >= MAX_REQUESTS_PER_HOUR {
-        return Err(format!(
-            "This session asked {MAX_REQUESTS_PER_HOUR} times in the last hour; wait before asking again"
-        ));
-    }
-    // At most five deploys wait for the owner per session; asking again for one that waits is not a new one.
-    let pending = own_pending_deploys(state, p);
+    // At most five deploys wait for the owner per session; asking again for one that waits is not a new one. The
+    // runs it asked for are kept beside its record, so the count survives a restart; the run documents say which of
+    // their approvals still wait.
+    let asked_runs = participants::deploy_runs(state, &p.id)
+        .await
+        .map_err(|e| refusal(e.into()))?;
+    let pending = own_pending_deploys(state, p, &asked_runs);
     let head = state
         .controller
         .live()
@@ -688,15 +716,13 @@ async fn request_deploy(state: &AppState, p: &Participant, args: &Map<String, Va
             "This session already has {MAX_PENDING_PER_PARTICIPANT} deploys waiting; wait for a decision first"
         ));
     }
-    if let Ok(mut asks) = deploy_asks().lock() {
-        let mine = asks.entry(p.id.clone()).or_default();
-        // A run whose requests were all decided no longer counts; keep the set small.
-        if mine.len() >= 4 * MAX_PENDING_PER_PARTICIPANT {
-            let waiting_runs: std::collections::BTreeSet<String> = pending.iter().map(|(r, _, _)| r.clone()).collect();
-            mine.retain(|r| waiting_runs.contains(r));
-        }
-        mine.insert(run_id.clone());
-    }
+    // Recorded before the request, so no approval it makes goes uncounted; a run whose approvals were all decided
+    // is dropped, so the record holds at most the waiting runs and this one.
+    let mut keep: std::collections::BTreeSet<String> = pending.iter().map(|(r, _, _)| r.clone()).collect();
+    keep.insert(run_id.clone());
+    participants::set_deploy_runs(state, &p.id, keep.into_iter().collect())
+        .await
+        .map_err(|e| refusal(e.into()))?;
     let reply = state
         .controller
         .submit(kordlet_domain::Submission::new(
@@ -765,4 +791,23 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 /// Registration point: the routes this module serves.
 pub fn routes() -> axum::Router<crate::state::AppState> {
     axum::Router::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_request_log_keeps_only_held_or_recent_entries() {
+        let now = 10 * HOUR_US;
+        let idle: Requests = Default::default();
+        assert!(!wanted(&idle, now), "no requests at all");
+        idle.try_lock().unwrap().push_back(now - HOUR_US - 1);
+        assert!(!wanted(&idle, now), "nothing in the last hour");
+        let held = idle.clone();
+        assert!(wanted(&idle, now), "a call holds it");
+        drop(held);
+        idle.try_lock().unwrap().push_back(now - 5);
+        assert!(wanted(&idle, now), "asked in the last hour");
+    }
 }

@@ -79,8 +79,12 @@ A participant is an app session acting under a scoped token. A registrar (the ow
 - expires (12 hours by default, 7 days at most) and dies with a revoked worker or a removed brain;
 - works only on the MCP endpoint.
 
+A worker or brain holds at most 128 live participants and all of them together at most 3072, so the owner always
+has room for its 1024; a registration beyond that is `429 too_many_participants` until some expire.
+
 A registrar may also open an MCP session directly; the session then registers its own participant on its first
-tool call, and the model never sees a token.
+tool call, and the model never sees a token. That participant ends with its session: when the session is deleted,
+idles out (two hours) or is dropped as its caller's oldest.
 
 ### The `kordlet` profile
 
@@ -95,7 +99,7 @@ tool call, and the model never sees a token.
 | `card_steer` | Guide a running card. |
 | `approvals_request` | Ask the owner to decide on an action the session wants to take itself, at no tier below the action's floor. Kordlet executes nothing; at most five wait per session. |
 | `approvals_wait` | Wait up to a minute for the decision on one of the session's own requests. |
-| `effect_request` | Ask for a deploy of a run's verified work to an enrolled environment. It always waits for the owner, even where the environment deploys on its own; the owner's approval deploys exactly that commit with the project's enrolled commands. The same request twice is one approval. |
+| `effect_request` | Ask for a deploy of a run's verified work to an enrolled environment. It always waits for the owner, even where the environment deploys on its own; the owner's approval deploys exactly that commit with the project's enrolled commands. The same request twice is one approval; at most five wait per session, counted across restarts. |
 | `hub_view` | What the agent hub shows (agents, tasks, locks, messages), as a non-owner reads it: no message text, no session threads, projects or accounts. |
 | `campaign_brief` | For a participant the owner registered with every project. |
 

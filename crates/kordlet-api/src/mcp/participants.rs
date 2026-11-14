@@ -17,8 +17,9 @@
 //! memory. Every use checks the registrar again: a removed or narrowed brain, a revoked or removed worker, or a
 //! project the registrar no longer has ends or narrows its participants at once.
 //!
-//! **Bounds.** At most 4096 live participants; an index record lists them, and each registration deletes the
-//! records of those that expired.
+//! **Bounds.** At most 4096 live participants; an index record lists them with their registrars, and each
+//! registration deletes the records of those that expired. No one registrar can take the pool: a worker or brain holds
+//! at most 128 live participants, and all of them together at most 3072, so the owner always has room for its 1024.
 
 use axum::Router;
 use axum::extract::State;
@@ -50,6 +51,12 @@ pub const BRAIN_SCOPE: &str = "participants:register";
 pub const MAX_PROJECTS: usize = 20;
 /// The most live participants; a registration beyond it is refused until some expire.
 pub const MAX_LIVE: usize = 4096;
+/// The most live participants of one worker or brain registrar.
+pub const MAX_PER_REGISTRAR: usize = 128;
+/// The most live participants of the owner; the pool keeps this much room for it.
+pub const MAX_OWNER: usize = 1024;
+/// The volatile key, beside a participant's record, of the runs it asked to deploy (`tools_v2`).
+const DEPLOYS: &str = "deploys";
 /// The volatile id of the index of live participants (never a participant id, which is 16 hex digits).
 const INDEX: &str = "index";
 const INDEX_KEY: &str = "ids";
@@ -105,6 +112,54 @@ pub struct Registration {
     pub card_id: Option<String>,
     #[serde(default)]
     pub ttl_s: Option<i64>,
+}
+
+/// One entry of the index: a participant's id, when it expires and its registrar.
+type Entry = (String, i64, String);
+
+/// The index of live participants. An entry written before the index named registrars takes its record's.
+fn read_index(tx: &kordlet_journal::Tx<'_>) -> Result<Vec<Entry>, kordlet_journal::TxError> {
+    let raw: Vec<Value> = tx
+        .volatile(KIND, INDEX, INDEX_KEY)?
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let mut entries = Vec::with_capacity(raw.len());
+    for e in raw {
+        let (Some(id), Some(until)) = (e.get(0).and_then(Value::as_str), e.get(1).and_then(Value::as_i64)) else {
+            continue;
+        };
+        let by = match e.get(2).and_then(Value::as_str) {
+            Some(by) => by.to_string(),
+            None => tx
+                .volatile(KIND, id, RECORD)?
+                .and_then(|r| r.get("registered_by").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_default(),
+        };
+        entries.push((id.to_string(), until, by));
+    }
+    Ok(entries)
+}
+
+/// Deletes everything kept for participant `id`.
+fn forget(tx: &mut kordlet_journal::Tx<'_>, id: &str) -> Result<(), kordlet_journal::TxError> {
+    tx.volatile_put(KIND, id, RECORD, None)?;
+    tx.volatile_put(KIND, id, DEPLOYS, None)
+}
+
+/// Why a registration finds no room, if it does not.
+fn no_room(live: &[Entry], by: &str) -> Option<String> {
+    let mine = live.iter().filter(|(_, _, b)| b == by).count();
+    if by == "owner" {
+        return (mine >= MAX_OWNER || live.len() >= MAX_LIVE)
+            .then(|| format!("The owner already has {MAX_OWNER} live participants; retry when some expire"));
+    }
+    if mine >= MAX_PER_REGISTRAR {
+        return Some(format!(
+            "This registrar already has {MAX_PER_REGISTRAR} live participants; retry when some expire"
+        ));
+    }
+    let registrars = live.iter().filter(|(_, _, b)| b != "owner").count();
+    (registrars >= MAX_LIVE - MAX_OWNER).then(|| "Too many live participants; retry when some expire".to_string())
 }
 
 fn bad(text: &str) -> V2Error {
@@ -211,33 +266,28 @@ pub async fn register(
     };
     let value = serde_json::to_value(&participant).map_err(|_| ApiError::Internal)?;
     let expires = participant.expires_us;
+    let by = participant.registered_by.clone();
     let stored = state
         .journal
         .writer()
         .submit(move |tx| {
-            let index: Vec<(String, i64)> = tx
-                .volatile(KIND, INDEX, INDEX_KEY)?
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
-            let (mut live, dead): (Vec<_>, Vec<_>) = index.into_iter().partition(|(_, until)| *until > now);
-            for (gone, _) in dead {
-                tx.volatile_put(KIND, &gone, RECORD, None)?;
+            let (mut live, dead): (Vec<_>, Vec<_>) =
+                read_index(tx)?.into_iter().partition(|(_, until, _)| *until > now);
+            for (gone, _, _) in dead {
+                forget(tx, &gone)?;
             }
-            let room = live.len() < MAX_LIVE;
-            if room {
+            let refused = no_room(&live, &by);
+            if refused.is_none() {
                 tx.volatile_put(KIND, &id, RECORD, Some(&value))?;
-                live.push((id, expires));
+                live.push((id, expires, by));
             }
             tx.volatile_put(KIND, INDEX, INDEX_KEY, Some(&json!(live)))?;
-            Ok(room)
+            Ok(refused)
         })
         .await
         .map_err(ApiError::from)?;
-    if !stored.value {
-        return Err(V2Error::coded(
-            ApiError::RateLimited("Too many live participants; retry when some expire".into()),
-            "too_many_participants",
-        ));
+    if let Some(text) = stored.value {
+        return Err(V2Error::coded(ApiError::RateLimited(text), "too_many_participants"));
     }
     Ok((participant, token))
 }
@@ -249,13 +299,53 @@ pub async fn remove(state: &AppState, id: &str) -> Result<(), ApiError> {
         .journal
         .writer()
         .submit(move |tx| {
-            tx.volatile_put(KIND, &id, RECORD, None)?;
-            let mut index: Vec<(String, i64)> = tx
-                .volatile(KIND, INDEX, INDEX_KEY)?
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
-            index.retain(|(other, _)| *other != id);
+            forget(tx, &id)?;
+            let mut index = read_index(tx)?;
+            index.retain(|(other, _, _)| *other != id);
             tx.volatile_put(KIND, INDEX, INDEX_KEY, Some(&json!(index)))
+        })
+        .await
+        .map_err(ApiError::from)?;
+    Ok(())
+}
+
+/// The ids of the participants the index lists as live.
+pub async fn live_ids(state: &AppState) -> Result<std::collections::HashSet<String>, ApiError> {
+    let pool = state.journal.readers();
+    let now = state.auth.now().0;
+    let value = tokio::task::spawn_blocking(move || pool.volatile(KIND, INDEX, INDEX_KEY))
+        .await
+        .map_err(|_| ApiError::Internal)??;
+    let raw: Vec<Value> = value.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+    Ok(raw
+        .iter()
+        .filter(|e| e.get(1).and_then(Value::as_i64).is_some_and(|until| until > now))
+        .filter_map(|e| e.get(0).and_then(Value::as_str).map(str::to_string))
+        .collect())
+}
+
+/// The runs participant `id` asked to deploy that may still hold one of its waiting deploy approvals. Kept beside its
+/// record, so a restart remembers them, and deleted with it.
+pub async fn deploy_runs(state: &AppState, id: &str) -> Result<Vec<String>, ApiError> {
+    let pool = state.journal.readers();
+    let key = id.to_string();
+    let value = tokio::task::spawn_blocking(move || pool.volatile(KIND, &key, DEPLOYS))
+        .await
+        .map_err(|_| ApiError::Internal)??;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
+}
+
+/// Replaces the runs participant `id` asked to deploy; nothing is kept for a participant that is gone.
+pub async fn set_deploy_runs(state: &AppState, id: &str, runs: Vec<String>) -> Result<(), ApiError> {
+    let id = id.to_string();
+    state
+        .journal
+        .writer()
+        .submit(move |tx| {
+            if tx.volatile(KIND, &id, RECORD)?.is_none() {
+                return Ok(());
+            }
+            tx.volatile_put(KIND, &id, DEPLOYS, Some(&json!(runs)))
         })
         .await
         .map_err(ApiError::from)?;

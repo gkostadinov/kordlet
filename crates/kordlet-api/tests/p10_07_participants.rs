@@ -106,6 +106,32 @@ fn rig(with_memory: bool) -> Rig {
     for i in 2..=6 {
         put_run(&journal, &format!("run-demo-{i}"), "demo");
     }
+    let memory = seeded_memory(dir.path());
+    rig_on(dir, clock, journal, memory, with_memory)
+}
+
+/// The same journal under a new controller and API, as after a restart.
+async fn restart(r: Rig) -> Rig {
+    r.state.controller.shutdown().await;
+    let Rig {
+        _dir,
+        clock,
+        state,
+        memory,
+        ..
+    } = r;
+    let journal = state.journal.clone();
+    drop(state);
+    rig_on(_dir, clock, journal, memory, false)
+}
+
+fn rig_on(
+    dir: tempfile::TempDir,
+    clock: Arc<ManualClock>,
+    journal: Journal,
+    memory: MemoryStore,
+    with_memory: bool,
+) -> Rig {
     let mut config = kordlet_controller::Config::default();
     for project in ["demo", "other"] {
         // Staging deploys on its own for the owner (no approval), which a participant's request must not.
@@ -142,7 +168,6 @@ fn rig(with_memory: bool) -> Rig {
         tokens,
         vec!["127.0.0.1".parse().unwrap()],
     );
-    let memory = seeded_memory(dir.path());
     let state = AppState {
         controller: handle,
         journal,
@@ -865,4 +890,150 @@ async fn a_participant_asks_for_a_deploy_and_only_the_owner_can_start_it() {
         .await
         .unwrap();
     assert_eq!(same["approval_id"], asked["approval_id"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_registrar_cannot_take_the_participant_pool_from_the_owner() {
+    use kordlet_api::mcp::participants::MAX_PER_REGISTRAR;
+    let r = rig(false);
+    for i in 0..MAX_PER_REGISTRAR {
+        let (status, made) = register(
+            &r.router,
+            REGISTRAR,
+            json!({"label": format!("s{i}"), "machine": "mac"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+    }
+    let (status, refused) = register(&r.router, REGISTRAR, json!({"label": "one more", "machine": "mac"})).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused["error"]["code"], "too_many_participants");
+    let (status, made) = register(&r.router, ADMIN, json!({"label": "owner's", "machine": "mac"})).await;
+    assert_eq!(status, StatusCode::CREATED, "the owner keeps its room: {made}");
+    // When the registrar's participants expire, it has room again.
+    r.clock.advance_secs(13 * 3600);
+    let (status, made) = register(&r.router, REGISTRAR, json!({"label": "later", "machine": "mac"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_session_takes_its_own_participant_and_never_a_handed_out_one() {
+    use kordlet_api::mcp::participants::load;
+    let r = rig(false);
+    let (_, made) = register(&r.router, REGISTRAR, json!({"label": "handed out", "machine": "mac"})).await;
+    let handed = made["participant"]["id"].as_str().unwrap().to_string();
+    let theirs = Mcp::open(&r.router, made["token"].as_str().unwrap()).await;
+    let mut owner = Mcp::open(&r.router, ADMIN).await;
+    let own = owner
+        .tool("participant_register", json!({"label": "idle"}))
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(load(&r.state, &own).await.unwrap().is_some());
+    drop((theirs, owner));
+    // Both sessions idle past the sweep: the next request forgets them, and only the registrar session's own
+    // participant goes with its session.
+    r.clock.advance_secs(3 * 3600);
+    Mcp::open(&r.router, ADMIN).await;
+    assert!(
+        load(&r.state, &own).await.unwrap().is_none(),
+        "a swept session's own participant is removed"
+    );
+    assert!(
+        load(&r.state, &handed).await.unwrap().is_some(),
+        "a handed-out participant stays"
+    );
+    // A caller's oldest session, dropped when it opens one too many, takes its own participant as well.
+    let mut first = Mcp::open(&r.router, ADMIN).await;
+    let first_own = first
+        .tool("participant_register", json!({"label": "oldest"}))
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    drop(first);
+    for _ in 0..kordlet_api::mcp::server::MAX_SESSIONS_PER_CALLER {
+        Mcp::open(&r.router, ADMIN).await;
+    }
+    assert!(
+        load(&r.state, &first_own).await.unwrap().is_none(),
+        "an evicted session's own participant is removed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_calls_of_one_participant_cannot_get_past_the_caps() {
+    let r = rig(false);
+    let (_, made) = register(&r.router, REGISTRAR, json!({"label": "eager", "machine": "mac"})).await;
+    let token = made["token"].as_str().unwrap().to_string();
+    let mut sessions = Vec::new();
+    for _ in 0..8 {
+        sessions.push(Mcp::open(&r.router, &token).await.session);
+    }
+    let calls: Vec<_> = sessions
+        .into_iter()
+        .enumerate()
+        .map(|(i, session)| {
+            let (router, token) = (r.router.clone(), token.clone());
+            tokio::spawn(async move {
+                let call = json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "approvals_request",
+                    "arguments": {"effect_type": "git.push", "targets": [format!("branch-{i}")], "subject": format!("push {i}")}}});
+                let (status, answer, _) = send(&router, "POST", "/api/v2/mcp", &token, Some(&session), Some(call)).await;
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                answer["result"]["isError"] == false
+            })
+        })
+        .collect();
+    let mut granted = 0;
+    for call in calls {
+        granted += usize::from(call.await.unwrap());
+    }
+    assert_eq!(granted, kordlet_api::mcp::tools_v2::MAX_PENDING_PER_PARTICIPANT);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_remembers_the_deploys_a_participant_waits_for() {
+    let r = rig(false);
+    let (_, made) = register(&r.router, REGISTRAR, json!({"label": "shipper", "machine": "mac"})).await;
+    let token = made["token"].as_str().unwrap().to_string();
+    let first = {
+        let mut mcp = Mcp::open(&r.router, &token).await;
+        let first = mcp
+            .tool(
+                "effect_request",
+                json!({"run_id": "run-demo", "environment": "staging"}),
+            )
+            .await
+            .unwrap();
+        for i in 2..=5 {
+            mcp.tool(
+                "effect_request",
+                json!({"run_id": format!("run-demo-{i}"), "environment": "staging"}),
+            )
+            .await
+            .unwrap();
+        }
+        first
+    };
+    let r = restart(r).await;
+    let mut mcp = Mcp::open(&r.router, &token).await;
+    let sixth = mcp
+        .tool(
+            "effect_request",
+            json!({"run_id": "run-demo-6", "environment": "staging"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(sixth.contains("5 deploys waiting"), "{sixth}");
+    let same = mcp
+        .tool(
+            "effect_request",
+            json!({"run_id": "run-demo", "environment": "staging"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same["approval_id"], first["approval_id"]);
 }
