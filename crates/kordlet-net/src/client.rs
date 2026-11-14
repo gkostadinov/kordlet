@@ -199,6 +199,10 @@ impl Request {
         Self::new(Method::POST, url)
     }
 
+    pub fn delete(url: &str) -> Result<Self, NetError> {
+        Self::new(Method::DELETE, url)
+    }
+
     /// Adds a header. A header that carries a credential (`Authorization`, `Proxy-Authorization`, `Cookie`,
     /// `X-Api-Key`) is marked sensitive, so it is never logged; [`Request::secret_header`] does the same for any
     /// other name.
