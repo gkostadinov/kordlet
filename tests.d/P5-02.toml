@@ -6,3 +6,4 @@ kordlet-types = 1
 kordlet-domain = 4
 kordlet-exec = 2
 kordlet-api = 1
+kordlet-compat-v1 = 2
