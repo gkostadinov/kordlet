@@ -68,7 +68,7 @@ export default function Runs() {
         value={search}
         onChangeText={setSearch}
         placeholder="Search ideas and results"
-        placeholderTextColor="#959B90"
+        placeholderTextColor={colors.muted}
         style={[s.input, { marginTop: 5 }]}
         autoCorrect={false}
         clearButtonMode="while-editing"

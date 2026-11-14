@@ -1,6 +1,7 @@
 import React from "react";
 import {
   ActivityIndicator,
+  Appearance,
   Platform,
   Pressable,
   ScrollView,
@@ -15,6 +16,7 @@ import { router } from "expo-router";
 import { humanStatus, relativeTime } from "../lib/format";
 import type { Run } from "../lib/types";
 import { runDestination } from "../lib/conversation";
+import { palette, schemeOf } from "../theme";
 
 const decorativeSvg =
   Platform.OS === "web"
@@ -24,23 +26,8 @@ const decorativeSvg =
         importantForAccessibility: "no-hide-descendants" as const,
       };
 
-export const colors = {
-  paper: "#F5F7F8",
-  surface: "#FFFFFF",
-  soft: "#EDF1F4",
-  line: "#E0E5E9",
-  ink: "#29333D",
-  muted: "#63717E",
-  accent: "#3B6279",
-  accentSoft: "#E8EFF4",
-  execution: "#B94C2F",
-  green: "#2F6B4B",
-  greenSoft: "#E8F0E9",
-  amber: "#88641B",
-  amberSoft: "#F3EDDC",
-  red: "#AB3B37",
-  dark: "#172128",
-};
+// The colours of the device's scheme at launch, from the token source web and mobile share (`../theme`).
+export const colors = palette(schemeOf(Appearance.getColorScheme()));
 export type IconName =
   | "spark"
   | "runs"
@@ -294,7 +281,7 @@ export function Note({
     <View
       style={[
         s.note,
-        tone === "error" && { backgroundColor: "#F6E9E3" },
+        tone === "error" && { backgroundColor: colors.redSoft },
         tone === "green" && { backgroundColor: colors.greenSoft },
       ]}
     >
@@ -360,13 +347,13 @@ export function Pill({ status, label }: { status: string; label?: string }) {
         s.pill,
         {
           backgroundColor: executing
-            ? "#FBEEE8"
+            ? colors.redSoft
             : neutral
               ? colors.soft
               : good
                 ? colors.greenSoft
                 : bad
-                  ? "#F6E9E3"
+                  ? colors.redSoft
                   : colors.amberSoft,
         },
       ]}
@@ -628,14 +615,14 @@ export const s = StyleSheet.create({
   },
   choiceSelected: {
     backgroundColor: colors.accentSoft,
-    borderColor: "#9FB3C1",
+    borderColor: colors.lineStrong,
   },
   choiceText: { fontSize: 13, fontWeight: "500", color: colors.ink },
   radio: {
     width: 16,
     height: 16,
     borderWidth: 1.3,
-    borderColor: "#AAB0A4",
+    borderColor: colors.lineStrong,
     borderRadius: 8,
     alignItems: "center",
     justifyContent: "center",

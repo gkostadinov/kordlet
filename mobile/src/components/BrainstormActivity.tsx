@@ -19,7 +19,7 @@ export function BrainstormReplyActivity({ activity, compact = false }: { activit
 export function BrainstormSystemNotice({ message }: { message: Message }) {
   const [details, setDetails] = useState(false);
   const notice = brainstormSystemNotice(message);
-  return <View style={[s.card, { gap: 8, backgroundColor: "#F6E9E3" }]}>
+  return <View style={[s.card, { gap: 8, backgroundColor: colors.redSoft }]}>
     <Text style={s.label}>KORDLET · SYSTEM NOTICE</Text>
     <Text style={s.body}>{notice.title}</Text>
     {!!notice.detail && <><Button title={details ? "Hide status details" : "Show status details"} variant="quiet" onPress={() => setDetails(value => !value)} />{details && <Text selectable style={s.bodyMuted}>{notice.detail}</Text>}</>}

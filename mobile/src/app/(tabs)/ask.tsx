@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Text, TextInput, View } from "react-native";
 import { Markdown } from "../../components/Markdown";
-import { Button, Note, s, Screen } from "../../components/ui";
+import { Button, colors, Note, s, Screen } from "../../components/ui";
 import { answerOf, askPath, MAX_QUESTION, type Answer } from "../../screens/ask/model";
 import { useLive } from "../../stream/useLive";
 import { useSession } from "../../lib/session";
@@ -75,7 +75,7 @@ export default function Ask() {
         value={question}
         onChangeText={setQuestion}
         placeholder="How is it going? What needs me?"
-        placeholderTextColor="#959B90"
+        placeholderTextColor={colors.muted}
         style={s.input}
         maxLength={MAX_QUESTION}
         onSubmitEditing={() => void ask()}

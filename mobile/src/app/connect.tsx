@@ -125,7 +125,7 @@ export default function Connect() {
               value={url}
               onChangeText={setUrl}
               placeholder="https://kordlet.your-domain.com"
-              placeholderTextColor="#9A9F94"
+              placeholderTextColor={colors.muted}
               style={s.input}
               autoCapitalize="none"
               autoCorrect={false}
@@ -142,7 +142,7 @@ export default function Connect() {
               value={token}
               onChangeText={setToken}
               placeholder="Paste your controller key"
-              placeholderTextColor="#9A9F94"
+              placeholderTextColor={colors.muted}
               style={s.input}
               autoCapitalize="none"
               autoCorrect={false}

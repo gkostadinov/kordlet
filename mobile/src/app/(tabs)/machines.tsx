@@ -341,7 +341,7 @@ export default function Machines() {
                 value={nodeId}
                 onChangeText={setNodeId}
                 placeholder="ubuntu-build-02"
-                placeholderTextColor="#969C90"
+                placeholderTextColor={colors.muted}
                 style={s.input}
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -355,7 +355,7 @@ export default function Machines() {
                 value={machine}
                 onChangeText={setMachine}
                 placeholder="ubuntu-vm"
-                placeholderTextColor="#969C90"
+                placeholderTextColor={colors.muted}
                 style={s.input}
                 autoCapitalize="none"
                 autoCorrect={false}

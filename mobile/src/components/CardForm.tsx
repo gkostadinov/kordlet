@@ -78,7 +78,7 @@ export function CardForm({
           value={title}
           onChangeText={setTitle}
           placeholder="What should the team work on?"
-          placeholderTextColor="#92998C"
+          placeholderTextColor={colors.muted}
           style={s.input}
           maxLength={240}
         />
@@ -90,7 +90,7 @@ export function CardForm({
           value={description}
           onChangeText={setDescription}
           placeholder="Describe the outcome, requirements and acceptance checks…"
-          placeholderTextColor="#92998C"
+          placeholderTextColor={colors.muted}
           style={[
             s.input,
             { minHeight: 125, textAlignVertical: "top", lineHeight: 22 },

@@ -19,6 +19,8 @@ export interface Palette {
   amber: string;
   amberSoft: string;
   red: string;
+  redSoft: string;
+  lineStrong: string;
   dark: string;
 }
 
@@ -43,6 +45,8 @@ export function palette(scheme: Scheme): Palette {
     amber: c.attention,
     amberSoft: c["attention-bg"],
     red: c.failed,
+    redSoft: c["failed-bg"],
+    lineStrong: c["border-strong"],
     // The ink of filled buttons: the text colour, which is dark on light and light on dark.
     dark: c.text,
   };

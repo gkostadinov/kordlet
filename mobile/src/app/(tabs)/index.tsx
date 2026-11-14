@@ -291,7 +291,7 @@ export default function BoardScreen() {
           value={task}
           onChangeText={setTask}
           placeholder="Give your team a task…"
-          placeholderTextColor="#92998C"
+          placeholderTextColor={colors.muted}
           multiline
           returnKeyType="send"
           submitBehavior="submit"
@@ -361,7 +361,7 @@ export default function BoardScreen() {
         value={search}
         onChangeText={setSearch}
         placeholder="Search cards and sessions"
-        placeholderTextColor="#949B8F"
+        placeholderTextColor={colors.muted}
         style={[s.input, { flex: 1, minWidth: 0, minHeight: 44, fontSize: 14 }]}
         clearButtonMode="while-editing"
         autoCorrect={false}
@@ -406,7 +406,7 @@ export default function BoardScreen() {
               </Text>
               <Text
                 style={{
-                  color: item === lane ? "#D7DDCF" : colors.muted,
+                  color: item === lane ? colors.soft : colors.muted,
                   fontSize: 10,
                 }}
               >
