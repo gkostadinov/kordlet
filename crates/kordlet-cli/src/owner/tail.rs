@@ -120,7 +120,13 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
         let client = Client::new(NetPolicy::new());
         let grant = LiveGrant::issue("owner command");
         let mut last: Option<String> = None;
+        let mut first = true;
         loop {
+            // After a drop or a resync, runs and steps may have started in the gap: learn them again.
+            if !first && let Ok((200, page)) = fetch(&ep, &format!("/api/v2/cards/{}/runs", encode(&known.card))) {
+                known.learn(&page);
+            }
+            first = false;
             let request = Request::get(&format!("{}/api/v2/stream", ep.url)).and_then(|r| r.bearer(&ep.token));
             let mut request = match request {
                 Ok(r) => r,
@@ -156,6 +162,12 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
                             }
                         }
                     }
+                }
+                Err(kordlet_net::NetError::Status {
+                    status: status @ (401 | 403),
+                }) => {
+                    eprintln!("kordlet: the controller refused the stream ({status}); check the token");
+                    return ExitCode::FAILURE;
                 }
                 Err(e) => eprintln!("kordlet: the stream is down ({e}); retrying"),
             }

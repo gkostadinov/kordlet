@@ -283,6 +283,20 @@ async fn post_card(
     Ok(json_ok(StatusCode::CREATED, &card_view(&*live, &stored)))
 }
 
+/// The moves made under recent idempotency keys: key to (card, lane, answer). The domain's move has no idempotency
+/// record of its own, so a retry of a move whose answer was lost would otherwise move the card again after it went on;
+/// this keeps the last 1024 keys of this process, which covers a client's retries.
+/// A remembered move: the key, the card, the lane and the answer it got.
+type MoveRecord = (String, String, String, Value);
+type MoveLog = std::sync::Mutex<std::collections::VecDeque<MoveRecord>>;
+
+fn moves() -> &'static MoveLog {
+    static MOVES: std::sync::OnceLock<MoveLog> = std::sync::OnceLock::new();
+    MOVES.get_or_init(Default::default)
+}
+
+const MOVE_KEYS: usize = 1024;
+
 async fn post_move(
     State(state): State<AppState>,
     caller: Identity,
@@ -291,8 +305,23 @@ async fn post_move(
     body: axum::body::Bytes,
 ) -> Result<Response, V2Error> {
     require_owner(&caller)?;
-    let _key = mutation_key(&state, &headers)?;
+    let key = mutation_key(&state, &headers)?;
     let request: CardMove = strict(&body)?;
+    let prior = moves()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, ..)| *k == key)
+        .cloned();
+    if let Some((_, card, lane, answer)) = prior {
+        if card != id || lane != request.lane {
+            return Err(V2Error::coded(
+                ApiError::Conflict("This idempotency key was used for another move".into()),
+                "idempotency_mismatch",
+            ));
+        }
+        return Ok(json_ok(StatusCode::OK, &answer));
+    }
     state.controller.live().card(&id).ok_or(ApiError::NotFound)?;
     let mut v1 = Map::new();
     v1.insert("lane".into(), json!(request.lane));
@@ -309,7 +338,15 @@ async fn post_move(
         .map_err(ApiError::from)?;
     let live = state.controller.live();
     let card = live.card(&id).ok_or(ApiError::NotFound)?.to_v1();
-    Ok(json_ok(StatusCode::OK, &card_view(&*live, &card)))
+    let answer = serde_json::to_value(card_view(&*live, &card)).unwrap_or(Value::Null);
+    {
+        let mut seen = moves().lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= MOVE_KEYS {
+            seen.pop_front();
+        }
+        seen.push_back((key, id, request.lane, answer.clone()));
+    }
+    Ok(json_ok(StatusCode::OK, &answer))
 }
 
 async fn get_card_runs(

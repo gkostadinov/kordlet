@@ -321,7 +321,13 @@ fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<String>) {
     for entry in std::fs::read_dir(dir).unwrap().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         // The same names build.rs leaves out: hidden files, installed packages and tests.
-        if name.starts_with('.') || name == "node_modules" || name == "tests" || name.ends_with(".test.js") {
+        if name.starts_with('.')
+            || matches!(
+                name.as_str(),
+                "node_modules" | "tests" | "test-results" | "playwright-report"
+            )
+            || name.ends_with(".test.js")
+        {
             continue;
         }
         let path = entry.path();

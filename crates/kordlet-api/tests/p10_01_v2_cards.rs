@@ -469,6 +469,21 @@ async fn a_card_moves_lanes_and_a_replayed_steer_answers_the_first_even_after_it
         .await;
     assert_eq!(status, StatusCode::OK, "{moved}");
     assert_eq!(moved["lane"], "plan");
+    let (status, again) = Call::post("/api/v2/cards/card-2/move", "move-00001", json!({"lane": "plan"}))
+        .send(&router)
+        .await;
+    assert_eq!(
+        (status, again["lane"].clone()),
+        (StatusCode::OK, json!("plan")),
+        "a retried move answers again"
+    );
+    let (status, clash) = Call::post("/api/v2/cards/card-2/move", "move-00001", json!({"lane": "backlog"}))
+        .send(&router)
+        .await;
+    assert_eq!(
+        (status, envelope(&clash).0),
+        (StatusCode::CONFLICT, "idempotency_mismatch")
+    );
     let body = json!({"text": "Prefer the streaming writer", "mode": "queue"});
     let (status, first) = Call::post("/api/v2/cards/card-1/steers", "steer-replay1", body.clone())
         .send(&router)

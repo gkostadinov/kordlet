@@ -58,9 +58,22 @@ export function createApp(o = {}) {
    * Loads the board and follows the stream from the sequence it was read at: nothing committed in between is lost,
    * and a patch applied twice changes nothing. A `resync` from the server reloads and follows again.
    */
-  async function reload() {
+  /** @param {boolean} [first] the first load throws (so the page can ask to sign in); later ones retry */
+  async function reload(first = false) {
     unfollow?.();
-    const { items, seq } = await board();
+    unfollow = null;
+    /** @type {{items: import("./core/types").CardView[], seq: number | null}} */
+    let loaded;
+    try {
+      loaded = await board();
+    } catch (e) {
+      if (first) throw e;
+      // The board could not be read: say the stream is down and try again, rather than stop following for good.
+      store.emit("stream", "retrying");
+      setTimeout(() => void reload(), 3000);
+      return;
+    }
+    const { items, seq } = loaded;
     store.load(items, seq);
     unfollow = follow({
       base: o.base,
@@ -79,7 +92,7 @@ export function createApp(o = {}) {
     store,
     root: o.root ?? null,
     async start() {
-      await reload();
+      await reload(true);
     },
     stop() {
       unfollow?.();

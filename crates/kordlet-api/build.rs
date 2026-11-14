@@ -15,7 +15,10 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         // Hidden files, installed packages and test files are never embedded.
-        if name.starts_with('.') || name == "node_modules" || name == "tests" || name.ends_with(".test.js") {
+        if name.starts_with('.')
+            || matches!(&*name, "node_modules" | "tests" | "test-results" | "playwright-report")
+            || name.ends_with(".test.js")
+        {
             continue;
         }
         let path = entry.path();

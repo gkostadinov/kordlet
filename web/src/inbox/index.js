@@ -27,8 +27,10 @@ export function items(stops, approvals, call) {
       act: () => call("POST", `/api/v2/stops/${encodeURIComponent(s.id)}/act`, { action: s.primary.id }),
     });
   }
+  // A run that has an owner stop is listed once, with the stop's own action.
+  const stopped = new Set((stops?.owner_stops ?? []).map((/** @type {any} */ s) => s.run_id));
   for (const s of stops?.stops ?? []) {
-    if (!s.run_id || !s.job_id) continue;
+    if (!s.run_id || !s.job_id || stopped.has(s.run_id)) continue;
     out.push({
       id: `run-${s.run_id}`,
       title: String(s.task ?? s.headline ?? "A blocked run"),
@@ -40,7 +42,8 @@ export function items(stops, approvals, call) {
     });
   }
   for (const a of approvals?.approvals ?? []) {
-    const passkey = a.tier === "T3";
+    // T3 and T4 are accepted only through the passkey ceremony.
+    const passkey = a.tier === "T3" || a.tier === "T4";
     out.push({
       id: `approval-${a.id}`,
       title: String(a.subject ?? a.kind ?? "An approval"),
