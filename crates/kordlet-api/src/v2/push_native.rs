@@ -42,9 +42,15 @@ pub fn valid_token(token: &str) -> bool {
         && inner.is_some_and(|i| !i.is_empty() && i.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
 }
 
-/// The message Expo is asked to deliver: the fixed title and an opaque id, nothing from the work.
+/// The message Expo is asked to deliver: the fixed title and an opaque id, nothing from the work. `data.kind` is the
+/// kind the fixed title stands for (`run` or `approval`, [`ctl::kind_of`]), which the app reads to open the right
+/// screen (`mobile/src/push/payload.ts`); a push of no kind carries the id alone and opens the inbox.
 pub fn expo_message(token: &str, body: &PushBody) -> Value {
-    json!({"to": token, "title": body.title, "sound": "default", "data": {"kind": "run", "id": body.id}})
+    let data = match ctl::kind_of(body) {
+        Some(kind) => json!({"kind": kind, "id": body.id}),
+        None => json!({"id": body.id}),
+    };
+    json!({"to": token, "title": body.title, "sound": "default", "data": data})
 }
 
 /// How Expo's answer to one message went.
@@ -227,6 +233,29 @@ mod tests {
         assert_eq!(m["title"], ctl::BLOCKED_TITLE);
         assert_eq!(m["data"], json!({"kind": "run", "id": "run-1"}));
         assert!(m.get("body").is_none(), "no text from the work");
+    }
+
+    #[test]
+    fn the_kind_a_phone_routes_by_follows_the_fixed_title() {
+        let approval = ctl::push_for(
+            "approval.opened",
+            "approval:ap-1",
+            &json!({"id": "ap-1", "preview": "SECRET-PREVIEW"}),
+        )
+        .unwrap();
+        let m = expo_message("ExponentPushToken[t]", &approval);
+        assert_eq!(m["title"], ctl::APPROVAL_TITLE);
+        assert_eq!(m["data"], json!({"kind": "approval", "id": "ap-1"}));
+        assert!(!m.to_string().contains("SECRET"));
+        // The sentinel's page names no kind: the phone opens its inbox.
+        let page = PushBody {
+            id: "controller".into(),
+            title: "Controller not responding".into(),
+        };
+        assert_eq!(
+            expo_message("ExponentPushToken[t]", &page)["data"],
+            json!({"id": "controller"})
+        );
     }
 
     #[test]

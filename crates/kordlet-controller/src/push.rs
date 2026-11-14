@@ -1,17 +1,24 @@
 //! Web Push: stops reach the owner's phone (`ARCHITECTURE.md` 4.9).
 //!
-//! The owner's browser subscriptions are kept in the setting [`SUBSCRIPTIONS_KEY`]. In parity mode a push is sent
-//! when a run becomes `blocked` (`run.blocked`); approvals add theirs when they exist. A push carries an opaque id and
-//! a generic title only, never card or run text: the phone opens the hub to read the rest.
+//! The owner's browser subscriptions are kept in the setting [`SUBSCRIPTIONS_KEY`]. A push is sent when a run becomes
+//! `blocked` (`run.blocked`) and when an approval starts waiting for the owner (v1's `approval.requested`, a deploy
+//! approval recorded on a run, a participant's deploy request included, and the approval entity's `approval.opened`).
+//! A push carries an opaque id and a fixed title only, never card or run text: the phone opens the hub to read the
+//! rest. Each fixed title stands for one kind ([`kind_of`]), which the phone app uses to open the right screen.
 //!
 //! The encryption (RFC 8291) and the VAPID token live in `kordlet_api::v2::push`, the crate with the cryptography;
 //! the binary installs that [`Sender`] at start ([`install`]). The service sends only while this controller holds
 //! the write authority, so a sidecar or a controller before the flip never pushes, and only for events committed
 //! after it started, never for history. A subscription the push service answers 404 or 410 for is removed.
+//!
+//! Sends run beside the event loop, every subscription on its own thread and within [`SEND_DEADLINE`], so a dead push
+//! service never holds back the next event or another device. The list of subscriptions is read and changed in one
+//! job on the journal's single writer thread, so a registration and a prune never undo each other.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
-use kordlet_journal::Journal;
+use kordlet_journal::{Journal, TxError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -23,6 +30,10 @@ pub const SUBSCRIPTIONS_KEY: &str = "push.subscriptions";
 pub const SERVICE: &str = "push";
 /// The most subscriptions kept (oldest dropped first).
 pub const MAX_SUBSCRIPTIONS: usize = 20;
+/// How long a fan-out waits for the push services; a send still going after that finishes on its own, uncounted.
+pub const SEND_DEADLINE: Duration = Duration::from_secs(25);
+/// The most fan-outs at once; more wait for a turn without holding back the event loop.
+pub const MAX_FAN_OUTS: usize = 4;
 
 /// One browser subscription.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +56,29 @@ pub struct PushBody {
 
 /// The generic title of a run that needs the owner.
 pub const BLOCKED_TITLE: &str = "A run needs you";
+/// The generic title of an approval waiting for the owner.
+pub const APPROVAL_TITLE: &str = "An approval is waiting for you";
+
+/// The kind a push's fixed title stands for, as the phone app reads it (`mobile/src/push/payload.ts`): `run` for a
+/// blocked run (the id a run id), `approval` for a waiting approval (the id an approval id). Any other title, such as
+/// the sentinel's page, has no kind, and the phone opens its inbox.
+pub fn kind_of(body: &PushBody) -> Option<&'static str> {
+    match body.title.as_str() {
+        BLOCKED_TITLE => Some("run"),
+        APPROVAL_TITLE => Some("approval"),
+        _ => None,
+    }
+}
+
+/// Kordlet's identifier grammar: an id that is not plain is never pushed.
+fn plain_id(id: &str) -> Option<String> {
+    let ok = (1..=128).contains(&id.len())
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+    ok.then(|| id.to_string())
+}
 
 /// How a send went.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,74 +112,132 @@ pub fn subscriptions(journal: &Journal) -> Vec<Subscription> {
         .unwrap_or_default()
 }
 
-fn store(journal: &Journal, list: Vec<Subscription>) -> Result<(), String> {
-    let value = serde_json::to_value(list).map_err(|e| e.to_string())?;
+/// Reads the list, lets `change` edit it and writes it back, in one job on the journal's writer thread: no other
+/// change to the list lands in between. The list is written only when `change` answers `true`.
+fn update<R: Send + 'static>(
+    journal: &Journal,
+    change: impl FnOnce(&mut Vec<Subscription>) -> (bool, R) + Send + 'static,
+) -> Result<R, String> {
     journal
         .writer()
-        .submit(move |tx| tx.put_setting(SUBSCRIPTIONS_KEY, &value))
+        .submit(move |tx| {
+            let mut list: Vec<Subscription> = tx
+                .setting(SUBSCRIPTIONS_KEY)?
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let (write, answer) = change(&mut list);
+            if write {
+                let value = serde_json::to_value(&list).map_err(|_| TxError::Internal)?;
+                tx.put_setting(SUBSCRIPTIONS_KEY, &value)?;
+            }
+            Ok(answer)
+        })
         .wait()
-        .map(|_| ())
+        .map(|c| c.value)
         .map_err(|e| e.to_string())
 }
 
 /// Adds or replaces (by endpoint) a subscription; keeps at most [`MAX_SUBSCRIPTIONS`].
 pub fn subscribe(journal: &Journal, subscription: Subscription) -> Result<(), String> {
-    let mut list = subscriptions(journal);
-    list.retain(|s| s.endpoint != subscription.endpoint && s.id != subscription.id);
-    list.push(subscription);
-    if list.len() > MAX_SUBSCRIPTIONS {
-        let extra = list.len() - MAX_SUBSCRIPTIONS;
-        list.drain(..extra);
-    }
-    store(journal, list)
+    update(journal, move |list| {
+        list.retain(|s| s.endpoint != subscription.endpoint && s.id != subscription.id);
+        list.push(subscription);
+        if list.len() > MAX_SUBSCRIPTIONS {
+            let extra = list.len() - MAX_SUBSCRIPTIONS;
+            list.drain(..extra);
+        }
+        (true, ())
+    })
 }
 
 /// Removes a subscription; answers whether it existed.
 pub fn unsubscribe(journal: &Journal, id: &str) -> Result<bool, String> {
-    let mut list = subscriptions(journal);
-    let before = list.len();
-    list.retain(|s| s.id != id);
-    if list.len() == before {
-        return Ok(false);
-    }
-    store(journal, list)?;
-    Ok(true)
+    let id = id.to_string();
+    update(journal, move |list| {
+        let before = list.len();
+        list.retain(|s| s.id != id);
+        let removed = list.len() != before;
+        (removed, removed)
+    })
 }
 
-/// The push an event calls for, if any.
-pub fn push_for(kind: &str, stream: &str, payload: &Value) -> Option<PushBody> {
-    match kind {
-        "run.blocked" => {
-            let run = stream
-                .strip_prefix("run:")
-                .map(str::to_string)
-                .or_else(|| payload.get("run_id").and_then(Value::as_str).map(str::to_string))?;
-            Some(PushBody {
-                id: run,
-                title: BLOCKED_TITLE.to_string(),
-            })
-        }
-        _ => None,
+/// Removes the subscriptions a push service no longer knows, matched by id and endpoint both, so one registered again
+/// since the send was read stays. Answers how many were removed.
+fn prune(journal: &Journal, gone: Vec<(String, String)>) -> Result<usize, String> {
+    if gone.is_empty() {
+        return Ok(0);
     }
+    update(journal, move |list| {
+        let before = list.len();
+        list.retain(|s| !gone.iter().any(|(id, endpoint)| *id == s.id && *endpoint == s.endpoint));
+        let removed = before - list.len();
+        (removed > 0, removed)
+    })
+}
+
+/// The push an event calls for, if any: a fixed title and an opaque id, nothing else from the event.
+pub fn push_for(kind: &str, stream: &str, payload: &Value) -> Option<PushBody> {
+    let field = |pointer: &str| payload.pointer(pointer).and_then(Value::as_str);
+    let (id, title) = match kind {
+        "run.blocked" => (stream.strip_prefix("run:").or_else(|| field("/run_id"))?, BLOCKED_TITLE),
+        // v1's approval recorded on a run: a deploy waiting for the owner, a participant's deploy request included.
+        "approval.requested" => (
+            field("/data/approval_id").or_else(|| field("/approval_id"))?,
+            APPROVAL_TITLE,
+        ),
+        // The approval entity, on `approval:<id>`.
+        "approval.opened" => (
+            stream.strip_prefix("approval:").or_else(|| field("/id"))?,
+            APPROVAL_TITLE,
+        ),
+        _ => return None,
+    };
+    Some(PushBody {
+        id: plain_id(id)?,
+        title: title.to_string(),
+    })
 }
 
 /// Sends `body` to every subscription and removes the ones the push service no longer knows. Answers how many were
-/// delivered.
-pub fn fan_out(journal: &Journal, sender: &dyn Sender, body: &PushBody) -> usize {
-    let list = subscriptions(journal);
-    let mut delivered = 0;
-    let mut gone = Vec::new();
-    for s in &list {
-        match sender.send(s, body) {
-            Outcome::Delivered => delivered += 1,
-            Outcome::Gone => gone.push(s.id.clone()),
-            Outcome::Failed(e) => {
-                tracing::warn!(target: "kordlet::push", error = %e, "a push could not be sent");
-            }
+/// delivered within [`SEND_DEADLINE`].
+pub fn fan_out(journal: &Journal, sender: &Arc<dyn Sender>, body: &PushBody) -> usize {
+    fan_out_within(journal, sender, body, SEND_DEADLINE)
+}
+
+/// [`fan_out`] with its deadline: each subscription is sent to on its own thread, so a slow one never holds back the
+/// others, and one that has not answered by `deadline` counts as not delivered.
+fn fan_out_within(journal: &Journal, sender: &Arc<dyn Sender>, body: &PushBody, deadline: Duration) -> usize {
+    let (tx, rx) = mpsc::channel::<(Subscription, Outcome)>();
+    for s in subscriptions(journal) {
+        let (tx, sender, body) = (tx.clone(), sender.clone(), body.clone());
+        let spawned = std::thread::Builder::new().name("kordlet-push".into()).spawn(move || {
+            let outcome = sender.send(&s, &body);
+            let _ = tx.send((s, outcome));
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(target: "kordlet::push", error = %e, "a push could not be started");
         }
     }
-    for id in gone {
-        let _ = unsubscribe(journal, &id);
+    drop(tx);
+    let end = Instant::now() + deadline;
+    let mut delivered = 0;
+    let mut gone = Vec::new();
+    loop {
+        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok((_, Outcome::Delivered)) => delivered += 1,
+            Ok((s, Outcome::Gone)) => gone.push((s.id, s.endpoint)),
+            Ok((_, Outcome::Failed(e))) => {
+                tracing::warn!(target: "kordlet::push", error = %e, "a push could not be sent");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                tracing::warn!(target: "kordlet::push", "a push service did not answer in time");
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if let Err(e) = prune(journal, gone) {
+        tracing::warn!(target: "kordlet::push", error = %e, "forgotten subscriptions could not be removed");
     }
     delivered
 }
@@ -169,6 +261,7 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
         return None;
     }
     let handle = deps.handle.clone();
+    let turns = Arc::new(tokio::sync::Semaphore::new(MAX_FAN_OUTS));
     let task = tokio::spawn(async move {
         let mut after = journal.readers().head().ok().flatten().map_or(0, |h| h.seq);
         loop {
@@ -178,11 +271,19 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
                     StreamItem::Event(e) => {
                         after = e.seq;
                         if let Some(body) = push_for(&e.kind, &e.stream, &e.payload) {
-                            let journal = journal.clone();
-                            let sender = sender.clone();
-                            let _ = tokio::task::spawn_blocking(move || fan_out(&journal, &*sender, &body)).await;
+                            // Beside the loop: the next event is read while the push services answer.
+                            let (journal, sender, turns) = (journal.clone(), sender.clone(), turns.clone());
+                            tokio::spawn(async move {
+                                let Ok(_turn) = turns.acquire_owned().await else {
+                                    return;
+                                };
+                                let _ = tokio::task::spawn_blocking(move || fan_out(&journal, &sender, &body)).await;
+                            });
                         }
                     }
+                    // `last_seq` is the last event this stream delivered (or the journal's head, for a cursor ahead
+                    // of it): subscribing after it again replays the rest from the bus's ring or the journal, so a
+                    // lag skips no event and loses no push.
                     StreamItem::Resync { last_seq } => {
                         after = last_seq;
                         break;
@@ -246,6 +347,9 @@ mod tests {
             self.0.lock().unwrap().push((s.id.clone(), body.clone()));
             if s.endpoint.contains("gone") {
                 Outcome::Gone
+            } else if s.endpoint.contains("slow") {
+                std::thread::sleep(Duration::from_secs(3));
+                Outcome::Delivered
             } else {
                 Outcome::Delivered
             }
@@ -262,8 +366,47 @@ mod tests {
         .unwrap();
         assert_eq!(body.id, "run-7");
         assert_eq!(body.title, BLOCKED_TITLE);
+        assert_eq!(kind_of(&body), Some("run"));
         assert!(!serde_json::to_string(&body).unwrap().contains("SECRET-CARD-TEXT"));
         assert!(push_for("run.completed", "run:run-7", &json!({})).is_none());
+    }
+
+    #[test]
+    fn a_new_approval_pushes_its_id_and_a_fixed_title_only() {
+        // v1's deploy approval recorded on a run (the owner's own or a participant's request).
+        let v1 = push_for(
+            "approval.requested",
+            "run:run-7",
+            &json!({"data": {"approval_id": "approval-1", "environment": "SECRET-ENV", "head": "SECRET-HEAD"},
+                    "run_id": "run-7"}),
+        )
+        .unwrap();
+        assert_eq!(v1.id, "approval-1");
+        assert_eq!(v1.title, APPROVAL_TITLE);
+        assert_eq!(kind_of(&v1), Some("approval"));
+        // The approval entity.
+        let v2 = push_for(
+            "approval.opened",
+            "approval:ap-9",
+            &json!({"id": "ap-9", "preview": "SECRET-PREVIEW", "subject": "SECRET-SUBJECT"}),
+        )
+        .unwrap();
+        assert_eq!(v2.id, "ap-9");
+        assert_eq!(kind_of(&v2), Some("approval"));
+        for body in [&v1, &v2] {
+            let text = serde_json::to_string(body).unwrap();
+            assert!(!text.contains("SECRET"), "{text}");
+        }
+        // A decision, or an id that is not plain, pushes nothing.
+        assert!(push_for("approval.decided", "approval:ap-9", &json!({})).is_none());
+        assert!(push_for("approval.opened", "approval:../x", &json!({})).is_none());
+        assert!(push_for("approval.requested", "run:r", &json!({"data": {}})).is_none());
+        // A title of no kind (the sentinel's page) opens the inbox.
+        let page = PushBody {
+            id: "controller".into(),
+            title: "Controller not responding".into(),
+        };
+        assert_eq!(kind_of(&page), None);
     }
 
     #[test]
@@ -275,7 +418,7 @@ mod tests {
         // The same endpoint again replaces, never duplicates.
         subscribe(&j, sub("a2", "https://push.example.com/a")).unwrap();
         assert_eq!(subscriptions(&j).len(), 2);
-        let sender = Script(Mutex::new(Vec::new()));
+        let sender: Arc<dyn Sender> = Arc::new(Script(Mutex::new(Vec::new())));
         let body = PushBody {
             id: "run-1".into(),
             title: BLOCKED_TITLE.into(),
@@ -285,5 +428,69 @@ mod tests {
         assert_eq!(left, ["a2"]);
         assert!(unsubscribe(&j, "a2").unwrap());
         assert!(!unsubscribe(&j, "a2").unwrap());
+    }
+
+    #[test]
+    fn a_slow_push_service_holds_back_no_other_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(dir.path());
+        subscribe(&j, sub("slow", "https://push.example.com/slow")).unwrap();
+        subscribe(&j, sub("a", "https://push.example.com/a")).unwrap();
+        subscribe(&j, sub("b", "https://push.example.com/b")).unwrap();
+        let script = Arc::new(Script(Mutex::new(Vec::new())));
+        let sender: Arc<dyn Sender> = script.clone();
+        let body = PushBody {
+            id: "run-1".into(),
+            title: BLOCKED_TITLE.into(),
+        };
+        let started = Instant::now();
+        assert_eq!(fan_out_within(&j, &sender, &body, Duration::from_millis(500)), 2);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the deadline bounds the fan-out"
+        );
+        let mut sent: Vec<String> = script.0.lock().unwrap().iter().map(|(id, _)| id.clone()).collect();
+        sent.sort();
+        assert_eq!(sent, ["a", "b", "slow"], "every device was sent to at once");
+        assert_eq!(subscriptions(&j).len(), 3, "a slow device is not removed");
+    }
+
+    #[test]
+    fn concurrent_registrations_and_prunes_lose_and_revive_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(dir.path());
+        for i in 0..8 {
+            subscribe(
+                &j,
+                sub(&format!("old-{i}"), &format!("https://push.example.com/old-{i}")),
+            )
+            .unwrap();
+        }
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let j = &j;
+                scope.spawn(move || {
+                    subscribe(
+                        j,
+                        sub(&format!("new-{i}"), &format!("https://push.example.com/new-{i}")),
+                    )
+                    .unwrap();
+                });
+                scope.spawn(move || {
+                    let gone = vec![(format!("old-{i}"), format!("https://push.example.com/old-{i}"))];
+                    assert_eq!(prune(j, gone).unwrap(), 1);
+                });
+            }
+        });
+        let mut left: Vec<String> = subscriptions(&j).into_iter().map(|s| s.id).collect();
+        left.sort();
+        let want: Vec<String> = (0..8).map(|i| format!("new-{i}")).collect();
+        assert_eq!(left, want, "every registration kept, every pruned device gone");
+        // A device registered again for the same endpoint since the send is not pruned by the old id.
+        subscribe(&j, sub("again", "https://push.example.com/new-0")).unwrap();
+        assert_eq!(
+            prune(&j, vec![("new-0".into(), "https://push.example.com/new-0".into())]).unwrap(),
+            0
+        );
     }
 }

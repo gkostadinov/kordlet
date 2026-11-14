@@ -67,6 +67,16 @@ test("a push payload names only what changed, and the title never carries its te
   assert.equal(pushTitle({ kind: "approval", id: "ap-1", text: "secret plan" }), "An approval is waiting for you");
 });
 
+test("the kinds the controller pushes open their own screen", () => {
+  // `expo_message` in crates/kordlet-api/src/v2/push_native.rs: a blocked run and a waiting approval.
+  assert.deepEqual(pushTarget({ kind: "run", id: "run-7" }), { screen: "run", id: "run-7" });
+  assert.deepEqual(pushTarget({ kind: "approval", id: "ap-9" }), { screen: "approval", id: "ap-9" });
+  assert.equal(pushTitle({ kind: "run", id: "run-7" }), "A run needs you", "the controller's BLOCKED_TITLE");
+  assert.deepEqual(pushTarget({ kind: "run", id: "run/7" }), { screen: "inbox" });
+  // The sentinel's page has no kind.
+  assert.deepEqual(pushTarget({ id: "controller" }), { screen: "inbox" });
+});
+
 test("a stream wanted no longer never follows, a failed load retries, and stop ends everything", async () => {
   let pages = 0;
   let streams = 0;
