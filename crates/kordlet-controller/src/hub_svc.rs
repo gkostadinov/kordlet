@@ -15,18 +15,29 @@
 //! **What is kept.** The snapshot is served from memory ([`HubView`]) and kept through an outage. The journal gets
 //! `hub.indexed` when a count other than presence moves and `hub.unavailable`/`hub.available` on transitions,
 //! submitted as `system`, with reasons that name no path. Nothing is written to the share.
+//!
+//! **Authority (stage H4, `BUILD_PLAN` P9-03).** Only when the same explicit configuration also says
+//! `authority = true` (the owner's H4 go-ahead), the service holds the hub: [`HubAuthority::verb`] serves the
+//! verbs `kordlet hub` sends in `controller` mode (one at a time, from the journaled records, each verb's changes
+//! journaled as one `hub` `Apply` before it answers), and a sync pass after each change and every 30 seconds reads
+//! the share's `AGENTS.md` and `machines.json`, imports legacy writes found on the share (reverse sync) and mirrors
+//! the records back into the share as a valid hub-v1 tree (write-behind, with its watermark). Each share operation
+//! runs on a blocking thread under [`PASS_BOUND`]; a pass never starts while the last one still runs. Conflicts on
+//! the share (claims and locks the records do not hold) are counted for the owner and never imported or removed.
 
 use std::any::Any;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kordlet_domain::command::hub::Cmd;
-use kordlet_domain::engine::{Actor, Command, Submission};
+use kordlet_domain::command::hub::{Apply, CHANNEL, Cmd, KIND, LOCK_HELD, STALE_REVISION, hub_state, revision};
+use kordlet_domain::engine::{Actor, Command, Rejection, Submission};
+use kordlet_domain::view::View;
+use kordlet_hub::controller_backend::{CallContext, SystemSource, imported_changes, kordlet_holds, serve};
 use kordlet_hub::fs::index::Index;
 use kordlet_hub::fs::layout::HubError;
 use kordlet_hub::participants::{Indexer, Tick, scan};
-use kordlet_types::api::hub::{HubSnapshot, HubStatus, HubView};
+use kordlet_types::api::hub::{HubRecordChange, HubSnapshot, HubStatus, HubView};
 use kordlet_types::events::hub::IndexSummary;
 
 /// The service's name (`Handle::service_state`).
@@ -179,6 +190,296 @@ pub fn configured(env_file: Option<&Path>, data_dir: &Path) -> Option<(PathBuf, 
     Some((root, channel, state))
 }
 
+pub use kordlet_hub::controller_backend::{VerbAnswer, VerbRequest};
+
+/// Whether `text` is a hub-v1 id (a machine, agent or task).
+pub fn is_hub_id(text: &str) -> bool {
+    kordlet_hub::fs::layout::identifier(text).is_ok()
+}
+
+/// The hub configuration this controller was explicitly given, if it asks for authority: root, channel id and the
+/// state directory (outside the hub tree).
+pub fn authority_configured(env_file: Option<&Path>, data_dir: &Path) -> Option<(PathBuf, String, PathBuf)> {
+    let config = kordlet_hub::cli::HubConfig::load(Some(env_file?)).ok()?;
+    let (true, Some(root), Some(channel)) = (config.authority, config.root, config.channel_id) else {
+        return None;
+    };
+    let root = PathBuf::from(root);
+    let state = config.state_dir.unwrap_or_else(|| data_dir.join("hub-index"));
+    if state.starts_with(&root) {
+        tracing::warn!("the hub state directory lies inside the hub tree; the controller does not hold the hub");
+        return None;
+    }
+    Some((root, channel, state))
+}
+
+/// What the hub service shares with the API: the indexer's view and, when it holds the hub, the authority.
+pub struct HubService {
+    pub view: Arc<HubView>,
+    pub authority: Option<Arc<HubAuthority>>,
+}
+
+/// How often the authority syncs with the share when nothing asks sooner.
+pub const SYNC_EVERY: Duration = Duration::from_secs(30);
+/// How long a burst of verbs is gathered before the share is synced.
+pub const SYNC_GAP: Duration = Duration::from_secs(2);
+/// How many times a verb is computed again when the records moved under it.
+pub const VERB_TRIES: usize = 3;
+
+/// What the last sync pass did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    pub at_us: i64,
+    pub imported: usize,
+    pub mirrored: usize,
+    pub conflicts: usize,
+    pub unreadable: usize,
+    /// Why the pass stopped, naming no path.
+    pub error: Option<String>,
+}
+
+/// The controller holding the hub (stage H4).
+pub struct HubAuthority {
+    handle: crate::Handle,
+    root: PathBuf,
+    channel: String,
+    state_dir: PathBuf,
+    /// One verb or import at a time.
+    lock: tokio::sync::Mutex<()>,
+    wake: tokio::sync::Notify,
+    busy: Arc<std::sync::atomic::AtomicBool>,
+    last: std::sync::Mutex<SyncReport>,
+}
+
+/// The call as the records answer it: the caller's machine, root and host, and the share's own files as last read.
+pub fn call_context(req: &VerbRequest, channel: Option<&serde_json::Value>) -> CallContext {
+    CallContext {
+        machine: req.machine.clone(),
+        root: req.root.clone(),
+        host: req.host.clone(),
+        agents_md: channel
+            .and_then(|c| c.get("agents_md"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        machines: channel
+            .and_then(|c| c.get("machines"))
+            .filter(|m| !m.is_null())
+            .and_then(|m| kordlet_hub::fs::layout::parse(&m.to_string()).ok()),
+    }
+}
+
+impl HubAuthority {
+    /// An authority over the share at `root` (nothing runs until [`HubAuthority::run`]).
+    pub fn new(handle: crate::Handle, root: PathBuf, channel: String, state_dir: PathBuf) -> HubAuthority {
+        HubAuthority {
+            handle,
+            root,
+            channel,
+            state_dir,
+            lock: tokio::sync::Mutex::new(()),
+            wake: tokio::sync::Notify::new(),
+            busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            last: std::sync::Mutex::new(SyncReport::default()),
+        }
+    }
+
+    /// What the last sync pass did.
+    pub fn last_sync(&self) -> SyncReport {
+        self.last.lock().map(|r| r.clone()).unwrap_or_default()
+    }
+
+    /// Serves one call: computed from the records, its changes journaled before the answer. `by` is the caller as
+    /// authenticated (`worker:<name>` or `owner`).
+    pub async fn verb(&self, req: VerbRequest, by: &str) -> VerbAnswer {
+        let _one = self.lock.lock().await;
+        for _ in 0..VERB_TRIES {
+            let live = self.handle.live();
+            let view: &dyn View = &*live;
+            let (state, rev) = (hub_state(view), revision(view));
+            let call = call_context(&req, view.entity(KIND, CHANNEL).as_ref());
+            drop(live);
+            let served = serve(&state, call.clone(), &req.argv, &mut SystemSource);
+            if served.changes.is_empty() {
+                return served.answer;
+            }
+            let locked = served.changes.iter().find_map(|c| match c {
+                HubRecordChange::Lock(l) => Some(l.resource.clone()),
+                _ => None,
+            });
+            let apply = Apply {
+                base_rev: rev,
+                verb: served.verb.clone(),
+                machine: call.machine.clone(),
+                agent: served.agent.clone(),
+                changes: served.changes,
+                by: by.to_string(),
+            };
+            let sub = Submission::new(Command::Hub(Cmd::Apply(Box::new(apply))), Actor::new("system"));
+            match self.handle.submit(sub).await {
+                Ok(_) => {
+                    self.wake.notify_one();
+                    return served.answer;
+                }
+                Err(Rejection::Conflict(t)) if t == STALE_REVISION => continue,
+                Err(Rejection::Conflict(t)) if t.starts_with(LOCK_HELD) => {
+                    return kordlet_holds(&call, locked.as_deref().unwrap_or_default(), &served.verb);
+                }
+                Err(_) => break,
+            }
+        }
+        kordlet_hub::cli::nothing_done("The controller could not record the verb").into()
+    }
+
+    /// Runs `f` on a blocking thread under the pass bound; `None` when it did not answer in time, or when an
+    /// earlier operation on the share has still not returned (the share is never worked on twice at once).
+    async fn bounded<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        use std::sync::atomic::Ordering;
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        let busy = self.busy.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let out = f();
+            busy.store(false, Ordering::SeqCst);
+            out
+        });
+        tokio::time::timeout(PASS_BOUND, task).await.ok()?.ok()
+    }
+
+    /// One sync pass: the share's own files, then legacy writes imported, then the records mirrored.
+    pub async fn sync_once(&self) -> SyncReport {
+        let mut report = SyncReport {
+            at_us: now_us(),
+            ..SyncReport::default()
+        };
+        let _ = self.pass(&mut report).await;
+        report
+    }
+
+    async fn pass(&self, report: &mut SyncReport) -> Option<()> {
+        let fail = |report: &mut SyncReport, why: &str| {
+            report.error = Some(why.to_string());
+        };
+        let root = self.root.clone();
+        let files = self
+            .bounded(move || {
+                let agents_md = std::fs::read_to_string(root.join("AGENTS.md")).ok();
+                let machines = std::fs::read_to_string(root.join("machines.json"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+                (agents_md, machines)
+            })
+            .await;
+        let Some((agents_md, machines)) = files else {
+            fail(report, "the share did not answer");
+            return None;
+        };
+        let channel_files = Cmd::Channel { agents_md, machines };
+        let _ = self
+            .handle
+            .submit(Submission::new(Command::Hub(channel_files), Actor::new("system")))
+            .await;
+
+        // Reverse sync: legacy writes the records do not hold.
+        let (state, rev) = {
+            let live = self.handle.live();
+            (hub_state(&*live), revision(&*live))
+        };
+        let (root, channel, state_dir, known) = (
+            self.root.clone(),
+            self.channel.clone(),
+            self.state_dir.clone(),
+            state.clone(),
+        );
+        let scanned = self
+            .bounded(move || {
+                let (_, written) = kordlet_hub::mirror::written(&state_dir, &channel)?;
+                kordlet_hub::reverse_sync::scan(&root, &channel, &known, &written)
+            })
+            .await;
+        let imports = match scanned {
+            None => {
+                fail(report, "the share did not answer");
+                return None;
+            }
+            Some(Err(e)) => {
+                fail(report, &reason(&e));
+                return Some(());
+            }
+            Some(Ok(i)) => i,
+        };
+        report.conflicts = imports.conflicts.len();
+        report.unreadable = imports.unreadable.len();
+        let changes = imported_changes(&state, &imports);
+        if !changes.is_empty() {
+            let _one = self.lock.lock().await;
+            report.imported = changes.len();
+            let apply = Apply {
+                base_rev: rev,
+                verb: "import".into(),
+                machine: "share".into(),
+                agent: None,
+                changes,
+                by: "system".into(),
+            };
+            let sub = Submission::new(Command::Hub(Cmd::Apply(Box::new(apply))), Actor::new("system"));
+            if self.handle.submit(sub).await.is_err() {
+                // A verb landed in between, or the lease refused: the next pass scans again.
+                report.imported = 0;
+            }
+        }
+
+        // The mirror: the records as they are now, written behind.
+        let (state, rev) = {
+            let live = self.handle.live();
+            (hub_state(&*live), revision(&*live))
+        };
+        let (root, channel, state_dir) = (self.root.clone(), self.channel.clone(), self.state_dir.clone());
+        let mirrored = self
+            .bounded(move || kordlet_hub::mirror::mirror(&root, &channel, &state, rev, &state_dir))
+            .await;
+        match mirrored {
+            None => {
+                fail(report, "the share did not answer");
+                None
+            }
+            Some(Err(e)) => {
+                fail(report, &reason(&e));
+                Some(())
+            }
+            Some(Ok(m)) => {
+                report.mirrored = m.written + m.removed;
+                report.conflicts += m.conflicts.len();
+                Some(())
+            }
+        }
+    }
+
+    /// Syncs after each change (gathered for [`SYNC_GAP`]) and every [`SYNC_EVERY`].
+    pub async fn run(self: Arc<Self>) {
+        loop {
+            tokio::select! {
+                () = self.wake.notified() => {}
+                () = tokio::time::sleep(SYNC_EVERY) => {}
+            }
+            tokio::time::sleep(SYNC_GAP).await;
+            let report = self.sync_once().await;
+            if let Some(e) = &report.error {
+                tracing::warn!(error = %e, "the hub sync pass did not complete");
+            }
+            if let Ok(mut last) = self.last.lock() {
+                *last = report;
+            }
+        }
+    }
+}
+
+fn now_us() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -192,9 +493,48 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 /// Registration point: starts this module's service, or returns `None` when it has nothing to run.
 pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
     let env_file = std::env::var_os("KORDLET_HUB_CONFIG").map(PathBuf::from);
-    let (root, channel, state_dir) = configured(env_file.as_deref(), deps.handle.journal().dir())?;
+    let data_dir = deps.handle.journal().dir();
+    let index = configured(env_file.as_deref(), data_dir);
+    let authority = authority_configured(env_file.as_deref(), data_dir)
+        .map(|(root, channel, state)| Arc::new(HubAuthority::new(deps.handle.clone(), root, channel, state)));
+    if index.is_none() && authority.is_none() {
+        return None;
+    }
     let view = Arc::new(HubView::default());
-    let shared = view.clone();
+    let indexing = match index {
+        Some((root, channel, state_dir)) => Some(index_loop(deps, view.clone(), root, channel, state_dir)?),
+        None => None,
+    };
+    let syncing = authority.clone();
+    let task = tokio::spawn(async move {
+        let index = async {
+            if let Some(f) = indexing {
+                f.await;
+            }
+        };
+        let sync = async {
+            if let Some(a) = syncing {
+                a.run().await;
+            }
+        };
+        tokio::join!(index, sync);
+    });
+    let state: Arc<dyn Any + Send + Sync> = Arc::new(HubService { view, authority });
+    Some(crate::ServiceHandle {
+        name: SERVICE,
+        state: Some(state),
+        task,
+    })
+}
+
+/// The indexer: one scan thread for the life of the service and the loop that drives it.
+fn index_loop(
+    deps: &crate::ServiceDeps,
+    view: Arc<HubView>,
+    root: PathBuf,
+    channel: String,
+    state_dir: PathBuf,
+) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
     // One scan thread for the life of the service: a hung share holds one thread, never one per pass.
     let (start_tx, start_rx) = std::sync::mpsc::channel::<i64>();
     let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<Result<HubSnapshot, HubError>>();
@@ -215,7 +555,7 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
         .ok()?;
     let handle = deps.handle.clone();
     let clock = deps.clock.clone();
-    let task = tokio::spawn(async move {
+    Some(async move {
         let mut driver = Driver::default();
         let mono = || i64::try_from(clock.continuous_us()).unwrap_or(i64::MAX);
         loop {
@@ -236,12 +576,6 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
             }
             tokio::time::sleep(POLL).await;
         }
-    });
-    let state: Arc<dyn Any + Send + Sync> = shared;
-    Some(crate::ServiceHandle {
-        name: SERVICE,
-        state: Some(state),
-        task,
     })
 }
 
@@ -361,6 +695,18 @@ mod tests {
             configured(Some(&file), &data).is_none(),
             "the index never lives inside the hub tree"
         );
+        assert!(
+            authority_configured(Some(&file), &data).is_none(),
+            "indexing is not authority"
+        );
+        std::fs::write(
+            &file,
+            "root = \"/srv/hub\"\nchannel_id = \"example-v1\"\nauthority = true\n",
+        )
+        .unwrap();
+        let (root, _, state) = authority_configured(Some(&file), &data).unwrap();
+        assert_eq!((root, state), (PathBuf::from("/srv/hub"), data.join("hub-index")));
+        assert!(authority_configured(None, &data).is_none(), "only an explicit file");
         let os = HubError::Os {
             errno: 5,
             strerror: "Input/output error".into(),

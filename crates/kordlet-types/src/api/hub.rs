@@ -220,3 +220,109 @@ pub struct HubState {
     pub acks: Vec<HubAckRecord>,
     pub locks: Vec<HubResourceLock>,
 }
+
+/// One change to the records the controller holds once it is the authority (stage H4): a record put whole, or a
+/// lock released. A put replaces the record with the same id (for an ack, the same agent and message; for a lock,
+/// the same resource name).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "record", rename_all = "snake_case")]
+pub enum HubRecordChange {
+    Registration(HubRegistration),
+    Task(HubTaskRecord),
+    Message(HubMessageRecord),
+    Ack(HubAckRecord),
+    Lock(HubResourceLock),
+    Unlock { resource: String },
+}
+
+impl HubRecordChange {
+    /// The record's kind: `registration`, `task`, `message`, `ack` or `lock` (an unlock is a lock's).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            HubRecordChange::Registration(_) => "registration",
+            HubRecordChange::Task(_) => "task",
+            HubRecordChange::Message(_) => "message",
+            HubRecordChange::Ack(_) => "ack",
+            HubRecordChange::Lock(_) | HubRecordChange::Unlock { .. } => "lock",
+        }
+    }
+
+    /// The record's key within its kind: the id; `<agent>/<message>` for an ack; the hub-v1 folder name
+    /// (`sha256(name)`) for a lock.
+    pub fn key(&self) -> String {
+        match self {
+            HubRecordChange::Registration(r) => r.id.clone(),
+            HubRecordChange::Task(t) => t.id.clone(),
+            HubRecordChange::Message(m) => m.id.clone(),
+            HubRecordChange::Ack(a) => format!("{}/{}", a.agent, a.message),
+            HubRecordChange::Lock(l) => lock_key(&l.resource),
+            HubRecordChange::Unlock { resource } => lock_key(resource),
+        }
+    }
+}
+
+/// A lock's key: the folder hub-v1 takes for it, `sha256` of the resource name in hex.
+pub fn lock_key(resource: &str) -> String {
+    crate::hash::sha256_hex(resource.as_bytes())
+}
+
+fn put<T>(items: &mut Vec<T>, item: T, same: impl Fn(&T, &T) -> bool) {
+    match items.iter_mut().find(|x| same(x, &item)) {
+        Some(slot) => *slot = item,
+        None => items.push(item),
+    }
+}
+
+impl HubState {
+    /// Folds one change in.
+    pub fn apply(&mut self, change: &HubRecordChange) {
+        match change.clone() {
+            HubRecordChange::Registration(r) => put(&mut self.registrations, r, |a, b| a.id == b.id),
+            HubRecordChange::Task(t) => put(&mut self.tasks, t, |a, b| a.id == b.id),
+            HubRecordChange::Message(m) => put(&mut self.messages, m, |a, b| a.id == b.id),
+            HubRecordChange::Ack(a) => put(&mut self.acks, a, |x, y| x.agent == y.agent && x.message == y.message),
+            HubRecordChange::Lock(l) => put(&mut self.locks, l, |a, b| a.resource == b.resource),
+            HubRecordChange::Unlock { resource } => self.locks.retain(|l| l.resource != resource),
+        }
+    }
+
+    /// Puts every list in id order (hub-v1 lists its folders sorted).
+    pub fn sort(&mut self) {
+        self.registrations.sort_by(|a, b| a.id.cmp(&b.id));
+        self.tasks.sort_by(|a, b| a.id.cmp(&b.id));
+        self.messages.sort_by(|a, b| a.id.cmp(&b.id));
+        self.acks
+            .sort_by(|a, b| (&a.agent, &a.message).cmp(&(&b.agent, &b.message)));
+        self.locks.sort_by_key(|l| lock_key(&l.resource));
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+
+    #[test]
+    fn a_change_replaces_its_record_and_an_unlock_removes_the_lock() {
+        let lock = |agent: &str| HubResourceLock {
+            resource: "demo:main".into(),
+            agent: agent.into(),
+            machine: "m1".into(),
+            at: "2026-11-14T10:00:00+00:00".into(),
+            task: None,
+        };
+        let mut state = HubState::default();
+        state.apply(&HubRecordChange::Lock(lock("a")));
+        state.apply(&HubRecordChange::Lock(lock("b")));
+        assert_eq!(state.locks.len(), 1);
+        assert_eq!(state.locks[0].agent, "b");
+        let change = HubRecordChange::Unlock {
+            resource: "demo:main".into(),
+        };
+        assert_eq!((change.kind(), change.key()), ("lock", lock_key("demo:main")));
+        let text = serde_json::to_value(&change).unwrap();
+        assert_eq!(text["record"], "unlock");
+        assert_eq!(serde_json::from_value::<HubRecordChange>(text).unwrap(), change);
+        state.apply(&change);
+        assert!(state.locks.is_empty());
+    }
+}

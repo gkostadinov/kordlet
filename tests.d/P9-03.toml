@@ -2,4 +2,7 @@
 package = "P9-03"
 
 [added]
-kordlet-hub = 10
+kordlet-hub = 13
+kordlet-types = 1
+kordlet-domain = 1
+kordlet-controller = 1

@@ -17,7 +17,16 @@
 //! transcripts = ["/usr/bin/python3", "/path/to/transcript_client.py"]   # optional
 //! index = true    # the controller indexes the hub read-only (P9-02); off by default, and read by the
 //!                 # controller only from the file its environment names in KORDLET_HUB_CONFIG
+//! controller_url = "https://controller.example:8443"   # where `controller` mode sends verbs (P9-03)
+//! token_file = "/path/to/local/private/worker.token"  # this machine's token for it (owner-only file)
+//! authority = true   # the controller holds the hub (stage H4); off by default, read like `index`
 //! ```
+//!
+//! **Backends.** The shim says where a verb is served (`KORDLET_HUB_BACKEND`): `file` (or unset) runs it on the
+//! tree; `controller` sends it to the controller's hub endpoint and prints its answer. When that answer cannot be
+//! had (no endpoint or token configured, a token file others can read, the controller unreachable or refusing),
+//! the call prints why and exits 75, "nothing was done": the shim then runs a read or append verb on the original
+//! code and fails an exclusive one with exit 3.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -48,6 +57,13 @@ pub struct HubConfig {
     /// Whether the controller indexes the hub read-only for mission control (`index = true`). Off unless asked for;
     /// the controller reads it only from a file its environment names (`KORDLET_HUB_CONFIG`), never from `$HOME`.
     pub index: bool,
+    /// The controller's base URL for `controller` mode.
+    pub controller_url: Option<String>,
+    /// The file holding this machine's token for the controller (owner-only).
+    pub token_file: Option<PathBuf>,
+    /// Whether the controller holds the hub (stage H4): it serves the verbs, mirrors the share and imports legacy
+    /// writes. Off unless asked for; read only like `index`.
+    pub authority: bool,
 }
 
 impl HubConfig {
@@ -73,6 +89,15 @@ impl HubConfig {
                         .ok_or("`transcripts` must be a list of strings")?;
                 }
                 "index" => c.index = v.as_bool().ok_or("`index` must be true or false")?,
+                "authority" => c.authority = v.as_bool().ok_or("`authority` must be true or false")?,
+                "controller_url" => {
+                    let url = text()?;
+                    if !(url.starts_with("https://") || url.starts_with("http://")) {
+                        return Err("`controller_url` is an http or https URL".into());
+                    }
+                    c.controller_url = Some(url);
+                }
+                "token_file" => c.token_file = Some(PathBuf::from(text()?)),
                 "bound_s" => {
                     let s = v
                         .as_integer()
@@ -113,7 +138,8 @@ pub struct Output {
     pub stderr: String,
 }
 
-fn error_output(error: &HubError, command: &str, warnings: &[Json]) -> Output {
+/// What the reference prints for a verb that failed.
+pub(crate) fn error_output(error: &HubError, command: &str, warnings: &[Json]) -> Output {
     let mut stderr: String = warnings.iter().map(|w| format!("{}\n", w.compact_ascii())).collect();
     if let HubError::Type(msg) = error {
         stderr.push_str(&format!("TypeError: {msg}\n"));
@@ -144,6 +170,19 @@ fn error_output(error: &HubError, command: &str, warnings: &[Json]) -> Output {
     }
 }
 
+/// What the reference prints for a verb that answered.
+pub(crate) fn reply_output(reply: &crate::backend::Reply) -> Output {
+    Output {
+        code: 0,
+        stdout: format!("{}\n", reply.value.pretty()),
+        stderr: reply
+            .warnings
+            .iter()
+            .map(|w| format!("{}\n", w.compact_ascii()))
+            .collect(),
+    }
+}
+
 /// Runs one verb against the file backend, without the bound.
 pub fn run_unbounded(config: &HubConfig, root: &str, machine: &str, verb: &verbs::Verb) -> Output {
     let command = verb.name();
@@ -152,15 +191,7 @@ pub fn run_unbounded(config: &HubConfig, root: &str, machine: &str, verb: &verbs
         Err(e) => return error_output(&e, command, &[]),
     };
     match hub.run(verb) {
-        Ok(reply) => Output {
-            code: 0,
-            stdout: format!("{}\n", reply.value.pretty()),
-            stderr: reply
-                .warnings
-                .iter()
-                .map(|w| format!("{}\n", w.compact_ascii()))
-                .collect(),
-        },
+        Ok(reply) => reply_output(&reply),
         Err(e) => {
             let warnings = std::mem::take(&mut hub.warnings);
             error_output(&e, command, &warnings)
@@ -275,37 +306,148 @@ pub fn transcripts(config: &HubConfig, args: &[String]) -> i32 {
     }
 }
 
+/// Where a verb is served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    File,
+    Controller,
+    /// A value that is neither, or not text: never the file backend by accident.
+    Refused,
+}
+
 /// Where the verb is served, as the shim says (`KORDLET_HUB_BACKEND`): `file` (the default when unset) or
-/// `controller`. The controller backend is not served by this build, so `controller` answers exit 75 (the shim's
-/// "nothing was done": a read or append verb then runs the original code, an exclusive one exits 3). A value that is
-/// neither, or not text, fails the same way: never the file backend by accident.
-pub fn backend_output(backend: Option<&std::ffi::OsStr>) -> Option<Output> {
+/// `controller`.
+pub fn route(backend: Option<&std::ffi::OsStr>) -> Route {
     match backend.map(|b| b.to_str()) {
-        None => None,
-        Some(Some("" | "file")) => None,
-        Some(_) => Some(Output {
-            code: crate::shim::NOTHING_DONE,
-            stdout: String::new(),
-            stderr: format!(
-                "{}\n",
-                obj(vec![(
-                    "error",
-                    s("The controller's hub backend cannot be reached; nothing was done")
-                )])
-                .compact_ascii()
-            ),
-        }),
+        None | Some(Some("" | "file")) => Route::File,
+        Some(Some("controller")) => Route::Controller,
+        Some(_) => Route::Refused,
+    }
+}
+
+/// Exit 75 with the reason: nothing was done (the shim's fallback rule applies).
+pub fn nothing_done(reason: &str) -> Output {
+    Output {
+        code: crate::shim::NOTHING_DONE,
+        stdout: String::new(),
+        stderr: format!(
+            "{}\n",
+            obj(vec![("error", s(&format!("{reason}; nothing was done")))]).compact_ascii()
+        ),
+    }
+}
+
+/// What a route answers without running anything: `None` for the file backend, exit 75 otherwise.
+pub fn backend_output(backend: Option<&std::ffi::OsStr>) -> Option<Output> {
+    match route(backend) {
+        Route::File => None,
+        _ => Some(nothing_done("The controller's hub backend cannot be reached")),
+    }
+}
+
+/// Reads the token file: it must exist, be readable by its owner only (on Unix) and hold one token.
+pub fn read_token(path: &Path) -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path).map_err(|_| "the token file cannot be read".to_string())?;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err("the token file is readable by others".into());
+        }
+    }
+    let text = std::fs::read_to_string(path).map_err(|_| "the token file cannot be read".to_string())?;
+    let token = text.trim();
+    if token.is_empty() || token.contains(char::is_whitespace) {
+        return Err("the token file does not hold one token".into());
+    }
+    Ok(token.to_string())
+}
+
+/// Plain HTTP is allowed only to the host and port of an `http://` URL the configuration names.
+pub fn http_host(url: &str) -> Option<(String, Option<u16>)> {
+    let rest = url.strip_prefix("http://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => {
+            let (host, after) = v6.split_once(']')?;
+            (host, after.strip_prefix(':'))
+        }
+        None => match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        },
+    };
+    Some((host.to_string(), port.and_then(|p| p.parse().ok())))
+}
+
+/// Sends one call to the controller and returns its answer, or exit 75 when there is none.
+pub fn run_controller(
+    config: &HubConfig,
+    root: Option<&str>,
+    machine: Option<&str>,
+    argv: &[String],
+    grant: &kordlet_net::LiveGrant,
+) -> Output {
+    let root = root.map(str::to_string).or_else(|| config.root.clone());
+    let machine = machine.map(str::to_string).or_else(|| config.machine.clone());
+    let (Some(root), Some(machine)) = (root, machine) else {
+        // The usage error, as the file backend prints it; nothing is sent.
+        return run(config, None, None, argv);
+    };
+    let (Some(url), Some(token_file)) = (&config.controller_url, &config.token_file) else {
+        return nothing_done("No controller endpoint is configured for the hub");
+    };
+    let token = match read_token(token_file) {
+        Ok(t) => t,
+        Err(e) => return nothing_done(&format!("The hub token cannot be used: {e}")),
+    };
+    let bound = config.bound.unwrap_or(BOUND);
+    let remote = crate::controller_backend::Remote {
+        url: url.clone(),
+        token,
+        allow_http: http_host(url),
+        timeout: bound.saturating_sub(Duration::from_secs(2)).max(Duration::from_secs(1)),
+    };
+    let request = crate::controller_backend::VerbRequest {
+        machine,
+        root,
+        host: crate::fs::registry::hostname(),
+        argv: argv.to_vec(),
+    };
+    match crate::controller_backend::call_remote(grant, &remote, &request) {
+        Ok(answer) => Output {
+            code: answer.code,
+            stdout: answer.stdout,
+            stderr: answer.stderr,
+        },
+        Err(_) => nothing_done("The controller's hub backend cannot be reached"),
     }
 }
 
 /// The CLI entry: prints what the call prints and returns its exit code.
 pub fn main(config: &HubConfig, root: Option<&str>, machine: Option<&str>, argv: &[String]) -> i32 {
+    main_with(config, root, machine, argv, None)
+}
+
+/// The CLI entry with the grant `controller` mode sends under (issued by the `kordlet hub` entry point).
+pub fn main_with(
+    config: &HubConfig,
+    root: Option<&str>,
+    machine: Option<&str>,
+    argv: &[String],
+    grant: Option<&kordlet_net::LiveGrant>,
+) -> i32 {
     use std::io::Write;
     if argv.first().map(String::as_str) == Some("transcripts") {
         return transcripts(config, &argv[1..]);
     }
     let backend = std::env::var_os("KORDLET_HUB_BACKEND");
-    let out = backend_output(backend.as_deref()).unwrap_or_else(|| run(config, root, machine, argv));
+    let out = match (route(backend.as_deref()), grant) {
+        (Route::File, _) => run(config, root, machine, argv),
+        (Route::Controller, Some(grant)) => run_controller(config, root, machine, argv, grant),
+        _ => nothing_done("The controller's hub backend cannot be reached"),
+    };
+
     let _ = std::io::stderr().write_all(out.stderr.as_bytes());
     let _ = std::io::stdout().write_all(out.stdout.as_bytes());
     out.code
@@ -389,6 +531,54 @@ mod tests {
                 "nor is a value that is not text"
             );
         }
+    }
+
+    #[test]
+    fn controller_mode_answers_75_unless_it_has_an_answer_from_the_controller() {
+        let c = HubConfig::from_toml(
+            "controller_url = \"http://127.0.0.1:1\"\ntoken_file = \"/nonexistent/token\"\nauthority = true\n",
+        )
+        .unwrap();
+        assert!(c.authority);
+        assert!(!HubConfig::default().authority, "off unless asked for");
+        assert!(HubConfig::from_toml("controller_url = \"ftp://h\"\n").is_err());
+        assert_eq!(
+            http_host("http://127.0.0.1:8080/x"),
+            Some(("127.0.0.1".to_string(), Some(8080)))
+        );
+        assert_eq!(http_host("http://[::1]:9/"), Some(("::1".to_string(), Some(9))));
+        assert_eq!(
+            http_host("https://controller.example/"),
+            None,
+            "https needs no exception"
+        );
+        assert_eq!(route(Some(std::ffi::OsStr::new("controller"))), Route::Controller);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let token = tmp.path().join("token");
+        std::fs::write(&token, "worker-token-0123456789\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(read_token(&token).is_err(), "a token others can read is not used");
+            std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(read_token(&token).unwrap(), "worker-token-0123456789");
+
+        let grant = kordlet_testkit::sut::test_grant();
+        let argv = vec!["agents".to_string()];
+        let unconfigured = run_controller(&HubConfig::default(), Some("/hub"), Some("m1"), &argv, &grant);
+        assert_eq!(unconfigured.code, crate::shim::NOTHING_DONE);
+        let unreachable = HubConfig {
+            token_file: Some(token),
+            bound: Some(Duration::from_secs(3)),
+            ..c
+        };
+        let out = run_controller(&unreachable, Some("/hub"), Some("m1"), &argv, &grant);
+        assert_eq!(out.code, crate::shim::NOTHING_DONE, "{out:?}");
+        assert!(out.stderr.contains("nothing was done"));
+        assert!(out.stdout.is_empty());
     }
 
     #[test]

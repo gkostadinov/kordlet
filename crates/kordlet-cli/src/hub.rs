@@ -49,11 +49,16 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
         .get_many::<String>("verb")
         .map(|v| v.cloned().collect())
         .unwrap_or_default();
-    let code = kordlet_hub::cli::main(
+    // `controller` mode reaches the controller's hub endpoint; only then is a network grant issued.
+    let backend = std::env::var_os("KORDLET_HUB_BACKEND");
+    let grant = (kordlet_hub::cli::route(backend.as_deref()) == kordlet_hub::cli::Route::Controller)
+        .then(|| kordlet_net::LiveGrant::issue("hub verb to the controller"));
+    let code = kordlet_hub::cli::main_with(
         &config,
         matches.get_one::<String>("root").map(String::as_str),
         matches.get_one::<String>("machine").map(String::as_str),
         &argv,
+        grant.as_ref(),
     );
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }

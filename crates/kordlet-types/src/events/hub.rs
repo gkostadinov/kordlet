@@ -2,12 +2,17 @@
 //!
 //! Kinds, version 1, on `hub:share`: `hub.indexed` (a summary of a pass, journaled when it differs from the last
 //! one) and `hub.unavailable` / `hub.available` (the share stopped or started answering; retries are spaced out by
-//! the indexer). The snapshot itself is served from memory; the journal keeps only what changed. None is
-//! v1-visible.
+//! the indexer). The snapshot itself is served from memory; the journal keeps only what changed.
+//!
+//! Once the controller is the hub's authority (stage H4, `BUILD_PLAN` P9-03): `hub.record` puts one hub-v1 record
+//! (or releases a lock) on `hub:<kind>/<key>`, with the Kordlet lease a lock holds; `hub.applied` on
+//! `hub:authority` counts the authority's revision, one per verb or import; `hub.channel` on `hub:channel` keeps
+//! the share's `AGENTS.md` and `machines.json` so the verbs answer while the share is down. None is v1-visible.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::api::hub::HubRecordChange;
 use crate::event::{DecodeError, EventFamily};
 
 /// The version of every `hub` payload.
@@ -41,6 +46,14 @@ impl IndexSummary {
     }
 }
 
+/// The Kordlet resource lease a hub lock holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubLease {
+    pub resource: String,
+    pub lease_id: String,
+    pub fence: u64,
+}
+
 /// Events of the `hub` family.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HubEvent {
@@ -53,12 +66,28 @@ pub enum HubEvent {
     Available {
         at_us: i64,
     },
+    Record {
+        change: Box<HubRecordChange>,
+        lease: Option<HubLease>,
+    },
+    Applied {
+        rev: u64,
+        verb: String,
+        machine: String,
+    },
+    Channel {
+        agents_md: Option<String>,
+        machines: Option<Value>,
+    },
 }
 
 const KINDS: &[(&str, u32)] = &[
     ("hub.indexed", HUB_VER),
     ("hub.unavailable", HUB_VER),
     ("hub.available", HUB_VER),
+    ("hub.record", HUB_VER),
+    ("hub.applied", HUB_VER),
+    ("hub.channel", HUB_VER),
 ];
 
 impl EventFamily for HubEvent {
@@ -69,6 +98,9 @@ impl EventFamily for HubEvent {
             HubEvent::Indexed(_) => 0,
             HubEvent::Unavailable { .. } => 1,
             HubEvent::Available { .. } => 2,
+            HubEvent::Record { .. } => 3,
+            HubEvent::Applied { .. } => 4,
+            HubEvent::Channel { .. } => 5,
         };
         KINDS[i].0
     }
@@ -87,6 +119,9 @@ impl EventFamily for HubEvent {
                 next_at_us,
             } => json!({"reason": reason, "failures": failures, "next_at_us": next_at_us}),
             HubEvent::Available { at_us } => json!({"at_us": at_us}),
+            HubEvent::Record { change, lease } => json!({"change": change, "lease": lease}),
+            HubEvent::Applied { rev, verb, machine } => json!({"rev": rev, "verb": verb, "machine": machine}),
+            HubEvent::Channel { agents_md, machines } => json!({"agents_md": agents_md, "machines": machines}),
         }
     }
 
@@ -110,6 +145,33 @@ impl EventFamily for HubEvent {
                 next_at_us: n("next_at_us"),
             },
             "hub.available" => HubEvent::Available { at_us: n("at_us") },
+            "hub.record" => HubEvent::Record {
+                change: Box::new(
+                    HubRecordChange::deserialize(payload.get("change").unwrap_or(&Value::Null))
+                        .map_err(|e| bad(e.to_string()))?,
+                ),
+                lease: match payload.get("lease") {
+                    None | Some(Value::Null) => None,
+                    Some(l) => Some(HubLease::deserialize(l).map_err(|e| bad(e.to_string()))?),
+                },
+            },
+            "hub.applied" => HubEvent::Applied {
+                rev: u64::try_from(n("rev")).unwrap_or(0),
+                verb: payload
+                    .get("verb")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                machine: payload
+                    .get("machine")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            },
+            "hub.channel" => HubEvent::Channel {
+                agents_md: payload.get("agents_md").and_then(Value::as_str).map(str::to_string),
+                machines: payload.get("machines").filter(|v| !v.is_null()).cloned(),
+            },
             _ => return Err(DecodeError::UnknownKind(kind.to_string())),
         })
     }
@@ -145,6 +207,25 @@ mod tests {
                 next_at_us: 99,
             },
             HubEvent::Available { at_us: 100 },
+            HubEvent::Record {
+                change: Box::new(HubRecordChange::Unlock {
+                    resource: "demo:main".into(),
+                }),
+                lease: Some(HubLease {
+                    resource: "hub.x".into(),
+                    lease_id: "lease-1".into(),
+                    fence: 2,
+                }),
+            },
+            HubEvent::Applied {
+                rev: 3,
+                verb: "claim".into(),
+                machine: "m1".into(),
+            },
+            HubEvent::Channel {
+                agents_md: Some("# protocol".into()),
+                machines: Some(serde_json::json!({"m1": {"hostname": "h"}})),
+            },
         ] {
             assert_eq!(HubEvent::decode(e.kind(), e.ver(), &e.payload()).unwrap(), e);
             assert!(!e.v1_visible());
