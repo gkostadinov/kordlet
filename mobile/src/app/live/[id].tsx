@@ -6,6 +6,16 @@ import { useLive } from "../../stream/useLive";
 import { currentStep } from "../../../../web/core/model.js";
 import { deliveryWords, lineOf, steerBody, TranscriptModel, type Line, type SteerMode } from "../../screens/live/model";
 
+/** A message sent to the agent: what, how, its idempotency key (kept for a retry) and its delivery. */
+interface Sent {
+  key: string;
+  text: string;
+  mode: SteerMode;
+  state: string;
+}
+
+const newKey = () => `mobile-steer-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
 /** A card live: the running step's transcript as it happens, and steering (BUILD_PLAN P10-05). */
 export default function LiveCard() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -15,9 +25,19 @@ export default function LiveCard() {
   const [lines, setLines] = useState<Line[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [text, setText] = useState("");
-  const [sent, setSent] = useState<{ key: string; text: string; mode: SteerMode; state: string }[]>([]);
-  const model = useRef(new TranscriptModel({ maxEntries: 400 }));
+  const [sent, setSent] = useState<Sent[]>([]);
+  /** The transcript of the step shown, with the step it belongs to: a response for another step is dropped. */
+  const view = useRef<{ step: string | null; model: TranscriptModel }>({ step: null, model: new TranscriptModel({ maxEntries: 400 }) });
   const reading = useRef(false);
+  const again = useRef(false);
+  const sending = useRef(false);
+  const mounted = useRef(true);
+  useEffect(
+    () => () => {
+      mounted.current = false;
+    },
+    [],
+  );
 
   // The card's current step, read again when the stream reports a change.
   useEffect(() => {
@@ -26,12 +46,12 @@ export default function LiveCard() {
     live.api
       .cardRuns(id)
       .then((page: { items: { steps: { id: string; status: string }[] }[] }) => {
-        if (gone) return;
+        if (gone || !mounted.current) return;
         const step = currentStep(page.items[0]?.steps ?? []);
         setStepId(step?.id ?? null);
         setRunning(step?.status === "running");
       })
-      .catch((e: unknown) => !gone && setError(e instanceof Error ? e.message : String(e)));
+      .catch((e: unknown) => !gone && mounted.current && setError(e instanceof Error ? e.message : String(e)));
     return () => {
       gone = true;
     };
@@ -39,24 +59,34 @@ export default function LiveCard() {
 
   // A new step starts a new transcript.
   useEffect(() => {
-    model.current = new TranscriptModel({ maxEntries: 400 });
+    view.current = { step: stepId, model: new TranscriptModel({ maxEntries: 400 }) };
     setLines([]);
   }, [stepId]);
 
-  /** Reads the stored entries after the cursor. */
+  /** Reads the stored entries after the cursor; a read asked for while one runs runs right after it. */
   const read = useCallback(async () => {
-    if (!live || !stepId || reading.current) return;
+    if (!live || !stepId) return;
+    if (reading.current) {
+      again.current = true;
+      return;
+    }
     reading.current = true;
     try {
-      const page = await live.api.call(
-        "GET",
-        `/api/v1/jobs/${encodeURIComponent(stepId)}/transcript?after=${model.current.cursor}&limit=500`,
-      );
-      model.current.applyPage(Array.isArray(page?.entries) ? page.entries : []);
-      setLines(model.current.ordered().map(lineOf));
-      setError(null);
+      do {
+        again.current = false;
+        const mine = view.current;
+        if (mine.step !== stepId) break;
+        const page = await live.api.call(
+          "GET",
+          `/api/v1/jobs/${encodeURIComponent(stepId)}/transcript?after=${mine.model.cursor}&limit=500`,
+        );
+        if (!mounted.current || view.current !== mine) break;
+        mine.model.applyPage(Array.isArray(page?.entries) ? page.entries : []);
+        setLines(mine.model.ordered().map(lineOf));
+        setError(null);
+      } while (again.current);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (mounted.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
       reading.current = false;
     }
@@ -66,25 +96,30 @@ export default function LiveCard() {
     void read();
   }, [read, changes]);
 
-  // Token deltas grow the text in between; a delta for a stored entry, or lost deltas, read the transcript again.
+  // Token deltas grow the text in between; the step's own progress, a delta for a stored entry, or lost deltas
+  // read the transcript again.
   useEffect(() => {
     if (!live || !stepId) return undefined;
     const unwatch = live.store.watch(stepId);
     let reread: ReturnType<typeof setTimeout> | null = null;
+    const later = () => {
+      if (reread) return;
+      reread = setTimeout(() => {
+        reread = null;
+        void read();
+      }, 1000);
+    };
     const off = live.store.subscribe((what: string, which: string) => {
-      if (what === "delta.resync") void read();
+      if (what === "delta.resync" || (what === "step" && which === stepId)) later();
       if (what !== "delta" || which !== stepId) return;
+      const mine = view.current;
+      if (mine.step !== stepId) return;
       let stored = false;
       for (const d of live.store.takeDeltas(stepId)) {
-        if (model.current.applyDelta(d.item_id, d.text) === "stored") stored = true;
+        if (mine.model.applyDelta(d.item_id, d.text) === "stored") stored = true;
       }
-      setLines(model.current.ordered().map(lineOf));
-      if (stored && !reread) {
-        reread = setTimeout(() => {
-          reread = null;
-          void read();
-        }, 1000);
-      }
+      if (mounted.current) setLines(mine.model.ordered().map(lineOf));
+      if (stored) later();
     });
     return () => {
       off();
@@ -93,26 +128,41 @@ export default function LiveCard() {
     };
   }, [live, stepId, read]);
 
+  /** Sends one message; a retry reuses its key, so it never steers twice. */
+  const deliver = useCallback(
+    async (m: Sent) => {
+      if (!live || !id) return;
+      try {
+        const answer = await live.api.steer(id, { text: m.text, mode: m.mode }, m.key);
+        if (mounted.current) setSent((prior) => prior.map((x) => (x.key === m.key ? { ...x, state: answer.delivery } : x)));
+      } catch (e) {
+        if (!mounted.current) return;
+        setSent((prior) => prior.map((x) => (x.key === m.key ? { ...x, state: "failed" } : x)));
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [live, id],
+  );
+
   const steer = useCallback(
     async (mode: SteerMode) => {
-      if (!live || !id) return;
+      if (sending.current) return;
       const body = steerBody(text, mode);
       if ("error" in body) {
         setError(body.error);
         return;
       }
-      const key = `mobile-steer-${Date.now().toString(36)}`;
-      setSent((prior) => [{ key, text: body.text, mode, state: "sending" }, ...prior]);
+      sending.current = true;
+      const m: Sent = { key: newKey(), text: body.text, mode, state: "sending" };
+      setSent((prior) => [m, ...prior]);
       setText("");
       try {
-        const view = await live.api.steer(id, body, key);
-        setSent((prior) => prior.map((m) => (m.key === key ? { ...m, state: view.delivery } : m)));
-      } catch (e) {
-        setSent((prior) => prior.map((m) => (m.key === key ? { ...m, state: "failed" } : m)));
-        setError(e instanceof Error ? e.message : String(e));
+        await deliver(m);
+      } finally {
+        sending.current = false;
       }
     },
-    [live, id, text],
+    [text, deliver],
   );
 
   const tone = (t: Line["tone"]) =>
@@ -122,19 +172,6 @@ export default function LiveCard() {
     <Screen title="Live" subtitle={running ? "Working now" : "Not running"} back>
       {liveError && <Note tone="error">{liveError}</Note>}
       {error && <Note tone="error">{error}</Note>}
-      {!stepId ? (
-        <Text style={s.bodyMuted}>Nothing has run on this card yet.</Text>
-      ) : (
-        lines.map((l) => (
-          <View key={l.id} style={{ gap: 2 }}>
-            <Text style={[s.tiny, { color: tone(l.tone) }]}>
-              {l.label}
-              {l.running ? " · running" : ""}
-            </Text>
-            {!!l.text && <Text style={[s.body, { color: tone(l.tone) }]}>{l.text}</Text>}
-          </View>
-        ))
-      )}
       <TextInput
         accessibilityLabel="Guidance"
         value={text}
@@ -150,10 +187,38 @@ export default function LiveCard() {
         <Button title="Interrupt" variant="danger" disabled={!running || !text.trim()} onPress={() => void steer("interrupt")} />
       </View>
       {sent.map((m) => (
-        <Text key={m.key} style={s.tiny}>
-          {m.text.slice(0, 80)} · {m.state === "failed" ? "Failed to send" : deliveryWords(m.state, m.mode)}
-        </Text>
+        <View key={m.key} style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+          <Text style={[s.tiny, { flex: 1 }]}>
+            {m.text.slice(0, 80)} · {m.state === "failed" ? "Failed to send" : deliveryWords(m.state, m.mode)}
+          </Text>
+          {m.state === "failed" && (
+            <Button
+              title="Retry"
+              variant="quiet"
+              onPress={() => {
+                setSent((prior) => prior.map((x) => (x.key === m.key ? { ...x, state: "sending" } : x)));
+                void deliver(m);
+              }}
+            />
+          )}
+        </View>
       ))}
+      {!stepId ? (
+        <Text style={s.bodyMuted}>Nothing has run on this card yet.</Text>
+      ) : (
+        lines
+          .slice()
+          .reverse()
+          .map((l) => (
+            <View key={l.id} style={{ gap: 2 }}>
+              <Text style={[s.tiny, { color: tone(l.tone) }]}>
+                {l.label}
+                {l.running ? " · running" : ""}
+              </Text>
+              {!!l.text && <Text style={[s.body, { color: tone(l.tone) }]}>{l.text}</Text>}
+            </View>
+          ))
+      )}
     </Screen>
   );
 }
