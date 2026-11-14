@@ -97,7 +97,7 @@ mod tests {
     const EVERY_UNTIL: usize = 60;
 
     fn boundary(k: usize) -> bool {
-        k < EVERY_UNTIL || k % 7 == 0
+        k < EVERY_UNTIL || k.is_multiple_of(7)
     }
 
     #[test]
