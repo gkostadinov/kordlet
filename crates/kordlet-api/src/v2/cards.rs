@@ -365,6 +365,79 @@ async fn post_steer(
     Ok(json_ok(StatusCode::ACCEPTED, &view))
 }
 
+/// The OpenAPI 3.1 document of the typed `/api/v2` routes: the shapes of `kordlet_types::api` as components, the
+/// paths with their bodies and answers, the error envelope on every failure.
+pub fn openapi() -> Value {
+    fn rewrite(v: &mut Value) {
+        match v {
+            Value::Object(map) => {
+                if let Some(Value::String(r)) = map.get_mut("$ref")
+                    && let Some(name) = r.strip_prefix("#/$defs/")
+                {
+                    *r = format!("#/components/schemas/{name}");
+                }
+                map.values_mut().for_each(rewrite);
+            }
+            Value::Array(items) => items.iter_mut().for_each(rewrite),
+            _ => {}
+        }
+    }
+    let mut defs = kordlet_types::api::common::schemas()["$defs"].clone();
+    rewrite(&mut defs);
+    let schema = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+    let body = |name: &str| json!({"required": true, "content": {"application/json": {"schema": schema(name)}}});
+    let answer = |status: &str, name: &str, what: &str| json!({status: {"description": what, "content": {"application/json": {"schema": schema(name)}}}});
+    let failure = json!({"default": {"description": "The v2 error envelope",
+        "content": {"application/json": {"schema": schema("ErrorEnvelope")}}}});
+    let with_failure = |mut ok: Value| {
+        if let (Value::Object(o), Value::Object(f)) = (&mut ok, &failure) {
+            o.extend(f.clone());
+        }
+        ok
+    };
+    let id = json!([{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}]);
+    let mutation = json!([
+        {"name": "Idempotency-Key", "in": "header", "required": true,
+         "schema": {"type": "string", "pattern": "^[A-Za-z0-9._:-]{8,128}$"}},
+        {"name": "Origin", "in": "header", "required": true, "schema": {"type": "string"}}
+    ]);
+    let both = |a: &Value, b: &Value| {
+        let mut v = a.as_array().cloned().unwrap_or_default();
+        v.extend(b.as_array().cloned().unwrap_or_default());
+        Value::Array(v)
+    };
+    json!({
+        "openapi": "3.1.0",
+        "info": {"title": "Kordlet API", "version": "2"},
+        "paths": {
+            "/api/v2/cards": {
+                "get": {"operationId": "listCards", "parameters": [
+                    {"name": "project", "in": "query", "schema": {"type": "string"}},
+                    {"name": "lane", "in": "query", "schema": {"type": "string"}},
+                    {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": MAX_PAGE}},
+                    {"name": "cursor", "in": "query", "schema": {"type": "string"}}],
+                    "responses": with_failure(answer("200", "CardViewPage", "A page of cards"))},
+                "post": {"operationId": "createCard", "parameters": mutation, "requestBody": body("CardCreate"),
+                    "responses": with_failure(answer("201", "CardView", "The card (the first one made with this key)"))}
+            },
+            "/api/v2/cards/{id}": {"get": {"operationId": "getCard", "parameters": id,
+                "responses": with_failure(answer("200", "CardView", "The card"))}},
+            "/api/v2/cards/{id}/runs": {"get": {"operationId": "listCardRuns", "parameters": id,
+                "responses": with_failure(answer("200", "RunViewPage", "The card's runs, newest first"))}},
+            "/api/v2/cards/{id}/steers": {"post": {"operationId": "steerCard", "parameters": both(&id, &mutation),
+                "requestBody": body("SteerRequest"),
+                "responses": with_failure(answer("202", "SteerView", "Where the steer stands"))}},
+            "/api/v2/runs/{id}": {"get": {"operationId": "getRun", "parameters": id,
+                "responses": with_failure(answer("200", "RunView", "The run with its steps"))}},
+            "/api/v2/stream": {"get": {"operationId": "stream", "parameters": [
+                    {"name": "Last-Event-ID", "in": "header", "schema": {"type": "integer", "minimum": 0}}],
+                "responses": {"200": {"description": "Server-sent events: card.patched, run.patched, step.progress, approval.patched, delta, resync",
+                    "content": {"text/event-stream": {"schema": {"type": "string"}}}}}}}
+        },
+        "components": {"schemas": defs}
+    })
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()

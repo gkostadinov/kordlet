@@ -1,0 +1,748 @@
+{
+  "components": {
+    "schemas": {
+      "CardCreate": {
+        "additionalProperties": false,
+        "description": "`POST /api/v2/cards`.",
+        "properties": {
+          "description": {
+            "description": "What the card asks for, 1–20000 characters.",
+            "type": "string"
+          },
+          "lane": {
+            "description": "`plan` (the default: the card starts at once) or `backlog` (it waits).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
+            "type": "string"
+          },
+          "target_branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project",
+          "title",
+          "description"
+        ],
+        "type": "object"
+      },
+      "CardView": {
+        "description": "A card as the board and the card page show it.",
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "depends_on": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "lane": {
+            "description": "`backlog`, `plan`, `implement`, `test`, `review` or `done`.",
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "revision": {
+            "description": "The card's revision; every change raises it.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "run_id": {
+            "description": "The run that carries the card now, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_status": {
+            "description": "That run's status (`queued`, `running`, `blocked`, `completed`, ...).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "project",
+          "title",
+          "lane",
+          "revision",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "CardViewPage": {
+        "description": "One page of a list, newest first.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CardView"
+            },
+            "type": "array"
+          },
+          "next": {
+            "description": "Pass as `cursor` for the next page; absent on the last one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "ErrorBody": {
+        "additionalProperties": false,
+        "description": "What went wrong: a stable code for programs, a sentence for people, and structured detail when there is some.",
+        "properties": {
+          "code": {
+            "description": "A stable code (`bad_request`, `not_found`, `conflict`, `forbidden`, `idempotency_mismatch`, ...).",
+            "type": "string"
+          },
+          "detail": true,
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "ErrorEnvelope": {
+        "additionalProperties": false,
+        "description": "The one error shape of `/api/v2`.",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ErrorBody"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "MutationAck": {
+        "description": "The answer to a mutation: what it changed, and the journal position a client's stream will have seen it at.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "replayed": {
+            "default": false,
+            "description": "`true` when the same key was seen before and nothing new was done.",
+            "type": "boolean"
+          },
+          "seq": {
+            "description": "The journal sequence the change was written at; the stream's `Last-Event-ID` reaches it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "seq",
+          "replayed"
+        ],
+        "type": "object"
+      },
+      "RunView": {
+        "description": "A run of a card or a request.",
+        "properties": {
+          "card_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "cycle": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "status": {
+            "description": "`queued`, `planning`, `running`, `blocked`, `completed`, `failed`, `cancelled`, ...",
+            "type": "string"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/StepView"
+            },
+            "type": "array"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "project",
+          "status",
+          "cycle",
+          "created_at",
+          "updated_at",
+          "steps"
+        ],
+        "type": "object"
+      },
+      "RunViewPage": {
+        "description": "One page of a list, newest first.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RunView"
+            },
+            "type": "array"
+          },
+          "next": {
+            "description": "Pass as `cursor` for the next page; absent on the last one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "SteerDelivery": {
+        "description": "Where a steer stands.",
+        "oneOf": [
+          {
+            "const": "queued",
+            "description": "Accepted; waits for the step it goes to.",
+            "type": "string"
+          },
+          {
+            "const": "delivered",
+            "description": "The agent session has it.",
+            "type": "string"
+          },
+          {
+            "const": "applied",
+            "description": "The session applied it in a turn.",
+            "type": "string"
+          },
+          {
+            "const": "rejected",
+            "description": "It could not be delivered; `reason` says why.",
+            "type": "string"
+          }
+        ]
+      },
+      "SteerMode": {
+        "description": "How a steer reaches the work.",
+        "oneOf": [
+          {
+            "const": "queue",
+            "description": "After the current turn.",
+            "type": "string"
+          },
+          {
+            "const": "interrupt",
+            "description": "Now: the running turn stops and takes the guidance.",
+            "type": "string"
+          },
+          {
+            "const": "redirect",
+            "description": "Now, and the current plan is dropped for the guidance.",
+            "type": "string"
+          }
+        ]
+      },
+      "SteerRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/v2/cards/<id>/steers`.",
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/SteerMode",
+            "default": "queue"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "SteerView": {
+        "description": "A steer of a card.",
+        "properties": {
+          "card_id": {
+            "type": "string"
+          },
+          "delivery": {
+            "$ref": "#/components/schemas/SteerDelivery"
+          },
+          "id": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/SteerMode"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "step_id": {
+            "description": "The step it went (or goes) to.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "card_id",
+          "mode",
+          "delivery"
+        ],
+        "type": "object"
+      },
+      "StepView": {
+        "description": "One phase instance of a run.",
+        "properties": {
+          "attempt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "completed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cycle": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "harness": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "stage": {
+            "description": "`plan`, `implement`, `test`, `review`, `merge`, `deploy`, `answer`, ...",
+            "type": "string"
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`queued`, `running`, `succeeded`, `failed`, `blocked`, `cancelled`, `lost`",
+            "type": "string"
+          },
+          "summary": {
+            "description": "The step's own one-line outcome, when it finished.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "worker_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "stage",
+          "status",
+          "attempt",
+          "cycle"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "title": "Kordlet API",
+    "version": "2"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v2/cards": {
+      "get": {
+        "operationId": "listCards",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "lane",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardViewPage"
+                }
+              }
+            },
+            "description": "A page of cards"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The v2 error envelope"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createCard",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CardCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardView"
+                }
+              }
+            },
+            "description": "The card (the first one made with this key)"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The v2 error envelope"
+          }
+        }
+      }
+    },
+    "/api/v2/cards/{id}": {
+      "get": {
+        "operationId": "getCard",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardView"
+                }
+              }
+            },
+            "description": "The card"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The v2 error envelope"
+          }
+        }
+      }
+    },
+    "/api/v2/cards/{id}/runs": {
+      "get": {
+        "operationId": "listCardRuns",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunViewPage"
+                }
+              }
+            },
+            "description": "The card's runs, newest first"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The v2 error envelope"
+          }
+        }
+      }
+    },
+    "/api/v2/cards/{id}/steers": {
+      "post": {
+        "operationId": "steerCard",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SteerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SteerView"
+                }
+              }
+            },
+            "description": "Where the steer stands"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The v2 error envelope"
+          }
+        }
+      }
+    },
+    "/api/v2/runs/{id}": {
+      "get": {
+        "operationId": "getRun",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunView"
+                }
+              }
+            },
+            "description": "The run with its steps"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The v2 error envelope"
+          }
+        }
+      }
+    },
+    "/api/v2/stream": {
+      "get": {
+        "operationId": "stream",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Last-Event-ID",
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Server-sent events: card.patched, run.patched, step.progress, approval.patched, delta, resync"
+          }
+        }
+      }
+    }
+  }
+}

@@ -47,6 +47,7 @@ allow = [
   "git-scm.com",
   "github.com",
   "githubusercontent.com",
+  "json-schema.org",
   "linear.app",
   "microsoft.com",
   "modelcontextprotocol.io",

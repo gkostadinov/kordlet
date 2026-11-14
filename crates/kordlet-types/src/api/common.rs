@@ -56,6 +56,7 @@ impl ErrorEnvelope {
 
 /// One page of a list, newest first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "{T}Page")]
 pub struct Page<T> {
     pub items: Vec<T>,
     /// Pass as `cursor` for the next page; absent on the last one.
@@ -74,9 +75,69 @@ pub struct MutationAck {
     pub replayed: bool,
 }
 
+/// The JSON Schemas of every `/api/v2` shape, as one document of `$defs` (draft 2020-12, the serialized form).
+/// `kordlet schema-dump` writes it; `cargo xtask gen` turns it into the TypeScript of the client core.
+pub fn schemas() -> Value {
+    use crate::api::cards::{CardCreate, CardView, SteerDelivery, SteerMode, SteerRequest, SteerView};
+    use crate::api::runs::{RunView, StepView};
+    let mut generator = schemars::generate::SchemaSettings::draft2020_12()
+        .for_serialize()
+        .into_generator();
+    let _ = generator.subschema_for::<ErrorEnvelope>();
+    let _ = generator.subschema_for::<MutationAck>();
+    let _ = generator.subschema_for::<Page<CardView>>();
+    let _ = generator.subschema_for::<Page<RunView>>();
+    let _ = generator.subschema_for::<CardView>();
+    let _ = generator.subschema_for::<CardCreate>();
+    let _ = generator.subschema_for::<SteerMode>();
+    let _ = generator.subschema_for::<SteerRequest>();
+    let _ = generator.subschema_for::<SteerDelivery>();
+    let _ = generator.subschema_for::<SteerView>();
+    let _ = generator.subschema_for::<RunView>();
+    let _ = generator.subschema_for::<StepView>();
+    let defs = generator.take_definitions(true);
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "kordlet:api:v2",
+        "$defs": defs,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_schema_document_defines_every_v2_shape() {
+        let doc = schemas();
+        let defs = doc["$defs"].as_object().unwrap();
+        for name in [
+            "ErrorEnvelope",
+            "CardView",
+            "CardCreate",
+            "SteerRequest",
+            "SteerView",
+            "RunView",
+            "StepView",
+        ] {
+            assert!(
+                defs.contains_key(name),
+                "{name} in {:?}",
+                defs.keys().collect::<Vec<_>>()
+            );
+        }
+        let mode = &defs["SteerMode"];
+        let values: Vec<&str> = match mode.get("enum") {
+            Some(e) => e.as_array().unwrap().iter().filter_map(|v| v.as_str()).collect(),
+            None => mode["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v["const"].as_str())
+                .collect(),
+        };
+        assert_eq!(values, ["queue", "interrupt", "redirect"]);
+    }
 
     #[test]
     fn idempotency_keys_are_bounded_and_plain() {
