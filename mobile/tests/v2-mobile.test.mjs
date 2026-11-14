@@ -212,3 +212,21 @@ test("a draft is kept per controller and place, bounded, and dropped when emptie
   await saveDraft(broken, key, "x");
   assert.equal(await loadDraft(broken, key), "", "a store that refuses never breaks typing");
 });
+
+import { registerDevice } from "../src/push/register.ts";
+
+test("a phone with no connection is not told notifications are on", async () => {
+  const r = await registerDevice(null, "ExponentPushToken[abc]");
+  assert.equal(r.ok, false);
+  assert.match(r.message, /not connected/);
+});
+
+test("the token goes to the controller once, and a refusal is shown as one", async () => {
+  const calls = [];
+  const ok = await registerDevice({ call: async (...a) => void calls.push(a) }, "ExponentPushToken[abc]");
+  assert.deepEqual(calls, [["POST", "/api/v2/push/devices", { body: { token: "ExponentPushToken[abc]" } }]]);
+  assert.equal(ok.ok, true);
+  const refused = await registerDevice({ call: async () => { throw new Error("Not an Expo push token"); } }, "x");
+  assert.equal(refused.ok, false);
+  assert.match(refused.message, /did not take it: Not an Expo push token/);
+});

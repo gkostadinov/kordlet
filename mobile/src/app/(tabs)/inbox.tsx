@@ -6,6 +6,7 @@ import { useLive } from "../../stream/useLive";
 import { buttonLabel, inboxItems, type InboxItem } from "../../screens/inbox/model";
 import { approveAction, declineAllowed } from "../../screens/approvals/policy";
 import { enablePush } from "../../push/notifications";
+import { registerDevice } from "../../push/register";
 
 /** Everything waiting for the owner, each with one action (BUILD_PLAN P10-05). */
 export default function Inbox() {
@@ -124,13 +125,7 @@ export default function Inbox() {
               setPush(r.reason);
               return;
             }
-            try {
-              // The controller sends through Expo's push service to this token: a fixed sentence and an id only.
-              await live?.api.call("POST", "/api/v2/push/devices", { body: { token: r.token } });
-              setPush("Notifications are on for this phone. They say only that something needs you, never what.");
-            } catch (e) {
-              setPush(`This phone has a push token, but the controller did not take it: ${e instanceof Error ? e.message : String(e)}`);
-            }
+            setPush((await registerDevice(live?.api, r.token)).message);
           })()
         }
       />
