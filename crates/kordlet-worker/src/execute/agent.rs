@@ -55,12 +55,12 @@ use super::merge::{CommandsOutcome, StageHost};
 use super::modes::{self, NodeSandbox, SessionSandbox};
 use crate::evidence::{self, FetchError};
 use crate::hub_bridge::{HubLink, HubLocks, LockHub};
-use crate::lease::CancelSignal;
+use crate::lease::{CancelCause, CancelSignal};
 use crate::preflight::{self, PreflightResult};
 use crate::reservation::{self, JobIds, Release};
-use crate::run_loop::{Emitter, Job, JobCtx, JobResult, JobRunner};
+use crate::run_loop::{Emitter, Job, JobCtx, JobResult, JobRunner, RealWaiter, Waiter};
 use crate::steer_inbox::STEERABLE_STAGES;
-use crate::v1_client::V1Client;
+use crate::v1_client::{ControllerError, V1Client};
 
 /// The stages a v1 controller leases.
 pub const STAGES: [&str; 8] = [
@@ -201,13 +201,113 @@ impl ArtifactSource for ControllerArtifacts {
     fn upload(&self, job: &JobSpec, name: &str, data: &[u8]) -> Result<UploadedArtifact, FailureCode> {
         let body = json!({"job_id": job.id, "lease_token": job.lease_token, "name": name,
                           "data": evidence::base64_encode(data)});
-        let reply = self.0.artifact(&body).map_err(|_| transport_failure())?;
+        let reply = self.0.artifact(&body).map_err(|e| upload_failure(&e))?;
         let text = |key: &str| reply.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
         Ok(UploadedArtifact {
             id: text("id"),
             run_id: text("run_id"),
             sha256: text("sha256"),
         })
+    }
+}
+
+/// What a failed upload means. A request a later try may fix (no connection, a timeout, 408, 429, 5xx) is
+/// `transient.controller_unreachable`, the one failure [`PatientArtifacts`] tries again. A refusal is final and
+/// keeps v1's classes (`ControllerError` in `swarmhub/worker.py`): 401 and 403 deny permission, any other refusal
+/// or an answer that does not decode is an invalid artifact.
+fn upload_failure(e: &ControllerError) -> FailureCode {
+    let (class, code) = if e.transient {
+        return transport_failure();
+    } else if matches!(e.status, Some(401 | 403)) {
+        (FailureClass::Policy, "permission_denied")
+    } else {
+        (FailureClass::Integrity, "artifact_invalid")
+    };
+    FailureCode::new(class, code).expect("a known code")
+}
+
+/// How long an upload keeps trying once the lease reached its self-cancel point (10 s before its deadline): the
+/// lease itself ends 10 s into this grace. A controller that came back after that has fenced the lease and refuses
+/// the upload (403, 409), which ends the tries at once; one that is still away is given up on.
+pub const UPLOAD_LAPSE_GRACE: Duration = Duration::from_secs(30);
+/// The first pause between two tries of an upload; each pause doubles up to [`UPLOAD_BACKOFF_MAX`].
+pub const UPLOAD_BACKOFF_FIRST: Duration = Duration::from_millis(500);
+/// The longest pause between two tries of an upload.
+pub const UPLOAD_BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// The artifact store of one running job, patient across a controller gap (a restart, a handback, a flip).
+///
+/// v1 posts a result bundle once and fails the job on any controller error (`_upload_bundle` in
+/// `swarmhub/worker.py`), so a gap of a few seconds after the agent finished threw its work away and burned an
+/// attempt. Here an upload that fails with `transient.controller_unreachable` is tried again with backoff, with the
+/// same name and the same bytes, for as long as the lease is valid and [`UPLOAD_LAPSE_GRACE`] after it (heartbeats
+/// that come back move the deadline). A refusal is never tried again, nor is an upload whose job was cancelled,
+/// fenced or stopped. The completion that follows needs nothing more: it is a receipt (or a spooled frame over link
+/// v2) that is posted until the controller answers. A retry after a lost answer may record the same bytes a second
+/// time under a new id; the result names the id of the try that was answered.
+///
+/// Fetches pass through unchanged.
+pub struct PatientArtifacts<'a> {
+    pub inner: &'a (dyn ArtifactSource + Send + Sync),
+    pub cancel: &'a CancelSignal,
+    pub clock: &'a dyn Clock,
+    pub waiter: &'a dyn Waiter,
+}
+
+impl PatientArtifacts<'_> {
+    /// The job was cancelled for a reason other than its lease running out.
+    fn abandoned(&self) -> bool {
+        // `is_cancelled` records a deadline or a stopping worker as the cause.
+        self.cancel.is_cancelled();
+        !matches!(self.cancel.cause(), None | Some(CancelCause::Deadline))
+    }
+}
+
+/// Whether a failed upload may succeed when tried again.
+fn retryable(code: &FailureCode) -> bool {
+    code.class == FailureClass::Transient && code.code == "controller_unreachable"
+}
+
+impl ArtifactSource for PatientArtifacts<'_> {
+    fn fetch(&self, id: &str) -> Result<Artifact, FailureCode> {
+        self.inner.fetch(id)
+    }
+
+    fn upload(&self, job: &JobSpec, name: &str, data: &[u8]) -> Result<UploadedArtifact, FailureCode> {
+        let mut lapsed_at: Option<u64> = None;
+        let mut backoff = UPLOAD_BACKOFF_FIRST;
+        let mut tries = 0u32;
+        loop {
+            tries += 1;
+            let failure = match self.inner.upload(job, name, data) {
+                Ok(uploaded) => {
+                    if tries > 1 {
+                        tracing::info!(tries, "the upload reached the controller after a gap");
+                    }
+                    return Ok(uploaded);
+                }
+                Err(e) => e,
+            };
+            if !retryable(&failure) || self.abandoned() {
+                return Err(failure);
+            }
+            let now = self.clock.continuous_us();
+            if self.cancel.past_margin() {
+                let since = *lapsed_at.get_or_insert(now);
+                if now.saturating_sub(since) >= UPLOAD_LAPSE_GRACE.as_micros() as u64 {
+                    tracing::warn!(
+                        tries,
+                        "the controller stayed unreachable past the lease; the upload is given up"
+                    );
+                    return Err(failure);
+                }
+            } else {
+                lapsed_at = None;
+            }
+            tracing::warn!(tries, "the controller is unreachable; the upload is tried again");
+            self.waiter.wait(backoff, &|| self.abandoned());
+            backoff = (backoff * 2).min(UPLOAD_BACKOFF_MAX);
+        }
     }
 }
 
@@ -287,6 +387,8 @@ pub struct WorkerHost {
     pub drivers: Arc<dyn DriverFactory>,
     pub artifacts: Arc<dyn ArtifactSource + Send + Sync>,
     pub workspace: Workspace,
+    /// How an upload waits between tries across a controller gap ([`PatientArtifacts`]).
+    pub waiter: Arc<dyn Waiter>,
     pub exec: Arc<dyn CommandExec>,
     pub clock: Arc<dyn Clock>,
     pub health: Arc<dyn HealthGet>,
@@ -346,6 +448,7 @@ impl WorkerHost {
             grant: parts.grant,
             drivers: parts.drivers,
             artifacts: parts.artifacts,
+            waiter: Arc::new(RealWaiter),
             exec: parts.exec,
             clock: parts.clock,
             health: parts.health,
@@ -509,6 +612,16 @@ impl WorkerHost {
         }
     }
 
+    /// The artifact store of `ctx`'s job, patient across a controller gap.
+    fn patient<'a>(&'a self, ctx: &'a JobCtx) -> PatientArtifacts<'a> {
+        PatientArtifacts {
+            inner: self.artifacts.as_ref(),
+            cancel: &ctx.cancel,
+            clock: self.clock.as_ref(),
+            waiter: self.waiter.as_ref(),
+        }
+    }
+
     fn failure(&self, code: &FailureCode) -> JobResult {
         failure_result(code, &self.secret_refs())
     }
@@ -562,7 +675,7 @@ impl WorkerHost {
         if let Some(rt) = runtime.as_ref().filter(|r| !r.ready) {
             let mut result = value_result(rt.failure_result());
             let uploaded = checkout
-                .upload_bundle(self.artifacts.as_ref())
+                .upload_bundle(&self.patient(ctx))
                 .map_err(|e| self.failure(&e))?;
             data(&mut result).insert("git".into(), json!(uploaded));
             return Ok(result);
@@ -596,7 +709,7 @@ impl WorkerHost {
             ));
         }
         if stage == "implement" && result.extra.get("error") == Some(&json!("timeout")) {
-            match checkout.keep_unfinished(self.artifacts.as_ref()) {
+            match checkout.keep_unfinished(&self.patient(ctx)) {
                 Ok(Some(kept)) => {
                     data(&mut result).insert("git".into(), json!(kept));
                 }
@@ -642,7 +755,7 @@ impl WorkerHost {
         if result.ok && stage == "implement" {
             // Persist source before anything optional can fail.
             let uploaded = checkout
-                .upload_bundle(self.artifacts.as_ref())
+                .upload_bundle(&self.patient(ctx))
                 .map_err(|e| self.failure(&e))?;
             data(&mut result).insert("git".into(), json!(uploaded));
             if let Some(start) = ci_starting_tree {
@@ -686,7 +799,7 @@ impl WorkerHost {
         } else if stage == "test" {
             Some(json!(
                 checkout
-                    .upload_bundle(self.artifacts.as_ref())
+                    .upload_bundle(&self.patient(ctx))
                     .map_err(|e| self.failure(&e))?
             ))
         } else {
@@ -2711,5 +2824,220 @@ pub(crate) mod tests {
                 .and_then(|d| d.get("permission_decisions"))
                 .is_none()
         );
+    }
+
+    // ------------------------------------------------------------------------------- uploads across a controller gap
+
+    /// Never waits; the controller in these tests is away for a counted number of requests.
+    struct NoWait;
+
+    impl Waiter for NoWait {
+        fn wait(&self, _d: Duration, _wake: &dyn Fn() -> bool) {}
+    }
+
+    /// An artifact store that is away until `back_at` on the clock (forever when `None`), or that refuses.
+    struct Gap {
+        clock: Arc<ManualClock>,
+        back_at: Option<TsUs>,
+        refuse: Option<u16>,
+        tries: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl Gap {
+        fn new(clock: &Arc<ManualClock>, back_at: Option<TsUs>, refuse: Option<u16>) -> Self {
+            Gap {
+                clock: clock.clone(),
+                back_at,
+                refuse,
+                tries: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ArtifactSource for Gap {
+        fn fetch(&self, _id: &str) -> Result<Artifact, FailureCode> {
+            Err(FailureCode::new(FailureClass::Integrity, "artifact_missing").unwrap())
+        }
+        fn upload(&self, job: &JobSpec, _name: &str, data: &[u8]) -> Result<UploadedArtifact, FailureCode> {
+            self.tries.lock().unwrap().push(data.to_vec());
+            if let Some(status) = self.refuse {
+                return Err(upload_failure(&ControllerError::rejected(status, "")));
+            }
+            if !self.back_at.is_some_and(|t| self.clock.now() >= t) {
+                return Err(upload_failure(&ControllerError::transport()));
+            }
+            Ok(UploadedArtifact {
+                id: "art-7".into(),
+                run_id: job.run_id.clone(),
+                sha256: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data)),
+            })
+        }
+    }
+
+    fn upload_job() -> JobSpec {
+        serde_json::from_value(
+            json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "implement",
+            "lease_token": "lease-token-0123456789abcdef"}),
+        )
+        .unwrap()
+    }
+
+    /// Uploads one bundle through [`PatientArtifacts`] under a lease that ends 90 s from now; answers the result,
+    /// the bytes of every try and the seconds that passed.
+    fn patient_upload(
+        back_after_s: Option<i64>,
+        refuse: Option<u16>,
+    ) -> (Result<UploadedArtifact, FailureCode>, Vec<Vec<u8>>, i64) {
+        let clock = ManualClock::at_secs(1_000_000);
+        let start = clock.now();
+        let gap = Gap::new(&clock, back_after_s.map(|s| TsUs(start.0 + s * 1_000_000)), refuse);
+        let cancel = CancelSignal::new(clock.clone(), 1_000_090.0, Arc::new(AtomicBool::new(false)));
+        let waiter = ManualWaiter(clock.clone());
+        let patient = PatientArtifacts {
+            inner: &gap,
+            cancel: &cancel,
+            clock: clock.as_ref(),
+            waiter: &waiter,
+        };
+        let result = patient.upload(&upload_job(), "job-1.bundle", b"the bundle");
+        let elapsed = (clock.now().0 - start.0) / 1_000_000;
+        (result, gap.tries.into_inner().unwrap(), elapsed)
+    }
+
+    #[test]
+    fn an_upload_waits_out_a_controller_gap_and_sends_the_same_bytes_each_try() {
+        let (result, tries, elapsed) = patient_upload(Some(40), None);
+        let uploaded = result.expect("the upload reached the controller once it was back");
+        assert_eq!(uploaded.id, "art-7");
+        assert!(tries.len() > 2, "tried again during the gap: {}", tries.len());
+        assert!(tries.iter().all(|t| t == b"the bundle"), "never different bytes");
+        assert!(
+            (40..=45).contains(&elapsed),
+            "it stopped trying once the controller answered: {elapsed} s"
+        );
+    }
+
+    #[test]
+    fn a_refused_upload_is_never_tried_again() {
+        for status in [400, 401, 403, 404, 409, 413] {
+            let (result, tries, elapsed) = patient_upload(Some(0), Some(status));
+            let code = result.expect_err("a refusal is final");
+            assert!(!retryable(&code), "{status}: {}", code.full_code());
+            assert_eq!((tries.len(), elapsed), (1, 0), "{status}");
+        }
+        // v1's classes: 401 and 403 deny permission, another refusal is an invalid artifact; a gap is transient.
+        assert_eq!(
+            upload_failure(&ControllerError::rejected(403, "")).full_code(),
+            "policy.permission_denied"
+        );
+        assert_eq!(
+            upload_failure(&ControllerError::rejected(409, "")).full_code(),
+            "integrity.artifact_invalid"
+        );
+        assert_eq!(
+            upload_failure(&ControllerError::invalid()).full_code(),
+            "integrity.artifact_invalid"
+        );
+        for transient in [
+            ControllerError::transport(),
+            ControllerError::rejected(503, ""),
+            ControllerError::rejected(429, ""),
+        ] {
+            assert!(retryable(&upload_failure(&transient)));
+        }
+    }
+
+    #[test]
+    fn a_gap_longer_than_the_lease_and_its_grace_gives_the_upload_up() {
+        let (result, tries, elapsed) = patient_upload(None, None);
+        let code = result.expect_err("the controller never came back");
+        assert_eq!(code.full_code(), "transient.controller_unreachable");
+        // The lease self-cancels 10 s before its deadline at 90 s; the grace runs 30 s from there.
+        let limit = 90 - 10 + UPLOAD_LAPSE_GRACE.as_secs() as i64;
+        assert!(
+            (limit..=limit + UPLOAD_BACKOFF_MAX.as_secs() as i64).contains(&elapsed),
+            "given up {elapsed} s in"
+        );
+        assert!(tries.len() < 40, "the pauses grew: {} tries", tries.len());
+        // A controller back within the grace still takes the upload (it fences the lease itself if it is gone).
+        let (late, _, _) = patient_upload(Some(100), None);
+        assert!(late.is_ok());
+    }
+
+    #[test]
+    fn a_cancelled_job_stops_trying_its_upload() {
+        let clock = ManualClock::at_secs(1_000_000);
+        let gap = Gap::new(&clock, None, None);
+        let cancel = CancelSignal::new(clock.clone(), 1_000_090.0, Arc::new(AtomicBool::new(false)));
+        cancel.cancel(CancelCause::Fenced(409));
+        let waiter = ManualWaiter(clock.clone());
+        let patient = PatientArtifacts {
+            inner: &gap,
+            cancel: &cancel,
+            clock: clock.as_ref(),
+            waiter: &waiter,
+        };
+        assert!(patient.upload(&upload_job(), "job-1.bundle", b"x").is_err());
+        assert_eq!(gap.tries.lock().unwrap().len(), 1);
+    }
+
+    fn gap_rig(ctl: &Arc<FakeController>) -> Rig {
+        let client = ctl.clone();
+        rig(
+            Script {
+                write: vec![("feature.txt".into(), "done\n".into())],
+                text: "Implemented.".into(),
+                session_id: Some(session_id()),
+                ..Script::default()
+            },
+            move |host| {
+                host.artifacts = Arc::new(ControllerArtifacts(V1Client::new(client, "worker-1")));
+                host.waiter = Arc::new(NoWait);
+            },
+        )
+    }
+
+    // The fault of the handback drill: the agent finished, the controller was away while its bundle was uploaded,
+    // and the job failed as `transient.controller_unreachable`. Now the bundle reaches the controller once it is
+    // back, and the job completes once, successfully, on its first attempt.
+    #[test]
+    fn a_finished_implementation_keeps_its_result_across_a_controller_gap() {
+        let ctl = FakeController::new();
+        ctl.answer("/artifacts", Err(ControllerError::transport()));
+        ctl.answer("/artifacts", Err(ControllerError::rejected(503, "")));
+        ctl.answer("/artifacts", Err(ControllerError::transport()));
+        ctl.script(|path, body| {
+            if !path.ends_with("/artifacts") {
+                return None;
+            }
+            let raw = evidence::base64_decode(body?.get("data")?.as_str()?)?;
+            Some(Ok(json!({"id": "art-9", "run_id": "run-1",
+                "sha256": hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&raw))})))
+        });
+        let rig = gap_rig(&ctl);
+        let result = rig.run(rig.job("implement", json!({})));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["data"]["git"]["bundle"]["id"], "art-9");
+        let uploads = ctl.bodies("/artifacts");
+        assert_eq!(uploads.len(), 4, "three tries in the gap, one answered");
+        assert!(
+            uploads.iter().all(|u| u == &uploads[0]),
+            "the same name, lease and bytes each try"
+        );
+        assert_eq!(rig.fake.bodies("/complete").len(), 1, "completed once");
+    }
+
+    #[test]
+    fn a_refused_bundle_upload_fails_the_job_without_a_retry() {
+        let ctl = FakeController::new();
+        ctl.answer(
+            "/artifacts",
+            Err(ControllerError::rejected(409, "Lease is no longer active")),
+        );
+        let rig = gap_rig(&ctl);
+        let result = rig.run(rig.job("implement", json!({})));
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["error"], "artifact_invalid", "{result}");
+        assert_eq!(ctl.bodies("/artifacts").len(), 1);
     }
 }
