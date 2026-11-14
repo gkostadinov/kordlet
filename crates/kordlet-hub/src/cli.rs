@@ -275,15 +275,25 @@ pub fn transcripts(config: &HubConfig, args: &[String]) -> i32 {
     }
 }
 
-/// Where the verb is served, as the shim says (`KORDLET_HUB_BACKEND`): `file` (the default) or `controller`.
-/// The controller backend is not served by this build, so `controller` fails closed: exit 3, nothing written.
-pub fn backend_output(backend: Option<&str>) -> Option<Output> {
-    match backend {
-        None | Some("" | "file") => None,
+/// Where the verb is served, as the shim says (`KORDLET_HUB_BACKEND`): `file` (the default when unset) or
+/// `controller`. The controller backend is not served by this build, so `controller` answers exit 75 (the shim's
+/// "nothing was done": a read or append verb then runs the original code, an exclusive one exits 3). A value that is
+/// neither, or not text, fails the same way: never the file backend by accident.
+pub fn backend_output(backend: Option<&std::ffi::OsStr>) -> Option<Output> {
+    match backend.map(|b| b.to_str()) {
+        None => None,
+        Some(Some("" | "file")) => None,
         Some(_) => Some(Output {
-            code: 3,
+            code: crate::shim::NOTHING_DONE,
             stdout: String::new(),
-            stderr: format!("{}\n", obj(vec![("error", s(UNAVAILABLE))]).compact_ascii()),
+            stderr: format!(
+                "{}\n",
+                obj(vec![(
+                    "error",
+                    s("The controller's hub backend cannot be reached; nothing was done")
+                )])
+                .compact_ascii()
+            ),
         }),
     }
 }
@@ -294,7 +304,7 @@ pub fn main(config: &HubConfig, root: Option<&str>, machine: Option<&str>, argv:
     if argv.first().map(String::as_str) == Some("transcripts") {
         return transcripts(config, &argv[1..]);
     }
-    let backend = std::env::var("KORDLET_HUB_BACKEND").ok();
+    let backend = std::env::var_os("KORDLET_HUB_BACKEND");
     let out = backend_output(backend.as_deref()).unwrap_or_else(|| run(config, root, machine, argv));
     let _ = std::io::stderr().write_all(out.stderr.as_bytes());
     let _ = std::io::stdout().write_all(out.stdout.as_bytes());
@@ -360,16 +370,25 @@ mod tests {
     }
 
     #[test]
-    fn the_controller_backend_fails_closed_until_it_is_served() {
+    fn the_controller_backend_does_nothing_until_it_is_served() {
+        use std::ffi::OsStr;
         assert_eq!(backend_output(None), None);
-        assert_eq!(backend_output(Some("file")), None);
-        let out = backend_output(Some("controller")).unwrap();
-        assert_eq!(out.code, 3);
-        assert!(out.stderr.contains("Agent channel unavailable"));
+        assert_eq!(backend_output(Some(OsStr::new("file"))), None);
+        let out = backend_output(Some(OsStr::new("controller"))).unwrap();
+        assert_eq!(out.code, crate::shim::NOTHING_DONE);
+        assert!(out.stderr.contains("nothing was done"));
         assert!(
-            backend_output(Some("anything else")).is_some(),
+            backend_output(Some(OsStr::new("anything else"))).is_some(),
             "an unknown backend is not the file backend"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(
+                backend_output(Some(OsStr::from_bytes(b"\xff"))).is_some(),
+                "nor is a value that is not text"
+            );
+        }
     }
 
     #[test]

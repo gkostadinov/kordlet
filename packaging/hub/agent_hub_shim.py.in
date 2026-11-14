@@ -2,10 +2,13 @@
 """Hub-v1 entry point, staged by machine (Kordlet P9-03). Python standard library only.
 
 Installed as bin/agent_hub.py on the share, with the original implementation beside it as agent_hub_legacy.py.
-For a --machine on the enable list it runs `kordlet hub` when that is present and healthy; otherwise it runs the
-legacy script with the same arguments. In controller mode an exclusive verb never falls back: a legacy claim or
-lock would create directories behind the controller's back, so it fails with exit 3 instead. Restoring the
-original file rolls every machine back.
+For a --machine on the enable list, each verb class (read, append, exclusive) has a mode: "legacy" runs the
+original code, "file" or "controller" runs `kordlet hub` when it is present and healthy. When `kordlet hub` exits
+75 it did nothing (the controller cannot be reached): a read or append verb then runs the original code, whose
+hub-v1 files the controller imports later; an exclusive verb exits 3, because a legacy claim or lock would be made
+behind the controller's back. In controller mode, anything the shim cannot classify for certain (an unknown verb,
+a machine id it does not know, options it cannot read) is treated as exclusive. Restoring the original file rolls
+every machine back.
 
 Rendered by `kordlet_hub::shim::render`; do not edit the values below by hand.
 """
@@ -15,20 +18,23 @@ import subprocess
 import sys
 
 ENABLED = json.loads(r'''@ENABLED@''')
+MACHINES = json.loads(r'''@MACHINES@''')
 MODES = json.loads(r'''@MODES@''')
 KORDLET = json.loads(r'''@KORDLET@''')
 CLASSES = {
-    "read": ["protocol", "agents", "tasks", "task-show", "inbox"],
+    "read": ["protocol", "agents", "tasks", "task-show", "inbox", "-h", "--help"],
     "append": ["register", "heartbeat", "send", "ack", "task-create"],
     "exclusive": ["claim", "task-update", "complete", "release", "resource-acquire", "resource-release"],
 }
+NOTHING_DONE = 75
 UNAVAILABLE = "Agent channel unavailable after 20 seconds. Continue independent work; do not create a local queue."
 LEGACY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent_hub_legacy.py")
 
 
 def legacy(argv):
-    # In this interpreter and under this file's name, so the legacy code sees exactly what it saw before: the same
-    # sys.argv (argparse prints this file's name), the same stdout, stderr and exit status.
+    # In this interpreter and under this file's name, so the legacy code sees what it saw before: the same
+    # sys.argv (argparse prints this file's name), the same stdout, stderr and exit status. An uncaught exception's
+    # traceback shows these extra frames; the reference catches its own errors.
     sys.argv = [sys.argv[0]] + argv
     with open(LEGACY, encoding="utf-8") as f:
         code = compile(f.read(), LEGACY, "exec")
@@ -36,49 +42,71 @@ def legacy(argv):
     return 0
 
 
-def option(argv, name):
-    for i, arg in enumerate(argv):
-        if arg == name and i + 1 < len(argv):
-            return argv[i + 1]
-        if arg.startswith(name + "="):
-            return arg[len(name) + 1:]
-    return None
+def parse(argv):
+    """The --root and --machine values and the verb, read as argparse reads them; None for anything unclear."""
+    machine, verb, clear = None, None, True
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if not arg.startswith("-") or arg in ("-", "-h", "--help"):
+            verb = arg
+            break
+        name, eq, value = arg.partition("=")
+        # argparse takes a unique prefix of --root or --machine (and -h).
+        target = None
+        if len(name) > 2 and "--root".startswith(name):
+            target = "root"
+        elif len(name) > 2 and "--machine".startswith(name):
+            target = "machine"
+        if target is None:
+            clear = False
+            break
+        if not eq:
+            if i + 1 >= len(argv):
+                clear = False
+                break
+            value = argv[i + 1]
+            i += 1
+        if target == "machine":
+            machine = value  # the last one wins, as in argparse
+        i += 1
+    return machine, verb, clear
 
 
-def verb(argv):
-    skip = False
-    for arg in argv:
-        if skip:
-            skip = False
-            continue
-        if arg in ("--root", "--machine"):
-            skip = True
-            continue
-        if arg.startswith("-"):
-            continue
-        return arg
-    return None
-
-
-def healthy():
+def kordlet_hub(argv, mode):
+    """Runs `kordlet hub`; its exit code, or NOTHING_DONE when it is absent or unhealthy."""
     try:
-        done = subprocess.run([KORDLET, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, timeout=5)
-        return done.returncode == 0
+        healthy = subprocess.run([KORDLET, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, timeout=2).returncode == 0
     except (OSError, subprocess.SubprocessError):
-        return False
+        healthy = False
+    if not healthy:
+        return NOTHING_DONE
+    env = dict(os.environ, KORDLET_HUB_BACKEND=mode)
+    try:
+        return subprocess.run([KORDLET, "hub"] + argv, env=env).returncode
+    except OSError:
+        return NOTHING_DONE
 
 
 def main(argv):
-    if option(argv, "--machine") not in ENABLED:
+    machine, verb, clear = parse(argv)
+    controller = "controller" in MODES.values()
+    if machine not in ENABLED:
+        if controller and (not clear or machine not in MACHINES) and verb not in CLASSES["read"]:
+            print(json.dumps({"error": UNAVAILABLE}), file=sys.stderr)
+            return 3
         return legacy(argv)
-    name = verb(argv)
-    kind = next((k for k, verbs in CLASSES.items() if name in verbs), "read")
-    mode = MODES.get(kind, "file")
-    if healthy():
-        env = dict(os.environ, KORDLET_HUB_BACKEND=mode)
-        os.execve(KORDLET, [KORDLET, "hub"] + argv, env)
-    if mode == "controller" and kind == "exclusive":
+    kind = next((k for k, verbs in CLASSES.items() if verb in verbs), None)
+    if kind is None or not clear:
+        kind = "exclusive" if controller else "read"
+    mode = MODES.get(kind, "legacy")
+    if mode == "legacy":
+        return legacy(argv)
+    code = kordlet_hub(argv, mode)
+    if code != NOTHING_DONE:
+        return code
+    if kind == "exclusive" and controller:
         print(json.dumps({"error": UNAVAILABLE}), file=sys.stderr)
         return 3
     return legacy(argv)
