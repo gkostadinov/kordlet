@@ -62,15 +62,18 @@ export class TranscriptModel {
     this.entries.set(entry.id, entry);
     this.signatures.set(entry.id, sig);
     if (typeof entry.seq === "number" && !entry.provisional) this.cursor = Math.max(this.cursor, entry.seq);
-    if (this.entries.size > this.maxEntries) {
-      const oldest = this.ordered()[0];
-      if (oldest) {
-        this.entries.delete(oldest.id);
-        this.signatures.delete(oldest.id);
-        this.truncated = true;
-      }
-    }
     return true;
+  }
+
+  /** Drops the oldest entries beyond `maxEntries`, in one sort. */
+  trim() {
+    const extra = this.entries.size - this.maxEntries;
+    if (extra <= 0) return;
+    for (const e of this.ordered().slice(0, extra)) {
+      this.entries.delete(e.id);
+      this.signatures.delete(e.id);
+    }
+    this.truncated = true;
   }
 
   /**
@@ -81,20 +84,26 @@ export class TranscriptModel {
     /** @type {string[]} */
     const changed = [];
     for (const e of entries) if (this.upsert(e)) changed.push(e.id);
+    this.trim();
     return changed;
   }
 
   /**
-   * Grows the entry `itemId` by `text` (a token delta). An entry not stored yet becomes a provisional message.
+   * Grows the provisional entry `itemId` by `text` (a token delta); an entry not stored yet becomes a provisional
+   * message. A delta for a stored entry changes nothing: the stored text may already hold it, so the caller reads
+   * the stored entries again instead. Answers `"grown"`, `"stored"` (read again) or `"none"`.
    * @param {string} itemId @param {string} text
+   * @returns {"grown" | "stored" | "none"}
    */
   applyDelta(itemId, text) {
     const prior = this.entries.get(itemId);
-    if (prior && !prior.provisional && prior.status !== "running" && prior.kind !== "message") return false;
+    if (prior && !prior.provisional) return "stored";
     const next = prior
       ? { ...prior, text: (prior.text ?? "") + text }
       : { id: itemId, kind: "message", text, ts: Date.now() / 1000, provisional: true };
-    return this.upsert(next);
+    const grown = this.upsert(next);
+    this.trim();
+    return grown ? "grown" : "none";
   }
 
   /** Every entry in order. @returns {Entry[]} */

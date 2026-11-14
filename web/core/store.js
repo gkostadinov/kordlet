@@ -23,8 +23,29 @@ export class Store {
     this.listeners = new Set();
     /** Whether the stream asked for a reload of everything. */
     this.stale = false;
-    /** @type {Map<string, {item_id: string, text: string}[]>} token deltas per step, until a view takes them */
+    /** @type {Map<string, {item_id: string, text: string}[]>} token deltas per watched step, until its view takes them */
     this.deltas = new Map();
+    /** @type {Map<string, number>} how many views watch each step's deltas */
+    this.watched = new Map();
+  }
+
+  /**
+   * Keeps the token deltas of a step for a view until it stops watching; deltas of steps nobody watches are dropped.
+   * @param {string} stepId @returns {() => void} stops watching
+   */
+  watch(stepId) {
+    this.watched.set(stepId, (this.watched.get(stepId) ?? 0) + 1);
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      const n = (this.watched.get(stepId) ?? 1) - 1;
+      if (n > 0) this.watched.set(stepId, n);
+      else {
+        this.watched.delete(stepId);
+        this.deltas.delete(stepId);
+      }
+    };
   }
 
   /**
@@ -83,8 +104,9 @@ export class Store {
       this.emit("step", step.id);
       return;
     }
-    const steps = run.steps.filter((s) => s.id !== step.id);
-    steps.push(step);
+    // In place, so a step that finishes late keeps its position and the run's order holds.
+    const at = run.steps.findIndex((s) => s.id === step.id);
+    const steps = at >= 0 ? run.steps.map((s, i) => (i === at ? step : s)) : [...run.steps, step];
     this.runs.set(runId, { ...run, steps });
     this.emit("step", step.id);
   }
@@ -114,7 +136,7 @@ export class Store {
       case "delta": {
         // Ephemeral: never replayed, carries no sequence. Kept for the step's view, which takes them.
         const stepId = String(data?.step_id ?? "");
-        if (!stepId) break;
+        if (!stepId || !this.watched.has(stepId)) break;
         const list = this.deltas.get(stepId) ?? [];
         if (list.length < 2000) list.push({ item_id: String(data.item_id ?? ""), text: String(data.text ?? "") });
         this.deltas.set(stepId, list);

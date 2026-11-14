@@ -18,14 +18,16 @@ test("entries are patched in place and kept in time order", () => {
 
 test("deltas grow a provisional message that the stored entry replaces", () => {
   const m = new TranscriptModel();
-  assert.ok(m.applyDelta("m1", "Hel"));
-  assert.ok(m.applyDelta("m1", "lo"));
+  assert.equal(m.applyDelta("m1", "Hel"), "grown");
+  assert.equal(m.applyDelta("m1", "lo"), "grown");
   assert.equal(m.entries.get("m1")?.text, "Hello");
   assert.equal(m.cursor, 0, "a provisional entry moves no cursor");
   m.applyPage([{ id: "m1", kind: "message", ts: 5, seq: 7, text: "Hello there" }]);
   assert.equal(m.entries.get("m1")?.provisional, undefined);
   assert.equal(m.cursor, 7);
   assert.equal(m.lastMessageText(), "Hello there");
+  assert.equal(m.applyDelta("m1", " there"), "stored", "a stored entry is read again, never grown twice");
+  assert.equal(m.entries.get("m1")?.text, "Hello there");
 });
 
 test("the oldest entries go first when the transcript is long", () => {

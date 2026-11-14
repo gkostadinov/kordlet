@@ -72,13 +72,19 @@ export function register(app) {
     if (id) open(id);
   });
   globalThis.addEventListener("hashchange", route);
+  function closePage() {
+    if (!cardInHash()) return;
+    history.pushState(null, "", globalThis.location.pathname + globalThis.location.search);
+    route();
+  }
   globalThis.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !page.hidden && !root.querySelector(".palette:not([hidden])")) {
-      history.pushState(null, "", globalThis.location.pathname + globalThis.location.search);
-      route();
-    }
+    if (e.key !== "Escape" || page.hidden || root.querySelector(".palette:not([hidden])")) return;
+    // Escape never throws away guidance being typed.
+    const t = /** @type {HTMLElement | null} */ (e.target);
+    if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) && /** @type {HTMLInputElement} */ (t).value) return;
+    closePage();
   });
-  palette(app, open);
+  palette(app, open, closePage);
   route();
 }
 
@@ -129,9 +135,16 @@ function show(app, page, id) {
     if (name === "time" && !timePane.firstChild) timePane.append(timeBar(app, id));
   }
 
-  function renderChanges() {
+  /** What the Changes pane last drew, so it is redrawn only when the changes differ (an open file stays open). */
+  let drawn = "";
+  /** @param {import("../transcript/model.js").TranscriptModel | null} [model] */
+  function renderChanges(model = transcript?.model ?? null) {
     if (diffPane.hidden) return;
-    diffPane.replaceChildren(transcript ? diffView(transcript.model.ordered()) : el("p", { class: "muted", text: "No step yet." }));
+    const entries = model ? model.ordered().filter((e) => e.files?.length || e.tool?.input) : [];
+    const key = `${stepId}|${entries.map((e) => `${e.id}:${model?.signatures.get(e.id)}`).join(",")}`;
+    if (key === drawn) return;
+    drawn = key;
+    diffPane.replaceChildren(model ? diffView(model.ordered()) : el("p", { class: "muted", text: "No step yet." }));
   }
 
   /** @param {CardView} card */
@@ -147,19 +160,25 @@ function show(app, page, id) {
     transcript = null;
     stepId = next;
     for (const li of steps.querySelectorAll("[data-step]")) li.setAttribute("aria-current", String(li.getAttribute("data-step") === next));
+    stepsDrawn = "";
     if (!next) {
       txPane.replaceChildren(el("p", { class: "muted", text: "Nothing has run on this card yet." }));
       steer.setStep(null);
       return;
     }
-    transcript = createTranscript(app, next, { onEntries: renderChanges });
+    transcript = createTranscript(app, next, { onEntries: (m) => renderChanges(m) });
     txPane.replaceChildren(transcript.el);
     const step = run?.steps.find((s) => s.id === next);
     steer.setStep(step && step.status === "running" ? step : null);
   }
 
+  /** The step buttons last drawn, so an unrelated event never rebuilds them (and a focused one keeps focus). */
+  let stepsDrawn = "";
   function renderSteps() {
     const list = run?.steps ?? [];
+    const key = `${stepId}|${list.map((s) => `${s.id}:${s.status}:${s.attempt}`).join(",")}`;
+    if (key === stepsDrawn) return;
+    stepsDrawn = key;
     steps.replaceChildren(
       ...list.map((s) => {
         const b = el("button", { type: "button", "data-step": s.id, text: stepLabel(s), "aria-current": String(s.id === stepId) });
@@ -214,9 +233,9 @@ function show(app, page, id) {
       run = app.store.runs.get(changed) ?? run;
       renderSteps();
     }
-    if (what === "step" && run) {
+    if (what === "step" && run && changed) {
       const r = app.store.runs.get(run.id);
-      if (r) {
+      if (r && r.steps.some((s) => s.id === changed)) {
         run = r;
         renderSteps();
       }
@@ -287,19 +306,31 @@ function steerForm(app, cardId) {
 }
 
 /**
- * The command palette: Ctrl+K or Cmd+K finds an area or a card; Enter opens it.
- * @param {import("../../app.js").App} app @param {(id: string) => void} openCard
+ * The command palette: Ctrl+K or Cmd+K finds an area or a card; Enter opens it. It handles only the keys typed in
+ * it, and closes when focus leaves it.
+ * @param {import("../../app.js").App} app @param {(id: string) => void} openCard @param {() => void} closeCard
  */
-function palette(app, openCard) {
+function palette(app, openCard, closeCard) {
   const root = app.root;
   if (!root) return;
-  const input = /** @type {HTMLInputElement} */ (el("input", { "aria-label": "Find a card or an area", placeholder: "Find a card or an area…" }));
-  const list = el("ul", { class: "palette-list", role: "listbox" });
-  const box = el("div", { class: "palette", role: "dialog", "aria-label": "Command palette", hidden: "" }, [input, list]);
+  const input = /** @type {HTMLInputElement} */ (
+    el("input", {
+      "aria-label": "Find a card or an area",
+      placeholder: "Find a card or an area…",
+      role: "combobox",
+      "aria-expanded": "true",
+      "aria-controls": "palette-list",
+      "aria-autocomplete": "list",
+    })
+  );
+  const list = el("ul", { class: "palette-list", role: "listbox", id: "palette-list" });
+  const box = el("div", { class: "palette", role: "dialog", "aria-modal": "true", "aria-label": "Command palette", hidden: "" }, [input, list]);
   root.append(box);
   let active = 0;
   /** @type {ReturnType<typeof paletteItems>} */
   let items = [];
+  /** @type {Element | null} */
+  let before = null;
 
   function render() {
     items = paletteItems([...app.store.cards.values()], input.value);
@@ -312,48 +343,73 @@ function palette(app, openCard) {
         group = item.group;
         rows.push(el("li", { class: "palette-group", role: "presentation", text: group }));
       }
-      const row = el("li", { role: "option", "data-kind": item.kind, "data-id": item.id, "aria-selected": String(i === active), text: item.label });
+      const row = el("li", {
+        role: "option",
+        id: `palette-option-${i}`,
+        "data-kind": item.kind,
+        "data-id": item.id,
+        "aria-selected": String(i === active),
+        text: item.label,
+      });
+      row.addEventListener("mousedown", (e) => e.preventDefault());
       row.addEventListener("click", () => choose(i));
       rows.push(row);
     });
     list.replaceChildren(...rows);
+    if (items.length) input.setAttribute("aria-activedescendant", `palette-option-${active}`);
+    else input.removeAttribute("aria-activedescendant");
+    list.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest" });
   }
 
   /** @param {number} i */
   function choose(i) {
     const item = items[i];
-    hide();
+    hide(false);
     if (!item) return;
-    if (item.kind === "area") app.store.emit("go", item.id);
-    else openCard(item.id);
+    if (item.kind === "area") {
+      closeCard();
+      app.store.emit("go", item.id);
+    } else openCard(item.id);
   }
 
-  function hide() {
+  /** @param {boolean} restore */
+  function hide(restore) {
+    if (box.hidden) return;
     box.hidden = true;
     input.value = "";
+    if (restore) /** @type {HTMLElement | null} */ (before)?.focus?.();
   }
 
   globalThis.addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
+      before = document.activeElement;
       box.hidden = false;
       active = 0;
       render();
       input.focus();
-      return;
     }
-    if (box.hidden) return;
-    if (e.key === "Escape") hide();
-    else if (e.key === "ArrowDown") {
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      hide(true);
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
       active = Math.min(active + 1, items.length - 1);
       render();
     } else if (e.key === "ArrowUp") {
+      e.preventDefault();
       active = Math.max(active - 1, 0);
       render();
     } else if (e.key === "Enter") {
       e.preventDefault();
       choose(active);
     }
+  });
+  box.addEventListener("focusout", (e) => {
+    if (!box.contains(/** @type {Node | null} */ (e.relatedTarget))) hide(false);
   });
   input.addEventListener("input", () => {
     active = 0;

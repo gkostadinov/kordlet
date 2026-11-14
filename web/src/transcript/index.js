@@ -22,8 +22,12 @@ function short(text, n) {
   return t.length > n ? `${t.slice(0, n - 1)}…` : t;
 }
 
-/** A block of output, cut to its first (or last) lines with a button for the rest. @param {string} text */
-function lineBlock(text, tail = false) {
+/**
+ * A block of output, cut to its first (or last) lines with a button for the rest. `state.all` remembers whether the
+ * reader opened it, across renders.
+ * @param {string} text @param {boolean} [tail] @param {{all?: boolean}} [state]
+ */
+function lineBlock(text, tail = false, state = {}) {
   const lines = String(text).replace(/\s+$/, "").split("\n");
   const pre = el("pre", { class: "tx-pre", tabindex: "0" });
   const box = el("div", { class: "tx-io" }, [pre]);
@@ -32,15 +36,14 @@ function lineBlock(text, tail = false) {
     const shown = all || lines.length <= OUTPUT_LINES ? lines : tail ? lines.slice(-OUTPUT_LINES) : lines.slice(0, OUTPUT_LINES);
     pre.textContent = shown.join("\n");
   };
-  render(false);
+  render(Boolean(state.all));
   if (lines.length > OUTPUT_LINES) {
     const hidden = lines.length - OUTPUT_LINES;
-    const more = el("button", { type: "button", class: "link", text: `Show ${hidden} more lines` });
-    let open = false;
+    const more = el("button", { type: "button", class: "link", text: state.all ? "Show less" : `Show ${hidden} more lines` });
     more.addEventListener("click", () => {
-      open = !open;
-      render(open);
-      more.textContent = open ? "Show less" : `Show ${hidden} more lines`;
+      state.all = !state.all;
+      render(state.all);
+      more.textContent = state.all ? "Show less" : `Show ${hidden} more lines`;
     });
     if (tail) box.prepend(more);
     else box.append(more);
@@ -74,7 +77,9 @@ function mark(status) {
 
 const CHANGE_MARK = /** @type {Record<string, string>} */ ({ add: "+", update: "~", delete: "−" });
 
-/** @param {Entry} e @param {{open: boolean, rerender: () => void}} ui */
+/** @typedef {{open: boolean, output: {all?: boolean}, rerender: () => void}} RowUi */
+
+/** @param {Entry} e @param {RowUi} ui */
 function toolRow(e, ui) {
   const command = e.kind === "command";
   const title = e.tool?.title || (e.files?.length ? "" : e.text || "");
@@ -104,10 +109,10 @@ function toolRow(e, ui) {
   if (ui.open) {
     const input = command ? null : inputBlock(e);
     if (input) box.append(el("div", { class: "tx-io-label", text: "Input" }), input);
-    if (e.output) box.append(el("div", { class: "tx-io-label", text: "Output" }), lineBlock(e.output, command));
+    if (e.output) box.append(el("div", { class: "tx-io-label", text: "Output" }), lineBlock(e.output, command, ui.output));
     if (!input && !e.output) box.append(el("p", { class: "muted", text: e.status === "running" ? "Waiting for output…" : "No output recorded." }));
   } else if (tail) {
-    box.append(lineBlock(String(e.output), true));
+    box.append(lineBlock(String(e.output), true, ui.output));
   }
   head.addEventListener("click", () => {
     ui.open = !ui.open;
@@ -141,7 +146,7 @@ function userRow(e) {
   ]);
 }
 
-/** @param {Entry} e @param {{open: boolean, rerender: () => void}} ui @param {string} lastMessage */
+/** @param {Entry} e @param {RowUi} ui @param {string} lastMessage */
 function renderEntry(e, ui, lastMessage) {
   switch (e.kind) {
     case "message": {
@@ -217,9 +222,13 @@ export function createTranscript(app, stepId, o = {}) {
   const jump = el("button", { type: "button", class: "jump", hidden: "", text: "Jump to latest" });
   const root = el("div", { class: "tx", "data-step": stepId }, [scroller, jump]);
   scroller.append(notice, earlier, list);
+  const unwatch = app.store.watch(stepId);
 
-  /** @type {Map<string, {open: boolean, rerender: () => void}>} */
+  /** @type {Map<string, RowUi>} */
   const uis = new Map();
+  /** The row of each entry, with the signature it was drawn for, so an unchanged row is never redrawn. */
+  /** @type {Map<string, {key: string, node: HTMLElement}>} */
+  const rows = new Map();
   let shown = WINDOW;
   let following = true;
   let unseen = 0;
@@ -229,6 +238,8 @@ export function createTranscript(app, stepId, o = {}) {
   /** @type {string | null} */
   let failure = null;
   let loaded = false;
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let reread = null;
 
   const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48;
   const toEnd = () => {
@@ -257,22 +268,43 @@ export function createTranscript(app, stepId, o = {}) {
     render(0);
   });
 
-  /** Renders the window of newest rows. @param {number} added */
+  /** @param {Entry} e @param {string} last */
+  function rowOf(e, last) {
+    let ui = uis.get(e.id);
+    if (!ui) {
+      const id = e.id;
+      ui = {
+        open: false,
+        output: {},
+        rerender: () => {
+          render(0);
+          // The reader toggled this row: keep their focus on it.
+          /** @type {HTMLElement | null} */ (rows.get(id)?.node.querySelector("button, summary") ?? null)?.focus();
+        },
+      };
+      uis.set(e.id, ui);
+    }
+    const key = `${model.signatures.get(e.id) ?? ""}|${ui.open}|${e.kind === "result" ? last : ""}`;
+    const prior = rows.get(e.id);
+    if (prior && prior.key === key) return prior.node;
+    const node = el("div", { class: `tx-entry kind-${e.kind ?? "system"}`, "data-entry": e.id }, [renderEntry(e, ui, last)]);
+    rows.set(e.id, { key, node });
+    return node;
+  }
+
+  /** Draws the window of newest rows, moving or replacing only the rows that changed. @param {number} added */
   function render(added) {
     const all = model.ordered();
     const last = model.lastMessageText();
     const window = all.slice(-shown);
     earlier.hidden = all.length <= shown && !model.truncated;
-    list.replaceChildren(
-      ...window.map((e) => {
-        let ui = uis.get(e.id);
-        if (!ui) {
-          ui = { open: false, rerender: () => render(0) };
-          uis.set(e.id, ui);
-        }
-        return el("div", { class: `tx-entry kind-${e.kind ?? "system"}`, "data-entry": e.id }, [renderEntry(e, ui, last)]);
-      }),
-    );
+    const nodes = window.map((e) => rowOf(e, last));
+    const keep = new Set(nodes);
+    for (const child of [...list.children]) if (!keep.has(/** @type {HTMLElement} */ (child))) child.remove();
+    nodes.forEach((node, i) => {
+      if (list.children[i] !== node) list.insertBefore(node, list.children[i] ?? null);
+    });
+    for (const id of [...rows.keys()]) if (!model.entries.has(id)) rows.delete(id);
     notice.replaceChildren();
     if (!all.length) {
       notice.append(
@@ -287,7 +319,7 @@ export function createTranscript(app, stepId, o = {}) {
     }
   }
 
-  /** Reads the stored entries after the cursor, page by page. */
+  /** Reads the stored entries after the cursor, page by page, until a page comes back short. */
   async function load() {
     if (loading) {
       again = true;
@@ -295,11 +327,18 @@ export function createTranscript(app, stepId, o = {}) {
     }
     loading = true;
     let added = 0;
+    let more = false;
     try {
-      for (let pages = 0; pages < 20 && !closed; pages++) {
+      for (let pages = 0; !closed; pages++) {
+        if (pages === 20) {
+          // A very long backlog: draw what came, then go on reading.
+          more = true;
+          break;
+        }
         const page = /** @type {any} */ (
           await app.api.call("GET", `/api/v1/jobs/${encodeURIComponent(stepId)}/transcript?after=${model.cursor}&limit=500`)
         );
+        if (closed) return;
         const entries = Array.isArray(page?.entries) ? page.entries : [];
         const before = model.entries.size;
         model.applyPage(entries);
@@ -313,8 +352,9 @@ export function createTranscript(app, stepId, o = {}) {
       loading = false;
       loaded = true;
     }
-    if (!closed) render(added);
-    if (again && !closed) {
+    if (closed) return;
+    render(added);
+    if ((again || more) && !closed) {
       again = false;
       void load();
     }
@@ -327,12 +367,23 @@ export function createTranscript(app, stepId, o = {}) {
       deltaQueued = true;
       requestAnimationFrame(() => {
         deltaQueued = false;
+        if (closed) return;
         let added = 0;
+        let stored = false;
         for (const d of app.store.takeDeltas(stepId)) {
           const isNew = !model.entries.has(d.item_id);
-          if (model.applyDelta(d.item_id, d.text) && isNew) added++;
+          const result = model.applyDelta(d.item_id, d.text);
+          if (result === "grown" && isNew) added++;
+          if (result === "stored") stored = true;
         }
         render(added);
+        // A stored entry grew: read it again (at most once a second) rather than guess what it already holds.
+        if (stored && !reread) {
+          reread = setTimeout(() => {
+            reread = null;
+            if (!closed) void load();
+          }, 1000);
+        }
       });
     }
     // A step that changed, or lost deltas, is read again from the stored entries.
@@ -347,7 +398,9 @@ export function createTranscript(app, stepId, o = {}) {
     reload: load,
     destroy() {
       closed = true;
+      if (reread) clearTimeout(reread);
       unsubscribe();
+      unwatch();
     },
   };
 }

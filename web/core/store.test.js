@@ -60,6 +60,10 @@ test("token deltas wait for their step's view and a delta resync drops them", ()
   /** @type {string[]} */
   const seen = [];
   store.subscribe((what, id) => seen.push(`${what}:${id}`));
+  store.apply({ id: null, event: "delta", data: { step_id: "job-1", item_id: "m1", text: "unwatched" } });
+  assert.deepEqual(seen, [], "a step nobody watches keeps no deltas");
+  const unwatch = store.watch("job-1");
+  store.watch("job-2");
   store.apply({ id: null, event: "delta", data: { step_id: "job-1", item_id: "m1", text: "Hel" } });
   store.apply({ id: null, event: "delta", data: { step_id: "job-1", item_id: "m1", text: "lo" } });
   assert.deepEqual(seen, ["delta:job-1", "delta:job-1"]);
@@ -70,4 +74,15 @@ test("token deltas wait for their step's view and a delta resync drops them", ()
   store.apply({ id: null, event: "delta.resync", data: { missed: 3 } });
   assert.deepEqual(store.takeDeltas("job-2"), []);
   assert.equal(seen[seen.length - 1], "delta.resync:*");
+  store.apply({ id: null, event: "delta", data: { step_id: "job-1", item_id: "m1", text: "x" } });
+  unwatch();
+  assert.deepEqual(store.takeDeltas("job-1"), [], "a view that stops watching takes its deltas with it");
+});
+
+test("a step that finishes late keeps its place in its run", () => {
+  const store = new Store();
+  const s = (/** @type {string} */ id, /** @type {string} */ status) => ({ id, stage: "implement", status, attempt: 1 });
+  store.putRun(/** @type {any} */ ({ id: "run-1", steps: [s("a", "running"), s("b", "running")] }));
+  store.putStep("run-1", /** @type {any} */ (s("a", "succeeded")));
+  assert.deepEqual(store.runs.get("run-1")?.steps.map((x) => `${x.id}:${x.status}`), ["a:succeeded", "b:running"]);
 });
