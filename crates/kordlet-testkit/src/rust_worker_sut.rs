@@ -230,6 +230,13 @@ impl Sut for RustWorkerSut {
             .filter(|w| w.kind == "process")
             .map(|w| w.id.clone())
             .collect();
+        // A worker whose first registration finds no controller exits (as v1's does). The listener is bound before
+        // the controller says it listens, but it may not answer yet: the workers start once it has answered once.
+        if !ids.is_empty() {
+            self.controller
+                .http(&crate::sut::HttpRequest::new("GET", "/health"))
+                .map_err(|e| SutError::Start(format!("the controller does not answer: {e}")))?;
+        }
         for id in ids {
             self.start_worker(fx, &id)?;
         }
