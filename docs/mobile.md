@@ -4,7 +4,7 @@ The native iOS/Android source is in `mobile/`. It uses Expo SDK 58, React Native
 Expo Router and native safe areas. Dependencies are pinned in `package.json` and
 `package-lock.json`; no controller address or credential is embedded in the app.
 
-The four tabs are Board, Runs, Machines and Usage. The board starts with one task
+The six tabs are Board, Needs you, Ask, Runs, Machines and Usage. The board starts with one task
 prompt. Enter/**Start swarm** creates an Auto To do card and immediately starts planning;
 **Add to To do** creates a Manual draft. Project and target defaults are
 remembered, with per-project branch defaults. Quick tasks leave assignment to the
@@ -25,6 +25,14 @@ summary, job evidence and decision trail. Reported first-agent timing is derived
 from actual worker-action `first_action_at` evidence, separate from lease dispatch.
 Current-stage receipts distinguish Waiting for worker, Starting agent and Processing;
 a prior stage's start does not make the current stage appear active.
+
+**Needs you** lists what is stopped and what waits for an approval, each with one sentence and one button.
+What approving takes depends on the tier: tier 0 and 1 are a tap; tier 2 is a tap only while the app is
+unlocked; tier 3 opens the controller's own approval page (`/app/approve.html`) in the system browser, where
+the passkey signs exactly the payload shown; tier 4 is a human action the app never performs. Declining never
+needs more than an unlocked app. **Ask** answers a question from the controller's live state, and a card's live
+view follows its transcript over one foreground stream, with steer and interrupt. Unsent text is kept as a
+draft on the device.
 
 Follow-up questions use the controller's saved run context. Machine enrollment,
 draining, enabling and
@@ -59,6 +67,20 @@ Remote origins require HTTPS. Development builds additionally offer an explicit
 HTTP toggle limited to localhost/loopback. LAN plaintext addresses are rejected.
 Use the private installation's VPN and trusted TLS endpoint on a physical phone.
 Credentials are sent in an Authorization header, never in a URL or deep link.
+
+## Push notifications
+
+**Turn on notifications** on the Needs you tab asks for permission, gets the phone's Expo push token and
+registers it with the controller (`POST /api/v2/push/devices`). The controller keeps one subscription per
+phone however often it registers, and sends through Expo's push service only a fixed sentence and an opaque
+id: never a card title, a prompt or any other text from the work. Tapping a notification opens the screen it
+points to.
+
+Push needs an Expo project of your own. Its id is not stored in this repository; give it to the build in
+`KORDLET_EXPO_PROJECT_ID` (for example in a git-ignored `mobile/.env.local`, which Expo reads when it loads
+`app.config.ts`). A build without it says so when you turn notifications on, and keeps them off. Push also
+needs a native build with your platform push credentials (Apple's push key on iOS); Expo Go and the web
+build do not receive it.
 
 ## Run and verify
 
@@ -134,9 +156,10 @@ There were zero page errors. That checks the shared React Native UI and API flow
 it does not replace real iOS/Android device verification.
 
 Physical-device navigation, keyboard behavior, biometric prompts, native TLS/VPN
-connection and signed builds still need real-device verification. There are no
-native push notifications yet; the controller keeps working while the app is
-closed, and the app refreshes when reopened.
+connection, signed builds and push delivery still need real-device verification.
+Registration and the controller's side of push are tested without a device; the
+controller keeps working while the app is closed, and the app refreshes when
+reopened.
 
 At initial installation on 2026-10-24, `npm audit` reports five high advisories in
 the current Expo CLI toolchain (`node-forge` and `zod`, including transitive

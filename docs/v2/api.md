@@ -53,6 +53,8 @@ optimistically.
 | `GET /api/v2/campaigns`, `/campaigns/<id>/brief` | Campaigns and their briefs. |
 | `GET /api/v2/machines` | Workers: status, slots, harnesses and permission modes. |
 | `GET /api/v2/hub/<listing>` | What the hub-v1 indexer sees. |
+| `GET /api/v2/push/key`, `POST /api/v2/push/subscribe`, `DELETE .../subscribe/<id>` | Web push for the browser client: the server's public key and the browser's subscription. |
+| `POST /api/v2/push/devices` | A phone's Expo push token `{token}`; one subscription per phone. Every push carries a fixed sentence and an opaque id only. |
 
 Most read routes are for the owner only.
 
