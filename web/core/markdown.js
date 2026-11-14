@@ -6,20 +6,28 @@ export function escapeHtml(s) {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] ?? c);
 }
 
+/** Bold and italic on already-escaped text. @param {string} s */
+function emphasis(s) {
+  return s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>").replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>");
+}
+
 /** Inline markup on already-escaped text. @param {string} s */
 function inline(s) {
+  // Code first, then links, each set aside whole, so no later rule reaches inside a code span or an href.
   /** @type {string[]} */
   const codes = [];
   let out = s.replace(/`([^`]+)`/g, (_, code) => {
     codes.push(code);
     return `\u0000${codes.length - 1}\u0000`;
   });
-  out = out
-    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, text, url) => {
-      return `<a href="${url}" rel="noopener noreferrer" target="_blank">${text}</a>`;
-    });
+  /** @type {string[]} */
+  const links = [];
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)\u0000\u0001]+)\)/g, (_, text, url) => {
+    links.push(`<a href="${url}" rel="noopener noreferrer" target="_blank">${emphasis(text)}</a>`);
+    return `\u0001${links.length - 1}\u0001`;
+  });
+  out = emphasis(out);
+  out = out.replace(/\u0001(\d+)\u0001/g, (_, i) => links[Number(i)]);
   return out.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[Number(i)]}</code>`);
 }
 
