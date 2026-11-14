@@ -325,15 +325,27 @@ async fn run_controller(boot: Boot) -> Result<(), Failure> {
     let journal = open_journal(&config.server.data_dir, clock.clone(), head_key, floor)?;
     // Web Push (the service sends only once this controller holds authority).
     let subject = std::env::var("KORDLET_PUSH_SUBJECT").unwrap_or_else(|_| "mailto:owner@localhost".to_string());
-    match kordlet_api::v2::push::WebPush::new(
+    // Browsers through Web Push, the phone app through Expo's push service.
+    let web: Option<Arc<dyn kordlet_controller::push::Sender>> = match kordlet_api::v2::push::WebPush::new(
         grant.clone(),
         &config.server.data_dir,
         &subject,
         tokio::runtime::Handle::current(),
     ) {
-        Ok(sender) => kordlet_controller::push::install(Arc::new(sender)),
-        Err(e) => tracing::warn!(target: "kordlet::push", error = %e, "Web Push is off"),
-    }
+        Ok(sender) => Some(Arc::new(sender)),
+        Err(e) => {
+            tracing::warn!(target: "kordlet::push", error = %e, "Web Push is off");
+            None
+        }
+    };
+    let expo = match kordlet_api::v2::push_native::ExpoSender::new(grant.clone(), tokio::runtime::Handle::current()) {
+        Ok(sender) => Some(sender),
+        Err(e) => {
+            tracing::warn!(target: "kordlet::push", error = %e, "push to phones is off");
+            None
+        }
+    };
+    kordlet_controller::push::install(Arc::new(kordlet_api::v2::push_native::Routed { web, expo }));
     let controller = try_start_with(
         config.controller_config(),
         journal.clone(),

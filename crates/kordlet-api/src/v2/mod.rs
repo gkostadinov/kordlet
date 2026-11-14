@@ -12,6 +12,7 @@ pub mod link;
 pub mod machines;
 pub mod memory;
 pub mod push;
+pub mod push_native;
 pub mod release;
 pub mod runs;
 pub mod stops;
@@ -34,6 +35,7 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
         .merge(learning::routes())
         .merge(hub::routes())
         .merge(push::routes())
+        .merge(push_native::routes())
         .merge(link::routes())
         .merge(release::routes())
         .merge(campaigns::routes())
@@ -56,6 +58,7 @@ pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     all.extend(learning::projection());
     all.extend(hub::projection());
     all.extend(push::projection());
+    all.extend(push_native::projection());
     all.extend(link::projection());
     all.extend(release::projection());
     all.extend(campaigns::projection());
@@ -79,6 +82,7 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     all.extend(learning::async_projection());
     all.extend(hub::async_projection());
     all.extend(push::async_projection());
+    all.extend(push_native::async_projection());
     all.extend(link::async_projection());
     all.extend(release::async_projection());
     all.extend(campaigns::async_projection());

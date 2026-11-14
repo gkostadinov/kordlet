@@ -118,13 +118,20 @@ export default function Inbox() {
         variant="secondary"
         icon="shield"
         onPress={() =>
-          void enablePush().then((r) =>
-            setPush(
-              r.ok
-                ? "Notifications are on for this phone. They say only that something needs you, never what."
-                : r.reason,
-            ),
-          )
+          void (async () => {
+            const r = await enablePush();
+            if (!r.ok) {
+              setPush(r.reason);
+              return;
+            }
+            try {
+              // The controller sends through Expo's push service to this token: a fixed sentence and an id only.
+              await live?.api.call("POST", "/api/v2/push/devices", { body: { token: r.token } });
+              setPush("Notifications are on for this phone. They say only that something needs you, never what.");
+            } catch (e) {
+              setPush(`This phone has a push token, but the controller did not take it: ${e instanceof Error ? e.message : String(e)}`);
+            }
+          })()
         }
       />
       {push && <Note>{push}</Note>}

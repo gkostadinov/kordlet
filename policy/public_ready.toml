@@ -42,6 +42,7 @@ allow = [
   "culturedcode.com",
   "duo-labs.github.io",
   "eslint.org",
+  "exp.host",
   "expo.dev",
   "freedesktop.org",
   "git-scm.com",
