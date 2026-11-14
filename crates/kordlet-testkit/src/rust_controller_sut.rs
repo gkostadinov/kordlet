@@ -426,8 +426,14 @@ impl RustControllerSut {
     }
 }
 
+/// The runner's client to the controller on loopback. Its connect limit is the request limit, not the network default:
+/// on a loaded machine the first connection to a freshly built controller can stall past 10 seconds.
 fn new_client() -> Client {
-    Client::new(NetPolicy::new().with_max_body(64 * 1024 * 1024))
+    Client::new(
+        NetPolicy::new()
+            .with_max_body(64 * 1024 * 1024)
+            .with_connect_timeout(Duration::from_secs(60)),
+    )
 }
 
 /// Asks a child to stop the way a supervisor does (SIGTERM); elsewhere, kills it.
