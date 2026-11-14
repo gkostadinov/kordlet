@@ -123,9 +123,10 @@ impl Endpoint {
     /// pipe whose name is derived from the directory, so two installs never collide.
     ///
     /// A socket path longer than [`MAX_UNIX_PATH`] cannot be bound, so for a deep `dir` the socket goes into a short
-    /// directory named by the tag of `dir` instead: `$HOME/.kordlet-sockets/<tag>/`, or `/tmp/kordlet-<tag>/` when the
-    /// home is unset or itself too deep. The server and its clients derive the same path from `dir`, and binding makes
-    /// that directory private (0700), which fails on a directory another user made, so it is never shared.
+    /// directory named by the tag of `dir` inside the user's own home instead: `$HOME/.kordlet-sockets/<tag>/`. The
+    /// server and its clients derive the same path from `dir`, and binding makes that directory private (0700). There
+    /// is deliberately no shared fallback such as `/tmp`, where another user could squat the name or a cleaner could
+    /// delete the socket: without a usable home the path stays as it is, and binding it fails as it always did.
     pub fn in_dir(dir: &Path, name: &str) -> Endpoint {
         Endpoint::in_dir_with_home(dir, name, std::env::var_os("HOME").map(PathBuf::from).as_deref())
     }
@@ -146,7 +147,7 @@ impl Endpoint {
                 .filter(|h| h.is_absolute())
                 .map(|h| h.join(".kordlet-sockets").join(&tag).join(&file))
                 .filter(|p| fits(p));
-            Endpoint::Unix(home.unwrap_or_else(|| Path::new("/tmp").join(format!("kordlet-{tag}")).join(&file)))
+            Endpoint::Unix(home.unwrap_or(own))
         }
     }
 }
@@ -677,15 +678,17 @@ mod tests {
         // Derived from the directory alone: the same directory gives the same path, another gives another.
         assert_eq!(at(&deep, "admin"), ep);
         assert_ne!(at(&deep.join("x"), "admin"), ep);
-        // A short directory keeps its own socket; without a usable home the short one is under /tmp.
+        // A short directory keeps its own socket; without a usable home nothing moves to a shared place like /tmp.
         assert_eq!(
             at(Path::new("/srv/k/run"), "admin"),
             Endpoint::Unix("/srv/k/run/admin.sock".into())
         );
-        let Endpoint::Unix(no_home) = Endpoint::in_dir_with_home(&deep, "admin", None) else {
-            unreachable!()
-        };
-        assert!(no_home.starts_with("/tmp") && no_home.as_os_str().len() <= MAX_UNIX_PATH);
+        for no_home in [None, Some(Path::new("relative/home"))] {
+            assert_eq!(
+                Endpoint::in_dir_with_home(&deep, "admin", no_home),
+                Endpoint::Unix(deep.join("admin.sock"))
+            );
+        }
         // It binds, serves, and is private.
         let listener = bind(&ep).unwrap();
         let stopper = listener.stopper();
