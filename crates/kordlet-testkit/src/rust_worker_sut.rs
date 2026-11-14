@@ -42,6 +42,11 @@ fn binary(repo_root: &Path) -> Result<PathBuf, SutError> {
         .map_err(SutError::Start)
 }
 
+/// Builds the worker binary now, so the first scenarios do not spend their time limits on the build.
+pub fn prepare(repo_root: &Path) -> Result<PathBuf, String> {
+    binary(repo_root).map_err(|e| e.to_string())
+}
+
 fn build_binary(repo_root: &Path) -> Result<PathBuf, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let out = Command::new(cargo)

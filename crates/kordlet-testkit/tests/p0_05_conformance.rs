@@ -154,6 +154,14 @@ fn conformance() {
         }
     };
     make(&sut_name); // fail fast on an unknown name
+    // The Rust binaries are built before any scenario runs: a build inside the first scenarios ate into their
+    // request time limits.
+    if matches!(sut_name.as_str(), "rust-controller" | "rust") {
+        kordlet_testkit::rust_controller_sut::prepare(&root()).expect("the controller builds");
+    }
+    if matches!(sut_name.as_str(), "rust-worker" | "rust") {
+        kordlet_testkit::rust_worker_sut::prepare(&root()).expect("the worker builds");
+    }
     let queue = Mutex::new(scenarios.iter().collect::<Vec<_>>());
     let reports: Mutex<Vec<ScenarioReport>> = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
