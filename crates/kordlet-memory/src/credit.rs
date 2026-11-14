@@ -58,6 +58,39 @@ pub fn apply(mem: &Memory, retrieval_id: &str, outcome: Outcome) -> Result<f64, 
     Ok(weight)
 }
 
+/// The outcome a finished step gives the facts it was shown, by the journal event that finished it: a success is
+/// helpful, a failure harmful, a block or a cancellation neutral; any other event is not an outcome.
+pub fn outcome_of(event_kind: &str) -> Option<Outcome> {
+    match event_kind {
+        "job.succeeded" => Some(Outcome::Helpful),
+        "job.failed" => Some(Outcome::Harmful),
+        "job.blocked" | "job.cancel_acknowledged" => Some(Outcome::Neutral),
+        _ => None,
+    }
+}
+
+/// The key a retrieval of `step` at `attempt` is recorded under.
+pub fn session_key(step: &str, attempt: i64) -> String {
+    format!("{step}#{attempt}")
+}
+
+/// Applies `outcome` to every retrieval compiled for any attempt of `step` that was not credited yet; answers how
+/// many were credited now.
+pub fn apply_step(mem: &Memory, step: &str, outcome: Outcome) -> usize {
+    let prefix = format!("{step}#");
+    let ids: Vec<String> = mem
+        .conn()
+        .prepare("SELECT id FROM retrievals WHERE substr(session, 1, length(?1)) = ?1 ORDER BY at_us, id")
+        .and_then(|mut stmt| {
+            stmt.query_map([&prefix], |r| r.get(0))
+                .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default();
+    ids.iter()
+        .filter(|id| apply(mem, id, outcome).is_ok_and(|w| w > 0.0))
+        .count()
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -100,7 +133,14 @@ mod tests {
             )
             .unwrap();
         }
-        let c = crate::compile::compile(&mem, &Principal::Owner, &[], "exports", AsOf::now(10), "sess");
+        let c = crate::compile::compile(
+            &mem,
+            &Principal::Owner,
+            &crate::compile::Settings::default(),
+            "exports",
+            AsOf::now(10),
+            "sess",
+        );
         assert_eq!(c.items.len(), 4);
         let w = apply(&mem, &c.retrieval_id, Outcome::Helpful).unwrap();
         assert!((w - 0.5).abs() < 1e-9, "1/sqrt(4)");
@@ -120,5 +160,69 @@ mod tests {
             .unwrap();
         assert!((again - 2.0).abs() < 1e-9);
         assert!(apply(&mem, "R-none", Outcome::Neutral).is_err());
+    }
+
+    #[test]
+    fn counters_move_per_outcome_of_the_step_that_was_shown_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Memory::new(crate::schema::open(&dir.path().join("memory.db")).unwrap());
+        let ev = vec![EvidenceLink {
+            locator: "l".into(),
+            sha256: kordlet_types::hash::sha256_hex(b"x"),
+        }];
+        let id = mem
+            .assert(
+                &FactCandidate {
+                    scope: Scope::Global,
+                    subject: "s".into(),
+                    statement: "the release needs a signed tag".into(),
+                    trust: Trust::Verified,
+                    sensitivity: "normal".into(),
+                    world_from: Some(0),
+                },
+                &ev,
+                &|_| Some(b"x".to_vec()),
+                1,
+            )
+            .unwrap();
+        let settings = crate::compile::Settings::default();
+        let counters = || -> (f64, f64, f64) {
+            mem.conn()
+                .query_row(
+                    "SELECT helpful, harmful, neutral FROM facts WHERE id = ?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap()
+        };
+        let show = |step: &str, attempt: i64, at: i64| {
+            crate::compile::compile(
+                &mem,
+                &Principal::Owner,
+                &settings,
+                "signed release tag",
+                AsOf::now(at),
+                &session_key(step, attempt),
+            )
+        };
+        assert_eq!(show("job-1", 1, 10).items, vec![id.clone()]);
+        show("job-10", 1, 11);
+        assert_eq!(outcome_of("job.failed"), Some(Outcome::Harmful));
+        assert_eq!(apply_step(&mem, "job-1", outcome_of("job.failed").unwrap()), 1);
+        assert_eq!(counters(), (0.0, 1.0, 0.0), "job-10 is not job-1");
+        show("job-1", 2, 20);
+        assert_eq!(apply_step(&mem, "job-1", outcome_of("job.succeeded").unwrap()), 1);
+        assert_eq!(
+            counters(),
+            (1.0, 1.0, 0.0),
+            "only the new attempt's retrieval is credited"
+        );
+        assert_eq!(
+            apply_step(&mem, "job-10", outcome_of("job.cancel_acknowledged").unwrap()),
+            1
+        );
+        assert_eq!(counters(), (1.0, 1.0, 1.0));
+        assert_eq!(apply_step(&mem, "job-10", Outcome::Helpful), 0, "credited once");
+        assert_eq!(outcome_of("job.started"), None);
     }
 }

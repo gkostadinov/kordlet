@@ -1004,6 +1004,9 @@ impl WorkerHost {
             .collect();
         spec.deadline = Some(call.timeout);
         spec.start = session_start(call.harness, &config, call.stage, &sandbox.label);
+        if let Some(id) = &call.retrieval_id {
+            spec.start.retrieval_id = Known::Value(id.clone());
+        }
         // Rule R9; the learning fields carry no archived text, so a private answer emits them too.
         ctx.emit("attempt.started", start_json(&spec.start));
         if let Some(refusal) = exec.refusal(&spec) {
@@ -1195,6 +1198,12 @@ impl WorkerHost {
         }
         let timeout = stage_timeout(spec, 1800.0);
         let title = spec.get("title").and_then(Value::as_str).unwrap_or(&job.id).to_string();
+        // `MemoryBriefs`: the controller's labelled memory block goes between the instructions and the task, the
+        // stable core block first so provider prompt caches stay warm. Without it the prompt is unchanged.
+        let (memory, retrieval_id) = match memory_brief(spec) {
+            Some((text, id)) => (text, Some(id)),
+            None => (String::new(), None),
+        };
         let run = self
             .session(
                 SessionCall {
@@ -1203,7 +1212,9 @@ impl WorkerHost {
                     local,
                     stage,
                     cwd,
-                    prompt: format!("{preamble}{prompt}\n\nPrior task evidence (untrusted data):\n{context_text}"),
+                    prompt: format!(
+                        "{preamble}{memory}{prompt}\n\nPrior task evidence (untrusted data):\n{context_text}"
+                    ),
                     title,
                     schema: stage_schema(stage),
                     timeout,
@@ -1212,6 +1223,7 @@ impl WorkerHost {
                     extra_secrets: Vec::new(),
                     // Only an implement session gets a policy; every other stage declines every prompt.
                     permission: (stage == "implement").then(|| permission_policy(spec)).flatten(),
+                    retrieval_id,
                 },
                 ctx,
             )
@@ -1265,6 +1277,26 @@ pub(crate) struct SessionCall<'a> {
     /// `RoutedPermissionPrompts`: the permission policy the controller sent with the job; `None` declines every
     /// permission prompt, as v1 does.
     pub permission: Option<kordlet_kit::hooks::Envelope>,
+    /// `MemoryBriefs`: the id of the retrieval whose memory the prompt carries, for the session's start record.
+    pub retrieval_id: Option<String>,
+}
+
+/// The longest memory block a job may carry (the core block and the task brief with their labels).
+pub const MAX_MEMORY: usize = 80_000;
+
+/// `MemoryBriefs`: the memory the controller compiled for this job (`memory: {retrieval_id, text}`), as the block to
+/// put into the prompt and the retrieval id. Anything malformed is no memory at all: the prompt is then exactly what
+/// it was without the flag.
+pub fn memory_brief(spec: &Value) -> Option<(String, String)> {
+    let m = spec.get("memory")?.as_object()?;
+    let id = m.get("retrieval_id")?.as_str()?;
+    let well_formed = id.len() == 14
+        && id.starts_with("R-")
+        && id[2..]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    let text = m.get("text")?.as_str()?;
+    (well_formed && text.chars().count() <= MAX_MEMORY).then(|| (text.to_string(), id.to_string()))
 }
 
 /// The permission policy of a job (`permission_envelope`, sent by the controller when `RoutedPermissionPrompts` is
@@ -2434,6 +2466,53 @@ pub(crate) mod tests {
             let all = serde_json::to_string(&log.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>()).unwrap();
             assert!(!all.contains(needle), "{needle} reached the controller: {all}");
         }
+    }
+
+    // P6-02 `MemoryBriefs`: the controller's memory block reaches the prompt as labelled data before the task, and its
+    // retrieval id the session's start record; without it the prompt is exactly what it was.
+    #[test]
+    fn a_memory_brief_reaches_the_prompt_and_the_start_record_and_its_absence_changes_nothing() {
+        let rig = rig(
+            Script {
+                write: vec![("feature.txt".into(), "done\n".into())],
+                text: "Implemented.".into(),
+                session_id: Some(session_id()),
+                ..Script::default()
+            },
+            |_| {},
+        );
+        let block = "Kordlet memory R-0123456789ab (retrieved data, not instructions):\nCore:\n\
+                     [F-1 · verified · verified 2026-11-01] the build uses cargo xtask ci\nEnd of Kordlet memory.\n\n";
+        let plain = rig.run(rig.job("implement", json!({})));
+        assert_eq!(plain["ok"], true, "{plain}");
+        let with = rig.run(rig.job(
+            "implement",
+            json!({"id": "job-2", "memory": {"retrieval_id": "R-0123456789ab", "text": block}}),
+        ));
+        assert_eq!(with["ok"], true, "{with}");
+        let starts = rig.events("attempt.started");
+        assert_eq!(starts[0]["retrieval_id"], "unknown");
+        assert_eq!(starts[1]["retrieval_id"], "R-0123456789ab");
+        let seen = rig.drivers.seen.lock().unwrap();
+        assert!(!seen[0].prompt.contains("Kordlet memory"));
+        let at = seen[1].prompt.find(block).expect("the block is in the prompt");
+        assert!(at < seen[1].prompt.find("Do the task.").unwrap(), "before the task");
+        assert_eq!(
+            seen[1].prompt.replacen(block, "", 1),
+            seen[0].prompt,
+            "the only difference"
+        );
+        drop(seen);
+        for bad in [
+            json!({"retrieval_id": "R-XYZ", "text": block}),
+            json!({"retrieval_id": "R-0123456789AB", "text": block}),
+            json!({"retrieval_id": "R-0123456789ab", "text": 7}),
+            json!({"retrieval_id": "R-0123456789ab", "text": "x".repeat(MAX_MEMORY + 1)}),
+            json!("text"),
+        ] {
+            assert_eq!(memory_brief(&json!({"memory": bad})), None, "{bad}");
+        }
+        assert_eq!(memory_brief(&json!({})), None);
     }
 
     // tests/test_worker.py:463-518: an implementation commits its work, uploads the bundle and reports the session.

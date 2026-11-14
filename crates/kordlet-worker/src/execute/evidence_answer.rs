@@ -245,6 +245,8 @@ fn answer(host: &WorkerHost, job: &Job, ctx: &JobCtx) -> Result<JobResult, Fail>
             extra_secrets: extra_secrets.clone(),
             // A context-only answer keeps v1's isolation: every permission prompt is declined.
             permission: None,
+            // A context-only answer carries no memory.
+            retrieval_id: None,
         },
         ctx,
     );

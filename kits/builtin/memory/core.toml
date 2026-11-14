@@ -1,0 +1,35 @@
+# The core block's selectors (ARCHITECTURE.md 6.4): which facts every session of a project starts with, in this
+# order. `scope` is relative to the session: global, project, machine, target or task. `subject` is the fact's
+# subject. An untrusted_source fact is never pinned, whatever selects it.
+
+[[select]]
+scope = "project"
+subject = "owner_decision"
+
+[[select]]
+scope = "global"
+subject = "owner_decision"
+
+[[select]]
+scope = "project"
+subject = "build"
+
+[[select]]
+scope = "project"
+subject = "test"
+
+[[select]]
+scope = "project"
+subject = "publication"
+
+[[select]]
+scope = "project"
+subject = "branch"
+
+[[select]]
+scope = "project"
+subject = "trap"
+
+[[select]]
+scope = "machine"
+subject = "trap"

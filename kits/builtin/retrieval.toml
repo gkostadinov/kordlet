@@ -1,0 +1,13 @@
+# The context compiler's budgets and policy (ARCHITECTURE.md 6.4). A kit gene: changed only through the kit gate.
+# Budgets are in tokens, counted as characters / chars_per_token.
+core_tokens = 1500
+brief_tokens = 3000
+chars_per_token = 4
+# Full-text hits (FTS5 BM25) a brief starts from, before packing.
+search_limit = 64
+# Entity-graph expansion: links followed from the entities the question and the hits name, and the most facts it
+# adds.
+expand_hops = 1
+expand_limit = 16
+# A fact past its time to live: "mark" renders it "unverified since <date>", "drop" leaves it out.
+stale = "mark"

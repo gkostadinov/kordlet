@@ -1,4 +1,168 @@
-//! Memory svc. Not built yet.
+//! The memory service (P6-02, `ARCHITECTURE.md` 6.4). Flag `MemoryBriefs`.
+//!
+//! The context compiler runs here, on the controller, when a step is claimed and before its job goes to the worker:
+//! `memory.db` lives beside the journal on the controller's private storage and never leaves it, the scope check
+//! (`kordlet_memory::acl`) needs the step's project, machine and card, which the controller knows, and only the
+//! rendered, scope-checked text travels to the worker inside the job, as `memory: {retrieval_id, text}`. The worker
+//! puts the text into the session's prompt as labelled data and the id into the session's start record
+//! (`SessionStart.retrieval_id`). Every compilation writes a `retrievals` row keyed by step and attempt.
+//!
+//! When a step finishes, the service credits the facts its retrievals showed from the journal's outcome event
+//! (`kordlet_memory::credit::outcome_of`): helpful on success, harmful on failure, neutral on a block or a
+//! cancellation, each retrieval once.
+//!
+//! With the flag off, or when `memory.db` does not open, the service does not run, [`attach_brief`] changes nothing
+//! and every prompt is exactly what it was.
+
+use std::sync::{Arc, Mutex};
+
+use kordlet_domain::View;
+use kordlet_memory::acl::Principal;
+use kordlet_memory::asof::AsOf;
+use kordlet_memory::compile::{Settings, compile};
+use kordlet_memory::credit;
+use kordlet_memory::facts::Memory;
+use kordlet_types::{Clock, Flag};
+use serde_json::{Map, Value, json};
+
+use crate::bus::StreamItem;
+
+/// The service's name, under which [`Briefs`] is its shared state.
+pub const SERVICE: &str = "memory";
+
+/// The stages whose job runs an agent session and so gets a brief.
+pub const STAGES: [&str; 4] = ["plan", "implement", "review", "answer"];
+
+/// The most characters of a step's title and prompt the brief's query reads.
+pub const QUERY_CHARS: usize = 4_000;
+
+/// The compiler over the controller's `memory.db`.
+pub struct Briefs {
+    memory: Mutex<Memory>,
+    settings: Settings,
+    clock: Arc<dyn Clock>,
+}
+
+fn text<'a>(job: &'a Map<String, Value>, key: &str) -> &'a str {
+    job.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// Who a claimed job's session reads memory as: its project, machine, target (the project's base ref) and task (the
+/// card, or the run when it has none). `None` when the job names no project.
+pub fn principal_of(job: &Map<String, Value>, card: Option<&str>) -> Option<Principal> {
+    let project = text(job, "project");
+    if project.is_empty() {
+        return None;
+    }
+    let base = job
+        .get("project_config")
+        .and_then(|c| c.get("base_ref"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let task = card.filter(|c| !c.is_empty()).unwrap_or(text(job, "run_id"));
+    Some(Principal::Session {
+        project: project.to_string(),
+        machine: text(job, "machine").to_string(),
+        target: if base.is_empty() {
+            project.to_string()
+        } else {
+            format!("{project}#{base}")
+        },
+        task: task.to_string(),
+        grants: Vec::new(),
+    })
+}
+
+/// The brief's query: the step's stage, title and prompt, bounded.
+pub fn query_of(job: &Map<String, Value>) -> String {
+    format!(
+        "{}\n{}\n{}",
+        text(job, "stage"),
+        text(job, "title"),
+        text(job, "prompt")
+    )
+    .chars()
+    .take(QUERY_CHARS)
+    .collect()
+}
+
+impl Briefs {
+    pub fn new(memory: Memory, settings: Settings, clock: Arc<dyn Clock>) -> Briefs {
+        Briefs {
+            memory: Mutex::new(memory),
+            settings,
+            clock,
+        }
+    }
+
+    fn memory(&self) -> std::sync::MutexGuard<'_, Memory> {
+        self.memory.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Compiles the memory of a claimed job and attaches it as `memory: {retrieval_id, text}`. A job that runs no
+    /// agent session, is a context-only answer, or names no project is left as it is. Blocking.
+    pub fn attach(&self, job: &mut Value, card: Option<&str>) {
+        let Some(map) = job.as_object_mut() else { return };
+        if !STAGES.contains(&text(map, "stage")) || map.get("evidence_only") == Some(&Value::Bool(true)) {
+            return;
+        }
+        let Some(principal) = principal_of(map, card) else {
+            return;
+        };
+        let step = text(map, "id").to_string();
+        let attempt = map.get("attempt").and_then(Value::as_i64).unwrap_or(0);
+        let compiled = compile(
+            &self.memory(),
+            &principal,
+            &self.settings,
+            &query_of(map),
+            AsOf::now(self.clock.now().0),
+            &credit::session_key(&step, attempt),
+        );
+        map.insert(
+            "memory".into(),
+            json!({"retrieval_id": compiled.retrieval_id, "text": compiled.prompt_block()}),
+        );
+    }
+
+    /// Credits the retrievals of the step a journal event finished; answers how many were credited. Blocking.
+    pub fn credit(&self, kind: &str, payload: &Value) -> usize {
+        let Some(outcome) = credit::outcome_of(kind) else {
+            return 0;
+        };
+        let step = payload
+            .get("data")
+            .and_then(|d| d.get("job_id"))
+            .or_else(|| payload.get("job_id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if step.is_empty() {
+            return 0;
+        }
+        credit::apply_step(&self.memory(), step, outcome)
+    }
+}
+
+/// Attaches the memory brief to a job the claim granted, when the memory service runs; otherwise leaves the job
+/// exactly as it is. The claim route calls it after the claim commits and before it answers the worker.
+pub async fn attach_brief(handle: &crate::Handle, job: &mut Value) {
+    let Some(briefs) = handle.service_state(SERVICE).and_then(|s| s.downcast::<Briefs>().ok()) else {
+        return;
+    };
+    let card = job
+        .get("run_id")
+        .and_then(Value::as_str)
+        .and_then(|run| handle.live().entity(kordlet_domain::entities::run::KIND, run))
+        .and_then(|run| run.get("card_id").and_then(Value::as_str).map(str::to_string));
+    let mut owned = std::mem::take(job);
+    let before = owned.clone();
+    *job = tokio::task::spawn_blocking(move || {
+        briefs.attach(&mut owned, card.as_deref());
+        owned
+    })
+    .await
+    .unwrap_or(before);
+}
 
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
@@ -12,6 +176,191 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 
 /// Registration point: starts this module's service, or returns `None` when it has nothing to run.
 pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
-    let _ = deps;
-    None
+    if !deps.config.flags.on(Flag::MemoryBriefs) {
+        return None;
+    }
+    let path = deps.handle.journal().dir().join("memory.db");
+    let memory = match kordlet_memory::schema::open(&path) {
+        Ok(conn) => Memory::new(conn),
+        Err(e) => {
+            tracing::warn!(target: "kordlet::memory", error = %e, "memory briefs are off: memory.db does not open");
+            return None;
+        }
+    };
+    let settings = Settings::from_tree(deps.kit.tree()).unwrap_or_else(|e| {
+        tracing::warn!(target: "kordlet::memory", error = %e, "the kit's memory settings do not parse; using defaults");
+        Settings::builtin()
+    });
+    let briefs = Arc::new(Briefs::new(memory, settings, deps.clock.clone()));
+    let handle = deps.handle.clone();
+    let state = briefs.clone();
+    let task = tokio::spawn(async move {
+        let mut after = handle.live().last_seq();
+        loop {
+            let mut stream = handle.subscribe(after);
+            while let Some(item) = stream.next().await {
+                match item {
+                    StreamItem::Event(e) => {
+                        after = e.seq;
+                        if credit::outcome_of(&e.kind).is_some() {
+                            let briefs = briefs.clone();
+                            let _ = tokio::task::spawn_blocking(move || briefs.credit(&e.kind, &e.payload)).await;
+                        }
+                    }
+                    StreamItem::Resync { last_seq } => {
+                        after = last_seq;
+                        break;
+                    }
+                    #[allow(unreachable_patterns)]
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    });
+    Some(crate::ServiceHandle {
+        name: SERVICE,
+        state: Some(state),
+        task,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use kordlet_memory::acl::Scope;
+    use kordlet_memory::evidence::EvidenceLink;
+    use kordlet_memory::facts::{FactCandidate, Trust};
+    use kordlet_types::TsUs;
+
+    use super::*;
+
+    struct Fixed;
+    impl Clock for Fixed {
+        fn now(&self) -> TsUs {
+            TsUs(1_767_225_600_000_000)
+        }
+        fn monotonic_us(&self) -> u64 {
+            0
+        }
+        fn continuous_us(&self) -> u64 {
+            0
+        }
+    }
+
+    fn briefs(dir: &std::path::Path) -> Briefs {
+        let memory = Memory::new(kordlet_memory::schema::open(&dir.join("memory.db")).unwrap());
+        let ev = vec![EvidenceLink {
+            locator: "l".into(),
+            sha256: kordlet_types::hash::sha256_hex(b"x"),
+        }];
+        for (scope, subject, statement) in [
+            (
+                Scope::Project("demo".into()),
+                "build",
+                "the demo builds with cargo xtask ci",
+            ),
+            (Scope::Project("demo".into()), "export", "the CSV exporter streams rows"),
+            (
+                Scope::Project("other".into()),
+                "export",
+                "the other CSV exporter is private",
+            ),
+        ] {
+            memory
+                .assert(
+                    &FactCandidate {
+                        scope,
+                        subject: subject.into(),
+                        statement: statement.into(),
+                        trust: Trust::Verified,
+                        sensitivity: "normal".into(),
+                        world_from: Some(0),
+                    },
+                    &ev,
+                    &|_: &str| Some(b"x".to_vec()),
+                    1,
+                )
+                .unwrap();
+        }
+        Briefs::new(memory, Settings::builtin(), Arc::new(Fixed))
+    }
+
+    fn job(stage: &str) -> Value {
+        json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": stage, "title": "CSV export",
+               "prompt": "Make the CSV exporter faster", "attempt": 1, "machine": "mac",
+               "project_config": {"base_ref": "main"}, "context": []})
+    }
+
+    #[test]
+    fn a_claimed_agent_job_gets_a_scoped_labelled_brief_and_its_retrieval_is_credited() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = briefs(dir.path());
+        let mut j = job("implement");
+        b.attach(&mut j, Some("card-1"));
+        let memory = &j["memory"];
+        let id = memory["retrieval_id"].as_str().unwrap().to_string();
+        let text = memory["text"].as_str().unwrap();
+        assert!(id.starts_with("R-") && text.starts_with(&format!("Kordlet memory {id} (retrieved data")));
+        assert!(
+            text.contains("cargo xtask ci") && text.contains("streams rows"),
+            "{text}"
+        );
+        assert!(!text.contains("private"), "another project never reaches the prompt");
+        let again = {
+            let mut k = job("implement");
+            b.attach(&mut k, Some("card-1"));
+            k
+        };
+        assert_eq!(again, j, "deterministic for a fixed store and clock");
+        let payload = json!({"run_id": "run-1", "data": {"job_id": "job-1", "stage": "implement"}});
+        assert_eq!(b.credit("job.started", &payload), 0);
+        assert_eq!(b.credit("job.succeeded", &payload), 1);
+        assert_eq!(b.credit("job.succeeded", &payload), 0, "a retrieval is credited once");
+        let helpful: f64 = b
+            .memory()
+            .conn()
+            .query_row("SELECT sum(helpful) FROM facts", [], |r| r.get(0))
+            .unwrap();
+        assert!(helpful > 0.0);
+    }
+
+    #[test]
+    fn jobs_without_an_agent_session_or_a_project_are_left_exactly_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = briefs(dir.path());
+        for stage in ["test", "merge", "deploy"] {
+            let mut j = job(stage);
+            b.attach(&mut j, None);
+            assert_eq!(j, job(stage), "{stage}");
+        }
+        let mut evidence = job("answer");
+        evidence["evidence_only"] = json!(true);
+        let before = evidence.clone();
+        b.attach(&mut evidence, None);
+        assert_eq!(evidence, before, "a context-only answer carries no memory");
+        let mut nameless = job("plan");
+        nameless["project"] = json!("");
+        let before = nameless.clone();
+        b.attach(&mut nameless, None);
+        assert_eq!(nameless, before);
+    }
+
+    #[test]
+    fn the_principal_is_the_jobs_own_scope() {
+        let j = job("plan");
+        let p = principal_of(j.as_object().unwrap(), None).unwrap();
+        assert_eq!(
+            p,
+            Principal::Session {
+                project: "demo".into(),
+                machine: "mac".into(),
+                target: "demo#main".into(),
+                task: "run-1".into(),
+                grants: vec![],
+            }
+        );
+        let carded = principal_of(j.as_object().unwrap(), Some("card-9")).unwrap();
+        assert!(matches!(carded, Principal::Session { task, .. } if task == "card-9"));
+        assert!(query_of(j.as_object().unwrap()).starts_with("plan\nCSV export\nMake"));
+    }
 }
