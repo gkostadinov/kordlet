@@ -34,6 +34,30 @@ pub fn command() -> Command {
                 .value_name("TEXT")
                 .help("A note stored with the released authority epoch"),
         )
+        .arg(
+            Arg::new("no-flags")
+                .long("no-flags")
+                .action(clap::ArgAction::SetTrue)
+                .help("Confirm the controller ran with no flags on, when no configuration file is given"),
+        )
+}
+
+/// The flags and decider configuration a handback maps: the controller's own configuration. Without one, the
+/// owner must confirm with `--no-flags` that no flag was on; otherwise a handback would skip both the refusal of
+/// unmapped flags and the mirror maps (the journal does not record which flags the controller ran with).
+pub fn handback_flags(
+    config: Option<&crate::config::Kordlet>,
+    no_flags: bool,
+) -> Result<(Flags, kordlet_domain::config::Config), String> {
+    match config {
+        Some(c) => Ok((c.flags.clone(), c.domain_config())),
+        None if no_flags => Ok((Flags::none(), kordlet_domain::config::Config::default())),
+        None => Err(
+            "no configuration file: pass the controller's --config so its flags are mapped, or --no-flags \
+             to confirm it ran with none"
+                .into(),
+        ),
+    }
 }
 
 /// Hands back the journal of `data_dir`, holding its lock, and optionally installs the mirror into `install_to`.
@@ -86,11 +110,7 @@ fn run_handback(matches: &ArgMatches) -> Result<(), Failure> {
         Some(c) => (c.head_key(&grant)?, c.limits.disk_floor_mib * 1024 * 1024),
         None => (None, kordlet_journal::reserve::MIN_FREE_BYTES),
     };
-    // The controller's flags and decider configuration: without a configuration file every flag is off.
-    let (flags, config) = match &target.config {
-        Some(c) => (c.flags.clone(), c.domain_config()),
-        None => (Flags::none(), kordlet_domain::config::Config::default()),
-    };
+    let (flags, config) = handback_flags(target.config.as_ref(), matches.get_flag("no-flags")).map_err(Failure)?;
     let install_to = matches.get_one::<String>("install-to").map(|p| cwd.join(p));
     let report = handback_dir(
         &target.data_dir,
@@ -113,6 +133,14 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_a_configuration_the_owner_must_confirm_no_flags_were_on() {
+        let refused = handback_flags(None, false).unwrap_err();
+        assert!(refused.contains("--no-flags"), "{refused}");
+        let (flags, _) = handback_flags(None, true).expect("confirmed");
+        assert!(flags.is_parity());
+    }
 
     #[test]
     fn a_handback_of_a_journal_that_never_took_authority_builds_an_empty_mirror_and_installs_it() {

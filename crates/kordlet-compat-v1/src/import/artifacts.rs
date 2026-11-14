@@ -223,6 +223,25 @@ fn record_of(
     Ok(meta)
 }
 
+/// The SHA-256 and length of the file at `path`, read in 1 MiB chunks.
+fn stream_digest(path: &Path) -> std::io::Result<(Sha256, u64)> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut len = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        len += n as u64;
+    }
+    Ok((Sha256(hasher.finalize().into()), len))
+}
+
 /// Checks that every artifact of v1's stopped directory `dir` is in the journal: each file stored under its own
 /// hash in the content-addressed store and named in [`ARTIFACTS_KEY`], and each metadata file describing its payload
 /// and equal to its artifact record. Returns how many records were checked; an error names what does not match.
@@ -250,15 +269,16 @@ pub fn verify_dir(dir: &Path, journal: &Journal) -> Result<usize, String> {
         if !is_file || !artifact_name_ok(&name) {
             continue;
         }
-        let bytes = std::fs::read(entry.path()).map_err(|e| format!("cannot read {name}: {e}"))?;
-        let digest = Sha256::of(&bytes);
+        // Streamed in fixed chunks: v1 is stopped while this runs, and a multi-gigabyte bundle must not be held
+        // in memory.
+        let (digest, len) = stream_digest(&entry.path()).map_err(|e| format!("cannot read {name}: {e}"))?;
         let hex = digest.hex();
         if stored_facts(&map, &name).map(|(sha, _)| sha) != Some(hex.clone()) {
             problems.push(format!("{name} was not imported as it is"));
         } else if !cas.contains(&digest).map_err(|e| e.to_string())? {
             problems.push(format!("{name} is missing from the store"));
         }
-        files.insert(name, (hex, bytes.len() as u64));
+        files.insert(name, (hex, len));
     }
     let mut checked = 0;
     for name in files.keys() {

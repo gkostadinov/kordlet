@@ -9,6 +9,19 @@ use crate::acl::{Principal, Scope};
 use crate::asof::AsOf;
 use crate::facts::Memory;
 
+/// `text` on one line: every control character, and the Unicode line and paragraph separators, become spaces.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// Writes the notes of `scope` into `dir`; answers the files written.
 pub fn export(mem: &Memory, dir: &Path, scope: &Scope, now_us: i64) -> Result<Vec<String>, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -34,7 +47,9 @@ pub fn render(mem: &Memory, scope: &Scope, now_us: i64) -> Result<Vec<(String, S
         by_subject
             .entry(f.subject.clone())
             .or_default()
-            .push(format!("- {} (verified {verified}) [{}]", f.statement, f.id));
+            // One line per fact: a statement with a line break would come back from an import as several
+            // owner-stated facts, so control characters (line and paragraph separators too) become spaces.
+            .push(format!("- {} (verified {verified}) [{}]", one_line(&f.statement), f.id));
     }
     let mut out = Vec::new();
     let mut used = std::collections::BTreeSet::new();
@@ -51,6 +66,13 @@ pub fn render(mem: &Memory, scope: &Scope, now_us: i64) -> Result<Vec<(String, S
             .collect();
         // Two subjects never share a file: a name that had to change, or that a case-insensitive disk would merge
         // with one already written, carries a short hash of the subject.
+        // A name that had to change (an empty, unsafe or over-long subject) carries a short hash of the subject,
+        // so it stays unique and within the note name rules ([`crate::import::knowledge::note_name_ok`]).
+        let safe: String = if safe.is_empty() {
+            "note".into()
+        } else {
+            safe.chars().take(120).collect()
+        };
         let mut name = format!("{safe}.md");
         if safe != subject || used.contains(&name.to_lowercase()) {
             let h = kordlet_types::hash::sha256_hex(subject.as_bytes());
@@ -122,6 +144,46 @@ mod tests {
         let third = crate::import::knowledge::import(&mem, &out, &scope, now + 2).unwrap();
         assert_eq!(third.added, 0);
         assert_eq!(third.candidates.len(), 1);
+    }
+
+    #[test]
+    fn every_exported_name_is_a_note_name_and_every_fact_one_line() {
+        use crate::evidence::EvidenceLink;
+        use crate::facts::{FactCandidate, Trust};
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Memory::new(crate::schema::open(&dir.path().join("memory.db")).unwrap());
+        let scope = Scope::Global;
+        let now = 1_900_000_000_000_000;
+        for (subject, statement) in [
+            ("".to_string(), "no subject".to_string()),
+            ("s".repeat(300), "a long subject".to_string()),
+            ("x".to_string(), "line one\nline two\u{2028}three".to_string()),
+        ] {
+            mem.assert(
+                &FactCandidate {
+                    scope: scope.clone(),
+                    subject,
+                    statement,
+                    trust: Trust::UntrustedSource,
+                    sensitivity: "normal".into(),
+                    world_from: None,
+                },
+                &[EvidenceLink {
+                    locator: "l".into(),
+                    sha256: kordlet_types::hash::sha256_hex(b"e"),
+                }],
+                &|_| Some(b"e".to_vec()),
+                now - 1,
+            )
+            .unwrap();
+        }
+        let files = render(&mem, &scope, now).unwrap();
+        assert_eq!(files.len(), 3);
+        for (name, body) in &files {
+            assert!(crate::import::knowledge::note_name_ok(name), "{name}");
+            let facts: Vec<&str> = body.lines().filter(|l| l.starts_with("- ")).collect();
+            assert_eq!(facts.len(), 1, "one line per fact in {name}: {body:?}");
+        }
     }
 
     #[test]

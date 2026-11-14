@@ -46,7 +46,11 @@ pub fn id_of(scope: &Scope, title: &str) -> String {
 
 fn store(mem: &Memory, p: &Procedure, evidence: &[EvidenceLink]) -> Result<(), Rejected> {
     let steps = serde_json::to_string(&p.steps).map_err(|e| Rejected::Store(e.to_string()))?;
-    let conn = mem.conn();
+    // The procedure and its evidence are one write: a procedure is never stored without the evidence it cites.
+    let conn = mem
+        .conn()
+        .unchecked_transaction()
+        .map_err(|e| Rejected::Store(e.to_string()))?;
     conn.execute(
         "INSERT INTO procedures(id, scope, title, steps, updated_us) VALUES(?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(id) DO UPDATE SET steps = excluded.steps, updated_us = excluded.updated_us",
@@ -60,7 +64,7 @@ fn store(mem: &Memory, p: &Procedure, evidence: &[EvidenceLink]) -> Result<(), R
         )
         .map_err(|e| Rejected::Store(e.to_string()))?;
     }
-    Ok(())
+    conn.commit().map_err(|e| Rejected::Store(e.to_string()))
 }
 
 /// Writes a new procedure, or answers the existing one's id unchanged when one of that title is already in
@@ -100,9 +104,11 @@ pub fn put(
     Ok(id)
 }
 
-/// Applies `delta` to procedure `id`, with evidence for the change; answers the new steps.
+/// Applies `delta` to procedure `id` for `principal`, which must be allowed its scope, with evidence for the change;
+/// answers the new steps.
 pub fn update(
     mem: &Memory,
+    principal: &Principal,
     id: &str,
     delta: &Delta,
     evidence: &[EvidenceLink],
@@ -110,6 +116,7 @@ pub fn update(
     now_us: i64,
 ) -> Result<Vec<String>, Rejected> {
     let mut p = get_any(mem, id).ok_or(Rejected::Unknown)?;
+    check(principal, &p.scope, None)?;
     verify(evidence, resolve)?;
     for r in &delta.remove {
         let at = p
@@ -247,14 +254,14 @@ mod tests {
             remove: steps(&["Build"]),
         };
         assert_eq!(
-            update(&mem, &id, &delta, &ev, &right, NOW + 1).unwrap(),
+            update(&mem, &Principal::Owner, &id, &delta, &ev, &right, NOW + 1).unwrap(),
             steps(&["Tag", "Publish"])
         );
         let rewrite = Delta {
             add: steps(&["Anything"]),
             remove: steps(&["A step that is not there"]),
         };
-        assert!(update(&mem, &id, &rewrite, &ev, &right, NOW + 2).is_err());
+        assert!(update(&mem, &Principal::Owner, &id, &rewrite, &ev, &right, NOW + 2).is_err());
         assert_eq!(get_any(&mem, &id).unwrap().steps, steps(&["Tag", "Publish"]));
     }
 
