@@ -1,5 +1,6 @@
-//! `GET /api/v2/machines`: every worker with what mission control's Machines view shows (BUILD_PLAN P10-04): whether
-//! it is online, its slots per class, the harnesses it runs and the permission mode each runs in, so a machine
+//! `GET /api/v2/machines`: every worker and enrolled node with what mission control's Machines view shows (BUILD_PLAN
+//! P10-04): its status (`enabled`, `disabled`, `revoked`, or `pending` before its worker registers), whether it is
+//! online, its total slots per class, the harnesses it runs and the permission mode each runs in, so a machine
 //! whose agents run without permission checks carries a visible badge. Owner only.
 //!
 //! Attested network routes are not recorded by the controller yet; the answer says so (`routes: null`) rather than
@@ -35,12 +36,18 @@ pub fn machine_json(
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default();
+    // A harness the controller has no settings for, or settings it cannot read, is `unknown`: never a claim either
+    // way about its checks.
     let mut modes = Map::new();
     for h in &harnesses {
-        let mode = kordlet_domain::exec_settings::effective_profile(view, &id, h)
-            .ok()
-            .and_then(|p| p.get("permission_mode").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or_else(|| kordlet_domain::exec_settings::default_permission_mode(h).to_string());
+        let mode = if kordlet_domain::exec_settings::HARNESS_NAMES.contains(&h.as_str()) {
+            kordlet_domain::exec_settings::effective_profile(view, &id, h)
+                .ok()
+                .and_then(|p| p.get("permission_mode").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_else(|| "unknown".to_string())
+        } else {
+            "unknown".to_string()
+        };
         modes.insert(h.clone(), json!(mode));
     }
     let bypass = modes
@@ -51,10 +58,25 @@ pub fn machine_json(
     for class in SlotClass::ALL {
         slot_map.insert(class.as_str().into(), json!(slots.get(&class).copied().unwrap_or(0)));
     }
+    // An enrolled node's own record decides whether it may take work at all: a revoked or disabled one is never
+    // shown online, however fresh its heartbeat.
+    let node = view.node(&id).map(|n| n.to_v1());
+    let flag = |k: &str| node.as_ref().and_then(|n| n.get(k)).and_then(Value::as_bool);
+    let status = if flag("revoked") == Some(true) {
+        "revoked"
+    } else if flag("enabled") == Some(false) {
+        "disabled"
+    } else if doc.get("harnesses").is_none() {
+        "pending"
+    } else {
+        "enabled"
+    };
+    let online = status == "enabled" && kordlet_domain::projects::is_fresh(view, config, now, &id);
     json!({
         "id": id,
         "machine": doc.get("machine").and_then(Value::as_str).unwrap_or(&id),
-        "online": kordlet_domain::projects::is_fresh(view, config, now, &id),
+        "status": status,
+        "online": online,
         "version": doc.get("version").and_then(Value::as_str),
         "harnesses": harnesses,
         "permission_modes": modes,
@@ -69,8 +91,27 @@ async fn get_machines(State(state): State<AppState>, caller: Identity) -> Result
     require_owner(&caller)?;
     let (live, config) = (state.controller.live(), state.controller.config());
     let now = state.auth.now();
+    let pool = state.journal.readers();
     let items = tokio::task::spawn_blocking(move || {
+        let enrolled = pool
+            .entities_of(kordlet_domain::entities::node::KIND)
+            .unwrap_or_default();
         let mut docs: Vec<Value> = live.workers().iter().map(|w| w.to_v1()).collect();
+        // An enrolled node that has not registered a worker yet is listed too, as pending.
+        let known: std::collections::BTreeSet<String> = docs
+            .iter()
+            .filter_map(|d| d.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        for node in enrolled {
+            let n = node.doc;
+            let id = n.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+            if !id.is_empty() && !known.contains(&id) {
+                docs.push(
+                    json!({"id": id, "machine": n.get("machine").cloned().unwrap_or(json!(id)),
+                    "projects": n.get("projects").cloned().unwrap_or(json!([]))}),
+                );
+            }
+        }
         docs.sort_by(|a, b| {
             a.get("id")
                 .and_then(Value::as_str)
@@ -127,5 +168,21 @@ mod tests {
             &json!({"id": "w", "harnesses": []}),
         );
         assert_eq!(none["bypass"], false);
+        let other = machine_json(
+            &view,
+            &config,
+            kordlet_types::TsUs(0),
+            &json!({"id": "g", "harnesses": ["gemini"]}),
+        );
+        assert_eq!(other["permission_modes"]["gemini"], "unknown");
+        assert_eq!(
+            other["bypass"], false,
+            "a harness the controller has no settings for is no bypass claim"
+        );
+        let pending = machine_json(&view, &config, kordlet_types::TsUs(0), &json!({"id": "n"}));
+        assert_eq!(
+            (pending["status"].as_str(), pending["online"].as_bool()),
+            (Some("pending"), Some(false))
+        );
     }
 }

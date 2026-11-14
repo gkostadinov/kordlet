@@ -30,14 +30,17 @@ export function register(app) {
   const detail = el("section", { class: "campaign-detail", "aria-live": "polite" });
   host.append(el("h2", { text: "Campaigns" }), list, detail);
 
+  /** The campaign last chosen: an answer for an earlier choice is dropped. */
+  let chosen = "";
   /** @param {string} id */
   async function show(id) {
+    chosen = id;
     detail.replaceChildren(el("p", { class: "muted", text: "Loading…" }));
     try {
       const b = await app.api.call("GET", `/api/v2/campaigns/${encodeURIComponent(id)}/brief`);
-      detail.replaceChildren(el("h3", { text: id }), briefView(b));
+      if (chosen === id) detail.replaceChildren(el("h3", { text: id }), briefView(b));
     } catch (e) {
-      detail.replaceChildren(el("p", { class: "error", text: e instanceof Error ? e.message : String(e) }));
+      if (chosen === id) detail.replaceChildren(el("p", { class: "error", text: e instanceof Error ? e.message : String(e) }));
     }
   }
 

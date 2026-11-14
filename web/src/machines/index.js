@@ -13,6 +13,7 @@ export function modeText(mode) {
       accept_edits: "accepts edits",
       workspace_write: "writes its workspace",
       read_only: "read only",
+      unknown: "mode unknown",
       default: "asks",
       plan: "plans only",
     }[mode] ?? mode
@@ -25,11 +26,14 @@ export function machineView(m) {
   return el("article", { class: `machine${m.online ? " online" : ""}`, "data-machine": String(m.id) }, [
     el("header", {}, [
       el("h3", { text: String(m.machine ?? m.id) }),
-      el("span", { class: m.online ? "pill ok" : "pill", text: m.online ? "Online" : "Offline" }),
+      el("span", {
+        class: m.online ? "pill ok" : m.status === "revoked" || m.status === "disabled" ? "pill warn" : "pill",
+        text: m.online ? "Online" : ({ revoked: "Revoked", disabled: "Disabled", pending: "Not registered yet" })[/** @type {string} */ (m.status)] ?? "Offline",
+      }),
       ...(m.bypass ? [el("span", { class: "pill warn bypass", text: "Bypass", title: "Agents here run without their own permission checks" })] : []),
     ]),
     el("p", { class: "muted", text: `${m.id}${m.version ? ` · ${m.version}` : ""}` }),
-    el("p", { text: `Slots: ${slots.map(([k, n]) => `${n} ${k}`).join(", ") || "none"}` }),
+    el("p", { text: `Slots in all: ${slots.map(([k, n]) => `${n} ${k}`).join(", ") || "none"}` }),
     el(
       "ul",
       { class: "machine-harnesses" },
