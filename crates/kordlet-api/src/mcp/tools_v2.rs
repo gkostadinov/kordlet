@@ -1,9 +1,15 @@
 //! Profile `kordlet` (`ARCHITECTURE.md` 9.5, BUILD_PLAN P10-07): the native tools a participant uses, answered in
 //! the controller under the participant's own scope.
 //!
-//! Stage 1 (this module): `participant_register`, `memory_search`, `memory_get`, `memory_note`, `atlas_lookup`,
-//! `cards_list`, `card_get`, `card_create`, `card_steer`, `run_get` and `campaign_brief`. Later stages add
-//! `effect_request`, `approvals_request` and `approvals_wait`, and the successors of the hub verbs. Names use `_`, not
+//! Built: `participant_register`, `memory_search`, `memory_get`, `memory_note`, `atlas_lookup`, `cards_list`,
+//! `card_get`, `card_create`, `card_steer`, `run_get`, `campaign_brief`, `approvals_request` and `approvals_wait`.
+//! Not yet: `effect_request` (nothing on the controller carries out an effect a participant asks for) and the
+//! successors of the hub verbs.
+//!
+//! `approvals_request` asks the owner a typed, payload-bound question, at no tier below the effect's floor and never
+//! tier 4; `approvals_wait` answers its decision. Neither executes anything. The participant's identity is part of
+//! the payload, so its hash never equals one Kordlet's own executor submits, and an answer to a session can never
+//! authorize one of Kordlet's effects. Names use `_`, not
 //! `.`, because model APIs accept only `[A-Za-z0-9_-]` in a tool name.
 //!
 //! Every schema is closed and validated with v1's validator before anything runs. Every tool checks the project of
@@ -116,6 +122,23 @@ pub fn tools() -> &'static Value {
                 "One run with its steps.",
                 json!({"run_id": id_schema("Run id")}),
                 &["run_id"],
+            ),
+            tool(
+                "approvals_request",
+                "Ask the owner to decide on an action this session wants to take itself. The owner sees the action, its targets and your note. Nothing is executed by Kordlet; wait for the decision with approvals_wait.",
+                json!({"project": id_schema("Project id; needed when the participant holds more than one project"),
+                    "effect_type": {"type": "string", "minLength": 1, "maxLength": 96, "pattern": ID, "description": "The kind of action, such as deploy.run or git.push"},
+                    "targets": {"type": "array", "minItems": 1, "maxItems": 10, "items": text_schema(1, 200, "What it acts on")},
+                    "subject": text_schema(1, 200, "One line the owner reads first"),
+                    "note": text_schema(0, 500, "Why, in your words; shown to the owner as yours"),
+                    "ttl_s": {"type": "integer", "minimum": 60, "maximum": 86400}}),
+                &["effect_type", "targets", "subject"],
+            ),
+            tool(
+                "approvals_wait",
+                "Wait up to timeout_s seconds for the owner's decision on an approval this session requested.",
+                json!({"approval_id": id_schema("Approval id"), "timeout_s": {"type": "integer", "minimum": 0, "maximum": 60}}),
+                &["approval_id"],
             ),
             tool(
                 "campaign_brief",
@@ -427,6 +450,18 @@ async fn run(state: &AppState, p: &Participant, name: &str, args: &Map<String, V
                 _ => Err("No such run within this participant's projects".into()),
             }
         }
+        "approvals_request" => {
+            let project = match project_of(p, args)? {
+                Ok(project) => project,
+                Err(text) => return Ok(Err(text)),
+            };
+            return Ok(request_approval(state, p, &project, args).await);
+        }
+        "approvals_wait" => {
+            let id = s(args, "approval_id").unwrap_or_default().to_string();
+            let timeout = args.get("timeout_s").and_then(Value::as_u64).unwrap_or(30);
+            return Ok(wait_approval(state, p, &id, timeout).await);
+        }
         "campaign_brief" => {
             // A campaign belongs to no one project, so its brief is for an owner's session that holds them all.
             let live = state.controller.live();
@@ -444,6 +479,99 @@ async fn run(state: &AppState, p: &Participant, name: &str, args: &Map<String, V
         }
         _ => return Err("Unknown tool".into()),
     })
+}
+
+/// The most approvals one participant may have waiting at once.
+pub const MAX_PENDING_PER_PARTICIPANT: usize = 5;
+
+fn requested_by(p: &Participant) -> String {
+    p.actor()
+}
+
+/// The approvals of `p`, by status.
+fn own_approvals(state: &AppState, p: &Participant, status: &str) -> Vec<String> {
+    use kordlet_domain::entities::approval::STATUS_INDEX;
+    let live = state.controller.live();
+    let me = requested_by(p);
+    live.query(STATUS_INDEX, &[kordlet_types::IndexArg::from(status)])
+        .into_iter()
+        .filter(|d| d.doc.get("requested_by").and_then(Value::as_str) == Some(me.as_str()))
+        .map(|d| d.id)
+        .collect()
+}
+
+async fn request_approval(
+    state: &AppState,
+    p: &Participant,
+    project: &str,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    use kordlet_domain::command::approval::{Cmd, Reply as ApprovalReply, RequestArgs, tier_floor};
+    if own_approvals(state, p, "pending").len() >= MAX_PENDING_PER_PARTICIPANT {
+        return Err(format!(
+            "This session already has {MAX_PENDING_PER_PARTICIPANT} approvals waiting; wait for a decision first"
+        ));
+    }
+    let effect = s(args, "effect_type").unwrap_or_default().to_string();
+    let tier = tier_floor(&effect);
+    if tier == kordlet_domain::tier::Tier::T4 {
+        return Err("That action is a human action: ask the owner to do it".into());
+    }
+    let targets: Vec<String> = args
+        .get("targets")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    // The participant's identity and project are part of the payload: its hash can never equal a payload Kordlet's
+    // own executor submits, so the owner's answer here never authorizes one of Kordlet's effects.
+    let payload = json!({"effect_type": effect, "targets": targets,
+        "params": {"requested_by": requested_by(p), "project": project}});
+    let request = RequestArgs {
+        kind: "participant_request".into(),
+        tier,
+        subject: s(args, "subject").unwrap_or_default().to_string(),
+        payload,
+        preview: s(args, "note").unwrap_or_default().to_string(),
+        targets,
+        blast_radius: "project".into(),
+        requested_by: requested_by(p),
+        ttl_s: args.get("ttl_s").and_then(Value::as_i64).unwrap_or(3600),
+    };
+    let reply = state
+        .controller
+        .submit(kordlet_domain::Submission::new(
+            kordlet_domain::Command::Approval(Cmd::Request(Box::new(request))),
+            kordlet_domain::Actor::new(&requested_by(p)),
+        ))
+        .await
+        .map_err(|e| refusal(V2Error::from(ApiError::from(e))))?;
+    match reply {
+        kordlet_domain::Reply::Approval(ApprovalReply::Requested { id, .. }) => {
+            Ok(json!({"approval_id": id, "tier": tier.as_str(), "status": "pending"}))
+        }
+        _ => Err(ApiError::Internal.message()),
+    }
+}
+
+async fn wait_approval(state: &AppState, p: &Participant, id: &str, timeout_s: u64) -> Result<Value, String> {
+    use kordlet_domain::entities::approval::KIND;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_s);
+    loop {
+        let doc = state.controller.live().entity(KIND, id);
+        let Some(doc) = doc.filter(|d| d.get("requested_by").and_then(Value::as_str) == Some(requested_by(p).as_str()))
+        else {
+            return Err("No such approval requested by this session".into());
+        };
+        let status = doc
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if status != "pending" || tokio::time::Instant::now() >= deadline {
+            return Ok(json!({"approval_id": id, "status": status, "decided": status != "pending"}));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
 }
 
 /// Registration point: the projections this module contributes.

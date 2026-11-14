@@ -386,7 +386,7 @@ async fn a_participant_works_only_within_its_projects_and_cannot_publish_or_make
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 11);
+    assert_eq!(names.len(), 13);
     for forbidden in ["approve", "publish", "merge", "deploy", "delete", "node"] {
         assert!(
             !names.iter().any(|n| n.contains(forbidden)),
@@ -637,4 +637,95 @@ async fn one_caller_cannot_crowd_out_the_sessions_of_another() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "another caller's session stays");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_participant_asks_the_owner_and_waits_for_the_decision_without_gaining_authority() {
+    let r = rig(true);
+    let (_, made) = register(&r.router, REGISTRAR, json!({"label": "asker", "machine": "mac"})).await;
+    let mut mcp = Mcp::open(&r.router, made["token"].as_str().unwrap()).await;
+    let asked = mcp
+        .tool(
+            "approvals_request",
+            json!({"effect_type": "deploy.run", "targets": ["env:staging"], "subject": "Deploy the demo to staging",
+                "note": "the tests passed"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (asked["tier"].as_str(), asked["status"].as_str()),
+        (Some("T2"), Some("pending"))
+    );
+    let id = asked["approval_id"].as_str().unwrap().to_string();
+    // Not decided yet: the wait answers pending when its time is up.
+    let waited = mcp
+        .tool("approvals_wait", json!({"approval_id": id, "timeout_s": 0}))
+        .await
+        .unwrap();
+    assert_eq!(waited["decided"], false);
+    // The owner sees it like any approval, with the session as requester, and accepts it.
+    let (_, one, _) = send(&r.router, "GET", &format!("/api/v2/approvals/{id}"), ADMIN, None, None).await;
+    assert_eq!(
+        one["requested_by"],
+        format!("participant:{}", made["participant"]["id"].as_str().unwrap())
+    );
+    assert_eq!(one["kind"], "participant_request");
+    let (status, _, _) = send(
+        &r.router,
+        "POST",
+        &format!("/api/v2/approvals/{id}/decide"),
+        ADMIN,
+        None,
+        Some(json!({"accepted": true, "channel": "web"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let waited = mcp
+        .tool("approvals_wait", json!({"approval_id": id, "timeout_s": 5}))
+        .await
+        .unwrap();
+    assert_eq!(
+        (waited["status"].as_str(), waited["decided"].as_bool()),
+        (Some("accepted"), Some(true))
+    );
+    // Another session cannot wait on it, and one session has at most five waiting.
+    let (_, other) = register(&r.router, REGISTRAR, json!({"label": "other", "machine": "mac"})).await;
+    let mut other = Mcp::open(&r.router, other["token"].as_str().unwrap()).await;
+    assert!(
+        other
+            .tool("approvals_wait", json!({"approval_id": id, "timeout_s": 0}))
+            .await
+            .is_err()
+    );
+    // The payload carries the session: the same action asked by another session has another payload hash, so an
+    // answer to one session authorizes nothing else, and no Kordlet effect, which carries no session.
+    let same = other
+        .tool(
+            "approvals_request",
+            json!({"effect_type": "deploy.run", "targets": ["env:staging"], "subject": "Deploy the demo to staging"}),
+        )
+        .await
+        .unwrap();
+    let same_path = format!("/api/v2/approvals/{}", same["approval_id"].as_str().unwrap());
+    let (_, theirs, _) = send(&r.router, "GET", &same_path, ADMIN, None, None).await;
+    assert_ne!(theirs["payload_sha256"], one["payload_sha256"]);
+    for i in 1..kordlet_api::mcp::tools_v2::MAX_PENDING_PER_PARTICIPANT {
+        other
+            .tool(
+                "approvals_request",
+                json!({"effect_type": "git.push", "targets": [format!("branch-{i}")], "subject": format!("push {i}")}),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(
+        other
+            .tool(
+                "approvals_request",
+                json!({"effect_type": "git.push", "targets": ["one-more"], "subject": "push"})
+            )
+            .await
+            .unwrap_err()
+            .contains("already has")
+    );
 }
