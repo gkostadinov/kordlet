@@ -262,6 +262,21 @@ pub struct ExecutorConfig {
     /// from the enrollment file.
     #[serde(skip)]
     pub permission_envelope: Option<kordlet_kit::hooks::Envelope>,
+    /// Where the agent's approvals happen. `external`: the agent asks through its own channel, which the owner runs
+    /// outside Kordlet (Swifty); Kordlet then never answers an approval on the owner's behalf and records none.
+    #[serde(default)]
+    pub approvals: Approvals,
+}
+
+/// Where an executor's approvals happen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Approvals {
+    /// Kordlet's own approvals (web, mobile, CLI).
+    #[default]
+    Kordlet,
+    /// The agent's own channel, outside Kordlet.
+    External,
 }
 
 /// The envelope of one session: the policy with the session's working directory as its first root.
@@ -299,6 +314,7 @@ impl ExecutorConfig {
             effort: None,
             inherit_permission: false,
             permission_envelope: None,
+            approvals: Approvals::Kordlet,
         }
     }
 }
@@ -316,7 +332,7 @@ pub enum RegistryError {
     Parse(String),
 }
 
-const DRIVERS: [&str; 4] = ["claude-cli", "codex-appserver", "codex-exec", "api-loop"];
+const DRIVERS: [&str; 5] = ["claude-cli", "codex-appserver", "codex-exec", "api-loop", "omp-rpc"];
 
 /// Checks one spec: a well-formed id, a known driver that fits the kind, plain HTTP only when allowed, an agent CLI
 /// with its [`CliSpec`], at least one role, no repeated effort.
@@ -436,6 +452,51 @@ pub fn claude_code() -> ProviderSpec {
                 args: Vec::new(),
                 flags: strings(&["--input-format", "--replay-user-messages", "--session-id"]),
             }),
+        }),
+    }
+}
+
+/// The built-in spec of oh-my-pi (`omp`), driven over its RPC mode (`omp-rpc`).
+pub fn omp() -> ProviderSpec {
+    ProviderSpec {
+        id: "omp".into(),
+        kind: ProviderKind::AgentCli,
+        driver: "omp-rpc".into(),
+        caps: Caps {
+            steer: SteerCap::Native,
+            deltas: true,
+            resume: true,
+            subagents: true,
+            per_turn_permission: true,
+            structured_output: StructuredOutput::PostHoc,
+            sandbox: vec![SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite, SandboxMode::Bypass],
+            tools: ToolsKind::Native,
+            vision: true,
+            context_window: None,
+            efforts: strings(&["off", "minimal", "low", "medium", "high", "xhigh", "max"]),
+        },
+        usage_source: UsageSource::Rpc,
+        cost_basis: CostBasis::Metered,
+        transport: Transport::Https,
+        allow_plain_http: false,
+        roles_allowed: Role::ALL.into_iter().filter(|r| !matches!(r, Role::Router)).collect(),
+        cli: Some(CliSpec {
+            harness: "omp".into(),
+            binary: "omp".into(),
+            preferred_paths: Vec::new(),
+            fallback_paths: vec![home_path("", ".local/bin/omp"), home_path("", ".bun/bin/omp")],
+            persistence_off_flag: "--no-session".into(),
+            resume_argv: strings(&["omp", "--resume", "{id}"]),
+            resume_hint: "Resume on {machine} as the same local user, with the same omp profile.".into(),
+            documentation_url: Some("https://omp.sh/docs/rpc".into()),
+            isolation_help_args: Vec::new(),
+            evidence_flags: strings(&["--no-tools", "--no-extensions", "--no-session"]),
+            brainstorm_flags: strings(&["--tools", "--no-extensions"]),
+            features_args: Vec::new(),
+            evidence_features: Vec::new(),
+            brainstorm_features: Vec::new(),
+            native_transport: Some("rpc".into()),
+            native_probe: None,
         }),
     }
 }
@@ -658,7 +719,7 @@ impl Registry {
     /// The built-in providers.
     pub fn builtin() -> Registry {
         let mut specs = BTreeMap::new();
-        for spec in [claude_code(), codex()] {
+        for spec in [claude_code(), codex(), omp()] {
             specs.insert(spec.id.clone(), spec);
         }
         Registry { specs }

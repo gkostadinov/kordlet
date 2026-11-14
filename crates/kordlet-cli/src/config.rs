@@ -369,8 +369,11 @@ const PROJECT_KEYS: &[&str] = &[
 /// v1's stage names a project may route to a worker (`swarmhub/config.py:78`).
 const STAGES: &[&str] = &["plan", "implement", "test", "review", "merge", "deploy", "answer"];
 
-/// v1's harnesses (`swarmhub/config.py:93`).
+/// v1's harnesses (`swarmhub/config.py:93`): what a project allows when it names none.
 const HARNESSES: &[&str] = &["codex", "claude"];
+
+/// Every harness a project may name: v1's and oh-my-pi (`omp`), which only an explicit list enables.
+const KNOWN_HARNESSES: &[&str] = &["codex", "claude", "omp"];
 
 // ------------------------------------------------------------------------------------------------ the validated
 
@@ -644,11 +647,12 @@ fn project(base: &Path, id: &str, table: &toml::Table) -> Result<Map<String, Val
         ));
     }
     if let Some(harnesses) = policy.get("allowed_harnesses") {
-        let ok = harnesses
-            .as_array()
-            .is_some_and(|l| l.iter().all(|h| h.as_str().is_some_and(|h| HARNESSES.contains(&h))));
+        let ok = harnesses.as_array().is_some_and(|l| {
+            l.iter()
+                .all(|h| h.as_str().is_some_and(|h| KNOWN_HARNESSES.contains(&h)))
+        });
         if !ok {
-            return Err(bad(at("allowed_harnesses"), "may name only codex and claude"));
+            return Err(bad(at("allowed_harnesses"), "may name only codex, claude and omp"));
         }
     }
     Ok(policy)

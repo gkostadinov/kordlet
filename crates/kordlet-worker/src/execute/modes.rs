@@ -20,13 +20,14 @@ use serde_json::{Map, Value, json};
 use crate::run_loop::{Job, JobCtx, JobResult};
 
 /// The harnesses a v1 controller names.
-pub const HARNESSES: [&str; 2] = ["codex", "claude"];
+pub const HARNESSES: [&str; 3] = ["codex", "claude", "omp"];
 
 /// The default permission mode of each harness (v1 `DEFAULT_PERMISSION_MODES`).
 pub fn default_permission_mode(harness: &str) -> Option<&'static str> {
     match harness {
         "codex" => Some("full_access"),
         "claude" => Some("bypass_permissions"),
+        "omp" => Some("full_access"),
         _ => None,
     }
 }
@@ -66,6 +67,15 @@ fn modes(harness: &str) -> &'static [(&'static str, &'static str, &'static str)]
                 "CLI default",
                 "Use the installed Claude CLI's default permission behavior.",
             ),
+        ],
+        // omp has no workspace-only mode of its own: it runs with every tool, or with the reading tools only.
+        "omp" => &[
+            (
+                "full_access",
+                "Full access",
+                "Run omp sessions with every tool and no approval prompts from Kordlet.",
+            ),
+            ("read_only", "Read only", "Give omp sessions the reading tools only."),
         ],
         _ => &[],
     }
@@ -111,7 +121,7 @@ pub fn effective_permission_mode(harness: &str, value: Option<&Value>, stage: &s
     if default_permission_mode(harness).is_none() {
         return Err("Unsupported permission harness".into());
     }
-    let strict = if harness == "codex" { "read_only" } else { "plan" };
+    let strict = if harness == "claude" { "plan" } else { "read_only" };
     if stage == "evidence_answer" {
         return Ok(strict.into());
     }
@@ -159,6 +169,7 @@ fn efforts(harness: &str) -> &'static [&'static str] {
     match harness {
         "codex" => &["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
         "claude" => &["low", "medium", "high", "xhigh", "max"],
+        "omp" => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
         _ => &[],
     }
 }

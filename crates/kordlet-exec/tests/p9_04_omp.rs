@@ -1,0 +1,309 @@
+//! The oh-my-pi driver of work package P9-04, driven through scripted processes and a fake `omp` that speaks the RPC
+//! frames. No real `omp`, profile or model is touched.
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::sync::Arc;
+
+use kordlet_exec::contract::{Delivery, Executor, SandboxMode, SessionSpec, TurnInput};
+use kordlet_exec::events::{EntryKind, ExecEvent};
+use kordlet_exec::omp::rpc::{OmpOptions, OmpRpc};
+use kordlet_exec::probe::{Env, ProbeRunner};
+use kordlet_exec::registry::{Approvals, ExecutorConfig, Registry};
+use kordlet_exec::steer::SteerMode;
+use kordlet_proc::run::{RunResult, Runner, Scripted, ScriptedRunner};
+use kordlet_proc::sandbox::profile::SandboxLayer;
+use kordlet_testkit::sut::test_grant;
+use serde_json::json;
+
+struct Version;
+
+impl ProbeRunner for Version {
+    fn output(&self, _binary: &Path, _args: &[&str]) -> Option<String> {
+        Some("omp/18.19.0".into())
+    }
+}
+
+/// A directory with an executable named `omp` in it (its content is never run by a scripted runner).
+fn bin_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("omp");
+    std::fs::write(&path, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    dir
+}
+
+fn options(bin: &Path, runner: Arc<dyn Runner>, approvals: Approvals) -> OmpOptions {
+    let mut config = ExecutorConfig::new("omp");
+    config.binary = Some(bin.join("omp").to_string_lossy().into_owned());
+    config.approvals = approvals;
+    let mut opts = OmpOptions::system(config, SandboxLayer::None, None);
+    opts.env = Env {
+        path: OsString::from(bin),
+        home: None,
+        os: std::env::consts::OS,
+    };
+    opts.probes = Arc::new(Version);
+    opts.runner = runner;
+    opts
+}
+
+fn scripted(frames: &[serde_json::Value], code: i32) -> Scripted {
+    let mut text: String = frames.iter().map(|f| format!("{f}\n")).collect();
+    if text.is_empty() {
+        text.push('\n');
+    }
+    Scripted {
+        stdout: text.into_bytes(),
+        stderr: Vec::new(),
+        result: RunResult {
+            exit_code: Some(code),
+            signal: None,
+            timed_out: false,
+            stdout_truncated: false,
+            stderr_truncated: false,
+        },
+    }
+}
+
+async fn run_to_end(exec: &mut OmpRpc, spec: SessionSpec) -> Vec<ExecEvent> {
+    let mut stream = exec.events();
+    exec.start(&test_grant(), spec).await.expect("the session starts");
+    let mut out = Vec::new();
+    while let Some(event) = stream.recv().await {
+        let terminal = event.is_terminal();
+        out.push(event);
+        if terminal {
+            break;
+        }
+    }
+    out
+}
+
+fn implement() -> SessionSpec {
+    let mut spec = SessionSpec::new("implement", std::env::temp_dir(), "Add the feature");
+    spec.sandbox = SandboxMode::Bypass;
+    spec
+}
+
+fn assistant(text: &str, stop: &str) -> serde_json::Value {
+    json!({"role": "assistant", "content": [{"type": "text", "text": text}], "stopReason": stop,
+           "usage": {"input": 100, "output": 20, "cacheRead": 5, "cacheWrite": 0, "totalTokens": 125,
+                     "cost": {"input": 0.001, "output": 0.002, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.003}}})
+}
+
+fn turn(text: &str) -> Vec<serde_json::Value> {
+    vec![
+        json!({"type": "ready", "protocolVersion": 2, "supportedProtocolVersions": [2]}),
+        json!({"id": "kordlet-negotiate", "type": "response", "command": "negotiate_protocol", "success": true,
+               "data": {"protocolVersion": 2}}),
+        json!({"id": "kordlet-state", "type": "response", "command": "get_state", "success": true,
+               "data": {"sessionId": "omp-session-1", "sessionFile": "/x/s.jsonl"}}),
+        json!({"id": "kordlet-prompt", "type": "response", "command": "prompt", "success": true}),
+        json!({"type": "agent_start"}),
+        json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+        json!({"type": "message_update", "message": {"role": "assistant"},
+               "assistantMessageEvent": {"type": "text_delta", "delta": "Working", "contentIndex": 0}}),
+        json!({"type": "tool_execution_start", "toolCallId": "t1", "toolName": "bash", "args": {"command": "ls"}}),
+        json!({"type": "tool_execution_end", "toolCallId": "t1", "toolName": "bash",
+               "result": {"content": [{"type": "text", "text": "a.rs"}]}}),
+        json!({"type": "some_future_event", "x": 1}),
+        json!({"type": "message_end", "message": assistant(text, "stop")}),
+        json!({"type": "agent_end", "messages": []}),
+    ]
+}
+
+#[tokio::test]
+async fn a_turn_maps_to_canonical_events_with_usage_and_the_session_id() {
+    let bin = bin_dir();
+    let runner = Arc::new(ScriptedRunner::new([scripted(&turn("Done: added it"), 0)]));
+    let mut exec = OmpRpc::new(options(bin.path(), runner, Approvals::Kordlet));
+    let events = run_to_end(&mut exec, implement()).await;
+    assert!(matches!(events.first(), Some(ExecEvent::SessionStarted(s)) if s.provider.is_known()));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ExecEvent::Delta(d) if d.text == "Working"))
+    );
+    let tool = events.iter().rev().find_map(|e| match e {
+        ExecEvent::Entry(en) if en.kind == EntryKind::Tool => Some(en.clone()),
+        _ => None,
+    });
+    assert_eq!(tool.and_then(|t| t.output), Some("a.rs".into()));
+    let Some(ExecEvent::Result(result)) = events.last() else {
+        panic!("no result: {events:?}");
+    };
+    assert_eq!(result.text, "Done: added it");
+    assert_eq!(result.session_id.as_deref(), Some("omp-session-1"));
+    assert_eq!(result.usage.fields["input_tokens"], 100.0);
+    assert_eq!(result.usage.fields["total_cost_usd"], 0.003);
+    assert!(events.iter().any(|e| matches!(e, ExecEvent::Usage(_))));
+}
+
+#[tokio::test]
+async fn a_failed_model_call_is_a_failure_not_a_result() {
+    let bin = bin_dir();
+    let mut frames = turn("");
+    let end = frames.len() - 2;
+    frames[end] = json!({"type": "message_end", "message": {"role": "assistant", "content": [], "stopReason": "error",
+        "errorMessage": "429 rate limit exceeded"}});
+    let runner = Arc::new(ScriptedRunner::new([scripted(&frames, 0)]));
+    let mut exec = OmpRpc::new(options(bin.path(), runner, Approvals::Kordlet));
+    let events = run_to_end(&mut exec, implement()).await;
+    assert!(matches!(events.last(), Some(ExecEvent::Failure(_))), "{events:?}");
+}
+
+fn with_dialog() -> Vec<serde_json::Value> {
+    let mut frames = turn("Finished without it");
+    frames.insert(
+        6,
+        json!({"type": "extension_ui_request", "id": "ui-1", "method": "confirm", "title": "Run git push?",
+               "message": "The agent wants to push"}),
+    );
+    frames
+}
+
+#[tokio::test]
+async fn with_kordlet_approvals_a_dialog_is_declined_and_shown_to_the_owner() {
+    let bin = bin_dir();
+    let runner = Arc::new(ScriptedRunner::new([scripted(&with_dialog(), 0)]));
+    let mut exec = OmpRpc::new(options(bin.path(), runner, Approvals::Kordlet));
+    let events = run_to_end(&mut exec, implement()).await;
+    let asks: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            ExecEvent::ApprovalRequest(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asks.len(), 1, "{events:?}");
+    assert!(asks[0].title.contains("Run git push?"));
+    assert!(matches!(events.last(), Some(ExecEvent::Result(_))));
+}
+
+#[tokio::test]
+async fn with_external_approvals_kordlet_never_answers_or_records_an_approval() {
+    let bin = bin_dir();
+    let runner = Arc::new(ScriptedRunner::new([scripted(&with_dialog(), 0)]));
+    let mut exec = OmpRpc::new(options(bin.path(), runner, Approvals::External));
+    let events = run_to_end(&mut exec, implement()).await;
+    assert!(
+        !events.iter().any(|e| matches!(e, ExecEvent::ApprovalRequest(_))),
+        "{events:?}"
+    );
+    let said: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            ExecEvent::Entry(en) => en.text.clone(),
+            _ => None,
+        })
+        .collect();
+    assert!(said.iter().any(|t| t.contains("its own approval channel")), "{said:?}");
+    assert!(
+        !said
+            .iter()
+            .any(|t| t.contains("approved") || t.contains("declined") || t.contains("Declined")),
+        "no word on whether an approval happened: {said:?}"
+    );
+}
+
+#[tokio::test]
+async fn refusals_are_decided_before_any_process_starts() {
+    let bin = bin_dir();
+    let runner = Arc::new(ScriptedRunner::new(Vec::<Scripted>::new()));
+    let exec = OmpRpc::new(options(bin.path(), runner, Approvals::Kordlet));
+    let mut write = implement();
+    write.sandbox = SandboxMode::WorkspaceWrite;
+    assert!(
+        exec.refusal(&write).is_some(),
+        "omp has no workspace sandbox of its own"
+    );
+    assert!(
+        exec.refusal(&SessionSpec::new("deploy", std::env::temp_dir(), "x"))
+            .is_some()
+    );
+    let mut bad = ExecutorConfig::new("omp");
+    bad.args = vec!["--tools=bash".into()];
+    assert!(exec.validate(&bad).is_err());
+    let mut ok = ExecutorConfig::new("omp");
+    ok.args = vec!["--profile=agent".into()];
+    assert!(exec.validate(&ok).is_ok());
+    assert_eq!(
+        Registry::builtin().by_harness("omp").map(|s| s.id.as_str()),
+        Some("omp")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_steer_reaches_the_running_turn_and_the_session_ends_when_input_closes() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("omp");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+[ "$1" = "--version" ] && { echo "omp/18.19.0"; exit 0; }
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"prompt"'*)
+      echo '{"type":"agent_start"}'
+      echo '{"type":"message_start","message":{"role":"assistant","content":[]}}';;
+    *'"type":"steer"'*)
+      echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done after steer"}],"stopReason":"stop","usage":{"input":1,"output":1}}}'
+      echo '{"type":"agent_end","messages":[]}';;
+    *'"type":"get_state"'*)
+      echo '{"id":"kordlet-state","type":"response","command":"get_state","success":true,"data":{"sessionId":"fake-1"}}';;
+  esac
+done
+exit 0
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = ExecutorConfig::new("omp");
+    config.binary = Some(script.to_string_lossy().into_owned());
+    let mut opts = OmpOptions::system(config, SandboxLayer::None, None);
+    opts.env = Env {
+        path: OsString::from(dir.path()),
+        home: None,
+        os: std::env::consts::OS,
+    };
+    opts.child_env = kordlet_proc::EnvSpec::InheritStripped;
+    let mut exec = OmpRpc::new(opts);
+    let mut stream = exec.events();
+    let handle = exec
+        .start(&test_grant(), implement())
+        .await
+        .expect("the fake omp starts");
+    assert_eq!(handle.transport, "rpc");
+    assert!(handle.steerable && handle.persistent);
+    let input = TurnInput {
+        id: "s1".into(),
+        text: "use the other approach".into(),
+        mode: SteerMode::Queue,
+    };
+    let first = exec.send(input.clone()).await.unwrap();
+    assert!(matches!(first.delivery, Delivery::Live | Delivery::Queued), "{first:?}");
+    assert_eq!(exec.send(input).await.unwrap().delivery, Delivery::Duplicate);
+    let mut events = Vec::new();
+    while let Some(event) = stream.recv().await {
+        let terminal = event.is_terminal();
+        events.push(event);
+        if terminal {
+            break;
+        }
+    }
+    let Some(ExecEvent::Result(result)) = events.last() else {
+        panic!("no result: {events:?}");
+    };
+    assert_eq!(result.text, "done after steer");
+    assert_eq!(result.session_id.as_deref(), Some("fake-1"));
+    let record = exec.close(kordlet_exec::contract::Close::Graceful).await;
+    assert!(record.failure.is_none(), "{record:?}");
+    assert_eq!(record.exit_code, Some(0));
+}

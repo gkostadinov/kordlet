@@ -10,6 +10,7 @@ pub mod codex;
 pub mod contract;
 pub mod events;
 pub mod failure_map;
+pub mod omp;
 pub mod probe;
 pub mod registry;
 pub mod session_links;

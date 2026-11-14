@@ -190,7 +190,7 @@ pub fn retry_rows(
         };
         let allowed: Vec<String> = failover
             .into_iter()
-            .filter(|h| permitted.contains(h) && matches!(h.as_str(), "codex" | "claude"))
+            .filter(|h| permitted.contains(h) && matches!(h.as_str(), "codex" | "claude" | "omp"))
             .collect();
         let harness = job.str("harness").to_string();
         if preserve_harness

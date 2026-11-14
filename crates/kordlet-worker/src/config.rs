@@ -210,7 +210,11 @@ impl WorkerConfig {
             }
             validate_project(project)?;
         }
-        if !self.harnesses.keys().all(|h| h == "codex" || h == "claude") {
+        if !self
+            .harnesses
+            .keys()
+            .all(|h| matches!(h.as_str(), "codex" | "claude" | "omp"))
+        {
             return err("Unsupported worker harness");
         }
         Ok(())

@@ -52,6 +52,7 @@ allow = [
   "modelcontextprotocol.io",
   "npmjs.com",
   "npmjs.org",
+  "omp.sh",
   "openai.com",
   "pypi.org",
   "python.org",

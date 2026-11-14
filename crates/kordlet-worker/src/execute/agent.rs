@@ -122,6 +122,11 @@ impl DriverFactory for SystemDrivers {
                 opts.child_env = sandbox.env.clone();
                 Ok(Box::new(CodexAppServer::new(opts)))
             }
+            "omp" => {
+                let mut opts = kordlet_exec::omp::rpc::OmpOptions::system(config, sandbox.layer, launch);
+                opts.child_env = sandbox.env.clone();
+                Ok(Box::new(kordlet_exec::omp::rpc::OmpRpc::new(opts)))
+            }
             _ => Err("Requested harness is not locally enrolled".into()),
         }
     }
@@ -132,6 +137,7 @@ pub fn executor_config(harness: &str, settings: &Value) -> Result<ExecutorConfig
     let provider = match harness {
         "claude" => "claude-code",
         "codex" => "codex",
+        "omp" => "omp",
         _ => return Err("Requested harness is not locally enrolled".into()),
     };
     let mut cfg = ExecutorConfig::new(provider);
@@ -156,6 +162,14 @@ pub fn executor_config(harness: &str, settings: &Value) -> Result<ExecutorConfig
         .is_none_or(|v| v == &Value::Bool(true));
     cfg.model = text("model");
     cfg.effort = text("reasoning_effort");
+    // Where the agent's approvals happen: the owner's enrollment says `external` for an agent that asks through
+    // its own channel (Swifty); Kordlet then never answers or records an approval for it.
+    cfg.approvals = match settings.get("approvals") {
+        None | Some(Value::Null) => kordlet_exec::registry::Approvals::Kordlet,
+        Some(v) if v == "kordlet" => kordlet_exec::registry::Approvals::Kordlet,
+        Some(v) if v == "external" => kordlet_exec::registry::Approvals::External,
+        Some(_) => return Err("approvals must be `kordlet` or `external`".into()),
+    };
     Ok(cfg)
 }
 
