@@ -1,0 +1,140 @@
+//! P10-02: mission control's core loop in a real browser (Playwright, at the version in `web/package-lock.json`)
+//! against a Rust controller served on loopback: ask a status question, create a card and watch it move by patches,
+//! act on a blocked run from the inbox, keep a draft across a reload. The spec is `web/tests/core-loop.spec.js`.
+//!
+//! The test needs `npm --prefix web ci` and Playwright's Chromium (`npx --prefix web playwright install chromium`);
+//! without them it says so and passes, so a machine without Node still runs the rest of the suite.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use kordlet_api::auth::identity::{Auth, AuthConfig, AuthSettings, Tokens};
+use kordlet_api::server::{Listeners, app, serve};
+use kordlet_api::state::{ApiConfig, AppState};
+use kordlet_domain::entities::card::Card;
+use kordlet_domain::entities::run::{Run, V1Entity};
+use kordlet_domain::entities::step::Step;
+use kordlet_journal::{Journal, OpenOpts};
+use kordlet_secrets::Secret;
+use kordlet_types::{Clock, FailureCode, GateResult, TsUs, rfc3339};
+use serde_json::{Value, json};
+
+const ADMIN: &str = "admin-token-for-web-tests-0123456789abcdef";
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn put<T: V1Entity>(journal: &Journal, entity: &T) {
+    let id = entity.doc_id().expect("an id");
+    let doc = entity.to_doc(&id, 1);
+    journal
+        .writer()
+        .submit(move |tx| tx.put_entity(&doc))
+        .wait()
+        .expect("stored");
+}
+
+fn classify(_result: &Value, _stage: &str) -> (Option<FailureCode>, Option<GateResult>) {
+    (None, None)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_core_loop_runs_in_a_browser_against_a_rust_controller() {
+    let web = repo_root().join("web");
+    if !web.join("node_modules/@playwright/test").is_dir() {
+        eprintln!("skipped: run `npm --prefix web ci` and `npx --prefix web playwright install chromium` first");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(kordlet_proc::clock::SystemClock);
+    let mut opts = OpenOpts::new(clock.clone());
+    opts.indexes = kordlet_domain::indexes();
+    let journal = Journal::open(dir.path(), opts).unwrap();
+    let now = clock.now();
+    let iso = |back_s: i64| rfc3339(TsUs(now.0 - back_s * TsUs::SECOND));
+    put(
+        &journal,
+        &Card::from_v1(
+            &json!({"id": "card-blocked", "project": "demo", "title": "Fix the login page",
+            "lane": "implement", "run_id": "run-blocked", "revision": 1, "run_history": [],
+            "created_at": iso(3600), "updated_at": iso(600)}),
+        )
+        .unwrap(),
+    );
+    put(
+        &journal,
+        &Run::from_v1(
+            &json!({"id": "run-blocked", "project": "demo", "idea": "Fix the login page",
+            "status": "blocked", "card_id": "card-blocked", "cycle": 1, "created_at": iso(3600),
+            "updated_at": iso(600), "summary": "The tests failed twice"}),
+        )
+        .unwrap(),
+    );
+    put(
+        &journal,
+        &Step::from_v1(&json!({"id": "job-blocked", "run_id": "run-blocked", "project": "demo",
+            "stage": "implement", "status": "failed", "attempt": 2, "max_attempts": 2, "cycle": 1,
+            "result": {"ok": false, "summary": "The tests failed twice"}, "created_at": iso(3000)}))
+        .unwrap(),
+    );
+    let mut config = kordlet_controller::Config::default();
+    config.domain.projects.insert(
+        "demo".into(),
+        json!({"authorization": "Browser test project", "allowed_harnesses": ["claude", "codex"]}),
+    );
+    let handle = kordlet_testkit::sut::start_controller_with(config, journal.clone(), clock.clone());
+    let public =
+        kordlet_net::listen::tcp(SocketAddr::from(([127, 0, 0, 1], 0)), kordlet_net::NetPolicy::new()).unwrap();
+    let port = public.local_addr().unwrap().port();
+    let origin = format!("http://localhost:{port}");
+    let settings = AuthSettings::new(&AuthConfig {
+        rp_id: "localhost".into(),
+        origin: origin.clone(),
+        ..AuthConfig::default()
+    })
+    .unwrap();
+    let tokens = Tokens {
+        admin: Some(Secret::from_string(ADMIN.into())),
+        workers: Vec::new(),
+        brains: Vec::new(),
+    };
+    let auth = Auth::new(
+        journal.clone(),
+        clock.clone(),
+        settings,
+        tokens,
+        vec!["127.0.0.1".parse().unwrap()],
+    );
+    let session = auth.open_session("browser-test-passkey").await.unwrap();
+    let state = AppState {
+        controller: handle,
+        journal,
+        auth,
+        cfg: Arc::new(ApiConfig::default()),
+        v1_classify: Some(classify as kordlet_api::state::V1Classify),
+    };
+    let router = app(state, vec![kordlet_compat_v1::routes()]);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve(router, Listeners { public, worker: None }, async move {
+        let _ = stopped.await;
+    }));
+    let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
+    let output = tokio::process::Command::new(npx)
+        .args(["playwright", "test", "tests/core-loop.spec.js"])
+        .current_dir(&web)
+        .env("KORDLET_BASE_URL", &origin)
+        .env("KORDLET_SESSION", &session)
+        .output()
+        .await
+        .expect("npx runs");
+    let _ = stop.send(());
+    let _ = server.await;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "the browser run failed:\n{text}");
+}

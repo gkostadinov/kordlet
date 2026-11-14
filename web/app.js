@@ -69,6 +69,7 @@ export function createApp(o = {}) {
         store.apply(f);
         if (f.event === "resync") void reload();
       },
+      onState: (s) => store.emit("stream", s),
     });
   }
 

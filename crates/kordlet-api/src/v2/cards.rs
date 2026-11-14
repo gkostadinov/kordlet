@@ -244,8 +244,16 @@ async fn post_card(
     v1.insert("project".into(), json!(create.project));
     v1.insert("title".into(), json!(create.title));
     v1.insert("description".into(), json!(create.description));
-    if let Some(lane) = &create.lane {
-        v1.insert("lane".into(), json!(lane));
+    // v1 starts every new card at once unless told not to; `backlog` is the v2 way of saying "wait".
+    match create.lane.as_deref() {
+        Some("backlog") => {
+            v1.insert("lane".into(), json!("backlog"));
+            v1.insert("start_immediately".into(), json!(false));
+        }
+        Some(lane) => {
+            v1.insert("lane".into(), json!(lane));
+        }
+        None => {}
     }
     if let Some(branch) = &create.target_branch {
         v1.insert("target_branch".into(), json!(branch));

@@ -259,6 +259,16 @@ async fn a_card_is_created_once_per_key_and_a_reused_key_with_another_body_confl
     );
     let (_, page) = Call::get("/api/v2/cards?project=demo").send(&router).await;
     assert_eq!(page["items"].as_array().unwrap().len(), 3);
+    let (status, waiting) = Call::post(
+        "/api/v2/cards",
+        "create-backlog",
+        json!({"project": "demo", "title": "Later", "description": "Not yet", "lane": "backlog"}),
+    )
+    .send(&router)
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(waiting["lane"], "backlog", "a backlog card waits");
+    assert!(waiting["run_id"].is_null());
 }
 
 #[tokio::test]

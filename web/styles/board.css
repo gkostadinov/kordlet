@@ -1,0 +1,14 @@
+/* The board: the new-card form, then the lanes side by side. */
+.new-card { display: grid; grid-template-columns: 1fr 2fr; gap: var(--space-2); max-width: 900px; margin-bottom: var(--space-5); }
+.new-card textarea { grid-column: 1 / -1; }
+.new-card button { justify-self: start; }
+.lanes { display: grid; grid-template-columns: repeat(6, minmax(180px, 1fr)); gap: var(--space-3); overflow-x: auto; }
+.lane h3 { margin: 0 0 var(--space-2); font-size: var(--font-size-md); color: var(--muted); }
+.lane-cards { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-2); }
+.card { padding: var(--space-3); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md);
+  display: grid; gap: var(--space-1); }
+.card-meta { font-size: var(--font-size-sm); color: var(--muted); }
+.tone-working { border-left: 3px solid var(--running); }
+.tone-needs-you { border-left: 3px solid var(--attention); }
+.tone-failed { border-left: 3px solid var(--failed); }
+.tone-done { border-left: 3px solid var(--success); }

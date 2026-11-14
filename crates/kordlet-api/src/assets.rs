@@ -81,6 +81,28 @@ pub fn lookup(path: &str) -> Option<(&'static [u8], &'static str)> {
     file(&format!("{STATIC_ROOT}/hub/{name}")).map(|b| (b, kind))
 }
 
+/// The directory the v2 mission control is served from, relative to the repository.
+pub const WEB_ROOT: &str = "web";
+
+/// The v2 mission control (`BUILD_PLAN` P10-02) under `/app/`: `/app` and `/app/` are `index.html`; `/app/<path>` is a
+/// file of `web/` whose path segments match `[a-z0-9][a-z0-9_.-]{0,80}` and whose suffix is one of v1's. The
+/// package files and type declarations are not served.
+pub fn lookup_app(path: &str) -> Option<(&'static [u8], &'static str)> {
+    let rest = match path {
+        "/app" | "/app/" => "index.html",
+        _ => path.strip_prefix("/app/")?,
+    };
+    if !rest.split('/').all(valid_hub_name)
+        || rest.ends_with(".d.ts")
+        || matches!(rest, "package.json" | "package-lock.json" | "tsconfig.json")
+    {
+        return None;
+    }
+    let name = rest.rsplit('/').next().unwrap_or(rest);
+    let kind = hub_content_type(name)?;
+    file(&format!("{WEB_ROOT}/{rest}")).map(|b| (b, kind))
+}
+
 /// Whether v1 treats `path` as a static path (served without authentication).
 pub fn is_asset_path(path: &str) -> bool {
     matches!(
@@ -94,11 +116,13 @@ pub fn is_asset_path(path: &str) -> bool {
             | "/sw.js"
             | "/icon.svg"
     ) || path.starts_with("/hub/")
+        || path == "/app"
+        || path.starts_with("/app/")
 }
 
 /// The reply for a static path.
 pub fn serve(path: &str) -> Response {
-    match lookup(path) {
+    match lookup(path).or_else(|| lookup_app(path)) {
         Some((bytes, kind)) => {
             let mut response = (StatusCode::OK, bytes).into_response();
             response
@@ -144,12 +168,29 @@ pub fn routes() -> Router<AppState> {
     ] {
         router = router.route(path, get(fixed));
     }
-    router.route("/hub/{*name}", get(hub_file))
+    router
+        .route("/hub/{*name}", get(hub_file))
+        .route("/app", get(fixed))
+        .route("/app/", get(fixed))
+        .route("/app/{*path}", get(fixed))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_v2_app_is_served_under_app_and_its_package_files_are_not() {
+        assert!(is_asset_path("/app/") && is_asset_path("/app/core/store.js"));
+        for refused in [
+            "/app/../Cargo.toml",
+            "/app/package.json",
+            "/app/core/types.d.ts",
+            "/app/core/Store.js",
+        ] {
+            assert!(lookup_app(refused).is_none(), "{refused}");
+        }
+    }
 
     #[test]
     fn list_is_sorted_and_unique() {

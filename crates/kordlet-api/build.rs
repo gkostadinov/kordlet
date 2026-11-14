@@ -1,5 +1,6 @@
 //! Generates the list of embedded static assets: every file under `swarmhub/static/` and, once it exists, `web/`,
-//! sorted by path, so adding a file needs no code change. Hidden files (names starting with a dot) are skipped.
+//! sorted by path, so adding a file needs no code change. Hidden files (names starting with a dot), `node_modules`,
+//! `tests` directories and `*.test.js` files are skipped.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,9 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') {
+        let name = name.to_string_lossy();
+        // Hidden files, installed packages and test files are never embedded.
+        if name.starts_with('.') || name == "node_modules" || name == "tests" || name.ends_with(".test.js") {
             continue;
         }
         let path = entry.path();

@@ -319,7 +319,9 @@ fn repo_root() -> std::path::PathBuf {
 
 fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<String>) {
     for entry in std::fs::read_dir(dir).unwrap().flatten() {
-        if entry.file_name().to_string_lossy().starts_with('.') {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // The same names build.rs leaves out: hidden files, installed packages and tests.
+        if name.starts_with('.') || name == "node_modules" || name == "tests" || name.ends_with(".test.js") {
             continue;
         }
         let path = entry.path();

@@ -1,0 +1,18 @@
+/* The frame: top bar, navigation, the stream banner, regions and toasts. */
+.app { display: flex; flex-direction: column; min-height: 100vh; }
+.top { display: flex; align-items: center; gap: var(--space-4); padding: var(--space-3) var(--space-4);
+  background: var(--surface); border-bottom: 1px solid var(--border); }
+.brand { font-weight: 600; }
+.nav { display: flex; gap: var(--space-2); }
+.nav button { border-color: transparent; background: transparent; }
+.nav button[aria-current] { background: var(--queued-bg); }
+.badge:not(:empty) { margin-left: var(--space-2); padding: 0 var(--space-2); border-radius: var(--radius-pill);
+  background: var(--attention); color: var(--on-ink); font-size: var(--font-size-sm); }
+.banner { padding: var(--space-2) var(--space-4); background: var(--attention-bg); color: var(--attention); }
+.signin { max-width: 420px; margin: var(--space-7) auto; text-align: center; }
+.regions { flex: 1; padding: var(--space-4); }
+.region:not([data-active]) { display: none; }
+.toasts { position: fixed; right: var(--space-4); bottom: var(--space-4); display: grid; gap: var(--space-2); }
+.toast { padding: var(--space-2) var(--space-4); border-radius: var(--radius-md); background: var(--surface);
+  border: 1px solid var(--border-strong); }
+.toast-error { border-color: var(--failed); color: var(--failed); }

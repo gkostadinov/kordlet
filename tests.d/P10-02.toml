@@ -1,0 +1,6 @@
+# Rust tests added by work package P10-02, per crate. See docs/v2/README.md.
+package = "P10-02"
+
+[added]
+kordlet-api = 1
+kordlet-testkit = 1

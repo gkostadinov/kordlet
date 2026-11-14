@@ -7,7 +7,7 @@
     "target": "ES2022",
     "module": "ES2022",
     "moduleResolution": "Bundler",
-    "lib": ["ES2022", "DOM"],
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "skipLibCheck": true
   },
   "include": ["app.js", "core/**/*.js", "core/**/*.d.ts", "src/**/*.js"],

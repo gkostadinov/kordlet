@@ -74,11 +74,13 @@ export function createClient(options = {}) {
       data = null;
     }
     if (!response.ok) {
+      // v2's envelope, or v1's plain `{"error": "text"}` from the routes the facade still serves.
       const e = data && data.error && typeof data.error === "object" ? data.error : null;
+      const v1 = data && typeof data.error === "string" ? data.error : null;
       throw new ApiError(
         response.status,
         e ? String(e.code) : "http_" + response.status,
-        e ? String(e.message) : response.statusText || "Request failed",
+        e ? String(e.message) : v1 ?? (response.statusText || "Request failed"),
         e ? e.detail : undefined,
       );
     }
