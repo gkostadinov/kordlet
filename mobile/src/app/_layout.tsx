@@ -21,6 +21,7 @@ function Navigation() {
     if (!ready || !connection) return undefined;
     return onNotificationTap((target) => {
       if (target.screen === "card") router.push({ pathname: "/live/[id]", params: { id: target.id } });
+      else if (target.screen === "run") router.push({ pathname: "/run/[id]", params: { id: target.id } });
       else router.push("/(tabs)/inbox");
     });
   }, [ready, connection]);
