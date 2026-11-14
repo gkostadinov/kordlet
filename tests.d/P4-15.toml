@@ -3,4 +3,6 @@ package = "P4-15"
 
 [added]
 kordlet-cli = 1
+kordlet-exec = 2
 kordlet-testkit = 1
+kordlet-worker = 1

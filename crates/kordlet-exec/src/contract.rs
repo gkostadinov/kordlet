@@ -554,7 +554,7 @@ fn scan_event(event: &ExecEvent, case: &Case, seen: &mut Scan, out: &mut Vec<Str
         ExecEvent::Result(result) => {
             seen.terminals += 1;
             seen.result_text = Some(result.text.clone());
-            if result.text.chars().count() > crate::events::TEXT_CHARS {
+            if result.text.chars().count() > crate::events::result_chars(&case.stage) {
                 out.push("the result text is over its bound".into());
             }
         }

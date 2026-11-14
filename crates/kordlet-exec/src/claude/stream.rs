@@ -45,7 +45,7 @@ use crate::contract::{
 };
 use crate::events::{
     EntryKind, EntryStatus, ExecEvent, ExecEventSender, ExecEventStream, TEXT_CHARS, TranscriptState, TurnResult,
-    UsageDelta, clip, sum_usage, transcript_entries, usage_fields,
+    UsageDelta, clip, result_chars, sum_usage, transcript_entries, usage_fields,
 };
 use crate::failure_map::{DriverSignal, FailureMap, V1FailureMap, diagnose};
 use crate::probe::{self, Env, ProbeRunner};
@@ -955,7 +955,7 @@ impl Core {
         };
         let turns = self.steering.turns();
         if ok {
-            let text = clip(&self.final_text, TEXT_CHARS, &self.secrets_ref(), false);
+            let text = clip(&self.final_text, result_chars(&self.stage), &self.secrets_ref(), false);
             let event = ExecEvent::Result(TurnResult {
                 text,
                 session_id: self.session_id.clone(),

@@ -592,3 +592,36 @@ proptest! {
         }
     }
 }
+
+/// A plan's final answer is a structured document read whole: one above v1's 24000-character summary bound arrives
+/// intact, while another stage's answer keeps v1's 24000 characters (`adapters.run_agent`'s `final_limit`).
+#[tokio::test]
+async fn a_plan_above_24000_characters_arrives_whole_and_other_answers_keep_v1_s_bound() {
+    let text = format!(
+        r#"{{"summary": "plan", "tasks": [{{"prompt": "{}"}}]}}"#,
+        "p".repeat(30_000)
+    );
+    let lines = vec![
+        r#"{"type":"thread.started","thread_id":"sess-fixture-0001"}"#.to_string(),
+        serde_json::json!({"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": text}})
+            .to_string(),
+        r#"{"type":"turn.completed","usage":{"input_tokens":1}}"#.to_string(),
+    ];
+    for (stage, expected) in [
+        ("plan", text.clone()),
+        ("implement", text.chars().take(24_000).collect::<String>() + "…"),
+    ] {
+        let bin = bin_dir();
+        let runner = Arc::new(ScriptedRunner::new([scripted(&lines, 0)]));
+        let mut exec = CodexExec::new(options(bin.path(), runner, "exec"));
+        let mut stream = exec.events();
+        exec.start(&test_grant(), SessionSpec::new(stage, std::env::temp_dir(), "go"))
+            .await
+            .unwrap();
+        let events = drain(&mut exec, &mut stream).await;
+        let Some(ExecEvent::Result(result)) = events.last() else {
+            panic!("no result: {events:?}");
+        };
+        assert_eq!(result.text, expected, "{stage}");
+    }
+}

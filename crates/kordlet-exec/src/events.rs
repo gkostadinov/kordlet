@@ -19,6 +19,14 @@ use tokio::sync::mpsc;
 
 /// Bound of a text entry, in characters (`adapters.TEXT_CHARS`).
 pub const TEXT_CHARS: usize = 16_000;
+/// Bound of a turn's final result outside the planning stages: v1's `adapters.MAX_SUMMARY_CHARS` (24000) plus the one
+/// character [`clip`] spends on its cut mark, so the first 24000 characters of a long answer survive whole.
+pub const RESULT_CHARS: usize = 24_001;
+/// Bound of a planning stage's final result (`plan`, `brainstorm`): v1's `final_limit` in `adapters.run_agent`, one
+/// over the structured answer's bound (`brainstorm.MAX_RESPONSE_CHARS`, 80000). A plan of any size the worker accepts
+/// arrives whole; a longer one arrives over that bound and is refused as a whole, never cut into a shorter document
+/// that might still parse.
+pub const PLAN_RESULT_CHARS: usize = 80_001;
 /// Bound of a tool output (`adapters.OUTPUT_CHARS`).
 pub const OUTPUT_CHARS: usize = 8_000;
 /// Bound of a tool input (`adapters.INPUT_CHARS`).
@@ -261,10 +269,20 @@ pub struct ChildSession {
     pub title: String,
 }
 
+/// The bound of a stage's final result text: [`PLAN_RESULT_CHARS`] for `plan` and `brainstorm`, whose answer is a
+/// structured document read whole, [`RESULT_CHARS`] for every other stage (v1 `adapters.run_agent`'s `final_limit`).
+pub fn result_chars(stage: &str) -> usize {
+    if matches!(stage, "plan" | "brainstorm") {
+        PLAN_RESULT_CHARS
+    } else {
+        RESULT_CHARS
+    }
+}
+
 /// The result of a turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnResult {
-    /// The final text, clipped to [`TEXT_CHARS`].
+    /// The final text, clipped to [`result_chars`] of the session's stage.
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,

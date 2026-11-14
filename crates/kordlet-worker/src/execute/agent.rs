@@ -1906,9 +1906,10 @@ pub(crate) fn shape_result(
     } else if out.ok && matches!(stage, "plan" | "brainstorm") {
         "Structured planning response".into()
     } else {
+        // v1 `adapters.MAX_SUMMARY_CHARS`: a review verdict of up to 12000 characters fits with room to spare.
         kordlet_secrets::redact::redact_with(&run.text, secrets)
             .chars()
-            .take(8000)
+            .take(24_000)
             .collect()
     };
     if let Some(error) = run.error {
@@ -2093,6 +2094,19 @@ pub fn workspace_git(host: &WorkerHost) -> &Git {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// The schema of each structured stage reaches Claude as v1's exact `--json-schema` text.
+    #[test]
+    fn every_stage_schema_is_passed_to_claude_as_v1_wrote_it() {
+        use kordlet_exec::claude::argv::{V1_BRAINSTORM_SCHEMA, V1_PLAN_SCHEMA, V1_REVIEW_SCHEMA, schema_text};
+        for (stage, literal) in [
+            ("plan", V1_PLAN_SCHEMA),
+            ("review", V1_REVIEW_SCHEMA),
+            ("brainstorm", V1_BRAINSTORM_SCHEMA),
+        ] {
+            assert_eq!(schema_text(&stage_schema(stage).unwrap()), literal, "{stage}");
+        }
+    }
+
     #[test]
     fn a_fresh_account_reading_survives_an_unavailable_one_and_expires_with_its_reset() {
         let now = TsUs(1_900_000_000_000_000);

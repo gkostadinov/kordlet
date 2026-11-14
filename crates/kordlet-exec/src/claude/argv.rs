@@ -56,6 +56,24 @@ pub fn effective_mode(stage: &str, requested: SandboxMode) -> SandboxMode {
     }
 }
 
+/// v1's `--json-schema` text for a plan: `json.dumps(adapters._plan_schema(), separators=(",", ":"))`, byte for byte.
+pub const V1_PLAN_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"properties":{"summary":{"type":"string","maxLength":2000},"tasks":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"title":{"type":"string","minLength":1,"maxLength":240},"prompt":{"type":"string","minLength":1,"maxLength":12000},"harness":{"enum":["codex","claude"]},"depends_on":{"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"maxItems":12},"requirements":{"type":"object","additionalProperties":false,"properties":{"worker_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"machines":{"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"maxItems":12},"capabilities":{"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"maxItems":12}}}},"required":["id","title","prompt","harness","depends_on"]},"minItems":1,"maxItems":12}},"required":["summary","tasks"]}"#;
+/// v1's `--json-schema` text for a review verdict: `json.dumps(adapters._review_schema(), separators=(",", ":"))`.
+pub const V1_REVIEW_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"properties":{"approved":{"type":"boolean"},"summary":{"type":"string","maxLength":12000}},"required":["approved","summary"]}"#;
+/// v1's `--json-schema` text for a brainstorm reply: `json.dumps(brainstorm.response_schema(), separators=(",", ":"))`.
+pub const V1_BRAINSTORM_SCHEMA: &str = r#"{"type":"object","properties":{"summary":{"type":"string","minLength":1,"maxLength":8000},"questions":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"prompt":{"type":"string","minLength":1,"maxLength":2000},"type":{"enum":["text","single_choice","multi_choice"]},"required":{"type":"boolean"},"options":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"label":{"type":"string","minLength":1,"maxLength":240},"description":{"type":"string","minLength":0,"maxLength":500}},"required":["id","label","description"],"additionalProperties":false},"maxItems":12}},"required":["id","prompt","type","required","options"],"additionalProperties":false},"maxItems":12},"plan":{"anyOf":[{"type":"object","properties":{"summary":{"type":"string","minLength":0,"maxLength":2000},"tasks":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"title":{"type":"string","minLength":1,"maxLength":240},"prompt":{"type":"string","minLength":1,"maxLength":12000},"depends_on":{"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"maxItems":12},"acceptance_criteria":{"type":"array","items":{"type":"string","minLength":1,"maxLength":500},"maxItems":8}},"required":["id","title","prompt","depends_on","acceptance_criteria"],"additionalProperties":false},"minItems":1,"maxItems":12}},"required":["summary","tasks"],"additionalProperties":false},{"type":"null"}]}},"required":["summary","questions","plan"],"additionalProperties":false}"#;
+
+/// The `--json-schema` argument for a schema. A schema equal to one of v1's is passed as v1's exact text (its key
+/// order and spacing), so the CLI sees the same arguments from either worker; any other schema is compact JSON.
+pub fn schema_text(schema: &Value) -> String {
+    for literal in [V1_PLAN_SCHEMA, V1_REVIEW_SCHEMA, V1_BRAINSTORM_SCHEMA] {
+        if serde_json::from_str::<Value>(literal).is_ok_and(|v| &v == schema) {
+            return literal.to_string();
+        }
+    }
+    schema.to_string()
+}
+
 /// Words in an enrollment argument that would override managed settings or the stage's isolation.
 const FORBIDDEN: [&str; 17] = [
     "danger",
@@ -185,7 +203,7 @@ pub fn build(spec: &ArgvSpec<'_>) -> Result<Vec<String>, ArgvError> {
             "--allowedTools".into(),
             "Read,Grep,Glob".into(),
         ]);
-        let schema = spec.schema.map(|s| s.to_string());
+        let schema = spec.schema.map(schema_text);
         if matches!(stage, "plan" | "review")
             && let Some(schema) = &schema
         {
@@ -283,6 +301,28 @@ mod tests {
         assert!(argv.contains(&"--replay-user-messages".to_string()));
         assert!(argv.windows(2).any(|w| w == ["--permission-mode", "bypassPermissions"]));
         assert!(argv.windows(2).any(|w| w == ["--effort", "high"]));
+    }
+
+    /// Parity mode passes the CLI v1's arguments byte for byte: a v1 schema keeps v1's key order and spacing, which
+    /// a `serde_json::Value` (sorted keys) would lose.
+    #[test]
+    fn a_v1_schema_is_passed_as_v1_wrote_it() {
+        for (stage, literal) in [
+            ("plan", V1_PLAN_SCHEMA),
+            ("review", V1_REVIEW_SCHEMA),
+            ("brainstorm", V1_BRAINSTORM_SCHEMA),
+        ] {
+            let schema: Value = serde_json::from_str(literal).unwrap();
+            assert_ne!(schema.to_string(), literal, "a sorted Value differs from v1's text");
+            let mut s = spec(stage);
+            s.schema = Some(&schema);
+            let argv = build(&s).unwrap();
+            let at = argv.iter().position(|a| a == "--json-schema").expect(stage);
+            assert_eq!(argv[at + 1], literal, "{stage}");
+        }
+        assert!(V1_PLAN_SCHEMA.contains(r#""minItems":1,"maxItems":12"#));
+        let other = serde_json::json!({"type": "object", "required": []});
+        assert_eq!(schema_text(&other), r#"{"required":[],"type":"object"}"#);
     }
 
     #[test]

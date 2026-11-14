@@ -48,7 +48,7 @@ use crate::contract::{
 };
 use crate::events::{
     Delta, EntryKind, EntryStatus, ExecEvent, ExecEventSender, ExecEventStream, PermissionRequest, TEXT_CHARS,
-    TranscriptState, TurnResult, UsageDelta, clip, sum_usage,
+    TranscriptState, TurnResult, UsageDelta, clip, result_chars, sum_usage,
 };
 use crate::failure_map::{DriverSignal, FailureMap, V1FailureMap, diagnose};
 use crate::probe::{self, Env, ProbeRunner};
@@ -592,7 +592,7 @@ impl Core {
         let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
         if ok {
             let event = ExecEvent::Result(TurnResult {
-                text: clip(&self.final_text, TEXT_CHARS, &refs, false),
+                text: clip(&self.final_text, result_chars(&self.stage), &refs, false),
                 session_id: self.session_id.clone(),
                 is_error: false,
                 turn: turns,
