@@ -1,6 +1,6 @@
 //! P10-04: approvals, memory and learning in a real browser (Playwright, at the version in `web/package-lock.json`)
 //! against a Rust controller served on loopback: a tier 2 approval approved in place, a tier 3 one sent to its own
-//! page and declined there, memory searched with its notes, and the learning lists. The spec is
+//! page and declined there, memory searched with its notes, the learning lists, a campaign's brief and a machine. The spec is
 //! `web/tests/approvals.spec.js`.
 //!
 //! The test needs `npm --prefix web ci` and Playwright's Chromium (`npx --prefix web playwright install chromium`);
@@ -47,6 +47,15 @@ async fn approvals_memory_and_learning_run_in_a_browser_against_a_rust_controlle
     opts.indexes = kordlet_domain::indexes();
     let journal = Journal::open(dir.path(), opts).unwrap();
     let now = clock.now();
+    let worker = kordlet_domain::entities::worker::Worker::from_v1(&json!({"id": "mac-worker", "machine": "MacBook",
+        "harnesses": ["claude", "codex"], "projects": ["demo"], "capacity": 2, "version": "0.2.0"}))
+    .unwrap();
+    let worker_doc = kordlet_domain::entities::run::V1Entity::to_doc(&worker, "mac-worker", 1);
+    journal
+        .writer()
+        .submit(move |tx| tx.put_entity(&worker_doc))
+        .wait()
+        .unwrap();
     let mut config = kordlet_controller::Config::default();
     config.domain.projects.insert(
         "demo".into(),
@@ -90,6 +99,18 @@ async fn approvals_memory_and_learning_run_in_a_browser_against_a_rust_controlle
             .await
             .expect("the approval is requested");
     }
+    handle
+        .submit(Submission::new(
+            Command::Campaign(kordlet_domain::campaign::Cmd::Create {
+                id: "faster-tests".into(),
+                objective: "Halve the test suite's wall-clock".into(),
+                predicate: "suite_seconds < 300".into(),
+                invariants: vec!["No test is skipped to get there".into()],
+            }),
+            Actor::new("owner"),
+        ))
+        .await
+        .expect("the campaign is created");
     let memory = Memory::new(kordlet_memory::schema::open(&dir.path().join("memory.db")).unwrap());
     let statement = "the exporter of demo writes CSV files";
     let bytes = statement.as_bytes().to_vec();

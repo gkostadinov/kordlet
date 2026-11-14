@@ -70,4 +70,19 @@ test("approvals with what they would do, memory and learning", async ({ page }) 
   await expect(learning.locator(".changes")).toContainText("Nothing here yet.");
   await learning.getByRole("tab", { name: "Reverted" }).click();
   await expect(learning.getByRole("tab", { name: "Reverted" })).toHaveAttribute("aria-selected", "true");
+
+  // Campaigns: the list, and the brief a session of one is told.
+  await page.getByRole("button", { name: "Campaigns" }).click();
+  const campaigns = page.locator('[data-region="campaigns"]');
+  await campaigns.getByRole("button", { name: "faster-tests" }).click();
+  await expect(campaigns.locator(".brief")).toContainText("Halve the test suite's wall-clock");
+  await expect(campaigns.locator(".brief")).toContainText("No test is skipped to get there");
+
+  // Machines: slots, harnesses with their permission mode, and the bypass badge.
+  await page.getByRole("button", { name: "Machines" }).click();
+  const machine = page.locator('[data-machine="mac-worker"]');
+  await expect(machine.locator("h3")).toHaveText("MacBook");
+  await expect(machine.locator(".bypass")).toBeVisible();
+  await expect(machine).toContainText("claude: bypasses permission checks");
+  await expect(machine).toContainText("Attested routes: not recorded yet.");
 });

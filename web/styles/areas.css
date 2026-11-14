@@ -26,3 +26,13 @@
 .dispute { border-left: 3px solid var(--failed); padding-left: var(--space-3); }
 .change { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: baseline; }
 .change p { flex-basis: 100%; }
+.campaigns { list-style: none; padding: 0; display: grid; gap: var(--space-1); }
+.brief h4 { margin: var(--space-3) 0 var(--space-1); }
+.machines { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: var(--space-3); }
+.machine { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-3); }
+.machine header { display: flex; gap: var(--space-2); align-items: baseline; flex-wrap: wrap; }
+.machine h3 { margin: 0; }
+.machine p, .machine-harnesses { margin: var(--space-1) 0; }
+.pill { padding: 0 var(--space-2); border-radius: var(--radius-pill); background: var(--queued-bg); font-size: var(--font-size-sm); }
+.pill.ok { background: var(--success-bg); color: var(--success); }
+.pill.warn { background: var(--attention-bg); color: var(--attention); }
