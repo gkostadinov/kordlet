@@ -6,6 +6,7 @@
 //! ```text
 //! cargo xtask conformance --sut python --area core [--filter <text>] [--jobs <n>] [--keep]
 //! cargo xtask conformance --sut rust-controller --area pipeline --drill flip [--seed <n>] [--flags <a,b>]
+//! cargo xtask conformance --sut rust --area leases --drill handback [--seed <n>]   # with Rust workers
 //! cargo xtask conformance --in-scope        # what `cargo xtask ci` runs
 //! cargo xtask conformance --pure <policy>   # the differential property tests of one policy
 //! ```
@@ -16,8 +17,9 @@
 //!
 //! `--drill flip` starts each scenario on the Python controller and flips authority to the Rust controller at a step
 //! boundary chosen from the seed; `--drill handback` starts on Rust and hands authority back to Python
-//! (`kordlet_testkit::rust_controller_sut::Drill`). Without `--seed` one is drawn from the clock; it is printed, and a
-//! failed scenario's report names the command that replays it.
+//! (`kordlet_testkit::rust_controller_sut::Drill`). With `--sut rust-controller` the process workers are v1's Python
+//! worker; with `--sut rust` they are the Rust worker, which keeps running across the move. Without `--seed` one is
+//! drawn from the clock; it is printed, and a failed scenario's report names the command that replays it.
 
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -71,7 +73,8 @@ const POLICIES: &[&str] = &["recovery", "publication", "eligibility", "destinati
 
 /// The drills, and the systems under test that have them.
 const DRILLS: &[&str] = &["flip", "handback"];
-const DRILL_SUTS: &[&str] = &["rust-controller"];
+/// `rust-controller` drills with Python workers, `rust` with Rust workers.
+const DRILL_SUTS: &[&str] = &["rust-controller", "rust"];
 
 /// An authority drill: which one and its seed.
 #[derive(Debug, PartialEq)]
@@ -417,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn a_drill_takes_its_kind_and_seed_and_runs_on_the_rust_controller_only() {
+    fn a_drill_takes_its_kind_and_seed_and_runs_with_python_or_rust_workers() {
         assert_eq!(
             parse_args(&args(&[
                 "--sut",
@@ -462,6 +465,14 @@ mod tests {
         let error = |list: &[&str]| parse_args(&args(list)).unwrap_err();
         assert!(error(&["--sut", "rust-controller", "--drill", "sideways"]).contains("unknown drill"));
         assert!(error(&["--sut", "python", "--drill", "flip"]).contains("has no drill"));
+        assert!(error(&["--sut", "rust-worker", "--drill", "handback"]).contains("has no drill"));
+        let Ok(Selection::Scenarios { sut, drill, .. }) =
+            parse_args(&args(&["--sut", "rust", "--drill", "handback", "--seed", "7"]))
+        else {
+            panic!("a handback drill with Rust workers parses");
+        };
+        assert_eq!(sut, "rust");
+        assert_eq!(drill.map(|d| d.kind), Some("handback".to_string()));
         assert!(error(&["--sut", "rust-controller", "--seed", "1"]).contains("--seed needs --drill"));
         assert!(error(&["--sut", "rust-controller", "--drill", "flip", "--seed", "-1"]).contains("--seed"));
         assert!(error(&["--in-scope", "--drill", "flip"]).contains("--drill"));

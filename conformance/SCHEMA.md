@@ -10,6 +10,7 @@ cargo xtask conformance --sut python --area core --filter lease --keep
 cargo xtask conformance --in-scope                            # what `cargo xtask ci` runs
 cargo xtask conformance --pure recovery                       # differential property tests of one policy
 cargo xtask conformance --sut rust-controller --area pipeline --drill flip [--seed <n>] [--flags <a,b>]
+cargo xtask conformance --sut rust --area leases --drill handback [--seed <n>]   # with Rust workers
 ```
 
 `--keep` keeps each scenario's working directory (the system under test's configuration, data, logs, fixture
@@ -187,7 +188,11 @@ The Python system under test needs `python3` (or `KORDLET_PYTHON`) and `git` on 
 ## Drills
 
 `--drill flip` and `--drill handback` run every selected scenario across an authority move (`ARCHITECTURE.md` 11.5,
-"Drills"); they run with `--sut rust-controller` and combine with `--flags`, `--filter`, `--jobs` and `--keep`.
+"Drills"); they run with `--sut rust-controller` (the process workers are v1's Python worker) or `--sut rust` (they
+are the Rust worker, `kordlet worker run`), and combine with `--flags`, `--filter`, `--jobs` and `--keep`. With
+`--sut rust` the runner starts the Rust workers itself against the first controller, with that controller's
+credentials and clock file; they keep running across the move and speak the v1 protocol with capacity 1 on both
+sides, which is how a handback after M3 leaves them. A flip with Rust workers is the re-flip after such a handback.
 
 | Drill | Starts on | Moves with | Finishes on |
 |---|---|---|---|

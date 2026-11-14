@@ -675,6 +675,11 @@ fn boundary_text(index: usize, steps: usize) -> String {
 ///
 /// Both procedures pause the controller; the drill resumes it afterwards unless the scenario had paused it itself.
 /// The two systems keep one clock: every clock move goes to both control files.
+///
+/// The process workers are v1's Python worker (`--sut rust-controller`) or the Rust worker (`--sut rust`,
+/// [`DrillWorkers::Rust`]). Rust workers are started by the drill itself against the first controller, with that
+/// system's credentials and clock file, and keep running across the move as Python workers do. They speak the v1
+/// protocol with capacity 1 on either side, which is what a handback leaves them with (`ARCHITECTURE.md` 11.5).
 pub struct Drill {
     kind: DrillKind,
     seed: u64,
@@ -688,6 +693,28 @@ pub struct Drill {
     admin_token: String,
     python: crate::python_sut::PythonSut,
     rust: RustControllerSut,
+    workers: DrillWorkers,
+    /// The Rust process workers, when [`DrillWorkers::Rust`].
+    rust_workers: BTreeMap<String, Child>,
+}
+
+/// Which worker a drill's process workers run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrillWorkers {
+    /// v1's Python worker: `--sut rust-controller`.
+    Python,
+    /// The Rust worker (`kordlet worker run`): `--sut rust`.
+    Rust,
+}
+
+impl DrillWorkers {
+    /// The system under test a drill with these workers is reported and replayed as.
+    pub fn sut(self) -> &'static str {
+        match self {
+            DrillWorkers::Python => "rust-controller",
+            DrillWorkers::Rust => "rust",
+        }
+    }
 }
 
 impl Drill {
@@ -701,12 +728,17 @@ impl Drill {
             return Ok(None);
         };
         let kind = DrillKind::parse(&kind)?;
-        if sut != "rust-controller" {
-            return Err(format!(
-                "the {} drill runs with --sut rust-controller (a Python worker); `{sut}` has no drill yet",
-                kind.name()
-            ));
-        }
+        let workers = match sut {
+            "rust-controller" => DrillWorkers::Python,
+            "rust" => DrillWorkers::Rust,
+            _ => {
+                return Err(format!(
+                    "the {} drill runs with --sut rust-controller (Python workers) or --sut rust (Rust workers); \
+                     `{sut}` has no drill",
+                    kind.name()
+                ));
+            }
+        };
         let seed = match std::env::var(DRILL_SEED_ENV) {
             Ok(text) => text
                 .trim()
@@ -714,10 +746,10 @@ impl Drill {
                 .map_err(|_| format!("{DRILL_SEED_ENV} must be a number, not `{text}`"))?,
             Err(_) => u64::try_from(crate::sut::real_now_us()).unwrap_or(0),
         };
-        Ok(Some(Drill::new(kind, seed, repo_root, scenario)))
+        Ok(Some(Drill::new(kind, seed, repo_root, scenario).with_workers(workers)))
     }
 
-    /// A drill of `scenario` with this seed.
+    /// A drill of `scenario` with this seed, with Python process workers.
     pub fn new(kind: DrillKind, seed: u64, repo_root: &Path, scenario: &crate::scenario::Scenario) -> Drill {
         let steps = scenario.steps.len();
         let planned = drill_boundary(seed, &scenario.name, steps);
@@ -740,7 +772,39 @@ impl Drill {
             admin_token: String::new(),
             python: crate::python_sut::PythonSut::new(repo_root),
             rust: RustControllerSut::new(repo_root),
+            workers: DrillWorkers::Python,
+            rust_workers: BTreeMap::new(),
         }
+    }
+
+    /// The same drill with these process workers.
+    pub fn with_workers(mut self, workers: DrillWorkers) -> Drill {
+        self.workers = workers;
+        self
+    }
+
+    /// Starts the fixture's process workers as Rust workers against the first controller, which listens on `port`
+    /// and whose system wrote its credentials and clock file under `sut_dir`.
+    fn start_rust_workers(&mut self, fx: &Fixture, sut_dir: &Path, port: u16) -> Result<(), SutError> {
+        let ids: Vec<String> = fx
+            .workers
+            .iter()
+            .filter(|w| w.kind == "process")
+            .map(|w| w.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // A worker whose first registration finds no controller exits: start them once it has answered once.
+        self.active()
+            .http(&HttpRequest::new("GET", "/health"))
+            .map_err(|e| SutError::Start(format!("the controller does not answer: {e}")))?;
+        let clock = sut_dir.join("clock");
+        for id in ids {
+            let child = crate::rust_worker_sut::spawn_worker(&self.repo_root, fx, &id, sut_dir, port, &clock)?;
+            self.rust_workers.insert(id, child);
+        }
+        Ok(())
     }
 
     /// The boundary the seed chose.
@@ -768,7 +832,8 @@ impl Drill {
             text.push_str(note);
         }
         text.push_str(&format!(
-            "; replay: cargo xtask conformance --sut rust-controller --area {} --filter {} --drill {} --seed {}",
+            "; replay: cargo xtask conformance --sut {} --area {} --filter {} --drill {} --seed {}",
+            self.workers.sut(),
             self.area,
             self.scenario,
             self.kind.name(),
@@ -785,7 +850,7 @@ impl Drill {
         }
     }
 
-    /// The system that started the process workers; they stay its children across the move.
+    /// The system that started the Python process workers; they stay its children across the move.
     fn first(&mut self) -> &mut dyn Sut {
         match self.kind {
             DrillKind::Flip => &mut self.python,
@@ -1027,7 +1092,7 @@ fn fixture_for(fx: &Fixture, name: &str) -> Fixture {
 
 impl Sut for Drill {
     fn name(&self) -> &str {
-        "rust-controller"
+        self.workers.sut()
     }
 
     fn start(&mut self, fx: &Fixture) -> Result<Endpoints, SutError> {
@@ -1038,20 +1103,31 @@ impl Sut for Drill {
         }
         let python_fx = fixture_for(fx, "python");
         let rust_fx = fixture_for(fx, "rust");
+        let rust_workers = self.workers == DrillWorkers::Rust;
         let (mut endpoints, port) = match self.kind {
             DrillKind::Flip => {
                 let endpoints = self.python.prepare(&python_fx)?;
                 self.rust.prepare(&rust_fx)?;
                 self.python.start_controller()?;
-                self.python.start_workers(&python_fx)?;
-                (endpoints, self.python.port())
+                let port = self.python.port();
+                if rust_workers {
+                    self.start_rust_workers(&python_fx, &python_fx.runtime.workdir.join("sut"), port)?;
+                } else {
+                    self.python.start_workers(&python_fx)?;
+                }
+                (endpoints, port)
             }
             DrillKind::Handback => {
                 let endpoints = self.rust.prepare(&rust_fx)?;
                 self.python.prepare(&python_fx)?;
                 self.rust.start_controller()?;
-                self.rust.start_workers(&rust_fx)?;
-                (endpoints, self.rust.port)
+                let port = self.rust.port;
+                if rust_workers {
+                    self.start_rust_workers(&rust_fx, &rust_fx.runtime.workdir.join("sut"), port)?;
+                } else {
+                    self.rust.start_workers(&rust_fx)?;
+                }
+                (endpoints, port)
             }
         };
         endpoints.base_url = format!("http://127.0.0.1:{port}");
@@ -1081,6 +1157,15 @@ impl Sut for Drill {
     }
 
     fn kill_worker(&mut self, id: &str) -> Result<(), SutError> {
+        if self.workers == DrillWorkers::Rust {
+            let mut child = self
+                .rust_workers
+                .remove(id)
+                .ok_or_else(|| SutError::Protocol(format!("no running process worker `{id}`")))?;
+            child.kill()?;
+            let _ = child.wait();
+            return Ok(());
+        }
         self.first().kill_worker(id)
     }
 
@@ -1091,6 +1176,10 @@ impl Sut for Drill {
     }
 
     fn stop(&mut self) {
+        for (_, mut child) in std::mem::take(&mut self.rust_workers) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         self.python.stop();
         self.rust.stop();
     }
@@ -1111,6 +1200,12 @@ impl Sut for Drill {
                 boundary_text(index, steps)
             ))
         })
+    }
+}
+
+impl Drop for Drill {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -1343,7 +1438,7 @@ mod tests {
     }
 
     #[test]
-    fn a_drill_is_asked_for_by_the_environment_and_only_for_the_rust_controller() {
+    fn a_drill_is_asked_for_by_the_environment() {
         let scenario = crate::scenario::parse(
             "name = \"x\"\narea = \"core\"\ndescription = \"d\"\n[[step]]\ntick = true\n[[step]]\ntick = true\n",
             Path::new("x.toml"),
@@ -1366,6 +1461,27 @@ mod tests {
         if std::env::var_os(DRILL_ENV).is_none() {
             assert!(Drill::from_env("rust-controller", &root, &scenario).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn a_drill_with_rust_workers_is_reported_and_replayed_as_the_rust_system() {
+        let scenario = crate::scenario::parse(
+            "name = \"y\"\narea = \"leases\"\ndescription = \"d\"\n[[step]]\ntick = true\n",
+            Path::new("y.toml"),
+        )
+        .expect("parses");
+        let root = crate::pyfunc::repo_root();
+        let python = Drill::new(DrillKind::Flip, 1, &root, &scenario);
+        assert_eq!(python.name(), "rust-controller");
+        let rust = Drill::new(DrillKind::Flip, 1, &root, &scenario).with_workers(DrillWorkers::Rust);
+        assert_eq!(rust.name(), "rust");
+        assert!(
+            rust.summary()
+                .ends_with("replay: cargo xtask conformance --sut rust --area leases --filter y --drill flip --seed 1"),
+            "{}",
+            rust.summary()
+        );
+        assert_eq!(DrillWorkers::Python.sut(), "rust-controller");
     }
 
     #[cfg(unix)]

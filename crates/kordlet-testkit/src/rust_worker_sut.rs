@@ -117,91 +117,107 @@ impl RustWorkerSut {
 
     /// Writes one process worker's `worker.json` and starts the worker on it.
     fn start_worker(&mut self, fx: &Fixture, id: &str) -> Result<(), SutError> {
-        let rt = &fx.runtime;
-        let w = fx
-            .workers
-            .iter()
-            .find(|w| w.id == id && w.kind == "process")
-            .ok_or_else(|| SutError::Protocol(format!("no process worker `{id}` in the fixture")))?;
-        let dir = self.workdir.join("workers").join(&w.id);
-        std::fs::create_dir_all(&dir)?;
-        let token_file = self.workdir.join("keys").join(format!("worker-{}.key", w.id));
-        let mut harnesses = Map::new();
-        for h in &w.harnesses {
-            if let Some(bin) = rt.fake_clis.get(h) {
-                harnesses.insert(h.clone(), json!({"binary": bin.to_string_lossy(), "transport": "exec"}));
-            }
-        }
-        let mut projects = Map::new();
-        for p in &w.projects {
-            let root = rt.vars.get(&format!("repo.{p}")).cloned().unwrap_or(Value::Null);
-            let mut entry = Map::new();
-            entry.insert("root".into(), root);
-            if let Some(cmds) = rt.projects.get(p).and_then(|c| c.get("test_commands")) {
-                entry.insert("test_commands".into(), cmds.clone());
-            }
-            projects.insert(p.clone(), Value::Object(entry));
-        }
-        let mut config = Map::new();
-        config.insert("id".into(), json!(w.id));
-        config.insert(
-            "machine".into(),
-            json!(w.machine.clone().unwrap_or_else(|| w.id.clone())),
-        );
-        config.insert("controller".into(), json!(format!("http://127.0.0.1:{}", self.port)));
-        config.insert("token_file".into(), json!(token_file.to_string_lossy()));
-        config.insert("state_dir".into(), json!(dir.join("state").to_string_lossy()));
-        config.insert("poll_s".into(), json!(1));
-        // The host's free disk is not part of a scenario: under the default floor (40 GiB) every finished checkout
-        // is removed as disk pressure. A scenario that is about the floor sets it in `extra`.
-        config.insert("min_free_disk_gb".into(), json!(1));
-        config.insert("capacity".into(), json!(w.capacity));
-        config.insert("harnesses".into(), Value::Object(harnesses));
-        config.insert("projects".into(), Value::Object(projects));
-        for (k, v) in &w.extra {
-            config.insert(
-                k.clone(),
-                crate::scenario::substitute(v, &rt.vars).map_err(SutError::Start)?,
-            );
-        }
-        let path = dir.join("worker.json");
-        std::fs::write(
-            &path,
-            serde_json::to_vec_pretty(&Value::Object(config)).unwrap_or_default(),
-        )?;
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("worker.log"))?;
-        // Git sees no developer configuration (signing, hooks); the worker sets the commit identity itself.
-        let git_config = dir.join("gitconfig");
-        std::fs::write(&git_config, "")?;
-        let bin = binary(&self.repo_root)?;
-        let child = Command::new(&bin)
-            .arg("worker")
-            .arg("run")
-            .arg("--config")
-            .arg(&path)
-            .env(CLOCK_ENV, self.workdir.join("clock"))
-            .env("RUST_LOG", "warn")
-            .env("GIT_CONFIG_GLOBAL", &git_config)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            // Hermetic: the worker never sees the developer's home, their CLI configuration or the PATH entries
-            // where real claude and codex installs live, and only the configured fake binaries resolve.
-            .env("HOME", &dir)
-            .env("PATH", path_without_home())
-            .env(kordlet_exec::probe::STRICT_BINARY_ENV, "1")
-            .env_remove("CODEX_HOME")
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .current_dir(&dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log.try_clone()?))
-            .stderr(Stdio::from(log))
-            .spawn()
-            .map_err(|e| SutError::Start(format!("cannot start worker {}: {e}", w.id)))?;
-        self.workers.insert(w.id.clone(), child);
+        let clock = self.workdir.join("clock");
+        let child = spawn_worker(&self.repo_root, fx, id, &self.workdir, self.port, &clock)?;
+        self.workers.insert(id.to_string(), child);
         Ok(())
     }
+}
+
+/// Writes one process worker's v1 `worker.json` under `<workdir>/workers/<id>` and starts `kordlet worker run` on it,
+/// against the controller on loopback `port`, with the token file `<workdir>/keys/worker-<id>.key` that the
+/// controller's system under test wrote, reading the clock control file `clock`. A drill with Rust workers
+/// (`crate::rust_controller_sut::Drill`) starts them through this as well.
+pub(crate) fn spawn_worker(
+    repo_root: &Path,
+    fx: &Fixture,
+    id: &str,
+    workdir: &Path,
+    port: u16,
+    clock: &Path,
+) -> Result<Child, SutError> {
+    let rt = &fx.runtime;
+    let w = fx
+        .workers
+        .iter()
+        .find(|w| w.id == id && w.kind == "process")
+        .ok_or_else(|| SutError::Protocol(format!("no process worker `{id}` in the fixture")))?;
+    let dir = workdir.join("workers").join(&w.id);
+    std::fs::create_dir_all(&dir)?;
+    let token_file = workdir.join("keys").join(format!("worker-{}.key", w.id));
+    let mut harnesses = Map::new();
+    for h in &w.harnesses {
+        if let Some(bin) = rt.fake_clis.get(h) {
+            harnesses.insert(h.clone(), json!({"binary": bin.to_string_lossy(), "transport": "exec"}));
+        }
+    }
+    let mut projects = Map::new();
+    for p in &w.projects {
+        let root = rt.vars.get(&format!("repo.{p}")).cloned().unwrap_or(Value::Null);
+        let mut entry = Map::new();
+        entry.insert("root".into(), root);
+        if let Some(cmds) = rt.projects.get(p).and_then(|c| c.get("test_commands")) {
+            entry.insert("test_commands".into(), cmds.clone());
+        }
+        projects.insert(p.clone(), Value::Object(entry));
+    }
+    let mut config = Map::new();
+    config.insert("id".into(), json!(w.id));
+    config.insert(
+        "machine".into(),
+        json!(w.machine.clone().unwrap_or_else(|| w.id.clone())),
+    );
+    config.insert("controller".into(), json!(format!("http://127.0.0.1:{port}")));
+    config.insert("token_file".into(), json!(token_file.to_string_lossy()));
+    config.insert("state_dir".into(), json!(dir.join("state").to_string_lossy()));
+    config.insert("poll_s".into(), json!(1));
+    // The host's free disk is not part of a scenario: under the default floor (40 GiB) every finished checkout
+    // is removed as disk pressure. A scenario that is about the floor sets it in `extra`.
+    config.insert("min_free_disk_gb".into(), json!(1));
+    config.insert("capacity".into(), json!(w.capacity));
+    config.insert("harnesses".into(), Value::Object(harnesses));
+    config.insert("projects".into(), Value::Object(projects));
+    for (k, v) in &w.extra {
+        config.insert(
+            k.clone(),
+            crate::scenario::substitute(v, &rt.vars).map_err(SutError::Start)?,
+        );
+    }
+    let path = dir.join("worker.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&Value::Object(config)).unwrap_or_default(),
+    )?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("worker.log"))?;
+    // Git sees no developer configuration (signing, hooks); the worker sets the commit identity itself.
+    let git_config = dir.join("gitconfig");
+    std::fs::write(&git_config, "")?;
+    let bin = binary(repo_root)?;
+    Command::new(&bin)
+        .arg("worker")
+        .arg("run")
+        .arg("--config")
+        .arg(&path)
+        .env(CLOCK_ENV, clock)
+        .env("RUST_LOG", "warn")
+        .env("GIT_CONFIG_GLOBAL", &git_config)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        // Hermetic: the worker never sees the developer's home, their CLI configuration or the PATH entries
+        // where real claude and codex installs live, and only the configured fake binaries resolve.
+        .env("HOME", &dir)
+        .env("PATH", path_without_home())
+        .env(kordlet_exec::probe::STRICT_BINARY_ENV, "1")
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .spawn()
+        .map_err(|e| SutError::Start(format!("cannot start worker {}: {e}", w.id)))
 }
 
 impl Sut for RustWorkerSut {
