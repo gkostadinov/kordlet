@@ -38,6 +38,10 @@ export default function TabsLayout() {
         options={{ title: "Board", tabBarIcon: icon("spark") }}
       />
       <Tabs.Screen
+        name="inbox"
+        options={{ title: "Needs you", tabBarIcon: icon("shield") }}
+      />
+      <Tabs.Screen
         name="runs"
         options={{ title: "Runs", tabBarIcon: icon("runs") }}
       />

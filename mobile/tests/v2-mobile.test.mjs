@@ -114,3 +114,28 @@ test("a stream wanted no longer never follows, a failed load retries, and stop e
   assert.equal(late, 0, "a load that finished in the background starts no stream");
   slow.stop();
 });
+
+import { buttonLabel, inboxItems } from "../src/screens/inbox/model.ts";
+
+test("the phone inbox lists each stop once and says what approving takes here", () => {
+  const stops = {
+    owner_stops: [{ id: "s1", run_id: "r1", headline: "Tests failed twice", because: "flaky", primary: { id: "retry", label: "Run again" } }],
+    stops: [
+      { run_id: "r1", job_id: "j1", task: "duplicate of s1" },
+      { run_id: "r2", job_id: "j2", task: "Fix login", because: "blocked" },
+      { run_id: "r3" },
+    ],
+  };
+  const approvals = {
+    approvals: [
+      { id: "a2", tier: "T2", kind: "deploy.run", targets: ["env:staging"], subject: "Deploy" },
+      { id: "a3", tier: "T3", kind: "host.reboot", targets: ["host:x"], subject: "Reboot" },
+    ],
+  };
+  const locked = inboxItems(stops, approvals, false, "https://k.example");
+  assert.deepEqual(locked.map((i) => i.id), ["stop-s1", "run-r2", "approval-a2", "approval-a3"]);
+  assert.deepEqual(locked.map(buttonLabel), ["Run again", "Retry", "Unlock to approve", "Approve with a passkey"]);
+  assert.equal(locked[2].title, "T2 deploy.run on env:staging", "the controller's facts lead; the subject is the why");
+  assert.equal(buttonLabel(inboxItems(null, approvals, true, "https://k.example")[0]), "Approve");
+  assert.deepEqual(inboxItems(null, null, true, "https://k.example"), []);
+});
