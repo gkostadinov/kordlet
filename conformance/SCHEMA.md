@@ -9,6 +9,7 @@ cargo xtask conformance --sut python --area core              # run one area aga
 cargo xtask conformance --sut python --area core --filter lease --keep
 cargo xtask conformance --in-scope                            # what `cargo xtask ci` runs
 cargo xtask conformance --pure recovery                       # differential property tests of one policy
+cargo xtask conformance --sut rust-controller --area pipeline --drill flip [--seed <n>] [--flags <a,b>]
 ```
 
 `--keep` keeps each scenario's working directory (the system under test's configuration, data, logs, fixture
@@ -182,3 +183,26 @@ functions that need a controller (`controller.eligible`, `ci_recovery.validate_d
 | `rust` | Rust | Rust |
 
 The Python system under test needs `python3` (or `KORDLET_PYTHON`) and `git` on the path.
+
+## Drills
+
+`--drill flip` and `--drill handback` run every selected scenario across an authority move (`ARCHITECTURE.md` 11.5,
+"Drills"); they run with `--sut rust-controller` and combine with `--flags`, `--filter`, `--jobs` and `--keep`.
+
+| Drill | Starts on | Moves with | Finishes on |
+|---|---|---|---|
+| `flip` | v1's controller | `kordlet admin flip --exec-hooks` (its `stop_v1`, `start_v1` and `bind_rust` hooks call back into the runner) | the Rust controller, on v1's port and imported data |
+| `handback` | the Rust controller | pause, stop, `kordlet admin handback --install-to <v1 data dir>` | v1's controller, on the installed mirror and the same port |
+
+The move happens at one step boundary: before step `i` for `i` in `1..=steps`, or after the last step, before the
+final expectations. The boundary comes from the seed and the scenario's name, so one seed moves different scenarios
+at different steps and replays exactly. `--seed <n>` sets it; without one the run draws a seed from the clock and
+prints it. Every scenario prints the boundary chosen, and a failed one adds a line with the procedure's notes and the
+command that replays it. The process workers keep running across the move, and the two controllers share one clock.
+Both procedures pause the controller (v1 records `controller.paused` and `controller.resumed` events); the runner
+resumes it afterwards unless the scenario had paused it itself. A flip boundary where a job is in its publication or
+deploy critical section is passed over, because the flip waits for such a job and a scripted worker cannot finish it
+while the runner waits; the move happens at the next boundary without one, and the report says so.
+
+The runner reads `KORDLET_CONFORMANCE_DRILL` (`flip` or `handback`) and `KORDLET_CONFORMANCE_DRILL_SEED`, which
+`cargo xtask conformance` sets.

@@ -63,7 +63,9 @@ impl PythonSut {
             .ok_or_else(|| SutError::Start("the clock file is not created".into()))
     }
 
-    fn start_controller(&mut self) -> Result<(), SutError> {
+    /// Starts the controller shim, on the port of the last start (or one passed to [`PythonSut::set_port`]) when
+    /// there is one.
+    pub(crate) fn start_controller(&mut self) -> Result<(), SutError> {
         let log = std::fs::File::create(self.workdir.join("controller.log"))?;
         let mut cmd = Command::new(&self.python);
         cmd.arg(self.shim_path())
@@ -128,7 +130,8 @@ impl PythonSut {
         }
     }
 
-    fn stop_controller(&mut self) {
+    /// Stops the controller shim and leaves the process workers running.
+    pub(crate) fn stop_controller(&mut self) {
         if self.shim.is_some() {
             let _ = self.call(json!({"op": "stop"}));
         }
@@ -199,7 +202,7 @@ impl PythonSut {
         Ok(endpoints)
     }
 
-    fn start_workers(&mut self, fx: &Fixture) -> Result<(), SutError> {
+    pub(crate) fn start_workers(&mut self, fx: &Fixture) -> Result<(), SutError> {
         let rt = &fx.runtime;
         for w in fx.workers.iter().filter(|w| w.kind == "process") {
             let dir = self.workdir.join("workers").join(&w.id);
@@ -274,6 +277,39 @@ impl PythonSut {
     }
 }
 
+impl PythonSut {
+    /// Writes the configuration, the credential files and the clock file of a fixture, and starts nothing.
+    pub(crate) fn prepare(&mut self, fx: &Fixture) -> Result<Endpoints, SutError> {
+        self.workdir = fx.runtime.workdir.join("sut");
+        std::fs::create_dir_all(&self.workdir)?;
+        self.data_dir = self.workdir.join("controller-data");
+        self.config_path = self.workdir.join("controller.json");
+        self.port = 0;
+        self.clock = Some(ControlClock::create(&self.workdir.join("clock"))?);
+        self.write_configs(fx)
+    }
+
+    /// The port the controller listens on (0 before its first start).
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The port the next start listens on.
+    pub(crate) fn set_port(&mut self, port: u16) {
+        self.port = port;
+    }
+
+    /// v1's data directory.
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// v1's database.
+    pub(crate) fn database(&self) -> PathBuf {
+        self.data_dir.join("controller.sqlite3")
+    }
+}
+
 fn read_line(stdout: &mut BufReader<ChildStdout>) -> Result<Value, SutError> {
     let mut line = String::new();
     let n = stdout
@@ -302,13 +338,7 @@ impl Sut for PythonSut {
     }
 
     fn start(&mut self, fx: &Fixture) -> Result<Endpoints, SutError> {
-        self.workdir = fx.runtime.workdir.join("sut");
-        std::fs::create_dir_all(&self.workdir)?;
-        self.data_dir = self.workdir.join("controller-data");
-        self.config_path = self.workdir.join("controller.json");
-        self.port = 0;
-        self.clock = Some(ControlClock::create(&self.workdir.join("clock"))?);
-        let mut endpoints = self.write_configs(fx)?;
+        let mut endpoints = self.prepare(fx)?;
         self.start_controller()?;
         endpoints.base_url = format!("http://127.0.0.1:{}", self.port);
         self.start_workers(fx)?;

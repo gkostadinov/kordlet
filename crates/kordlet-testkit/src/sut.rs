@@ -126,6 +126,13 @@ pub trait Sut {
     fn state_dirs(&self) -> Vec<PathBuf>;
     /// Stops everything. Safe to call twice.
     fn stop(&mut self);
+    /// Called by the runner at every step boundary: before step `index` (0-based) of `steps`, and with `index ==
+    /// steps` once more before the final expectations. A drill moves authority from one controller to the other here
+    /// (`crate::rust_controller_sut::Drill`); every other system under test does nothing.
+    fn at_boundary(&mut self, index: usize, steps: usize) -> Result<(), SutError> {
+        let _ = (index, steps);
+        Ok(())
+    }
 }
 
 /// The clock control file: one decimal integer, the offset from the real wall clock in microseconds.

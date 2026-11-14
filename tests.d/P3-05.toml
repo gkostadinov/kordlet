@@ -5,3 +5,5 @@ package = "P3-05"
 kordlet-compat-v1 = 10
 kordlet-cli = 1
 kordlet-sim = 4
+kordlet-testkit = 3
+xtask = 1

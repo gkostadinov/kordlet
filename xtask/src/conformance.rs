@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! cargo xtask conformance --sut python --area core [--filter <text>] [--jobs <n>] [--keep]
+//! cargo xtask conformance --sut rust-controller --area pipeline --drill flip [--seed <n>] [--flags <a,b>]
 //! cargo xtask conformance --in-scope        # what `cargo xtask ci` runs
 //! cargo xtask conformance --pure <policy>   # the differential property tests of one policy
 //! ```
@@ -12,6 +13,11 @@
 //! `--in-scope` runs every area that has scenarios against every system under test that is built: today the Python
 //! oracle. `--pure <policy>` runs the tests named `differential_<policy>` in the workspace (the domain packages add
 //! them).
+//!
+//! `--drill flip` starts each scenario on the Python controller and flips authority to the Rust controller at a step
+//! boundary chosen from the seed; `--drill handback` starts on Rust and hands authority back to Python
+//! (`kordlet_testkit::rust_controller_sut::Drill`). Without `--seed` one is drawn from the clock; it is printed, and a
+//! failed scenario's report names the command that replays it.
 
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -63,6 +69,18 @@ pub const AREAS: &[&str] = &[
 
 const POLICIES: &[&str] = &["recovery", "publication", "eligibility", "destination"];
 
+/// The drills, and the systems under test that have them.
+const DRILLS: &[&str] = &["flip", "handback"];
+const DRILL_SUTS: &[&str] = &["rust-controller"];
+
+/// An authority drill: which one and its seed.
+#[derive(Debug, PartialEq)]
+pub struct Drill {
+    pub kind: String,
+    /// `None` until [`run`] draws one from the clock.
+    pub seed: Option<u64>,
+}
+
 /// What to run.
 #[derive(Debug, PartialEq)]
 pub enum Selection {
@@ -74,6 +92,8 @@ pub enum Selection {
         keep: bool,
         /// Flags turned on in the Rust controller under test (`all` for every flag).
         flags: Option<String>,
+        /// Move authority between the controllers at a step boundary of every scenario.
+        drill: Option<Drill>,
     },
     InScope,
     Pure(String),
@@ -89,6 +109,8 @@ pub fn parse_args(args: &[String]) -> Result<Selection, String> {
     let mut flags = None;
     let mut in_scope = false;
     let mut pure = None;
+    let mut drill = None;
+    let mut seed = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value"));
@@ -107,8 +129,19 @@ pub fn parse_args(args: &[String]) -> Result<Selection, String> {
             "--flags" => flags = Some(value("--flags")?),
             "--in-scope" => in_scope = true,
             "--pure" => pure = Some(value("--pure")?),
+            "--drill" => drill = Some(value("--drill")?),
+            "--seed" => {
+                seed = Some(
+                    value("--seed")?
+                        .parse::<u64>()
+                        .map_err(|_| "--seed needs a non-negative number".to_string())?,
+                )
+            }
             other => return Err(format!("unknown argument `{other}`")),
         }
+    }
+    if (in_scope || pure.is_some()) && (drill.is_some() || seed.is_some()) {
+        return Err("--drill and --seed go with --sut, not with --in-scope or --pure".to_string());
     }
     if in_scope {
         return Ok(Selection::InScope);
@@ -129,6 +162,22 @@ pub fn parse_args(args: &[String]) -> Result<Selection, String> {
     if area != "all" && !AREAS.contains(&area.as_str()) {
         return Err(format!("unknown area `{area}`"));
     }
+    let drill = match (drill, seed) {
+        (None, None) => None,
+        (None, Some(_)) => return Err("--seed needs --drill".to_string()),
+        (Some(kind), seed) => {
+            if !DRILLS.contains(&kind.as_str()) {
+                return Err(format!("unknown drill `{kind}`; one of {}", DRILLS.join(", ")));
+            }
+            if !DRILL_SUTS.contains(&sut.as_str()) {
+                return Err(format!(
+                    "--drill runs with --sut {}; `{sut}` has no drill yet",
+                    DRILL_SUTS.join(", ")
+                ));
+            }
+            Some(Drill { kind, seed })
+        }
+    };
     Ok(Selection::Scenarios {
         sut,
         area,
@@ -136,6 +185,7 @@ pub fn parse_args(args: &[String]) -> Result<Selection, String> {
         jobs,
         keep,
         flags,
+        drill,
     })
 }
 
@@ -165,7 +215,21 @@ pub fn run(args: &[String]) -> ExitCode {
             jobs,
             keep,
             flags,
-        } => scenarios(&root, &sut, &area, filter.as_deref(), jobs, keep, flags.as_deref()),
+            drill,
+        } => {
+            let drill = drill.map(|d| Drill {
+                seed: Some(d.seed.unwrap_or_else(clock_seed)),
+                kind: d.kind,
+            });
+            let options = Options {
+                filter: filter.as_deref(),
+                jobs,
+                keep,
+                flags: flags.as_deref(),
+                drill: drill.as_ref(),
+            };
+            scenarios(&root, &sut, &area, &options)
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -205,7 +269,7 @@ fn in_scope(root: &Path) -> Result<(), String> {
             if matrix.get(*sut).is_some_and(|listed| !listed.iter().any(|a| a == area)) {
                 continue;
             }
-            scenarios(root, sut, area, None, None, false, None)?;
+            scenarios(root, sut, area, &Options::default())?;
         }
     }
     Ok(())
@@ -229,17 +293,37 @@ fn matrix_areas(root: &Path) -> std::collections::BTreeMap<String, Vec<String>> 
     out
 }
 
-fn scenarios(
-    root: &Path,
-    sut: &str,
-    area: &str,
-    filter: Option<&str>,
+/// A seed from the clock, for a drill run without `--seed`.
+fn clock_seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
+
+/// The options of one scenario run besides the system and the area.
+#[derive(Debug, Default)]
+struct Options<'a> {
+    filter: Option<&'a str>,
     jobs: Option<u32>,
     keep: bool,
-    flags: Option<&str>,
-) -> Result<(), String> {
+    flags: Option<&'a str>,
+    drill: Option<&'a Drill>,
+}
+
+fn scenarios(root: &Path, sut: &str, area: &str, options: &Options<'_>) -> Result<(), String> {
+    let Options {
+        filter,
+        jobs,
+        keep,
+        flags,
+        drill,
+    } = *options;
+    let drill_text = drill
+        .map(|d| format!(" --drill {} --seed {}", d.kind, d.seed.unwrap_or_default()))
+        .unwrap_or_default();
     println!(
-        "conformance: --sut {sut} --area {area} --flags {}",
+        "conformance: --sut {sut} --area {area} --flags {}{drill_text}",
         flags.unwrap_or("none")
     );
     let mut cmd = Command::new(cargo());
@@ -270,6 +354,12 @@ fn scenarios(
     }
     if let Some(f) = flags {
         cmd.env("KORDLET_CONFORMANCE_FLAGS", f);
+    }
+    if let Some(d) = drill {
+        cmd.env("KORDLET_CONFORMANCE_DRILL", &d.kind);
+        if let Some(seed) = d.seed {
+            cmd.env("KORDLET_CONFORMANCE_DRILL_SEED", seed.to_string());
+        }
     }
     run_inherit(&mut cmd)
 }
@@ -308,6 +398,7 @@ mod tests {
                 jobs: None,
                 keep: true,
                 flags: None,
+                drill: None,
             })
         );
         assert_eq!(parse_args(&args(&["--in-scope"])), Ok(Selection::InScope));
@@ -323,6 +414,58 @@ mod tests {
         );
         assert!(parse_args(&args(&["--sut", "python", "--area", "nowhere"])).is_err());
         assert!(parse_args(&args(&["--area", "core"])).is_err());
+    }
+
+    #[test]
+    fn a_drill_takes_its_kind_and_seed_and_runs_on_the_rust_controller_only() {
+        assert_eq!(
+            parse_args(&args(&[
+                "--sut",
+                "rust-controller",
+                "--area",
+                "pipeline",
+                "--drill",
+                "flip",
+                "--flags",
+                "waits_stops",
+            ])),
+            Ok(Selection::Scenarios {
+                sut: "rust-controller".into(),
+                area: "pipeline".into(),
+                filter: None,
+                jobs: None,
+                keep: false,
+                flags: Some("waits_stops".into()),
+                drill: Some(Drill {
+                    kind: "flip".into(),
+                    seed: None,
+                }),
+            })
+        );
+        let Ok(Selection::Scenarios { drill, .. }) = parse_args(&args(&[
+            "--sut",
+            "rust-controller",
+            "--drill",
+            "handback",
+            "--seed",
+            "42",
+        ])) else {
+            panic!("a handback drill with a seed parses");
+        };
+        assert_eq!(
+            drill,
+            Some(Drill {
+                kind: "handback".into(),
+                seed: Some(42),
+            })
+        );
+        let error = |list: &[&str]| parse_args(&args(list)).unwrap_err();
+        assert!(error(&["--sut", "rust-controller", "--drill", "sideways"]).contains("unknown drill"));
+        assert!(error(&["--sut", "python", "--drill", "flip"]).contains("has no drill"));
+        assert!(error(&["--sut", "rust-controller", "--seed", "1"]).contains("--seed needs --drill"));
+        assert!(error(&["--sut", "rust-controller", "--drill", "flip", "--seed", "-1"]).contains("--seed"));
+        assert!(error(&["--in-scope", "--drill", "flip"]).contains("--drill"));
+        assert!(error(&["--sut", "rust-controller", "--drill"]).contains("needs a value"));
     }
 
     #[test]

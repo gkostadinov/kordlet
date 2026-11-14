@@ -942,7 +942,31 @@ struct Runner<'a> {
 }
 
 /// Runs one scenario against a system under test.
+///
+/// With `KORDLET_CONFORMANCE_DRILL` set (`cargo xtask conformance --drill`), a `rust-controller` scenario runs as a
+/// drill instead: [`crate::rust_controller_sut::Drill`] starts it on one controller and moves authority to the other
+/// at a step boundary chosen from the seed.
 pub fn run_scenario(sut: &mut dyn Sut, scenario: &Scenario, env: &RunEnv) -> ScenarioReport {
+    match crate::rust_controller_sut::Drill::from_env(sut.name(), &env.repo_root, scenario) {
+        Ok(None) => run_scenario_on(sut, scenario, env),
+        Ok(Some(mut drill)) => {
+            let mut report = run_scenario_on(&mut drill, scenario, env);
+            eprintln!("{}", drill.summary());
+            if !report.passed() {
+                report.failures.push(drill.summary());
+            }
+            report
+        }
+        Err(e) => ScenarioReport {
+            name: scenario.name.clone(),
+            failures: vec![e],
+            elapsed: Duration::ZERO,
+            workdir: None,
+        },
+    }
+}
+
+fn run_scenario_on(sut: &mut dyn Sut, scenario: &Scenario, env: &RunEnv) -> ScenarioReport {
     let started = Instant::now();
     let mut failures = validate(scenario);
     let mut kept = None;
@@ -1130,7 +1154,11 @@ impl Runner<'_> {
                 )]);
             }
         }
+        let steps = self.scenario.steps.len();
         for (i, step) in self.scenario.steps.iter().enumerate() {
+            self.sut
+                .at_boundary(i, steps)
+                .map_err(|e| vec![format!("before step {}: {e}", i + 1)])?;
             if let Err(e) = self.step(step) {
                 let label = step
                     .id
@@ -1140,6 +1168,9 @@ impl Runner<'_> {
                 return Err(vec![format!("{label}: {e}")]);
             }
         }
+        self.sut
+            .at_boundary(steps, steps)
+            .map_err(|e| vec![format!("after the last step: {e}")])?;
         let mut failures = Vec::new();
         for (i, e) in self.scenario.expects.iter().enumerate() {
             if let Err(err) = self.expect(e) {

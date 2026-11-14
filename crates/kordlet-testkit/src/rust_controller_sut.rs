@@ -241,6 +241,27 @@ impl RustControllerSut {
         Ok(endpoints)
     }
 
+    /// Writes the configuration, the credential files and the clock file of a fixture, and starts nothing.
+    fn prepare(&mut self, fx: &Fixture) -> Result<Endpoints, SutError> {
+        self.workdir = fx.runtime.workdir.join("sut");
+        std::fs::create_dir_all(&self.workdir)?;
+        self.data_dir = self.workdir.join("controller-data");
+        self.config_path = self.workdir.join("kordlet.toml");
+        self.port = 0;
+        self.clock = Some(ControlClock::create(&self.workdir.join("clock"))?);
+        self.write_configs(fx)
+    }
+
+    /// Makes the next start listen on `port` and writes it into the configuration now, so an admin command that
+    /// reads the configuration before the start sees the address the controller will have.
+    fn pin_port(&mut self, port: u16) -> Result<(), SutError> {
+        self.port = port;
+        if let Some(server) = self.config.get_mut("server").and_then(toml::Value::as_table_mut) {
+            server.insert("port".into(), toml::Value::Integer(i64::from(port)));
+        }
+        self.save_config()
+    }
+
     fn save_config(&self) -> Result<(), SutError> {
         let text = toml::to_string_pretty(&self.config)
             .map_err(|e| SutError::Start(format!("the configuration cannot be written: {e}")))?;
@@ -472,13 +493,7 @@ impl Sut for RustControllerSut {
     }
 
     fn start(&mut self, fx: &Fixture) -> Result<Endpoints, SutError> {
-        self.workdir = fx.runtime.workdir.join("sut");
-        std::fs::create_dir_all(&self.workdir)?;
-        self.data_dir = self.workdir.join("controller-data");
-        self.config_path = self.workdir.join("kordlet.toml");
-        self.port = 0;
-        self.clock = Some(ControlClock::create(&self.workdir.join("clock"))?);
-        let mut endpoints = self.write_configs(fx)?;
+        let mut endpoints = self.prepare(fx)?;
         self.start_controller()?;
         endpoints.base_url = format!("http://127.0.0.1:{}", self.port);
         self.start_workers(fx)?;
@@ -576,6 +591,526 @@ impl Sut for RustControllerSut {
 impl Drop for RustControllerSut {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+// ------------------------------------------------------------------------------------------------- drills
+
+/// The environment variable that turns a `rust-controller` run into a drill: `flip` or `handback`.
+pub const DRILL_ENV: &str = "KORDLET_CONFORMANCE_DRILL";
+/// The environment variable that holds a drill's seed (a decimal `u64`).
+pub const DRILL_SEED_ENV: &str = "KORDLET_CONFORMANCE_DRILL_SEED";
+
+/// How long one `kordlet admin flip` or `kordlet admin handback` may take in a drill.
+const ADMIN_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Which way a drill moves authority (`ARCHITECTURE.md` 11.5, "Drills").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrillKind {
+    /// Start on the Python controller, flip to the Rust controller at a step boundary, finish on Rust.
+    Flip,
+    /// Start on the Rust controller, hand authority back to the Python controller at a step boundary, finish on
+    /// Python.
+    Handback,
+}
+
+impl DrillKind {
+    /// Parses `flip` or `handback`.
+    pub fn parse(text: &str) -> Result<DrillKind, String> {
+        match text.trim() {
+            "flip" => Ok(DrillKind::Flip),
+            "handback" => Ok(DrillKind::Handback),
+            other => Err(format!("unknown drill `{other}`; one of flip, handback")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DrillKind::Flip => "flip",
+            DrillKind::Handback => "handback",
+        }
+    }
+}
+
+/// The step boundary a drill moves authority at, from its seed and the scenario's name: `0..=steps`, where `i < steps`
+/// is "before step `i + 1`" and `steps` is "after the last step, before the final expectations". The same seed gives
+/// the same boundary for the same scenario, and different scenarios of one run get different ones.
+pub fn drill_boundary(seed: u64, scenario: &str, steps: usize) -> usize {
+    // FNV-1a of the name, mixed with the seed through splitmix64.
+    let mut name = 0xcbf2_9ce4_8422_2325_u64;
+    for b in scenario.bytes() {
+        name ^= u64::from(b);
+        name = name.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut z = (seed ^ name).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let choices = u64::try_from(steps).unwrap_or(u64::MAX - 1) + 1;
+    usize::try_from(z % choices).unwrap_or(0)
+}
+
+/// How a boundary reads in a report.
+fn boundary_text(index: usize, steps: usize) -> String {
+    if index >= steps {
+        format!("after the last step ({steps})")
+    } else {
+        format!("before step {} of {steps}", index + 1)
+    }
+}
+
+/// A conformance drill: one scenario runs on one controller until a step boundary chosen from the seed, authority
+/// moves to the other controller through the real admin procedure, and the rest of the scenario, its expectations
+/// included, runs there.
+///
+/// - **flip**: v1's controller and its Python workers start; at the boundary `kordlet admin flip` runs against v1's
+///   database with `--exec-hooks`, whose hooks hand control back to the drill: `stop_v1` stops the Python controller,
+///   `start_v1` (an abort) starts it again, `bind_rust` starts the Rust controller on v1's port and data. The Python
+///   workers keep running and keep their leases across the swap. A boundary where a job is in its publication or
+///   deploy critical section is passed over (the flip would wait for it, and a scripted worker cannot finish it
+///   while the runner waits); the move happens at the next boundary without one.
+/// - **handback**: the Rust controller and its Python workers start; at the boundary the controller is paused and
+///   stopped, `kordlet admin handback --install-to` releases authority and installs the checked mirror into v1's data
+///   directory, and v1's controller starts there on the Rust controller's port.
+///
+/// Both procedures pause the controller; the drill resumes it afterwards unless the scenario had paused it itself.
+/// The two systems keep one clock: every clock move goes to both control files.
+pub struct Drill {
+    kind: DrillKind,
+    seed: u64,
+    scenario: String,
+    area: String,
+    planned: usize,
+    steps: usize,
+    moved_at: Option<usize>,
+    notes: Vec<String>,
+    repo_root: PathBuf,
+    admin_token: String,
+    python: crate::python_sut::PythonSut,
+    rust: RustControllerSut,
+}
+
+impl Drill {
+    /// The drill `KORDLET_CONFORMANCE_DRILL` asks for, or `None` when it is not set.
+    pub fn from_env(
+        sut: &str,
+        repo_root: &Path,
+        scenario: &crate::scenario::Scenario,
+    ) -> Result<Option<Drill>, String> {
+        let Some(kind) = std::env::var(DRILL_ENV).ok().filter(|k| !k.trim().is_empty()) else {
+            return Ok(None);
+        };
+        let kind = DrillKind::parse(&kind)?;
+        if sut != "rust-controller" {
+            return Err(format!(
+                "the {} drill runs with --sut rust-controller (a Python worker); `{sut}` has no drill yet",
+                kind.name()
+            ));
+        }
+        let seed = match std::env::var(DRILL_SEED_ENV) {
+            Ok(text) => text
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("{DRILL_SEED_ENV} must be a number, not `{text}`"))?,
+            Err(_) => u64::try_from(crate::sut::real_now_us()).unwrap_or(0),
+        };
+        Ok(Some(Drill::new(kind, seed, repo_root, scenario)))
+    }
+
+    /// A drill of `scenario` with this seed.
+    pub fn new(kind: DrillKind, seed: u64, repo_root: &Path, scenario: &crate::scenario::Scenario) -> Drill {
+        let steps = scenario.steps.len();
+        let planned = drill_boundary(seed, &scenario.name, steps);
+        eprintln!(
+            "drill {} {}: seed {seed}, authority moves {}",
+            kind.name(),
+            scenario.name,
+            boundary_text(planned, steps)
+        );
+        Drill {
+            kind,
+            seed,
+            scenario: scenario.name.clone(),
+            area: scenario.area.clone(),
+            planned,
+            steps,
+            moved_at: None,
+            notes: Vec::new(),
+            repo_root: repo_root.to_path_buf(),
+            admin_token: String::new(),
+            python: crate::python_sut::PythonSut::new(repo_root),
+            rust: RustControllerSut::new(repo_root),
+        }
+    }
+
+    /// The boundary the seed chose.
+    pub fn planned(&self) -> usize {
+        self.planned
+    }
+
+    /// Where authority moved, if it did.
+    pub fn moved_at(&self) -> Option<usize> {
+        self.moved_at
+    }
+
+    /// One line for the report: the seed, where authority moved, what the procedure said, and how to replay it.
+    pub fn summary(&self) -> String {
+        let moved = match self.moved_at {
+            Some(i) => format!("authority moved {}", boundary_text(i, self.steps)),
+            None => format!(
+                "authority did not move (planned {})",
+                boundary_text(self.planned, self.steps)
+            ),
+        };
+        let mut text = format!("drill {} seed {}: {moved}", self.kind.name(), self.seed);
+        for note in &self.notes {
+            text.push_str("; ");
+            text.push_str(note);
+        }
+        text.push_str(&format!(
+            "; replay: cargo xtask conformance --sut rust-controller --area {} --filter {} --drill {} --seed {}",
+            self.area,
+            self.scenario,
+            self.kind.name(),
+            self.seed
+        ));
+        text
+    }
+
+    /// The controller that holds authority now.
+    fn active(&mut self) -> &mut dyn Sut {
+        match (self.kind, self.moved_at.is_some()) {
+            (DrillKind::Flip, false) | (DrillKind::Handback, true) => &mut self.python,
+            _ => &mut self.rust,
+        }
+    }
+
+    /// The system that started the process workers; they stay its children across the move.
+    fn first(&mut self) -> &mut dyn Sut {
+        match self.kind {
+            DrillKind::Flip => &mut self.python,
+            DrillKind::Handback => &mut self.rust,
+        }
+    }
+
+    fn admin(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value, SutError> {
+        let mut req = HttpRequest::new(method, path).bearer(&self.admin_token);
+        req.body = body;
+        let resp = self.active().http(&req)?;
+        if resp.status != 200 {
+            return Err(SutError::Protocol(format!(
+                "{method} {path} answered {}: {}",
+                resp.status,
+                resp.body_text.chars().take(300).collect::<String>()
+            )));
+        }
+        Ok(resp.json().unwrap_or(Value::Null))
+    }
+
+    /// Whether the controller holding authority is paused.
+    fn paused(&mut self) -> Result<bool, SutError> {
+        Ok(self.admin("GET", "/api/v1/snapshot", None)?["paused"] == true)
+    }
+
+    fn set_paused(&mut self, paused: bool) -> Result<(), SutError> {
+        self.admin("POST", "/api/v1/control", Some(json!({"paused": paused})))
+            .map(|_| ())
+    }
+
+    /// The `kordlet` binary with `admin <verb> --config <the Rust controller's configuration>`, its output in `dir`.
+    fn admin_command(&self, verb: &str, dir: &Path) -> Result<(Command, PathBuf, PathBuf), SutError> {
+        let out = dir.join(format!("{verb}.out"));
+        let err = dir.join(format!("{verb}.err"));
+        let mut cmd = Command::new(binary(&self.repo_root)?);
+        cmd.arg("admin")
+            .arg(verb)
+            .arg("--config")
+            .arg(&self.rust.config_path)
+            .current_dir(dir)
+            .env("RUST_LOG", "warn")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(std::fs::File::create(&out)?))
+            .stderr(Stdio::from(std::fs::File::create(&err)?));
+        Ok((cmd, out, err))
+    }
+
+    /// Waits for an admin command, answering the flip's hook requests while it runs.
+    fn supervise(&mut self, verb: &str, mut child: Child, dir: &Path) -> Result<std::process::ExitStatus, SutError> {
+        let deadline = Instant::now() + ADMIN_TIMEOUT;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            for hook in ["stop_v1", "start_v1", "bind_rust"] {
+                let request = dir.join(format!("{hook}.req"));
+                if !request.exists() {
+                    continue;
+                }
+                let _ = std::fs::remove_file(&request);
+                let done = match hook {
+                    "stop_v1" => {
+                        self.python.stop_controller();
+                        Ok(())
+                    }
+                    "start_v1" => {
+                        self.notes.push("the flip aborted and started v1 again".into());
+                        self.python.start_controller()
+                    }
+                    _ => self.rust.start_controller(),
+                };
+                match done {
+                    Ok(()) => std::fs::write(dir.join(format!("{hook}.done")), "")?,
+                    Err(e) => {
+                        self.notes.push(format!("the {hook} hook failed: {e}"));
+                        std::fs::write(dir.join(format!("{hook}.fail")), e.to_string())?;
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SutError::Protocol(format!(
+                    "kordlet admin {verb} did not finish in {} s; see {}",
+                    ADMIN_TIMEOUT.as_secs(),
+                    dir.display()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn flip(&mut self, index: usize) -> Result<(), SutError> {
+        // A job in its publication or deploy critical section is always waited for; a scripted worker cannot finish
+        // one while the runner waits here, so the move goes to the next boundary.
+        let critical: Vec<String> =
+            kordlet_compat_v1::flip::v1_running_jobs(&self.python.database(), &kordlet_journal::db::Pragmas::default())
+                .map_err(SutError::Protocol)?
+                .into_iter()
+                .filter(|j| j.critical)
+                .map(|j| format!("{} ({})", j.id, j.stage))
+                .collect();
+        if !critical.is_empty() {
+            if index < self.steps {
+                self.notes.push(format!(
+                    "{}: passed over, in a critical section: {}",
+                    boundary_text(index, self.steps),
+                    critical.join(", ")
+                ));
+                return Ok(());
+            }
+            return Err(SutError::Protocol(format!(
+                "still in a critical section after the last step: {}",
+                critical.join(", ")
+            )));
+        }
+        let paused = self.paused()?;
+        let port = self.python.port();
+        self.rust.pin_port(port)?;
+        let dir = self.rust.workdir.join("drill");
+        std::fs::create_dir_all(&dir)?;
+        let hooks: Map<String, Value> = ["stop_v1", "start_v1", "bind_rust"]
+            .iter()
+            .map(|name| (name.to_string(), json!(hook_argv(&dir, name))))
+            .collect();
+        let hooks_path = dir.join("hooks.json");
+        std::fs::write(
+            &hooks_path,
+            serde_json::to_vec_pretty(&Value::Object(hooks)).unwrap_or_default(),
+        )?;
+        let (mut cmd, out, err) = self.admin_command("flip", &dir)?;
+        cmd.arg("--v1-url")
+            .arg(format!("http://127.0.0.1:{port}"))
+            .arg("--v1-db")
+            .arg(self.python.database())
+            .args(["--wait-bound", "0"])
+            .arg("--pin")
+            .arg(&self.repo_root)
+            .arg("--exec-hooks")
+            .arg(&hooks_path);
+        let child = cmd
+            .spawn()
+            .map_err(|e| SutError::Start(format!("cannot run kordlet admin flip: {e}")))?;
+        let status = self.supervise("flip", child, &dir)?;
+        if !status.success() {
+            return Err(SutError::Protocol(format!(
+                "kordlet admin flip failed ({status}): {}",
+                tail(&err)
+            )));
+        }
+        if self.rust.child.is_none() {
+            return Err(SutError::Protocol(
+                "kordlet admin flip finished without starting the Rust controller".into(),
+            ));
+        }
+        let report: Value = serde_json::from_slice(&std::fs::read(&out)?).unwrap_or(Value::Null);
+        let carried = report["state"]["carried"].as_array().map_or(0, Vec::len);
+        self.notes.push(format!(
+            "the flip took epoch {} and carried {carried} running jobs across",
+            report["state"]["epoch"]
+        ));
+        self.moved_at = Some(index);
+        if !paused {
+            self.set_paused(false)?;
+        }
+        Ok(())
+    }
+
+    fn handback(&mut self, index: usize) -> Result<(), SutError> {
+        let paused = self.paused()?;
+        if !paused {
+            self.set_paused(true)?;
+        }
+        self.rust.stop_controller();
+        let port = self.rust.port;
+        let dir = self.rust.workdir.join("drill");
+        std::fs::create_dir_all(&dir)?;
+        let (mut cmd, out, err) = self.admin_command("handback", &dir)?;
+        cmd.arg("--install-to")
+            .arg(self.python.data_dir())
+            .arg("--note")
+            .arg(format!("conformance drill, seed {}", self.seed));
+        let child = cmd
+            .spawn()
+            .map_err(|e| SutError::Start(format!("cannot run kordlet admin handback: {e}")))?;
+        let status = self.supervise("handback", child, &dir)?;
+        if !status.success() {
+            return Err(SutError::Protocol(format!(
+                "kordlet admin handback failed ({status}); the Rust controller is stopped: {}",
+                tail(&err)
+            )));
+        }
+        let report: Value = serde_json::from_slice(&std::fs::read(&out)?).unwrap_or(Value::Null);
+        self.notes.push(format!(
+            "the handback released epoch {} with the mirror at watermark {}",
+            report["released_epoch"], report["mirror"]["watermark"]
+        ));
+        self.python.set_port(port);
+        self.python.start_controller()?;
+        self.moved_at = Some(index);
+        if !paused {
+            self.set_paused(false)?;
+        }
+        Ok(())
+    }
+}
+
+/// A hook for `kordlet admin flip --exec-hooks`: it asks the drill to act through a request file and waits for the
+/// drill's answer (`<hook>.done`, or `<hook>.fail`, which fails the hook).
+fn hook_argv(dir: &Path, hook: &str) -> Vec<String> {
+    let script = format!(
+        ": > \"$1/{hook}.req\"; while [ ! -e \"$1/{hook}.done\" ]; do \
+         if [ -e \"$1/{hook}.fail\" ]; then exit 1; fi; sleep 0.05; done"
+    );
+    vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        script,
+        "drill-hook".into(),
+        dir.to_string_lossy().into_owned(),
+    ]
+}
+
+/// The last lines of a log file, on one line.
+fn tail(path: &Path) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(8)..].join(" | ")
+}
+
+/// The fixture as one system of a drill sees it: a working directory of its own, so the two systems keep separate
+/// configurations and data.
+fn fixture_for(fx: &Fixture, name: &str) -> Fixture {
+    let mut own = fx.clone();
+    own.runtime.workdir = fx.runtime.workdir.join(name);
+    own
+}
+
+impl Sut for Drill {
+    fn name(&self) -> &str {
+        "rust-controller"
+    }
+
+    fn start(&mut self, fx: &Fixture) -> Result<Endpoints, SutError> {
+        if !cfg!(unix) {
+            return Err(SutError::Unsupported(
+                "a drill runs the flip's hooks through /bin/sh".into(),
+            ));
+        }
+        let python_fx = fixture_for(fx, "python");
+        let rust_fx = fixture_for(fx, "rust");
+        let (mut endpoints, port) = match self.kind {
+            DrillKind::Flip => {
+                let endpoints = self.python.prepare(&python_fx)?;
+                self.rust.prepare(&rust_fx)?;
+                self.python.start_controller()?;
+                self.python.start_workers(&python_fx)?;
+                (endpoints, self.python.port())
+            }
+            DrillKind::Handback => {
+                let endpoints = self.rust.prepare(&rust_fx)?;
+                self.python.prepare(&python_fx)?;
+                self.rust.start_controller()?;
+                self.rust.start_workers(&rust_fx)?;
+                (endpoints, self.rust.port)
+            }
+        };
+        endpoints.base_url = format!("http://127.0.0.1:{port}");
+        self.admin_token = endpoints.admin_token.clone();
+        Ok(endpoints)
+    }
+
+    fn http(&mut self, req: &HttpRequest) -> Result<HttpResponse, SutError> {
+        self.active().http(req)
+    }
+
+    fn advance_clock(&mut self, by: Duration) -> Result<(), SutError> {
+        self.python.advance_clock(by)?;
+        self.rust.advance_clock(by)
+    }
+
+    fn now_us(&self) -> i64 {
+        self.rust.now_us()
+    }
+
+    fn tick(&mut self) -> Result<(), SutError> {
+        self.active().tick()
+    }
+
+    fn restart_controller(&mut self) -> Result<(), SutError> {
+        self.active().restart_controller()
+    }
+
+    fn kill_worker(&mut self, id: &str) -> Result<(), SutError> {
+        self.first().kill_worker(id)
+    }
+
+    fn state_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = self.python.state_dirs();
+        dirs.extend(self.rust.state_dirs());
+        dirs
+    }
+
+    fn stop(&mut self) {
+        self.python.stop();
+        self.rust.stop();
+    }
+
+    fn at_boundary(&mut self, index: usize, steps: usize) -> Result<(), SutError> {
+        self.steps = steps;
+        if self.moved_at.is_some() || index < self.planned {
+            return Ok(());
+        }
+        let moved = match self.kind {
+            DrillKind::Flip => self.flip(index),
+            DrillKind::Handback => self.handback(index),
+        };
+        moved.map_err(|e| {
+            SutError::Protocol(format!(
+                "the {} drill {}: {e}",
+                self.kind.name(),
+                boundary_text(index, steps)
+            ))
+        })
     }
 }
 
@@ -775,6 +1310,83 @@ mod tests {
                     flagged.flag
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_drill_seed_chooses_a_replayable_boundary_and_every_boundary_is_reachable() {
+        for steps in [0, 1, 7, 30] {
+            let mut seen = BTreeMap::new();
+            for seed in 0..2000 {
+                let at = drill_boundary(seed, "pipeline-happy-path", steps);
+                assert!(at <= steps, "{at} is past the boundary after the last step ({steps})");
+                assert_eq!(at, drill_boundary(seed, "pipeline-happy-path", steps), "replayable");
+                *seen.entry(at).or_insert(0) += 1;
+            }
+            assert_eq!(
+                seen.len(),
+                steps + 1,
+                "every boundary of {steps} steps is chosen by some seed"
+            );
+        }
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        let spread: std::collections::BTreeSet<usize> = names.iter().map(|n| drill_boundary(7, n, 20)).collect();
+        assert!(
+            spread.len() > 1,
+            "one seed moves different scenarios at different steps"
+        );
+        assert_eq!(boundary_text(2, 5), "before step 3 of 5");
+        assert_eq!(boundary_text(5, 5), "after the last step (5)");
+        assert_eq!(DrillKind::parse("flip"), Ok(DrillKind::Flip));
+        assert_eq!(DrillKind::parse(" handback "), Ok(DrillKind::Handback));
+        assert!(DrillKind::parse("sideways").is_err());
+    }
+
+    #[test]
+    fn a_drill_is_asked_for_by_the_environment_and_only_for_the_rust_controller() {
+        let scenario = crate::scenario::parse(
+            "name = \"x\"\narea = \"core\"\ndescription = \"d\"\n[[step]]\ntick = true\n[[step]]\ntick = true\n",
+            Path::new("x.toml"),
+        )
+        .expect("parses");
+        let root = crate::pyfunc::repo_root();
+        let drill = Drill::new(DrillKind::Handback, 3, &root, &scenario);
+        assert_eq!(drill.planned(), drill_boundary(3, "x", 2));
+        assert_eq!(drill.moved_at(), None);
+        let summary = drill.summary();
+        assert!(
+            summary.starts_with("drill handback seed 3: authority did not move"),
+            "{summary}"
+        );
+        assert!(
+            summary.ends_with("--area core --filter x --drill handback --seed 3"),
+            "{summary}"
+        );
+        // The environment is read by every test of this process, so only its absence is checked here.
+        if std::env::var_os(DRILL_ENV).is_none() {
+            assert!(Drill::from_env("rust-controller", &root, &scenario).unwrap().is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_flip_hook_waits_for_the_drill_and_fails_when_the_drill_says_so() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for (hook, answer, ok) in [("bind_rust", "done", true), ("stop_v1", "fail", false)] {
+            let argv = hook_argv(dir.path(), hook);
+            let mut child = Command::new(&argv[0]).args(&argv[1..]).spawn().expect("sh runs");
+            let request = dir.path().join(format!("{hook}.req"));
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !request.exists() {
+                assert!(Instant::now() < deadline, "the hook never asked");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                child.try_wait().expect("waits").is_none(),
+                "the hook waits for an answer"
+            );
+            std::fs::write(dir.path().join(format!("{hook}.{answer}")), "").expect("answer");
+            assert_eq!(child.wait().expect("exits").success(), ok, "{hook}");
         }
     }
 
