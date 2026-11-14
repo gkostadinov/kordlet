@@ -26,12 +26,21 @@ export function radiusText(radius) {
   );
 }
 
-/** A preview as lines: a diff keeps its signs, a command list one command per line. @param {string} preview */
-export function previewLines(preview) {
-  return String(preview ?? "")
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .map((text) => ({ text, cls: text.startsWith("+") && !text.startsWith("+++") ? "add" : text.startsWith("-") && !text.startsWith("---") ? "del" : "" }));
+/**
+ * The requester's note in a preview, apart from what the controller derived. The controller writes
+ * `<tier> <kind> on <targets>` and then, if the requester added one, `\nRequester's note: <note>`. Targets come from
+ * the requester too and may hold a line break, so the note is taken only when the preview starts with exactly what
+ * the controller would derive from the approval's own fields; anything else is all the requester's.
+ * @param {any} a the approval
+ * @returns {{derived: string | null, note: string}}
+ */
+export function splitPreview(a) {
+  const preview = String(a?.preview ?? "");
+  const derived = `${a?.tier} ${a?.kind} on ${(a?.targets ?? []).join(", ")}`;
+  if (preview === derived) return { derived, note: "" };
+  const marker = `${derived}\nRequester's note: `;
+  if (preview.startsWith(marker)) return { derived, note: preview.slice(marker.length) };
+  return { derived: null, note: preview };
 }
 
 /**
@@ -55,8 +64,10 @@ export async function approveWithPasskey(app, id, channel = "web") {
  */
 export function approvalView(app, a, done, channel = "web") {
   const passkey = needsPasskey(a.tier);
-  const pre = el("pre", { class: "tx-pre tx-diff approval-preview", tabindex: "0" });
-  for (const line of previewLines(a.preview)) pre.append(el("span", { class: line.cls, text: line.text }), "\n");
+  const { note } = splitPreview(a);
+  // The requester's words, whole and plainly labelled: never coloured as a diff, never cut off.
+  const pre = el("pre", { class: "tx-pre approval-note", tabindex: "0", role: "region", "aria-label": "The requester's note, in their words" });
+  pre.textContent = note;
   const approve = el("button", { type: "button", class: "primary", text: passkey ? "Approve with a passkey" : "Approve" });
   const decline = el("button", { type: "button", text: "Decline" });
   const status = el("p", { class: "approval-status", role: "status" });
@@ -64,15 +75,20 @@ export function approvalView(app, a, done, channel = "web") {
   const run = async (act, words) => {
     for (const b of [approve, decline]) b.setAttribute("disabled", "");
     status.textContent = "";
+    status.classList.remove("error");
+    view.setAttribute("data-busy", "");
     try {
       await act();
       status.textContent = words;
+      view.setAttribute("data-decided", words);
       toast(app, words);
-      done();
     } catch (e) {
       for (const b of [approve, decline]) b.removeAttribute("disabled");
       status.textContent = e instanceof Error ? e.message : String(e);
       status.classList.add("error");
+    } finally {
+      view.removeAttribute("data-busy");
+      done();
     }
   };
   approve.addEventListener("click", () =>
@@ -90,11 +106,21 @@ export function approvalView(app, a, done, channel = "web") {
       "Declined",
     ),
   );
+  const expired = Boolean(a.expires_at) && Date.parse(a.expires_at) <= Date.now();
+  if (expired) {
+    approve.setAttribute("disabled", "");
+    status.textContent = "This approval has expired.";
+  }
+  // What the controller knows comes first; what the requester wrote is labelled as theirs.
   const facts = el("dl", { class: "approval-facts" }, [
-    el("dt", { text: "Target" }),
-    el("dd", { class: "mono", text: (a.targets ?? []).join(", ") || "Not stated" }),
+    el("dt", { text: "Action" }),
+    el("dd", { class: "approval-action", text: `${a.tier} · ${a.kind}` }),
+    el("dt", { text: "Targets" }),
+    el("dd", {}, [el("ul", { class: "mono approval-targets" }, (a.targets ?? []).map((/** @type {string} */ t) => el("li", { text: t })))]),
     el("dt", { text: "Blast radius" }),
-    el("dd", { text: radiusText(a.blast_radius) }),
+    el("dd", { class: "approval-radius", text: radiusText(a.blast_radius) }),
+    el("dt", { text: "Requester's title" }),
+    el("dd", { text: a.subject || "None" }),
     el("dt", { text: "Asked by" }),
     el("dd", { text: a.requested_by || "Not stated" }),
     el("dt", { text: "Payload hash" }),
@@ -102,10 +128,10 @@ export function approvalView(app, a, done, channel = "web") {
     el("dt", { text: "Expires" }),
     el("dd", { text: a.expires_at ? new Date(a.expires_at).toLocaleString() : "Not stated" }),
   ]);
-  return el("article", { class: `approval tier-${a.tier}`, "data-approval": a.id }, [
-    el("header", {}, [el("h3", { text: a.subject || a.kind }), el("span", { class: "tier", text: `${a.tier} · ${a.kind}` })]),
+  const view = el("article", { class: `approval tier-${a.tier}`, "data-approval": a.id }, [
+    el("header", {}, [el("h3", { text: `${a.tier} ${a.kind} on ${(a.targets ?? []).length} target${(a.targets ?? []).length === 1 ? "" : "s"}` })]),
     facts,
-    pre,
+    ...(note ? [el("p", { class: "approval-note-label", text: "Requester's note (their words, not checked):" }), pre] : []),
     el("p", {
       class: "muted",
       text: passkey
@@ -115,6 +141,7 @@ export function approvalView(app, a, done, channel = "web") {
     el("div", { class: "actions" }, [approve, decline]),
     status,
   ]);
+  return view;
 }
 
 /** @param {App} app */
@@ -124,14 +151,42 @@ export function register(app) {
   const list = el("div", { class: "approvals" });
   host.append(el("h2", { text: "Approvals" }), list);
   let pending = false;
+  /** The view of each approval and the state it was drawn for; an unchanged one is never redrawn. */
+  /** @type {Map<string, {key: string, node: HTMLElement}>} */
+  const views = new Map();
   async function refresh() {
     pending = false;
+    // A decision in flight keeps its view: refresh once it is over.
+    if (list.querySelector("[data-busy]")) {
+      schedule();
+      return;
+    }
     try {
       const answer = /** @type {any} */ (await app.api.call("GET", "/api/v2/approvals"));
       const items = Array.isArray(answer?.approvals) ? answer.approvals : [];
-      list.replaceChildren(
-        ...(items.length ? items.map((/** @type {any} */ a) => approvalView(app, a, schedule)) : [el("p", { class: "muted", text: "Nothing waits for your decision." })]),
-      );
+      if (list.querySelector("[data-busy]")) {
+        schedule();
+        return;
+      }
+      /** @type {HTMLElement[]} */
+      const nodes = items.map((/** @type {any} */ a) => {
+        const key = JSON.stringify(a);
+        const prior = views.get(a.id);
+        if (prior && prior.key === key) return prior.node;
+        const node = approvalView(app, a, schedule);
+        views.set(a.id, { key, node });
+        return node;
+      });
+      const ids = new Set(items.map((/** @type {any} */ a) => a.id));
+      for (const id of [...views.keys()]) if (!ids.has(id)) views.delete(id);
+      if (!nodes.length) {
+        list.replaceChildren(el("p", { class: "muted", text: "Nothing waits for your decision." }));
+        return;
+      }
+      for (const child of [...list.children]) if (!nodes.includes(/** @type {HTMLElement} */ (child))) child.remove();
+      nodes.forEach((node, i) => {
+        if (list.children[i] !== node) list.insertBefore(node, list.children[i] ?? null);
+      });
     } catch (e) {
       list.replaceChildren(el("p", { class: "error", text: e instanceof Error ? e.message : String(e) }));
     }

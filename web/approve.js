@@ -9,6 +9,7 @@ import { el } from "./src/shell/index.js";
 const root = document.getElementById("approve");
 const params = new URLSearchParams(location.search);
 const id = params.get("id") ?? "";
+// The channel is a label for the record, not an authority: the decision is the owner's session's either way.
 const channel = params.get("channel") === "mobile" ? "mobile" : "web";
 /** @type {import("./app.js").App} */
 const app = { api: createClient(), store: new Store(), root, start: async () => {}, stop: () => {} };
@@ -27,7 +28,15 @@ async function show() {
       root.setAttribute("data-state", "decided");
       return;
     }
-    root.replaceChildren(el("div", { class: "toasts", "aria-live": "polite" }), approvalView(app, a, () => root.setAttribute("data-state", "decided"), channel));
+    const view = approvalView(
+      app,
+      a,
+      () => {
+        if (view.hasAttribute("data-decided")) root.setAttribute("data-state", "decided");
+      },
+      channel,
+    );
+    root.replaceChildren(el("h1", { text: "Approval" }), el("div", { class: "toasts", "aria-live": "polite" }), view);
     root.setAttribute("data-state", "ready");
   } catch (e) {
     root.replaceChildren(el("p", { class: "error", text: e instanceof Error ? e.message : String(e) }));

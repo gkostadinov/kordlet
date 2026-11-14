@@ -9,7 +9,10 @@
 .approval-facts { display: grid; grid-template-columns: max-content 1fr; gap: var(--space-1) var(--space-3); margin: 0; }
 .approval-facts dt { color: var(--muted); }
 .approval-facts dd { margin: 0; overflow-wrap: anywhere; }
-.approval-preview { max-height: 40vh; overflow: auto; }
+.approval-note-label { margin: 0; color: var(--attention); font-size: var(--font-size-sm); }
+.approval-note { border: 1px dashed var(--attention); white-space: pre-wrap; }
+.approval-action { font-weight: 600; }
+.approval-targets { margin: 0; padding-left: var(--space-4); }
 .approval .actions { display: flex; gap: var(--space-2); }
 .approval-status.error { color: var(--failed); }
 .approve-page { max-width: 900px; margin: var(--space-5) auto; padding: 0 var(--space-4); }

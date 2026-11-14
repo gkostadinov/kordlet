@@ -20,18 +20,20 @@ test("approvals with what they would do, memory and learning", async ({ page }) 
   const region = page.locator('[data-region="approvals"]');
   const deploy = region.locator(".approval", { hasText: "Deploy demo to staging" });
   const host = region.locator(".approval", { hasText: "Restart the host's container service" });
+  await expect(region.locator(".approval")).toHaveCount(2);
   await expect(deploy).toContainText("staging/demo");
   await expect(deploy).toContainText("One environment");
   await expect(deploy.locator(".hash")).toHaveText(/^[0-9a-f]{64}$/);
-  // The preview is the controller's own description, with the requester's words marked as theirs.
-  await expect(deploy.locator(".approval-preview")).toContainText("T2 deploy.run on staging/demo");
-  await expect(deploy.locator(".approval-preview")).toContainText("Requester's note: + image: demo:2");
-  await expect(deploy.locator(".approval-preview .del")).toHaveText("- image: demo:1");
+  // What the controller knows comes first; the requester's words are labelled as theirs, whole.
+  await expect(deploy.locator(".approval-action")).toHaveText("T2 · deploy.run");
+  await expect(deploy.locator(".approval-note-label")).toContainText("Requester's note");
+  await expect(deploy.locator(".approval-note")).toHaveText("+ image: demo:2\n- image: demo:1");
   await expect(host.getByRole("button", { name: "Approve with a passkey" })).toBeVisible();
 
   // Tier 2 is approved in place, and leaves the list.
+  const decided = page.waitForResponse((r) => r.url().includes("/decide") && r.request().method() === "POST");
   await deploy.getByRole("button", { name: "Approve", exact: true }).click();
-  await expect(deploy.locator(".approval-status")).toHaveText("Approved");
+  expect((await decided).status()).toBe(200);
   await expect(region.locator(".approval", { hasText: "Deploy demo to staging" })).toHaveCount(0);
 
   // Tier 3 waits in the inbox, whose action opens the approval's own page.
@@ -41,6 +43,7 @@ test("approvals with what they would do, memory and learning", async ({ page }) 
   await expect(page).toHaveURL(/\/app\/approve\.html\?id=/);
   const own = page.locator("#approve");
   await expect(own).toHaveAttribute("data-state", "ready");
+  await expect(own.getByRole("heading", { name: "Approval" })).toBeVisible();
   await expect(own).toContainText("A whole host machine");
   await expect(own).toContainText("Your passkey signs exactly this payload");
   await expect(own.locator(".hash")).toHaveText(/^[0-9a-f]{64}$/);

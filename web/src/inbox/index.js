@@ -53,7 +53,8 @@ export function items(stops, approvals, call) {
         ? () => {
             // The passkey assertion is made on the approval's own page, which shows exactly what it signs.
             globalThis.location.assign(`/app/approve.html?id=${encodeURIComponent(a.id)}`);
-            return Promise.resolve();
+            // The page is leaving: nothing is done here, so nothing is reported as done.
+            return new Promise(() => {});
           }
         : () => call("POST", `/api/v2/approvals/${encodeURIComponent(a.id)}/decide`, { accepted: true, channel: "web" }),
     });
