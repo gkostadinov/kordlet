@@ -1,0 +1,70 @@
+// Approvals, memory and learning in a real browser against a Rust controller (BUILD_PLAN P10-04): a tier 2
+// approval decided in place, a tier 3 one sent from the inbox to its own page (which shows what the passkey would
+// sign) and declined there, memory searched with the notes sessions left, and the learning lists.
+import { test, expect } from "@playwright/test";
+
+const base = process.env.KORDLET_BASE_URL ?? "";
+const session = process.env.KORDLET_SESSION ?? "";
+
+test.beforeEach(async ({ context }) => {
+  const url = new URL(base);
+  await context.addCookies([{ name: "kordlet_session", value: session, domain: url.hostname, path: "/" }]);
+});
+
+test("approvals with what they would do, memory and learning", async ({ page }) => {
+  await page.goto("/app/");
+  await expect(page.locator("#app")).toHaveAttribute("data-state", "ready");
+
+  // Both approvals wait, each with its target, blast radius and payload hash.
+  await page.getByRole("button", { name: "Approvals" }).click();
+  const region = page.locator('[data-region="approvals"]');
+  const deploy = region.locator(".approval", { hasText: "Deploy demo to staging" });
+  const host = region.locator(".approval", { hasText: "Restart the host's container service" });
+  await expect(deploy).toContainText("staging/demo");
+  await expect(deploy).toContainText("One environment");
+  await expect(deploy.locator(".hash")).toHaveText(/^[0-9a-f]{64}$/);
+  // The preview is the controller's own description, with the requester's words marked as theirs.
+  await expect(deploy.locator(".approval-preview")).toContainText("T2 deploy.run on staging/demo");
+  await expect(deploy.locator(".approval-preview")).toContainText("Requester's note: + image: demo:2");
+  await expect(deploy.locator(".approval-preview .del")).toHaveText("- image: demo:1");
+  await expect(host.getByRole("button", { name: "Approve with a passkey" })).toBeVisible();
+
+  // Tier 2 is approved in place, and leaves the list.
+  await deploy.getByRole("button", { name: "Approve", exact: true }).click();
+  await expect(deploy.locator(".approval-status")).toHaveText("Approved");
+  await expect(region.locator(".approval", { hasText: "Deploy demo to staging" })).toHaveCount(0);
+
+  // Tier 3 waits in the inbox, whose action opens the approval's own page.
+  await page.getByRole("button", { name: /Needs you/ }).click();
+  const item = page.locator(".inbox-item", { hasText: "Restart the host's container service" });
+  await item.getByRole("button", { name: "Approve with a passkey" }).click();
+  await expect(page).toHaveURL(/\/app\/approve\.html\?id=/);
+  const own = page.locator("#approve");
+  await expect(own).toHaveAttribute("data-state", "ready");
+  await expect(own).toContainText("A whole host machine");
+  await expect(own).toContainText("Your passkey signs exactly this payload");
+  await expect(own.locator(".hash")).toHaveText(/^[0-9a-f]{64}$/);
+  await own.getByRole("button", { name: "Decline" }).click();
+  await expect(own).toHaveAttribute("data-state", "decided");
+  await page.reload();
+  await expect(own).toContainText("This approval is declined.");
+
+  // Memory: a search finds the fact with its trust; the note a session left waits for consolidation.
+  await page.goto("/app/");
+  await page.getByRole("button", { name: "Memory" }).click();
+  const memory = page.locator('[data-region="memory"]');
+  await memory.getByLabel("Search memory").fill("exporter");
+  await memory.getByRole("button", { name: "Search" }).click();
+  await expect(memory.locator(".fact")).toContainText(["the exporter of demo writes CSV files"]);
+  await expect(memory.locator(".fact").first()).toContainText("Verified");
+  await expect(memory.locator(".note")).toContainText("it also writes JSON now");
+  await expect(memory.locator(".disputes")).toContainText("No disputes.");
+
+  // Learning: four lists, empty on a new controller.
+  await page.getByRole("button", { name: "Learning" }).click();
+  const learning = page.locator('[data-region="learning"]');
+  await expect(learning.getByRole("tab")).toHaveText(["Learned", "Trying", "Every change", "Reverted"]);
+  await expect(learning.locator(".changes")).toContainText("Nothing here yet.");
+  await learning.getByRole("tab", { name: "Reverted" }).click();
+  await expect(learning.getByRole("tab", { name: "Reverted" })).toHaveAttribute("aria-selected", "true");
+});

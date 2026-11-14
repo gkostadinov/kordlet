@@ -1,0 +1,25 @@
+/* Approvals, the approval page, memory and learning (P10-04). */
+.approvals, .facts, .notes, .changes { display: grid; gap: var(--space-3); list-style: none; padding: 0; }
+.approval { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md);
+  padding: var(--space-4); display: grid; gap: var(--space-2); max-width: 900px; }
+.approval header { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-3); }
+.approval header h3 { margin: 0; }
+.approval .tier { font-size: var(--font-size-sm); color: var(--muted); }
+.approval.tier-T3, .approval.tier-T4 { border-left: 3px solid var(--attention); }
+.approval-facts { display: grid; grid-template-columns: max-content 1fr; gap: var(--space-1) var(--space-3); margin: 0; }
+.approval-facts dt { color: var(--muted); }
+.approval-facts dd { margin: 0; overflow-wrap: anywhere; }
+.approval-preview { max-height: 40vh; overflow: auto; }
+.approval .actions { display: flex; gap: var(--space-2); }
+.approval-status.error { color: var(--failed); }
+.approve-page { max-width: 900px; margin: var(--space-5) auto; padding: 0 var(--space-4); }
+.memory-search { display: flex; gap: var(--space-2); margin-bottom: var(--space-3); }
+.memory-search input { flex: 1; }
+.fact, .note, .change { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-3); }
+.fact p, .note p, .change p { margin: 0; }
+.fact.trust-owner_stated { border-left: 3px solid var(--accent); }
+.fact.trust-untrusted_source { border-left: 3px solid var(--attention); }
+.dispute { border-left: 3px solid var(--failed); padding-left: var(--space-3); }
+.change { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: baseline; }
+.change p { flex-basis: 100%; }

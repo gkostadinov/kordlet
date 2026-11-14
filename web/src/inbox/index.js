@@ -50,7 +50,11 @@ export function items(stops, approvals, call) {
       why: String(a.preview ?? ""),
       action: passkey ? "Approve with a passkey" : "Approve",
       act: passkey
-        ? () => Promise.reject(new Error("Open the approval page to approve with your passkey."))
+        ? () => {
+            // The passkey assertion is made on the approval's own page, which shows exactly what it signs.
+            globalThis.location.assign(`/app/approve.html?id=${encodeURIComponent(a.id)}`);
+            return Promise.resolve();
+          }
         : () => call("POST", `/api/v2/approvals/${encodeURIComponent(a.id)}/decide`, { accepted: true, channel: "web" }),
     });
   }

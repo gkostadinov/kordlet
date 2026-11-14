@@ -10,6 +10,6 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "skipLibCheck": true
   },
-  "include": ["app.js", "core/**/*.js", "core/**/*.d.ts", "src/**/*.js"],
+  "include": ["app.js", "approve.js", "core/**/*.js", "core/**/*.d.ts", "src/**/*.js"],
   "exclude": ["core/**/*.test.js", "src/**/*.test.js"]
 }

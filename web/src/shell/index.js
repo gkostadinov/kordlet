@@ -80,8 +80,8 @@ function b64encode(value) {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-/** @param {any} options */
-function requestOptions(options) {
+/** WebAuthn request options from their JSON form. @param {any} options */
+export function requestOptions(options) {
   const P = /** @type {any} */ (globalThis.PublicKeyCredential);
   if (P && typeof P.parseRequestOptionsFromJSON === "function") return P.parseRequestOptionsFromJSON(options);
   const out = { ...options, challenge: b64decode(options.challenge) };
@@ -91,8 +91,8 @@ function requestOptions(options) {
   return out;
 }
 
-/** @param {any} credential */
-function credentialJSON(credential) {
+/** An assertion in its JSON form. @param {any} credential */
+export function credentialJSON(credential) {
   if (typeof credential.toJSON === "function") return credential.toJSON();
   /** @type {any} */
   const out = { id: credential.id, rawId: b64encode(credential.rawId), type: credential.type, response: {},
@@ -130,8 +130,11 @@ export const AREAS = [
   ["chat", "Chat"],
   ["inbox", "Needs you"],
   ["board", "Board"],
+  ["approvals", "Approvals"],
   ["landing", "Landing"],
   ["quota", "Quota"],
+  ["memory", "Memory"],
+  ["learning", "Learning"],
 ];
 
 /** @param {import("../../app.js").App} app */
