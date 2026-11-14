@@ -36,7 +36,8 @@ export function palette(scheme: Scheme): Palette {
     muted: c.queued,
     accent: c.accent,
     accentSoft: c["running-bg"],
-    execution: c.attention,
+    // The colour of something being executed on a machine: the alarm colour, apart from attention's amber.
+    execution: c.failed,
     green: c.success,
     greenSoft: c["success-bg"],
     amber: c.attention,

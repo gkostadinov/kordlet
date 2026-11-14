@@ -2,7 +2,7 @@ import React, { useMemo, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import * as Clipboard from "expo-clipboard";
 import * as Linking from "expo-linking";
-import { parseMarkdown, safeHref, summaryText, type Block, type Inline } from "../lib/markdown";
+import { linkDestination, parseMarkdown, safeHref, summaryText, type Block, type Inline } from "../lib/markdown";
 import { colors, s } from "./ui";
 
 function InlineText({ parts }: { parts: Inline[] }) {
@@ -17,7 +17,8 @@ function SafeLink({ href, children }: { href: string; children: React.ReactNode 
   const [failed, setFailed] = useState(false);
   const safe = safeHref(href);
   if (!safe) return <Text>{children}</Text>;
-  return <Text accessibilityRole="link" accessibilityHint={safe} style={{ color: colors.accent, textDecorationLine: "underline" }} onPress={() => { void Linking.openURL(safe).catch(() => setFailed(true)); }}>{children}{failed ? " (link unavailable)" : ""}</Text>;
+  // The destination is always shown: a label can say anything.
+  return <Text accessibilityRole="link" accessibilityHint={safe} style={{ color: colors.accent, textDecorationLine: "underline" }} onPress={() => { void Linking.openURL(safe).catch(() => setFailed(true)); }}>{children}<Text style={{ color: colors.muted, textDecorationLine: "none" }}>{` (${linkDestination(safe)})`}</Text>{failed ? " (link unavailable)" : ""}</Text>;
 }
 function CodeBlock({ text, language }: { text: string; language: string }) {
   const [copy, setCopy] = useState("Copy");

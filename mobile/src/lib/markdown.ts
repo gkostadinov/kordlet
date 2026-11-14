@@ -14,6 +14,17 @@ export function safeHref(value: string): string | null {
   } catch { return null; }
 }
 
+/** Where a safe link really goes, shown beside its label so text from agents cannot disguise it: the host, or the
+ * address of a mail link. */
+export function linkDestination(safe: string): string {
+  try {
+    const url = new URL(safe);
+    return url.protocol === "mailto:" ? url.pathname : url.hostname;
+  } catch {
+    return safe;
+  }
+}
+
 export function summaryText(value: unknown): { text: string; raw: string | null } {
   const original = typeof value === "string" ? value : value == null ? "" : JSON.stringify(value);
   const candidate = original.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i, "$1").trim();

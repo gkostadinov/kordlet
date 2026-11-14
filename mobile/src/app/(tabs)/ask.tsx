@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Text, TextInput, View } from "react-native";
 import { Markdown } from "../../components/Markdown";
 import { Button, Note, s, Screen } from "../../components/ui";
@@ -9,20 +9,31 @@ import { useLive } from "../../stream/useLive";
 export default function Ask() {
   const { live, error: liveError } = useLive();
   const [question, setQuestion] = useState("");
-  const [answers, setAnswers] = useState<{ q: string; a: Answer }[]>([]);
+  const [answers, setAnswers] = useState<{ id: number; q: string; a: Answer }[]>([]);
+  const nextId = useRef(0);
+  // Another controller: its answers are not this one's.
+  useEffect(() => setAnswers([]), [live]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const asking = useRef(false);
+  const liveRef = useRef(live);
+  liveRef.current = live;
 
   const ask = useCallback(async () => {
-    const path = askPath(question);
-    if (!live || !path || asking.current) return;
+    const asked = question;
+    const path = askPath(asked);
+    const from = live;
+    if (!from || !path || asking.current) return;
     asking.current = true;
     setBusy(true);
     try {
-      const card = await live.api.call("GET", path);
-      setAnswers((prior) => [{ q: question.trim(), a: answerOf(card) }, ...prior].slice(0, 20));
-      setQuestion("");
+      const card = await from.api.call("GET", path);
+      // An answer from a controller the screen has left is dropped.
+      if (from !== liveRef.current) return;
+      const id = nextId.current++;
+      setAnswers((prior) => [{ id, q: asked.trim(), a: answerOf(card) }, ...prior].slice(0, 20));
+      // A follow-up typed while this one was answered stays.
+      setQuestion((now) => (now === asked ? "" : now));
       setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -48,8 +59,8 @@ export default function Ask() {
       />
       <Button title="Ask" icon="send" busy={busy} disabled={!askPath(question) || !live} onPress={() => void ask()} />
       {error && <Note tone="error">{error}</Note>}
-      {answers.map(({ q, a }, i) => (
-        <View key={`${i}-${q}`} style={[s.card, { gap: 8 }]}>
+      {answers.map(({ id, q, a }) => (
+        <View key={id} style={[s.card, { gap: 8 }]}>
           <Text style={s.cardTitle}>{q}</Text>
           <Markdown text={a.text} />
           <Text style={s.tiny}>{a.source}</Text>

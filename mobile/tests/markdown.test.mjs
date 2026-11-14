@@ -32,3 +32,10 @@ for (const [name, parser] of [['native',native],['browser',browser]]) {
   });
 }
 test('browser parser stays equivalent to its canonical native source',()=>assert.deepEqual(browser.parseMarkdown(sample),native.parseMarkdown(sample)));
+
+import { linkDestination as destination } from "../src/lib/markdown.ts";
+
+test("a link's real destination is named beside any label", () => {
+  assert.equal(destination("https://evil.example/approve?x=1"), "evil.example");
+  assert.equal(destination("mailto:owner@example.com"), "owner@example.com");
+});
