@@ -586,7 +586,13 @@ pub(crate) fn complete_with(
             let round = job.get("permission_rounds").and_then(Value::as_u64).unwrap_or(0) + 1;
             job.insert("status".into(), Value::from("blocked"));
             job.insert("permission_decisions".into(), Value::from(decisions.clone()));
-            job.insert("permission_rounds".into(), Value::from(round));
+            // A step that asked too often stops; the count starts again for the owner's retry.
+            let kept = if round > crate::command::approval::MAX_PERMISSION_ROUNDS {
+                0
+            } else {
+                round
+            };
+            job.insert("permission_rounds".into(), Value::from(kept));
             work.put::<Step>(step.id(), &job);
             let (run_id, project, step_id) = (run.id().to_string(), run.project().to_string(), step.id().to_string());
             work.part(|c| {

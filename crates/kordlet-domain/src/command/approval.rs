@@ -708,6 +708,10 @@ pub fn request_permissions(
         }
     }
     if opened == 0 {
+        // No approval could be opened: the step must not stay blocked with nothing to resume it.
+        let summary = "A command the session asked to run needs your decision, but no approval could be opened; retry the step or cancel the run.";
+        let more = crate::engine::on_top(ctx, &out, |ctx| crate::wait::park_with_stop(ctx, run_id, summary));
+        out.extend(more);
         return out;
     }
     let summary = "A command the session asked to run needs your decision; the step resumes once you approve it.";

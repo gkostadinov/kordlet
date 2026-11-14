@@ -329,8 +329,10 @@ pub fn claude_permission_ask(tool: &str, input: &Value, cwd: &str) -> Option<kor
             paths: vec![path("notebook_path")?],
         }),
         "Read" | "Grep" | "Glob" => {
-            // A glob pattern that is absolute or climbs out would read outside the path that is classified.
-            if let Some(pattern) = path("pattern")
+            // A glob pattern that is absolute or climbs out would read outside the path that is classified (Grep's
+            // pattern is a regular expression, not a path).
+            if tool == "Glob"
+                && let Some(pattern) = path("pattern")
                 && (pattern.starts_with('/') || pattern.starts_with('~') || pattern.split('/').any(|s| s == ".."))
             {
                 return None;

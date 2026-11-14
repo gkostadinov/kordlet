@@ -33,7 +33,9 @@ use std::time::{Duration, Instant};
 use kordlet_domain::command::hub::{Apply, CHANNEL, Cmd, KIND, LOCK_HELD, STALE_REVISION, hub_state, revision};
 use kordlet_domain::engine::{Actor, Command, Rejection, Submission};
 use kordlet_domain::view::View;
-use kordlet_hub::controller_backend::{CallContext, SystemSource, imported_changes, kordlet_holds, serve};
+
+use crate::writer_loop::SubmitError;
+use kordlet_hub::controller_backend::{CallContext, SystemSource, imported_changes, lease_holds, serve};
 use kordlet_hub::fs::index::Index;
 use kordlet_hub::fs::layout::HubError;
 use kordlet_hub::participants::{Indexer, Tick, scan};
@@ -306,6 +308,12 @@ impl HubAuthority {
                 HubRecordChange::Lock(l) => Some(l.resource.clone()),
                 _ => None,
             });
+            let refreshed: Vec<HubRecordChange> = served
+                .changes
+                .iter()
+                .filter(|c| matches!(c, HubRecordChange::Registration(_)))
+                .cloned()
+                .collect();
             let apply = Apply {
                 base_rev: rev,
                 verb: served.verb.clone(),
@@ -315,15 +323,37 @@ impl HubAuthority {
                 by: by.to_string(),
             };
             let sub = Submission::new(Command::Hub(Cmd::Apply(Box::new(apply))), Actor::new("system"));
-            match self.handle.submit(sub).await {
+            match self.handle.submit_detailed(sub).await {
                 Ok(_) => {
                     self.wake.notify_one();
                     return served.answer;
                 }
-                Err(Rejection::Conflict(t)) if t == STALE_REVISION => continue,
-                Err(Rejection::Conflict(t)) if t.starts_with(LOCK_HELD) => {
-                    return kordlet_holds(&call, locked.as_deref().unwrap_or_default(), &served.verb);
+                Err(SubmitError::Rejected(Rejection::Conflict(t))) if t == STALE_REVISION => continue,
+                Err(SubmitError::Rejected(Rejection::Conflict(t))) if t.starts_with(LOCK_HELD) => {
+                    let resource = locked.unwrap_or_default();
+                    let (holder, stale) = lease_holder(&*self.handle.live(), &resource);
+                    // The lock is refused; the caller's refreshed registration is kept, as for any failed verb.
+                    let refresh = Apply {
+                        base_rev: rev,
+                        verb: served.verb.clone(),
+                        machine: call.machine.clone(),
+                        agent: served.agent.clone(),
+                        changes: refreshed,
+                        by: by.to_string(),
+                    };
+                    if !refresh.changes.is_empty() {
+                        let sub = Submission::new(Command::Hub(Cmd::Apply(Box::new(refresh))), Actor::new("system"));
+                        let _ = self.handle.submit(sub).await;
+                    }
+                    return lease_holds(&call, &resource, &served.verb, &holder, stale);
                 }
+                // A failure after the commit is reported as internal: the verb may have been recorded, so the answer
+                // is the channel's "unavailable", never "nothing done" (the shim would run it again).
+                Err(SubmitError::Internal) => {
+                    self.wake.notify_one();
+                    return kordlet_hub::cli::unavailable().into();
+                }
+                // Refused before anything was written.
                 Err(_) => break,
             }
         }
@@ -337,11 +367,17 @@ impl HubAuthority {
         if self.busy.swap(true, Ordering::SeqCst) {
             return None;
         }
-        let busy = self.busy.clone();
+        // Cleared when the work ends, even by a panic.
+        struct Done(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let done = Done(self.busy.clone());
         let task = tokio::task::spawn_blocking(move || {
-            let out = f();
-            busy.store(false, Ordering::SeqCst);
-            out
+            let _done = done;
+            f()
         });
         tokio::time::timeout(PASS_BOUND, task).await.ok()?.ok()
     }
@@ -360,20 +396,40 @@ impl HubAuthority {
         let fail = |report: &mut SyncReport, why: &str| {
             report.error = Some(why.to_string());
         };
-        let root = self.root.clone();
+        let (root, channel) = (self.root.clone(), self.channel.clone());
         let files = self
             .bounded(move || {
+                // Only from the configured channel, and only what reads cleanly: a share that is down or a file
+                // half written never replaces the copy the verbs answer from.
+                let marker = std::fs::read_to_string(root.join("channel.json"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+                if marker
+                    .as_ref()
+                    .and_then(|m| m.get("channel_id"))
+                    .and_then(serde_json::Value::as_str)
+                    != Some(channel.as_str())
+                {
+                    return None;
+                }
                 let agents_md = std::fs::read_to_string(root.join("AGENTS.md")).ok();
                 let machines = std::fs::read_to_string(root.join("machines.json"))
                     .ok()
                     .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-                (agents_md, machines)
+                Some((agents_md, machines))
             })
             .await;
-        let Some((agents_md, machines)) = files else {
+        let Some(files) = files else {
             fail(report, "the share did not answer");
             return None;
         };
+        let Some((agents_md, machines)) = files else {
+            fail(report, "the tree is not the configured channel");
+            return Some(());
+        };
+        let held = self.handle.live().entity(KIND, CHANNEL).unwrap_or_default();
+        let agents_md = agents_md.or_else(|| held.get("agents_md").and_then(|v| v.as_str()).map(str::to_string));
+        let machines = machines.or_else(|| held.get("machines").filter(|v| !v.is_null()).cloned());
         let channel_files = Cmd::Channel { agents_md, machines };
         let _ = self
             .handle
@@ -471,6 +527,25 @@ impl HubAuthority {
                 *last = report;
             }
         }
+    }
+}
+
+/// Who holds the Kordlet resource of a hub lock: the hub agent of an `external:` lease, else `kordlet`; and whether
+/// that lease is past its time (only the owner releases it then).
+pub fn lease_holder(view: &dyn View, resource: &str) -> (String, bool) {
+    let id = format!("hub.{}", kordlet_types::api::hub::lock_key(resource));
+    let doc = view
+        .entity(kordlet_domain::entities::resource::KIND, &id)
+        .unwrap_or_default();
+    let held = kordlet_domain::resource::leases_of(&doc)
+        .into_iter()
+        .find(|l| l.state == "active" || l.state == "expired_unreleased");
+    match held {
+        Some(l) => {
+            let holder = l.holder.strip_prefix("external:").unwrap_or("kordlet").to_string();
+            (holder, l.state != "active")
+        }
+        None => ("kordlet".into(), false),
     }
 }
 

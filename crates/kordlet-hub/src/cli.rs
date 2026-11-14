@@ -325,6 +325,15 @@ pub fn route(backend: Option<&std::ffi::OsStr>) -> Route {
     }
 }
 
+/// Exit 3 with the reference's fixed message: the channel did not answer, and what the call did is not known.
+pub fn unavailable() -> Output {
+    Output {
+        code: 3,
+        stdout: String::new(),
+        stderr: format!("{}\n", obj(vec![("error", s(UNAVAILABLE))]).compact_ascii()),
+    }
+}
+
 /// Exit 75 with the reason: nothing was done (the shim's fallback rule applies).
 pub fn nothing_done(reason: &str) -> Output {
     Output {
@@ -420,7 +429,11 @@ pub fn run_controller(
             stdout: answer.stdout,
             stderr: answer.stderr,
         },
-        Err(_) => nothing_done("The controller's hub backend cannot be reached"),
+        Err(crate::controller_backend::RemoteError::NothingSent(_)) => {
+            nothing_done("The controller's hub backend cannot be reached")
+        }
+        // The verb may have been recorded: never "nothing done", so the shim does not run it a second time.
+        Err(crate::controller_backend::RemoteError::Unknown(_)) => unavailable(),
     }
 }
 

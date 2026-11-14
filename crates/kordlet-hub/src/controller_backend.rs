@@ -14,9 +14,11 @@
 //! registration's host is the caller's.
 //!
 //! **Client side.** [`serve`] is the whole call as the controller answers it (argv in, exit code and output out).
-//! [`call_remote`] sends a [`VerbRequest`] over HTTP with this machine's token; any failure to get an answer is
-//! `Err`, which `kordlet hub` reports as exit 75 ("nothing was done"), so the shim never mistakes an unreachable
-//! controller for an answer.
+//! [`call_remote`] sends a [`VerbRequest`] over HTTP with this machine's token. A failure is either
+//! [`RemoteError::NothingSent`] (no connection, the policy refused, the controller refused the call before running
+//! it), which `kordlet hub` reports as exit 75 so the shim may fall back, or [`RemoteError::Unknown`] (a timeout, a
+//! broken connection or answer, a server error), where the verb may have been recorded: that is exit 3, never a
+//! fallback that could do it twice.
 
 use std::time::Duration;
 
@@ -647,9 +649,10 @@ pub fn serve(state: &HubState, call: CallContext, argv: &[String], source: &mut 
     }
 }
 
-/// The answer of a lock the controller refused because a Kordlet run holds its resource: the reference's held
-/// error, with Kordlet as the holder.
-pub fn kordlet_holds(call: &CallContext, resource: &str, command: &str) -> VerbAnswer {
+/// The answer of a lock the controller refused because its Kordlet resource is held: the reference's held error,
+/// naming the holder (`kordlet` for a Kordlet run, or the hub agent whose lease expired unreleased, which is
+/// `stale` and released by the owner).
+pub fn lease_holds(call: &CallContext, resource: &str, command: &str, holder: &str, stale: bool) -> VerbAnswer {
     let mut source = SystemSource;
     let b = ControllerBackend::new(HubState::default(), call.clone(), &mut source);
     let error = HubError::Held {
@@ -658,9 +661,9 @@ pub fn kordlet_holds(call: &CallContext, resource: &str, command: &str) -> VerbA
             strerror: "File exists".into(),
             path: b.path(&["resources", &resource_dir(resource)]),
         }),
-        holder: s("kordlet"),
+        holder: s(holder),
         since: Json::Null,
-        stale: false,
+        stale,
     };
     crate::cli::error_output(&error, command, &[]).into()
 }
@@ -728,29 +731,66 @@ pub struct Remote {
 /// The endpoint's path under the base URL.
 pub const VERB_PATH: &str = "/api/v2/hub/verb";
 
-/// Sends one call to the controller. `Err` is any failure to get its answer: nothing is known to have been done.
-pub fn call_remote(grant: &kordlet_net::LiveGrant, remote: &Remote, req: &VerbRequest) -> Result<VerbAnswer, String> {
+/// Why a call to the controller has no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteError {
+    /// The call never reached the verb: nothing was done.
+    NothingSent(String),
+    /// The call may have been recorded; its answer was lost.
+    Unknown(String),
+}
+
+/// Sorts a client error by whether the request can have reached the controller.
+pub fn classify_net_error(e: &kordlet_net::NetError) -> RemoteError {
+    use kordlet_net::NetError as N;
+    match e {
+        N::InvalidUrl | N::InvalidHeader | N::Policy(_) | N::Connect | N::Setup | N::Unsupported => {
+            RemoteError::NothingSent(e.to_string())
+        }
+        _ => RemoteError::Unknown(e.to_string()),
+    }
+}
+
+/// Sorts a refusal by its status: the controller refuses a call it does not run with a 4xx; a 5xx may come after.
+pub fn classify_status(status: u16) -> RemoteError {
+    let text = format!("the controller answered with status {status}");
+    if (400..500).contains(&status) {
+        RemoteError::NothingSent(text)
+    } else {
+        RemoteError::Unknown(text)
+    }
+}
+
+/// Sends one call to the controller.
+pub fn call_remote(
+    grant: &kordlet_net::LiveGrant,
+    remote: &Remote,
+    req: &VerbRequest,
+) -> Result<VerbAnswer, RemoteError> {
+    let setup = |e: String| RemoteError::NothingSent(e);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| setup(e.to_string()))?;
     runtime.block_on(async {
         let mut policy = kordlet_net::NetPolicy::new();
         if let Some((host, port)) = &remote.allow_http {
             policy = policy.allow_http(host, *port);
         }
-        let client = kordlet_net::Client::try_new(policy).map_err(|e| e.to_string())?;
-        let body = serde_json::to_value(req).map_err(|e| e.to_string())?;
+        let client = kordlet_net::Client::try_new(policy).map_err(|e| classify_net_error(&e))?;
+        let body = serde_json::to_value(req).map_err(|e| setup(e.to_string()))?;
         let request = kordlet_net::Request::post(&format!("{}{VERB_PATH}", remote.url.trim_end_matches('/')))
             .and_then(|r| r.bearer(&remote.token))
-            .map_err(|e| e.to_string())?
+            .map_err(|e| classify_net_error(&e))?
             .json(&body)
             .timeout(remote.timeout);
-        let response = client.send(grant, request).await.map_err(|e| e.to_string())?;
+        let response = client.send(grant, request).await.map_err(|e| classify_net_error(&e))?;
         if !response.is_success() {
-            return Err("the controller refused the call".to_string());
+            return Err(classify_status(response.status.as_u16()));
         }
-        response.json::<VerbAnswer>().map_err(|e| e.to_string())
+        response
+            .json::<VerbAnswer>()
+            .map_err(|e| RemoteError::Unknown(e.to_string()))
     })
 }
 
@@ -1068,9 +1108,21 @@ mod tests {
         );
         assert_eq!(served.answer.code, 2);
         assert!(served.answer.stderr.contains("/hub/AGENTS.md"), "{:?}", served.answer);
-        let held = kordlet_holds(&call, "demo:main", "resource-acquire");
+        let held = lease_holds(&call, "demo:main", "resource-acquire", "kordlet", false);
         assert_eq!(held.code, 2);
         assert!(held.stderr.contains("\"holder\": \"kordlet\""), "{held:?}");
         assert!(held.stderr.contains(&resource_dir("demo:main")));
+        // A call that never ran may fall back; one whose answer was lost may not.
+        use kordlet_net::NetError;
+        assert!(matches!(
+            classify_net_error(&NetError::Connect),
+            RemoteError::NothingSent(_)
+        ));
+        for lost in [NetError::Timeout, NetError::Transport, NetError::Decode] {
+            assert!(matches!(classify_net_error(&lost), RemoteError::Unknown(_)), "{lost:?}");
+        }
+        assert!(matches!(classify_status(404), RemoteError::NothingSent(_)));
+        assert!(matches!(classify_status(401), RemoteError::NothingSent(_)));
+        assert!(matches!(classify_status(500), RemoteError::Unknown(_)));
     }
 }

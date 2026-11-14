@@ -142,6 +142,7 @@ async fn the_controller_serves_the_verbs_mirrors_the_share_and_imports_legacy_wr
     )))
     .await
     .unwrap();
+    let before = revision(&*handle.live());
     let refused = authority
         .verb(
             call("m1", &["resource-acquire", "--agent", "a1", "--resource", "demo:run"]),
@@ -150,6 +151,11 @@ async fn the_controller_serves_the_verbs_mirrors_the_share_and_imports_legacy_wr
         .await;
     assert_eq!(refused.code, 2, "{refused:?}");
     assert!(refused.stderr.contains("\"holder\": \"kordlet\""), "{refused:?}");
+    assert_eq!(
+        revision(&*handle.live()),
+        before + 1,
+        "the caller's refreshed registration is kept"
+    );
     let records = hub_state(&*handle.live());
     assert_eq!(records.locks.len(), 1, "the refused lock is not recorded");
     assert_eq!(records.registrations.len(), 2);
@@ -195,6 +201,12 @@ async fn the_controller_serves_the_verbs_mirrors_the_share_and_imports_legacy_wr
     );
     let messages = hub_state(&*handle.live()).messages;
     assert_eq!(messages.len(), 1);
+    // A share file that cannot be read never replaces the kept copy.
+    std::fs::remove_file(root.join("AGENTS.md")).unwrap();
+    let pass = authority.sync_once().await;
+    assert_eq!(pass.error, None, "{pass:?}");
+    let protocol = authority.verb(call("m1", &["protocol"]), "worker:w1").await;
+    assert!(protocol.stdout.contains("Example hub protocol"), "{protocol:?}");
     // The import is attributed to the system; a verb to the machine that sent it.
     assert!(
         handle
