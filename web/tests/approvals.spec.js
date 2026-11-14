@@ -11,6 +11,16 @@ test.beforeEach(async ({ context }) => {
   await context.addCookies([{ name: "kordlet_session", value: session, domain: url.hostname, path: "/" }]);
 });
 
+test("the approval page offers a passkey sign-in to a browser without a session", async ({ browser }) => {
+  const fresh = await browser.newContext({ baseURL: base });
+  const page = await fresh.newPage();
+  await page.goto("/app/approve.html?id=ap-anything");
+  const own = page.locator("#approve");
+  await expect(own).toHaveAttribute("data-state", "signed-out");
+  await expect(own.getByRole("button", { name: "Sign in with a passkey" })).toBeVisible();
+  await fresh.close();
+});
+
 test("approvals with what they would do, memory and learning", async ({ page }) => {
   await page.goto("/app/");
   await expect(page.locator("#app")).toHaveAttribute("data-state", "ready");

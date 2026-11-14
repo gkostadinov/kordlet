@@ -13,7 +13,7 @@ export interface InboxItem {
   action:
     | { kind: "stop"; stopId: string; actionId: string; label: string }
     | { kind: "retry"; runId: string; jobId: string }
-    | { kind: "approve"; approvalId: string; how: ApproveAction };
+    | { kind: "approve"; approvalId: string; tier: string; how: ApproveAction };
 }
 
 const str = (v: unknown, fallback = ""): string => (typeof v === "string" ? v : fallback);
@@ -54,7 +54,7 @@ export function inboxItems(stops: unknown, approvals: unknown, unlocked: boolean
       id: `approval-${id}`,
       title: `${str(ap.tier)} ${str(ap.kind)} on ${(Array.isArray(ap.targets) ? ap.targets : []).join(", ")}`,
       why: str(ap.subject),
-      action: { kind: "approve", approvalId: id, how: approveAction(str(ap.tier), unlocked, base, id) },
+      action: { kind: "approve", approvalId: id, tier: str(ap.tier), how: approveAction(str(ap.tier), unlocked, base, id) },
     });
   }
   return out;
