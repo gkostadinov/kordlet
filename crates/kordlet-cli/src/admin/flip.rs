@@ -5,7 +5,9 @@
 //! disk preflight itself. It never stops or starts a service: for stopping v1, starting it again on an abort, and
 //! starting the Rust controller on v1's addresses it prints what to do and waits for `done` on standard input, or
 //! runs the argv named for that hook in `--exec-hooks <file>` (JSON: `{"stop_v1": [...], "start_v1": [...],
-//! "bind_rust": [...]}`). `--dry-run` runs steps 1 to 5 against copies of the journal and of the v1 database in a
+//! "bind_rust": [...]}`). A hook runs as a bounded command whose process tree ends with it, so `bind_rust` starts the
+//! Rust controller through the service manager (`systemctl --user start ...`), never as its own child. `--dry-run`
+//! runs steps 1 to 5 against copies of the journal and of the v1 database in a
 //! scratch directory, which is removed afterwards.
 
 use std::collections::BTreeMap;
