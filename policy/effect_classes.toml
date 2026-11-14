@@ -9,6 +9,8 @@ exec = ["ssh.exec", "host.exec"]
 "probe.read" = "T0"
 "device.read_identity" = "T0"
 "git.push" = "T2"
+# A command an agent session asked to run that its project marks as needing a decision (RoutedPermissionPrompts).
+"agent.command" = "T2"
 "forge.pr_open" = "T2"
 "forge.pr_merge" = "T2"
 "deploy.run" = "T2"

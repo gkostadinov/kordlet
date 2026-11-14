@@ -268,6 +268,62 @@ fn reopen(ctx: &mut Ctx<'_>, doc: &Value) -> Vec<NewEvent> {
     out
 }
 
+/// The cause recorded on a wait for a permission decision (`RoutedPermissionPrompts`).
+pub const PERMISSION_DECISION: &str = "permission_decision";
+
+/// Parks run `run_id` on approvals (`RoutedPermissionPrompts`): the run's status becomes `parked` and a wait of kind
+/// `approval` names the step to retry when it clears. It has no timer, so nothing clears it but the approval
+/// family's reaction once every permission approval of the run is decided and none is left pending; the owner's own
+/// retry or cancel of the run also closes it.
+pub fn park_for_approval(ctx: &mut Ctx<'_>, run_id: &str, step_id: &str, summary: &str) -> Vec<NewEvent> {
+    let Some(run) = ctx.view.run(run_id) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let resume = run
+        .status()
+        .map(|s| s.as_str().to_string())
+        .unwrap_or_else(|| "running".into());
+    let mut row = crate::pipeline::Row::of_run(&run);
+    row.set("status", json!("parked"));
+    row.set("summary", json!(summary.chars().take(600).collect::<String>()));
+    row.put(&mut out);
+    let wait_id = new_id("wait", ctx.now, ctx.entropy);
+    out.push(NewEvent {
+        stream: format!("{STREAM}:{wait_id}"),
+        event: Event::Wait(WaitEvent::Opened(Box::new(WaitOpened {
+            wait_id,
+            run_id: run_id.to_string(),
+            step_id: Some(step_id.to_string()),
+            kind: WaitKind::Approval,
+            cause: PERMISSION_DECISION.to_string(),
+            clears_by: ClearingParty::Owner,
+            deadline_us: None,
+            stop: None,
+            resume_status: Some(resume),
+        }))),
+        actor: "system".to_string(),
+        cause: None,
+        corr: None,
+    });
+    out
+}
+
+/// The open permission-decision waits of a run.
+pub fn open_approval_waits(view: &dyn View, run_id: &str) -> Vec<String> {
+    view.query(
+        crate::entities::wait::RUN_INDEX,
+        &[kordlet_types::IndexArg::from(run_id)],
+    )
+    .into_iter()
+    .filter(|d| {
+        d.doc.get("status").and_then(Value::as_str) == Some("open")
+            && d.doc.get("cause").and_then(Value::as_str) == Some(PERMISSION_DECISION)
+    })
+    .map(|d| d.id)
+    .collect()
+}
+
 /// The events that close every open wait of a run, `by` an owner action that moves the run on itself (a retry or a
 /// repair of a parked run): the run does not resume from the wait, the owner's action replaces it.
 pub fn clear_run(view: &dyn View, run_id: &str, by: &str) -> Vec<NewEvent> {

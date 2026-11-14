@@ -641,7 +641,65 @@ pub(crate) fn apply(doc: &mut EntityDoc, event: &ApprovalEvent) {
     doc.doc = Value::Object(map);
 }
 
-/// Registration point: submissions this family reacts with after events were applied.
+/// The effect type of a command an agent session asked to run that its project marks as needing a decision.
+pub const AGENT_COMMAND: &str = "agent.command";
+
+fn agent_command_run(doc: &Value) -> Option<&str> {
+    let payload = doc.get("payload")?;
+    (payload.get("effect_type").and_then(Value::as_str) == Some(AGENT_COMMAND))
+        .then(|| {
+            payload
+                .get("params")
+                .and_then(|p| p.get("run_id"))
+                .and_then(Value::as_str)
+        })
+        .flatten()
+}
+
+/// `RoutedPermissionPrompts`: the commands an implement session asked to run that need the owner's decision become
+/// T2 approval records (`agent.command`, targets `project:<id>`), and the run parks on them with the step to retry.
+/// An accepted one is a grant for that project: the next session's policy allows the command (`crate::claim`).
+pub fn request_permissions(
+    ctx: &mut Ctx<'_>,
+    run_id: &str,
+    project: &str,
+    step_id: &str,
+    commands: &[String],
+) -> Vec<NewEvent> {
+    let mut out: Vec<NewEvent> = Vec::new();
+    for (n, command) in commands.iter().enumerate() {
+        let argv: Vec<String> = command.split_whitespace().map(str::to_string).collect();
+        if argv.is_empty() {
+            continue;
+        }
+        let payload = json!({"effect_type": AGENT_COMMAND, "targets": [format!("project:{project}")],
+            "params": {"argv": argv, "run_id": run_id, "step_id": step_id}});
+        let args = RequestArgs {
+            kind: "permission".into(),
+            tier: Tier::T2,
+            subject: format!("permission:{run_id}:{n}"),
+            payload,
+            preview: format!("Allow `{command}` in {project}"),
+            targets: vec![format!("project:{project}")],
+            blast_radius: "project".into(),
+            requested_by: "system".into(),
+            ttl_s: 7 * 86_400,
+        };
+        if let Ok(d) = crate::engine::on_top(ctx, &out, |ctx| handle(ctx, Cmd::Request(Box::new(args)))) {
+            out.extend(d.events);
+        }
+    }
+    let summary = "A command the session asked to run needs your decision; the step resumes once you approve it.";
+    let more = crate::engine::on_top(ctx, &out, |ctx| {
+        crate::wait::park_for_approval(ctx, run_id, step_id, summary)
+    });
+    out.extend(more);
+    out
+}
+
+/// Registration point: submissions this family reacts with after events were applied. An accepted `agent.command`
+/// approval clears its run's permission wait once no other permission approval of that run is pending, so the
+/// step is retried with the grant in its policy. A declined one leaves the run parked for the owner.
 pub(crate) fn react(
     view: &dyn View,
     applied: &[Envelope],
@@ -649,8 +707,62 @@ pub(crate) fn react(
     flags: &Flags,
     config: &Config,
 ) -> Vec<Submission> {
-    let _ = (view, applied, now, flags, config);
-    Vec::new()
+    let _ = (now, config);
+    if !flags.on(kordlet_types::Flag::RoutedPermissionPrompts) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for env in applied.iter().filter(|e| e.kind == "approval.decided") {
+        if env.payload.get("accepted") != Some(&Value::Bool(true)) {
+            continue;
+        }
+        let Some(id) = env.payload.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(doc) = view.entity(KIND, id) else { continue };
+        let Some(run_id) = agent_command_run(&doc) else {
+            continue;
+        };
+        let waiting = pending(view)
+            .iter()
+            .any(|p| p.id != id && agent_command_run(&p.doc) == Some(run_id));
+        if waiting {
+            continue;
+        }
+        for wait_id in crate::wait::open_approval_waits(view, run_id) {
+            out.push(Submission::new(
+                crate::engine::Command::Wait(crate::wait::Cmd::Clear {
+                    wait_id,
+                    by: "approval".into(),
+                }),
+                crate::engine::Actor::new("system"),
+            ));
+        }
+    }
+    out
+}
+
+/// The commands the accepted, still usable `agent.command` approvals grant for `project` at `now`.
+pub fn granted_commands(view: &dyn View, project: &str, now: TsUs) -> Vec<Vec<String>> {
+    let target = format!("project:{project}");
+    view.query(STATUS_INDEX, &[IndexArg::from("accepted")])
+        .into_iter()
+        .filter(|d| {
+            let p = d.doc.get("payload");
+            p.and_then(|p| p.get("effect_type")).and_then(Value::as_str) == Some(AGENT_COMMAND)
+                && p.and_then(|p| p.get("targets"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|t| t.iter().any(|x| x.as_str() == Some(target.as_str())))
+                && usable_until(&d.doc) > now.0
+        })
+        .filter_map(|d| {
+            let argv = d.doc.get("payload")?.get("params")?.get("argv")?.as_array()?.clone();
+            argv.iter()
+                .map(|a| a.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+        })
+        .filter(|a| !a.is_empty())
+        .collect()
 }
 
 /// Registration point: the indexes this family declares.

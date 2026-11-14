@@ -1470,6 +1470,8 @@ pub struct AgentRun {
     pub events_seen: u64,
     /// The account readings of the session's rate-limit events (v1 `account_observations`).
     pub accounts: Vec<Value>,
+    /// `RoutedPermissionPrompts`: commands the session asked to run that need the owner's decision (declined for now).
+    pub permission_decisions: Vec<String>,
 }
 
 /// Seconds an account reading stays fresh (v1 `ACCOUNT_FRESHNESS_S`).
@@ -1709,6 +1711,12 @@ pub(crate) fn drive(
                 ExecEvent::SessionStarted(start) if !private => {
                     pending = Some(start);
                 }
+                ExecEvent::ApprovalRequest(request) if !request.input.is_empty() => {
+                    let command: String = request.input.chars().take(200).collect();
+                    if run.permission_decisions.len() < 10 && !run.permission_decisions.contains(&command) {
+                        run.permission_decisions.push(command);
+                    }
+                }
                 ExecEvent::RateLimit(limit) if harness == "claude" => {
                     let now = wall_now();
                     run.accounts = merge_account_observations(&run.accounts, &[claude_observation(&limit, now)], now);
@@ -1817,6 +1825,9 @@ pub(crate) fn shape_result(
         return out;
     }
     data.insert("permission_mode".into(), json!(run.permission_mode));
+    if !run.permission_decisions.is_empty() {
+        data.insert("permission_decisions".into(), json!(run.permission_decisions));
+    }
     if stage != "evidence_answer"
         && let Ok(mode) = modes::validate_permission_mode(harness, settings.get("permission_mode"))
     {
@@ -2545,5 +2556,26 @@ pub(crate) mod tests {
         ] {
             assert_eq!(super::permission_policy(&bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn commands_needing_a_decision_are_reported_with_the_result() {
+        let run = super::AgentRun {
+            ok: true,
+            permission_decisions: vec!["git push origin main".into()],
+            ..super::AgentRun::default()
+        };
+        let out = super::shape_result(&run, "implement", "claude", &json!({}), &[]);
+        assert_eq!(
+            out.extra["data"]["permission_decisions"],
+            json!(["git push origin main"])
+        );
+        let none = super::shape_result(&super::AgentRun::default(), "implement", "claude", &json!({}), &[]);
+        assert!(
+            none.extra
+                .get("data")
+                .and_then(|d| d.get("permission_decisions"))
+                .is_none()
+        );
     }
 }

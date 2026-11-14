@@ -574,6 +574,22 @@ pub(crate) fn complete_with(
         if let (Some(run), Some(step)) = (work.run(run.id()), work.step(fresh.id())) {
             work.part(|c| seams.recovery_succeeded(c, &run, &step));
         }
+        // `RoutedPermissionPrompts`: commands the session asked to run that need the owner's decision park the run on
+        // approvals; the implement step is retried with the grants once they are accepted.
+        let decisions = permission_decisions(&result);
+        if work.ctx.flags.on(kordlet_types::Flag::RoutedPermissionPrompts)
+            && fresh.stage() == "implement"
+            && !decisions.is_empty()
+            && let (Some(run), Some(step)) = (work.run(run.id()), work.step(fresh.id()))
+        {
+            let mut job = dict(&step);
+            job.insert("status".into(), Value::from("blocked"));
+            job.insert("permission_decisions".into(), Value::from(decisions.clone()));
+            work.put::<Step>(step.id(), &job);
+            let (run_id, project, step_id) = (run.id().to_string(), run.project().to_string(), step.id().to_string());
+            work.part(|c| crate::command::approval::request_permissions(c, &run_id, &project, &step_id, &decisions));
+            return Ok(finish(work, outbox, None));
+        }
         if let (Some(run), Some(step)) = (work.run(run.id()), work.step(fresh.id())) {
             work.part(|c| seams.advance(c, &run, &step));
         }
@@ -601,6 +617,29 @@ pub(crate) fn complete_with(
         work.part(|c| seams.ci_tick(c));
     }
     Ok(finish(work, outbox, None))
+}
+
+/// The commands a session asked to run that need a decision (`data.permission_decisions`): at most ten, each a
+/// command line of at most 200 characters.
+fn permission_decisions(result: &Map<String, Value>) -> Vec<String> {
+    data_of(result)
+        .get("permission_decisions")
+        .and_then(Value::as_array)
+        .map(|a| {
+            let mut out: Vec<String> = Vec::new();
+            for c in a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|c| c.trim().chars().take(200).collect::<String>())
+            {
+                if !c.is_empty() && !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+            out.truncate(10);
+            out
+        })
+        .unwrap_or_default()
 }
 
 /// The decision of a completion: its events, the outbox, and what a part handed back besides events (timers,
@@ -1483,5 +1522,91 @@ mod tests {
         assert!(matches!(refused, Err(Rejection::Forbidden(_))), "{refused:?}");
         assert_eq!(w.view.run("run-1").unwrap(), before_run);
         assert_eq!(w.view.step("job-1").unwrap(), before_step);
+    }
+
+    #[test]
+    fn a_command_needing_a_decision_parks_the_run_and_its_approval_retries_the_step_with_the_grant() {
+        use kordlet_types::events::approval::{ApprovalDecided, ApprovalEvent};
+        use kordlet_types::{Envelope, Event, Flag, Flags, NewEvent, TsUs};
+        // Flag off: the completion advances as in v1, whatever the result says.
+        let mut w = world();
+        let fake = Fake::default();
+        let asks = json!({"ok": true, "summary": "done", "data": {"permission_decisions": ["git push origin main", "git push origin main"]}});
+        finish(&mut w, &done(asks.clone()), &fake).unwrap();
+        assert!(fake.called("advance:job-1"));
+        // Flag on: the run parks on one approval, the step is blocked, the pipeline does not move on.
+        let mut w = world();
+        w.flags = Flags::from_iter([Flag::RoutedPermissionPrompts]);
+        let fake = Fake::default();
+        finish(&mut w, &done(asks), &fake).unwrap();
+        assert!(!fake.called("advance:job-1"));
+        assert_eq!(w.view.step("job-1").unwrap().to_v1()["status"], "blocked");
+        assert_eq!(w.view.run("run-1").unwrap().to_v1()["status"], "parked");
+        let pending = crate::command::approval::pending(&w.view);
+        assert_eq!(pending.len(), 1, "one approval per distinct command");
+        assert_eq!(pending[0].doc["tier"], "T2");
+        assert_eq!(
+            pending[0].doc["payload"]["params"]["argv"],
+            json!(["git", "push", "origin", "main"])
+        );
+        let waits = crate::wait::open_approval_waits(&w.view, "run-1");
+        assert_eq!(waits.len(), 1);
+        assert!(
+            crate::wait::due(&w.view, TsUs(w.now.0 + 30 * 86_400 * 1_000_000)).is_empty(),
+            "no timer clears it"
+        );
+        // The owner accepts: the reaction clears the wait, which retries the step.
+        let id = pending[0].id.clone();
+        let decided = ApprovalDecided {
+            id: id.clone(),
+            accepted: true,
+            channel: "web".into(),
+            by: "owner".into(),
+            assertion: false,
+            at_us: w.now.0,
+        };
+        w.view.apply_events(&[NewEvent {
+            stream: format!("approval:{id}"),
+            event: Event::Approval(ApprovalEvent::Decided(decided)),
+            actor: "owner".into(),
+            cause: None,
+            corr: None,
+        }]);
+        let envelope = Envelope {
+            seq: 1,
+            v1_cursor: None,
+            id: "e1".into(),
+            ts: w.now,
+            stream: format!("approval:{id}"),
+            stream_rev: 2,
+            kind: "approval.decided".into(),
+            ver: 1,
+            actor: "owner".into(),
+            cause: None,
+            corr: None,
+            epoch: 1,
+            payload: json!({"id": id, "accepted": true}),
+            payload_sha256: [0; 32],
+            prev_hash: [0; 32],
+            hash: [0; 32],
+        };
+        let config = w.config.clone();
+        let flags = w.flags.clone();
+        let subs = crate::command::approval::react(&w.view, std::slice::from_ref(&envelope), w.now, &flags, &config);
+        assert_eq!(subs.len(), 1);
+        let decision = crate::engine::decide(&mut w.ctx(), subs[0].clone()).unwrap();
+        w.commit(&decision);
+        assert_eq!(
+            w.view.step("job-1").unwrap().to_v1()["status"],
+            "queued",
+            "the step is retried"
+        );
+        assert_ne!(w.view.run("run-1").unwrap().to_v1()["status"], "parked");
+        // The next session's policy allows the command.
+        assert_eq!(
+            crate::command::approval::granted_commands(&w.view, "demo", w.now),
+            vec![vec!["git".to_string(), "push".into(), "origin".into(), "main".into()]]
+        );
+        assert!(crate::command::approval::granted_commands(&w.view, "other", w.now).is_empty());
     }
 }

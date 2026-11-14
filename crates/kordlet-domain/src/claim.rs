@@ -656,7 +656,18 @@ fn grant(
     // `RoutedPermissionPrompts`: an implement session gets the project's permission policy; without the flag, or for
     // any other phase, the job carries none and every permission prompt is declined, as v1 does.
     if work.ctx.flags.on(kordlet_types::Flag::RoutedPermissionPrompts) && !evidence && step.stage() == "implement" {
-        claimed.insert("permission_envelope".into(), permission_envelope(&live));
+        let mut envelope = permission_envelope(&live);
+        // Commands the owner approved for this project are allowed for as long as their approval is usable.
+        let granted = work.with(|c| crate::command::approval::granted_commands(c.view, run.project(), c.now));
+        if let Some(commands) = envelope.get_mut("commands").and_then(Value::as_array_mut) {
+            for argv in granted {
+                let argv = Value::from(argv);
+                if !commands.contains(&argv) {
+                    commands.push(argv);
+                }
+            }
+        }
+        claimed.insert("permission_envelope".into(), envelope);
     }
     if evidence {
         claimed.insert("project_config".into(), Value::Object(Map::new()));
