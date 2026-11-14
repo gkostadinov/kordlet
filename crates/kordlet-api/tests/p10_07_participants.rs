@@ -709,7 +709,28 @@ async fn a_participant_asks_the_owner_and_waits_for_the_decision_without_gaining
     let same_path = format!("/api/v2/approvals/{}", same["approval_id"].as_str().unwrap());
     let (_, theirs, _) = send(&r.router, "GET", &same_path, ADMIN, None, None).await;
     assert_ne!(theirs["payload_sha256"], one["payload_sha256"]);
-    for i in 1..kordlet_api::mcp::tools_v2::MAX_PENDING_PER_PARTICIPANT {
+    // The same subject from another session supersedes nothing of the first's: subjects name their session.
+    let (_, mine, _) = send(&r.router, "GET", &format!("/api/v2/approvals/{id}"), ADMIN, None, None).await;
+    assert_eq!(mine["status"], "accepted");
+    assert!(theirs["subject"].as_str().unwrap().starts_with("participant:"));
+    // A kind the session names cannot lower the tier: below tier 2 it is raised, an undeclared one is tier 3.
+    let read = other
+        .tool(
+            "approvals_request",
+            json!({"effect_type": "ssh.exec", "targets": ["host:a"], "subject": "look"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read["tier"], "T2");
+    let made_up = other
+        .tool(
+            "approvals_request",
+            json!({"effect_type": "made.up", "targets": ["x"], "subject": "x"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(made_up["tier"], "T3");
+    for i in 3..kordlet_api::mcp::tools_v2::MAX_PENDING_PER_PARTICIPANT {
         other
             .tool(
                 "approvals_request",

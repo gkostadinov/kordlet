@@ -131,7 +131,7 @@ pub fn tools() -> &'static Value {
                     "targets": {"type": "array", "minItems": 1, "maxItems": 10, "items": text_schema(1, 200, "What it acts on")},
                     "subject": text_schema(1, 200, "One line the owner reads first"),
                     "note": text_schema(0, 500, "Why, in your words; shown to the owner as yours"),
-                    "ttl_s": {"type": "integer", "minimum": 60, "maximum": 86400}}),
+                    "ttl_s": {"type": "integer", "minimum": 600, "maximum": 86400}}),
                 &["effect_type", "targets", "subject"],
             ),
             tool(
@@ -483,6 +483,17 @@ async fn run(state: &AppState, p: &Participant, name: &str, args: &Map<String, V
 
 /// The most approvals one participant may have waiting at once.
 pub const MAX_PENDING_PER_PARTICIPANT: usize = 5;
+/// The most approvals one participant may ask for in an hour, whatever became of them.
+pub const MAX_REQUESTS_PER_HOUR: usize = 20;
+
+/// The times of each participant's recent requests (this process), and the lock that makes a request's check and
+/// its submission one step, so parallel calls cannot get past the caps.
+fn request_log() -> &'static tokio::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<i64>>> {
+    static LOG: std::sync::OnceLock<
+        tokio::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<i64>>>,
+    > = std::sync::OnceLock::new();
+    LOG.get_or_init(Default::default)
+}
 
 fn requested_by(p: &Participant) -> String {
     p.actor()
@@ -506,14 +517,29 @@ async fn request_approval(
     project: &str,
     args: &Map<String, Value>,
 ) -> Result<Value, String> {
-    use kordlet_domain::command::approval::{Cmd, Reply as ApprovalReply, RequestArgs, tier_floor};
+    use kordlet_domain::command::approval::{
+        Cmd, PARTICIPANT_REQUEST, Reply as ApprovalReply, RequestArgs, tier_floor,
+    };
+    let mut log = request_log().lock().await;
+    let now = state.auth.now().0;
+    let recent = log.entry(p.id.clone()).or_default();
+    while recent.front().is_some_and(|t| now - *t > 3600 * 1_000_000) {
+        recent.pop_front();
+    }
+    if recent.len() >= MAX_REQUESTS_PER_HOUR {
+        return Err(format!(
+            "This session asked {MAX_REQUESTS_PER_HOUR} times in the last hour; wait before asking again"
+        ));
+    }
     if own_approvals(state, p, "pending").len() >= MAX_PENDING_PER_PARTICIPANT {
         return Err(format!(
             "This session already has {MAX_PENDING_PER_PARTICIPANT} approvals waiting; wait for a decision first"
         ));
     }
     let effect = s(args, "effect_type").unwrap_or_default().to_string();
-    let tier = tier_floor(&effect);
+    // The kind is the session's own claim: whatever it names, the owner taps at least once (tier 2), and an
+    // undeclared kind is tier 3.
+    let tier = tier_floor(&effect).max(kordlet_domain::tier::Tier::T2);
     if tier == kordlet_domain::tier::Tier::T4 {
         return Err("That action is a human action: ask the owner to do it".into());
     }
@@ -526,10 +552,13 @@ async fn request_approval(
     // own executor submits, so the owner's answer here never authorizes one of Kordlet's effects.
     let payload = json!({"effect_type": effect, "targets": targets,
         "params": {"requested_by": requested_by(p), "project": project}});
+    // The subject names the session, so a request can supersede only the same session's own earlier one with the
+    // same subject: never the system's approvals, never another session's.
+    let subject = format!("{}: {}", requested_by(p), s(args, "subject").unwrap_or_default());
     let request = RequestArgs {
-        kind: "participant_request".into(),
+        kind: PARTICIPANT_REQUEST.into(),
         tier,
-        subject: s(args, "subject").unwrap_or_default().to_string(),
+        subject,
         payload,
         preview: s(args, "note").unwrap_or_default().to_string(),
         targets,
@@ -545,6 +574,7 @@ async fn request_approval(
         ))
         .await
         .map_err(|e| refusal(V2Error::from(ApiError::from(e))))?;
+    recent.push_back(now);
     match reply {
         kordlet_domain::Reply::Approval(ApprovalReply::Requested { id, .. }) => {
             Ok(json!({"approval_id": id, "tier": tier.as_str(), "status": "pending"}))

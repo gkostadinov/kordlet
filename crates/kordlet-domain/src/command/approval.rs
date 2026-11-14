@@ -226,18 +226,25 @@ pub fn grant_of(doc: &Value) -> Grant {
     }
 }
 
+/// The kind of an approval an MCP participant asked for: the owner's answer to a session, which never authorizes a
+/// permit (its payload names the session) and never seeds a grant.
+pub const PARTICIPANT_REQUEST: &str = "participant_request";
+
 /// Whether the owner has accepted at least two identical tier 2 approvals (same effect type and targets) outside a
-/// grant: the second tap offers "always allow this on this target" as a grant.
+/// grant: the second tap offers "always allow this on this target" as a grant. A participant's requests are never
+/// counted and never offer one, so sessions cannot seed a grant that would cover Kordlet's own effects.
 pub fn suggests_grant(view: &dyn View, approval: &Value) -> bool {
     let effect = approval.get("payload").and_then(|p| p.get("effect_type")).cloned();
     let targets = approval.get("targets").cloned();
     s(approval, "tier") == "T2"
+        && s(approval, "kind") != PARTICIPANT_REQUEST
         && view
             .query(STATUS_INDEX, &[IndexArg::from("accepted")])
             .into_iter()
             .chain(view.query(STATUS_INDEX, &[IndexArg::from("consumed")]))
             .filter(|d| {
                 s(&d.doc, "tier") == "T2"
+                    && s(&d.doc, "kind") != PARTICIPANT_REQUEST
                     && d.doc.get("payload").and_then(|p| p.get("effect_type")).cloned() == effect
                     && d.doc.get("targets").cloned() == targets
             })
@@ -1048,6 +1055,40 @@ mod tests {
             ),
             "no tier below the declared class"
         );
+    }
+
+    #[test]
+    fn a_participants_accepted_requests_never_offer_a_grant() {
+        for (kind, offers) in [("effect", true), (PARTICIPANT_REQUEST, false)] {
+            let mut w = world();
+            let ask = |w: &mut World, subject: &str| {
+                let cmd = Cmd::Request(Box::new(RequestArgs {
+                    kind: kind.into(),
+                    tier: Tier::T2,
+                    subject: subject.into(),
+                    payload: deploy(subject),
+                    preview: String::new(),
+                    targets: vec!["env:staging".into()],
+                    blast_radius: "env".into(),
+                    requested_by: "someone".into(),
+                    ttl_s: 3600,
+                }));
+                id_of(w.run(cmd).unwrap())
+            };
+            for subject in ["a", "b"] {
+                let id = ask(&mut w, subject);
+                w.run(Cmd::Decide {
+                    id,
+                    accepted: true,
+                    principal: Principal::Owner(Channel::Web),
+                    assertion: None,
+                })
+                .unwrap();
+            }
+            let third = ask(&mut w, "c");
+            let doc = w.view.entity(KIND, &third).unwrap();
+            assert_eq!(suggests_grant(&w.view, &doc), offers, "{kind}");
+        }
     }
 
     #[test]
