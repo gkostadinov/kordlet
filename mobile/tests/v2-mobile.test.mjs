@@ -51,6 +51,8 @@ test("approving takes what its tier demands on a phone", () => {
   assert.deepEqual(approveAction("T2", true, base, "a1"), { kind: "tap" });
   assert.equal(approveAction("T2", false, base, "a1").kind, "unlock", "tier 2 needs the device unlocked");
   assert.deepEqual(approveAction("T3", true, base, "ap-1/x"), { kind: "sheet", url: approvalPageUrl(base, "ap-1/x") });
+  assert.equal(approvalPageUrl("http://evil.example", "a1"), null, "the sheet opens only an HTTPS controller");
+  assert.equal(approveAction("T3", true, "http://evil.example", "a1").kind, "human");
   assert.equal(approvalPageUrl(base + "/", "ap 1"), "https://k.example/app/approve.html?id=ap%201&channel=mobile");
   assert.equal(approveAction("T4", true, base, "a1").kind, "human");
   assert.equal(declineAllowed(false), false);
@@ -60,6 +62,55 @@ test("a push payload names only what changed, and the title never carries its te
   assert.deepEqual(pushTarget({ kind: "approval", id: "ap-1" }), { screen: "approval", id: "ap-1" });
   assert.deepEqual(pushTarget({ kind: "stop", id: "card-1" }), { screen: "card", id: "card-1" });
   assert.deepEqual(pushTarget({ kind: "approval", id: "../x" }), { screen: "inbox" });
+  assert.deepEqual(pushTarget({ kind: "card", id: "javascript:x" }), { screen: "inbox" });
   assert.deepEqual(pushTarget("garbage"), { screen: "inbox" });
   assert.equal(pushTitle({ kind: "approval", id: "ap-1", text: "secret plan" }), "An approval is waiting for you");
+});
+
+test("a stream wanted no longer never follows, a failed load retries, and stop ends everything", async () => {
+  let pages = 0;
+  let streams = 0;
+  let fail = true;
+  const fetchImpl = async (url) => {
+    if (url.includes("/api/v2/cards")) {
+      pages++;
+      if (fail) throw new Error("offline");
+      return new Response(JSON.stringify({ items: [], next: null, seq: 1 }), { status: 200 });
+    }
+    streams++;
+    return new Response(new ReadableStream({ start() {} }), { status: 200 });
+  };
+  const live = createLive({ url: "https://k.example", token: "t" }, fetchImpl, 20);
+  await live.setAppState("active");
+  assert.equal(streams, 0, "no stream before a board was loaded");
+  fail = false;
+  await new Promise((r) => setTimeout(r, 60));
+  assert.ok(pages >= 2, "a failed load was retried while active");
+  assert.equal(streams, 1, "and then it follows");
+  await live.setAppState("background");
+  await live.setAppState("active");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(pages, 2, "coming back follows from the last sequence without reloading");
+  live.stop();
+  await live.setAppState("active");
+  assert.equal(streams, 2, "after stop nothing starts");
+
+  // Going to the background while the first load is in flight leaves no stream behind.
+  let release;
+  const gate = new Promise((r) => (release = r));
+  let late = 0;
+  const slow = createLive({ url: "https://k.example", token: "t" }, async (url) => {
+    if (url.includes("/api/v2/cards")) {
+      await gate;
+      return new Response(JSON.stringify({ items: [], next: null, seq: 1 }), { status: 200 });
+    }
+    late++;
+    return new Response(new ReadableStream({ start() {} }), { status: 200 });
+  });
+  const first = slow.setAppState("active");
+  await slow.setAppState("background");
+  release();
+  await first;
+  assert.equal(late, 0, "a load that finished in the background starts no stream");
+  slow.stop();
 });

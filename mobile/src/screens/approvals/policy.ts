@@ -10,9 +10,12 @@ export type ApproveAction =
   | { kind: "sheet"; url: string }
   | { kind: "human"; reason: string };
 
-/** The page of approval `id` on the controller at `base`, opened in a browser sheet. */
-export function approvalPageUrl(base: string, id: string): string {
-  return `${base.replace(/\/+$/, "")}/app/approve.html?id=${encodeURIComponent(id)}&channel=mobile`;
+import { usableBase } from "../../stream/client.ts";
+
+/** The page of approval `id` on the controller at `base`, opened in a browser sheet; `null` for an unusable base. */
+export function approvalPageUrl(base: string, id: string): string | null {
+  const usable = usableBase(base);
+  return usable ? `${usable}/app/approve.html?id=${encodeURIComponent(id)}&channel=mobile` : null;
 }
 
 /**
@@ -26,8 +29,10 @@ export function approveAction(tier: string, unlocked: boolean, base: string, id:
       return { kind: "tap" };
     case "T2":
       return unlocked ? { kind: "tap" } : { kind: "unlock", reason: "Unlock this device to approve." };
-    case "T3":
-      return { kind: "sheet", url: approvalPageUrl(base, id) };
+    case "T3": {
+      const url = approvalPageUrl(base, id);
+      return url ? { kind: "sheet", url } : { kind: "human", reason: "The controller's address is not HTTPS." };
+    }
     default:
       return { kind: "human", reason: "This is a human action: do it yourself, Kordlet will not." };
   }

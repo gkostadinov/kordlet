@@ -8,7 +8,8 @@ export type PushTarget =
   | { screen: "approval"; id: string }
   | { screen: "card"; id: string };
 
-const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+/** Kordlet's identifier grammar: no scheme, separator or path can pass. */
+const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 
 /** The screen a payload opens, or the inbox when the payload is unknown or malformed. */
 export function pushTarget(payload: unknown): PushTarget {

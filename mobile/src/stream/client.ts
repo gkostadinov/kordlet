@@ -45,46 +45,90 @@ export function usableBase(url: string): string | null {
 /**
  * The live state of one controller: a store, its client, and the stream that follows while the app is active.
  * `setAppState` starts or stops the stream; `stop` ends it for good.
+ *
+ * One load runs at a time. The stream follows only while the app is active and after a load has given the
+ * sequence to follow from; a load that fails is retried while the app stays active. After `stop`, nothing
+ * touches the store again.
  */
-export function createLive(connection: StreamConnection, fetchImpl: typeof fetch = fetch) {
+export function createLive(connection: StreamConnection, fetchImpl: typeof fetch = fetch, retryMs = 3000) {
   const base = usableBase(connection.url);
   if (!base) throw new Error("The controller address must be HTTPS (or HTTP on this device's loopback).");
   const headers = authHeaders(connection);
   const api = createClient({ base, fetch: fetchImpl, headers });
   const store = new Store();
   let unfollow: null | (() => void) = null;
-  let loaded = false;
+  /** The board must be (re)loaded before following: at first, and after a resync. */
+  let needsLoad = true;
+  let loading: Promise<void> | null = null;
+  let wanted = false;
   let stopped = false;
+  let retry: ReturnType<typeof setTimeout> | null = null;
+
+  function stopFollowing() {
+    unfollow?.();
+    unfollow = null;
+  }
 
   async function load() {
     const items: unknown[] = [];
     let page = await api.listCards({ limit: 200 });
-    const seq = page.seq ?? null;
+    // Without the sequence the page was read at, following could miss what was committed in between.
+    if (typeof page.seq !== "number") throw new Error("The board came without its sequence");
+    const seq = page.seq;
     items.push(...page.items);
     while (page.next) {
       page = await api.listCards({ limit: 200, cursor: page.next });
       items.push(...page.items);
     }
+    if (stopped) return;
     store.load(items as never[], seq);
-    loaded = true;
+    needsLoad = false;
+  }
+
+  /** Loads if needed, then follows; does nothing unless the app wants the stream. */
+  function ensure(): Promise<void> {
+    if (stopped || !wanted) return Promise.resolve();
+    if (needsLoad) {
+      loading ??= load()
+        .catch(() => {
+          // Offline or refused: try again while the app stays in the foreground.
+          if (!stopped && wanted && !retry) {
+            retry = setTimeout(() => {
+              retry = null;
+              void ensure();
+            }, retryMs);
+          }
+        })
+        .finally(() => {
+          loading = null;
+        });
+      return loading.then(() => {
+        if (!needsLoad) startFollowing();
+      });
+    }
+    startFollowing();
+    return Promise.resolve();
   }
 
   function startFollowing() {
-    if (unfollow || stopped) return;
+    if (unfollow || stopped || !wanted || needsLoad) return;
     unfollow = follow({
       base,
       fetch: fetchImpl,
       headers,
       after: store.seq,
       onFrame: (f) => {
+        if (stopped) return;
         store.apply(f);
         if (f.event === "resync") {
-          unfollow?.();
-          unfollow = null;
-          void load().then(startFollowing);
+          stopFollowing();
+          needsLoad = true;
+          void ensure();
         }
       },
-      onState: (s) => store.emit("stream", s),
+      onState: (s) => {
+        if (!stopped) store.emit("stream", s);
+      },
     });
   }
 
@@ -94,18 +138,19 @@ export function createLive(connection: StreamConnection, fetchImpl: typeof fetch
     /** Starts or stops the stream for the app's state; the first start loads the board. */
     async setAppState(state: AppState) {
       if (stopped) return;
-      if (!streamWanted(state)) {
-        unfollow?.();
-        unfollow = null;
+      wanted = streamWanted(state);
+      if (!wanted) {
+        stopFollowing();
         return;
       }
-      if (!loaded) await load();
-      startFollowing();
+      await ensure();
     },
     stop() {
       stopped = true;
-      unfollow?.();
-      unfollow = null;
+      wanted = false;
+      if (retry) clearTimeout(retry);
+      retry = null;
+      stopFollowing();
     },
   };
 }
