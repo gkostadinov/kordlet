@@ -44,7 +44,7 @@ optimistically.
 | `POST /api/v2/cards/<id>/move` | Move a card to a lane. |
 | `GET /api/v2/ask?q=` | A question answered from live state. |
 | `GET /api/v2/stops`, `POST /api/v2/stops/<id>/act` | What is stopped, one cause each, and its action. |
-| `GET /api/v2/approvals`, `POST .../decide`, `.../passkey/begin`, `.../passkey/complete` | Approvals; tier 3 and 4 accept only through the passkey ceremony. |
+| `GET /api/v2/approvals`, `POST .../decide`, `.../passkey/begin`, `.../passkey/complete` | Approvals; a tier 3 acceptance goes only through the passkey ceremony, and nothing makes a tier 4 action executable. |
 | `GET /api/v2/time?card=|week=` | Where the time went. |
 | `GET /api/v2/landing/<target>` | A target's landing train (`owner/repo#branch`, URL-encoded). |
 | `GET /api/v2/accounts` | Accounts and their quota windows. |

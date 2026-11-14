@@ -33,6 +33,9 @@ contract.
 | H4 | Authority moves to the controller; the share becomes a write-behind mirror that is always a valid tree | The controller's journal |
 | H5 | The hub keeps answering while the share is down | The controller's journal |
 
+Stages move one at a time, each after its gate; H2 and H4 also need the owner's go-ahead, because they change a
+file every session depends on and where the truth lives. An installation runs at whichever stage it has reached.
+
 The shim keeps a per-machine enable list, so machines move one at a time, and restoring the one file rolls every
 machine back. From H4, exclusive verbs fail closed with exit 3 when the controller is unreachable, which sessions
 already handle by continuing independent work; append-only verbs fall back to the share and are imported later.

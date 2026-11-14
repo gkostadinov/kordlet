@@ -6,7 +6,8 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
 ## Trust model
 
 - **One owner.** The owner signs in with a passkey verified by Kordlet's own WebAuthn code. Sessions are opaque
-  tokens stored hashed, in an `HttpOnly`, `Secure`, `SameSite=Strict` cookie. Every state-changing `/api/v2` request
+  tokens stored hashed, in an `HttpOnly`, `SameSite=Strict` cookie that is also `Secure` when the controller is
+  served over HTTPS, which is how it should be reached from anywhere but loopback. Every state-changing `/api/v2` request
   must carry the exact configured `Origin` and an `Idempotency-Key`.
 - **Everything an agent produces is data.** Task text, retrieved documents, model output, transcripts, peer
   messages and hub messages never grant authority. A planner cannot change authorization, enroll a machine, supply
@@ -39,7 +40,7 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
 
 Effects are classified into tiers. Tier 0 and 1 need nothing; tier 2 needs the owner's tap; tier 3 needs a passkey
 assertion whose challenge the controller derives from the approval's id and payload hash, so the passkey signs
-exactly what is shown; tier 4 is a human action Kordlet never performs. An approval's id is bound to its payload: a
+exactly what is shown; tier 4 is a human action: Kordlet never issues a permit for it, whatever is approved. An approval's id is bound to its payload: a
 new payload is a new approval that supersedes the old one. The approval page shows what the controller derived
 from the payload first, and the requester's own words separately, labelled as theirs.
 
@@ -55,8 +56,7 @@ macOS builds are signed with one stable identity, so Keychain access survives an
 The keys that sign permits and releases, and metered provider keys, live in the custody process. The controller
 records `custody_isolation`: `isolated` when the custody store belongs to an OS user no agent enrollment runs as on
 that host, and a canary on every bypass enrollment fails to read it; otherwise `shared_user`. On a `shared_user`
-host the controller issues no tier 2 or higher permit, signs no fleet release, holds no metered key, refuses new
-agent enrollments under its own user, and keeps learning in `observe`.
+host the controller issues no tier 2 or 3 permit, signs no fleet release, and holds no provider key of its own.
 
 ## Residual risks
 
@@ -73,12 +73,13 @@ agent enrollments under its own user, and keeps learning in `observe`.
 
 ## Provider terms
 
-Pooling several subscription accounts and rotating work across them is meant for accounts you personally hold, on
-your own machines. Provider terms may forbid sharing or pooling subscriptions. The defaults are one account per
-provider and rotation across subscriptions off. Kordlet never proxies a subscription credential.
+Pooling several subscription accounts and dispatching work across them is meant for accounts you personally hold,
+on your own machines. Provider terms may forbid sharing or pooling subscriptions. The account pool is off by
+default (it is the `quota_dispatch` flag): each worker then uses the login its CLI already has. Kordlet never
+proxies a subscription credential.
 
 ## Defaults
 
-A fresh install has the sandbox on and bypass off, one account per provider, rotation off, external routing off,
-learning in `observe`, push notifications without task text, no telemetry, and fleet releases that need the
-owner's signature.
+A fresh install has the sandbox on and bypass off, the account pool off, the external route scorer off, learning in
+`observe`, push notifications without task text, and fleet releases that need the owner's signature. Kordlet has
+no telemetry.
