@@ -42,6 +42,10 @@ export default function TabsLayout() {
         options={{ title: "Needs you", tabBarIcon: icon("shield") }}
       />
       <Tabs.Screen
+        name="ask"
+        options={{ title: "Ask", tabBarIcon: icon("send") }}
+      />
+      <Tabs.Screen
         name="runs"
         options={{ title: "Runs", tabBarIcon: icon("runs") }}
       />

@@ -139,3 +139,33 @@ test("the phone inbox lists each stop once and says what approving takes here", 
   assert.equal(buttonLabel(inboxItems(null, approvals, true, "https://k.example")[0]), "Approve");
   assert.deepEqual(inboxItems(null, null, true, "https://k.example"), []);
 });
+
+import { palette, schemeOf } from "../src/theme/index.ts";
+import { tokens } from "../src/theme/tokens.ts";
+
+test("both schemes come from the token source web and mobile share, with every colour the ui kit names", () => {
+  const light = palette("light");
+  const dark = palette("dark");
+  for (const p of [light, dark]) {
+    for (const [name, value] of Object.entries(p)) assert.match(value, /^#[0-9a-f]{6}$/i, name);
+  }
+  assert.equal(light.accent, tokens.color.light.accent);
+  assert.equal(dark.paper, tokens.color.dark.bg);
+  assert.notEqual(light.paper, dark.paper);
+  assert.equal(schemeOf("dark"), "dark");
+  assert.equal(schemeOf(null), "light");
+});
+
+import { answerOf, askPath, MAX_QUESTION } from "../src/screens/ask/model.ts";
+
+test("a question is sent encoded and bounded, and an answer is read defensively", () => {
+  assert.equal(askPath("  how is it going?  "), "/api/v2/ask?q=how%20is%20it%20going%3F");
+  assert.equal(askPath("   "), null);
+  assert.equal(askPath("x".repeat(MAX_QUESTION + 1)), null);
+  assert.deepEqual(answerOf({ text: "**3** running", tier: "T0", deeper: { available: false, reason: "live state only" } }), {
+    text: "**3** running",
+    source: "Answered from live state (T0).",
+    limit: "live state only",
+  });
+  assert.deepEqual(answerOf(null), { text: "", source: "Answered from live state (T0).", limit: null });
+});
