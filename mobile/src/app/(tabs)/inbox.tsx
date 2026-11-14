@@ -3,7 +3,7 @@ import { RefreshControl, Text, View } from "react-native";
 import { Button, colors, Empty, Loading, Note, s, Screen } from "../../components/ui";
 import { useSession } from "../../lib/session";
 import { useLive } from "../../stream/useLive";
-import { buttonLabel, inboxItems, type InboxItem } from "../../screens/inbox/model";
+import { actionKey, buttonLabel, inboxItems, type InboxItem } from "../../screens/inbox/model";
 import { approveAction, declineAllowed } from "../../screens/approvals/policy";
 import { openApprovalSheet } from "../../screens/approvals/sheet";
 import { enablePush } from "../../push/notifications";
@@ -62,8 +62,8 @@ export default function Inbox() {
       if (!live || !connection || acting.current) return;
       acting.current = true;
       setBusy(item.id);
-      // The same tap retried is the same request.
-      const key = `mobile-${item.id}-${decline ? "decline" : "act"}`.slice(0, 128);
+      // The same tap retried is the same request; the same run waiting again later is a new one.
+      const key = actionKey(item, decline);
       try {
         const a = item.action;
         if (a.kind === "stop") {

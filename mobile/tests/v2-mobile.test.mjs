@@ -125,7 +125,22 @@ test("a stream wanted no longer never follows, a failed load retries, and stop e
   slow.stop();
 });
 
-import { buttonLabel, inboxItems } from "../src/screens/inbox/model.ts";
+import { actionKey, buttonLabel, inboxItems } from "../src/screens/inbox/model.ts";
+
+test("acting again on a run that blocked again is a new request; the same occurrence is the same one", () => {
+  const blocked = (since, attempt = 1) => ({ stops: [{ run_id: "r2", job_id: "j2", attempt, since, task: "Fix login" }] });
+  const [first] = inboxItems(blocked("2026-11-14T10:00:00Z"), null, true, "https://k.example");
+  const [same] = inboxItems(blocked("2026-11-14T10:00:00Z"), null, true, "https://k.example");
+  const [again] = inboxItems(blocked("2026-11-14T11:00:00Z", 2), null, true, "https://k.example");
+  assert.equal(actionKey(first), actionKey(same), "a tap sent again is the same request");
+  assert.notEqual(actionKey(first), actionKey(again), "the run blocked again: a new retry");
+  assert.notEqual(actionKey(first), actionKey(first, true), "act and decline differ");
+  const stop = (id) => inboxItems({ owner_stops: [{ id, run_id: "r1", primary: { id: "retry", label: "Run again" } }] }, null, true, "x")[0];
+  assert.notEqual(actionKey(stop("w1")), actionKey(stop("w2")), "each stop is its own occurrence");
+  for (const key of [actionKey(first), actionKey(stop("w/1 ?")), actionKey({ ...first, id: "x".repeat(400) })]) {
+    assert.match(key, /^[A-Za-z0-9._:-]{8,128}$/, key);
+  }
+});
 
 test("the phone inbox lists each stop once and says what approving takes here", () => {
   const stops = {

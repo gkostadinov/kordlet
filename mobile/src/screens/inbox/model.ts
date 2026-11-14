@@ -9,6 +9,11 @@ export interface InboxItem {
   id: string;
   title: string;
   why: string;
+  /**
+   * What tells this time the work waits apart from an earlier one at the same place: the stop's own id (a new stop
+   * each time), the blocked step with its attempt and the time the run blocked, or the approval's id.
+   */
+  occurrence: string;
   /** What the primary button does. */
   action:
     | { kind: "stop"; stopId: string; actionId: string; label: string }
@@ -33,6 +38,7 @@ export function inboxItems(stops: unknown, approvals: unknown, unlocked: boolean
       id: `stop-${str(stop.id)}`,
       title: str(stop.headline, "A run is waiting for you"),
       why: str(stop.because),
+      occurrence: str(stop.id),
       action: { kind: "stop", stopId: str(stop.id), actionId: primary.id, label: str(primary.label, "Act") },
     });
   }
@@ -43,6 +49,7 @@ export function inboxItems(stops: unknown, approvals: unknown, unlocked: boolean
       id: `run-${stop.run_id}`,
       title: str(stop.task, str(stop.headline, "A blocked run")),
       why: str(stop.because, str(stop.summary)),
+      occurrence: [stop.job_id, stop.attempt, stop.since].map((v) => (v == null ? "" : String(v))).join("|"),
       action: { kind: "retry", runId: str(stop.run_id), jobId: str(stop.job_id) },
     });
   }
@@ -54,10 +61,32 @@ export function inboxItems(stops: unknown, approvals: unknown, unlocked: boolean
       id: `approval-${id}`,
       title: `${str(ap.tier)} ${str(ap.kind)} on ${(Array.isArray(ap.targets) ? ap.targets : []).join(", ")}`,
       why: str(ap.subject),
+      occurrence: id,
       action: { kind: "approve", approvalId: id, tier: str(ap.tier), how: approveAction(str(ap.tier), unlocked, base, id) },
     });
   }
   return out;
+}
+
+/** A 32-bit FNV-1a hash, in base 36. */
+function fnv(text: string, seed = 0x811c9dc5): string {
+  let h = seed >>> 0;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(36);
+}
+
+/**
+ * The idempotency key of acting on `item`: the same for a tap sent again while the item is the same occurrence, and a
+ * new one when the same run or job waits again later, so a second Retry is never answered with the first one's
+ * replay. Plain characters only, 8 to 128 of them (`valid_idempotency_key`).
+ */
+export function actionKey(item: InboxItem, decline = false): string {
+  const which = `${item.id}\n${item.occurrence}`;
+  const plain = item.id.replace(/[^A-Za-z0-9._:-]/g, "_").slice(0, 60);
+  return `mobile-${decline ? "decline" : "act"}-${plain}-${fnv(which)}${fnv(which, 0x9747b28c)}`;
 }
 
 /** The words of an item's button. */
