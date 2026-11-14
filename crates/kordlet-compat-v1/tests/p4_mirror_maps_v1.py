@@ -1,9 +1,13 @@
-"""Runs v1's own controller code on mirrored rows, for the mirror map tests of P4-02, P4-09 and P5-02. Example data.
+"""Runs v1's own controller code on mirrored rows, for the mirror map tests of P4-02, P4-09, P4-12, P5-02, P6-02 and
+P8-04. Example data.
 
 Reads one JSON request on standard input and prints one JSON answer:
 
-    {"config": {...}, "rows": {"runs": [...], "jobs": [...], "workers": [...]}, "now": <seconds>, "ops": [<op>, ...]}
+    {"config": {...}, "rows": {"runs": [...], "jobs": [...], "workers": [...], "board_cards": [...]}, "now": <seconds>,
+     "ops": [<op>, ...]}
         -> {"results": [<result>, ...]}
+
+A run, job or worker row is its document; a board card row is the card's document, stored as v1's board stores it.
 
 Ops, each answered in order with the clock fixed at the current `now`:
 
@@ -14,6 +18,9 @@ Ops, each answered in order with the clock fixed at the current `now`:
     {"op": "finish", "job": j}                               the job ends as succeeded (its worker reported)
     {"op": "job", "job": j}                                  the stored job
     {"op": "recovery", "run": r, "job": j}                   recovery.decide_recovery on the stored rows
+    {"op": "run", "run": r}                                  the stored run
+    {"op": "card", "card": c}                                the board's public card: lane, status, autopilot,
+                                                             queued_for_auto, available_transitions
 
 A raised exception is answered as {"raises": "<class>", "message": "..."}.
 """
@@ -28,6 +35,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from swarmhub import controller, recovery  # noqa: E402
+from swarmhub.board import get_board  # noqa: E402
 
 
 def _op(c, op):
@@ -55,6 +63,11 @@ def _op(c, op):
         job = c.store.get("jobs", op["job"])
         decision = recovery.decide_recovery(run, job, now=time.time())
         return {"action": decision.get("action"), "reason": decision.get("reason")}
+    if kind == "run":
+        return c.store.get("runs", op["run"])
+    if kind == "card":
+        card = get_board(c).card(op["card"])
+        return {key: card.get(key) for key in ("lane", "status", "autopilot", "queued_for_auto", "available_transitions")}
     raise ValueError("unknown op " + kind)
 
 
@@ -72,6 +85,9 @@ def main():
                 for table in ("runs", "jobs", "workers"):
                     for row in request["rows"].get(table, []):
                         c.store.put(table, row)
+                board = get_board(c)
+                for card in request["rows"].get("board_cards", []):
+                    board._put(card)
             time.time = lambda: clock[0]
             for op in request["ops"]:
                 if op["op"] == "advance":

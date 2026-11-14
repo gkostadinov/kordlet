@@ -1,13 +1,13 @@
-//! The mirror maps of `ActiveTimeBudget` (P4-02), `LinkV2` (P4-09) and `QuotaDispatch` (P5-02): the flagged state is
-//! built in a view, the map's handback events are applied, and v1's own controller code carries on from the rows
-//! (`p4_mirror_maps_v1.py`).
+//! The mirror maps of `ActiveTimeBudget` (P4-02), `LinkV2` (P4-09), `QuotaDispatch` (P5-02), `PlanDedupe` (P4-12) and
+//! `WorkflowTemplates` (P8-04), and the exact `MemoryBriefs` (P6-02): the flagged state is built in a view, the map's
+//! handback events are applied, and v1's own controller code carries on from the rows (`p4_mirror_maps_v1.py`).
 
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use kordlet_compat_v1::mirror::MirrorMap;
-use kordlet_compat_v1::mirror_map::{budget, link, quota};
+use kordlet_compat_v1::mirror_map::{budget, dedupe, link, quota, templates};
 use kordlet_compat_v1::shadow::NoPrompts;
 use kordlet_domain::config::Config;
 use kordlet_domain::engine::Ctx;
@@ -266,4 +266,90 @@ fn a_quota_wait_reaches_v1_as_a_queued_job_it_dispatches_only_after_the_reset() 
     assert!(r[2] == json!("job-1") || r[3] == json!("job-1"), "{r:?}");
     assert_eq!(r[4]["status"], "running");
     assert_eq!(r[4]["attempt"], json!(1));
+}
+
+fn card(id: &str, lane: &str, autopilot: bool) -> Value {
+    json!({"id": id, "project": "demo", "title": "Add CSV export to reports", "description": "Add CSV export to reports",
+        "lane": lane, "assignee": {"harness": "claude"}, "target_branch": null, "assignment_explicit": false,
+        "completion_action": "merge", "autopilot": autopilot, "ci_autofix": true, "run_id": null, "revision": 0,
+        "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00",
+        "dedupe": {"kind": "plan.dedupe", "checked_head": "abc1234", "overlaps": [{"card_id": "card-0"}],
+            "verdict": "hold", "owner_actions": ["start_anyway", "discard"]}})
+}
+
+#[test]
+fn a_card_held_as_a_likely_duplicate_reaches_v1_as_a_backlog_card_that_waits_for_the_owner() {
+    let held = card("card-1", dedupe::HELD, true);
+    let ops = json!([{"op": "card", "card": "card-1"}]);
+    // Unmapped, v1 draws the autopilot card without a run as queued, and its board tick would start the duplicate.
+    let before = v1(projects(), &json!({"board_cards": [held.clone()]}), NOW, ops.clone());
+    assert_eq!(before[0]["queued_for_auto"], json!(true), "{before:?}");
+
+    let mut row = json!({"id": "card-1", "project": "demo", "data": held});
+    dedupe::Map.to_v1(&MemView::new(), &mut row);
+    assert_eq!(
+        row["data"]["dedupe"]["verdict"], "hold",
+        "the evidence stays on the card"
+    );
+    let after = v1(projects(), &json!({"board_cards": [row["data"].clone()]}), NOW, ops);
+    assert_eq!(after[0]["lane"], "backlog", "{after:?}");
+    assert_eq!(after[0]["status"], "idle");
+    assert_eq!(
+        after[0]["queued_for_auto"],
+        json!(false),
+        "v1 does not start it on its own"
+    );
+    assert_eq!(
+        after[0]["available_transitions"],
+        json!(["plan"]),
+        "the owner can start it anyway"
+    );
+}
+
+#[test]
+fn a_run_on_another_workflow_template_is_parked_in_v1_and_its_queued_job_is_not_dispatched() {
+    let mut view = MemView::new();
+    view.put(&worker("w1", 1));
+    let mut doc = run("run-1", "running", "2026-01-01T00:00:00+00:00").to_v1();
+    doc[templates::TEMPLATE] = json!("ops-change");
+    view.put(&Run::from_v1(&doc).unwrap());
+    view.put(&job("job-1", "run-1", "queued", json!({})));
+    view.put(&run("run-2", "implementing", "2026-01-01T00:00:00+00:00"));
+    let ops = json!([{"op": "claim", "worker": "w1"}, {"op": "claim", "worker": "w1"}, {"op": "run", "run": "run-1"}]);
+    // Unmapped, v1 hands the template's phase to a worker as if it were a code-change stage.
+    let before = v1(projects(), &rows(&view, None), NOW, ops.clone());
+    assert!(before[0] == json!("job-1") || before[1] == json!("job-1"), "{before:?}");
+
+    let rows = hand_back(&mut view, &templates::Map, TsUs::from_secs(NOW));
+    let after = v1(projects(), &rows, NOW, ops);
+    assert_eq!((&after[0], &after[1]), (&Value::Null, &Value::Null), "{after:?}");
+    assert_eq!(after[2]["status"], "blocked");
+    assert_eq!(
+        after[2]["template"], "ops-change",
+        "the template stays for the next flip"
+    );
+    assert!(after[2]["summary"].as_str().unwrap().contains("ops-change"));
+    let parity = rows["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "run-2")
+        .unwrap();
+    assert_eq!(parity["status"], "implementing", "a code-change run is a v1 run");
+}
+
+#[test]
+fn a_job_carrying_a_memory_brief_is_one_v1_claims_like_any_other() {
+    // `MemoryBriefs` is exact: the brief rides on the claim reply only, and even a row that carried one would not
+    // change what v1 does with it.
+    let mut view = MemView::new();
+    view.put(&worker("w1", 1));
+    view.put(&run("run-1", "implementing", "2026-01-01T00:00:00+00:00"));
+    let brief = json!({"retrieval_id": "R-0123456789ab", "text": "Kordlet memory R-0123456789ab: the demo builds."});
+    view.put(&job("job-1", "run-1", "queued", json!({"memory": brief})));
+    let ops = json!([{"op": "claim", "worker": "w1"}, {"op": "claim", "worker": "w1"}, {"op": "job", "job": "job-1"}]);
+    let r = v1(projects(), &rows(&view, None), NOW, ops);
+    assert!(r[0] == json!("job-1") || r[1] == json!("job-1"), "{r:?}");
+    assert_eq!(r[2]["status"], "running");
+    assert_eq!(r[2]["attempt"], json!(1));
 }

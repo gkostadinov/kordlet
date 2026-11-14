@@ -50,6 +50,44 @@ async fn claimed_job(flags: Flags) -> Value {
     job
 }
 
+/// The handback class of `MemoryBriefs` is exact because of this: the brief travels in the claim reply only, so the
+/// journaled step, and with it the v1 mirror's job row, is the same with the flag on as with it off.
+#[tokio::test]
+async fn the_brief_rides_on_the_claim_reply_only_and_never_reaches_the_journaled_step() {
+    let journaled = |flags: Flags| async move {
+        let server = Server::start_prepared(seed(), Vec::new(), flags, memory).await;
+        server.post("/api/v1/workers/register", registration(), WORKER_1).await;
+        let claimed = server.post("/api/v1/workers/worker-1/claim", json!({}), WORKER_1).await;
+        let reply = json_of(&claimed)["job"].clone();
+        let step = server
+            .journal
+            .readers()
+            .entity(kordlet_domain::entities::step::KIND, "job-1")
+            .unwrap()
+            .unwrap();
+        server.stop().await;
+        (reply, step.doc)
+    };
+    let (reply, with) = journaled(Flags::from_iter([Flag::MemoryBriefs])).await;
+    assert!(reply.get("memory").is_some(), "{reply}");
+    assert!(with.get("memory").is_none(), "the brief reached the journal: {with}");
+    let (_, without) = journaled(Flags::none()).await;
+    let strip = |mut doc: Value| {
+        // The token differs per claim; the rest of the step must not.
+        for key in [
+            "lease_token",
+            "lease_token_sha256",
+            "lease_until",
+            "started_at",
+            "routing",
+        ] {
+            doc.as_object_mut().unwrap().remove(key);
+        }
+        doc
+    };
+    assert_eq!(strip(with), strip(without));
+}
+
 #[tokio::test]
 async fn a_claimed_job_carries_its_projects_memory_only_with_the_flag_on() {
     let job = claimed_job(Flags::none()).await;

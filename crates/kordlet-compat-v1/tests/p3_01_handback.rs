@@ -145,18 +145,33 @@ fn the_handback_releases_the_epoch_journals_it_and_mirrors_the_head() {
 }
 
 #[test]
-fn the_handback_refuses_unmapped_flags_and_attempts_v1_cannot_hold() {
+fn every_flag_v1_cannot_read_exactly_has_a_mapping_and_the_handback_refuses_attempts_v1_cannot_hold() {
     let (_v1, dir, j) = imported();
-    let mut flags = Flags::none();
-    flags.set(Flag::MemoryBriefs, true);
+    // The refusal of unmapped flags guards a flag added later: today every degrade or park flag has its mapping, so
+    // a handback with every flag on is never refused for its flags.
+    let mapped: Vec<Flag> = mirror::maps().iter().map(|m| m.flag()).collect();
+    let unmapped: Vec<Flag> = Flag::ALL
+        .into_iter()
+        .filter(|f| f.handback() != kordlet_types::HandbackClass::Exact && !mapped.contains(f))
+        .collect();
+    assert_eq!(unmapped, [], "flags of class degrade or park without a mapping");
+    let mut all = Flags::none();
+    for f in Flag::ALL {
+        all.set(f, true);
+    }
     let refused = handback::handback(
         &j,
         &HandbackOpts {
-            flags,
+            flags: all,
             ..handback_opts()
         },
     );
-    assert!(matches!(refused, Err(HandbackError::UnmappedFlags(_))));
+    assert!(
+        !matches!(refused, Err(HandbackError::UnmappedFlags(_))),
+        "{:?}",
+        refused.err()
+    );
+    std::fs::remove_dir_all(mirror::mirror_dir(dir.path())).unwrap();
 
     j.writer()
         .submit(|tx| {

@@ -1,10 +1,13 @@
 //! Mirror map modules.
 
 pub mod budget;
+pub mod dedupe;
 pub mod gates;
 pub mod landing;
+pub mod lead;
 pub mod link;
 pub mod quota;
+pub mod templates;
 pub mod waits;
 
 /// Registration point: every mirror mapping, in a fixed order.
@@ -16,6 +19,9 @@ pub fn maps() -> Vec<Box<dyn crate::mirror::MirrorMap>> {
         quota::map(),
         link::map(),
         budget::map(),
+        lead::map(),
+        dedupe::map(),
+        templates::map(),
     ]
 }
 
@@ -28,6 +34,9 @@ pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     all.extend(quota::projection());
     all.extend(link::projection());
     all.extend(budget::projection());
+    all.extend(lead::projection());
+    all.extend(dedupe::projection());
+    all.extend(templates::projection());
     all
 }
 
@@ -40,5 +49,8 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     all.extend(quota::async_projection());
     all.extend(link::async_projection());
     all.extend(budget::async_projection());
+    all.extend(lead::async_projection());
+    all.extend(dedupe::async_projection());
+    all.extend(templates::async_projection());
     all
 }

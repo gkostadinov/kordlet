@@ -144,6 +144,101 @@ fn a_handback_with_budget_link_and_quota_on_journals_their_events_before_the_rel
 }
 
 #[test]
+fn a_handback_with_every_flag_on_ends_lead_sessions_releases_held_cards_and_parks_template_runs() {
+    let (_v1, _dir, j, epoch) = flagged();
+    let card = |id: &str, lane: &str| EntityDoc {
+        kind: kordlet_domain::entities::card::KIND,
+        id: id.into(),
+        rev: 1,
+        status: None,
+        doc: json!({"id": id, "project": "demo", "title": "Add CSV export", "description": "Add CSV export",
+            "lane": lane, "assignee": {"harness": "claude"}, "autopilot": true, "run_id": null, "revision": 0,
+            "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00"}),
+    };
+    let run = |id: &str, extra: Value| {
+        let mut doc = json!({"id": id, "project": "demo", "idea": "Add a feature", "source": "owner",
+            "status": "implementing", "summary": "", "cycle": 1, "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00"});
+        for (k, v) in extra.as_object().unwrap() {
+            doc[k] = v.clone();
+        }
+        kordlet_domain::entities::run::Run::from_v1(&doc).unwrap().to_doc(id, 1)
+    };
+    let session = |id: &str, status: &str| EntityDoc {
+        kind: kordlet_domain::entities::session::KIND,
+        id: id.into(),
+        rev: 1,
+        status: Some(status.into()),
+        doc: json!({"id": id, "card_id": "card-lead", "run_id": "run-lead", "read_only": false, "status": status,
+            "turns": [{"turn": "implement", "step_id": null}], "resume_ref": "slot:sess"}),
+    };
+    let docs = vec![
+        card("card-lead", "implement"),
+        card("card-held", "held"),
+        run("run-lead", json!({"card_id": "card-lead"})),
+        run("run-ops", json!({"template": "ops-change"})),
+        session("sess-open", "open"),
+        session("sess-ended", "ended"),
+    ];
+    j.writer()
+        .submit(move |tx| {
+            for d in &docs {
+                tx.put_entity(d)?;
+            }
+            Ok(())
+        })
+        .wait()
+        .unwrap();
+    let before = j.readers().head().unwrap().unwrap().seq;
+    let mut all = Flags::none();
+    for f in Flag::ALL {
+        all.set(f, true);
+    }
+    let report = handback::handback(&j, &HandbackOpts { flags: all, ..opts() }).unwrap();
+    assert_eq!(report.released_epoch, Some(epoch));
+    let written = j.readers().events_after(before, 100).unwrap();
+    let ended: Vec<&str> = written
+        .iter()
+        .filter(|e| e.kind == "session.ended")
+        .map(|e| e.stream.as_str())
+        .collect();
+    assert_eq!(
+        ended,
+        ["session:sess-open"],
+        "only the open session of the unfinished card"
+    );
+    assert!(written.iter().all(|e| e.actor == ACTOR));
+    let sessions = j
+        .readers()
+        .entities_of(kordlet_domain::entities::session::KIND)
+        .unwrap();
+    assert!(sessions.iter().all(|s| s.doc["status"] == "ended"), "{sessions:?}");
+
+    let conn = db::open(&report.mirror.path, Mode::ReadOnly, pragmas()).unwrap();
+    let held = data_of(&conn, "SELECT data FROM board_cards WHERE id = ?1", "card-held");
+    assert_eq!(
+        (held["lane"].as_str(), held["autopilot"].as_bool()),
+        (Some("backlog"), Some(false))
+    );
+    let lead = data_of(&conn, "SELECT data FROM board_cards WHERE id = ?1", "card-lead");
+    assert_eq!(lead["lane"], "implement");
+    let ops = data_of(&conn, "SELECT data FROM runs WHERE id = ?1", "run-ops");
+    assert_eq!(
+        (ops["status"].as_str(), ops["template"].as_str()),
+        (Some("blocked"), Some("ops-change"))
+    );
+    let status: String = conn
+        .query_row("SELECT status FROM runs WHERE id = ?1", ["run-ops"], |r| r.get(0))
+        .unwrap();
+    assert_eq!(status, "blocked", "the column v1 filters on agrees with the document");
+    let lead_run = data_of(&conn, "SELECT data FROM runs WHERE id = ?1", "run-lead");
+    assert_eq!(
+        lead_run["status"], "implementing",
+        "the lead session's run carries on in v1"
+    );
+}
+
+#[test]
 fn a_refused_handback_with_the_flags_on_journals_none_of_the_mappings_events() {
     let (_v1, dir, j, _epoch) = flagged();
     j.writer()

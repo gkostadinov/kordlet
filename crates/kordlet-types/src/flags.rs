@@ -111,8 +111,11 @@ impl Flag {
             Flag::QuotaDispatch => Degrade,
             Flag::RoutedPermissionPrompts | Flag::EnvAllowlist | Flag::TokenDeltas | Flag::SteerLimit => Exact,
             Flag::WarmWorktrees | Flag::StallWatchdog | Flag::TimeLedger => Exact,
+            // The brief rides only on the claim reply (`memory: {retrieval_id, text}`), never in a journaled step,
+            // and `memory.db` with its retrievals stays beside the journal: no row v1 reads differs.
+            Flag::MemoryBriefs => Exact,
             Flag::PlanDedupe => Degrade,
-            Flag::WorkflowTemplates | Flag::MemoryBriefs => Park,
+            Flag::WorkflowTemplates => Park,
         }
     }
 
@@ -297,7 +300,7 @@ mod tests {
             ("steer_limit", "exact"),
             ("warm_worktrees", "exact"),
             ("workflow_templates", "park"),
-            ("memory_briefs", "park"),
+            ("memory_briefs", "exact"),
             ("stall_watchdog", "exact"),
             ("time_ledger", "exact"),
             ("plan_dedupe", "degrade"),
