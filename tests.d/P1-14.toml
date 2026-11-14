@@ -3,3 +3,4 @@ package = "P1-14"
 
 [added]
 kordlet-controller = 40
+kordlet-net = 1

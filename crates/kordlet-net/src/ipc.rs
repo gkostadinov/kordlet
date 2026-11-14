@@ -108,16 +108,45 @@ pub enum Endpoint {
     Pipe(String),
 }
 
+/// The longest Unix socket path every supported POSIX system binds: macOS's `sun_path` holds 104 bytes with its NUL
+/// (Linux's 108).
+pub const MAX_UNIX_PATH: usize = 103;
+
+/// A short tag of a directory: the first 8 bytes of the SHA-256 of its path, in hex.
+fn dir_tag(dir: &Path) -> String {
+    let digest = kordlet_types::sha256(dir.to_string_lossy().as_bytes());
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
 impl Endpoint {
     /// The platform's endpoint for a named service in a private directory: `<dir>/<name>.sock` on POSIX; on Windows a
     /// pipe whose name is derived from the directory, so two installs never collide.
+    ///
+    /// A socket path longer than [`MAX_UNIX_PATH`] cannot be bound, so for a deep `dir` the socket goes into a short
+    /// directory named by the tag of `dir` instead: `$HOME/.kordlet-sockets/<tag>/`, or `/tmp/kordlet-<tag>/` when the
+    /// home is unset or itself too deep. The server and its clients derive the same path from `dir`, and binding makes
+    /// that directory private (0700), which fails on a directory another user made, so it is never shared.
     pub fn in_dir(dir: &Path, name: &str) -> Endpoint {
+        Endpoint::in_dir_with_home(dir, name, std::env::var_os("HOME").map(PathBuf::from).as_deref())
+    }
+
+    /// [`Endpoint::in_dir`] with the home directory given.
+    fn in_dir_with_home(dir: &Path, name: &str, home: Option<&Path>) -> Endpoint {
         if cfg!(windows) {
-            let digest = kordlet_types::sha256(dir.to_string_lossy().as_bytes());
-            let tag: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-            Endpoint::Pipe(format!("kordlet-{name}-{tag}"))
+            Endpoint::Pipe(format!("kordlet-{name}-{}", dir_tag(dir)))
         } else {
-            Endpoint::Unix(dir.join(format!("{name}.sock")))
+            let file = format!("{name}.sock");
+            let fits = |p: &Path| p.as_os_str().len() <= MAX_UNIX_PATH;
+            let own = dir.join(&file);
+            if fits(&own) {
+                return Endpoint::Unix(own);
+            }
+            let tag = dir_tag(dir);
+            let home = home
+                .filter(|h| h.is_absolute())
+                .map(|h| h.join(".kordlet-sockets").join(&tag).join(&file))
+                .filter(|p| fits(p));
+            Endpoint::Unix(home.unwrap_or_else(|| Path::new("/tmp").join(format!("kordlet-{tag}")).join(&file)))
         }
     }
 }
@@ -625,6 +654,49 @@ mod tests {
         stopper.stop();
         server.join().unwrap();
         assert_eq!(stats.served.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_deep_directory_gets_a_short_private_socket_that_server_and_client_agree_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("a".repeat(60)).join("b".repeat(60)).join("run");
+        // A short stand-in for the home directory, so the test never writes to the real one.
+        let home = tempfile::Builder::new().prefix("kh").tempdir_in("/tmp").unwrap();
+        let at = |dir: &Path, name: &str| Endpoint::in_dir_with_home(dir, name, Some(home.path()));
+        let ep = at(&deep, "admin");
+        let Endpoint::Unix(path) = &ep else {
+            panic!("a socket path")
+        };
+        assert!(path.as_os_str().len() <= MAX_UNIX_PATH, "{}", path.display());
+        assert!(
+            path.starts_with(home.path().join(".kordlet-sockets")),
+            "{}",
+            path.display()
+        );
+        // Derived from the directory alone: the same directory gives the same path, another gives another.
+        assert_eq!(at(&deep, "admin"), ep);
+        assert_ne!(at(&deep.join("x"), "admin"), ep);
+        // A short directory keeps its own socket; without a usable home the short one is under /tmp.
+        assert_eq!(
+            at(Path::new("/srv/k/run"), "admin"),
+            Endpoint::Unix("/srv/k/run/admin.sock".into())
+        );
+        let Endpoint::Unix(no_home) = Endpoint::in_dir_with_home(&deep, "admin", None) else {
+            unreachable!()
+        };
+        assert!(no_home.starts_with("/tmp") && no_home.as_os_str().len() <= MAX_UNIX_PATH);
+        // It binds, serves, and is private.
+        let listener = bind(&ep).unwrap();
+        let stopper = listener.stopper();
+        let server = std::thread::spawn(move || serve(listener, PeerRule::same_user(), |_: &PeerCred, req: Value| req));
+        assert_eq!(call(&ep, &json!({"op": "status"})).unwrap(), json!({"op": "status"}));
+        let Endpoint::Unix(path) = &ep else { unreachable!() };
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        stopper.stop();
+        server.join().unwrap();
     }
 
     #[test]
