@@ -37,5 +37,6 @@
     "lint": "expo lint",
     "export:native": "expo export --platform ios --platform android"
   },
-  "private": true
+  "private": true,
+  "license": "MIT OR Apache-2.0"
 }

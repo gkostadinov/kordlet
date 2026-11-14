@@ -1,6 +1,7 @@
 {
   "name": "kordlet-web",
   "private": true,
+  "license": "MIT OR Apache-2.0",
   "version": "0.2.0",
   "type": "module",
   "description": "Kordlet mission control and the client core shared with mobile.",
