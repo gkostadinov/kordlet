@@ -39,7 +39,8 @@
           "faceIDPermission": "Allow Kordlet to unlock your private workspace with Face ID."
         }
       ],
-      "expo-notifications"
+      "expo-notifications",
+      "expo-web-browser"
     ]
   }
 }

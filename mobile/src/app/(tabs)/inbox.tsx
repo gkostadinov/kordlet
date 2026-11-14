@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Linking, RefreshControl, Text, View } from "react-native";
+import { RefreshControl, Text, View } from "react-native";
 import { Button, colors, Empty, Loading, Note, s, Screen } from "../../components/ui";
 import { useSession } from "../../lib/session";
 import { useLive } from "../../stream/useLive";
 import { buttonLabel, inboxItems, type InboxItem } from "../../screens/inbox/model";
 import { approveAction, declineAllowed } from "../../screens/approvals/policy";
+import { openApprovalSheet } from "../../screens/approvals/sheet";
 import { enablePush } from "../../push/notifications";
 import { registerDevice } from "../../push/register";
 
@@ -90,7 +91,8 @@ export default function Inbox() {
               key,
             });
           } else if (how.kind === "sheet") {
-            await Linking.openURL(how.url);
+            // The page signs in with its own passkey; once the sheet closes, `load()` below shows what is left.
+            await openApprovalSheet(how.url);
           } else {
             throw new Error(how.kind === "human" || how.kind === "unlock" ? how.reason : "This approval cannot be taken here.");
           }
