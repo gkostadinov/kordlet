@@ -202,12 +202,33 @@ async fn with_external_approvals_kordlet_never_answers_or_records_an_approval() 
             _ => None,
         })
         .collect();
-    assert!(said.iter().any(|t| t.contains("its own approval channel")), "{said:?}");
     assert!(
-        !said
-            .iter()
-            .any(|t| t.contains("approved") || t.contains("declined") || t.contains("Declined")),
-        "no word on whether an approval happened: {said:?}"
+        !said.iter().any(|t| {
+            let t = t.to_lowercase();
+            t.contains("approv") || t.contains("declin") || t.contains("dialog")
+        }),
+        "no word about an approval at all: {said:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_prompt_ends_the_session_with_its_reason_instead_of_waiting_for_the_deadline() {
+    let bin = bin_dir();
+    let frames = vec![
+        json!({"type": "ready", "protocolVersion": 2}),
+        json!({"id": "kordlet-prompt", "type": "response", "command": "prompt", "success": false,
+               "error": "No model configured"}),
+    ];
+    let runner = Arc::new(ScriptedRunner::new([scripted(&frames, 0)]));
+    let mut exec = OmpRpc::new(options(bin.path(), runner, Approvals::Kordlet));
+    let mut spec = implement();
+    spec.deadline = Some(std::time::Duration::from_secs(5));
+    let started = std::time::Instant::now();
+    let events = run_to_end(&mut exec, spec).await;
+    assert!(matches!(events.last(), Some(ExecEvent::Failure(_))), "{events:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "ended at once, not at the deadline"
     );
 }
 

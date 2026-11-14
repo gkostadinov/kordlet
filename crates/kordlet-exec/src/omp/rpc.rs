@@ -121,7 +121,6 @@ struct Core {
     total_usage: BTreeMap<String, f64>,
     diagnostic: Option<(String, String)>,
     stderr_diagnostic: Option<(String, String)>,
-    waiting_external: bool,
     /// An `abort_and_prompt` was written: the aborted run's end starts the replacement turn, not the session's end.
     replacing: bool,
 }
@@ -276,15 +275,8 @@ impl Core {
         match method {
             "confirm" | "select" => match self.approvals {
                 Approvals::External => {
-                    // The agent's own channel decides; nothing is answered or recorded here.
-                    if !self.waiting_external {
-                        self.waiting_external = true;
-                        self.system_entry(
-                            "external-channel",
-                            EntryStatus::Ok,
-                            "The agent is waiting on its own approval channel",
-                        );
-                    }
+                    // The agent's own channel decides: nothing is answered, recorded or said here, not even that a
+                    // dialog arrived. The session's time limit bounds the wait.
                 }
                 Approvals::Kordlet => {
                     let line = if method == "confirm" {
@@ -453,20 +445,27 @@ impl Core {
             }
             return;
         }
-        if matches!(
-            command,
-            "prompt" | "steer" | "abort_and_prompt" | "negotiate_protocol" | "parse"
-        ) {
-            let error = frame
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("the agent refused a command");
-            self.failed = true;
-            self.diagnostic = Some((error.chars().take(4000).collect(), "stream".into()));
-            if command == "negotiate_protocol" {
-                // An agent that does not speak this protocol is not driven further.
-                self.close_feed();
+        let error = frame
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("the agent refused a command");
+        match command {
+            // Guidance the agent would not take: the turn it was meant for goes on (or already ended) as it was.
+            "steer" | "abort_and_prompt" => {
+                self.replacing = false;
+                let id = self.ts.serial("guidance");
+                self.system_entry(&id, EntryStatus::Error, "The agent did not take the owner's guidance");
             }
+            "prompt" | "negotiate_protocol" | "parse" => {
+                self.failed = true;
+                self.diagnostic = Some((error.chars().take(4000).collect(), "stream".into()));
+                // No turn runs on a refused prompt or protocol: nothing will end the session but closing its input.
+                if !self.in_turn || command == "negotiate_protocol" {
+                    self.close_feed();
+                    self.cancel.terminal();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -935,7 +934,6 @@ impl Executor for OmpRpc {
                 total_usage: BTreeMap::new(),
                 diagnostic: None,
                 stderr_diagnostic: None,
-                waiting_external: false,
                 replacing: false,
             }));
             let ctx = Ctx {
