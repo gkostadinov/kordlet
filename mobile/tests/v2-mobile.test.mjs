@@ -190,3 +190,25 @@ test("the phone shows the web client's transcript model and steers within bounds
   assert.equal(deliveryWords("queued", "interrupt"), "Interrupting…");
   assert.equal(deliveryWords("applied", "queue"), "Delivered");
 });
+
+import { draftKey, loadDraft, MAX_DRAFT, saveDraft } from "../src/lib/drafts.ts";
+
+test("a draft is kept per controller and place, bounded, and dropped when emptied", async () => {
+  const map = new Map();
+  const store = { get: async (k) => map.get(k) ?? null, set: async (k, v) => void map.set(k, v), remove: async (k) => void map.delete(k) };
+  const key = draftKey("https://k.example:8443", "live/card 1");
+  assert.match(key, /^[A-Za-z0-9._-]+$/);
+  assert.notEqual(key, draftKey("https://other.example", "live/card 1"));
+  await saveDraft(store, key, "use the cache");
+  assert.equal(await loadDraft(store, key), "use the cache");
+  await saveDraft(store, key, "x".repeat(MAX_DRAFT + 10));
+  assert.equal((await loadDraft(store, key)).length, MAX_DRAFT);
+  await saveDraft(store, key, "é".repeat(MAX_DRAFT));
+  const wide = await loadDraft(store, key);
+  assert.equal(new TextEncoder().encode(wide).length, MAX_DRAFT, "bounded in bytes, never mid-character");
+  await saveDraft(store, key, "   ");
+  assert.equal(map.has(key), false);
+  const broken = { get: async () => { throw new Error("locked"); }, set: async () => { throw new Error("locked"); }, remove: async () => {} };
+  await saveDraft(broken, key, "x");
+  assert.equal(await loadDraft(broken, key), "", "a store that refuses never breaks typing");
+});

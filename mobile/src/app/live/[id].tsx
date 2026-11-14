@@ -3,6 +3,9 @@ import { Text, TextInput, View } from "react-native";
 import { useLocalSearchParams } from "expo-router";
 import { Button, colors, Note, s, Screen } from "../../components/ui";
 import { useLive } from "../../stream/useLive";
+import { useSession } from "../../lib/session";
+import { deviceDrafts } from "../../lib/deviceDrafts";
+import { draftKey, loadDraft, saveDraft } from "../../lib/drafts";
 import { currentStep } from "../../../../web/core/model.js";
 import { deliveryWords, lineOf, steerBody, TranscriptModel, type Line, type SteerMode } from "../../screens/live/model";
 
@@ -32,6 +35,22 @@ export default function LiveCard() {
   const again = useRef(false);
   const sending = useRef(false);
   const mounted = useRef(true);
+  const { connection } = useSession();
+  const draft = connection && id ? draftKey(connection.url, `live-${id}`) : null;
+  // Guidance typed before a restart is still there; it is never sent by itself.
+  useEffect(() => {
+    if (!draft) return;
+    let gone = false;
+    void loadDraft(deviceDrafts, draft).then((d) => {
+      if (!gone && d) setText((now) => now || d);
+    });
+    return () => {
+      gone = true;
+    };
+  }, [draft]);
+  useEffect(() => {
+    if (draft) void saveDraft(deviceDrafts, draft, text);
+  }, [draft, text]);
   useEffect(
     () => () => {
       mounted.current = false;
