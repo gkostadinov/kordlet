@@ -54,3 +54,20 @@ test("a blocked card needs the owner", () => {
   const cards = [card({ id: "a", run_status: "blocked" }), card({ id: "b", run_status: "running" })];
   assert.deepEqual(needsYou(/** @type {any} */ (cards)).map((c) => c.id), ["a"]);
 });
+
+test("token deltas wait for their step's view and a delta resync drops them", () => {
+  const store = new Store();
+  /** @type {string[]} */
+  const seen = [];
+  store.subscribe((what, id) => seen.push(`${what}:${id}`));
+  store.apply({ id: null, event: "delta", data: { step_id: "job-1", item_id: "m1", text: "Hel" } });
+  store.apply({ id: null, event: "delta", data: { step_id: "job-1", item_id: "m1", text: "lo" } });
+  assert.deepEqual(seen, ["delta:job-1", "delta:job-1"]);
+  assert.equal(store.seq, null, "a delta moves no sequence");
+  assert.deepEqual(store.takeDeltas("job-1").map((d) => d.text), ["Hel", "lo"]);
+  assert.deepEqual(store.takeDeltas("job-1"), []);
+  store.apply({ id: null, event: "delta", data: { step_id: "job-2", item_id: "m2", text: "x" } });
+  store.apply({ id: null, event: "delta.resync", data: { missed: 3 } });
+  assert.deepEqual(store.takeDeltas("job-2"), []);
+  assert.equal(seen[seen.length - 1], "delta.resync:*");
+});

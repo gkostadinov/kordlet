@@ -11,5 +11,5 @@
     "skipLibCheck": true
   },
   "include": ["app.js", "core/**/*.js", "core/**/*.d.ts", "src/**/*.js"],
-  "exclude": ["core/**/*.test.js"]
+  "exclude": ["core/**/*.test.js", "src/**/*.test.js"]
 }

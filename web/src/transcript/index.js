@@ -1,6 +1,358 @@
-// The `transcript` area of mission control. A stub until its work package fills it (BUILD_PLAN P10-02 to P10-04).
+// The live transcript of one step (BUILD_PLAN P10-03; the rendering rules of v1's swarmhub/static/hub/transcript.js).
+//
+// The stored entries are read from the transcript route after the last cursor; token deltas from the stream grow
+// the text in between. The view follows the tail unless the reader scrolled up, and then a "Jump to latest" button
+// counts what arrived meanwhile. Only the newest rows are in the page (a window that "Show earlier" widens), so a
+// long transcript stays fast. A `delta.resync` (deltas were lost) or a step change reads the stored entries again;
+// nothing is polled.
 
-/** @param {import("../../app.js").App} app */
+import { renderMarkdown } from "../../core/markdown.js";
+import { el } from "../shell/index.js";
+import { TranscriptModel, editDiff, parseInput } from "./model.js";
+
+/** @typedef {import("./model.js").Entry} Entry */
+
+const OUTPUT_LINES = 12;
+/** Rows in the page at first; "Show earlier" adds this many more. */
+export const WINDOW = 200;
+
+/** @param {string} text @param {number} n */
+function short(text, n) {
+  const t = String(text ?? "");
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+}
+
+/** A block of output, cut to its first (or last) lines with a button for the rest. @param {string} text */
+function lineBlock(text, tail = false) {
+  const lines = String(text).replace(/\s+$/, "").split("\n");
+  const pre = el("pre", { class: "tx-pre", tabindex: "0" });
+  const box = el("div", { class: "tx-io" }, [pre]);
+  /** @param {boolean} all */
+  const render = (all) => {
+    const shown = all || lines.length <= OUTPUT_LINES ? lines : tail ? lines.slice(-OUTPUT_LINES) : lines.slice(0, OUTPUT_LINES);
+    pre.textContent = shown.join("\n");
+  };
+  render(false);
+  if (lines.length > OUTPUT_LINES) {
+    const hidden = lines.length - OUTPUT_LINES;
+    const more = el("button", { type: "button", class: "link", text: `Show ${hidden} more lines` });
+    let open = false;
+    more.addEventListener("click", () => {
+      open = !open;
+      render(open);
+      more.textContent = open ? "Show less" : `Show ${hidden} more lines`;
+    });
+    if (tail) box.prepend(more);
+    else box.append(more);
+  }
+  return box;
+}
+
+/** A tool's input: an edit as a small diff, a command as a command line, anything else as JSON. @param {Entry} e */
+function inputBlock(e) {
+  const diff = editDiff(e.tool?.input);
+  if (diff) {
+    const pre = el("pre", { class: "tx-pre tx-diff", tabindex: "0" });
+    for (const line of diff.lines) {
+      pre.append(el("span", { class: line.sign === "+" ? "add" : "del", text: `${line.sign} ${line.text}` }), "\n");
+    }
+    return el("div", { class: "tx-io" }, [...(diff.path ? [el("div", { class: "mono", text: diff.path })] : []), pre]);
+  }
+  const input = /** @type {any} */ (parseInput(e.tool?.input));
+  if (input === null) return null;
+  if (typeof input === "string") return lineBlock(input);
+  if (typeof input.command === "string" && Object.keys(input).length <= 3) return lineBlock(`$ ${input.command}`);
+  return lineBlock(JSON.stringify(input, null, 2));
+}
+
+/** @param {string | undefined} status */
+function mark(status) {
+  const [cls, text] =
+    status === "running" ? ["running", "…"] : status === "error" ? ["error", "✕"] : status === "stopped" ? ["stopped", "■"] : ["ok", "✓"];
+  return el("span", { class: `tx-mark ${cls}`, "aria-label": status ?? "ok", text });
+}
+
+const CHANGE_MARK = /** @type {Record<string, string>} */ ({ add: "+", update: "~", delete: "−" });
+
+/** @param {Entry} e @param {{open: boolean, rerender: () => void}} ui */
+function toolRow(e, ui) {
+  const command = e.kind === "command";
+  const title = e.tool?.title || (e.files?.length ? "" : e.text || "");
+  const head = el("button", { type: "button", class: "tx-tool-head", "aria-expanded": String(ui.open) }, [
+    mark(e.status),
+    el("span", { class: "tx-tool-name", text: command ? "Run" : e.tool?.name ?? "Tool" }),
+    el("span", { class: "tx-tool-title mono", text: short(title, 220) }),
+  ]);
+  if (Number.isInteger(e.exit_code) && e.exit_code !== 0) head.append(el("span", { class: "tx-tool-meta", text: `exit ${e.exit_code}` }));
+  const box = el("div", { class: `tx-tool ${e.status ?? "ok"}` }, [head]);
+  if (e.files?.length) {
+    box.append(
+      el(
+        "ul",
+        { class: "tx-files" },
+        e.files.map((f) =>
+          el("li", { class: `tx-file ${f.change ?? "update"}` }, [
+            el("span", { class: "tx-file-mark", text: CHANGE_MARK[f.change ?? "update"] ?? "~" }),
+            el("span", { class: "mono", text: f.path }),
+          ]),
+        ),
+      ),
+    );
+  }
+  // A running command shows its rolling output.
+  const tail = command && e.status === "running" && e.output;
+  if (ui.open) {
+    const input = command ? null : inputBlock(e);
+    if (input) box.append(el("div", { class: "tx-io-label", text: "Input" }), input);
+    if (e.output) box.append(el("div", { class: "tx-io-label", text: "Output" }), lineBlock(e.output, command));
+    if (!input && !e.output) box.append(el("p", { class: "muted", text: e.status === "running" ? "Waiting for output…" : "No output recorded." }));
+  } else if (tail) {
+    box.append(lineBlock(String(e.output), true));
+  }
+  head.addEventListener("click", () => {
+    ui.open = !ui.open;
+    ui.rerender();
+  });
+  return box;
+}
+
+/** The words of a steering message's delivery. @param {string} status @param {string} [mode] */
+export function deliveryText(status, mode) {
+  return (
+    {
+      pending: mode === "interrupt" ? "Interrupting…" : "Queued · delivered at its next step",
+      queued: mode === "interrupt" ? "Interrupting…" : "Queued · delivered at its next step",
+      delivered: "Delivered",
+      applied: "Delivered",
+      rejected: "Not delivered",
+      sending: "Sending…",
+      failed: "Failed to send",
+    }[status] ?? status
+  );
+}
+
+/** @param {Entry} e */
+function userRow(e) {
+  const status = e.status ?? "applied";
+  return el("div", { class: `tx-user ${status}` }, [
+    el("div", { class: "tx-user-meta", text: e.mode === "interrupt" ? "You → agent · interrupt" : "You → agent" }),
+    el("div", { class: "tx-user-text", text: e.text ?? "" }),
+    el("div", { class: "tx-user-status", text: deliveryText(status, e.mode) + (e.reason ? ` — ${e.reason}` : "") }),
+  ]);
+}
+
+/** @param {Entry} e @param {{open: boolean, rerender: () => void}} ui @param {string} lastMessage */
+function renderEntry(e, ui, lastMessage) {
+  switch (e.kind) {
+    case "message": {
+      const box = el("div", { class: `tx-msg${e.provisional ? " provisional" : ""}` });
+      box.innerHTML = renderMarkdown(String(e.text ?? ""));
+      return box;
+    }
+    case "reasoning": {
+      const text = String(e.text ?? "").trim();
+      const details = el("details", { class: "tx-reason" }, [
+        el("summary", { text: text ? `Thinking · ${short(text, 140)}` : "Thinking…" }),
+        el("div", { class: "tx-reason-body", text }),
+      ]);
+      if (ui.open) details.setAttribute("open", "");
+      details.addEventListener("toggle", () => {
+        ui.open = /** @type {HTMLDetailsElement} */ (details).open;
+      });
+      return details;
+    }
+    case "tool":
+    case "command":
+      return toolRow(e, ui);
+    case "todo": {
+      const items = e.items ?? [];
+      const done = items.filter((i) => i.done).length;
+      return el("div", { class: "tx-todo" }, [
+        el("div", { class: "tx-todo-head", text: `Plan · ${done} of ${items.length} done` }),
+        el(
+          "ul",
+          {},
+          items.map((i) => el("li", { class: i.done ? "done" : "", text: `${i.done ? "✓" : "○"} ${i.text}` })),
+        ),
+      ]);
+    }
+    case "user":
+      return userRow(e);
+    case "result": {
+      const failed = e.status === "error";
+      const row = el("div", { class: `tx-result${failed ? " error" : ""}`, text: failed ? "Turn ended with an error" : "Turn complete" });
+      const text = String(e.text ?? "").trim();
+      if (text && text !== lastMessage) {
+        const body = el("div", {});
+        body.innerHTML = renderMarkdown(text);
+        row.append(el("details", {}, [el("summary", { text: "Final result" }), body]));
+      }
+      return row;
+    }
+    case "error": {
+      const box = el("div", { class: "tx-error", role: "alert" });
+      box.innerHTML = renderMarkdown(String(e.text ?? "Error"));
+      return box;
+    }
+    case "system":
+      if (/** @type {any} */ (e).steer_id && e.status === "error") return userRow({ ...e, status: "rejected", reason: e.text });
+      return el("div", { class: `tx-system${e.status === "error" ? " error" : ""}`, text: e.text ?? "" });
+    default:
+      return el("div", { class: "tx-system", text: `${e.kind ?? "event"}${e.text ? `: ${e.text}` : ""}` });
+  }
+}
+
+/**
+ * A live transcript of one step.
+ * @param {import("../../app.js").App} app
+ * @param {string} stepId
+ * @param {{onEntries?: (m: TranscriptModel) => void}} [o]
+ */
+export function createTranscript(app, stepId, o = {}) {
+  const model = new TranscriptModel();
+  const scroller = el("div", { class: "tx-scroll", tabindex: "0", role: "log", "aria-label": "Agent transcript" });
+  const notice = el("div", { class: "tx-notice" });
+  const earlier = el("button", { type: "button", class: "link tx-earlier", hidden: "", text: "Show earlier" });
+  const list = el("div", { class: "tx-list" });
+  const jump = el("button", { type: "button", class: "jump", hidden: "", text: "Jump to latest" });
+  const root = el("div", { class: "tx", "data-step": stepId }, [scroller, jump]);
+  scroller.append(notice, earlier, list);
+
+  /** @type {Map<string, {open: boolean, rerender: () => void}>} */
+  const uis = new Map();
+  let shown = WINDOW;
+  let following = true;
+  let unseen = 0;
+  let loading = false;
+  let again = false;
+  let closed = false;
+  /** @type {string | null} */
+  let failure = null;
+  let loaded = false;
+
+  const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48;
+  const toEnd = () => {
+    scroller.scrollTop = scroller.scrollHeight;
+  };
+  function updateJump() {
+    jump.hidden = following;
+    jump.textContent = unseen ? `${unseen} new · Jump to latest` : "Jump to latest";
+  }
+  scroller.addEventListener("scroll", () => {
+    const bottom = atBottom();
+    if (bottom !== following) {
+      following = bottom;
+      if (following) unseen = 0;
+      updateJump();
+    }
+  });
+  jump.addEventListener("click", () => {
+    following = true;
+    unseen = 0;
+    toEnd();
+    updateJump();
+  });
+  earlier.addEventListener("click", () => {
+    shown += WINDOW;
+    render(0);
+  });
+
+  /** Renders the window of newest rows. @param {number} added */
+  function render(added) {
+    const all = model.ordered();
+    const last = model.lastMessageText();
+    const window = all.slice(-shown);
+    earlier.hidden = all.length <= shown && !model.truncated;
+    list.replaceChildren(
+      ...window.map((e) => {
+        let ui = uis.get(e.id);
+        if (!ui) {
+          ui = { open: false, rerender: () => render(0) };
+          uis.set(e.id, ui);
+        }
+        return el("div", { class: `tx-entry kind-${e.kind ?? "system"}`, "data-entry": e.id }, [renderEntry(e, ui, last)]);
+      }),
+    );
+    notice.replaceChildren();
+    if (!all.length) {
+      notice.append(
+        el("p", { class: failure ? "tx-empty error" : "tx-empty muted", text: failure ?? (loaded ? "No activity recorded yet." : "Loading transcript…") }),
+      );
+    }
+    o.onEntries?.(model);
+    if (following) requestAnimationFrame(toEnd);
+    else if (added) {
+      unseen += added;
+      updateJump();
+    }
+  }
+
+  /** Reads the stored entries after the cursor, page by page. */
+  async function load() {
+    if (loading) {
+      again = true;
+      return;
+    }
+    loading = true;
+    let added = 0;
+    try {
+      for (let pages = 0; pages < 20 && !closed; pages++) {
+        const page = /** @type {any} */ (
+          await app.api.call("GET", `/api/v1/jobs/${encodeURIComponent(stepId)}/transcript?after=${model.cursor}&limit=500`)
+        );
+        const entries = Array.isArray(page?.entries) ? page.entries : [];
+        const before = model.entries.size;
+        model.applyPage(entries);
+        added += Math.max(0, model.entries.size - before);
+        if (entries.length < 500) break;
+      }
+      failure = null;
+    } catch (e) {
+      failure = e instanceof Error ? e.message : String(e);
+    } finally {
+      loading = false;
+      loaded = true;
+    }
+    if (!closed) render(added);
+    if (again && !closed) {
+      again = false;
+      void load();
+    }
+  }
+
+  let deltaQueued = false;
+  const unsubscribe = app.store.subscribe((what, id) => {
+    if (closed) return;
+    if (what === "delta" && id === stepId && !deltaQueued) {
+      deltaQueued = true;
+      requestAnimationFrame(() => {
+        deltaQueued = false;
+        let added = 0;
+        for (const d of app.store.takeDeltas(stepId)) {
+          const isNew = !model.entries.has(d.item_id);
+          if (model.applyDelta(d.item_id, d.text) && isNew) added++;
+        }
+        render(added);
+      });
+    }
+    // A step that changed, or lost deltas, is read again from the stored entries.
+    if ((what === "step" && id === stepId) || what === "delta.resync") void load();
+  });
+
+  render(0);
+  void load();
+  return {
+    el: root,
+    model,
+    reload: load,
+    destroy() {
+      closed = true;
+      unsubscribe();
+    },
+  };
+}
+
+/** The transcript area registers nothing of its own: the card page opens transcripts. @param {import("../../app.js").App} app */
 export function register(app) {
   void app;
 }

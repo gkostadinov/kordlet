@@ -23,6 +23,18 @@ export class Store {
     this.listeners = new Set();
     /** Whether the stream asked for a reload of everything. */
     this.stale = false;
+    /** @type {Map<string, {item_id: string, text: string}[]>} token deltas per step, until a view takes them */
+    this.deltas = new Map();
+  }
+
+  /**
+   * The token deltas of a step that arrived since the last call, oldest first.
+   * @param {string} stepId
+   */
+  takeDeltas(stepId) {
+    const out = this.deltas.get(stepId) ?? [];
+    this.deltas.delete(stepId);
+    return out;
   }
 
   /** @param {(what: string, id: string) => void} fn @returns {() => void} */
@@ -98,6 +110,21 @@ export class Store {
         break;
       case "step.progress":
         this.putStep(data.run_id, data.step);
+        break;
+      case "delta": {
+        // Ephemeral: never replayed, carries no sequence. Kept for the step's view, which takes them.
+        const stepId = String(data?.step_id ?? "");
+        if (!stepId) break;
+        const list = this.deltas.get(stepId) ?? [];
+        if (list.length < 2000) list.push({ item_id: String(data.item_id ?? ""), text: String(data.text ?? "") });
+        this.deltas.set(stepId, list);
+        this.emit("delta", stepId);
+        break;
+      }
+      case "delta.resync":
+        // Some deltas were lost: every view reloads its transcript from the stored entries.
+        this.deltas.clear();
+        this.emit("delta.resync", "*");
         break;
       case "approval.patched":
         this.approvals.set(data.approval_id, data.kind);

@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Kordlet mission control and the client core shared with mobile.",
   "scripts": {
-    "test": "node --test core/*.test.js",
+    "test": "node --test core/*.test.js src/*/*.test.js",
     "typecheck": "tsc -p tsconfig.json",
     "e2e": "playwright test"
   },

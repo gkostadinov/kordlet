@@ -126,10 +126,12 @@ export async function signIn() {
 
 // ---------------------------------------------------------------------------------------------------- the frame
 
-const AREAS = [
+export const AREAS = [
   ["chat", "Chat"],
   ["inbox", "Needs you"],
   ["board", "Board"],
+  ["landing", "Landing"],
+  ["quota", "Quota"],
 ];
 
 /** @param {import("../../app.js").App} app */
@@ -180,14 +182,19 @@ export function register(app) {
       b.toggleAttribute("aria-current", b.getAttribute("data-go") === name);
     }
     save("kordlet.area", name);
+    app.store.emit("area", name);
   }
   show(load("kordlet.area") ?? "chat");
+  // Another area (the command palette) asks to show one.
+  app.store.subscribe((what, name) => {
+    if (what === "go" && AREAS.some(([n]) => n === name)) show(name);
+  });
 
   /** @type {Date | null} */
   let downSince = null;
   let saving = false;
   app.store.subscribe((what) => {
-    if (what === "stream") return;
+    if (what === "stream" || what === "area" || what === "go" || what === "delta") return;
     if (what === "signed-out") {
       signin.hidden = false;
       return;
