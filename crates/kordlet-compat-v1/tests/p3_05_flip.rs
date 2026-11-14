@@ -60,6 +60,9 @@ impl Hooks for Script {
         self.calls.push("start_v1".into());
         Ok(())
     }
+    fn release(&mut self) {
+        self.calls.push("release".into());
+    }
     fn bind_rust(&mut self) -> Result<(), String> {
         self.calls.push("bind".into());
         if self.fail_bind {
@@ -123,7 +126,7 @@ fn a_flip_runs_every_step_takes_authority_and_leaves_the_original_read_only() {
         ..Script::default()
     };
     let before = std::fs::read(v1.db()).unwrap();
-    let report = flip::run(&j, &opts(&v1), &mut hooks).unwrap();
+    let report = flip::run(j.clone(), &opts(&v1), &mut hooks).unwrap();
     assert_eq!(report.state.done, Step::ALL.to_vec());
     assert_eq!(report.state.epoch, Some(1));
     assert_eq!(
@@ -131,7 +134,11 @@ fn a_flip_runs_every_step_takes_authority_and_leaves_the_original_read_only() {
         std::slice::from_ref(&running),
         "a job past the bound is carried, not cancelled"
     );
-    assert_eq!(hooks.calls, ["preflight", "pause", "stop_v1", "bind"]);
+    assert_eq!(
+        hooks.calls,
+        ["preflight", "pause", "stop_v1", "release", "bind"],
+        "the data directory is let go before the Rust controller starts on it"
+    );
     assert!(hooks.clock_ms >= 60_000, "the flip waited out the bound");
     assert_eq!(j.readers().epoch().unwrap(), 1);
     // The carried job's lease came across with it.
@@ -152,7 +159,7 @@ fn a_flip_runs_every_step_takes_authority_and_leaves_the_original_read_only() {
         .unwrap();
     assert!(!out.status.success(), "v1 wrote to a read-only database");
     // Run again: nothing is left to do and authority is not taken twice.
-    let again = flip::run(&j, &opts(&v1), &mut Script::default()).unwrap();
+    let again = flip::run(j.clone(), &opts(&v1), &mut Script::default()).unwrap();
     assert_eq!(again.state.epoch, Some(1));
     assert_eq!(j.readers().epoch().unwrap(), 1);
     let _ = dir;
@@ -170,7 +177,7 @@ fn a_critical_job_is_waited_for_past_the_bound() {
         jobs_done_at_ms: Some(90_000),
         ..Script::default()
     };
-    let report = flip::run(&j, &opts(&v1), &mut hooks).unwrap();
+    let report = flip::run(j.clone(), &opts(&v1), &mut hooks).unwrap();
     assert!(report.state.carried.is_empty());
     assert!(hooks.clock_ms >= 90_000);
 }
@@ -183,7 +190,7 @@ fn a_failed_preflight_stops_before_v1_is_paused() {
         ..Script::default()
     };
     assert!(matches!(
-        flip::run(&j, &opts(&v1), &mut hooks),
+        flip::run(j.clone(), &opts(&v1), &mut hooks),
         Err(FlipError::Refused {
             step: Step::Preflight,
             ..
@@ -193,7 +200,7 @@ fn a_failed_preflight_stops_before_v1_is_paused() {
     // Without the pinned v1 tree nothing is asked at all.
     std::fs::remove_dir_all(dir.path().join(flip::PINNED_SOURCE)).unwrap();
     let mut hooks = Script::default();
-    assert!(flip::run(&j, &opts(&v1), &mut hooks).is_err());
+    assert!(flip::run(j.clone(), &opts(&v1), &mut hooks).is_err());
     assert!(hooks.calls.is_empty());
 }
 
@@ -211,7 +218,7 @@ fn a_manifest_mismatch_after_the_import_aborts_and_starts_v1_again_untouched() {
         )),
         ..Script::default()
     };
-    let result = flip::run(&j, &opts(&v1), &mut hooks);
+    let result = flip::run(j.clone(), &opts(&v1), &mut hooks);
     assert!(
         matches!(result, Err(FlipError::Aborted { step: Step::Import, .. })),
         "{result:?}"
@@ -231,7 +238,7 @@ fn a_swap_over_its_budget_aborts_before_authority() {
         on: Some((Step::Mirror, Box::new(|clock: &mut u64| *clock += 46_000))),
         ..Script::default()
     };
-    let result = flip::run(&j, &opts(&v1), &mut hooks);
+    let result = flip::run(j.clone(), &opts(&v1), &mut hooks);
     assert!(
         matches!(
             result,
@@ -263,7 +270,7 @@ fn rows_only_in_the_wal_reach_the_mirror() {
         .map(|m| m.len())
         .unwrap_or(0);
     assert!(wal > 0, "the row lives in the WAL");
-    let report = flip::run(&j, &opts(&v1), &mut Script::default()).unwrap();
+    let report = flip::run(j.clone(), &opts(&v1), &mut Script::default()).unwrap();
     let mirror = db::open(&report.mirror, Mode::ReadOnly, pragmas()).unwrap();
     let found: i64 = mirror
         .query_row("SELECT COUNT(*) FROM events WHERE kind = 'controller.note'", [], |r| {
@@ -282,11 +289,11 @@ fn a_step_that_fails_after_authority_resumes_on_the_next_run() {
         ..Script::default()
     };
     assert!(matches!(
-        flip::run(&j, &opts(&v1), &mut hooks),
+        flip::run(j.clone(), &opts(&v1), &mut hooks),
         Err(FlipError::AfterAuthority { step: Step::Bind, .. })
     ));
     assert_eq!(j.readers().epoch().unwrap(), 1);
-    let report = flip::run(&j, &opts(&v1), &mut hooks).unwrap();
+    let report = flip::run(j.clone(), &opts(&v1), &mut hooks).unwrap();
     assert_eq!(report.state.done.last(), Some(&Step::ReadOnly));
     assert_eq!(
         hooks.calls.iter().filter(|c| *c == "stop_v1").count(),
@@ -325,7 +332,7 @@ fn a_dry_run_stops_after_the_mirror_and_touches_nothing_outside() {
     let mut o = opts(&v1);
     o.dry_run = true;
     let mut hooks = Script::default();
-    let report = flip::run(&j, &o, &mut hooks).unwrap();
+    let report = flip::run(j.clone(), &o, &mut hooks).unwrap();
     assert!(report.dry_run);
     assert_eq!(report.state.done.last(), Some(&Step::Mirror));
     assert_eq!(hooks.calls, ["preflight"], "no pause, stop or start");
@@ -340,13 +347,13 @@ fn a_run_that_died_after_taking_authority_finds_its_epoch_instead_of_taking_anot
         fail_bind: true,
         ..Script::default()
     };
-    assert!(flip::run(&j, &opts(&v1), &mut hooks).is_err());
+    assert!(flip::run(j.clone(), &opts(&v1), &mut hooks).is_err());
     // Lose the record of step 6, as a crash between the commit and the save would.
     let path = dir.path().join(flip::STATE_FILE);
     let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     state["done"].as_array_mut().unwrap().retain(|s| s != "acquire");
     std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
-    let report = flip::run(&j, &opts(&v1), &mut hooks).unwrap();
+    let report = flip::run(j.clone(), &opts(&v1), &mut hooks).unwrap();
     assert_eq!(report.state.epoch, Some(1));
     assert_eq!(j.readers().epoch().unwrap(), 1, "no second epoch");
 }

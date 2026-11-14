@@ -90,6 +90,8 @@ struct Real {
     exec: BTreeMap<String, Vec<String>>,
     started: Instant,
     pragmas: Pragmas,
+    /// The data directory's lock, held until the Rust controller is started on it.
+    lock: Option<kordlet_proc::StateLock>,
 }
 
 impl Real {
@@ -164,6 +166,9 @@ impl Hooks for Real {
             "The flip aborted. Start the Python controller again on its untouched database.",
         )
     }
+    fn release(&mut self) {
+        self.lock = None;
+    }
     fn bind_rust(&mut self) -> Result<(), String> {
         self.act(
             "bind_rust",
@@ -222,7 +227,7 @@ fn run_flip(matches: &ArgMatches) -> Result<Value, Failure> {
     let clock = Arc::new(kordlet_proc::clock::SystemClock);
     let now = clock.now();
 
-    let _lock = controller::lock_data_dir(&target.data_dir)?;
+    let lock = controller::lock_data_dir(&target.data_dir)?;
     if let Some(root) = matches.get_one::<String>("pin") {
         flip::pin_v1_tree(&cwd.join(root), &target.data_dir)
             .map_err(|e| Failure(format!("cannot pin the v1 tree: {e}")))?;
@@ -274,9 +279,9 @@ fn run_flip(matches: &ArgMatches) -> Result<Value, Failure> {
         exec: read_exec_hooks(matches.get_one::<String>("exec-hooks").map(|p| cwd.join(p)).as_deref())?,
         started: Instant::now(),
         pragmas: Pragmas::default(),
+        lock: Some(lock),
     };
-    let result = flip::run(&journal, &opts, &mut hooks);
-    journal.close();
+    let result = flip::run(journal, &opts, &mut hooks);
     let report = result.map_err(|e| Failure(e.to_string()))?;
     Ok(serde_json::to_value(&report)?)
 }

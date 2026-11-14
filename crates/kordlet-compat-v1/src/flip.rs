@@ -91,6 +91,9 @@ pub trait Hooks {
     fn stop_v1(&mut self) -> Result<(), String>;
     /// Starts the Python controller again on its untouched database (the abort).
     fn start_v1(&mut self) -> Result<(), String>;
+    /// Lets go of the data directory before the Rust controller starts on it: the flip's journal is already closed
+    /// and nothing more is written to it; only the flip's own state file follows.
+    fn release(&mut self) {}
     /// Starts the Rust controller on v1's addresses and disables the old service.
     fn bind_rust(&mut self) -> Result<(), String>;
     /// Milliseconds on a monotonic clock.
@@ -345,7 +348,8 @@ pub fn make_read_only(v1_db: &Path) -> std::io::Result<()> {
 }
 
 /// Runs the flip, or resumes it from its record.
-pub fn run(journal: &Journal, opts: &FlipOpts, hooks: &mut dyn Hooks) -> Result<FlipReport, FlipError> {
+pub fn run(owned: Journal, opts: &FlipOpts, hooks: &mut dyn Hooks) -> Result<FlipReport, FlipError> {
+    let journal = &owned;
     let data_dir = journal.dir().to_path_buf();
     let mut state = if opts.dry_run {
         FlipState::default()
@@ -561,8 +565,11 @@ pub fn run(journal: &Journal, opts: &FlipOpts, hooks: &mut dyn Hooks) -> Result<
         finish(&mut state, Step::Acquire, format!("authority epoch {epoch}"), hooks)?;
     }
 
-    // 7. Bind v1's addresses.
+    // 7. Bind v1's addresses. The Rust controller opens the journal itself, so this command closes it and lets go of
+    // the data directory first.
     if !state.did(Step::Bind) {
+        drop(owned);
+        hooks.release();
         hooks.bind_rust().map_err(|reason| FlipError::AfterAuthority {
             step: Step::Bind,
             reason,
