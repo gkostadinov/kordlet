@@ -1,5 +1,7 @@
 //! The owner's memory API (`BUILD_PLAN` P6-05): `GET /api/v2/memory/search`, `/memory/facts/<id>`,
-//! `/memory/disputes` and `/memory/notes`, over the controller's `memory.db`. Owner only; a session reads memory
+//! `/memory/disputes` and `/memory/notes`, `POST /api/v2/memory/import/knowledge` (notes the owner's machine read
+//! from a directory) and `GET /api/v2/memory/export/knowledge` (the notes memory generates), over the controller's
+//! `memory.db`. Owner only; a session reads memory
 //! through the MCP tools of its participant token, under its own scope (`crate::mcp::tools_v2`).
 //!
 //! A controller that opened no memory store answers `memory_unavailable`.
@@ -7,11 +9,13 @@
 use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
+use http::HeaderMap;
 use http::StatusCode;
 use kordlet_memory::acl::{Principal, Scope};
 use kordlet_memory::asof::AsOf;
 use kordlet_memory::facts::{Fact, Note};
+use kordlet_memory::import::knowledge::{NoteFile, note_name_ok};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -149,6 +153,110 @@ async fn get_notes(
     Ok(json_reply(StatusCode::OK, &json!({"items": items})))
 }
 
+/// The most notes one import carries.
+pub const MAX_IMPORT_NOTES: usize = 500;
+/// The most bytes of one note.
+pub const MAX_NOTE_BYTES: usize = 256 * 1024;
+
+/// The scope an import or export is for: `global` (the default) or `project:<id>`.
+fn knowledge_scope(raw: Option<&str>) -> Result<Scope, ApiError> {
+    match raw {
+        None => Ok(Scope::Global),
+        Some(s) => match Scope::parse(s) {
+            Some(scope @ (Scope::Global | Scope::Project(_))) => Ok(scope),
+            _ => Err(ApiError::BadRequest("scope is global or project:<id>".into())),
+        },
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportNote {
+    name: String,
+    text: String,
+    modified_us: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportBody {
+    dir_name: String,
+    notes: Vec<ImportNote>,
+    scope: Option<String>,
+}
+
+async fn post_import_knowledge(
+    State(state): State<AppState>,
+    caller: Identity,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<ImportBody>,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    super::approvals::require_mutation_headers(&state, &headers)?;
+    let scope = knowledge_scope(body.scope.as_deref())?;
+    let dir_name = body.dir_name.trim().to_string();
+    if dir_name.is_empty()
+        || dir_name.len() > 200
+        || dir_name.contains(['/', '\\'])
+        || dir_name.chars().any(char::is_control)
+    {
+        return Err(ApiError::BadRequest("dir_name is the directory's own name".into()).into());
+    }
+    if body.notes.is_empty() || body.notes.len() > MAX_IMPORT_NOTES {
+        return Err(ApiError::BadRequest(format!("an import carries 1–{MAX_IMPORT_NOTES} notes")).into());
+    }
+    let now = state.auth.now().0;
+    let mut notes = Vec::with_capacity(body.notes.len());
+    for n in body.notes {
+        if !note_name_ok(&n.name) || n.text.len() > MAX_NOTE_BYTES {
+            return Err(ApiError::BadRequest(format!(
+                "{:?} is not a note (<name>.md, at most {MAX_NOTE_BYTES} bytes)",
+                n.name
+            ))
+            .into());
+        }
+        notes.push(NoteFile {
+            name: n.name,
+            bytes: n.text.into_bytes(),
+            modified_us: n.modified_us.filter(|t| *t > 0 && *t <= now).unwrap_or(now),
+        });
+    }
+    let imported = store(&state)?
+        .with(move |m| kordlet_memory::import::knowledge::import_notes(m, &dir_name, &notes, &scope, now))
+        .await?
+        .map_err(ApiError::BadRequest)?;
+    Ok(json_reply(
+        StatusCode::OK,
+        &json!({"added": imported.added, "unchanged": imported.unchanged, "disputes": imported.disputes,
+            "candidates": imported.candidates}),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportQuery {
+    scope: Option<String>,
+}
+
+async fn get_export_knowledge(
+    State(state): State<AppState>,
+    caller: Identity,
+    Query(q): Query<ExportQuery>,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    let scope = knowledge_scope(q.scope.as_deref())?;
+    let now = state.auth.now().0;
+    let files = store(&state)?
+        .with(move |m| kordlet_memory::export::render(m, &scope, now))
+        .await?
+        .map_err(|_| ApiError::Internal)?;
+    let files: Vec<Value> = files
+        .into_iter()
+        .map(|(name, text)| json!({"name": name, "text": text}))
+        .collect();
+    Ok(json_reply(StatusCode::OK, &json!({"files": files})))
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -166,4 +274,6 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
         .route("/api/v2/memory/facts/{id}", get(get_fact))
         .route("/api/v2/memory/disputes", get(get_disputes))
         .route("/api/v2/memory/notes", get(get_notes))
+        .route("/api/v2/memory/import/knowledge", post(post_import_knowledge))
+        .route("/api/v2/memory/export/knowledge", get(get_export_knowledge))
 }

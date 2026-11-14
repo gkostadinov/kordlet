@@ -57,30 +57,83 @@ fn sourced_from(mem: &Memory, fact: &str, locator: &str) -> bool {
         > 0
 }
 
-/// Imports the notes of `dir` into `scope`.
-pub fn import(mem: &Memory, dir: &Path, scope: &Scope, now_us: i64) -> Result<Imported, String> {
-    let mut out = Imported::default();
+/// One note read from a notes directory: its file name (`<subject>.md`), its bytes and its own date.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoteFile {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub modified_us: i64,
+}
+
+/// Whether `name` is a note's plain file name: `<subject>.md`, no directory part, nothing hidden.
+pub fn note_name_ok(name: &str) -> bool {
+    name.len() <= 200
+        && name.ends_with(".md")
+        && name.len() > 3
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\', '\0'])
+        && !name.chars().any(char::is_control)
+}
+
+/// The notes of `dir` (`*.md`, sorted by name), each with its file date (`now_us` when the disk has none).
+pub fn read_notes(dir: &Path, now_us: i64) -> Result<Vec<NoteFile>, String> {
     let mut files: Vec<_> = std::fs::read_dir(dir)
         .map_err(|e| e.to_string())?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("md"))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("md") && p.is_file())
         .collect();
     files.sort();
+    let mut notes = Vec::new();
     for path in files {
         let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        let subject = path.file_stem().and_then(|s| s.to_str()).unwrap_or("note").to_string();
         let modified_us = std::fs::metadata(&path)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(now_us, |d| d.as_micros() as i64);
-        let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let locator = format!(
-            "file:{dir_name}/{}",
-            path.file_name().and_then(|n| n.to_str()).unwrap_or("")
-        );
+            .map_or(now_us, |d| i64::try_from(d.as_micros()).unwrap_or(now_us));
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        notes.push(NoteFile {
+            name,
+            bytes,
+            modified_us,
+        });
+    }
+    Ok(notes)
+}
+
+/// Imports the notes of `dir` into `scope`.
+pub fn import(mem: &Memory, dir: &Path, scope: &Scope, now_us: i64) -> Result<Imported, String> {
+    let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    import_notes(mem, dir_name, &read_notes(dir, now_us)?, scope, now_us)
+}
+
+/// Imports notes read elsewhere (the owner's machine, through the memory API) as if from a directory named
+/// `dir_name`: the evidence locator of each fact is `file:<dir_name>/<name>`, so importing the same directory again
+/// recognises its own lines.
+pub fn import_notes(
+    mem: &Memory,
+    dir_name: &str,
+    notes: &[NoteFile],
+    scope: &Scope,
+    now_us: i64,
+) -> Result<Imported, String> {
+    let mut out = Imported::default();
+    let mut notes: Vec<&NoteFile> = notes.iter().collect();
+    notes.sort_by(|a, b| a.name.cmp(&b.name));
+    for note in notes {
+        if !note_name_ok(&note.name) {
+            return Err(format!("{:?} is not a note's file name", note.name));
+        }
+        let bytes = note.bytes.clone();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let subject = note.name.trim_end_matches(".md").to_string();
+        let modified_us = note.modified_us;
+        let locator = format!("file:{dir_name}/{}", note.name);
         let evidence = vec![EvidenceLink {
             locator: locator.clone(),
             sha256: kordlet_types::hash::sha256_hex(&bytes),

@@ -1,23 +1,187 @@
-//! `kordlet memory`, `import` and `export`: memory and knowledge.
+//! `kordlet memory`, `import` and `export`: memory and knowledge (BUILD_PLAN P6-05), through the owner's memory API.
+//!
+//! - `kordlet memory search <question>`, `show <fact>`, `disputes`, `notes`: read memory.
+//! - `kordlet import knowledge <dir>`: reads the `*.md` notes of a directory on this machine and sends them to the
+//!   controller, which records each line as an owner-stated fact (stale until re-verified); a line of an exported
+//!   note that was edited by hand comes back as a candidate, never a fact.
+//! - `kordlet export knowledge <dir>`: writes the notes memory generates into a directory on this machine.
+//!
+//! The directory is always an argument. `kordlet import archive` waits for the transcript-archive worker (P6-06).
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
+use serde_json::{Value, json};
+
+use super::ask::{encode, fetch, new_key, send, with_endpoint_args};
+use super::card::{print, resolve};
+
+fn json_flag() -> Arg {
+    Arg::new("json")
+        .long("json")
+        .action(ArgAction::SetTrue)
+        .help("Print JSON instead of text")
+}
+
+fn scope_arg() -> Arg {
+    Arg::new("scope")
+        .long("scope")
+        .value_name("SCOPE")
+        .help("global (the default) or project:<id>")
+}
 
 /// The `memory` command.
 pub fn command() -> Command {
-    Command::new("memory").about("Search and inspect memory").arg(
-        Arg::new("json")
-            .long("json")
-            .action(ArgAction::SetTrue)
-            .help("Print JSON instead of text"),
+    Command::new("memory")
+        .about("Search and inspect memory")
+        .subcommand_required(true)
+        .subcommand(with_endpoint_args(
+            Command::new("search")
+                .about("Search the facts memory holds")
+                .arg(Arg::new("question").value_name("QUESTION").required(true))
+                .arg(
+                    Arg::new("limit")
+                        .long("limit")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(u16).range(1..=50))
+                        .help("At most this many facts (1–50, default 10)"),
+                )
+                .arg(json_flag()),
+        ))
+        .subcommand(with_endpoint_args(
+            Command::new("show")
+                .about("Show one fact")
+                .arg(Arg::new("fact").value_name("FACT").required(true))
+                .arg(json_flag()),
+        ))
+        .subcommand(with_endpoint_args(
+            Command::new("disputes")
+                .about("Facts that contradict each other")
+                .arg(json_flag()),
+        ))
+        .subcommand(with_endpoint_args(
+            Command::new("notes")
+                .about("Notes sessions left for consolidation")
+                .arg(
+                    Arg::new("scope")
+                        .long("scope")
+                        .value_name("SCOPE")
+                        .help("global, project:<id>, machine:<id>, target:<id> or task:<id>"),
+                )
+                .arg(json_flag()),
+        ))
+}
+
+/// One fact on one line: its statement, subject, trust and id.
+pub fn fact_line(f: &Value) -> String {
+    let s = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("-");
+    format!(
+        "{} — {} ({}, {}) [{}]",
+        s("statement"),
+        s("subject"),
+        s("trust"),
+        s("scope"),
+        s("id")
     )
+}
+
+/// Search hits, one per line.
+pub fn render_search(body: &Value) -> String {
+    let items = body.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+    if items.is_empty() {
+        return "Nothing in memory matches.\n".into();
+    }
+    items
+        .iter()
+        .map(|h| format!("{}\n", fact_line(h.get("fact").unwrap_or(&Value::Null))))
+        .collect()
+}
+
+/// One fact with its windows.
+pub fn render_fact(f: &Value) -> String {
+    let mut out = format!("{}\n", fact_line(f));
+    if let Some(s) = f.get("supersedes").and_then(Value::as_str) {
+        out.push_str(&format!("  supersedes {s}\n"));
+    }
+    if let Some(d) = f.get("disputed_with").and_then(Value::as_str) {
+        out.push_str(&format!("  disputed with {d}\n"));
+    }
+    out
+}
+
+/// Each dispute as its two facts.
+pub fn render_disputes(body: &Value) -> String {
+    let items = body.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+    if items.is_empty() {
+        return "No disputes.\n".into();
+    }
+    let mut out = String::new();
+    for d in items {
+        let facts = d.get("facts").and_then(Value::as_array).cloned().unwrap_or_default();
+        for (i, f) in facts.iter().enumerate() {
+            out.push_str(if i == 0 { "  " } else { "  vs " });
+            out.push_str(&fact_line(f));
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Notes, one per line with their author.
+pub fn render_notes(body: &Value) -> String {
+    let items = body.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+    if items.is_empty() {
+        return "No notes.\n".into();
+    }
+    items
+        .iter()
+        .map(|n| {
+            let s = |k: &str| n.get(k).and_then(Value::as_str).unwrap_or("-");
+            format!("{}: {} ({}, {})\n", s("subject"), s("text"), s("author"), s("scope"))
+        })
+        .collect()
 }
 
 /// Runs the `memory` command.
 pub fn run(matches: &ArgMatches) -> ExitCode {
-    let _ = matches;
-    crate::not_built("memory")
+    let Some((name, m)) = matches.subcommand() else {
+        return ExitCode::from(2);
+    };
+    let ep = match resolve(m) {
+        Ok(ep) => ep,
+        Err(code) => return code,
+    };
+    let as_json = m.get_flag("json");
+    match name {
+        "search" => {
+            let q = m.get_one::<String>("question").map(String::as_str).unwrap_or_default();
+            let mut path = format!("/api/v2/memory/search?q={}", encode(q));
+            if let Some(n) = m.get_one::<u16>("limit") {
+                path.push_str(&format!("&limit={n}"));
+            }
+            print(fetch(&ep, &path), &[200], as_json, render_search)
+        }
+        "show" => {
+            let id = m.get_one::<String>("fact").map(String::as_str).unwrap_or_default();
+            print(
+                fetch(&ep, &format!("/api/v2/memory/facts/{}", encode(id))),
+                &[200],
+                as_json,
+                render_fact,
+            )
+        }
+        "disputes" => print(fetch(&ep, "/api/v2/memory/disputes"), &[200], as_json, render_disputes),
+        "notes" => {
+            let path = match m.get_one::<String>("scope") {
+                Some(s) => format!("/api/v2/memory/notes?scope={}", encode(s)),
+                None => "/api/v2/memory/notes".into(),
+            };
+            print(fetch(&ep, &path), &[200], as_json, render_notes)
+        }
+        _ => ExitCode::from(2),
+    }
 }
 
 /// The `import` command.
@@ -25,11 +189,13 @@ pub fn import_command() -> Command {
     Command::new("import")
         .about("Import knowledge or an archive")
         .subcommand_required(true)
-        .subcommand(
+        .subcommand(with_endpoint_args(
             Command::new("knowledge")
                 .about("Import a directory of notes")
-                .arg(Arg::new("dir").value_name("DIR").required(true)),
-        )
+                .arg(Arg::new("dir").value_name("DIR").required(true))
+                .arg(scope_arg())
+                .arg(json_flag()),
+        ))
         .subcommand(
             Command::new("archive")
                 .about("Import archived conversations")
@@ -60,10 +226,81 @@ pub fn import_command() -> Command {
         )
 }
 
+/// The body that sends the notes of `dir`: its own name and each `*.md` file with its text and date.
+pub fn import_body(dir: &Path, scope: Option<&str>) -> Result<Value, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(0));
+    let notes = kordlet_memory::import::knowledge::read_notes(dir, now)
+        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    if notes.is_empty() {
+        return Err(format!("{} holds no .md notes", dir.display()));
+    }
+    let dir_name = dir
+        .canonicalize()
+        .ok()
+        .and_then(|d| d.file_name().and_then(|n| n.to_str()).map(str::to_string))
+        .ok_or_else(|| format!("{} has no name", dir.display()))?;
+    let notes: Vec<Value> = notes
+        .into_iter()
+        .map(|n| json!({"name": n.name, "text": String::from_utf8_lossy(&n.bytes), "modified_us": n.modified_us}))
+        .collect();
+    let mut body = json!({"dir_name": dir_name, "notes": notes});
+    if let Some(s) = scope {
+        body["scope"] = json!(s);
+    }
+    Ok(body)
+}
+
+/// What an import did, in one line, then any candidates.
+pub fn render_imported(body: &Value) -> String {
+    let n = |k: &str| body.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let mut out = format!(
+        "{} added, {} unchanged, {} disputed.\n",
+        n("added"),
+        n("unchanged"),
+        n("disputes")
+    );
+    let candidates = body
+        .get("candidates")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !candidates.is_empty() {
+        out.push_str("Edited lines, kept as candidates, not facts:\n");
+        for c in candidates {
+            out.push_str(&format!("  {}\n", c.as_str().unwrap_or_default()));
+        }
+    }
+    out
+}
+
 /// Runs the `import` command.
 pub fn import_run(matches: &ArgMatches) -> ExitCode {
-    let _ = matches;
-    crate::not_built("import")
+    match matches.subcommand() {
+        Some(("knowledge", m)) => {
+            let ep = match resolve(m) {
+                Ok(ep) => ep,
+                Err(code) => return code,
+            };
+            let dir = Path::new(m.get_one::<String>("dir").map(String::as_str).unwrap_or_default());
+            let body = match import_body(dir, m.get_one::<String>("scope").map(String::as_str)) {
+                Ok(body) => body,
+                Err(e) => {
+                    eprintln!("kordlet: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            print(
+                send(&ep, "/api/v2/memory/import/knowledge", &body, &new_key()),
+                &[200],
+                m.get_flag("json"),
+                render_imported,
+            )
+        }
+        Some(("archive", _)) => crate::not_built("import archive"),
+        _ => ExitCode::from(2),
+    }
 }
 
 /// The `export` command.
@@ -71,15 +308,124 @@ pub fn export_command() -> Command {
     Command::new("export")
         .about("Export knowledge")
         .subcommand_required(true)
-        .subcommand(
+        .subcommand(with_endpoint_args(
             Command::new("knowledge")
                 .about("Write the notes that memory generates")
-                .arg(Arg::new("dir").value_name("DIR").required(true)),
-        )
+                .arg(Arg::new("dir").value_name("DIR").required(true))
+                .arg(scope_arg()),
+        ))
+}
+
+/// Writes the exported `files` into `dir` (created if missing); answers the names written. A name that is not a
+/// plain note file name is refused before anything is written.
+pub fn write_export(dir: &Path, files: &Value) -> Result<Vec<String>, String> {
+    let files = files.as_array().cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    for f in &files {
+        let name = f.get("name").and_then(Value::as_str).unwrap_or_default();
+        if !kordlet_memory::import::knowledge::note_name_ok(name) {
+            return Err(format!("the controller sent {name:?}, which is not a note's file name"));
+        }
+        out.push((
+            name.to_string(),
+            f.get("text").and_then(Value::as_str).unwrap_or_default().to_string(),
+        ));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let mut written = Vec::new();
+    for (name, text) in out {
+        std::fs::write(dir.join(&name), text).map_err(|e| format!("cannot write {name}: {e}"))?;
+        written.push(name);
+    }
+    Ok(written)
 }
 
 /// Runs the `export` command.
 pub fn export_run(matches: &ArgMatches) -> ExitCode {
-    let _ = matches;
-    crate::not_built("export")
+    let Some(("knowledge", m)) = matches.subcommand() else {
+        return ExitCode::from(2);
+    };
+    let ep = match resolve(m) {
+        Ok(ep) => ep,
+        Err(code) => return code,
+    };
+    let path = match m.get_one::<String>("scope") {
+        Some(s) => format!("/api/v2/memory/export/knowledge?scope={}", encode(s)),
+        None => "/api/v2/memory/export/knowledge".into(),
+    };
+    let dir = Path::new(m.get_one::<String>("dir").map(String::as_str).unwrap_or_default());
+    match fetch(&ep, &path) {
+        Ok((200, body)) => match write_export(dir, body.get("files").unwrap_or(&Value::Null)) {
+            Ok(written) => {
+                println!("{} notes written to {}.", written.len(), dir.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("kordlet: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok((status, body)) => {
+            eprintln!("kordlet: {}", super::ask::failure(status, &body));
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("kordlet: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_import_sends_each_note_with_its_text_date_and_the_directory_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("team-notes");
+        std::fs::create_dir(&notes).unwrap();
+        std::fs::write(notes.join("deploys.md"), "- Staging deploys on merge\n").unwrap();
+        std::fs::write(notes.join("skip.txt"), "not a note").unwrap();
+        let body = import_body(&notes, Some("project:demo")).unwrap();
+        assert_eq!(body["dir_name"], "team-notes");
+        assert_eq!(body["scope"], "project:demo");
+        let sent = body["notes"].as_array().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["name"], "deploys.md");
+        assert_eq!(sent[0]["text"], "- Staging deploys on merge\n");
+        assert!(sent[0]["modified_us"].as_i64().unwrap() > 0);
+        assert!(
+            import_body(dir.path(), None).is_err(),
+            "a directory without notes is refused"
+        );
+    }
+
+    #[test]
+    fn an_export_writes_plain_note_files_and_refuses_any_other_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("export");
+        let files = json!([{"name": "deploys.md", "text": "# deploys\n"}]);
+        assert_eq!(write_export(&out, &files).unwrap(), vec!["deploys.md".to_string()]);
+        assert_eq!(std::fs::read_to_string(out.join("deploys.md")).unwrap(), "# deploys\n");
+        for bad in ["../escape.md", "sub/dir.md", ".hidden.md", "notes.txt"] {
+            let files = json!([{"name": bad, "text": "x"}]);
+            assert!(write_export(&out, &files).is_err(), "{bad}");
+        }
+        assert!(!dir.path().join("escape.md").exists());
+    }
+
+    #[test]
+    fn hits_disputes_and_an_import_read_as_lines() {
+        let fact = json!({"id": "F-1", "subject": "deploys", "statement": "Staging deploys on merge",
+            "trust": "owner_stated", "scope": "global"});
+        assert_eq!(
+            render_search(&json!({"items": [{"fact": fact, "rank": 1.0}]})),
+            "Staging deploys on merge — deploys (owner_stated, global) [F-1]\n"
+        );
+        assert_eq!(render_search(&json!({"items": []})), "Nothing in memory matches.\n");
+        let imported = render_imported(&json!({"added": 2, "unchanged": 1, "disputes": 0, "candidates": ["Edited"]}));
+        assert!(imported.starts_with("2 added, 1 unchanged, 0 disputed.\n"));
+        assert!(imported.contains("  Edited\n"));
+    }
 }

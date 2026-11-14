@@ -12,6 +12,16 @@ use crate::facts::Memory;
 /// Writes the notes of `scope` into `dir`; answers the files written.
 pub fn export(mem: &Memory, dir: &Path, scope: &Scope, now_us: i64) -> Result<Vec<String>, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut written = Vec::new();
+    for (name, body) in render(mem, scope, now_us)? {
+        std::fs::write(dir.join(&name), body).map_err(|e| e.to_string())?;
+        written.push(name);
+    }
+    Ok(written)
+}
+
+/// The notes of `scope` as `(file name, text)`, one per subject, in subject order: what [`export`] writes.
+pub fn render(mem: &Memory, scope: &Scope, now_us: i64) -> Result<Vec<(String, String)>, String> {
     let facts = mem
         .query(&Principal::Owner, scope, None, AsOf::now(now_us))
         .map_err(|e| e.to_string())?;
@@ -26,7 +36,7 @@ pub fn export(mem: &Memory, dir: &Path, scope: &Scope, now_us: i64) -> Result<Ve
             .or_default()
             .push(format!("- {} (verified {verified}) [{}]", f.statement, f.id));
     }
-    let mut written = Vec::new();
+    let mut out = Vec::new();
     let mut used = std::collections::BTreeSet::new();
     for (subject, lines) in by_subject {
         let safe: String = subject
@@ -47,11 +57,9 @@ pub fn export(mem: &Memory, dir: &Path, scope: &Scope, now_us: i64) -> Result<Ve
             name = format!("{safe}-{}.md", &h[..8]);
         }
         used.insert(name.to_lowercase());
-        let body = format!("# {subject}\n\n{}\n", lines.join("\n"));
-        std::fs::write(dir.join(&name), body).map_err(|e| e.to_string())?;
-        written.push(name);
+        out.push((name, format!("# {subject}\n\n{}\n", lines.join("\n"))));
     }
-    Ok(written)
+    Ok(out)
 }
 
 /// Registration point: the projections this module contributes.

@@ -3,3 +3,5 @@ package = "P6-05"
 
 [added]
 kordlet-memory = 4
+kordlet-api = 2
+kordlet-cli = 3
