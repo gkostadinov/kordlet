@@ -971,6 +971,7 @@ impl WorkerHost {
         .map_err(|e| StageError::new(&e, "sandbox", "sandbox"))?;
         let mut config = executor_config(call.harness, call.settings).map_err(|e| StageError::config(&e))?;
         config.inherit_permission = call.harness == "claude" && effective == "default";
+        config.permission_envelope = call.permission.clone();
         let mut exec = self
             .drivers
             .driver(call.harness, config.clone(), &sandbox)
@@ -1195,6 +1196,7 @@ impl WorkerHost {
                     steerable: STEERABLE_STAGES.contains(&stage) && ctx.steering.is_some(),
                     private: false,
                     extra_secrets: Vec::new(),
+                    permission: permission_policy(spec),
                 },
                 ctx,
             )
@@ -1245,6 +1247,48 @@ pub(crate) struct SessionCall<'a> {
     /// Private-history answers emit nothing but a well-formed session id.
     pub private: bool,
     pub extra_secrets: Vec<String>,
+    /// `RoutedPermissionPrompts`: the permission policy the controller sent with the job; `None` declines every
+    /// permission prompt, as v1 does.
+    pub permission: Option<kordlet_kit::hooks::Envelope>,
+}
+
+/// The permission policy of a job (`permission_envelope`, sent by the controller when `RoutedPermissionPrompts` is
+/// on): command prefixes allowed and needing a decision, egress hosts, extra roots (absolute). Anything malformed is
+/// no policy at all, so every prompt is declined.
+pub fn permission_policy(spec: &Value) -> Option<kordlet_kit::hooks::Envelope> {
+    let p = spec.get("permission_envelope")?.as_object()?;
+    let words = |v: &Value| -> Option<Vec<String>> {
+        v.as_array()?
+            .iter()
+            .map(|w| w.as_str().filter(|w| !w.is_empty()).map(str::to_string))
+            .collect()
+    };
+    let lists = |k: &str| -> Option<Vec<Vec<String>>> {
+        match p.get(k) {
+            None => Some(Vec::new()),
+            Some(v) => v
+                .as_array()?
+                .iter()
+                .map(|c| words(c).filter(|w| !w.is_empty()))
+                .collect(),
+        }
+    };
+    let flat = |k: &str| -> Option<Vec<String>> {
+        match p.get(k) {
+            None => Some(Vec::new()),
+            Some(v) => words(v),
+        }
+    };
+    let roots = flat("roots")?;
+    if roots.iter().any(|r| !r.starts_with('/')) {
+        return None;
+    }
+    Some(kordlet_kit::hooks::Envelope {
+        roots,
+        commands: lists("commands")?,
+        decisions: lists("decisions")?,
+        hosts: flat("hosts")?,
+    })
 }
 
 impl JobRunner for Arc<WorkerHost> {
@@ -2479,5 +2523,27 @@ pub(crate) mod tests {
         assert_eq!(cfg.effort.as_deref(), Some("high"));
         assert!(executor_config("other", &json!({})).is_err());
         assert!(executor_config("claude", &json!({"args": [1]})).is_err());
+    }
+
+    #[test]
+    fn the_jobs_permission_policy_is_read_exactly_or_not_at_all() {
+        assert_eq!(
+            super::permission_policy(&json!({})),
+            None,
+            "no policy: every prompt is declined"
+        );
+        let policy = super::permission_policy(&json!({"permission_envelope": {
+            "commands": [["cargo", "test"]], "decisions": [["git", "push"]], "hosts": ["crates.io"], "roots": ["/cache/deps"]}}))
+        .unwrap();
+        assert_eq!(policy.commands, vec![vec!["cargo".to_string(), "test".to_string()]]);
+        assert_eq!(policy.roots, vec!["/cache/deps".to_string()]);
+        for bad in [
+            json!({"permission_envelope": {"commands": [["cargo", 1]]}}),
+            json!({"permission_envelope": {"commands": [[]]}}),
+            json!({"permission_envelope": {"roots": ["relative"]}}),
+            json!({"permission_envelope": "all"}),
+        ] {
+            assert_eq!(super::permission_policy(&bad), None, "{bad}");
+        }
     }
 }

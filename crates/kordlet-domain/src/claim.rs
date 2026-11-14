@@ -653,6 +653,11 @@ fn grant(
         }
         project_config.insert("environment".into(), environment);
     }
+    // `RoutedPermissionPrompts`: an implement session gets the project's permission policy; without the flag, or for
+    // any other phase, the job carries none and every permission prompt is declined, as v1 does.
+    if work.ctx.flags.on(kordlet_types::Flag::RoutedPermissionPrompts) && !evidence && step.stage() == "implement" {
+        claimed.insert("permission_envelope".into(), permission_envelope(&live));
+    }
     if evidence {
         claimed.insert("project_config".into(), Value::Object(Map::new()));
         claimed.insert("context".into(), Value::Array(Vec::new()));
@@ -673,6 +678,51 @@ fn grant(
         job: Some(Value::Object(claimed)),
     };
     Ok(decision)
+}
+
+/// The permission policy of a project for its implement sessions (`ARCHITECTURE.md` 4.11): the project's
+/// `permissions` setting (`commands` allowed, `decisions` needing the owner, egress `hosts`, extra absolute `roots`)
+/// when it has one; otherwise its literal test commands are allowed, `git push` needs a decision, and no host is
+/// reachable. The worker adds the session's own directory as the first root.
+pub fn permission_envelope(project: &Map<String, Value>) -> Value {
+    let words = |v: &Value| -> Option<Vec<Value>> {
+        let w = v.as_array()?;
+        (!w.is_empty()
+            && w.iter().all(|x| {
+                x.as_str()
+                    .is_some_and(|x| !x.is_empty() && !x.contains("${") && !x.starts_with('@'))
+            }))
+        .then(|| w.clone())
+    };
+    let lists = |v: Option<&Value>| -> Vec<Value> {
+        v.and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|c| words(c).map(Value::Array)).collect())
+            .unwrap_or_default()
+    };
+    let flat = |v: Option<&Value>| -> Vec<Value> {
+        v.and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter(|x| x.as_str().is_some_and(|x| !x.is_empty()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    match project.get("permissions").and_then(Value::as_object) {
+        Some(p) => serde_json::json!({
+            "commands": lists(p.get("commands")),
+            "decisions": lists(p.get("decisions")),
+            "hosts": flat(p.get("hosts")),
+            "roots": flat(p.get("roots")).into_iter().filter(|r| r.as_str().is_some_and(|r| r.starts_with('/'))).collect::<Vec<_>>(),
+        }),
+        None => serde_json::json!({
+            "commands": lists(project.get("test_commands")),
+            "decisions": [["git", "push"]],
+            "hosts": [],
+            "roots": [],
+        }),
+    }
 }
 
 /// v1 `_publication_stop` on the step as the second phase changed it, answering `{job: null}`.
@@ -1099,5 +1149,26 @@ mod tests {
         );
         take(&mut w, "worker-1", &fake);
         assert!(fake.called("publication_stop:job-m:Publication enrollment or exact verification changed"));
+    }
+
+    #[test]
+    fn an_implement_session_gets_the_projects_permission_policy_or_the_safe_default() {
+        let project = |v: Value| v.as_object().cloned().unwrap();
+        let default = permission_envelope(&project(serde_json::json!({
+            "test_commands": [["cargo", "test"], ["@python", "check.py"], ["sh", "${workdir}/x"]]
+        })));
+        assert_eq!(
+            default["commands"],
+            serde_json::json!([["cargo", "test"]]),
+            "only literal commands"
+        );
+        assert_eq!(default["decisions"], serde_json::json!([["git", "push"]]));
+        assert_eq!(default["hosts"], serde_json::json!([]));
+        let set = permission_envelope(&project(serde_json::json!({"permissions": {
+            "commands": [["npm", "test"], []], "decisions": [["npm", "publish"]], "hosts": ["registry.npmjs.org"],
+            "roots": ["/cache/npm", "relative"]}})));
+        assert_eq!(set["commands"], serde_json::json!([["npm", "test"]]));
+        assert_eq!(set["hosts"], serde_json::json!(["registry.npmjs.org"]));
+        assert_eq!(set["roots"], serde_json::json!(["/cache/npm"]));
     }
 }

@@ -862,7 +862,13 @@ impl<K: Kind> Executor for CodexDriver<K> {
                 schema,
                 label,
                 app_root: self.opts.app_root.clone(),
-                envelope: self.opts.permission_envelope.clone(),
+                envelope: crate::registry::session_envelope(
+                    self.opts
+                        .permission_envelope
+                        .as_ref()
+                        .or(cfg.permission_envelope.as_ref()),
+                    &cwd_text,
+                ),
             };
             let ctx = Ctx {
                 runner: self.opts.runner.clone(),

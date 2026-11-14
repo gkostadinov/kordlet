@@ -503,6 +503,111 @@ cat >/dev/null
     assert_eq!(record.exit_code, Some(0));
 }
 
+/// `RoutedPermissionPrompts`: the CLI is started with `--permission-prompt-tool stdio` and its `can_use_tool`
+/// prompts are answered by the envelope: an edit inside the session's directory is allowed, a command outside it is
+/// denied with the message that names `effect.request`, a decision class is denied with an approval request.
+#[cfg(unix)]
+#[tokio::test]
+async fn permission_prompts_are_answered_by_the_sessions_envelope() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let record = dir.path().join("answers");
+    let script = dir.path().join("claude");
+    let edit = work.join("src/a.rs");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+case "$1" in
+  --help) printf '%b' '{help}'; exit 0;;
+  --version) echo "2.1.312 (Claude Code)"; exit 0;;
+esac
+echo "$@" > '{record}.argv'
+sid=""; prev=""
+for a in "$@"; do [ "$prev" = "--session-id" ] && sid="$a"; prev="$a"; done
+IFS= read -r prompt
+echo '{{"type":"system","subtype":"init","session_id":"'"$sid"'","model":"fake"}}'
+echo '{{"type":"control_request","request_id":"p1","request":{{"subtype":"can_use_tool","tool_name":"Edit","input":{{"file_path":"{edit}"}}}}}}'
+IFS= read -r a1; echo "$a1" >> '{record}'
+echo '{{"type":"control_request","request_id":"p2","request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{{"command":"curl https://example.com"}}}}}}'
+IFS= read -r a2; echo "$a2" >> '{record}'
+echo '{{"type":"control_request","request_id":"p3","request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{{"command":"git push origin main"}}}}}}'
+IFS= read -r a3; echo "$a3" >> '{record}'
+echo '{{"type":"result","subtype":"success","session_id":"'"$sid"'","result":"done","usage":{{"input_tokens":1}}}}'
+cat >/dev/null
+"#,
+            help = HELP.replace('\n', "\\n"),
+            record = record.display(),
+            edit = edit.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = stream_config();
+    config.binary = Some(script.to_string_lossy().into_owned());
+    config.permission_envelope = Some(kordlet_kit::hooks::Envelope {
+        roots: vec![],
+        commands: vec![vec!["cargo".into(), "test".into()]],
+        decisions: vec![vec!["git".into(), "push".into()]],
+        hosts: vec![],
+    });
+    let mut opts = ClaudeOptions::system(config, SandboxLayer::None, None);
+    opts.env = Env {
+        path: OsString::from(dir.path()),
+        home: None,
+        os: std::env::consts::OS,
+    };
+    opts.remote_control = false;
+    opts.child_env = kordlet_proc::EnvSpec::InheritStripped;
+    let mut exec = ClaudeCli::new(opts);
+    let mut stream = exec.events();
+    exec.start(&test_grant(), SessionSpec::new("implement", work.clone(), "start"))
+        .await
+        .expect("the fake CLI starts");
+    let mut events = Vec::new();
+    while let Some(event) = stream.recv().await {
+        let terminal = event.is_terminal();
+        events.push(event);
+        if terminal {
+            break;
+        }
+    }
+    let argv = std::fs::read_to_string(format!("{}.argv", record.display())).unwrap();
+    assert!(argv.contains("--permission-prompt-tool stdio"), "{argv}");
+    let answers: Vec<serde_json::Value> = std::fs::read_to_string(&record)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(answers.len(), 3);
+    let behavior = |i: usize| answers[i]["response"]["response"]["behavior"].clone();
+    assert_eq!(answers[0]["type"], "control_response");
+    assert_eq!(answers[0]["response"]["request_id"], "p1");
+    assert_eq!(behavior(0), "allow", "an edit inside the session's directory");
+    assert_eq!(behavior(1), "deny");
+    assert!(
+        answers[1]["response"]["response"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("effect.request")
+    );
+    assert_eq!(behavior(2), "deny", "a decision class is never allowed by the session");
+    let asked: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            ExecEvent::ApprovalRequest(r) => Some(r.input.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        asked,
+        vec![String::new(), String::new(), "git push origin main".to_string()]
+    );
+    let _ = exec.close(Close::Graceful).await;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Fuzzing: truncated, reordered and oversized frames.
 
@@ -600,6 +705,7 @@ fn the_sandbox_layer_changes_the_argv_not_the_policy() {
         title: None,
         names_sessions: false,
         inherit_permission: false,
+        permission_prompts: false,
     };
     let provider = build(&mk(SandboxLayer::ProviderTool)).unwrap();
     let os = build(&mk(SandboxLayer::KordletOs)).unwrap();

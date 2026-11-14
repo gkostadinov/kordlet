@@ -256,6 +256,25 @@ pub struct ExecutorConfig {
     /// `default` mode). Read-only stages keep theirs whatever is set.
     #[serde(default)]
     pub inherit_permission: bool,
+    /// With `RoutedPermissionPrompts` on, the permission policy of the session's project (command classes allowed
+    /// or needing a decision, egress hosts, extra roots such as caches): each session adds its own working
+    /// directory as the first root. `None` declines every permission request, as v1 does. Set from the job, never
+    /// from the enrollment file.
+    #[serde(skip)]
+    pub permission_envelope: Option<kordlet_kit::hooks::Envelope>,
+}
+
+/// The envelope of one session: the policy with the session's working directory as its first root.
+pub fn session_envelope(
+    policy: Option<&kordlet_kit::hooks::Envelope>,
+    cwd: &str,
+) -> Option<kordlet_kit::hooks::Envelope> {
+    policy.map(|p| {
+        let mut e = p.clone();
+        e.roots.retain(|r| r != cwd);
+        e.roots.insert(0, cwd.to_string());
+        e
+    })
 }
 
 fn yes() -> bool {
@@ -279,6 +298,7 @@ impl ExecutorConfig {
             model: None,
             effort: None,
             inherit_permission: false,
+            permission_envelope: None,
         }
     }
 }

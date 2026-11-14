@@ -243,6 +243,8 @@ fn answer(host: &WorkerHost, job: &Job, ctx: &JobCtx) -> Result<JobResult, Fail>
             steerable: false,
             private: private.is_some(),
             extra_secrets: extra_secrets.clone(),
+            // A context-only answer keeps v1's isolation: every permission prompt is declined.
+            permission: None,
         },
         ctx,
     );

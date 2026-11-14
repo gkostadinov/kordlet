@@ -255,6 +255,8 @@ struct Ctx {
     transport: Transport,
     resume: Option<String>,
     cli: crate::registry::CliSpec,
+    /// `RoutedPermissionPrompts`: the session's envelope; the CLI's permission prompts are answered against it.
+    envelope: Option<kordlet_kit::hooks::Envelope>,
 }
 
 /// The mutable state of one session.
@@ -303,6 +305,43 @@ struct Core {
     evidence_violation: bool,
     // Facts about the finished process.
     last_exit: Option<i32>,
+    /// `RoutedPermissionPrompts`: the envelope permission prompts are answered against.
+    envelope: Option<kordlet_kit::hooks::Envelope>,
+    /// The session's working directory (a command runs there).
+    cwd: String,
+}
+
+/// The permission prompt a Claude Code tool call asks, as declared data; `None` (a decline) for a tool or an input
+/// that is not understood. `Bash` is read as the Codex app-server reads a command line (whitespace only, in the
+/// session's directory); the editing tools by the file they write; `Read`, `Grep` and `Glob` by the path they read.
+pub fn claude_permission_ask(tool: &str, input: &Value, cwd: &str) -> Option<kordlet_kit::hooks::PermissionAsk> {
+    use kordlet_kit::hooks::PermissionAsk;
+    let path = |k: &str| input.get(k).and_then(Value::as_str).map(str::to_string);
+    match tool {
+        "Bash" => crate::codex::appserver::permission_ask(
+            "item/commandExecution/requestApproval",
+            &json!({"command": input.get("command").cloned().unwrap_or(Value::Null), "cwd": cwd}),
+        ),
+        "Edit" | "Write" | "MultiEdit" => Some(PermissionAsk::FileChange {
+            paths: vec![path("file_path")?],
+        }),
+        "NotebookEdit" => Some(PermissionAsk::FileChange {
+            paths: vec![path("notebook_path")?],
+        }),
+        "Read" | "Grep" | "Glob" => Some(PermissionAsk::FileChange {
+            paths: vec![
+                path("file_path")
+                    .or_else(|| path("path"))
+                    .unwrap_or_else(|| cwd.to_string()),
+            ],
+        }),
+        "WebFetch" => {
+            let url = path("url")?;
+            let host = url.split("://").nth(1)?.split(['/', ':', '?', '#']).next()?.to_string();
+            (!host.is_empty()).then_some(PermissionAsk::Network { host })
+        }
+        _ => None,
+    }
 }
 
 fn secs(us: i64) -> f64 {
@@ -375,6 +414,53 @@ impl Core {
         json!({"type": "user", "uuid": id, "session_id": self.session_id, "parent_tool_use_id": null,
                "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
         .to_string()
+    }
+
+    /// A permission prompt of the CLI (`can_use_tool`): answered by the envelope, never by the CLI's own mode. Inside
+    /// it, allowed at once; outside, denied with the message that names `effect.request`; a class needing a decision,
+    /// denied for now with an approval request in the events. Without an envelope every prompt is denied (v1).
+    fn permission(&mut self, request_id: &str, request: &Value) {
+        use kordlet_kit::hooks::{OUTSIDE_ENVELOPE, PermissionAnswer, classify_permission};
+        let tool = request
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let input = request.get("input").cloned().unwrap_or(Value::Null);
+        let answer = match (&self.envelope, claude_permission_ask(&tool, &input, &self.cwd)) {
+            (Some(env), Some(ask)) => classify_permission(&ask, env),
+            _ => PermissionAnswer::Decline(OUTSIDE_ENVELOPE.into()),
+        };
+        let (response, title, decision) = match answer {
+            PermissionAnswer::Allow => (
+                json!({"behavior": "allow", "updatedInput": input}),
+                format!("Allowed {tool} by policy"),
+                None,
+            ),
+            PermissionAnswer::Decline(message) => (
+                json!({"behavior": "deny", "message": message}),
+                format!("Declined {tool}: outside the session's envelope"),
+                None,
+            ),
+            PermissionAnswer::NeedsDecision(what) => (
+                json!({"behavior": "deny", "message": "This needs the owner's decision; an approval was requested. Continue with other work."}),
+                format!("{tool} needs a decision: an approval was requested"),
+                Some(what),
+            ),
+        };
+        let line = json!({"type": "control_response", "response": {"subtype": "success", "request_id": request_id,
+            "response": response}})
+        .to_string();
+        self.write(&line);
+        let rid = crate::events::entry_id_str(request_id).unwrap_or_else(|| "request".into());
+        self.out
+            .push(ExecEvent::ApprovalRequest(crate::events::PermissionRequest {
+                request_id: rid.clone(),
+                tool: tool.clone(),
+                title: title.clone(),
+                input: decision.unwrap_or_default(),
+            }));
+        self.system_entry(&format!("approval-{rid}"), EntryStatus::Ok, &title);
     }
 
     fn control(&mut self, request: Value) -> String {
@@ -625,6 +711,19 @@ impl Core {
                         self.remote_request = Some(id);
                     }
                     self.try_deliver();
+                }
+            }
+            "control_request" => {
+                let id = event
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if let Some(request) = event
+                    .get("request")
+                    .filter(|r| r.get("subtype").and_then(Value::as_str) == Some("can_use_tool"))
+                {
+                    self.permission(&id, request);
                 }
             }
             "control_response" => {
@@ -1139,6 +1238,7 @@ impl Executor for ClaudeCli {
                 transport,
                 resume: spec.resume.clone(),
                 cli,
+                envelope: crate::registry::session_envelope(cfg.permission_envelope.as_ref(), &cwd_text),
             };
             // A resumed session continues the turn count of its provider session: it starts at turn 1.
             let first_turn = u32::from(spec.resume.is_some());
@@ -1149,6 +1249,8 @@ impl Executor for ClaudeCli {
                 start.model = Known::Value(model.clone());
             }
             let core = Core {
+                envelope: crate::registry::session_envelope(cfg.permission_envelope.as_ref(), &cwd_text),
+                cwd: cwd_text.clone(),
                 stage: stage.clone(),
                 secrets: secrets.clone(),
                 label: label.clone(),
@@ -1370,6 +1472,7 @@ fn argv_spec<'a>(ctx: &'a Ctx, session_id: Option<&'a str>, resume: Option<&'a s
         title: ctx.title.as_deref(),
         names_sessions: ctx.names_sessions,
         inherit_permission: ctx.inherit_permission,
+        permission_prompts: ctx.envelope.is_some(),
     }
 }
 

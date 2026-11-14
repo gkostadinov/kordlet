@@ -120,6 +120,9 @@ pub struct ArgvSpec<'a> {
     pub names_sessions: bool,
     /// Leave the permission mode to the CLI's own default (a writing stage only).
     pub inherit_permission: bool,
+    /// `RoutedPermissionPrompts`: the CLI asks Kordlet over stdin (`--permission-prompt-tool stdio`) instead of
+    /// declining; stream-json transport and writing stages only.
+    pub permission_prompts: bool,
 }
 
 /// The flags that follow the program (`claude`), in v1's order.
@@ -164,6 +167,9 @@ pub fn build(spec: &ArgvSpec<'_>) -> Result<Vec<String>, ArgvError> {
             }
             .into(),
         ]);
+    }
+    if spec.permission_prompts && spec.transport == Transport::StreamJson && !read_only_stage(stage) {
+        argv.extend(["--permission-prompt-tool".into(), "stdio".into()]);
     }
     let isolated = ["--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}"];
     let hardened = ["--safe-mode", "--restricted", "--no-chrome", "--disable-slash-commands"];
@@ -233,6 +239,7 @@ mod tests {
             title: None,
             names_sessions: false,
             inherit_permission: false,
+            permission_prompts: false,
         }
     }
 
@@ -326,5 +333,37 @@ mod tests {
         let mut s = spec("implement");
         s.resume = Some("abc");
         assert!(build(&s).unwrap().windows(2).any(|w| w == ["--resume", "abc"]));
+    }
+
+    #[test]
+    fn permission_prompts_go_to_kordlet_only_for_a_writing_stream_json_stage() {
+        // A session id, assembled so the source holds no UUID-shaped literal.
+        let sid = ["0c0c0c0c", "0c0c", "4c0c", "8c0c", "0c0c0c0c0c0c"].join("-");
+        let spec = |stage: &'static str, transport: Transport| ArgvSpec {
+            stage,
+            sandbox: SandboxMode::WorkspaceWrite,
+            layer: SandboxLayer::ProviderTool,
+            transport,
+            model: None,
+            effort: None,
+            resume: None,
+            session_id: Some(sid.as_str()),
+            schema: None,
+            args: &[],
+            title: None,
+            names_sessions: false,
+            inherit_permission: false,
+            permission_prompts: true,
+        };
+        let has = |argv: &[String]| argv.windows(2).any(|w| w == ["--permission-prompt-tool", "stdio"]);
+        assert!(has(&build(&spec("implement", Transport::StreamJson)).unwrap()));
+        assert!(
+            !has(&build(&spec("implement", Transport::Exec)).unwrap()),
+            "no stdin to answer on"
+        );
+        assert!(
+            !has(&build(&spec("review", Transport::Exec)).unwrap()),
+            "a read-only stage"
+        );
     }
 }
