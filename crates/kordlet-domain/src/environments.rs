@@ -407,6 +407,7 @@ fn request_in(
     name: &str,
     actor: &str,
     owner: bool,
+    always_ask: bool,
 ) -> Result<Value, Rejection> {
     let run = work.run(run_id).ok_or(Rejection::NotFound)?;
     if let Some(reason) = block_reason_in(work, &run, name)? {
@@ -420,7 +421,17 @@ fn request_in(
     }
     let project = work.project(gs(&run, "project").unwrap_or_default())?;
     let head = g(&run, "verified_commit").clone();
-    if owner || !needs_approval(&project, name) {
+    if always_ask
+        && let Some(pending) = g(&run, "approvals").as_array().and_then(|a| {
+            a.iter().find(|x| {
+                gs(x, "status") == Some("pending") && gs(x, "environment") == Some(name) && g(x, "head") == &head
+            })
+        })
+    {
+        // The same deploy already waits for the owner: answer that one rather than asking twice.
+        return Ok(json!({"approval": pending.clone()}));
+    }
+    if !always_ask && (owner || !needs_approval(&project, name)) {
         let job = start_in(work, seams, run_id, name, actor)?;
         let job_id = g(&job, "id").clone();
         let text = format!(
@@ -480,7 +491,34 @@ pub fn request_with(
     seams: &Seams,
 ) -> Result<(Vec<NewEvent>, Value), Rejection> {
     let mut work = Work::new(ctx);
-    let answer = request_in(&mut work, seams, run.id(), name, actor, owner)?;
+    let answer = request_in(&mut work, seams, run.id(), name, actor, owner, false)?;
+    Ok((work.events, answer))
+}
+
+/// A deploy someone other than the owner asks for on the owner's behalf, such as an MCP participant
+/// (`ARCHITECTURE.md` 9.5, `effect.request`): never started at once, whatever the environment's own approval
+/// setting says. It records a pending approval bound to the run's verified head, which only the owner's decision
+/// ([`decide`]) turns into a deploy of exactly that head with the enrolled commands. The same deploy already waiting
+/// is answered as it is. A run that cannot deploy answers `{"message"}` with the reason, as [`request`] does.
+pub fn request_approval(
+    ctx: &mut Ctx<'_>,
+    run: &Run,
+    name: &str,
+    actor: &str,
+) -> Result<(Vec<NewEvent>, Value), Rejection> {
+    request_approval_with(ctx, run, name, actor, &SEAMS)
+}
+
+/// [`request_approval`] with the given seams.
+pub fn request_approval_with(
+    ctx: &mut Ctx<'_>,
+    run: &Run,
+    name: &str,
+    actor: &str,
+    seams: &Seams,
+) -> Result<(Vec<NewEvent>, Value), Rejection> {
+    let mut work = Work::new(ctx);
+    let answer = request_in(&mut work, seams, run.id(), name, actor, false, true)?;
     Ok((work.events, answer))
 }
 
@@ -777,7 +815,7 @@ fn finished_in(work: &mut Work<'_, '_>, seams: &Seams, run: &Run, step: &Step) -
         && block_reason_in(work, &current, "production")?.is_none()
     {
         let mark = work.events.len();
-        if let Err(error) = request_in(work, seams, &run_id, "production", "kordlet", false) {
+        if let Err(error) = request_in(work, seams, &run_id, "production", "kordlet", false, false) {
             // The healthy deploy stays recorded; only the production request is dropped, and the owner is told.
             work.events.truncate(mark);
             let text = format!("Production was not requested: {}", rejection_text(&error));
@@ -1091,6 +1129,68 @@ mod tests {
         // A brain asking for staging, which needs no approval, deploys at once.
         let answer = request_world(&mut world, "staging", false);
         assert!(answer.get("job").is_some());
+    }
+
+    #[test]
+    fn a_participants_deploy_always_waits_for_the_owner_and_is_asked_once() {
+        let mut world = done();
+        let ask = |world: &mut World| {
+            let run = world.typed_run("run-root");
+            let (events, answer) =
+                request_approval_with(&mut world.ctx(), &run, "staging", "participant:p1", &FAKE).expect("asked");
+            world.apply(&events);
+            (events, answer)
+        };
+        // Staging needs no approval for the owner or a brain, but a participant's request still waits.
+        let (events, answer) = ask(&mut world);
+        assert_eq!(deploy_step(&world), Value::Null);
+        assert_eq!(v1_kinds(&events), ["approval.requested"]);
+        let approval = answer["approval"].clone();
+        assert_eq!(
+            (
+                &approval["environment"],
+                &approval["status"],
+                &approval["head"],
+                &approval["requested_by"]
+            ),
+            (
+                &json!("staging"),
+                &json!("pending"),
+                &json!(D),
+                &json!("participant:p1")
+            )
+        );
+        // Asking again answers the same approval and records nothing.
+        let (again, answer) = ask(&mut world);
+        assert!(again.is_empty(), "{again:?}");
+        assert_eq!(answer["approval"]["id"], approval["id"]);
+        assert_eq!(world.run("run-root")["approvals"].as_array().map(Vec::len), Some(1));
+        // The owner's approval deploys exactly the head asked for.
+        let decided = decide_with(
+            &mut world.ctx(),
+            "run-root",
+            approval["id"].as_str().unwrap(),
+            &obj(json!({"decision": "approve"})),
+            "operator",
+            &FAKE,
+        )
+        .unwrap();
+        world.apply(&decided.events);
+        let job = deploy_step(&world);
+        assert_eq!(
+            (&job["environment"], &job["deploy_head"]),
+            (&json!("staging"), &json!(D))
+        );
+        // A run that cannot deploy says why and asks nothing.
+        let run = world.typed_run("run-root");
+        let (_, blocked) = request_approval_with(&mut world.ctx(), &run, "qa", "participant:p1", &FAKE).unwrap();
+        assert!(blocked.get("approval").is_none());
+        assert!(
+            blocked["message"]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Can't deploy to qa: No qa environment")
+        );
     }
 
     #[test]

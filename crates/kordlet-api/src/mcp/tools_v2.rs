@@ -5,8 +5,10 @@
 //! `card_get`, `card_create`, `card_steer`, `run_get`, `campaign_brief`, `approvals_request` and `approvals_wait`.
 //! `hub_view` reads what the agent-hub indexer sees (agents, tasks, locks, messages), as a non-owner reads it: no
 //! message bodies, no session threads, projects or accounts.
-//! Not yet: `effect_request` (nothing on the controller carries out an effect a participant asks for) and the
-//! writing hub verbs (they need hub authority, stage H4).
+//! `effect_request` asks for one of Kordlet's own effects: a deploy of a run's verified head to an enrolled
+//! environment. It is always a pending approval, whatever the environment's own setting, and only the owner's
+//! decision deploys, with the enrolled commands and exactly the head the approval was asked for.
+//! Not yet: the writing hub verbs (they need hub authority, stage H4).
 //!
 //! `approvals_request` asks the owner a typed, payload-bound question, at no tier below the effect's floor and never
 //! tier 4; `approvals_wait` answers its decision. Neither executes anything. The participant's identity is part of
@@ -135,6 +137,13 @@ pub fn tools() -> &'static Value {
                     "note": text_schema(0, 500, "Why, in your words; shown to the owner as yours"),
                     "ttl_s": {"type": "integer", "minimum": 600, "maximum": 86400}}),
                 &["effect_type", "targets", "subject"],
+            ),
+            tool(
+                "effect_request",
+                "Ask the owner to deploy a run's verified work to one of its project's enrolled environments. Nothing deploys until the owner approves; the approval deploys exactly the verified commit the run has now, with the project's enrolled commands. Follow it with run_get.",
+                json!({"run_id": id_schema("Run id"),
+                    "environment": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": ID, "description": "An enrolled environment, such as staging or production"}}),
+                &["run_id", "environment"],
             ),
             tool(
                 "approvals_wait",
@@ -465,6 +474,7 @@ async fn run(state: &AppState, p: &Participant, name: &str, args: &Map<String, V
             };
             return Ok(request_approval(state, p, &project, args).await);
         }
+        "effect_request" => return Ok(request_deploy(state, p, args).await),
         "approvals_wait" => {
             let id = s(args, "approval_id").unwrap_or_default().to_string();
             let timeout = args.get("timeout_s").and_then(Value::as_u64).unwrap_or(30);
@@ -596,6 +606,67 @@ async fn request_approval(
             Ok(json!({"approval_id": id, "tier": tier.as_str(), "status": "pending"}))
         }
         _ => Err(ApiError::Internal.message()),
+    }
+}
+
+/// `effect_request`: a deploy of a run's verified head, as a pending approval only the owner decides.
+async fn request_deploy(state: &AppState, p: &Participant, args: &Map<String, Value>) -> Result<Value, String> {
+    let run_id = s(args, "run_id").unwrap_or_default().to_string();
+    let project = state
+        .controller
+        .live()
+        .run(&run_id)
+        .map(|run| run.project().to_string());
+    if !project.as_deref().is_some_and(|project| p.may(project)) {
+        return Err("No such run within this participant's projects".into());
+    }
+    let asked = s(args, "environment").unwrap_or_default().to_ascii_lowercase();
+    let environment = kordlet_domain::environments::ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == asked)
+        .map_or(asked.clone(), |(_, name)| (*name).to_string());
+    let mut log = request_log().lock().await;
+    let now = state.auth.now().0;
+    let recent = log.entry(p.id.clone()).or_default();
+    while recent.front().is_some_and(|t| now - *t > 3600 * 1_000_000) {
+        recent.pop_front();
+    }
+    if recent.len() >= MAX_REQUESTS_PER_HOUR {
+        return Err(format!(
+            "This session asked {MAX_REQUESTS_PER_HOUR} times in the last hour; wait before asking again"
+        ));
+    }
+    let reply = state
+        .controller
+        .submit(kordlet_domain::Submission::new(
+            kordlet_domain::Command::Run(kordlet_domain::command::run::Cmd::RequestDeploy {
+                run_id: run_id.clone(),
+                environment: environment.clone(),
+                actor: requested_by(p),
+            }),
+            kordlet_domain::Actor::new(&requested_by(p)),
+        ))
+        .await
+        .map_err(|e| refusal(V2Error::from(ApiError::from(e))))?;
+    recent.push_back(now);
+    let kordlet_domain::Reply::V1(answer) = reply else {
+        return Err(ApiError::Internal.message());
+    };
+    match answer.get("approval") {
+        Some(approval) => Ok(json!({
+            "run_id": run_id,
+            "approval_id": approval.get("id"),
+            "environment": environment,
+            "head": approval.get("head"),
+            "status": approval.get("status"),
+            "note": "The owner decides; nothing deploys until then. Follow the run with run_get.",
+        })),
+        // The run cannot deploy there now; the reason is the run's own message.
+        None => Err(answer
+            .pointer("/message/text")
+            .and_then(Value::as_str)
+            .unwrap_or("This run cannot deploy there now")
+            .to_string()),
     }
 }
 

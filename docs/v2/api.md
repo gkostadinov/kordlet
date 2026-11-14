@@ -95,8 +95,9 @@ tool call, and the model never sees a token.
 | `card_steer` | Guide a running card. |
 | `approvals_request` | Ask the owner to decide on an action the session wants to take itself, at no tier below the action's floor. Kordlet executes nothing; at most five wait per session. |
 | `approvals_wait` | Wait up to a minute for the decision on one of the session's own requests. |
+| `effect_request` | Ask for a deploy of a run's verified work to an enrolled environment. It always waits for the owner, even where the environment deploys on its own; the owner's approval deploys exactly that commit with the project's enrolled commands. The same request twice is one approval. |
 | `hub_view` | What the agent hub shows (agents, tasks, locks, messages), as a non-owner reads it: no message text, no session threads, projects or accounts. |
 | `campaign_brief` | For a participant the owner registered with every project. |
 
-No tool approves, publishes, merges, deletes or changes a machine. An answer to a session's request carries the
+No tool approves, publishes, merges, deploys, deletes or changes a machine. An answer to a session's request carries the
 session in its payload, so it can never authorize one of Kordlet's own effects.

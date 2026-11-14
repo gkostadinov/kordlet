@@ -58,6 +58,14 @@ pub enum Cmd {
     /// (`followups.refresh_actions`, `swarmhub/controller.py:349-352`): each action follows its child run, and a
     /// child that published the source records the publication on the parent.
     Refresh { run_id: String },
+    /// A deploy asked for by someone other than the owner (an MCP participant's `effect_request`): always a pending
+    /// approval bound to the run's verified head, never a deploy until the owner decides
+    /// (`environments::request_approval`). `actor` is the requester, as the approval records it.
+    RequestDeploy {
+        run_id: String,
+        environment: String,
+        actor: String,
+    },
 }
 
 /// Replies of the `run` family.
@@ -74,6 +82,17 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         } => crate::pipeline::submit(ctx, &body, terminal_permissions.as_ref(), lane_context.as_ref()),
         Cmd::Message { run_id, body, context } => crate::answers::message(ctx, &run_id, &body, &context),
         Cmd::Refresh { run_id } => Ok(Decision::events(crate::answers::refresh_actions(ctx.view, &run_id))),
+        Cmd::RequestDeploy {
+            run_id,
+            environment,
+            actor,
+        } => {
+            let run = ctx.view.run(&run_id).ok_or(Rejection::NotFound)?;
+            let (events, answer) = crate::environments::request_approval(ctx, &run, &environment, &actor)?;
+            let mut decision = Decision::events(events);
+            decision.reply = crate::reply::Reply::V1(answer);
+            Ok(decision)
+        }
     }
 }
 

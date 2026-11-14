@@ -43,6 +43,18 @@ fn put_card(journal: &Journal, id: &str, project: &str) {
     journal.writer().submit(move |tx| tx.put_entity(&doc)).wait().unwrap();
 }
 
+const VERIFIED: &str = "dddddddddddddddddddddddddddddddddddddddd";
+
+/// A Done run whose work passed tests and review at `VERIFIED`.
+fn put_run(journal: &Journal, id: &str, project: &str) {
+    let run = kordlet_domain::entities::run::Run::from_v1(&json!({"id": id, "project": project, "idea": "Ship it",
+        "status": "completed", "summary": "", "cycle": 1, "verified_commit": VERIFIED,
+        "completion": {"action": "merge", "head": VERIFIED}, "created_at": iso(0), "updated_at": iso(10)}))
+    .unwrap();
+    let doc = run.to_doc(id, 1);
+    journal.writer().submit(move |tx| tx.put_entity(&doc)).wait().unwrap();
+}
+
 /// A fact per project, with real evidence.
 fn seeded_memory(dir: &std::path::Path) -> MemoryStore {
     let memory = Memory::new(kordlet_memory::schema::open(&dir.join("memory.db")).unwrap());
@@ -89,11 +101,16 @@ fn rig(with_memory: bool) -> Rig {
     let journal = open_journal(dir.path(), clock.clone());
     put_card(&journal, "card-demo", "demo");
     put_card(&journal, "card-other", "other");
+    put_run(&journal, "run-demo", "demo");
+    put_run(&journal, "run-other", "other");
     let mut config = kordlet_controller::Config::default();
     for project in ["demo", "other"] {
+        // Staging deploys on its own for the owner (no approval), which a participant's request must not.
         config.domain.projects.insert(
             project.into(),
-            json!({"authorization": "Test project", "allowed_harnesses": ["claude", "codex"]}),
+            json!({"authorization": "Test project", "allowed_harnesses": ["claude", "codex"],
+                "environments": {"staging": {"auto": true, "deploy_commands": [["@python", "deploy.py"]],
+                    "health_url": "https://staging.example.com/health", "health_commit_field": "revision"}}}),
         );
     }
     let handle = kordlet_testkit::sut::start_controller_with(config, journal.clone(), clock.clone());
@@ -386,7 +403,8 @@ async fn a_participant_works_only_within_its_projects_and_cannot_publish_or_make
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 14);
+    // `effect_request` asks for a deploy; it never performs one (see the deploy test below).
+    assert_eq!(names.len(), 15);
     for forbidden in ["approve", "publish", "merge", "deploy", "delete", "node"] {
         assert!(
             !names.iter().any(|n| n.contains(forbidden)),
@@ -762,4 +780,61 @@ async fn a_participant_asks_the_owner_and_waits_for_the_decision_without_gaining
             .unwrap_err()
             .contains("already has")
     );
+}
+
+#[tokio::test]
+async fn a_participant_asks_for_a_deploy_and_only_the_owner_can_start_it() {
+    let r = rig(false);
+    let (_, made) = register(&r.router, REGISTRAR, json!({"label": "shipper", "machine": "mac"})).await;
+    let mut mcp = Mcp::open(&r.router, made["token"].as_str().unwrap()).await;
+    let me = format!("participant:{}", made["participant"]["id"].as_str().unwrap());
+    let asked = mcp
+        .tool("effect_request", json!({"run_id": "run-demo", "environment": "stg"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            asked["environment"].as_str(),
+            asked["status"].as_str(),
+            asked["head"].as_str()
+        ),
+        (Some("staging"), Some("pending"), Some(VERIFIED))
+    );
+    // Nothing deploys: the run holds a pending approval in the participant's name and no deploy step.
+    let live = r.state.controller.live();
+    let run = live.run("run-demo").unwrap().to_v1();
+    assert_eq!(run["approvals"].as_array().map(Vec::len), Some(1));
+    assert_eq!(run["approvals"][0]["requested_by"], json!(me));
+    assert!(
+        live.steps_of_run("run-demo")
+            .iter()
+            .all(|s| s.to_v1()["stage"] != json!("deploy"))
+    );
+    drop(live);
+    // Asking again answers the same approval.
+    let again = mcp
+        .tool(
+            "effect_request",
+            json!({"run_id": "run-demo", "environment": "staging"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again["approval_id"], asked["approval_id"]);
+    // Outside its projects there is no such run, and an environment the project does not enroll says so.
+    let outside = mcp
+        .tool(
+            "effect_request",
+            json!({"run_id": "run-other", "environment": "staging"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(outside.contains("within this participant's projects"), "{outside}");
+    let missing = mcp
+        .tool(
+            "effect_request",
+            json!({"run_id": "run-demo", "environment": "production"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(missing.contains("No production environment is enrolled"), "{missing}");
 }
