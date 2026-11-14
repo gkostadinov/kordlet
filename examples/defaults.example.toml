@@ -1,0 +1,30 @@
+# Example: the smallest controller configuration, and what a fresh install does with it (P11-04).
+#
+# Nothing below turns on an optional behaviour. With this file:
+# - every flag is off: no account rotation or pooling, no external routing, routed permission prompts off (the CLIs'
+#   prompts are declined, as in v1), learning stays in `observe` (it records, never changes a prompt or a policy);
+# - agents run sandboxed: a worker enrollment in bypass mode is refused unless the owner enables it per machine, and
+#   never under the controller's own user;
+# - one account per provider, the one each CLI is signed in with;
+# - push notifications carry no content (a title that names the card, nothing it said);
+# - no telemetry leaves the machine;
+# - fleet releases need the owner's signature (a tap per release; build mode is off);
+# - transcripts are kept in full, and nothing is pruned while the compatibility window is open.
+schema = 1
+
+[server]
+host = "127.0.0.1"
+port = 8787
+data_dir = "data"
+listen_beyond_loopback = false
+trusted_proxies = []
+
+[secrets]
+admin_token_file = "keys/controller.key"
+
+[auth]
+enabled = true
+rp_id = "localhost"
+origin = "http://localhost:8787"
+rp_name = "Kordlet"
+session_days = 30

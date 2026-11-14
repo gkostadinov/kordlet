@@ -1875,4 +1875,27 @@ r#"{
             assert!(table.contains_key(key), "{key}");
         }
     }
+
+    #[test]
+    fn a_fresh_install_turns_on_nothing_optional() {
+        let text = include_str!("../../../examples/defaults.example.toml");
+        assert!(
+            text.lines()
+                .next()
+                .is_some_and(|l| l.to_lowercase().contains("example"))
+        );
+        let c = Kordlet::parse(text, &base(), "defaults.example.toml").expect("the defaults example parses");
+        assert_eq!(c.flags, kordlet_types::Flags::none(), "every optional behaviour is off");
+        assert!(!c.server.listen_beyond_loopback, "loopback only");
+        assert!(c.auth_settings().is_ok(), "sign-in is on");
+        assert!(
+            c.workers.is_empty() && c.brains.is_empty(),
+            "no enrollment exists before the owner makes one"
+        );
+        assert_eq!(
+            kordlet_journal::retention::RetentionPolicy::default().transcripts,
+            kordlet_journal::retention::TranscriptRetention::Keep,
+            "transcripts are kept in full"
+        );
+    }
 }
