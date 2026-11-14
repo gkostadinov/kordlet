@@ -357,3 +357,131 @@ fn a_run_that_died_after_taking_authority_finds_its_epoch_instead_of_taking_anot
     assert_eq!(report.state.epoch, Some(1));
     assert_eq!(j.readers().epoch().unwrap(), 1, "no second epoch");
 }
+
+/// Writes one artifact the way v1's `upload_artifact` does: the payload, then its metadata JSON. Returns the
+/// metadata.
+fn v1_artifact(v1: &V1Data, id: &str, suffix: &str, raw: &[u8]) -> serde_json::Value {
+    let dir = v1.data().join("artifacts");
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage_suffix = if suffix == ".json" { ".payload" } else { suffix };
+    let meta = serde_json::json!({
+        "id": id, "name": format!("out{suffix}"),
+        "sha256": kordlet_journal::cas::Sha256::of(raw).hex(), "size": raw.len(),
+        "run_id": "run-1", "project": "demo", "job_id": "job-test", "worker_id": "worker-1",
+        "created_at": 1_800_000_000.25, "kind": if suffix == ".bundle" { "git_bundle" } else { "text" },
+        "mime": "application/octet-stream", "suffix": suffix, "machine": "mac-1", "storage_suffix": storage_suffix,
+    });
+    std::fs::write(dir.join(format!("{id}{storage_suffix}")), raw).unwrap();
+    std::fs::write(dir.join(format!("{id}.json")), serde_json::to_vec(&meta).unwrap()).unwrap();
+    meta
+}
+
+#[test]
+fn a_flip_brings_every_v1_artifact_into_the_store_with_its_record() {
+    use kordlet_domain::complete::ARTIFACT_KIND;
+    let (v1, _dir, j) = setup();
+    let bundle = b"PACK bundle bytes\n".repeat(40);
+    let text = br#"{"report": "ok"}"#.to_vec();
+    let bundle_meta = v1_artifact(&v1, "artifact-b", ".bundle", &bundle);
+    let text_meta = v1_artifact(&v1, "artifact-t", ".json", &text);
+    let report = flip::run(j.clone(), &opts(&v1), &mut Script::default()).unwrap();
+    assert_eq!(report.state.done, Step::ALL.to_vec());
+    assert!(
+        report.state.log.iter().any(|l| l.contains("3 artifacts verified")),
+        "{:?}",
+        report.state.log
+    );
+    let cas = j.cas();
+    for (id, meta, raw) in [("artifact-b", &bundle_meta, &bundle), ("artifact-t", &text_meta, &text)] {
+        let record = j
+            .readers()
+            .entity(ARTIFACT_KIND, id)
+            .unwrap()
+            .expect("the artifact's record");
+        assert_eq!(&record.doc, meta, "v1's metadata, verbatim");
+        let digest = kordlet_journal::cas::Sha256::from_hex(meta["sha256"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            cas.get(&digest).unwrap().as_deref(),
+            Some(raw.as_slice()),
+            "the bytes, under their hash"
+        );
+    }
+    // The fixture's own artifact (metadata without a checksum) is recorded too, as v1 reads it.
+    assert!(j.readers().entity(ARTIFACT_KIND, "artifact-1").unwrap().is_some());
+}
+
+#[test]
+fn a_repeated_artifact_import_journals_nothing_and_skips_metadata_that_does_not_match() {
+    use kordlet_domain::complete::ARTIFACT_KIND;
+    let (v1, _dir, j) = setup();
+    v1_artifact(&v1, "artifact-b", ".bundle", b"bundle bytes");
+    let dir = v1.data().join("artifacts");
+    kordlet_compat_v1::import::artifacts::import_dir(&dir, &j).unwrap();
+    let head = j.readers().head().unwrap().unwrap().seq;
+    kordlet_compat_v1::import::artifacts::import_dir(&dir, &j).unwrap();
+    assert_eq!(j.readers().head().unwrap().unwrap().seq, head, "nothing new to journal");
+    // Metadata whose payload differs from its checksum is not recorded (the flip's check reports it).
+    v1_artifact(&v1, "artifact-c", ".bundle", b"what v1 hashed");
+    std::fs::write(dir.join("artifact-c.bundle"), b"what is on disk").unwrap();
+    kordlet_compat_v1::import::artifacts::import_dir(&dir, &j).unwrap();
+    assert!(j.readers().entity(ARTIFACT_KIND, "artifact-c").unwrap().is_none());
+    let err = kordlet_compat_v1::import::artifacts::verify_dir(&dir, &j).unwrap_err();
+    assert!(err.contains("artifact-c.bundle does not match its checksum"), "{err}");
+}
+
+#[test]
+fn a_corrupt_v1_artifact_aborts_the_flip_before_authority() {
+    use kordlet_domain::complete::ARTIFACT_KIND;
+    let (v1, _dir, j) = setup();
+    v1_artifact(&v1, "artifact-b", ".bundle", b"the bundle v1 hashed");
+    // A changed byte after v1 recorded the checksum.
+    std::fs::write(v1.data().join("artifacts/artifact-b.bundle"), b"the bundle v1 hashes").unwrap();
+    let mut hooks = Script::default();
+    let result = flip::run(j.clone(), &opts(&v1), &mut hooks);
+    match &result {
+        Err(FlipError::Aborted {
+            step: Step::Import,
+            reason,
+        }) => {
+            assert!(
+                reason.contains("artifact-b.bundle does not match its checksum"),
+                "{reason}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let tail: Vec<&str> = hooks.calls.iter().rev().take(2).rev().map(String::as_str).collect();
+    assert_eq!(tail, ["start_v1", "resume"], "v1 starts again and is no longer paused");
+    assert_eq!(j.readers().epoch().unwrap(), 0, "no authority was taken");
+    assert!(
+        j.readers().entity(ARTIFACT_KIND, "artifact-b").unwrap().is_none(),
+        "no record of corrupt bytes"
+    );
+}
+
+#[test]
+fn a_missing_payload_or_unreadable_metadata_aborts_the_flip() {
+    let (v1, _dir, j) = setup();
+    v1_artifact(&v1, "artifact-b", ".bundle", b"bundle");
+    std::fs::remove_file(v1.data().join("artifacts/artifact-b.bundle")).unwrap();
+    let result = flip::run(j.clone(), &opts(&v1), &mut Script::default());
+    match &result {
+        Err(FlipError::Aborted {
+            step: Step::Import,
+            reason,
+        }) => assert!(reason.contains("artifact-b.bundle is missing"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(j.readers().epoch().unwrap(), 0);
+    let (v1, _dir, j) = setup();
+    std::fs::write(v1.data().join("artifacts/artifact-x.json"), b"{\"id\": \"artifact-x\"").unwrap();
+    let result = flip::run(j.clone(), &opts(&v1), &mut Script::default());
+    match &result {
+        Err(FlipError::Aborted {
+            step: Step::Import,
+            reason,
+        }) => assert!(reason.contains("artifact-x.json is not a JSON object"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(j.readers().epoch().unwrap(), 0);
+}

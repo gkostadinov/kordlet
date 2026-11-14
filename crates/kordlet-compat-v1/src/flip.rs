@@ -9,7 +9,9 @@
 //!    section are always waited for; any other job still running at the bound is carried across with its lease.
 //! 3. **Stop** the Python controller and confirm it exited. The swap budget starts.
 //! 4. **Import** to the end, `PRAGMA integrity_check` on the stopped database, and the manifest recomputed from a fresh
-//!    snapshot and compared with the journal's rows. Lease tokens and deadlines come across with the import.
+//!    snapshot and compared with the journal's rows. Lease tokens and deadlines come across with the import, and so
+//!    does every v1 artifact: each file in the store under its own hash, each metadata file as the journal's artifact
+//!    record. A missing or corrupt artifact aborts like a manifest difference ([`artifacts::verify_dir`]).
 //! 5. **Mirror**: `v1-mirror/controller.sqlite3` is made from the stopped database with SQLite's backup API (a file
 //!    copy would drop commits that live only in the WAL), and its manifest is compared with the journal's again. The
 //!    original is opened read-only and never written.
@@ -34,6 +36,7 @@ use kordlet_types::events::system::{AuthorityAcquired, SystemEvent};
 use kordlet_types::{Event, NewEvent, TsUs};
 use serde::{Deserialize, Serialize};
 
+use crate::import::artifacts;
 use crate::manifest::{self, ImportManifest, ImportOpts};
 use crate::mirror::{MIRROR_DB, mirror_dir, remove_db};
 
@@ -460,13 +463,15 @@ pub fn run(owned: Journal, opts: &FlipOpts, hooks: &mut dyn Hooks) -> Result<Fli
             .and_then(|()| snapshot_manifest(&opts.v1_db, &data_dir.join("flip").join("check.sqlite3"), opts))
             .and_then(|m| compare(journal, &m, opts));
         remove_db(&data_dir.join("flip").join("check.sqlite3"));
-        if let Err(reason) = check {
-            return Err(abort(&mut state, Step::Import, reason, hooks));
-        }
+        let check = check.and_then(|()| artifacts::verify_dir(&artifacts::dir_for(&opts.v1_db, &opts.import), journal));
+        let records = match check {
+            Ok(records) => records,
+            Err(reason) => return Err(abort(&mut state, Step::Import, reason, hooks)),
+        };
         state.done.push(Step::Import);
-        state
-            .log
-            .push("Import: imported to the end; integrity ok; manifest equal".into());
+        state.log.push(format!(
+            "Import: imported to the end; integrity ok; manifest equal; {records} artifacts verified"
+        ));
         save(&state)?;
     }
 

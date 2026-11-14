@@ -8,6 +8,15 @@
 //! maps each v1 file name present to its digest and size, which the mirror (P3-01) uses to link the files back
 //! under their v1 names; names no longer present are dropped from it.
 //!
+//! Each v1 metadata file `<id>.json` (`swarmhub/controller.py:2960-2968`, `swarmhub/followups.py:207-213`) also
+//! becomes the journal's artifact record: the entity [`ARTIFACT_KIND`] `<id>` with v1's metadata verbatim, which is
+//! what the Rust controller's repair, review, evidence and download paths read. A record is written only when its
+//! payload (`<id>` + `storage_suffix`, else `suffix`, else `.bundle`, as v1's `download_artifact` picks it) was
+//! stored under the metadata's `sha256` (and its `size`, when the metadata has one). [`verify_dir`] is the flip's
+//! check that every v1 artifact arrived: run on the stopped v1 directory, any file not stored under its own hash,
+//! metadata that does not parse, a payload that is missing or differs from its checksum, or a record that differs
+//! from the metadata is an error.
+//!
 //! An archive written by v1's `backup` is accepted directly: its members are checked the way v1's `restore` checks
 //! them (`swarmhub/portable.py:117-137`: the allowed names and prefixes, and the required members), and only `data/controller.sqlite3` and `data/artifacts/*` are extracted, into a private directory that is
 //! removed afterwards. Key files, node credentials, TLS files and `controller.json` are never extracted here; the
@@ -15,10 +24,13 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
+use kordlet_domain::complete::ARTIFACT_KIND;
 use kordlet_journal::Journal;
+use kordlet_journal::cas::Sha256;
 use kordlet_journal::db;
+use kordlet_types::TsUs;
 use serde_json::{Map, Value, json};
 
 use crate::import::events::{Op, apply_ops};
@@ -99,15 +111,185 @@ pub fn import_dir(dir: &Path, journal: &Journal) -> Result<usize, ImportError> {
         map.insert(name.clone(), json!({"sha256": digest.hex(), "size": meta.len()}));
     }
     let recorded = map.len();
-    apply_ops(
-        journal,
-        vec![Op::Setting {
-            key: ARTIFACTS_KEY.to_string(),
-            value: Value::Object(map),
-        }],
-        kordlet_types::TsUs(0),
-    )?;
+    let mut ops = Vec::new();
+    for name in map.keys() {
+        let Some(id) = metadata_id(name) else { continue };
+        let Some(bytes) = stored(&map, name, &cas)? else {
+            continue;
+        };
+        // Metadata that does not describe its stored payload is not recorded; the flip's check reports it.
+        if let Ok(doc) = record_of(id, &bytes, |payload| stored_facts(&map, payload)) {
+            ops.push(Op::Doc {
+                kind: ARTIFACT_KIND,
+                id: id.to_string(),
+                doc,
+            });
+        }
+    }
+    ops.push(Op::Setting {
+        key: ARTIFACTS_KEY.to_string(),
+        value: Value::Object(map),
+    });
+    let now = newest_time(journal)?;
+    let applied = apply_ops(journal, ops, now)?;
+    crate::import::events::record_doc_hits(journal, &applied, now)?;
     Ok(recorded)
+}
+
+/// v1's artifact directory for a database: `opts.artifacts_dir`, else `artifacts/` next to it.
+pub fn dir_for(v1_db: &Path, opts: &ImportOpts) -> PathBuf {
+    opts.artifacts_dir
+        .clone()
+        .unwrap_or_else(|| v1_db.parent().unwrap_or(Path::new(".")).join("artifacts"))
+}
+
+/// The time of the record events: the newest journal event's, so a repeated import stays deterministic.
+fn newest_time(journal: &Journal) -> Result<TsUs, ImportError> {
+    let read = journal.readers();
+    let Some(head) = read.head()? else {
+        return Ok(TsUs(0));
+    };
+    Ok(read.event(head.seq)?.map_or(TsUs(0), |e| e.ts))
+}
+
+/// The artifact id of a v1 metadata file name (`<id>.json`, the id a v1 identifier).
+fn metadata_id(name: &str) -> Option<&str> {
+    let id = name.strip_suffix(".json")?;
+    let value = json!(id);
+    kordlet_domain::lease::identifier(Some(&value), "artifact id").ok()?;
+    Some(id)
+}
+
+/// The verified stored bytes of a recorded name.
+fn stored(map: &Map<String, Value>, name: &str, cas: &kordlet_journal::Cas) -> Result<Option<Vec<u8>>, ImportError> {
+    let Some(digest) = map
+        .get(name)
+        .and_then(|e| e.get("sha256"))
+        .and_then(Value::as_str)
+        .and_then(Sha256::from_hex)
+    else {
+        return Ok(None);
+    };
+    Ok(cas.get(&digest)?)
+}
+
+/// The `(sha256, size)` a recorded name was stored under.
+fn stored_facts(map: &Map<String, Value>, name: &str) -> Option<(String, u64)> {
+    let entry = map.get(name)?;
+    Some((entry.get("sha256")?.as_str()?.to_string(), entry.get("size")?.as_u64()?))
+}
+
+/// The payload file name of an artifact, as v1's `download_artifact` picks it.
+fn payload_name(id: &str, meta: &Map<String, Value>) -> String {
+    let suffix = meta
+        .get("storage_suffix")
+        .or_else(|| meta.get("suffix"))
+        .and_then(Value::as_str)
+        .unwrap_or(".bundle");
+    format!("{id}{suffix}")
+}
+
+/// The artifact record of metadata `bytes` for `id`, if the metadata is v1's and describes its payload: `payload`
+/// answers the payload's `(sha256, size)` by file name, `None` when it is missing.
+fn record_of(
+    id: &str,
+    bytes: &[u8],
+    payload: impl Fn(&str) -> Option<(String, u64)>,
+) -> Result<Map<String, Value>, String> {
+    let meta = match serde_json::from_slice::<Value>(bytes) {
+        Ok(Value::Object(meta)) => meta,
+        _ => return Err(format!("{id}.json is not a JSON object")),
+    };
+    if meta.get("id").and_then(Value::as_str) != Some(id) {
+        return Err(format!("{id}.json names another artifact"));
+    }
+    let name = payload_name(id, &meta);
+    if !artifact_name_ok(&name) || name.contains('/') || name.contains('\\') {
+        return Err(format!("{id}.json names an unusable payload"));
+    }
+    let Some((sha256, size)) = payload(&name) else {
+        return Err(format!("{name} is missing"));
+    };
+    if let Some(want) = meta.get("sha256")
+        && want.as_str() != Some(sha256.as_str())
+    {
+        return Err(format!("{name} does not match its checksum"));
+    }
+    if let Some(want) = meta.get("size").filter(|v| v.is_i64() || v.is_u64())
+        && want.as_u64() != Some(size)
+    {
+        return Err(format!("{name} does not match its recorded size"));
+    }
+    Ok(meta)
+}
+
+/// Checks that every artifact of v1's stopped directory `dir` is in the journal: each file stored under its own
+/// hash in the content-addressed store and named in [`ARTIFACTS_KEY`], and each metadata file describing its payload
+/// and equal to its artifact record. Returns how many records were checked; an error names what does not match.
+pub fn verify_dir(dir: &Path, journal: &Journal) -> Result<usize, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("cannot list {}: {e}", dir.display())),
+    };
+    let read = journal.readers();
+    let cas = journal.cas();
+    let map: Map<String, Value> = read
+        .setting(ARTIFACTS_KEY)
+        .map_err(|e| e.to_string())?
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let mut files: std::collections::BTreeMap<String, (String, u64)> = std::collections::BTreeMap::new();
+    let mut problems = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let is_file = std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_file());
+        if !is_file || !artifact_name_ok(&name) {
+            continue;
+        }
+        let bytes = std::fs::read(entry.path()).map_err(|e| format!("cannot read {name}: {e}"))?;
+        let digest = Sha256::of(&bytes);
+        let hex = digest.hex();
+        if stored_facts(&map, &name).map(|(sha, _)| sha) != Some(hex.clone()) {
+            problems.push(format!("{name} was not imported as it is"));
+        } else if !cas.contains(&digest).map_err(|e| e.to_string())? {
+            problems.push(format!("{name} is missing from the store"));
+        }
+        files.insert(name, (hex, bytes.len() as u64));
+    }
+    let mut checked = 0;
+    for name in files.keys() {
+        let Some(id) = metadata_id(name) else { continue };
+        let bytes = std::fs::read(dir.join(name)).map_err(|e| format!("cannot read {name}: {e}"))?;
+        match record_of(id, &bytes, |payload| files.get(payload).cloned()) {
+            Ok(meta) => {
+                let record = read.entity(ARTIFACT_KIND, id).map_err(|e| e.to_string())?;
+                if record.map(|r| r.doc) != Some(Value::Object(meta)) {
+                    problems.push(format!("the journal's record of {id} differs from {name}"));
+                }
+                checked += 1;
+            }
+            Err(e) => problems.push(e),
+        }
+    }
+    if problems.is_empty() {
+        Ok(checked)
+    } else {
+        let shown: Vec<&str> = problems.iter().take(5).map(String::as_str).collect();
+        let more = problems.len().saturating_sub(shown.len());
+        Err(format!(
+            "v1's artifacts do not match the journal: {}{}",
+            shown.join("; "),
+            if more > 0 {
+                format!(" (and {more} more)")
+            } else {
+                String::new()
+            }
+        ))
+    }
 }
 
 /// Checks one archive member name as v1's `restore` does: relative, no `..`, no backslash, an allowed prefix.
