@@ -51,8 +51,9 @@ export function usableBase(url: string): string | null {
  * touches the store again.
  */
 export function createLive(connection: StreamConnection, fetchImpl: typeof fetch = fetch, retryMs = 3000) {
-  const base = usableBase(connection.url);
-  if (!base) throw new Error("The controller address must be HTTPS (or HTTP on this device's loopback).");
+  const usable = usableBase(connection.url);
+  if (!usable) throw new Error("The controller address must be HTTPS (or HTTP on this device's loopback).");
+  const base: string = usable;
   const headers = authHeaders(connection);
   const api = createClient({ base, fetch: fetchImpl, headers });
   const store = new Store();

@@ -49,7 +49,8 @@ export default function Inbox() {
 
   // The stream says when something changed; the inbox is read again then, never polled.
   useEffect(() => {
-    void load();
+    const t = setTimeout(() => void load(), 0);
+    return () => clearTimeout(t);
   }, [load, changes]);
 
   const act = useCallback(

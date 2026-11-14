@@ -12,10 +12,10 @@ import { draftKey, loadDraft, saveDraft } from "../../lib/drafts";
 export default function Ask() {
   const { live, error: liveError } = useLive();
   const [question, setQuestion] = useState("");
-  const [answers, setAnswers] = useState<{ id: number; q: string; a: Answer }[]>([]);
+  // Answers are kept with the controller they came from: another controller shows none of them.
+  const [kept, setKept] = useState<{ from: unknown; items: { id: number; q: string; a: Answer }[] }>({ from: null, items: [] });
+  const answers = kept.from === live ? kept.items : [];
   const nextId = useRef(0);
-  // Another controller: its answers are not this one's.
-  useEffect(() => setAnswers([]), [live]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const asking = useRef(false);
@@ -36,7 +36,9 @@ export default function Ask() {
     if (key) void saveDraft(deviceDrafts, key, question);
   }, [key, question]);
   const liveRef = useRef(live);
-  liveRef.current = live;
+  useEffect(() => {
+    liveRef.current = live;
+  }, [live]);
 
   const ask = useCallback(async () => {
     const asked = question;
@@ -50,7 +52,10 @@ export default function Ask() {
       // An answer from a controller the screen has left is dropped.
       if (from !== liveRef.current) return;
       const id = nextId.current++;
-      setAnswers((prior) => [{ id, q: asked.trim(), a: answerOf(card) }, ...prior].slice(0, 20));
+      setKept((prior) => ({
+        from: from,
+        items: [{ id, q: asked.trim(), a: answerOf(card) }, ...(prior.from === from ? prior.items : [])].slice(0, 20),
+      }));
       // A follow-up typed while this one was answered stays.
       setQuestion((now) => (now === asked ? "" : now));
       setError(null);

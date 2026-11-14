@@ -3,14 +3,14 @@
 // in-app browser sheet, where the passkey assertion runs over the payload hash shown there; tier 4 is a human
 // action the app never performs. A decline never needs more than an unlocked device.
 
+import { usableBase } from "../../stream/client.ts";
+
 /** What the app does when the owner chooses Approve. */
 export type ApproveAction =
   | { kind: "tap" }
   | { kind: "unlock"; reason: string }
   | { kind: "sheet"; url: string }
   | { kind: "human"; reason: string };
-
-import { usableBase } from "../../stream/client.ts";
 
 /** The page of approval `id` on the controller at `base`, opened in a browser sheet; `null` for an unusable base. */
 export function approvalPageUrl(base: string, id: string): string | null {

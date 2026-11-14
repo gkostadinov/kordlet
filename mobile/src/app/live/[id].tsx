@@ -25,7 +25,8 @@ export default function LiveCard() {
   const { live, error: liveError, changes } = useLive();
   const [stepId, setStepId] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
-  const [lines, setLines] = useState<Line[]>([]);
+  // The lines shown, with the step they belong to: another step shows none of them.
+  const [shown, setShown] = useState<{ step: string | null; lines: Line[] }>({ step: null, lines: [] });
   const [error, setError] = useState<string | null>(null);
   const [text, setText] = useState("");
   const [sent, setSent] = useState<Sent[]>([]);
@@ -64,7 +65,7 @@ export default function LiveCard() {
     let gone = false;
     live.api
       .cardRuns(id)
-      .then((page: { items: { steps: { id: string; status: string }[] }[] }) => {
+      .then((page) => {
         if (gone || !mounted.current) return;
         const step = currentStep(page.items[0]?.steps ?? []);
         setStepId(step?.id ?? null);
@@ -79,8 +80,8 @@ export default function LiveCard() {
   // A new step starts a new transcript.
   useEffect(() => {
     view.current = { step: stepId, model: new TranscriptModel({ maxEntries: 400 }) };
-    setLines([]);
   }, [stepId]);
+  const lines = shown.step === stepId ? shown.lines : [];
 
   /** Reads the stored entries after the cursor; a read asked for while one runs runs right after it. */
   const read = useCallback(async () => {
@@ -101,7 +102,7 @@ export default function LiveCard() {
         );
         if (!mounted.current || view.current !== mine) break;
         mine.model.applyPage(Array.isArray(page?.entries) ? page.entries : []);
-        setLines(mine.model.ordered().map(lineOf));
+        setShown({ step: mine.step, lines: mine.model.ordered().map(lineOf) });
         setError(null);
       } while (again.current);
     } catch (e) {
@@ -137,7 +138,7 @@ export default function LiveCard() {
       for (const d of live.store.takeDeltas(stepId)) {
         if (mine.model.applyDelta(d.item_id, d.text) === "stored") stored = true;
       }
-      if (mounted.current) setLines(mine.model.ordered().map(lineOf));
+      if (mounted.current) setShown({ step: mine.step, lines: mine.model.ordered().map(lineOf) });
       if (stored) later();
     });
     return () => {
