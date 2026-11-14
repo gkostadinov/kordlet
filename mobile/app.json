@@ -38,7 +38,8 @@
           "configureAndroidBackup": true,
           "faceIDPermission": "Allow Kordlet to unlock your private workspace with Face ID."
         }
-      ]
+      ],
+      "expo-notifications"
     ]
   }
 }

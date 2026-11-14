@@ -5,6 +5,7 @@ import { useSession } from "../../lib/session";
 import { useLive } from "../../stream/useLive";
 import { buttonLabel, inboxItems, type InboxItem } from "../../screens/inbox/model";
 import { approveAction, declineAllowed } from "../../screens/approvals/policy";
+import { enablePush } from "../../push/notifications";
 
 /** Everything waiting for the owner, each with one action (BUILD_PLAN P10-05). */
 export default function Inbox() {
@@ -14,6 +15,7 @@ export default function Inbox() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [push, setPush] = useState<string | null>(null);
   /** The newest load: an older one that finishes later is dropped. */
   const generation = useRef(0);
   const mounted = useRef(true);
@@ -111,6 +113,21 @@ export default function Inbox() {
         <RefreshControl refreshing={loading && !!items} onRefresh={() => void load()} tintColor={colors.accent} />
       }
     >
+      <Button
+        title="Turn on notifications"
+        variant="secondary"
+        icon="shield"
+        onPress={() =>
+          void enablePush().then((r) =>
+            setPush(
+              r.ok
+                ? "Notifications are on for this phone. They say only that something needs you, never what."
+                : r.reason,
+            ),
+          )
+        }
+      />
+      {push && <Note>{push}</Note>}
       {liveError && <Note tone="error">{liveError}</Note>}
       {error && <Note tone="error">{error}</Note>}
       {!items ? (

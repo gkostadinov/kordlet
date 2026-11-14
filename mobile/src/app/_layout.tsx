@@ -5,6 +5,9 @@ import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { SessionProvider, useSession } from "../lib/session";
 import { colors, Mark } from "../components/ui";
+import { configureNotifications, onNotificationTap } from "../push/notifications";
+
+configureNotifications();
 
 function Navigation() {
   const { ready, connection, active } = useSession();
@@ -13,6 +16,14 @@ function Navigation() {
     if (ready && !connection && segments[0] !== "connect")
       router.replace("/connect");
   }, [ready, connection, segments]);
+  // A tapped notification opens what it names; the screen reads the rest from the controller.
+  useEffect(() => {
+    if (!ready || !connection) return undefined;
+    return onNotificationTap((target) => {
+      if (target.screen === "card") router.push({ pathname: "/live/[id]", params: { id: target.id } });
+      else router.push("/(tabs)/inbox");
+    });
+  }, [ready, connection]);
   if (!ready)
     return (
       <View style={styles.cover}>
@@ -23,7 +34,7 @@ function Navigation() {
     );
   return (
     <View style={{ flex: 1 }}>
-      <StatusBar style="dark" />
+      <StatusBar style="auto" />
       <Stack
         screenOptions={{
           headerShown: false,
