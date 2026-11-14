@@ -100,7 +100,7 @@ async fn the_card_page_runs_in_a_browser_against_a_rust_controller() {
     let mut config = kordlet_controller::Config::default();
     config.domain.projects.insert(
         "demo".into(),
-        json!({"authorization": "Browser test project", "allowed_harnesses": ["claude", "codex"]}),
+        json!({"authorization": "Browser test project", "allowed_harnesses": ["claude", "codex", "omp"]}),
     );
     let handle = kordlet_testkit::sut::start_controller_with(config, journal.clone(), clock.clone());
     let public =

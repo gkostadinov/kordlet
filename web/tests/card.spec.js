@@ -23,6 +23,15 @@ test("a card's transcript, changes, time and steering, the palette, landing and 
   await expect(page).toHaveURL(/#card\/card-live$/);
   await expect(card.locator(".steps")).toContainText("Implement: running");
 
+  // The owner pins a card to an agent from here; while the card has work running, the domain refuses the change
+  // and the choice goes back to what it was.
+  const agent = card.getByLabel("Agent", { exact: true });
+  await expect(agent).toBeEnabled();
+  const before = await agent.inputValue();
+  await agent.selectOption("omp");
+  await expect(card.locator(".agent-status")).toContainText("Wait for active card work");
+  await expect(agent).toHaveValue(before);
+
   // The transcript of the running step, in order, with a tool call that opens to show its output.
   const tx = card.locator(".tx-list");
   await expect(tx.locator(".tx-entry")).toHaveCount(4);

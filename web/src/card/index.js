@@ -13,6 +13,14 @@ import { createTranscript, deliveryText } from "../transcript/index.js";
 /** @typedef {import("../../core/types").CardView} CardView */
 /** @typedef {import("../../core/types").RunView} RunView */
 
+/** The agents a card can be pinned to, by harness id. `omp` is an oh-my-pi agent (such as Swifty), whose approvals
+ * happen in its own channel: Kordlet opens none for it and answers none on the owner's behalf. */
+export const AGENTS = /** @type {const} */ ([
+  ["claude", "Claude Code"],
+  ["codex", "Codex"],
+  ["omp", "oh-my-pi agent (approvals in its own channel)"],
+]);
+
 /** The card id in the address, if any. */
 export function cardInHash(hash = globalThis.location?.hash ?? "") {
   const m = /^#card\/([A-Za-z0-9][A-Za-z0-9_.-]{0,95})$/.exec(hash);
@@ -121,7 +129,8 @@ function show(app, page, id) {
     tabs.append(b);
   }
   const steer = steerForm(app, id);
-  page.replaceChildren(el("header", { class: "card-head" }, [el("div", {}, [title, meta]), close]), steps, tabs, panes, steer.el);
+  const agent = agentPicker(app, id);
+  page.replaceChildren(el("header", { class: "card-head" }, [el("div", {}, [title, meta]), close]), agent, steps, tabs, panes, steer.el);
   close.addEventListener("click", () => {
     history.pushState(null, "", globalThis.location.pathname + globalThis.location.search);
     globalThis.dispatchEvent(new HashChangeEvent("hashchange"));
@@ -246,6 +255,47 @@ function show(app, page, id) {
     unsubscribe();
     transcript?.destroy();
   };
+}
+
+/**
+ * The agent a card is pinned to: the owner chooses it; the project's allowed agents decide what is accepted.
+ * @param {import("../../app.js").App} app @param {string} cardId
+ */
+function agentPicker(app, cardId) {
+  const select = /** @type {HTMLSelectElement} */ (el("select", { name: "agent", "aria-label": "Agent" }));
+  for (const [harness, label] of AGENTS) select.append(el("option", { value: harness, text: label }));
+  const status = el("span", { class: "muted agent-status", role: "status" });
+  const box = el("label", { class: "agent" }, [el("span", { text: "Agent " }), select, status]);
+  let current = "";
+  select.setAttribute("disabled", "");
+  void (async () => {
+    try {
+      const answer = /** @type {any} */ (await app.api.call("GET", `/api/v1/cards/${encodeURIComponent(cardId)}`));
+      current = String(answer?.card?.assignee?.harness ?? answer?.assignee?.harness ?? "");
+      if (current && !AGENTS.some(([h]) => h === current)) select.append(el("option", { value: current, text: current }));
+      select.value = current;
+      select.removeAttribute("disabled");
+    } catch (e) {
+      status.textContent = e instanceof Error ? e.message : String(e);
+    }
+  })();
+  select.addEventListener("change", async () => {
+    const wanted = select.value;
+    select.setAttribute("disabled", "");
+    status.textContent = "Saving…";
+    try {
+      await app.api.call("POST", `/api/v1/cards/${encodeURIComponent(cardId)}`, { body: { assignee: { harness: wanted } } });
+      current = wanted;
+      status.textContent = "Saved; the next step runs on this agent.";
+    } catch (e) {
+      select.value = current;
+      status.textContent = e instanceof Error ? e.message : String(e);
+      toast(app, status.textContent, "error");
+    } finally {
+      select.removeAttribute("disabled");
+    }
+  });
+  return box;
 }
 
 /**
