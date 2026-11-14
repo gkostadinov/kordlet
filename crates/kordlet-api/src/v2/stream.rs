@@ -1,9 +1,19 @@
-//! `GET /api/v2/stream`: ephemeral frames, token deltas first (`ARCHITECTURE.md` 2.2, P5-06). Flag `TokenDeltas`.
+//! `GET /api/v2/stream`: one resumable SSE stream of typed patches and ephemeral frames (`ARCHITECTURE.md` 2.2, 9.1,
+//! BUILD_PLAN P10-01 and P5-06).
 //!
+//! **Patches.** Every committed event reaches the stream through the controller's bus, in sequence order, from the
+//! position the client names in `Last-Event-ID` (the journal `seq`; without it the stream starts at the head). Each
+//! event becomes the typed patches it implies ([`frames_for`]), read from live state when the frame is sent, so a
+//! client applies them without refetching the board: `card.patched` (a `CardView`), `run.patched` (a `RunView`),
+//! `step.progress` (`{run_id, step: StepView}`) and `approval.patched` (`{approval_id, kind}`; the approval itself is
+//! read through its own route). An event with no patch still sends its `id`, so the client's cursor moves. A client
+//! that falls too far behind gets `resync` with the last sequence it saw and the stream ends; it reconnects with that
+//! as `Last-Event-ID`. The owner only: the per-viewer check is that check, made when the stream opens.
+//!
+//! **Ephemeral frames.** Token deltas (`delta`) fan out from memory and carry no `id`: they are never replayed.
 //! Drivers emit deltas; the worker coalesces them every 30 to 50 ms and posts them to `/api/v2/workers/<id>/deltas`;
-//! the controller fans them out from memory ([`DeltaHub`]) to every stream subscriber as SSE. Nothing per delta is
-//! written to SQLite: the deltas route submits no command. A subscriber that falls behind does not slow anyone down:
-//! it loses the frames it missed and gets a `resync` event, after which it reloads the current item snapshot.
+//! nothing per delta is written to SQLite. A subscriber that falls behind on deltas loses them and gets `resync` for
+//! deltas only, after which it reloads the item's snapshot.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -13,6 +23,7 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::response::Response;
 use axum::routing::get;
+use futures_util::StreamExt as _;
 use http::StatusCode;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -107,12 +118,116 @@ pub async fn next_event(rx: &mut broadcast::Receiver<Delta>) -> Option<String> {
     }
 }
 
-async fn get_stream(State(_state): State<AppState>, caller: Identity) -> Result<Response, ApiError> {
+/// The typed patches one committed event implies, read from `view` now.
+pub fn frames_for(view: &dyn kordlet_domain::View, event: &kordlet_types::Envelope) -> Vec<(&'static str, Value)> {
+    let field = |k: &str| event.payload.get(k).and_then(Value::as_str).map(str::to_string);
+    let run_of_stream = event.stream.strip_prefix("run:").map(str::to_string);
+    let mut out: Vec<(&'static str, Value)> = Vec::new();
+    let card = |id: &str, out: &mut Vec<(&'static str, Value)>| {
+        if let Some(doc) = view.card(id).map(|c| c.to_v1()) {
+            let v = super::cards::card_view(view, &doc);
+            out.push(("card.patched", serde_json::to_value(v).unwrap_or(Value::Null)));
+        }
+    };
+    let family = event.kind.split('.').next().unwrap_or("");
+    match family {
+        "card" => {
+            if let Some(id) = field("card_id").or_else(|| field("id")) {
+                card(&id, &mut out);
+            }
+        }
+        "run" => {
+            let run_id = run_of_stream.or_else(|| field("run_id"));
+            if let Some(run) = run_id.as_deref().and_then(|id| super::cards::run_view(view, id)) {
+                let card_id = run.card_id.clone();
+                out.push(("run.patched", serde_json::to_value(run).unwrap_or(Value::Null)));
+                if let Some(id) = card_id {
+                    card(&id, &mut out);
+                }
+            }
+        }
+        "job" | "step" => {
+            let step_id = field("job_id").or_else(|| field("step_id")).or_else(|| field("id"));
+            if let Some(step) = step_id.as_deref().and_then(|id| view.step(id)).map(|s| s.to_v1()) {
+                let run_id = step.get("run_id").and_then(Value::as_str).unwrap_or("").to_string();
+                out.push((
+                    "step.progress",
+                    json!({"run_id": run_id, "step": super::cards::step_view(&step)}),
+                ));
+            }
+        }
+        "approval" => {
+            if let Some(id) = field("approval_id").or_else(|| field("id")) {
+                out.push(("approval.patched", json!({"approval_id": id, "kind": event.kind})));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The SSE text of one committed event: its patches, each with the event's `id`, or the `id` alone.
+pub fn sse_for(view: &dyn kordlet_domain::View, event: &kordlet_types::Envelope) -> String {
+    let frames = frames_for(view, event);
+    if frames.is_empty() {
+        return format!("id: {}\n\n", event.seq);
+    }
+    frames
+        .into_iter()
+        .map(|(name, data)| format!("id: {}\nevent: {name}\ndata: {data}\n\n", event.seq))
+        .collect()
+}
+
+/// Where the client resumes: `Last-Event-ID`, else the journal head (live from now).
+fn resume_after(state: &AppState, headers: &http::HeaderMap) -> Result<i64, ApiError> {
+    if let Some(v) = headers.get("last-event-id") {
+        return v
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .filter(|n| *n >= 0)
+            .ok_or_else(|| ApiError::BadRequest("Last-Event-ID must be a journal sequence".into()));
+    }
+    Ok(state.journal.readers().head().ok().flatten().map_or(0, |c| c.seq))
+}
+
+enum Source {
+    Patch(kordlet_controller::bus::StreamItem),
+    Delta(Option<String>),
+}
+
+async fn get_stream(
+    State(state): State<AppState>,
+    caller: Identity,
+    headers: http::HeaderMap,
+) -> Result<Response, ApiError> {
     require_owner(&caller)?;
-    let rx = hub().subscribe();
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        let text = next_event(&mut rx).await?;
-        Some((Ok::<_, std::io::Error>(text), rx))
+    let after = resume_after(&state, &headers)?;
+    let patches = state.controller.subscribe(after).map(Source::Patch);
+    let deltas = futures_util::stream::unfold(hub().subscribe(), |mut rx| async move {
+        let text = next_event(&mut rx).await;
+        let done = text.is_none();
+        (!done).then_some((Source::Delta(text), rx))
+    });
+    let merged = Box::pin(futures_util::stream::select(patches, deltas));
+    let live = state.controller.clone();
+    let stream = futures_util::stream::unfold((merged, live, false), |(mut merged, live, ended)| async move {
+        if ended {
+            return None;
+        }
+        let item = futures_util::StreamExt::next(&mut merged).await?;
+        let (text, end) = match item {
+            Source::Patch(kordlet_controller::bus::StreamItem::Event(e)) => {
+                let view = live.live();
+                (sse_for(&*view, &e), false)
+            }
+            Source::Patch(kordlet_controller::bus::StreamItem::Resync { last_seq }) => (
+                format!("event: resync\ndata: {}\n\n", json!({"last_seq": last_seq})),
+                true,
+            ),
+            Source::Delta(text) => (text.unwrap_or_default(), false),
+        };
+        Some((Ok::<_, std::io::Error>(text), (merged, live, end)))
     });
     Ok(Response::builder()
         .status(StatusCode::OK)

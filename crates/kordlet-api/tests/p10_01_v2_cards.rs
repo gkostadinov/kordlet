@@ -222,7 +222,10 @@ async fn a_card_is_created_once_per_key_and_a_reused_key_with_another_body_confl
         .send(&router)
         .await;
     assert_eq!(status, StatusCode::CREATED, "{card}");
-    assert_eq!(card["lane"], "plan", "a new card starts at once unless it names the backlog");
+    assert_eq!(
+        card["lane"], "plan",
+        "a new card starts at once unless it names the backlog"
+    );
     let (status, again) = Call::post("/api/v2/cards", "create-0001", body).send(&router).await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(again["id"], card["id"], "the same key answers the same card");
@@ -233,7 +236,11 @@ async fn a_card_is_created_once_per_key_and_a_reused_key_with_another_body_confl
     )
     .send(&router)
     .await;
-    assert_eq!((status, envelope(&clash).0), (StatusCode::CONFLICT, "conflict"), "{clash}");
+    assert_eq!(
+        (status, envelope(&clash).0),
+        (StatusCode::CONFLICT, "conflict"),
+        "{clash}"
+    );
     let (_, page) = Call::get("/api/v2/cards?project=demo").send(&router).await;
     assert_eq!(page["items"].as_array().unwrap().len(), 3);
 }
@@ -289,4 +296,141 @@ async fn a_steer_goes_to_the_cards_running_step_and_a_card_with_nothing_running_
         .send(&router)
         .await;
     assert_eq!((status, envelope(&e).0), (StatusCode::BAD_REQUEST, "bad_request"));
+}
+
+/// One parsed SSE frame.
+#[derive(Debug, Clone)]
+struct Frame {
+    id: Option<i64>,
+    event: Option<String>,
+    data: Value,
+}
+
+/// Opens the stream and reads frames until `done` says stop or the time is up.
+async fn read_stream(
+    router: &Router,
+    last_event_id: Option<i64>,
+    mut done: impl FnMut(&[Frame]) -> bool,
+) -> Vec<Frame> {
+    let mut builder = Request::builder()
+        .method("GET")
+        .uri("/api/v2/stream")
+        .header("host", "localhost:8788")
+        .header("authorization", format!("Bearer {ADMIN}"));
+    if let Some(id) = last_event_id {
+        builder = builder.header("last-event-id", id.to_string());
+    }
+    let mut request = builder.body(Body::empty()).unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40_000))));
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let mut text = String::new();
+    let mut frames = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done(&frames) {
+        let next = tokio::time::timeout_at(deadline, body.frame()).await;
+        let Ok(Some(Ok(chunk))) = next else { break };
+        if let Some(bytes) = chunk.data_ref() {
+            text.push_str(&String::from_utf8_lossy(bytes));
+        }
+        while let Some(at) = text.find("\n\n") {
+            let raw: String = text.drain(..at + 2).collect();
+            let mut f = Frame {
+                id: None,
+                event: None,
+                data: Value::Null,
+            };
+            for line in raw.lines() {
+                if let Some(v) = line.strip_prefix("id: ") {
+                    f.id = v.parse().ok();
+                } else if let Some(v) = line.strip_prefix("event: ") {
+                    f.event = Some(v.to_string());
+                } else if let Some(v) = line.strip_prefix("data: ") {
+                    f.data = serde_json::from_str(v).unwrap_or(Value::Null);
+                }
+            }
+            if f.id.is_some() || f.event.is_some() {
+                frames.push(f);
+            }
+        }
+    }
+    frames
+}
+
+fn head(state: &AppState) -> i64 {
+    state.journal.readers().head().unwrap().map_or(0, |c| c.seq)
+}
+
+async fn create(router: &Router, key: &str, title: &str) -> Value {
+    let (status, card) = Call::post(
+        "/api/v2/cards",
+        key,
+        json!({"project": "demo", "title": title, "description": "From the stream test", "lane": "backlog"}),
+    )
+    .send(router)
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{card}");
+    card
+}
+
+#[tokio::test]
+async fn a_card_change_arrives_as_a_typed_patch_with_its_journal_sequence() {
+    let (_dir, state, router) = seeded();
+    let start = head(&state);
+    let card = create(&router, "stream-0001", "Patched card").await;
+    let frames = read_stream(&router, Some(start), |fs| {
+        fs.iter()
+            .any(|f| f.event.as_deref() == Some("card.patched") && f.data["id"] == card["id"])
+    })
+    .await;
+    let patch = frames
+        .iter()
+        .find(|f| f.event.as_deref() == Some("card.patched") && f.data["id"] == card["id"])
+        .expect("the new card arrives as a patch");
+    assert_eq!(patch.data["title"], "Patched card");
+    assert!(patch.id.unwrap() > start);
+}
+
+#[tokio::test]
+async fn a_dropped_stream_resumes_with_nothing_lost_or_repeated() {
+    let (_dir, state, router) = seeded();
+    let start = head(&state);
+    create(&router, "stream-0002", "First").await;
+    let first = read_stream(&router, Some(start), |fs| fs.iter().any(|f| f.id == Some(head(&state)))).await;
+    let seen = first.iter().filter_map(|f| f.id).max().unwrap();
+    assert_eq!(seen, head(&state));
+    create(&router, "stream-0003", "Second").await;
+    create(&router, "stream-0004", "Third").await;
+    let target = head(&state);
+    let second = read_stream(&router, Some(seen), |fs| fs.iter().any(|f| f.id == Some(target))).await;
+    let ids: Vec<i64> = second.iter().filter_map(|f| f.id).collect();
+    assert!(ids.iter().all(|id| *id > seen), "nothing repeated: {ids:?}");
+    let mut distinct = ids.clone();
+    distinct.dedup();
+    let expected: Vec<i64> = (seen + 1..=target).collect();
+    assert_eq!(distinct, expected, "every sequence after the resume point, in order");
+    let titles: Vec<&str> = second
+        .iter()
+        .filter(|f| f.event.as_deref() == Some("card.patched"))
+        .filter_map(|f| f.data["title"].as_str())
+        .collect();
+    assert!(titles.contains(&"Second") && titles.contains(&"Third"), "{titles:?}");
+    assert!(!titles.contains(&"First"));
+}
+
+#[tokio::test]
+async fn a_resume_point_beyond_the_journal_is_told_to_resync() {
+    let (_dir, state, router) = seeded();
+    let frames = read_stream(&router, Some(head(&state) + 1000), |fs| {
+        fs.iter().any(|f| f.event.as_deref() == Some("resync"))
+    })
+    .await;
+    let resync = frames
+        .iter()
+        .find(|f| f.event.as_deref() == Some("resync"))
+        .expect("a resync frame");
+    assert_eq!(resync.data["last_seq"], head(&state));
 }
