@@ -50,7 +50,8 @@ export async function enablePush(): Promise<PushSetup> {
   if (!id) {
     return {
       ok: false,
-      reason: "This build has no Expo project id (extra.eas.projectId), which push needs. Notifications stay off.",
+      reason:
+        "This build has no Expo project id, which push needs: build with KORDLET_EXPO_PROJECT_ID set. Notifications stay off.",
     };
   }
   try {
