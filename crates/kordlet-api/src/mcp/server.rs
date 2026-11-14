@@ -111,7 +111,8 @@ impl Session {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 let call = match tools_v1::call_for(name, &args) {
-                    Ok(call) => call,
+                    Ok(call) if tools_v1::path_ok(&call) => call,
+                    Ok(_) => return Some(error(id, -32602, "Invalid controller API path")),
                     Err(text) => return Some(error(id, -32602, &text.chars().take(200).collect::<String>())),
                 };
                 match dispatch.call(&call) {

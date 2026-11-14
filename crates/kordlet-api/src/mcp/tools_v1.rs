@@ -185,7 +185,7 @@ pub fn board_query(args: &Map<String, Value>) -> Result<String, String> {
     }
     if let Some(q) = args.get("search").and_then(Value::as_str) {
         let q = q.trim();
-        if q.is_empty() || q.chars().any(char::is_control) {
+        if q.is_empty() || !printable(q) {
             return Err("Board search must contain 1–200 printable characters".into());
         }
         parts.push(("q".into(), q.into()));
@@ -341,6 +341,45 @@ pub fn call_for(name: &str, args: &Value) -> Result<Call, String> {
     })
 }
 
+/// v1's `api.?key`: `api`, at most one character other than a line break, then `key`.
+fn api_key_name(low: &str) -> bool {
+    let chars: Vec<char> = low.chars().collect();
+    let at = |j: usize, w: &str| {
+        chars
+            .get(j..j + w.len())
+            .is_some_and(|s| s.iter().copied().eq(w.chars()))
+    };
+    (0..chars.len())
+        .any(|i| at(i, "api") && (at(i + 3, "key") || (chars.get(i + 3) != Some(&'\n') && at(i + 4, "key"))))
+}
+
+/// Python's `str.isprintable` for the characters a search may hold: no control or format character, and no
+/// separator but the plain space.
+pub fn printable(text: &str) -> bool {
+    text.chars().all(|c| {
+        let format = matches!(c as u32, 0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x180E | 0x200B..=0x200F
+            | 0x2028..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB);
+        !c.is_control() && !format && (c == ' ' || !c.is_whitespace())
+    })
+}
+
+/// v1's last guard on a request (`BrainBridge.request`): under `/api/v1/`, no ASCII control character or `#`, no
+/// `..` in the path, and a query only on a bodiless GET of the board, the brainstorms or the trash.
+pub fn path_ok(call: &Call) -> bool {
+    let path = call.path.as_str();
+    if !path.starts_with("/api/v1/") || path.contains('#') || path.chars().any(|c| (c as u32) < 32 || c == '\u{7f}') {
+        return false;
+    }
+    let (base, query) = path.split_once('?').map_or((path, None), |(b, q)| (b, Some(q)));
+    if base.contains("..") {
+        return false;
+    }
+    query.is_none()
+        || (["/api/v1/board", "/api/v1/brainstorms", "/api/v1/trash"].contains(&base)
+            && call.body.is_none()
+            && call.method == "GET")
+}
+
 /// v1's `_safe`: a bounded, redacted copy of an answer (100 keys or items per level, 10 levels, 16000 characters per
 /// string, credential-named keys redacted, a board's cards kept whole and the newest 100 events kept).
 pub fn safe(value: &Value, secrets: &[&str]) -> Value {
@@ -356,10 +395,7 @@ pub fn safe(value: &Value, secrets: &[&str]) -> Value {
                     let sensitive = ["token", "password", "secret", "authorization"]
                         .iter()
                         .any(|w| low.contains(w))
-                        || low.contains("apikey")
-                        || low.contains("api_key")
-                        || low.contains("api-key")
-                        || low.contains("api key");
+                        || api_key_name(&low);
                     let k: String = key.chars().take(120).collect();
                     let v = if sensitive && item.is_string() {
                         json!("[redacted]")
@@ -473,6 +509,19 @@ mod tests {
         if let Ok(call) = ok {
             assert_eq!(call.body.unwrap()["answers"], json!({"q1": "yes"}));
         }
+    }
+
+    #[test]
+    fn v1s_api_key_pattern_printability_and_path_guard() {
+        for k in ["api.key", "api:key", "apikey", "x_api-key_y"] {
+            assert!(api_key_name(k), "{k}");
+        }
+        assert!(!api_key_name("apis_and_keys") && !api_key_name("api\nkey"));
+        assert!(printable("csv export") && !printable("csv\u{00a0}export") && !printable("a\u{200b}b"));
+        let ok = |p: &str| path_ok(&Call::get(p));
+        assert!(ok("/api/v1/cards/c1") && !ok("/api/v1/cards/a..b") && !ok("/api/v1/x#y"));
+        assert!(!ok("/api/v1/x\u{7f}") && !ok("/api/v2/cards") && !ok("/api/v1/cards?q=1"));
+        assert!(ok("/api/v1/board?q=a..b") && !path_ok(&Call::post("/api/v1/board?q=1", json!({}))));
     }
 
     #[test]

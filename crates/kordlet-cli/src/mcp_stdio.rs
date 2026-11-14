@@ -8,6 +8,7 @@
 //! being read as several calls.
 
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -39,27 +40,43 @@ pub fn command() -> Command {
 }
 
 /// The controller address and policy from v1's client file; `Err` names the problem without echoing values.
-pub fn client_config(config: &Value) -> Result<(String, NetPolicy), String> {
+pub fn client_config(config: &Value, dir: &Path) -> Result<(String, NetPolicy), String> {
     let base = config
         .get("controller")
         .and_then(Value::as_str)
         .ok_or("the client file has no controller")?
         .trim_end_matches('/')
         .to_string();
-    let (scheme, rest) = base.split_once("://").ok_or("Invalid controller address")?;
+    let invalid = || "Invalid controller address".to_string();
+    let (scheme, rest) = base.split_once("://").ok_or_else(invalid)?;
+    let scheme = scheme.to_ascii_lowercase();
     let authority = rest.split('/').next().unwrap_or_default();
-    if !matches!(scheme, "http" | "https")
-        || authority.is_empty()
-        || authority.contains('@')
-        || rest.contains(['?', '#'])
-    {
-        return Err("Invalid controller address".into());
+    if !matches!(scheme.as_str(), "http" | "https") || authority.contains('@') || rest.contains(['?', '#']) {
+        return Err(invalid());
     }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if !h.ends_with(']') || h.starts_with('[') => (h.to_string(), p.parse::<u16>().ok()),
-        _ => (authority.to_string(), None),
+    // `host`, `host:port`, `[v6]` or `[v6]:port`; a port that is there must be a number.
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, after) = bracketed.split_once(']').ok_or_else(invalid)?;
+        let port = match after {
+            "" => None,
+            p => Some(
+                p.strip_prefix(':')
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .ok_or_else(invalid)?,
+            ),
+        };
+        (host, port)
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p.parse::<u16>().map_err(|_| invalid())?)),
+            None => (authority, None),
+        }
     };
-    let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let host = host.to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(invalid());
+    }
+    let base = format!("{scheme}://{rest}");
     let mut policy = NetPolicy::new().with_max_body(MAX_RESPONSE + 1);
     if scheme == "http" {
         let loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
@@ -69,10 +86,19 @@ pub fn client_config(config: &Value) -> Result<(String, NetPolicy), String> {
         policy = policy.allow_http(&host, port);
     }
     if let Some(ca) = config.get("ca_file").and_then(Value::as_str) {
-        let pem = std::fs::read(ca).map_err(|_| "the CA file cannot be read".to_string())?;
+        let pem = std::fs::read(beside(dir, ca)).map_err(|_| "the CA file cannot be read".to_string())?;
         policy = policy.with_ca_pem(pem);
     }
     Ok((base, policy))
+}
+
+/// A path named in the client file: `~/` is the home folder, and a relative path is beside the client file (an MCP
+/// host starts the bridge in a folder of its own choosing).
+pub fn beside(dir: &Path, path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => dir.join(path),
+    }
 }
 
 /// The controller's v1 API under the brain's token.
@@ -167,15 +193,17 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
     else {
         return unavailable();
     };
-    let Ok((base, policy)) = client_config(&config) else {
+    let dir = Path::new(&path).parent().unwrap_or(Path::new("."));
+    let Ok((base, policy)) = client_config(&config, dir) else {
         return unavailable();
     };
+    let grant = LiveGrant::issue("brain MCP bridge");
+    // v1's `read_secret`: a private regular file, not a symlink, of one line of 20 to 8,192 characters.
     let token = config
         .get("token_file")
         .and_then(Value::as_str)
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
+        .and_then(|p| kordlet_secrets::file::read_file(&grant, &beside(dir, p)).ok())
+        .and_then(|t| t.expose_str().map(str::to_string));
     let (Some(token), Ok(runtime)) = (
         token,
         tokio::runtime::Builder::new_current_thread().enable_all().build(),
@@ -202,18 +230,51 @@ mod tests {
     fn the_client_file_allows_tls_or_loopback_http_only() {
         // A private-network address, built at run time so no address is written in the source.
         let remote = format!("http://{}:8787", [10, 0, 0, 5].map(|o: u8| o.to_string()).join("."));
-        assert!(client_config(&json!({"controller": "https://hub.example:8443/"})).is_ok());
-        assert!(client_config(&json!({"controller": "http://127.0.0.1:8787"})).is_ok());
-        assert!(client_config(&json!({"controller": remote})).is_err());
-        assert!(client_config(&json!({"controller": remote, "allow_insecure_http": true})).is_ok());
+        let here = Path::new(".");
+        let check = |c: Value| client_config(&c, here);
+        assert!(check(json!({"controller": "https://hub.example:8443/"})).is_ok());
+        assert!(check(json!({"controller": "http://127.0.0.1:8787"})).is_ok());
+        assert!(check(json!({"controller": "HTTP://LocalHost:8787"})).is_ok());
+        assert!(check(json!({"controller": "http://[::1]"})).is_ok());
+        assert!(check(json!({"controller": "http://[::1]:8787/"})).is_ok());
+        assert!(check(json!({"controller": remote})).is_err());
+        assert!(check(json!({"controller": remote, "allow_insecure_http": true})).is_ok());
         for bad in [
             "ftp://x",
             "https://user:pw@hub.example",
             "https://hub.example/?q=1",
             "hub.example",
+            "http://localhost:port",
+            "http://[::1",
+            "http://[::1]8787",
+            "https://:8443",
         ] {
-            assert!(client_config(&json!({"controller": bad})).is_err(), "{bad}");
+            assert!(check(json!({"controller": bad})).is_err(), "{bad}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_token_file_is_read_as_v1_reads_a_secret_beside_the_client_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("brain.token");
+        std::fs::write(&token, "brain-token-0123456789abcdef\n").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let grant = LiveGrant::issue("test");
+        let read = |name: &str| kordlet_secrets::file::read_file(&grant, &beside(dir.path(), name));
+        assert_eq!(
+            read("brain.token").unwrap().expose_str(),
+            Some("brain-token-0123456789abcdef")
+        );
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read("brain.token").is_err(), "a token others may read is refused");
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&token, dir.path().join("link.token")).unwrap();
+        assert!(read("link.token").is_err(), "a symlink is refused");
+        std::fs::write(dir.path().join("short.token"), "short").unwrap();
+        std::fs::set_permissions(dir.path().join("short.token"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read("short.token").is_err(), "fewer than 20 characters is refused");
     }
 
     struct Echo;
