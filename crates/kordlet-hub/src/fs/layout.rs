@@ -896,7 +896,7 @@ pub fn write_json(path: &Path, value: &Json) -> Result<(), HubError> {
         text.push('\n');
         f.write_all(text.as_bytes())
             .and_then(|()| f.flush())
-            .and_then(|()| f.sync_all())
+            .and_then(|()| kordlet_proc::fs::sync_file(&f))
             .map_err(|e| HubError::io(&e, &temp))?;
         drop(f);
         std::fs::rename(&temp, path).map_err(|e| HubError::io(&e, &temp))

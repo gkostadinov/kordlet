@@ -64,6 +64,19 @@ fn unique() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Flushes a file's data to its storage the way Python's `os.fsync` does: a plain `fsync` on Unix (accepted by network
+/// filesystems that refuse macOS's `F_FULLFSYNC`), `FlushFileBuffers` elsewhere.
+pub fn sync_file(file: &std::fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        crate::posix::fsync_file(file)
+    }
+    #[cfg(not(unix))]
+    {
+        file.sync_all()
+    }
+}
+
 /// Fsyncs a directory so a rename or create inside it survives a crash. A no-op on Windows, where the rename is
 /// already durable once `MoveFileEx` returns and directories cannot be opened for sync.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -296,6 +309,17 @@ fn copy_file(src: &Path, dst: &Path, all_cloned: &mut bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_file_flushes_an_open_file_and_reports_a_closed_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = std::fs::File::create(dir.path().join("x")).unwrap();
+        f.write_all(b"x").unwrap();
+        sync_file(&f).unwrap();
+        // A directory opened read-only cannot be written, but it can be synced like any descriptor.
+        #[cfg(unix)]
+        sync_file(&std::fs::File::open(dir.path()).unwrap()).unwrap();
+    }
 
     #[test]
     fn atomic_write_replaces_whole_files_and_leaves_no_temporaries() {

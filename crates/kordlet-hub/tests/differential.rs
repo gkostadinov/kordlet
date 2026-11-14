@@ -21,8 +21,15 @@ use kordlet_hub::fs::layout::{Json, parse};
 
 const FIXTURE_CHANNEL: &str = "example-hub-v1";
 
+/// The crate's `tests/` directory, or `KORDLET_HUB_TESTS_DIR` when a cross-built suite runs on another machine.
+fn tests_dir() -> PathBuf {
+    std::env::var_os("KORDLET_HUB_TESTS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests"))
+}
+
 fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+    tests_dir().join("fixtures")
 }
 
 fn scratch() -> tempfile::TempDir {
@@ -434,7 +441,9 @@ fn heartbeat_cost_is_independent_of_leftover_lock_folders_on_done_tasks() {
 fn a_stale_index_entry_is_detected_and_rebuilt_and_the_index_lives_outside_the_tree() {
     let tmp = scratch();
     let root = tree(tmp.path(), true, FIXTURE_CHANNEL);
-    let state = tmp.path().join("state");
+    // Kordlet's state directory is local storage, never the share, so the index stays off the scratch tree.
+    let local = tempfile::tempdir().unwrap();
+    let state = local.path().join("state");
     let c = HubConfig {
         state_dir: Some(state.clone()),
         ..config(FIXTURE_CHANNEL)
@@ -447,6 +456,9 @@ fn a_stale_index_entry_is_detected_and_rebuilt_and_the_index_lives_outside_the_t
         .unwrap()
         .set_modified(past)
         .unwrap();
+    // On a CIFS share a file's change time moves once after it was written (the server's replaces the client's
+    // cached one), so the first read cannot be kept; the second one is.
+    let _ = hub(&c, &root, &["tasks", "--status", "queued"]);
     let before = json(&hub(&c, &root, &["tasks", "--status", "queued"]));
     assert!(matches!(&before, Json::Arr(a) if a.len() == 1));
     assert_eq!(
@@ -672,8 +684,7 @@ struct Allowed {
 }
 
 fn allowed() -> Allowed {
-    let text =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/allowed_differences.toml")).unwrap();
+    let text = std::fs::read_to_string(tests_dir().join("allowed_differences.toml")).unwrap();
     let doc: toml::Table = text.parse().unwrap();
     let mut a = Allowed {
         fields: vec![],
@@ -733,10 +744,24 @@ fn comparable(out: &Output, verb: &str, allowed: &Allowed, root: &Path, ids: &mu
             .rsplit_once("error: ")
             .map_or(String::new(), |(_, e)| e.to_string());
     }
+    let stderr = unquote_choices(&stderr);
     Comparable {
         out: (out.code, mask(&stdout, &r, ids), mask(&stderr, &r, ids)),
         subset,
     }
+}
+
+/// Argparse's "invalid choice" wording depends on the Python version (3.14 lists the choices bare, other versions
+/// quote them), so the choice list is compared without its quotes.
+fn unquote_choices(text: &str) -> String {
+    text.lines()
+        .map(|l| match l.split_once("(choose from ") {
+            Some((head, list)) if l.contains("invalid choice: ") => {
+                format!("{head}(choose from {})\n", list.replace('\'', ""))
+            }
+            _ => format!("{l}\n"),
+        })
+        .collect()
 }
 
 /// One side's output as compared, and the items of its subset-allowed lists.

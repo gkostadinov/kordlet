@@ -281,6 +281,17 @@ pub fn try_flock(fd: RawFd) -> io::Result<bool> {
     }
 }
 
+/// A plain `fsync(2)` of an open file. On macOS `File::sync_all` issues `F_FULLFSYNC`, which SMB and other network
+/// filesystems refuse with `ENOTSUP`; this is the call Python's `os.fsync` makes, which they accept.
+pub fn fsync_file(file: &std::fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor belongs to `file`, which outlives the call.
+    if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+        return Err(last());
+    }
+    Ok(())
+}
+
 /// `fsync` of a directory, so a rename inside it is durable.
 pub fn fsync_dir(dir: &Path) -> io::Result<()> {
     let file = std::fs::File::open(dir)?;
