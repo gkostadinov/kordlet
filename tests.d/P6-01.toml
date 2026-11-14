@@ -2,4 +2,4 @@
 package = "P6-01"
 
 [added]
-kordlet-memory = 8
+kordlet-memory = 12
