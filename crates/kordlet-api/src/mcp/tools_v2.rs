@@ -119,7 +119,7 @@ pub fn tools() -> &'static Value {
             ),
             tool(
                 "campaign_brief",
-                "What a session of a campaign is told at its start. Only for participants the owner registered.",
+                "What a session of a campaign is told at its start. Only for participants the owner registered with every project.",
                 json!({"campaign_id": id_schema("Campaign id")}),
                 &["campaign_id"],
             ),
@@ -428,11 +428,16 @@ async fn run(state: &AppState, p: &Participant, name: &str, args: &Map<String, V
             }
         }
         "campaign_brief" => {
-            if p.registered_by != "owner" {
-                return Ok(Err("Campaign briefs are for participants the owner registered".into()));
+            // A campaign belongs to no one project, so its brief is for an owner's session that holds them all.
+            let live = state.controller.live();
+            let config = state.controller.config();
+            let all = kordlet_domain::config::effective_projects(&*live, &config.domain);
+            if p.registered_by != "owner" || !all.keys().all(|project| p.may(project)) {
+                return Ok(Err(
+                    "Campaign briefs are for participants the owner registered with every project".into(),
+                ));
             }
             let id = s(args, "campaign_id").unwrap_or_default();
-            let live = state.controller.live();
             kordlet_domain::campaign::brief(&*live, id)
                 .map(|b| crate::v2::campaigns::brief_json(&b))
                 .ok_or_else(|| "No such campaign".to_string())

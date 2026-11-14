@@ -94,9 +94,14 @@ pub enum Rejected {
     Denied(#[from] Denied),
     #[error("a note needs a subject of 1 to 200 characters and a text of 1 to 4000")]
     InvalidNote,
+    #[error("this author already has {MAX_NOTES_PER_AUTHOR} notes waiting for consolidation")]
+    TooManyNotes,
     #[error("the store: {0}")]
     Store(String),
 }
+
+/// The most notes one author keeps; consolidation reads them and the owner can clear them.
+pub const MAX_NOTES_PER_AUTHOR: i64 = 500;
 
 /// What a session asked memory to remember. A note is never a fact: consolidation may turn it into a candidate,
 /// which needs evidence like any other before it is asserted.
@@ -339,6 +344,13 @@ impl Memory {
             return Err(Denied(scope.key()).into());
         }
         check(principal, scope, None)?;
+        let mine: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM notes WHERE author = ?1", [author], |r| r.get(0))
+            .map_err(store)?;
+        if mine >= MAX_NOTES_PER_AUTHOR {
+            return Err(Rejected::TooManyNotes);
+        }
         let n: i64 = self
             .conn
             .query_row("SELECT count(*) FROM notes", [], |r| r.get(0))
@@ -354,19 +366,30 @@ impl Memory {
         Ok(id)
     }
 
-    /// The newest notes, at most `limit`, of `scope` or of every scope `principal` may read.
+    /// The newest notes, at most `limit`, of `scope` or of every scope `principal` may read (a session: its own
+    /// scopes and global ones, never through a grant).
     pub fn notes(&self, principal: &Principal, scope: Option<&Scope>, limit: usize) -> Result<Vec<Note>, Denied> {
         if let Some(s) = scope {
             check(principal, s, None)?;
         }
-        let Ok(mut stmt) = self
-            .conn
-            .prepare("SELECT id, scope, subject, text, author, at_us FROM notes ORDER BY at_us DESC, id DESC")
-        else {
+        let keys: Option<Vec<String>> = match (scope, principal) {
+            (Some(s), _) => Some(vec![s.key()]),
+            (None, Principal::Owner) => None,
+            (None, session) => Some(crate::retrieve::scopes_of(session).iter().map(Scope::key).collect()),
+        };
+        let mut sql = String::from("SELECT id, scope, subject, text, author, at_us FROM notes");
+        let mut args: Vec<String> = Vec::new();
+        if let Some(keys) = &keys {
+            let marks: Vec<String> = (1..=keys.len()).map(|i| format!("?{i}")).collect();
+            sql.push_str(&format!(" WHERE scope IN ({})", marks.join(", ")));
+            args.extend(keys.iter().cloned());
+        }
+        sql.push_str(&format!(" ORDER BY at_us DESC, id DESC LIMIT {}", limit.min(10_000)));
+        let Ok(mut stmt) = self.conn.prepare(&sql) else {
             return Ok(Vec::new());
         };
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(rusqlite::params_from_iter(args.iter()), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -381,18 +404,16 @@ impl Memory {
         Ok(rows
             .into_iter()
             .filter_map(|(id, key, subject, text, author, at_us)| {
-                let note_scope = Scope::parse(&key)?;
-                let wanted = scope.is_none_or(|s| *s == note_scope);
-                (wanted && check(principal, &note_scope, None).is_ok()).then_some(Note {
+                let scope = Scope::parse(&key)?;
+                Some(Note {
                     id,
-                    scope: note_scope,
+                    scope,
                     subject,
                     text,
                     author,
                     at_us,
                 })
             })
-            .take(limit)
             .collect())
     }
 
@@ -668,6 +689,19 @@ mod tests {
         assert_eq!(seen.len(), 2, "a session sees its own scopes' notes and global ones");
         assert_eq!(m.notes(&Principal::Owner, None, 10).unwrap().len(), 2);
         assert!(m.notes(&session, Some(&Scope::Project("other".into())), 10).is_err());
+        for i in 1..MAX_NOTES_PER_AUTHOR {
+            m.note(&session, &demo, "s", &format!("note {i}"), "participant:p1", 10 + i)
+                .unwrap();
+        }
+        assert!(matches!(
+            m.note(&session, &demo, "s", "one too many", "participant:p1", 9_999),
+            Err(Rejected::TooManyNotes)
+        ));
+        assert_eq!(
+            m.notes(&session, None, 5).unwrap().len(),
+            5,
+            "the limit is applied by the query"
+        );
     }
 
     #[test]

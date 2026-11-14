@@ -11,6 +11,14 @@
 //! and it dies with its worker when that node is revoked. The token is shown once, to the registrar; it is accepted
 //! only by the MCP endpoint, never by `/api/v1` or the rest of `/api/v2`, so a participant can do exactly what the
 //! `kordlet` profile's tools let it do and nothing else: it cannot approve, publish, delete or change nodes.
+//!
+//! **What it is bound to.** A worker's participant runs on that worker; an owner's names its machine; a brain is no
+//! machine, so its participants get the brain's own pseudo-machine (`brain-<name>`) and never another machine's
+//! memory. Every use checks the registrar again: a removed or narrowed brain, a revoked or removed worker, or a
+//! project the registrar no longer has ends or narrows its participants at once.
+//!
+//! **Bounds.** At most 4096 live participants; an index record lists them, and each registration deletes the
+//! records of those that expired.
 
 use axum::Router;
 use axum::extract::State;
@@ -40,6 +48,11 @@ pub const MAX_TTL_S: i64 = 7 * 86_400;
 pub const BRAIN_SCOPE: &str = "participants:register";
 /// The most projects one participant holds.
 pub const MAX_PROJECTS: usize = 20;
+/// The most live participants; a registration beyond it is refused until some expire.
+pub const MAX_LIVE: usize = 4096;
+/// The volatile id of the index of live participants (never a participant id, which is 16 hex digits).
+const INDEX: &str = "index";
+const INDEX_KEY: &str = "ids";
 
 /// A registered participant.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -130,7 +143,7 @@ fn grantable(state: &AppState, registrar: &Identity) -> Result<(String, Vec<Stri
                 return Err(ApiError::Forbidden(format!("Brain token lacks {BRAIN_SCOPE}")).into());
             }
             let projects = projects.iter().filter(|p| configured.contains(p)).cloned().collect();
-            Ok((format!("brain:{name}"), projects, None))
+            Ok((format!("brain:{name}"), projects, Some(format!("brain-{name}"))))
         }
     }
 }
@@ -197,16 +210,74 @@ pub async fn register(
         token_sha256: token_hash(&token),
     };
     let value = serde_json::to_value(&participant).map_err(|_| ApiError::Internal)?;
-    state
+    let expires = participant.expires_us;
+    let stored = state
         .journal
         .writer()
-        .submit(move |tx| tx.volatile_put(KIND, &id, RECORD, Some(&value)))
+        .submit(move |tx| {
+            let index: Vec<(String, i64)> = tx
+                .volatile(KIND, INDEX, INDEX_KEY)?
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let (mut live, dead): (Vec<_>, Vec<_>) = index.into_iter().partition(|(_, until)| *until > now);
+            for (gone, _) in dead {
+                tx.volatile_put(KIND, &gone, RECORD, None)?;
+            }
+            let room = live.len() < MAX_LIVE;
+            if room {
+                tx.volatile_put(KIND, &id, RECORD, Some(&value))?;
+                live.push((id, expires));
+            }
+            tx.volatile_put(KIND, INDEX, INDEX_KEY, Some(&json!(live)))?;
+            Ok(room)
+        })
         .await
         .map_err(ApiError::from)?;
+    if !stored.value {
+        return Err(V2Error::coded(
+            ApiError::RateLimited("Too many live participants; retry when some expire".into()),
+            "too_many_participants",
+        ));
+    }
     Ok((participant, token))
 }
 
-/// The live participant `id`: unexpired, and its worker not revoked.
+/// Deletes participant `id` (a session that ends takes its own participant with it).
+pub async fn remove(state: &AppState, id: &str) -> Result<(), ApiError> {
+    let id = id.to_string();
+    state
+        .journal
+        .writer()
+        .submit(move |tx| {
+            tx.volatile_put(KIND, &id, RECORD, None)?;
+            let mut index: Vec<(String, i64)> = tx
+                .volatile(KIND, INDEX, INDEX_KEY)?
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            index.retain(|(other, _)| *other != id);
+            tx.volatile_put(KIND, INDEX, INDEX_KEY, Some(&json!(index)))
+        })
+        .await
+        .map_err(ApiError::from)?;
+    Ok(())
+}
+
+/// The registrar of a stored participant, as an identity, for checking it again.
+fn registrar_of(p: &Participant) -> Option<Identity> {
+    let (role, name) = match p.registered_by.split_once(':') {
+        None if p.registered_by == "owner" => return Some(Identity::admin()),
+        Some(("worker", name)) => (Role::Worker, name),
+        Some(("brain", name)) => (Role::Brain, name),
+        _ => return None,
+    };
+    Some(Identity {
+        role,
+        name: Some(name.to_string()),
+    })
+}
+
+/// The live participant `id`: unexpired, its registrar still there and still holding at least one of its projects
+/// (the participant keeps only those), and its worker not revoked. An expired record is deleted.
 pub async fn load(state: &AppState, id: &str) -> Result<Option<Participant>, ApiError> {
     if id.len() != 16 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
         return Ok(None);
@@ -220,6 +291,7 @@ pub async fn load(state: &AppState, id: &str) -> Result<Option<Participant>, Api
         return Ok(None);
     };
     if p.expires_us <= state.auth.now().0 {
+        remove(state, &p.id).await?;
         return Ok(None);
     }
     if let Some(worker) = p.registered_by.strip_prefix("worker:")
@@ -229,6 +301,17 @@ pub async fn load(state: &AppState, id: &str) -> Result<Option<Participant>, Api
             .node(worker)
             .is_some_and(|n| n.revoked.clone().into_option() == Some(true))
     {
+        return Ok(None);
+    }
+    let Some(registrar) = registrar_of(&p) else {
+        return Ok(None);
+    };
+    let Ok((_, allowed, _)) = grantable(state, &registrar) else {
+        return Ok(None);
+    };
+    let mut p = p;
+    p.projects.retain(|project| allowed.contains(project));
+    if p.projects.is_empty() {
         return Ok(None);
     }
     Ok(Some(p))

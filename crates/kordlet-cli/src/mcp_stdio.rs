@@ -157,50 +157,102 @@ impl Dispatch for Http {
 }
 
 /// The `kordlet` profile: each line goes to the controller's MCP endpoint under the participant's token.
+///
+/// The bridge outlives what the controller holds: a session the controller lost (a restart, two idle hours) or a
+/// participant that expired is restored once per request, without the MCP client noticing. It registers again with
+/// the registrar token when the participant token is refused, and replays the client's own `initialize` and
+/// `notifications/initialized` when the session is gone, then sends the request again.
 struct Forward {
+    base: String,
     url: String,
+    registrar: String,
+    config: Value,
     token: String,
     session: Option<String>,
+    /// The client's `initialize` line, replayed to open a new session.
+    init: Option<Vec<u8>>,
     client: Client,
     runtime: tokio::runtime::Runtime,
 }
 
+/// What the controller answered one line: its status and its JSON, if any.
+type Sent = Option<(u16, Option<Value>)>;
+
 impl Forward {
-    /// The controller's answer to one line, `None` for a notification it accepted.
-    fn forward(&mut self, line: &[u8]) -> Option<Value> {
-        let failed =
-            |text: &str| Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32603, "message": text}}));
-        let mut request = match Request::post(&self.url).and_then(|r| r.bearer(&self.token)) {
-            Ok(r) => r,
-            Err(_) => return failed(UNAVAILABLE),
-        };
+    fn send(&mut self, line: &[u8]) -> Sent {
+        let mut request = Request::post(&self.url).and_then(|r| r.bearer(&self.token)).ok()?;
         if let Some(session) = &self.session {
-            request = match request.header("mcp-session-id", session) {
-                Ok(r) => r,
-                Err(_) => return failed(UNAVAILABLE),
-            };
+            request = request.header("mcp-session-id", session).ok()?;
         }
-        let request = match request.header("content-type", "application/json") {
-            Ok(r) => r.body(line.to_vec()).timeout(Duration::from_secs(60)),
-            Err(_) => return failed(UNAVAILABLE),
-        };
+        let request = request
+            .header("content-type", "application/json")
+            .ok()?
+            .body(line.to_vec())
+            .timeout(Duration::from_secs(60));
         let grant = LiveGrant::issue("kordlet MCP bridge");
-        let Ok(response) = self.runtime.block_on(self.client.send(&grant, request)) else {
-            return failed(UNAVAILABLE);
-        };
+        let response = self.runtime.block_on(self.client.send(&grant, request)).ok()?;
         if let Some(session) = response.headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
             self.session = Some(session.to_string());
         }
-        if response.status.as_u16() == 202 {
-            return None;
+        Some((response.status.as_u16(), response.json::<Value>().ok()))
+    }
+
+    /// Opens a new session by replaying the client's handshake; answers whether it worked.
+    fn reopen(&mut self) -> bool {
+        self.session = None;
+        let Some(init) = self.init.clone() else {
+            return false;
+        };
+        let opened = matches!(self.send(&init), Some((200, _))) && self.session.is_some();
+        let ready = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        opened && matches!(self.send(ready), Some((202, _)))
+    }
+
+    /// The controller's answer to one line, `None` for a notification it accepted.
+    fn forward(&mut self, line: &[u8]) -> Option<Value> {
+        let failed =
+            |text: String| Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32603, "message": text}}));
+        let initializing = serde_json::from_slice::<Value>(line)
+            .ok()
+            .and_then(|v| v.get("method").and_then(Value::as_str).map(str::to_string))
+            .as_deref()
+            == Some("initialize");
+        if initializing {
+            self.init = Some(line.to_vec());
+            self.session = None;
         }
-        match response.json::<Value>() {
-            // Only a JSON-RPC answer passes; a REST error envelope (an expired participant, say) becomes one.
-            Ok(v @ Value::Array(_)) => Some(v),
-            Ok(v @ Value::Object(_)) if v.get("jsonrpc").and_then(Value::as_str) == Some("2.0") => Some(v),
-            _ => failed(&format!(
-                "Controller rejected the request (HTTP {}); check granted scope and project access",
-                response.status.as_u16()
+        let mut sent = self.send(line);
+        for _ in 0..2 {
+            match sent {
+                Some((401, _)) => {
+                    match register(&self.base, &self.registrar, &self.config, &self.client, &self.runtime) {
+                        Ok(token) => {
+                            self.token = token;
+                            if !initializing && !self.reopen() {
+                                return failed("The controller lost this session and it could not be reopened".into());
+                            }
+                            sent = self.send(line);
+                        }
+                        Err(why) => return failed(why),
+                    }
+                }
+                Some((404, _)) if !initializing => {
+                    if !self.reopen() {
+                        return failed("The controller lost this session and it could not be reopened".into());
+                    }
+                    sent = self.send(line);
+                }
+                _ => break,
+            }
+        }
+        match sent {
+            None => failed(UNAVAILABLE.into()),
+            Some((202, _)) => None,
+            // Only a JSON-RPC answer passes; a REST error envelope becomes one.
+            Some((_, Some(v @ Value::Array(_)))) => Some(v),
+            Some((_, Some(v))) if v.get("jsonrpc").and_then(Value::as_str) == Some("2.0") => Some(v),
+            Some((status, _)) => failed(format!(
+                "Controller rejected the request (HTTP {status}); check granted scope and project access"
             )),
         }
     }
@@ -349,8 +401,12 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
         };
         let mut forward = Forward {
             url: format!("{base}/api/v2/mcp"),
+            base,
+            registrar: token,
+            config,
             token: participant,
             session: None,
+            init: None,
             client,
             runtime,
         };

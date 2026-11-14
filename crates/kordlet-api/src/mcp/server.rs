@@ -215,8 +215,10 @@ pub const KORDLET_INSTRUCTIONS: &str = "Kordlet's swarm, memory and board, withi
 
 /// The header that names an HTTP session.
 pub const SESSION_HEADER: &str = "mcp-session-id";
-/// The most HTTP sessions kept; the least recently used goes first.
+/// The most HTTP sessions kept; when full, a new session is refused rather than another caller's evicted.
 pub const MAX_SESSIONS: usize = 256;
+/// The most HTTP sessions of one caller; its least recently used one goes when it opens another.
+pub const MAX_SESSIONS_PER_CALLER: usize = 16;
 /// An HTTP session unused this long is forgotten.
 pub const SESSION_IDLE_US: i64 = 2 * 3600 * 1_000_000;
 
@@ -230,19 +232,29 @@ struct HttpSession {
     /// The participant it acts as, once registered.
     participant: Option<String>,
     last_us: i64,
+    /// When it was last used, in the order of uses (ties of `last_us` are common within a microsecond).
+    touched: u64,
 }
 
 /// The MCP sessions of the HTTP transport, in memory: a restart ends them, and the client initialises again.
 #[derive(Default)]
-pub struct HttpSessions(std::sync::Mutex<std::collections::HashMap<String, HttpSession>>);
+pub struct HttpSessions(
+    std::sync::Mutex<std::collections::HashMap<String, HttpSession>>,
+    std::sync::atomic::AtomicU64,
+);
 
 impl HttpSessions {
+    fn tick(&self) -> u64 {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, HttpSession>> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
 /// Who calls the HTTP transport.
+#[derive(Clone)]
 enum Caller {
     Participant(super::participants::Participant),
     Registrar(crate::auth::identity::Identity),
@@ -257,27 +269,9 @@ impl Caller {
     }
 }
 
-async fn caller(state: &crate::state::AppState, headers: &http::HeaderMap) -> Result<Caller, crate::errors::ApiError> {
-    let bearer = headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    if let Some(token) = bearer
-        && token.starts_with(super::participants::PREFIX)
-    {
-        return super::participants::resolve(state, token)
-            .await?
-            .map(Caller::Participant)
-            .ok_or_else(|| crate::errors::ApiError::Forbidden("Authentication required".into()));
-    }
-    if bearer.is_none() {
-        // A browser's cookie never opens an MCP session.
-        return Err(crate::errors::ApiError::Forbidden("A bearer token is required".into()));
-    }
-    Ok(Caller::Registrar(state.auth.identify(headers).await?))
-}
+type Response = axum::response::Response;
 
-fn reply(status: http::StatusCode, body: Option<&Value>, session: Option<&str>) -> axum::response::Response {
+fn reply(status: http::StatusCode, body: Option<&Value>, session: Option<&str>) -> Response {
     let mut response = match body {
         Some(v) => crate::errors::json_reply(status, v),
         None => axum::response::IntoResponse::into_response(status),
@@ -290,133 +284,207 @@ fn reply(status: http::StatusCode, body: Option<&Value>, session: Option<&str>) 
     response
 }
 
+fn unauthorized(text: &str) -> Response {
+    let mut response = reply(
+        http::StatusCode::UNAUTHORIZED,
+        Some(&json!({"error": {"code": "unauthorized", "message": text, "detail": null}})),
+        None,
+    );
+    response
+        .headers_mut()
+        .insert(http::header::WWW_AUTHENTICATE, http::HeaderValue::from_static("Bearer"));
+    response
+}
+
+fn refused(e: impl Into<crate::errors::V2Error>) -> Response {
+    axum::response::IntoResponse::into_response(e.into())
+}
+
+async fn caller(state: &crate::state::AppState, headers: &http::HeaderMap) -> Result<Caller, Box<Response>> {
+    let bearer = headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let Some(token) = bearer else {
+        // A browser's cookie never opens an MCP session.
+        return Err(Box::new(unauthorized("A bearer token is required")));
+    };
+    if token.starts_with(super::participants::PREFIX) {
+        return match super::participants::resolve(state, token).await {
+            Ok(Some(p)) => Ok(Caller::Participant(p)),
+            Ok(None) => Err(Box::new(unauthorized(
+                "The participant token is unknown, expired or revoked",
+            ))),
+            Err(e) => Err(Box::new(refused(e))),
+        };
+    }
+    match state.auth.identify(headers).await {
+        Ok(identity) => Ok(Caller::Registrar(identity)),
+        Err(e) => Err(Box::new(refused(crate::errors::ApiError::from(e)))),
+    }
+}
+
+fn not_found(text: &str) -> Response {
+    reply(
+        http::StatusCode::NOT_FOUND,
+        Some(&error(Value::Null, -32001, text)),
+        None,
+    )
+}
+
 /// `POST /api/v2/mcp`: the `kordlet` profile over MCP's HTTP transport, answered as JSON (never a stream). The
 /// `initialize` answer names the session in `Mcp-Session-Id`, and every later request carries it.
 async fn post_mcp(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
     headers: http::HeaderMap,
     body: axum::body::Bytes,
-) -> Result<axum::response::Response, crate::errors::V2Error> {
-    use crate::errors::ApiError;
-    if headers.contains_key(http::header::ORIGIN) {
-        state.auth.require_exact_origin(&headers)?;
+) -> Response {
+    if headers.contains_key(http::header::ORIGIN)
+        && let Err(e) = state.auth.require_exact_origin(&headers)
+    {
+        return refused(crate::errors::ApiError::from(e));
     }
-    let who = caller(&state, &headers).await?;
     if body.len() > MAX_LINE {
-        return Ok(reply(
+        return reply(
             http::StatusCode::PAYLOAD_TOO_LARGE,
             Some(&error(Value::Null, -32600, "Request exceeded bridge limit")),
             None,
-        ));
+        );
     }
+    let who = match caller(&state, &headers).await {
+        Ok(who) => who,
+        Err(response) => return *response,
+    };
     let Ok(message) = serde_json::from_slice::<Value>(&body) else {
-        return Ok(reply(
+        return reply(
             http::StatusCode::BAD_REQUEST,
             Some(&error(Value::Null, -32700, "Invalid JSON")),
             None,
-        ));
+        );
     };
     let now = state.auth.now().0;
-    let sessions = &state.services.mcp;
     let asked = headers
         .get(SESSION_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let initializing = message.get("method").and_then(Value::as_str) == Some("initialize");
+    let key = who.key();
     // The stored session is marked busy while the request runs on a copy, so a concurrent request on it is refused
-    // rather than interleaved.
-    let (id, mut entry) = match (&asked, initializing) {
-        (None, true) => {
-            let id = hex::encode(crate::auth::identity::random_bytes(16)?);
-            let entry = HttpSession {
-                session: Session::named("kordlet", KORDLET_INSTRUCTIONS),
-                busy: false,
-                caller: who.key(),
-                participant: None,
-                last_us: now,
-            };
-            (id, entry)
-        }
-        (None, false) => {
-            return Ok(reply(
-                http::StatusCode::BAD_REQUEST,
-                Some(&error(Value::Null, -32600, "Mcp-Session-Id header required")),
-                None,
-            ));
-        }
-        (Some(id), _) => {
-            let mut map = sessions.lock();
-            let not_found = || {
-                reply(
-                    http::StatusCode::NOT_FOUND,
-                    Some(&error(Value::Null, -32001, "Session not found; initialize again")),
-                    None,
-                )
-            };
-            match map.get_mut(id) {
-                None => return Ok(not_found()),
-                Some(entry) if entry.caller != who.key() => {
-                    return Err(ApiError::Forbidden("This session belongs to another caller".into()).into());
+    // rather than interleaved; the work runs in its own task, so a client that goes away cannot leave it busy.
+    let (id, entry) = {
+        let mut map = state.services.mcp.lock();
+        map.retain(|_, e| e.busy || now - e.last_us < SESSION_IDLE_US);
+        match asked.as_deref().filter(|id| map.contains_key(*id)) {
+            None if !initializing => {
+                return match asked {
+                    None => reply(
+                        http::StatusCode::BAD_REQUEST,
+                        Some(&error(Value::Null, -32600, "Mcp-Session-Id header required")),
+                        None,
+                    ),
+                    Some(_) => not_found("Session not found; initialize again"),
+                };
+            }
+            None => {
+                let mine: Vec<(String, u64)> = map
+                    .iter()
+                    .filter(|(_, e)| e.caller == key && !e.busy)
+                    .map(|(k, e)| (k.clone(), e.touched))
+                    .collect();
+                if mine.len() >= MAX_SESSIONS_PER_CALLER
+                    && let Some((oldest, _)) = mine.iter().min_by_key(|(_, at)| *at)
+                {
+                    map.remove(oldest);
                 }
-                Some(entry) if entry.busy => {
-                    return Ok(reply(
+                if map.len() >= MAX_SESSIONS {
+                    return reply(
+                        http::StatusCode::SERVICE_UNAVAILABLE,
+                        Some(&error(Value::Null, -32000, "Too many MCP sessions; retry later")),
+                        None,
+                    );
+                }
+                let id = match crate::auth::identity::random_bytes(16) {
+                    Ok(bytes) => hex::encode(bytes),
+                    Err(e) => return refused(crate::errors::ApiError::from(e)),
+                };
+                let entry = HttpSession {
+                    session: Session::named("kordlet", KORDLET_INSTRUCTIONS),
+                    busy: true,
+                    caller: key.clone(),
+                    participant: None,
+                    last_us: now,
+                    touched: state.services.mcp.tick(),
+                };
+                map.insert(id.clone(), entry.clone());
+                (id, entry)
+            }
+            Some(id) => {
+                let entry = map.get_mut(id).expect("the session is in the map");
+                if entry.caller != key {
+                    return refused(crate::errors::ApiError::Forbidden(
+                        "This session belongs to another caller".into(),
+                    ));
+                }
+                if entry.busy {
+                    return reply(
                         http::StatusCode::CONFLICT,
                         Some(&error(Value::Null, -32000, "Session busy with another request; retry")),
                         None,
-                    ));
+                    );
                 }
-                Some(entry) if now - entry.last_us >= SESSION_IDLE_US => {
-                    map.remove(id);
-                    return Ok(not_found());
-                }
-                Some(entry) => {
-                    entry.busy = true;
-                    let mut copy = entry.clone();
-                    copy.busy = false;
-                    (id.clone(), copy)
-                }
+                entry.busy = true;
+                (id.to_string(), entry.clone())
             }
         }
     };
+    let task = tokio::spawn(run(state, who, id, entry, message, now));
+    task.await
+        .unwrap_or_else(|_| refused(crate::errors::ApiError::Internal))
+}
+
+/// Runs the messages of one request on a session and stores the session again (unless it was ended meanwhile).
+async fn run(
+    state: crate::state::AppState,
+    who: Caller,
+    id: String,
+    mut entry: HttpSession,
+    message: Value,
+    now: i64,
+) -> Response {
+    let sessions = &state.services.mcp;
     let loaded = match (&who, &entry.participant) {
         (Caller::Registrar(_), Some(pid)) => Some(super::participants::load(&state, pid).await),
         _ => None,
     };
-    let mut actor = match (&who, &entry.participant, loaded) {
-        (Caller::Participant(p), _, _) => super::tools_v2::Actor::Participant(p.clone()),
-        (Caller::Registrar(i), None, _) => super::tools_v2::Actor::Registrar(i.clone()),
-        (Caller::Registrar(_), Some(_), loaded) => match loaded.unwrap_or(Ok(None)) {
-            Ok(Some(p)) => super::tools_v2::Actor::Participant(p),
-            Err(e) => {
-                sessions.lock().remove(&id);
-                return Err(e.into());
-            }
-            Ok(None) => {
-                sessions.lock().remove(&id);
-                return Ok(reply(
-                    http::StatusCode::NOT_FOUND,
-                    Some(&error(
-                        Value::Null,
-                        -32001,
-                        "The session's participant expired; initialize again",
-                    )),
-                    None,
-                ));
-            }
-        },
-    };
-    let messages: Vec<Value> = match &message {
-        Value::Array(batch) => {
-            if let Some(refusal) = bad_batch(batch) {
-                sessions.lock().insert(id.clone(), entry);
-                return Ok(reply(http::StatusCode::BAD_REQUEST, Some(&refusal), Some(&id)));
-            }
-            batch.clone()
+    let mut actor = match (&who, loaded) {
+        (Caller::Participant(p), _) => super::tools_v2::Actor::Participant(p.clone()),
+        (Caller::Registrar(i), None) => super::tools_v2::Actor::Registrar(i.clone()),
+        (Caller::Registrar(_), Some(Ok(Some(p)))) => super::tools_v2::Actor::Participant(p),
+        (Caller::Registrar(_), Some(other)) => {
+            sessions.lock().remove(&id);
+            return match other {
+                Err(e) => refused(e),
+                Ok(_) => not_found("The session's participant expired; initialize again"),
+            };
         }
-        single => vec![single.clone()],
+    };
+    let batch = message.is_array();
+    let messages: Vec<Value> = match message {
+        Value::Array(batch) => {
+            if let Some(refusal) = bad_batch(&batch) {
+                finish_session(&state, &id, entry, now).await;
+                return reply(http::StatusCode::BAD_REQUEST, Some(&refusal), Some(&id));
+            }
+            batch
+        }
+        single => vec![single],
     };
     let mut answers = Vec::new();
     for m in &messages {
+        // A response or notification from the client needs no answer.
+        if m.get("method").is_none() && (m.get("result").is_some() || m.get("error").is_some()) {
+            continue;
+        }
         match entry.session.step(m, super::tools_v2::tools()) {
             Step::Answer(Some(a)) => answers.push(a),
             Step::Answer(None) => {}
@@ -429,53 +497,81 @@ async fn post_mcp(
             }
         }
     }
-    if let super::tools_v2::Actor::Participant(p) = &actor {
+    if let (Caller::Registrar(_), super::tools_v2::Actor::Participant(p)) = (&who, &actor) {
         entry.participant = Some(p.id.clone());
     }
-    entry.last_us = now;
-    {
-        let mut map = sessions.lock();
-        map.retain(|_, e| now - e.last_us < SESSION_IDLE_US);
-        while map.len() >= MAX_SESSIONS {
-            let oldest = map.iter().min_by_key(|(_, e)| e.last_us).map(|(k, _)| k.clone());
-            match oldest {
-                Some(k) => map.remove(&k),
-                None => break,
-            };
-        }
-        map.insert(id.clone(), entry);
-    }
-    let body = match (&message, answers.len()) {
+    let ended = !finish_session(&state, &id, entry, now).await;
+    let body = match (batch, answers.len()) {
         (_, 0) => None,
-        (Value::Array(_), _) => Some(Value::Array(answers)),
-        (_, _) => answers.pop(),
+        (true, _) => Some(Value::Array(answers)),
+        (false, _) => answers.pop(),
     };
-    Ok(match body {
-        None => reply(http::StatusCode::ACCEPTED, None, Some(&id)),
-        Some(b) => reply(http::StatusCode::OK, Some(&b), Some(&id)),
-    })
+    let session = (!ended).then_some(id.as_str());
+    match body {
+        None => reply(http::StatusCode::ACCEPTED, None, session),
+        Some(b) => reply(http::StatusCode::OK, Some(&b), session),
+    }
 }
 
-/// `DELETE /api/v2/mcp`: ends the caller's session.
+/// Stores the session again, not busy, if it is still there; answers whether it was. A registrar's session that was
+/// ended meanwhile takes its participant with it.
+async fn finish_session(state: &crate::state::AppState, id: &str, mut entry: HttpSession, now: i64) -> bool {
+    entry.busy = false;
+    entry.last_us = now;
+    entry.touched = state.services.mcp.tick();
+    let orphan = {
+        let mut map = state.services.mcp.lock();
+        match map.get_mut(id) {
+            Some(stored) => {
+                *stored = entry;
+                return true;
+            }
+            None => entry.participant.filter(|_| !entry.caller.starts_with("participant:")),
+        }
+    };
+    if let Some(pid) = &orphan {
+        let _ = super::participants::remove(state, pid).await;
+    }
+    false
+}
+
+/// `DELETE /api/v2/mcp`: ends the caller's session (and a registrar session's own participant).
 async fn delete_mcp(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
     headers: http::HeaderMap,
-) -> Result<axum::response::Response, crate::errors::V2Error> {
-    let who = caller(&state, &headers).await?;
+) -> Response {
+    let who = match caller(&state, &headers).await {
+        Ok(who) => who,
+        Err(response) => return *response,
+    };
     let asked = headers
         .get(SESSION_HEADER)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    let mut map = state.services.mcp.lock();
-    if map.get(asked).is_some_and(|e| e.caller == who.key()) {
-        map.remove(asked);
-        return Ok(reply(http::StatusCode::NO_CONTENT, None, None));
+    let ended = {
+        let mut map = state.services.mcp.lock();
+        if map.get(asked).is_some_and(|e| e.caller == who.key()) {
+            map.remove(asked)
+        } else {
+            None
+        }
+    };
+    match ended {
+        None => reply(http::StatusCode::NOT_FOUND, None, None),
+        Some(e) => {
+            // A busy session's participant is removed by the request that is still running on it.
+            if !e.busy
+                && let (Caller::Registrar(_), Some(pid)) = (&who, &e.participant)
+            {
+                let _ = super::participants::remove(&state, pid).await;
+            }
+            reply(http::StatusCode::NO_CONTENT, None, None)
+        }
     }
-    Ok(reply(http::StatusCode::NOT_FOUND, None, None))
 }
 
 /// `GET /api/v2/mcp`: there is no server-initiated stream.
-async fn get_mcp() -> axum::response::Response {
+async fn get_mcp() -> Response {
     axum::response::IntoResponse::into_response(http::StatusCode::METHOD_NOT_ALLOWED)
 }
 

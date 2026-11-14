@@ -77,6 +77,7 @@ fn seeded_memory(dir: &std::path::Path) -> MemoryStore {
 
 struct Rig {
     _dir: tempfile::TempDir,
+    clock: Arc<ManualClock>,
     state: AppState,
     router: Router,
     memory: MemoryStore,
@@ -136,6 +137,7 @@ fn rig(with_memory: bool) -> Rig {
     let router = app(state.clone(), Vec::new());
     Rig {
         _dir: dir,
+        clock,
         state,
         router,
         memory,
@@ -300,8 +302,12 @@ async fn a_registrar_hands_out_no_more_than_it_has_and_the_token_works_only_on_m
         StatusCode::FORBIDDEN,
         "no project beyond the registrar's: {refused}"
     );
-    let (status, refused) = register(&r.router, REGISTRAR, json!({"label": "s"})).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "a brain names the machine: {refused}");
+    let (status, refused) = register(&r.router, ADMIN, json!({"label": "s"})).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the owner names the machine: {refused}"
+    );
     let (status, made) = register(
         &r.router,
         REGISTRAR,
@@ -311,6 +317,10 @@ async fn a_registrar_hands_out_no_more_than_it_has_and_the_token_works_only_on_m
     assert_eq!(status, StatusCode::CREATED, "{made}");
     assert_eq!(made["participant"]["projects"], json!(["demo"]));
     assert_eq!(made["participant"]["registered_by"], "brain:registrar");
+    assert_eq!(
+        made["participant"]["machine"], "brain-registrar",
+        "a brain is no machine: it cannot name one and read that machine's memory"
+    );
     let token = made["token"].as_str().unwrap().to_string();
     assert!(token.starts_with("kpt."));
     // The participant token is not a credential of the REST API: no approvals, nodes, cards or v1 routes.
@@ -342,7 +352,20 @@ async fn a_registrar_hands_out_no_more_than_it_has_and_the_token_works_only_on_m
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "a forged participant token is refused");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a forged participant token is refused"
+    );
+    // A participant expires.
+    r.clock.advance_secs(13 * 3600);
+    let ping = json!({"jsonrpc": "2.0", "id": 10, "method": "ping"});
+    let (status, _, _) = send(&r.router, "POST", "/api/v2/mcp", &token, Some(&mcp.session), Some(ping)).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "an expired participant token is refused"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -488,6 +511,21 @@ async fn a_participant_works_only_within_its_projects_and_cannot_publish_or_make
             .unwrap_err()
             .contains("owner registered")
     );
+    // A participant the owner narrowed to one project reads no campaign either: a campaign spans every project.
+    let (_, narrow) = register(
+        &r.router,
+        ADMIN,
+        json!({"label": "narrow", "machine": "mac", "projects": ["demo"]}),
+    )
+    .await;
+    let mut narrow = Mcp::open(&r.router, narrow["token"].as_str().unwrap()).await;
+    assert!(
+        narrow
+            .tool("campaign_brief", json!({"campaign_id": "c1"}))
+            .await
+            .unwrap_err()
+            .contains("every project")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -525,6 +563,18 @@ async fn a_registrar_session_registers_itself_once_and_keeps_its_participant() {
             .contains("project is required"),
         "an owner's participant holds every project, so it names one"
     );
+    // A response from the client needs no answer.
+    let response = json!({"jsonrpc": "2.0", "id": 77, "result": {}});
+    let (status, _, _) = send(
+        &r.router,
+        "POST",
+        "/api/v2/mcp",
+        ADMIN,
+        Some(&owner.session),
+        Some(response),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
     let ended = send(&r.router, "DELETE", "/api/v2/mcp", ADMIN, Some(&owner.session), None).await;
     assert_eq!(ended.0, StatusCode::NO_CONTENT);
     let ping = json!({"jsonrpc": "2.0", "id": 9, "method": "ping"});
@@ -538,4 +588,53 @@ async fn a_registrar_session_registers_itself_once_and_keeps_its_participant() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    // An initialize that names a session the controller no longer has opens a new one.
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-03-26", "clientInfo": {"name": "test"}}});
+    let (status, _, fresh) = send(
+        &r.router,
+        "POST",
+        "/api/v2/mcp",
+        ADMIN,
+        Some(&owner.session),
+        Some(init),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(fresh.is_some_and(|f| f != owner.session));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_caller_cannot_crowd_out_the_sessions_of_another() {
+    let r = rig(true);
+    let other = Mcp::open(&r.router, REGISTRAR).await;
+    let first = Mcp::open(&r.router, ADMIN).await;
+    for _ in 0..kordlet_api::mcp::server::MAX_SESSIONS_PER_CALLER {
+        Mcp::open(&r.router, ADMIN).await;
+    }
+    let ping = json!({"jsonrpc": "2.0", "id": 9, "method": "ping"});
+    let (status, _, _) = send(
+        &r.router,
+        "POST",
+        "/api/v2/mcp",
+        ADMIN,
+        Some(&first.session),
+        Some(ping.clone()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a caller's oldest session goes when it opens one too many"
+    );
+    let (status, _, _) = send(
+        &r.router,
+        "POST",
+        "/api/v2/mcp",
+        REGISTRAR,
+        Some(&other.session),
+        Some(ping),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "another caller's session stays");
 }
