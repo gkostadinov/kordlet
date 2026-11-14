@@ -7,7 +7,10 @@
 //! controller opens it as its own database:
 //!
 //! - typed documents through their v1 form, with the fields kept outside the journal (`jobs.lease_until`,
-//!   `workers.last_seen`) put back from the volatile table;
+//!   `workers.last_seen`) put back from the volatile table, and then the live state the Rust controller keeps in its
+//!   own tables ([`carry_live_state`]): a live job's `lease_until` from the lease table when a beat renewed it later,
+//!   and a worker's `last_seen` from its last recorded contact (`worker_seen`) when that is later, or the time of the
+//!   journal's last event when the worker has none at all, so the column v1's claim reads is never missing;
 //! - a job whose lease is still live gets its plaintext `lease_token` back from the token vault, so a worker that holds
 //!   it keeps working across the handback; every other job keeps the journal's `lease_token_sha256` (v1 reads the
 //!   token with `.get`, and a finished job's token is never presented again);
@@ -24,8 +27,11 @@
 //! A build writes a fresh database beside the old one and renames it into place, so a reader sees either the old
 //! mirror or the new one. The journal position it reflects (the head `seq` when the build started) is stored as the
 //! database's `user_version` in the same file, which v1 never sets. Every build is checked before it is renamed: the
-//! manifest of the rows read back from the new file must equal the manifest of the journal's rows, table by table
-//! (counts and hash roots, [`manifest::manifest_of`]), and every artifact the journal names must be present.
+//! manifest of the rows read back from the new file must equal the manifest of the journal's rows with the live state
+//! carried in, table by table (counts and hash roots, [`manifest::manifest_of`]), and every artifact the journal names
+//! must be present. Both sides are the same rows, so a restored token, a renewed lease and a worker's contact compare
+//! like with like (a token is hashed back to the `lease_token_sha256` it was checked against), and every other column
+//! is still proved to match the journal.
 //!
 //! The controller keeps the mirror current with a service that rebuilds it when the journal moved, at most every
 //! [`REBUILD_EVERY`]; the handback ([`crate::handback`]) builds it once more after the last write.
@@ -37,17 +43,17 @@ use std::time::Duration;
 use base64::Engine;
 use kordlet_domain::engine::Ctx;
 use kordlet_domain::view::View;
-use kordlet_journal::Journal;
 use kordlet_journal::cas::Sha256;
 use kordlet_journal::db::{self, Mode, Pragmas};
-use kordlet_types::{EntityKind, Flag, NewEvent};
+use kordlet_journal::{Journal, ReadPool};
+use kordlet_types::{EntityKind, Flag, NewEvent, TsUs};
 use rusqlite::Connection;
 use rusqlite::types::Value as Sql;
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::import::artifacts::ARTIFACTS_KEY;
-use crate::import::jobs::{lease_live, token_sha256};
+use crate::import::jobs::{epoch_us, lease_live, token_sha256};
 use crate::manifest::{self, ImportError, ImportManifest, JournalRows, TABLES};
 use crate::tokens::TokenVault;
 
@@ -193,10 +199,12 @@ pub fn build_into(journal: &Journal, dir: &Path, opts: &MirrorOpts) -> Result<Mi
         None
     };
 
+    // A worker without any recorded contact gets the time of the journal's last event (the handback's release).
+    let last_event = read.event(watermark)?.map_or(TsUs(0), |e| e.ts);
+    let carried = carry_live_state(&read, &mut rows, vault.as_ref(), last_event)?;
+
     let building = dir.join(format!("{MIRROR_DB}.building"));
     remove_db(&building);
-    let mut tokens_restored = 0;
-    let mut tokens_missing = Vec::new();
     {
         let mut conn = db::open(&building, Mode::ReadWrite, opts.pragmas.clone())?;
         let tx = conn.transaction()?;
@@ -205,16 +213,8 @@ pub fn build_into(journal: &Journal, dir: &Path, opts: &MirrorOpts) -> Result<Mi
         }
         for (table, entries) in &rows {
             let Some(spec) = spec(table) else { continue };
-            for (key, form) in entries.values() {
-                let mut form = form.clone();
-                if table == "jobs" {
-                    match restore_token(&mut form, vault.as_ref())? {
-                        Restored::Yes => tokens_restored += 1,
-                        Restored::Missing => tokens_missing.push(kordlet_types::canonical::canonical_string(key)),
-                        Restored::NotLive => {}
-                    }
-                }
-                insert(&tx, spec, &form)?;
+            for (_, form) in entries.values() {
+                insert(&tx, spec, form)?;
             }
         }
         // v1's AUTOINCREMENT continues after the journal's highest cursor, also when the last events are not rows.
@@ -229,7 +229,7 @@ pub fn build_into(journal: &Journal, dir: &Path, opts: &MirrorOpts) -> Result<Mi
         )?;
         tx.pragma_update(None, "user_version", watermark)?;
         tx.commit()?;
-        check(&conn, &rows)?;
+        check(&conn, &hashed(&rows))?;
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
     }
     let artifacts = link_artifacts(journal, dir)?;
@@ -249,9 +249,9 @@ pub fn build_into(journal: &Journal, dir: &Path, opts: &MirrorOpts) -> Result<Mi
     Ok(MirrorReport {
         path,
         watermark,
-        manifest: manifest::manifest_of(&rows),
-        tokens_restored,
-        tokens_missing,
+        manifest: manifest::manifest_of(&hashed(&rows)),
+        tokens_restored: carried.tokens_restored,
+        tokens_missing: carried.tokens_missing,
         artifacts,
         node_credentials,
     })
@@ -286,6 +286,111 @@ pub fn remove_db(path: &Path) {
 
 fn spec(table: &str) -> Option<&'static manifest::TableSpec> {
     TABLES.iter().find(|t| t.name == table)
+}
+
+/// What [`carry_live_state`] restored.
+#[derive(Debug, Default)]
+struct Carried {
+    tokens_restored: usize,
+    tokens_missing: Vec<String>,
+}
+
+/// Puts the live state the journal's documents do not hold into the rows the mirror writes and checks: each live
+/// job's plaintext token from the vault ([`restore_token`]) and its lease's renewal from the lease table
+/// ([`renew_lease`]), and each worker's last contact ([`last_contact`]).
+fn carry_live_state(
+    read: &ReadPool,
+    rows: &mut JournalRows,
+    vault: Option<&TokenVault>,
+    last_event: TsUs,
+) -> Result<Carried, MirrorError> {
+    let mut carried = Carried::default();
+    if let Some(jobs) = rows.get_mut("jobs") {
+        for (key, form) in jobs.values_mut() {
+            match restore_token(form, vault)? {
+                Restored::Yes => carried.tokens_restored += 1,
+                Restored::Missing => carried
+                    .tokens_missing
+                    .push(kordlet_types::canonical::canonical_string(key)),
+                Restored::NotLive => {}
+            }
+            renew_lease(read, form)?;
+        }
+    }
+    if let Some(workers) = rows.get_mut("workers") {
+        for (_, form) in workers.values_mut() {
+            last_contact(read, form, last_event)?;
+        }
+    }
+    Ok(carried)
+}
+
+/// The rows as the mirror wrote them, in hash form: a restored plaintext token is hashed back to the
+/// `lease_token_sha256` it was checked against, as [`manifest::build`] hashes the rows it reads back.
+fn hashed(rows: &JournalRows) -> JournalRows {
+    let mut out = rows.clone();
+    if let Some(jobs) = out.get_mut("jobs") {
+        for (_, form) in jobs.values_mut() {
+            if let Some(Value::Object(data)) = form.get_mut("data") {
+                crate::import::jobs::hash_token(data);
+            }
+        }
+    }
+    out
+}
+
+/// Seconds as v1 writes `time.time()`.
+fn v1_seconds(us: u64) -> Value {
+    serde_json::Number::from_f64(us as f64 / 1e6).map_or(Value::Null, Value::Number)
+}
+
+/// A live job's `lease_until` from the lease table when the lease of the same attempt runs later than the row says
+/// (a beat renews only the lease table). Compared in microseconds, so an imported lease is left exactly as v1 wrote it.
+fn renew_lease(read: &ReadPool, form: &mut Value) -> Result<(), MirrorError> {
+    let Some(Value::Object(data)) = form.get_mut("data") else {
+        return Ok(());
+    };
+    if !lease_live(data) {
+        return Ok(());
+    }
+    let Some(id) = data.get("id").and_then(Value::as_str).map(str::to_string) else {
+        return Ok(());
+    };
+    let attempt = data.get("attempt").and_then(Value::as_i64).unwrap_or(0);
+    let Some(lease) = read.lease(&id)?.filter(|l| l.attempt == attempt) else {
+        return Ok(());
+    };
+    let row = data.get("lease_until").and_then(epoch_us).unwrap_or(0);
+    if lease.lease_until_us > row {
+        data.insert("lease_until".into(), v1_seconds(lease.lease_until_us));
+    }
+    Ok(())
+}
+
+/// A worker's `last_seen`: its last recorded contact when that is later than the row's, or `last_event` when the row
+/// has none and no contact was recorded, so v1 always finds the field.
+fn last_contact(read: &ReadPool, form: &mut Value, last_event: TsUs) -> Result<(), MirrorError> {
+    let Some(Value::Object(data)) = form.get_mut("data") else {
+        return Ok(());
+    };
+    let Some(id) = data.get("id").and_then(Value::as_str).map(str::to_string) else {
+        return Ok(());
+    };
+    let row = data.get("last_seen").and_then(epoch_us);
+    let seen = read.worker_seen(&id)?.and_then(|(at, _)| u64::try_from(at.0).ok());
+    match (row, seen) {
+        (Some(row), Some(seen)) if seen > row => {
+            data.insert("last_seen".into(), v1_seconds(seen));
+        }
+        (None, Some(seen)) => {
+            data.insert("last_seen".into(), v1_seconds(seen));
+        }
+        (None, None) => {
+            data.insert("last_seen".into(), v1_seconds(u64::try_from(last_event.0).unwrap_or(0)));
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 enum Restored {
@@ -545,14 +650,11 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), MirrorError> {
     Ok(())
 }
 
-/// The mappings of the parity-difference flags that are built. A handback refuses while a flag without one is on
-/// ([`crate::handback`]); the others in `mirror_map` join here as their packages build them.
+/// The mappings of the parity-difference flags, every one `mirror_map` registers (waits, landing, gates, quota, link,
+/// budget), in its fixed order. A handback refuses while a degrade or park flag without one is on, and runs the
+/// `at_handback` of every one whose flag is on ([`crate::handback`]).
 pub fn maps() -> Vec<Box<dyn MirrorMap>> {
-    vec![
-        crate::mirror_map::waits::map(),
-        crate::mirror_map::landing::map(),
-        crate::mirror_map::gates::map(),
-    ]
+    crate::mirror_map::maps()
 }
 
 /// Applies every built mapping to the rows a mirror writes (and checks against), table by table.

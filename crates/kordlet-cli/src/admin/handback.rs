@@ -1,7 +1,8 @@
 //! `kordlet admin handback`: gives authority back to the v1 controller.
 //!
-//! Offline: the controller must be stopped, because the command takes the data directory's lock. It releases the
-//! authority epoch, builds and checks the v1 mirror (`kordlet_compat_v1::handback`), and with `--install-to` copies the
+//! Offline: the controller must be stopped, because the command takes the data directory's lock. With the flags of the
+//! configuration it journals what the mapping of every flag that is on needs and releases the authority epoch in one
+//! transaction, builds and checks the v1 mirror (`kordlet_compat_v1::handback`), and with `--install-to` copies the
 //! mirror into the v1 data directory, keeping the database that was there as `controller.sqlite3.before-handback-<t>`.
 //! The Python controller is started afterwards by the operator; this command starts nothing.
 
@@ -36,11 +37,14 @@ pub fn command() -> Command {
 }
 
 /// Hands back the journal of `data_dir`, holding its lock, and optionally installs the mirror into `install_to`.
+/// `flags` and `config` are the controller's: the handback refuses a flag v1 cannot follow and runs the mapping of
+/// every flag that is on against them.
 pub fn handback_dir(
     data_dir: &Path,
     head_key: Option<Vec<u8>>,
     floor_bytes: u64,
     flags: Flags,
+    config: kordlet_domain::config::Config,
     note: Option<String>,
     install_to: Option<&Path>,
 ) -> Result<Value, Failure> {
@@ -50,6 +54,7 @@ pub fn handback_dir(
     let journal = controller::open_journal(data_dir, clock, head_key, floor_bytes)?;
     let opts = HandbackOpts {
         flags,
+        config,
         now,
         note,
         ..HandbackOpts::default()
@@ -67,6 +72,7 @@ pub fn handback_dir(
     };
     Ok(json!({
         "released_epoch": report.released_epoch,
+        "mapped_events": report.mapped_events,
         "mirror": serde_json::to_value(&report.mirror)?,
         "installed": installed,
     }))
@@ -80,12 +86,18 @@ fn run_handback(matches: &ArgMatches) -> Result<(), Failure> {
         Some(c) => (c.head_key(&grant)?, c.limits.disk_floor_mib * 1024 * 1024),
         None => (None, kordlet_journal::reserve::MIN_FREE_BYTES),
     };
+    // The controller's flags and decider configuration: without a configuration file every flag is off.
+    let (flags, config) = match &target.config {
+        Some(c) => (c.flags.clone(), c.domain_config()),
+        None => (Flags::none(), kordlet_domain::config::Config::default()),
+    };
     let install_to = matches.get_one::<String>("install-to").map(|p| cwd.join(p));
     let report = handback_dir(
         &target.data_dir,
         head_key,
         floor,
-        Flags::none(),
+        flags,
+        config,
         matches.get_one::<String>("note").cloned(),
         install_to.as_deref(),
     )?;
@@ -107,12 +119,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let data = dir.path().join("state");
         let v1 = dir.path().join("v1-data");
-        let report = handback_dir(&data, None, 0, Flags::none(), None, Some(&v1)).expect("hands back");
+        let report =
+            handback_dir(&data, None, 0, Flags::none(), Default::default(), None, Some(&v1)).expect("hands back");
         assert_eq!(report["released_epoch"], Value::Null);
         assert_eq!(report["installed"]["kept"], Value::Null);
         assert!(v1.join("controller.sqlite3").is_file());
         // The lock was released: a second run works and keeps the first install beside.
-        let again = handback_dir(&data, None, 0, Flags::none(), None, Some(&v1));
+        let again = handback_dir(&data, None, 0, Flags::none(), Default::default(), None, Some(&v1));
         // Two runs in the same second would collide on the kept name; that is refused, never overwritten.
         if let Ok(again) = again {
             assert!(again["installed"]["kept"].is_string());

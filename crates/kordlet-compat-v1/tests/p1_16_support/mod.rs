@@ -81,6 +81,15 @@ impl Server {
 
     /// Starts with entity documents and lease rows already in the journal.
     pub async fn start_with(seed: Vec<EntityDoc>, leases: Vec<kordlet_types::LeaseState>) -> Server {
+        Server::start_flagged(seed, leases, kordlet_types::Flags::none()).await
+    }
+
+    /// [`Server::start_with`] with flags on, and the services they start (the link v2 hub with `LinkV2`).
+    pub async fn start_flagged(
+        seed: Vec<EntityDoc>,
+        leases: Vec<kordlet_types::LeaseState>,
+        flags: kordlet_types::Flags,
+    ) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(Fixed(AtomicI64::new(NOW_S * TsUs::SECOND)));
         let mut opts = OpenOpts::new(clock.clone());
@@ -130,7 +139,11 @@ impl Server {
             ],
         };
         let auth = Auth::new(journal.clone(), clock.clone(), settings, tokens, Vec::new());
-        let handle = kordlet_testkit::sut::start_controller(journal.clone(), clock);
+        let config = kordlet_controller::Config {
+            flags,
+            ..kordlet_controller::Config::default()
+        };
+        let handle = kordlet_testkit::sut::start_controller_with(config, journal.clone(), clock);
         let state = AppState {
             controller: handle.clone(),
             journal: journal.clone(),

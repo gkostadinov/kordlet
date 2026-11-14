@@ -2,5 +2,5 @@
 package = "P3-01"
 
 [added]
-kordlet-compat-v1 = 7
+kordlet-compat-v1 = 9
 kordlet-cli = 1

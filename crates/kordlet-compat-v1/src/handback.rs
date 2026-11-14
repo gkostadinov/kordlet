@@ -7,25 +7,39 @@
 //!    flag needs none), while any attempt is `disconnected` or `suspended`, states v1 cannot represent, and while a
 //!    landing entry is in its critical section (push, pull request, checks, merge, proof: the handback waits for it
 //!    to end);
-//! 2. journals `system.authority_released` for the open authority epoch, in the same transaction that closes it, so a
-//!    controller started on this journal again sees that v1 held authority since;
+//! 2. in one transaction: runs the [`crate::mirror::MirrorMap::at_handback`] of every mapping whose flag is on, in the
+//!    order of [`crate::mirror::maps`], against the journal's state as that transaction reads it (a domain `Ctx` over
+//!    a `TxView`, which also reads the volatile values such as the link v2 beats), journals the events they return and
+//!    folds them into the stored documents, then journals `system.authority_released` for the open authority epoch
+//!    and closes it, so a controller started on this journal again sees that v1 held authority since. The mappings'
+//!    events come before the release, and a crash leaves either all of it or none. With no open epoch (the journal
+//!    never took authority, or a handback already released it) nothing is journaled: v2 decided nothing a mapping
+//!    would have to translate, and a journal without authority must not be written;
 //! 3. builds the mirror ([`crate::mirror::build`]) after that last write and checks it three ways: the database against
 //!    the journal's rows, every artifact the journal names present, and the mirror's watermark equal to the head;
 //! 4. optionally installs the mirror into a v1 data directory ([`install`]): the v1 database there is kept beside as
 //!    `controller.sqlite3.before-handback-<time>`, never overwritten in place.
 //!
 //! Running jobs carry across: a worker that holds a live lease keeps its plaintext token in the mirror, so its next
-//! heartbeat to the Python controller is accepted.
+//! heartbeat to the Python controller is accepted. That holds for a worker on link v2 too: it takes every attempt
+//! through the v1 claim route after accepting an offer, and that route puts the token in the vault
+//! ([`crate::tokens`]).
 
 use std::path::{Path, PathBuf};
 
-use kordlet_journal::Journal;
+use kordlet_controller::tx_view::{Catalog, TxView};
+use kordlet_controller::writer_loop::fold_envelopes;
+use kordlet_domain::config::Config;
+use kordlet_domain::engine::Ctx;
+use kordlet_journal::{Journal, Tx};
+use kordlet_secrets::sign::OsEntropy;
 use kordlet_types::events::system::{AuthorityReleased, SystemEvent};
 use kordlet_types::{EntityKind, Event, Flag, Flags, NewEvent, TsUs};
 use rusqlite::OptionalExtension;
 use serde::Serialize;
 
-use crate::mirror::{self, MIRROR_DB, MirrorError, MirrorOpts, MirrorReport};
+use crate::mirror::{self, MIRROR_DB, MirrorError, MirrorMap, MirrorOpts, MirrorReport};
+use crate::shadow::NoPrompts;
 
 /// The stream `system.authority_released` is journaled on.
 pub const AUTHORITY_STREAM: &str = "system:authority";
@@ -69,6 +83,8 @@ pub struct HandbackOpts {
     pub mirror: MirrorOpts,
     /// The flags that are on in the controller's configuration.
     pub flags: Flags,
+    /// The configuration the deciders read, which the mappings' `at_handback` read too.
+    pub config: Config,
     /// The time the release is journaled at.
     pub now: TsUs,
     /// A note stored with the released epoch.
@@ -80,6 +96,8 @@ pub struct HandbackOpts {
 pub struct HandbackReport {
     /// The epoch released, or `None` when the journal never took authority (a sidecar's journal).
     pub released_epoch: Option<i64>,
+    /// The events the mappings' `at_handback` journaled before the release.
+    pub mapped_events: usize,
     /// The checked mirror the Python controller is started on.
     pub mirror: MirrorReport,
 }
@@ -89,7 +107,10 @@ pub fn handback(journal: &Journal, opts: &HandbackOpts) -> Result<HandbackReport
     refuse_unmapped(&opts.flags)?;
     refuse_open_attempts(journal)?;
     refuse_landing_in_flight(journal)?;
-    let released_epoch = release(journal, opts)?;
+    let (released_epoch, mapped_events) = match release(journal, opts)? {
+        Some((epoch, mapped)) => (Some(epoch), mapped),
+        None => (None, 0),
+    };
     let report = mirror::build(journal, &opts.mirror)?;
     let head = journal.readers().head()?.map_or(0, |h| h.seq);
     if report.watermark != head {
@@ -100,8 +121,29 @@ pub fn handback(journal: &Journal, opts: &HandbackOpts) -> Result<HandbackReport
     }
     Ok(HandbackReport {
         released_epoch,
+        mapped_events,
         mirror: report,
     })
+}
+
+/// The mappings whose flag is on, in the order of [`mirror::maps`].
+fn active_maps(flags: &Flags) -> Vec<Box<dyn MirrorMap>> {
+    mirror::maps().into_iter().filter(|m| flags.on(m.flag())).collect()
+}
+
+/// The events of every active mapping's `at_handback`, decided on the transaction's own state.
+fn mapped(tx: &Tx<'_>, catalog: &Catalog, maps: &[Box<dyn MirrorMap>], opts: &HandbackOpts) -> Vec<NewEvent> {
+    let view = TxView::new(tx, catalog);
+    let mut entropy = OsEntropy;
+    let mut ctx = Ctx {
+        view: &view,
+        now: opts.now,
+        config: &opts.config,
+        flags: &opts.flags,
+        prompts: &NoPrompts,
+        entropy: &mut entropy,
+    };
+    maps.iter().flat_map(|m| m.at_handback(&mut ctx)).collect()
 }
 
 fn refuse_unmapped(flags: &Flags) -> Result<(), HandbackError> {
@@ -150,8 +192,9 @@ fn refuse_landing_in_flight(journal: &Journal) -> Result<(), HandbackError> {
     }
 }
 
-/// Closes the open authority epoch and journals the release with it; `None` when no epoch is open.
-fn release(journal: &Journal, opts: &HandbackOpts) -> Result<Option<i64>, HandbackError> {
+/// Journals the active mappings' handback events, then closes the open authority epoch and journals the release, all
+/// in one transaction; answers the epoch and the number of mapped events, or `None` when no epoch is open.
+fn release(journal: &Journal, opts: &HandbackOpts) -> Result<Option<(i64, usize)>, HandbackError> {
     let epoch = journal.readers().epoch()?;
     if epoch == 0 {
         return Ok(None);
@@ -170,9 +213,19 @@ fn release(journal: &Journal, opts: &HandbackOpts) -> Result<Option<i64>, Handba
     };
     let note = opts.note.clone().unwrap_or_else(|| "handback to v1".to_string());
     let now = opts.now;
-    journal
+    let maps = active_maps(&opts.flags);
+    // Offline under the directory's lock: the catalog of stored documents cannot move before the transaction reads.
+    let catalog = Catalog::load(&journal.readers())?;
+    let ctx_opts = opts.clone();
+    let mapped_events = journal
         .writer()
         .submit(move |tx| {
+            let events = mapped(tx, &catalog, &maps, &ctx_opts);
+            let count = events.len();
+            if !events.is_empty() {
+                let envelopes = tx.append(events, now)?;
+                fold_envelopes(tx, &envelopes)?;
+            }
             tx.authority_release(epoch, &note, now)?;
             tx.append(
                 vec![NewEvent {
@@ -188,11 +241,12 @@ fn release(journal: &Journal, opts: &HandbackOpts) -> Result<Option<i64>, Handba
                 }],
                 now,
             )?;
-            Ok(())
+            Ok(count)
         })
         .wait()
-        .map_err(|e| HandbackError::Release(e.to_string()))?;
-    Ok(Some(epoch))
+        .map_err(|e| HandbackError::Release(e.to_string()))?
+        .value;
+    Ok(Some((epoch, mapped_events)))
 }
 
 /// What [`install`] did.
