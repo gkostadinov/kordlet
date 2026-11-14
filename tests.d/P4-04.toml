@@ -3,3 +3,4 @@ package = "P4-04"
 
 [added]
 kordlet-domain = 4
+kordlet-sim = 5
