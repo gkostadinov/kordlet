@@ -5,12 +5,11 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
 
-use kordlet_exec::contract::{Delivery, Executor, SandboxMode, SessionSpec, TurnInput};
+use kordlet_exec::contract::{Executor, SandboxMode, SessionSpec};
 use kordlet_exec::events::{EntryKind, ExecEvent};
 use kordlet_exec::omp::rpc::{OmpOptions, OmpRpc};
 use kordlet_exec::probe::{Env, ProbeRunner};
 use kordlet_exec::registry::{Approvals, ExecutorConfig, Registry};
-use kordlet_exec::steer::SteerMode;
 use kordlet_proc::run::{RunResult, Runner, Scripted, ScriptedRunner};
 use kordlet_proc::sandbox::profile::SandboxLayer;
 use kordlet_testkit::sut::test_grant;
@@ -262,6 +261,8 @@ async fn refusals_are_decided_before_any_process_starts() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_steer_reaches_the_running_turn_and_the_session_ends_when_input_closes() {
+    use kordlet_exec::contract::{Delivery, TurnInput};
+    use kordlet_exec::steer::SteerMode;
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("omp");
