@@ -594,7 +594,9 @@ pub fn restart_with_running_jobs(seed: u64) -> Incident {
     let before = (flow.sim.world().log().len(), flow.handovers);
     let again = flow.complete("worker-1", &job, result);
     assert!(again.is_ok(), "a replayed completion is idempotent: {again:?}");
-    // A handover just before the replay starts a new journal (`seeds::handback`); the receipt still answers it.
+    // A handover just before the replay starts a new journal (`seeds::handback`), so the log lengths do not
+    // compare; the receipt moved with it and still answers the replay (asserted above), and the handback seeds check
+    // that the step completed once and the flow ended as it does without the handover.
     if flow.handovers == before.1 {
         assert_eq!(
             flow.sim.world().log().len(),

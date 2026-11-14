@@ -34,6 +34,10 @@ pub const MAX_SUBSCRIPTIONS: usize = 20;
 pub const SEND_DEADLINE: Duration = Duration::from_secs(25);
 /// The most fan-outs at once; more wait for a turn without holding back the event loop.
 pub const MAX_FAN_OUTS: usize = 4;
+/// The most fan-outs that may wait for a turn. Beyond it a new push is skipped: every push says only that something
+/// needs the owner, and the inbox shows all of it, so a long-dead push service never builds a backlog that arrives
+/// minutes late.
+pub const MAX_WAITING_FAN_OUTS: usize = 32;
 
 /// One browser subscription.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,6 +266,7 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
     }
     let handle = deps.handle.clone();
     let turns = Arc::new(tokio::sync::Semaphore::new(MAX_FAN_OUTS));
+    let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let task = tokio::spawn(async move {
         let mut after = journal.readers().head().ok().flatten().map_or(0, |h| h.seq);
         loop {
@@ -271,13 +276,21 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
                     StreamItem::Event(e) => {
                         after = e.seq;
                         if let Some(body) = push_for(&e.kind, &e.stream, &e.payload) {
+                            use std::sync::atomic::Ordering::SeqCst;
+                            if queued.fetch_add(1, SeqCst) >= MAX_FAN_OUTS + MAX_WAITING_FAN_OUTS {
+                                queued.fetch_sub(1, SeqCst);
+                                tracing::warn!(target: "kordlet::push", seq = e.seq, "push backlog full; this push is skipped");
+                                continue;
+                            }
                             // Beside the loop: the next event is read while the push services answer.
-                            let (journal, sender, turns) = (journal.clone(), sender.clone(), turns.clone());
+                            let (journal, sender, turns, queued) =
+                                (journal.clone(), sender.clone(), turns.clone(), queued.clone());
                             tokio::spawn(async move {
-                                let Ok(_turn) = turns.acquire_owned().await else {
-                                    return;
-                                };
-                                let _ = tokio::task::spawn_blocking(move || fan_out(&journal, &sender, &body)).await;
+                                if let Ok(_turn) = turns.acquire_owned().await {
+                                    let _ =
+                                        tokio::task::spawn_blocking(move || fan_out(&journal, &sender, &body)).await;
+                                }
+                                queued.fetch_sub(1, SeqCst);
                             });
                         }
                     }

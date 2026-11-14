@@ -43,8 +43,9 @@ fn text(value: &Value, key: &str) -> String {
     value.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-/// How a flow ended, in terms that do not depend on generated ids: every run's request, status and the stage and
-/// status of each of its steps, and every card's title and lane, each list sorted.
+/// How a flow ended, in terms that do not depend on generated ids: every run's request, status, summary and
+/// verified commit, the stage, status, attempt and result of each of its steps, and every card's title and lane,
+/// each list sorted.
 pub fn outcome(flow: &EngineFlow) -> Value {
     let world = flow.sim.world();
     let mut runs: Vec<Value> = world
@@ -53,9 +54,18 @@ pub fn outcome(flow: &EngineFlow) -> Value {
             let steps: Vec<Value> = flow
                 .steps(&d.id)
                 .iter()
-                .map(|s| json!([text(s, "stage"), text(s, "status")]))
+                .map(|s| {
+                    json!([
+                        text(s, "stage"),
+                        text(s, "status"),
+                        s.get("attempt"),
+                        s.get("result").and_then(|r| r.get("ok")),
+                        s.get("result").and_then(|r| r.get("summary"))
+                    ])
+                })
                 .collect();
-            json!({"idea": text(&d.doc, "idea"), "status": text(&d.doc, "status"), "steps": steps})
+            json!({"idea": text(&d.doc, "idea"), "status": text(&d.doc, "status"), "summary": text(&d.doc, "summary"),
+                "verified_commit": text(&d.doc, "verified_commit"), "steps": steps})
         })
         .collect();
     runs.sort_by_key(Value::to_string);

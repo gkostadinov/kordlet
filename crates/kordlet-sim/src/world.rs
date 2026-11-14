@@ -50,6 +50,21 @@ pub fn declared_indexes() -> Vec<IndexSpec> {
 /// observed there. In production a read-back probe brings this back as a submission; the world commits it directly.
 pub const TARGET_KIND: EntityKind = EntityKind::new("sim_target");
 
+/// The kinds of document a flip or a handback moves in parity mode: the ones v1's own tables hold
+/// ([`World::handed_over`]).
+pub const HANDED_OVER_KINDS: [&str; 10] = [
+    "run",
+    "step",
+    "card",
+    "message",
+    "worker",
+    "node",
+    "project",
+    "settings",
+    "brainstorm",
+    "session",
+];
+
 /// The actor of everything the world itself commits: seeds and forge observations.
 pub const WORLD_ACTOR: &str = "system";
 
@@ -581,9 +596,24 @@ impl World {
     /// - each worker's last contact and the idempotency receipts, which both controllers keep in their database.
     ///
     /// What lives only in one process stays behind: the outbox, the throttle stamps and counters, the timers. The
-    /// forge is outside both controllers, so it is the same forge, observations not yet seen included. The epoch
-    /// moves on.
+    /// forge is outside both controllers, so it is the same forge, observations not yet seen included; its read-back
+    /// observations ([`TARGET_KIND`]) come along, as the next controller's probe reads the same heads again. The
+    /// epoch moves on.
+    ///
+    /// This is the parity model: only kinds v1's tables hold ([`HANDED_OVER_KINDS`]) move. A document of any other
+    /// kind is Rust-only state that only a mirror map translates (`kordlet-compat-v1/src/mirror_map`), so it is
+    /// refused here rather than copied.
     pub fn handed_over(&self) -> Result<World, String> {
+        if let Some(d) = self
+            .docs
+            .iter()
+            .find(|d| !HANDED_OVER_KINDS.contains(&d.kind.as_str()) && d.kind != TARGET_KIND)
+        {
+            return Err(format!(
+                "a {} document is Rust-only state; a handback of it needs its mirror map",
+                d.kind.as_str()
+            ));
+        }
         let mut next = World::new(self.clock.clone(), self.config.clone(), self.flags.clone());
         next.epoch = self.epoch + 1;
         next.forge = self.forge.clone();

@@ -36,7 +36,8 @@ function inline(s) {
  * @param {string} text
  */
 export function renderMarkdown(text) {
-  const lines = escapeHtml(text.replace(/\r\n/g, "\n")).split("\n");
+  // The two characters `inline` uses as placeholders never come from the text itself.
+  const lines = escapeHtml(text.replace(/\r\n/g, "\n").replace(/[\u0000\u0001]/g, "")).split("\n");
   /** @type {string[]} */
   const out = [];
   /** @type {string[]} */

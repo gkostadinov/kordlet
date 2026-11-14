@@ -30,3 +30,9 @@ test("escaping and the URL rules hold", () => {
     "a quote stays escaped inside the href",
   );
 });
+
+test("placeholder characters in the text are dropped, never rendered as a missing link or code span", () => {
+  const html = renderMarkdown("a \u00010\u0001 b \u00000\u0000 c");
+  assert.equal(html.includes("undefined"), false);
+  assert.match(html, /a 0 b 0 c/);
+});
