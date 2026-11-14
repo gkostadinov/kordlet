@@ -126,13 +126,65 @@ pub fn fetch(endpoint: &Endpoint, path_and_query: &str) -> Result<(u16, Value), 
     })
 }
 
-/// The error text of a failed reply.
+/// The error text of a failed reply: v1's `{"error": text}` or v2's envelope `{"error": {"code", "message"}}`.
 pub fn failure(status: u16, body: &Value) -> String {
-    let text = body
-        .get("error")
+    let error = body.get("error");
+    let text = error
         .and_then(Value::as_str)
+        .or_else(|| error.and_then(|e| e.get("message")).and_then(Value::as_str))
         .unwrap_or("the controller refused the request");
-    format!("{status}: {text}")
+    match error.and_then(|e| e.get("code")).and_then(Value::as_str) {
+        Some(code) => format!("{status} {code}: {text}"),
+        None => format!("{status}: {text}"),
+    }
+}
+
+/// The origin of a base URL (`scheme://host[:port]`), which a v2 mutation sends as `Origin`.
+pub fn origin_of(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let host = rest.split('/').next().unwrap_or(rest);
+    format!("{scheme}://{host}")
+}
+
+/// A fresh idempotency key for one invocation of a command.
+pub fn new_key() -> String {
+    let mut bytes = [0u8; 12];
+    let _ = getrandom_fill(&mut bytes);
+    format!("cli-{}", hex_of(&bytes))
+}
+
+fn getrandom_fill(bytes: &mut [u8]) -> Result<(), ()> {
+    use kordlet_types::Entropy;
+    kordlet_secrets::sign::OsEntropy.fill(bytes);
+    Ok(())
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// One authenticated v2 mutation (a POST): JSON body, an idempotency key and the endpoint's origin (or
+/// `KORDLET_ORIGIN` when passkeys pin another one).
+pub fn send(endpoint: &Endpoint, path: &str, body: &Value, key: &str) -> Result<(u16, Value), String> {
+    let origin = std::env::var("KORDLET_ORIGIN").unwrap_or_else(|_| origin_of(&endpoint.url));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("no runtime: {e}"))?;
+    runtime.block_on(async {
+        let client = Client::new(NetPolicy::new());
+        let grant = LiveGrant::issue("owner command");
+        let url = format!("{}{}", endpoint.url, path);
+        let request = Request::post(&url)
+            .and_then(|r| r.bearer(&endpoint.token))
+            .and_then(|r| r.header("origin", &origin))
+            .and_then(|r| r.header("idempotency-key", key))
+            .map_err(|e| e.to_string())?
+            .json(body)
+            .timeout(Duration::from_secs(30));
+        let response = client.send(&grant, request).await.map_err(|e| e.to_string())?;
+        Ok((response.status.as_u16(), response.json().unwrap_or(Value::Null)))
+    })
 }
 
 /// The text of an answer card: its markdown, then where it came from.
