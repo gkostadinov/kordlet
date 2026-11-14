@@ -2,5 +2,5 @@
 package = "P10-04"
 
 [added]
-kordlet-api = 2
+kordlet-api = 3
 kordlet-testkit = 1

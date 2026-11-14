@@ -7,7 +7,10 @@
 //! - `GET /api/v2/learning/changed`: every move, newest first;
 //! - `GET /api/v2/learning/reverted`: rollbacks, by a monitor or the owner;
 //! - `POST /api/v2/learning/<id>/undo`: puts a scope back to what it was before its latest move (`<id>` is
-//!   `<scope>@<microseconds>` of that move; an older move is refused).
+//!   `<scope>@<microseconds>` of that move; an older move is refused);
+//! - `GET /api/v2/learning/scopes`: the eval plane's isolation level and, per scope, what it decided and its power
+//!   curve, read from `eval.db` read-only (`KORDLET_EVAL_DIR`). Where the eval directory belongs to its own OS
+//!   user, the controller cannot read it and the answer says so: this view never weakens that isolation.
 
 use axum::Router;
 use axum::extract::{Path, State};
@@ -159,8 +162,45 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 }
 
 /// Registration point: the routes this module serves.
+/// What the scopes view answers for an eval directory: `available` false with the reason when there is none or it
+/// cannot be read.
+pub fn scopes_answer(dir: Option<&std::path::Path>) -> Value {
+    let unavailable = |why: &str| serde_json::json!({"available": false, "reason": why});
+    let Some(dir) = dir else {
+        return unavailable("No eval directory is configured on this controller (KORDLET_EVAL_DIR).");
+    };
+    if !dir.join(kordlet_eval::store::DB_FILE).exists() {
+        return unavailable(
+            "The eval plane has no records here, or its directory belongs to its own OS user and the controller cannot read it.",
+        );
+    }
+    let store = match kordlet_eval::store::EvalStore::open_read_only(dir) {
+        Ok(s) => s,
+        Err(_) => return unavailable("The eval directory is not readable by the controller (it is isolated)."),
+    };
+    match store.report() {
+        Ok(rows) => serde_json::json!({
+            "available": true,
+            "isolation": store.meta("isolation"),
+            "custody": store.meta("custody"),
+            "scopes": rows,
+        }),
+        Err(_) => unavailable("The eval records could not be read."),
+    }
+}
+
+async fn get_scopes(State(state): State<AppState>, caller: Identity) -> Result<Response, ApiError> {
+    require_owner(&caller)?;
+    let dir = state.services.eval_dir.clone();
+    let answer = tokio::task::spawn_blocking(move || scopes_answer(dir.as_deref()))
+        .await
+        .map_err(|_| ApiError::Internal)?;
+    Ok(json_reply(StatusCode::OK, &answer))
+}
+
 pub fn routes() -> axum::Router<crate::state::AppState> {
     Router::new()
+        .route("/api/v2/learning/scopes", get(get_scopes))
         .route("/api/v2/learning/{which}", get(get_list))
         .route("/api/v2/learning/{id}/undo", post(post_undo))
 }
@@ -169,6 +209,28 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_scopes_view_reads_eval_db_or_says_why_it_cannot() {
+        assert_eq!(scopes_answer(None)["available"], false);
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(scopes_answer(Some(dir.path()))["available"], false, "no eval.db yet");
+        {
+            let store = kordlet_eval::store::EvalStore::open(
+                dir.path(),
+                kordlet_eval::modes::Custody::SharedUser,
+                kordlet_eval::isolation::IsolationLevel::SandboxOnly,
+            )
+            .unwrap();
+            store
+                .record_power_curve("project:demo", &[(20, 0.4), (40, 0.8)])
+                .unwrap();
+        }
+        let answer = scopes_answer(Some(dir.path()));
+        assert_eq!(answer["available"], true);
+        assert_eq!(answer["isolation"], "sandbox_only");
+        assert_eq!(answer["custody"], "shared_user");
+    }
 
     const DAY: i64 = 86_400 * 1_000_000;
 

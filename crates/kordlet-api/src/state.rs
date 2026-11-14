@@ -55,6 +55,8 @@ pub struct Services {
     pub memory: Option<MemoryStore>,
     /// The MCP sessions of the HTTP transport.
     pub mcp: crate::mcp::server::HttpSessions,
+    /// The eval plane's directory on this host (`KORDLET_EVAL_DIR`), read only by the owner's Learning view.
+    pub eval_dir: Option<std::path::PathBuf>,
 }
 
 /// The memory store, one connection behind a lock, used off the async threads.

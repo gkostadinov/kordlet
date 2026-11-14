@@ -78,6 +78,7 @@ test("approvals with what they would do, memory and learning", async ({ page }) 
   const learning = page.locator('[data-region="learning"]');
   await expect(learning.getByRole("tab")).toHaveText(["Learned", "Trying", "Every change", "Reverted"]);
   await expect(learning.locator(".changes")).toContainText("Nothing here yet.");
+  await expect(learning.locator(".learning-scopes")).toContainText("No eval directory is configured");
   await learning.getByRole("tab", { name: "Reverted" }).click();
   await expect(learning.getByRole("tab", { name: "Reverted" })).toHaveAttribute("aria-selected", "true");
 

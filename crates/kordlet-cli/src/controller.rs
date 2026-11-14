@@ -359,6 +359,8 @@ async fn run_controller(boot: Boot) -> Result<(), Failure> {
         v1_classify: Some(v1_classify),
         services: Arc::new(kordlet_api::state::Services {
             memory: open_memory(&config.server.data_dir),
+            // The same setting `kordlet eval report` reads.
+            eval_dir: std::env::var_os("KORDLET_EVAL_DIR").map(std::path::PathBuf::from),
             ..Default::default()
         }),
     };
