@@ -246,8 +246,17 @@ pub fn start_controller(
     journal: kordlet_journal::Journal,
     clock: std::sync::Arc<dyn kordlet_types::Clock>,
 ) -> kordlet_controller::Handle {
+    start_controller_with(kordlet_controller::Config::default(), journal, clock)
+}
+
+/// [`start_controller`] with a configuration of the test's own (projects, flags).
+pub fn start_controller_with(
+    config: kordlet_controller::Config,
+    journal: kordlet_journal::Journal,
+    clock: std::sync::Arc<dyn kordlet_types::Clock>,
+) -> kordlet_controller::Handle {
     kordlet_controller::start(
-        kordlet_controller::Config::default(),
+        config,
         journal,
         kordlet_kit::Kit::load_embedded(),
         clock,

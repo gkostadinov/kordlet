@@ -38,6 +38,21 @@ async fn post_reconcile(
     }
 }
 
+/// `GET /api/v2/runs/<id>`: a run with its steps (`kordlet_types::api::runs::RunView`).
+async fn get_run(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+) -> Result<Response, crate::errors::V2Error> {
+    require_owner(&caller)?;
+    let live = state.controller.live();
+    let run = super::cards::run_view(&*live, &id).ok_or(ApiError::NotFound)?;
+    Ok(json_reply(
+        StatusCode::OK,
+        &serde_json::to_value(&run).unwrap_or(serde_json::Value::Null),
+    ))
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -50,5 +65,7 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 
 /// Registration point: the routes this module serves.
 pub fn routes() -> axum::Router<crate::state::AppState> {
-    Router::new().route("/api/v2/effects/{id}/reconcile", post(post_reconcile))
+    Router::new()
+        .route("/api/v2/effects/{id}/reconcile", post(post_reconcile))
+        .route("/api/v2/runs/{id}", axum::routing::get(get_run))
 }

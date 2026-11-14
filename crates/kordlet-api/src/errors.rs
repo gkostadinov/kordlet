@@ -303,3 +303,72 @@ mod tests {
         }
     }
 }
+
+/// An error of `/api/v2`: the same causes as [`ApiError`], answered with the one v2 envelope
+/// (`kordlet_types::api::common::ErrorEnvelope`), `{"error": {"code", "message", "detail"}}`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct V2Error {
+    pub cause: ApiError,
+    pub code: Option<&'static str>,
+    pub detail: Option<Value>,
+}
+
+impl V2Error {
+    /// An error with its own stable code, beside the cause's status.
+    pub fn coded(cause: ApiError, code: &'static str) -> V2Error {
+        V2Error {
+            cause,
+            code: Some(code),
+            detail: None,
+        }
+    }
+
+    pub fn with_detail(mut self, detail: Value) -> V2Error {
+        self.detail = Some(detail);
+        self
+    }
+
+    /// The stable code: the one given, else the status's.
+    pub fn code(&self) -> &'static str {
+        if let Some(code) = self.code {
+            return code;
+        }
+        match self.cause {
+            ApiError::BadRequest(_) => "bad_request",
+            ApiError::Auth(_) => "auth",
+            ApiError::Forbidden(_) => "forbidden",
+            ApiError::Conflict(_) => "conflict",
+            ApiError::NotFound | ApiError::NotFoundText(_) => "not_found",
+            ApiError::UnknownRoute => "unknown_route",
+            ApiError::RateLimited(_) => "rate_limited",
+            ApiError::Internal => "internal",
+        }
+    }
+}
+
+impl<E: Into<ApiError>> From<E> for V2Error {
+    fn from(e: E) -> V2Error {
+        V2Error {
+            cause: e.into(),
+            code: None,
+            detail: None,
+        }
+    }
+}
+
+impl IntoResponse for V2Error {
+    fn into_response(self) -> Response {
+        let mut envelope = kordlet_types::api::common::ErrorEnvelope::new(self.code(), self.cause.message());
+        if let Some(detail) = self.detail {
+            envelope = envelope.with_detail(detail);
+        }
+        let body = serde_json::to_value(&envelope).unwrap_or(Value::Null);
+        let mut response = json_reply(self.cause.status(), &body);
+        if matches!(self.cause, ApiError::RateLimited(_)) {
+            response
+                .headers_mut()
+                .insert(http::header::RETRY_AFTER, HeaderValue::from_static("60"));
+        }
+        response
+    }
+}

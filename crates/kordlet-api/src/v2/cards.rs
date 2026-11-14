@@ -1,4 +1,369 @@
-//! Cards. Not built yet.
+//! Cards in `/api/v2` (`ARCHITECTURE.md` 9.1, BUILD_PLAN P10-01):
+//!
+//! - `GET /api/v2/cards[?project=&lane=&limit=&cursor=]`: the board's cards, most recently changed first.
+//! - `GET /api/v2/cards/<id>`: one card.
+//! - `POST /api/v2/cards`: a new card. The owner only; an `Idempotency-Key` header and the exact `Origin` are required.
+//!   The same key with the same body answers the card it made the first time; with another body, 409.
+//! - `GET /api/v2/cards/<id>/runs`: the card's runs with their steps.
+//! - `POST /api/v2/cards/<id>/steers`: the owner's guidance, addressed to the card. It goes to the step of the card's
+//!   run that is running a steerable stage now; `redirect` is an interrupt whose text says to drop the current
+//!   approach. With nothing running, 409 `not_running`.
+//!
+//! Every answer is a typed shape of `kordlet_types::api`; every failure is the v2 error envelope.
+
+use axum::Router;
+use axum::extract::{Path, Query, State};
+use axum::response::Response;
+use axum::routing::{get, post};
+use http::{HeaderMap, StatusCode};
+use kordlet_domain::{Actor, Command, Reply, Submission, View};
+use kordlet_types::api::cards::{CardCreate, CardView, SteerDelivery, SteerMode, SteerRequest, SteerView};
+use kordlet_types::api::common::{IDEMPOTENCY_HEADER, Page, valid_idempotency_key};
+use kordlet_types::api::runs::{RunView, StepView};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use super::ask::{require_owner, text};
+use crate::auth::identity::Identity;
+use crate::errors::{ApiError, V2Error, json_reply};
+use crate::state::AppState;
+
+/// The stages a steer can reach (v1's steerable stages).
+const STEERABLE: [&str; 4] = ["implement", "plan", "review", "answer"];
+/// The most cards one page holds.
+const MAX_PAGE: usize = 200;
+
+fn opt(doc: &Value, key: &str) -> Option<String> {
+    Some(text(doc, key).to_string()).filter(|s| !s.is_empty())
+}
+
+/// The v2 shape of a stored card document.
+pub fn card_view(view: &dyn View, doc: &Value) -> CardView {
+    let run_id = opt(doc, "run_id");
+    let run_status = run_id
+        .as_deref()
+        .and_then(|id| view.run(id))
+        .map(|r| r.to_v1())
+        .and_then(|r| opt(&r, "status"));
+    CardView {
+        id: text(doc, "id").to_string(),
+        project: text(doc, "project").to_string(),
+        title: text(doc, "title").to_string(),
+        description: text(doc, "description").to_string(),
+        lane: opt(doc, "lane").unwrap_or_else(|| "backlog".into()),
+        run_id,
+        run_status,
+        target_branch: opt(doc, "target_branch"),
+        depends_on: doc
+            .get("depends_on_cards")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default(),
+        revision: doc.get("revision").and_then(Value::as_i64).unwrap_or(0),
+        created_at: text(doc, "created_at").to_string(),
+        updated_at: text(doc, "updated_at").to_string(),
+    }
+}
+
+/// The v2 shape of a step document; private fields never leave.
+pub fn step_view(doc: &Value) -> StepView {
+    StepView {
+        id: text(doc, "id").to_string(),
+        stage: text(doc, "stage").to_string(),
+        title: text(doc, "title").to_string(),
+        status: text(doc, "status").to_string(),
+        attempt: doc.get("attempt").and_then(Value::as_i64).unwrap_or(0),
+        cycle: doc.get("cycle").and_then(Value::as_i64).unwrap_or(0),
+        harness: opt(doc, "harness"),
+        worker_id: opt(doc, "worker_id"),
+        started_at: opt(doc, "started_at"),
+        completed_at: opt(doc, "completed_at"),
+        summary: doc
+            .get("result")
+            .and_then(|r| r.get("summary"))
+            .and_then(Value::as_str)
+            .map(|s| s.chars().take(500).collect()),
+    }
+}
+
+/// The v2 shape of a run with its steps, in the order they were made.
+pub fn run_view(view: &dyn View, run_id: &str) -> Option<RunView> {
+    let run = view.run(run_id)?.to_v1();
+    let steps = view
+        .steps_of_run(run_id)
+        .iter()
+        .map(|s| step_view(&s.to_v1()))
+        .collect();
+    Some(RunView {
+        id: text(&run, "id").to_string(),
+        project: text(&run, "project").to_string(),
+        card_id: opt(&run, "card_id"),
+        status: text(&run, "status").to_string(),
+        summary: text(&run, "summary").chars().take(2000).collect(),
+        cycle: run.get("cycle").and_then(Value::as_i64).unwrap_or(0),
+        created_at: text(&run, "created_at").to_string(),
+        updated_at: text(&run, "updated_at").to_string(),
+        steps,
+    })
+}
+
+fn json_ok<T: serde::Serialize>(status: StatusCode, value: &T) -> Response {
+    json_reply(status, &serde_json::to_value(value).unwrap_or(Value::Null))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ListQuery {
+    pub(crate) project: Option<String>,
+    pub(crate) lane: Option<String>,
+    pub(crate) limit: Option<usize>,
+    pub(crate) cursor: Option<String>,
+}
+
+/// The cards of the board, filtered and paged, most recently changed first.
+pub(crate) fn list(
+    view: &dyn View,
+    config: &kordlet_domain::config::Config,
+    q: &ListQuery,
+) -> Result<Page<CardView>, V2Error> {
+    let limit = q.limit.unwrap_or(50);
+    if !(1..=MAX_PAGE).contains(&limit) {
+        return Err(ApiError::BadRequest(format!("limit must be 1–{MAX_PAGE}")).into());
+    }
+    let offset = match &q.cursor {
+        None => 0,
+        Some(c) => c
+            .parse::<usize>()
+            .map_err(|_| V2Error::from(ApiError::BadRequest("Invalid cursor".into())))?,
+    };
+    let projects: Vec<String> = match &q.project {
+        Some(p) => vec![p.clone()],
+        None => kordlet_domain::config::effective_projects(view, config)
+            .into_keys()
+            .collect(),
+    };
+    let mut cards: Vec<CardView> = Vec::new();
+    for project in &projects {
+        for doc in view.query("card_project", &[kordlet_types::IndexArg::from(project.as_str())]) {
+            if doc.doc.get("deleted_at").is_some_and(|d| !d.is_null() && d != "") {
+                continue;
+            }
+            let card = card_view(view, &doc.doc);
+            if q.lane.as_deref().is_some_and(|l| l != card.lane) {
+                continue;
+            }
+            cards.push(card);
+        }
+    }
+    cards.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(b.id.cmp(&a.id)));
+    let total = cards.len();
+    let items: Vec<CardView> = cards.into_iter().skip(offset).take(limit).collect();
+    let next = (offset + items.len() < total).then(|| (offset + items.len()).to_string());
+    Ok(Page { items, next })
+}
+
+async fn get_cards(
+    State(state): State<AppState>,
+    caller: Identity,
+    Query(q): Query<ListQuery>,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    let (live, config) = (state.controller.live(), state.controller.config());
+    let page = tokio::task::spawn_blocking(move || list(&*live, &config.domain, &q))
+        .await
+        .map_err(|_| ApiError::Internal)??;
+    Ok(json_ok(StatusCode::OK, &page))
+}
+
+async fn get_card(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    let live = state.controller.live();
+    let card = live.card(&id).ok_or(ApiError::NotFound)?.to_v1();
+    Ok(json_ok(StatusCode::OK, &card_view(&*live, &card)))
+}
+
+/// The idempotency key and the origin every mutation must carry.
+fn mutation_key(state: &AppState, headers: &HeaderMap) -> Result<String, V2Error> {
+    state.auth.require_exact_origin(headers)?;
+    let key = headers
+        .get(IDEMPOTENCY_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if !valid_idempotency_key(key) {
+        return Err(V2Error::coded(
+            ApiError::BadRequest("An Idempotency-Key header of 8–128 plain characters is required".into()),
+            "idempotency_key_required",
+        ));
+    }
+    Ok(key.to_string())
+}
+
+/// A strict body: unknown fields and wrong types are a 400 with the reason.
+fn strict<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, V2Error> {
+    serde_json::from_slice(body).map_err(|e| {
+        V2Error::coded(
+            ApiError::BadRequest("The body does not match the request schema".into()),
+            "invalid_body",
+        )
+        .with_detail(json!({"reason": e.to_string().chars().take(300).collect::<String>()}))
+    })
+}
+
+async fn post_card(
+    State(state): State<AppState>,
+    caller: Identity,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    let key = mutation_key(&state, &headers)?;
+    let create: CardCreate = strict(&body)?;
+    let mut v1 = Map::new();
+    v1.insert("project".into(), json!(create.project));
+    v1.insert("title".into(), json!(create.title));
+    v1.insert("description".into(), json!(create.description));
+    if let Some(lane) = &create.lane {
+        v1.insert("lane".into(), json!(lane));
+    }
+    if let Some(branch) = &create.target_branch {
+        v1.insert("target_branch".into(), json!(branch));
+    }
+    v1.insert("idempotency_key".into(), json!(format!("v2:{key}")));
+    let mut permissions = Map::new();
+    permissions.insert("merge".into(), Value::Bool(true));
+    permissions.insert("deploy".into(), Value::Bool(true));
+    let reply = state
+        .controller
+        .submit(Submission::new(
+            Command::Card(kordlet_domain::command::card::Cmd::Create {
+                body: v1,
+                actor: "owner".into(),
+                terminal_permissions: permissions,
+            }),
+            Actor::new("owner"),
+        ))
+        .await
+        .map_err(ApiError::from)?;
+    let Reply::V1(card) = reply else {
+        return Err(ApiError::Internal.into());
+    };
+    let live = state.controller.live();
+    let id = text(&card, "id").to_string();
+    let stored = live.card(&id).map(|c| c.to_v1()).unwrap_or(card);
+    Ok(json_ok(StatusCode::CREATED, &card_view(&*live, &stored)))
+}
+
+async fn get_card_runs(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    let live = state.controller.live();
+    live.card(&id).ok_or(ApiError::NotFound)?;
+    let mut runs: Vec<RunView> = live
+        .query("run_card", &[kordlet_types::IndexArg::from(id.as_str())])
+        .iter()
+        .filter_map(|doc| run_view(&*live, &doc.id))
+        .collect();
+    runs.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+    Ok(json_ok(
+        StatusCode::OK,
+        &Page {
+            items: runs,
+            next: None,
+        },
+    ))
+}
+
+/// The step a steer of this card goes to: the running step of a steerable stage of the card's run.
+fn steer_target(view: &dyn View, card_id: &str) -> Result<String, V2Error> {
+    let card = view.card(card_id).ok_or(ApiError::NotFound)?.to_v1();
+    let not_running = || {
+        V2Error::coded(
+            ApiError::Conflict("Nothing is running on this card that can take guidance".into()),
+            "not_running",
+        )
+    };
+    let run_id = opt(&card, "run_id").ok_or_else(not_running)?;
+    view.steps_of_run(&run_id)
+        .iter()
+        .map(|s| s.to_v1())
+        .rev()
+        .find(|s| text(s, "status") == "running" && STEERABLE.contains(&text(s, "stage")))
+        .map(|s| text(&s, "id").to_string())
+        .ok_or_else(not_running)
+}
+
+/// v1's steering status as a v2 delivery state.
+fn delivery_of(status: &str) -> SteerDelivery {
+    match status {
+        "applied" => SteerDelivery::Applied,
+        "delivered" | "sent" => SteerDelivery::Delivered,
+        "rejected" | "failed" | "expired" => SteerDelivery::Rejected,
+        _ => SteerDelivery::Queued,
+    }
+}
+
+async fn post_steer(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(card_id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    let key = mutation_key(&state, &headers)?;
+    let request: SteerRequest = strict(&body)?;
+    let guidance = request.text.trim();
+    if !(1..=8000).contains(&guidance.chars().count()) {
+        return Err(ApiError::BadRequest("Steering text must contain 1–8000 characters".into()).into());
+    }
+    let step_id = {
+        let live = state.controller.live();
+        steer_target(&*live, &card_id)?
+    };
+    let (mode, text_out) = match request.mode {
+        SteerMode::Queue => ("queue", guidance.to_string()),
+        SteerMode::Interrupt => ("interrupt", guidance.to_string()),
+        SteerMode::Redirect => (
+            "interrupt",
+            format!("Redirect: drop the current approach and follow this instead.\n\n{guidance}"),
+        ),
+    };
+    let mut v1 = Map::new();
+    v1.insert("text".into(), json!(text_out));
+    v1.insert("mode".into(), json!(mode));
+    v1.insert("idempotency_key".into(), json!(format!("v2:{key}")));
+    let reply = state
+        .controller
+        .submit(Submission::new(
+            Command::Operator(kordlet_domain::command::operator::Cmd::Steer {
+                job_id: step_id.clone(),
+                body: v1,
+            }),
+            Actor::new("owner"),
+        ))
+        .await
+        .map_err(ApiError::from)?;
+    let steer = match &reply {
+        Reply::V1(value) => value.get("steer").cloned().unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    let status = text(&steer, "status");
+    let view = SteerView {
+        id: opt(&steer, "id").unwrap_or_else(|| format!("v2:{key}")),
+        card_id,
+        step_id: Some(step_id),
+        mode: request.mode,
+        delivery: delivery_of(status),
+        reason: opt(&steer, "reason").or_else(|| opt(&steer, "error")),
+    };
+    Ok(json_ok(StatusCode::ACCEPTED, &view))
+}
 
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
@@ -12,5 +377,9 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 
 /// Registration point: the routes this module serves.
 pub fn routes() -> axum::Router<crate::state::AppState> {
-    axum::Router::new()
+    Router::new()
+        .route("/api/v2/cards", get(get_cards).post(post_card))
+        .route("/api/v2/cards/{id}", get(get_card))
+        .route("/api/v2/cards/{id}/runs", get(get_card_runs))
+        .route("/api/v2/cards/{id}/steers", post(post_steer))
 }

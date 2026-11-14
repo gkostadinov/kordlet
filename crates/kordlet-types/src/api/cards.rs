@@ -1,1 +1,118 @@
-//! Cards. Not built yet.
+//! Cards in `/api/v2`: the card the board shows, the request that creates one, and the owner's steer addressed to a
+//! card (`ARCHITECTURE.md` 9.1, BUILD_PLAN P10-01).
+//!
+//! A card is the unit the owner talks about; its runs and steps are details. A steer is addressed to the card, not to
+//! a job id: the controller delivers it to the step that is running now (or keeps it for the next one).
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// A card as the board and the card page show it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CardView {
+    pub id: String,
+    pub project: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// `backlog`, `plan`, `implement`, `test`, `review` or `done`.
+    pub lane: String,
+    /// The run that carries the card now, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// That run's status (`queued`, `running`, `blocked`, `completed`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    /// The card's revision; every change raises it.
+    pub revision: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// `POST /api/v2/cards`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CardCreate {
+    pub project: String,
+    pub title: String,
+    /// What the card asks for, 1–20000 characters.
+    pub description: String,
+    /// `plan` (the default: the card starts at once) or `backlog` (it waits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+}
+
+/// How a steer reaches the work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerMode {
+    /// After the current turn.
+    Queue,
+    /// Now: the running turn stops and takes the guidance.
+    Interrupt,
+    /// Now, and the current plan is dropped for the guidance.
+    Redirect,
+}
+
+/// `POST /api/v2/cards/<id>/steers`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SteerRequest {
+    pub text: String,
+    #[serde(default = "queue")]
+    pub mode: SteerMode,
+}
+
+fn queue() -> SteerMode {
+    SteerMode::Queue
+}
+
+/// Where a steer stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerDelivery {
+    /// Accepted; waits for the step it goes to.
+    Queued,
+    /// The agent session has it.
+    Delivered,
+    /// The session applied it in a turn.
+    Applied,
+    /// It could not be delivered; `reason` says why.
+    Rejected,
+}
+
+/// A steer of a card.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SteerView {
+    pub id: String,
+    pub card_id: String,
+    /// The step it went (or goes) to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    pub mode: SteerMode,
+    pub delivery: SteerDelivery,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_steer_defaults_to_the_queue_and_refuses_unknown_fields() {
+        let s: SteerRequest = serde_json::from_value(serde_json::json!({"text": "use the other API"})).unwrap();
+        assert_eq!(s.mode, SteerMode::Queue);
+        assert!(serde_json::from_value::<SteerRequest>(serde_json::json!({"text": "x", "job": "j1"})).is_err());
+        assert!(
+            serde_json::from_value::<CardCreate>(serde_json::json!({"project": "p", "title": "t", "lnae": "plan"}))
+                .is_err()
+        );
+    }
+}
