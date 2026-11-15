@@ -631,6 +631,9 @@ pub struct Observer {
     kits: Option<Box<dyn crate::kit_channel::KitChannel>>,
     /// Per scope, the live cards that finished since the canary last counted them (at most [`FINISHED_QUEUE`]).
     finished: BTreeMap<String, Vec<crate::canary::Finished>>,
+    /// The held cards already queued for the canary (a gate card is held for its whole gate window). After a
+    /// restart they are queued again; a rollout counts a card once.
+    canary_queued: BTreeSet<String>,
 }
 
 /// Where a scope's finished cards wait for its canary in `eval.db`, so a restart keeps them.
@@ -811,6 +814,47 @@ fn rolled_back_before(doc: Option<&Value>, candidate: &str) -> bool {
     })
 }
 
+/// A scope's champion history: `{"champion", "outcomes"}`, the outcomes of the scope's cards finished while no
+/// rollout was open, oldest first, at most [`HISTORY_KEPT`].
+pub const HISTORY_FACT: &str = "loop:history:";
+/// How many of the champion's cards its history keeps.
+pub const HISTORY_KEPT: usize = 200;
+
+/// The champion's recent cards with `new` added: a history kept for another champion starts again. A failed write is
+/// not fatal: the history in hand still serves this pass.
+fn champion_history(
+    store: &EvalStore,
+    scope: &str,
+    champion: Option<&str>,
+    new: &[crate::canary::Finished],
+) -> Vec<crate::monitor::CardOutcome> {
+    let key = format!("{HISTORY_FACT}{scope}");
+    let kept: Value = store
+        .meta(&key)
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null);
+    let same = kept.get("champion").and_then(Value::as_str) == champion;
+    let mut outcomes: Vec<crate::monitor::CardOutcome> = if same {
+        kept.get("outcomes")
+            .and_then(|o| serde_json::from_value(o.clone()).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if new.is_empty() && same && !kept.is_null() {
+        return outcomes;
+    }
+    outcomes.extend(new.iter().map(|f| f.outcome));
+    if outcomes.len() > HISTORY_KEPT {
+        outcomes.drain(..outcomes.len() - HISTORY_KEPT);
+    }
+    let fact = json!({"champion": champion, "outcomes": outcomes});
+    if let Err(e) = store.record_fact(&key, &fact.to_string()) {
+        eprintln!("kordlet eval: the champion history of {scope} could not be kept: {e}");
+    }
+    outcomes
+}
+
 /// The most finished cards held per scope for the canary while its channel is down; the oldest go first.
 pub const FINISHED_QUEUE: usize = 1_000;
 
@@ -863,6 +907,7 @@ impl Observer {
             eval_spent: Default::default(),
             kits: None,
             finished,
+            canary_queued: BTreeSet::new(),
         }
     }
 
@@ -1271,6 +1316,27 @@ impl Observer {
                 self.cards.insert(run, (card, split));
             }
         }
+        // A finished card reaches the canary once it is quiet, whatever its split: a gate card stays held for its
+        // 28-day window, far past a canary's, and the monitors must count the candidate's cards while its rollout is
+        // open.
+        let quiet: Vec<String> = self
+            .cards
+            .keys()
+            .filter(|run| !self.canary_queued.contains(*run))
+            .filter(|run| {
+                self.folded
+                    .quiet_since
+                    .get(*run)
+                    .is_none_or(|t| now_us.saturating_sub(*t) >= QUIET_US)
+            })
+            .cloned()
+            .collect();
+        for run in quiet {
+            if let Some((card, _)) = self.cards.get(&run).cloned() {
+                self.queue_finished(&scope_of(&card), &card);
+                self.canary_queued.insert(run);
+            }
+        }
         // Final cards leave memory: a dev card's signals go into the mined totals once, and the card is retired.
         let finals: Vec<String> = self
             .cards
@@ -1291,7 +1357,9 @@ impl Observer {
                 self.store
                     .retire_with_signals(&run, &scope, &signals, now_us)
                     .map_err(|e| e.to_string())?;
-                self.queue_finished(&scope, &card);
+                if !self.canary_queued.remove(&run) {
+                    self.queue_finished(&scope, &card);
+                }
                 self.folded.drop_run(&run);
                 self.unscored.remove(&run);
                 self.waiting.remove(&run);
@@ -1399,10 +1467,9 @@ impl Observer {
     /// (to follow it, or roll it back once the scope left `auto`), or with finished cards waiting. A scope whose kit
     /// document cannot be read is not driven this pass; its cards wait. A gate decision not offered yet
     /// ([`GATE_FACT`]) is offered once: in `auto`, a passing one's candidate is put into the controller's content
-    /// store first and then proposed for promotion, with this pass's finished cards as the champion's baseline; in any
-    /// other mode, or when it is stale (`Observer::offer_refused`), it is dropped. Candidate replays are not wired, so
-    /// nothing records a decision yet. What each pass
-    /// did is the loop fact `loop:kits:<scope>`.
+    /// store first and then proposed for promotion, with the champion's history ([`HISTORY_FACT`]) as the monitors'
+    /// baseline; in any other mode, or when it is stale (`Observer::offer_refused`), it is dropped. Candidate replays
+    /// are not wired, so nothing records a decision yet. What each pass did is the loop fact `loop:kits:<scope>`.
     fn drive_kits(&mut self, now_us: i64) -> Result<(), String> {
         let Some(mut kits) = self.kits.take() else {
             return Ok(());
@@ -1441,7 +1508,18 @@ impl Observer {
             }
             let lineage = crate::kit_channel::lineage_of(kits.doc(&scope).as_ref());
             let finished = self.finished.get(&scope).cloned().unwrap_or_default();
-            let history: Vec<crate::monitor::CardOutcome> = finished.iter().map(|f| f.outcome).collect();
+            // The monitors' baseline at a promotion: the champion's recent cards, gathered across passes while no
+            // rollout is open (a pass's own finished cards are rarely enough, and none at all once they were counted).
+            let champion = kits
+                .doc(&scope)
+                .and_then(|d| d.get("champion").and_then(Value::as_str).map(str::to_string));
+            let rollout_open = crate::canary::Rollout::load(&self.store, &scope).is_some_and(|r| r.open());
+            let history = champion_history(
+                &self.store,
+                &scope,
+                champion.as_deref(),
+                if rollout_open { &[] } else { &finished },
+            );
             // A gate decision is offered once. A passing one names a kit the controller must hold first.
             let pending = pending_gate(&self.store, &scope);
             let refused = pending
@@ -1697,6 +1775,13 @@ impl Observer {
         self.store
             .record_weaknesses(scope, &weaknesses, now_us)
             .map_err(|e| e.to_string())?;
+        // The volume just measured is the power evidence `auto` is served on (`crate::modes::PowerEvidence` reads the
+        // stored curve and this record), so it is stored before the mode is read again: a scope's first observation
+        // serves `auto` in the same pass instead of the next one.
+        self.store.record_observed(scope, &o).map_err(|e| e.to_string())?;
+        let (mode, requested) = self.effective_mode(scope);
+        o.mode = mode.as_str().into();
+        o.requested = requested;
         // The improver, in `shadow` and `auto` only: its proposals go to the proposal store for the gate. Without a
         // model it is skipped and counted.
         if self.improve_scope(scope, now_us, source)? {
@@ -2377,6 +2462,89 @@ mod tests {
         // Nothing is left to do on the next pass.
         o.pass(&mut Rows(Vec::new()), 3 * DAY + 2).unwrap();
         assert_eq!(fact(&o)["journaled"], 0);
+    }
+
+    // A card that closed recently sits in the gate split for weeks and is never retired in that time; the canary must
+    // count it as soon as it is quiet, once.
+    #[test]
+    fn a_recent_card_reaches_the_canary_once_it_is_quiet_whatever_its_split() {
+        let now = 1_800_000_000_000_000;
+        let closed = now - DAY_US;
+        let id = (0..1_000)
+            .map(|n| format!("r{n}"))
+            .find(|id| assign_split(id, closed, now) == Split::Gate)
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let kits = Arc::new(std::sync::Mutex::new(crate::rollback::journal::Kits::new()));
+        let mut o = Observer::new(store, Custody::SharedUser).with_kit_channel(Box::new(FakeKits {
+            kits,
+            now,
+            down: false,
+            cas: None,
+        }));
+        let secs = |us: i64| us as f64 / 1e6;
+        let mut rows = Rows(vec![
+            fields(
+                1,
+                "run",
+                &id,
+                serde_json::json!({"project": "demo", "idea": "x", "status": "failed",
+                    "created_at": secs(closed - 3_600_000_000), "completed_at": secs(closed)}),
+                None,
+            ),
+            fields(
+                2,
+                "step",
+                &format!("{id}-s"),
+                serde_json::json!({"run_id": id, "stage": "implement", "status": "failed",
+                    "result": {"ok": false, "error": "tests_failed"}}),
+                None,
+            ),
+        ]);
+        let counted = |o: &Observer| -> Value {
+            let key = "loop:kits:project:demo";
+            serde_json::from_str::<Value>(&o.store().meta(key).unwrap()).unwrap()["counted"].clone()
+        };
+        o.pass(&mut rows, now).unwrap();
+        assert!(o.cards.contains_key(&id), "held in the gate split");
+        assert_eq!(counted(&o), 1, "counted for the canary although not retired");
+        o.pass(&mut rows, now + QUIET_US).unwrap();
+        assert!(o.finished.is_empty(), "queued once: {:?}", o.finished);
+        let note: Value = serde_json::from_str(&o.store().meta("loop:kits:project:demo").unwrap()).unwrap();
+        assert_eq!(note["at_us"], now, "nothing new to count");
+        assert!(o.cards.contains_key(&id));
+    }
+
+    // The monitors' baseline outlives the pass that counted the cards: the champion's history accumulates while no
+    // rollout is open, and starts again when the champion changes.
+    #[test]
+    fn the_champions_history_accumulates_across_passes_and_restarts_with_a_new_champion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let card = |n: u32| crate::canary::Finished {
+            card_id: format!("c{n}"),
+            started_us: i64::from(n),
+            outcome: crate::monitor::CardOutcome {
+                first_pass_ok: n.is_multiple_of(2),
+                ..Default::default()
+            },
+        };
+        let first: Vec<_> = (0..3).map(card).collect();
+        assert_eq!(champion_history(&store, "project:demo", None, &first).len(), 3);
+        assert_eq!(champion_history(&store, "project:demo", None, &[]).len(), 3, "kept");
+        assert_eq!(champion_history(&store, "project:demo", None, &[card(3)]).len(), 4);
+        let many: Vec<_> = (0..300).map(card).collect();
+        assert_eq!(
+            champion_history(&store, "project:demo", None, &many).len(),
+            HISTORY_KEPT
+        );
+        let other = "a".repeat(64);
+        assert!(champion_history(&store, "project:demo", Some(&other), &[]).is_empty());
+        assert_eq!(
+            champion_history(&store, "project:demo", Some(&other), &[card(9)]).len(),
+            1
+        );
     }
 
     #[test]

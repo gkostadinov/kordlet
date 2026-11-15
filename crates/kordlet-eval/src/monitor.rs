@@ -209,10 +209,17 @@ pub struct Baseline {
     pub repair_rounds: f64,
     pub failure: f64,
     pub owner_touches: f64,
-    /// Half again the median time to done, seconds: a slower card is "slow".
+    /// Half again the median time to done, seconds: a slower card is "slow". Infinite (no card is slow) when the
+    /// history has no time to done; JSON writes that as `null`, which reads back as infinite, so a saved rollout
+    /// whose baseline had no times still loads.
+    #[serde(deserialize_with = "infinite_when_null")]
     pub slow_s: f64,
     /// The share of slow cards the champion is taken to have.
     pub slow: f64,
+}
+
+fn infinite_when_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(<Option<f64> as Deserialize>::deserialize(d)?.unwrap_or(f64::INFINITY))
 }
 
 /// The one-sided normal quantile of the baseline's upper bound (90%).
@@ -494,5 +501,16 @@ mod tests {
             .expect("tripped");
         assert_eq!(trip.measure, OWNER_TOUCHES);
         assert!(trip.cause.starts_with("owner touches rose"), "{}", trip.cause);
+    }
+
+    // A baseline from a history without a time to done has no slow threshold: it is written as null and read back
+    // as infinite, so a rollout saved with it loads again.
+    #[test]
+    fn a_baseline_without_times_survives_a_round_trip() {
+        let empty = Baseline::from_outcomes(&[]);
+        assert!(empty.slow_s.is_infinite());
+        let text = serde_json::to_string(&empty).unwrap();
+        assert!(text.contains("\"slow_s\":null"), "{text}");
+        assert_eq!(serde_json::from_str::<Baseline>(&text).unwrap(), empty);
     }
 }
