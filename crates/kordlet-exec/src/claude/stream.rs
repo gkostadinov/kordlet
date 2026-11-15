@@ -1525,6 +1525,70 @@ impl Executor for ClaudeCli {
     }
 }
 
+/// The session's flags with its kit's arguments (`ExecutorConfig::kit_args`, `kordlet_kit::InstallReceipt::flags`).
+///
+/// A kit's arguments are exactly `--settings <kit>/settings.json --add-dir <kit>`: absolute paths, the settings file in
+/// the kit's directory. They are the worker's own, written from the install receipt, so they are checked for that form
+/// here instead of against the enrollment's rules (`argv::check_enrollment_args`), which refuse both flags; anything
+/// else is refused. The CLI reads one settings file: when the stage's own flags carry inline settings (Kordlet's OS
+/// layer turns the CLI's tool sandbox off), they are merged into the kit's file, theirs winning, and the session gets
+/// the kit's `--settings` alone.
+fn with_kit_args(mut argv: Vec<String>, kit: &[String]) -> Result<Vec<String>, String> {
+    if kit.is_empty() {
+        return Ok(argv);
+    }
+    let refused = || "the kit's arguments are not a settings file and its directory".to_string();
+    let [settings_flag, settings, add_dir_flag, root] = kit else {
+        return Err(refused());
+    };
+    let (file, dir) = (Path::new(settings), Path::new(root));
+    if settings_flag != "--settings"
+        || add_dir_flag != "--add-dir"
+        || !file.is_absolute()
+        || !dir.is_absolute()
+        || file.parent() != Some(dir)
+        || file.file_name().and_then(|n| n.to_str()) != Some("settings.json")
+        || kit.iter().any(|a| a.contains('\0'))
+    {
+        return Err(refused());
+    }
+    if let Some(at) = argv.iter().position(|a| a == "--settings") {
+        let inline: Value = argv
+            .get(at + 1)
+            .and_then(|v| serde_json::from_str(v).ok())
+            .filter(Value::is_object)
+            .ok_or("the stage's settings are not a JSON object")?;
+        let mut merged: Value = std::fs::read(file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .filter(Value::is_object)
+            .ok_or("the kit's settings file is not a JSON object")?;
+        merge_settings(&mut merged, &inline);
+        let text = serde_json::to_vec_pretty(&merged).map_err(|e| e.to_string())?;
+        std::fs::write(file, text).map_err(|e| format!("the kit's settings could not be written: {e}"))?;
+        argv.drain(at..at + 2);
+    }
+    argv.extend(kit.iter().cloned());
+    Ok(argv)
+}
+
+/// Merges `from` into `into`: objects key by key, anything else replaced by `from`'s value.
+fn merge_settings(into: &mut Value, from: &Value) {
+    match (into, from) {
+        (Value::Object(into), Value::Object(from)) => {
+            for (key, value) in from {
+                match into.get_mut(key) {
+                    Some(slot) => merge_settings(slot, value),
+                    None => {
+                        into.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        (slot, value) => *slot = value.clone(),
+    }
+}
+
 fn argv_spec<'a>(ctx: &'a Ctx, session_id: Option<&'a str>, resume: Option<&'a str>) -> ArgvSpec<'a> {
     ArgvSpec {
         stage: &ctx.stage,
@@ -1556,11 +1620,10 @@ fn supervise(core: &Arc<Mutex<Core>>, ctx: &Ctx, emit: &Emitter, map: &dyn Failu
                 transport,
                 ..argv_spec(ctx, session.as_deref(), resume.as_deref())
             };
-            // The session kit's arguments go last: they are the worker's, not held to the enrollment's rules.
-            argv::build(&spec).map(|mut argv| {
-                argv.extend(ctx.kit_args.iter().cloned());
-                argv
-            })
+            // The session kit's arguments go last, with the one settings file the session reads (`with_kit_args`).
+            argv::build(&spec)
+                .map_err(|_| "the session's arguments could not be built".to_string())
+                .and_then(|argv| with_kit_args(argv, &ctx.kit_args))
         };
         let (cmd, writer, _profile) = {
             let mut c = lock(core);
@@ -1740,6 +1803,83 @@ impl Core {
         self.outstanding.clear();
         if transport == Transport::Exec {
             self.session_id = self.session_id.clone().filter(|s| valid_session_id(s));
+        }
+    }
+}
+
+#[cfg(test)]
+mod kit_args_tests {
+    use super::*;
+
+    fn built(layer: SandboxLayer) -> Vec<String> {
+        argv::build(&ArgvSpec {
+            stage: "implement",
+            sandbox: SandboxMode::WorkspaceWrite,
+            layer,
+            transport: Transport::Exec,
+            model: None,
+            effort: None,
+            resume: None,
+            session_id: None,
+            schema: None,
+            args: &[],
+            title: None,
+            names_sessions: false,
+            inherit_permission: false,
+            permission_prompts: false,
+        })
+        .unwrap()
+    }
+
+    // #17 review: a kit session under Kordlet's OS layer gets one `--settings`, the kit's file, holding the kit's deny
+    // rules and the stage's `sandbox.enabled = false`; under the CLI's own sandbox the kit's file is passed unchanged.
+    // Arguments of any other form are refused.
+    #[test]
+    fn a_kit_session_gets_one_settings_file_with_the_stages_settings_merged_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("kit");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("settings.json");
+        let deny = json!({"permissions": {"deny": ["Read(~/.ssh/**)"]}});
+        std::fs::write(&file, deny.to_string()).unwrap();
+        let kit = vec![
+            "--settings".to_string(),
+            file.display().to_string(),
+            "--add-dir".to_string(),
+            root.display().to_string(),
+        ];
+        let os = built(SandboxLayer::KordletOs);
+        assert_eq!(os.iter().filter(|a| *a == "--settings").count(), 1, "the stage's own");
+        let argv = with_kit_args(os, &kit).unwrap();
+        assert_eq!(argv.iter().filter(|a| *a == "--settings").count(), 1, "{argv:?}");
+        assert!(argv.ends_with(&kit), "{argv:?}");
+        let merged: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(merged["permissions"], deny["permissions"]);
+        assert_eq!(merged["sandbox"]["enabled"], false);
+
+        std::fs::write(&file, deny.to_string()).unwrap();
+        let tool = built(SandboxLayer::ProviderTool);
+        let argv = with_kit_args(tool.clone(), &kit).unwrap();
+        assert_eq!(argv.iter().filter(|a| *a == "--settings").count(), 1);
+        let unchanged: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(unchanged, deny);
+        assert_eq!(with_kit_args(tool.clone(), &[]).unwrap(), tool, "no kit, no change");
+
+        let elsewhere = dir.path().join("settings.json").display().to_string();
+        let root_text = root.display().to_string();
+        let file_text = file.display().to_string();
+        for bad in [
+            vec!["--dangerously-skip-permissions".to_string()],
+            vec![
+                "--settings".into(),
+                "settings.json".into(),
+                "--add-dir".into(),
+                root_text.clone(),
+            ],
+            vec!["--settings".into(), elsewhere, "--add-dir".into(), root_text.clone()],
+            vec!["--add-dir".into(), root_text, "--settings".into(), file_text],
+        ] {
+            assert!(with_kit_args(tool.clone(), &bad).is_err(), "{bad:?}");
         }
     }
 }

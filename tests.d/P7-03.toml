@@ -9,6 +9,6 @@ kordlet-domain = 8
 kordlet-proc = 7
 kordlet-cli = 1
 kordlet-exec = 1
-kordlet-controller = 14
+kordlet-controller = 15
 kordlet-net = 1
 kordlet-types = 1

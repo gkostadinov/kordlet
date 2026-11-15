@@ -509,13 +509,13 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         host.hub = Some(std::sync::Mutex::new(HubLink::new(cfg.hub.clone(), &state, &cfg.id)));
     }
     // A session's kit comes from the controller's link route (#17); a worker without link v2 runs builtin-kit jobs
-    // only. The body is capped before it is parsed: the kit's files with room for their JSON escaping.
+    // only. The body is capped before it is parsed: the kit's files hex-encoded, with room for the JSON around them.
     if let Some((_, _, http)) = &link_client {
         let http = http.clone();
         host.kit_get = Arc::new(move |path| {
             http.get_bytes(
                 path,
-                2 * kordlet_worker::kit_surface::MAX_KIT_BYTES,
+                kordlet_worker::kit_surface::MAX_KIT_ANSWER_BYTES,
                 Duration::from_secs(60),
             )
         });
@@ -2139,7 +2139,7 @@ mod kit_e2e_tests {
         let get = |path: &str| {
             http.get_bytes(
                 path,
-                2 * kordlet_worker::kit_surface::MAX_KIT_BYTES,
+                kordlet_worker::kit_surface::MAX_KIT_ANSWER_BYTES,
                 Duration::from_secs(30),
             )
         };

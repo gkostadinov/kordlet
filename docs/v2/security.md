@@ -31,7 +31,8 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
 - **Egress.** Each phase gets a host allowlist enforced by a loopback CONNECT proxy, because OS sandboxes cannot
   filter by host name. Each confined session gets its own proxy, which asks for a random credential that only that
   session's environment carries (the proxy URL's userinfo), so another session on the same host, which on macOS can
-  reach every loopback port, cannot use it. Replays and gates run only on machines that passed the egress canary.
+  reach every loopback port, cannot use it by connecting alone. The credential is in the session's redaction set.
+  Replays and gates run only on machines that passed the egress canary.
 - **Evidence-only work** runs in an empty ephemeral directory with no Git and no tools.
 - **Structural dry run.** Every side effect, including reading a credential, needs a `LiveGrant`; the test suites
   run with trap listeners that fail on any non-loopback socket.
@@ -137,6 +138,13 @@ system's credential and Kordlet places, or the worker's own token, state and oth
   same OS user can read it. Kordlet's OS profile cannot close this, because the CLI must read its own login and its
   tool children inherit the same profile. Only a separate OS user, or the CLI's own tool sandbox, protects the
   login. Under Kordlet's OS profile, the egress proxy limits where a stolen token could be sent.
+- **Egress proxy credentials between sessions of one OS user.** A process can read the environment of another
+  process of the same OS user (`ps eww`, `KERN_PROCARGS2` on macOS, `/proc/<pid>/environ` on Linux), so a confined
+  session can read a concurrent session's proxy credential and reach that session's allowlisted hosts through it.
+  The proxy does not tie a connection to the session's processes: neither macOS nor Linux names the process at the
+  other end of a loopback TCP connection without scanning every process's sockets. The credential changes with every
+  session and stops working when the session ends. Sessions whose allowlists must stay apart belong to separate OS
+  users.
 - **Bypass enrollments** run agents without a sandbox. A prompt-injected session there can do anything the OS user
   can. Use a dedicated unprivileged user, or a VM, for untrusted repositories.
 - **Worktrees are not a security boundary.** They keep changes attributable, not contained.

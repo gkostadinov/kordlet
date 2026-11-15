@@ -412,7 +412,7 @@ pub struct WorkerHost {
     pub fetch: Fetch,
     /// Uploads one evidence file (v1 `/artifacts`), answering the controller's reply.
     pub upload_evidence: PostArtifact,
-    /// An authenticated GET of a controller path (its body, at most `kit_surface::MAX_KIT_BYTES` and some, `None` for
+    /// An authenticated GET of a controller path (its body, at most `kit_surface::MAX_KIT_ANSWER_BYTES`, `None` for
     /// 404): how a session's kit is fetched (`crate::kit_surface::for_job`). A job on the builtin kit never asks.
     pub kit_get: KitGet,
     current: Mutex<Option<(String, PathBuf)>>,
@@ -1158,11 +1158,14 @@ impl WorkerHost {
         spec.effort = config.effort.clone();
         spec.sandbox = sandbox.mode;
         spec.schema = call.schema;
+        // The egress proxy's credential is a secret of this session: redacted wherever its text goes.
+        let proxy_secret: Option<String> = proxy.as_ref().and_then(|h| h.credential()).map(str::to_string);
         spec.secrets = self
             .secrets
             .iter()
             .cloned()
             .chain(call.extra_secrets.iter().cloned())
+            .chain(proxy_secret.iter().cloned())
             .collect();
         spec.deadline = Some(call.timeout);
         spec.start = session_start(call.harness, &config, call.stage, &sandbox.label);
@@ -1201,6 +1204,9 @@ impl WorkerHost {
             call.harness,
         );
         run.permission_mode = effective;
+        if let Some(secret) = &proxy_secret {
+            run.text = kordlet_secrets::redact::redact_with(&run.text, &[secret.as_str()]).into_owned();
+        }
         drop(proxy);
         // The session has ended: what the kit wrote is removed, then its emptied session directory.
         let session_dir = kit_install
@@ -1453,6 +1459,8 @@ impl WorkerHost {
             );
             out
         })?;
+        // A claim that names a kit whose fields are malformed refuses the session: it never runs on the builtin kit.
+        let kit = job_kit_checked(spec).map_err(|e| e.to_result(runtime, &refs))?;
         let run = self
             .session(
                 SessionCall {
@@ -1473,7 +1481,7 @@ impl WorkerHost {
                     // Only an implement session gets a policy; every other stage declines every prompt.
                     permission: (stage == "implement").then(|| permission_policy(spec)).flatten(),
                     retrieval_id,
-                    kit: job_kit(spec),
+                    kit,
                     route: job_route(spec),
                     account: job_account(spec),
                     job: job_vars,
@@ -1721,6 +1729,21 @@ pub fn job_kit(spec: &Value) -> Option<JobKit> {
     Some(JobKit {
         hash: hash.to_string(),
         layers,
+    })
+}
+
+/// [`job_kit`], failing closed: a claim that names a kit (`kit_hash` present and not null) whose hash or layers are
+/// malformed refuses the session instead of running it on the builtin kit; only a claim that names no kit runs on it.
+pub fn job_kit_checked(spec: &Value) -> Result<Option<JobKit>, StageError> {
+    if spec.get("kit_hash").is_none_or(Value::is_null) {
+        return Ok(None);
+    }
+    job_kit(spec).map(Some).ok_or_else(|| {
+        StageError::new(
+            "The session's kit: the claim names a kit whose hash or layers are malformed",
+            "kit_unavailable",
+            "kit",
+        )
     })
 }
 
@@ -3739,7 +3762,8 @@ pub(crate) mod tests {
                 "{start}"
             );
             let envs = rig.drivers.envs.lock().unwrap().clone();
-            (result, envs)
+            let secrets = rig.drivers.seen.lock().unwrap()[0].secrets.clone();
+            (result, envs, secrets)
         };
         let proxy_of = |job: &kordlet_proc::env::JobVars| -> String {
             let url = job
@@ -3751,7 +3775,7 @@ pub(crate) mod tests {
             assert!(job.proxy.iter().any(|(n, v)| n == "https_proxy" && *v == url));
             url
         };
-        let (result, envs) = confined("implement");
+        let (result, envs, secrets) = confined("implement");
         assert_eq!(result["ok"], true, "{result}");
         let kordlet_proc::EnvSpec::WithJob { job, .. } = &envs[0] else {
             panic!("{envs:?}")
@@ -3769,8 +3793,12 @@ pub(crate) mod tests {
             "{url}"
         );
         assert!(addr.starts_with("127.0.0.1:"), "{url}");
+        assert!(
+            secrets.iter().any(|s| s == token),
+            "the proxy's credential is in the session's redaction set"
+        );
 
-        let (result, envs) = confined("review");
+        let (result, envs, _) = confined("review");
         assert_eq!(result["ok"], true, "{result}");
         let kordlet_proc::EnvSpec::WithJob { job, .. } = &envs[0] else {
             panic!("{envs:?}")
@@ -3889,6 +3917,15 @@ pub(crate) mod tests {
         assert_eq!(refused["ok"], false, "{refused}");
         assert!(refused.to_string().contains("between turns"), "{refused}");
         assert_eq!(refusing.drivers.made.load(Ordering::SeqCst), 0, "no session started");
+        // A valid hash with malformed layers fails closed: never the builtin kit in place of the named one.
+        let mut job = refusing.job("implement", json!({"kit_hash": hooked_hash, "kit_layers": [7]}));
+        job["id"] = json!("job-4");
+        let refused = refusing.run(job);
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(refused.to_string().contains("malformed"), "{refused}");
+        assert_eq!(refusing.drivers.made.load(Ordering::SeqCst), 0, "no session started");
+        assert_eq!(job_kit_checked(&json!({"kit_hash": null})).ok(), Some(None));
+        assert!(job_kit_checked(&json!({"kit_hash": "C".repeat(64), "kit_layers": ["L0"]})).is_err());
     }
 
     /// A rig whose controller serves `answer` for every kit.

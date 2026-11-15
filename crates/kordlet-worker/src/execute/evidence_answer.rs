@@ -222,6 +222,8 @@ fn answer(host: &WorkerHost, job: &Job, ctx: &JobCtx) -> Result<JobResult, Fail>
         extra_secrets = history.redaction_secrets();
         context = Some((history, excerpt));
     }
+    // A claim that names a kit whose fields are malformed refuses the answer: it never runs on the builtin kit.
+    let kit = crate::execute::agent::job_kit_checked(spec).map_err(Fail::from)?;
     let parent = host.worktrees.join(".evidence-answers");
     if parent.is_symlink() {
         return Err(StageError::config("Evidence answer directory may not be a symlink").into());
@@ -247,7 +249,7 @@ fn answer(host: &WorkerHost, job: &Job, ctx: &JobCtx) -> Result<JobResult, Fail>
             permission: None,
             // A context-only answer carries no memory.
             retrieval_id: None,
-            kit: crate::execute::agent::job_kit(spec),
+            kit,
             route: crate::execute::agent::job_route(spec),
             account: crate::execute::agent::job_account(spec),
             // No job variables and no app project: an evidence answer has no workspace.

@@ -18,6 +18,10 @@ use serde_json::Value;
 
 /// The most bytes of kit files a worker accepts for one kit (the controller's own bound).
 pub const MAX_KIT_BYTES: usize = 4 * 1024 * 1024;
+/// The most bytes of the controller's answer for one kit a worker reads before it parses it: a binary file travels as
+/// hex, twice its size, so twice [`MAX_KIT_BYTES`], and a mebibyte more for the JSON around the files (names, keys,
+/// the escaping of text files).
+pub const MAX_KIT_ANSWER_BYTES: usize = 2 * MAX_KIT_BYTES + 1024 * 1024;
 
 /// An authenticated GET of a controller path: its body, `None` for a 404.
 pub type Get<'a> = dyn Fn(&str) -> Result<Option<Vec<u8>>, String> + 'a;

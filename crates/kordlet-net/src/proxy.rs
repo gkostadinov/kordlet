@@ -282,6 +282,12 @@ impl ProxyHandle {
         }
     }
 
+    /// The session's credential, when the proxy serves one session only: the worker adds it to the session's
+    /// redaction set, so it never reaches a transcript or a result.
+    pub fn credential(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
     /// The hosts the proxy lets through.
     pub fn allowlist(&self) -> &Allowlist {
         &self.allowlist

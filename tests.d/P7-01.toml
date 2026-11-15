@@ -3,8 +3,9 @@ package = "P7-01"
 
 [added]
 kordlet-kit = 16
-kordlet-exec = 2
+kordlet-exec = 3
 kordlet-domain = 9
 kordlet-types = 1
 kordlet-controller = 1
 kordlet-worker = 3
+kordlet-cli = 1

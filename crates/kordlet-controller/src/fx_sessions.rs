@@ -661,6 +661,13 @@ impl FxSessions {
             }
             return Err(why);
         }
+        // The attempt was closed, or this replicate ended, while the session opened: the close or the end may have
+        // found nothing open at the custody process yet, so the session that opened now is ended here, not left open.
+        let late = self.accounts().attempts.get(attempt).is_some_and(ended);
+        if late {
+            self.end_open(attempt);
+            return Err("the replicate's session has ended".into());
+        }
         Ok(())
     }
 
@@ -712,9 +719,14 @@ impl FxSessions {
             account.closed = true;
             account.open_cap_usd.is_some()
         };
-        if !open {
-            return;
+        if open {
+            self.end_open(attempt);
         }
+    }
+
+    /// Ends `attempt`'s session at the custody process now and settles it as [`FxSessions::end_replicate`] settles
+    /// one: at its usage, or at its whole cap when nothing was open; an account already settled stays as it is.
+    fn end_open(&self, attempt: &AttemptRef) {
         let ended = end(&self.config, attempt);
         let now = self.now_us();
         let settled = {
@@ -1391,6 +1403,30 @@ mod tests {
             started.elapsed()
         );
         opening.join().unwrap().unwrap();
+    }
+
+    // An attempt closed while one of its sessions is opening: the open that returns after the close ends the session it
+    // opened and answers that the replicate's session has ended, so no session of a closed attempt stays open.
+    #[test]
+    fn a_session_that_opens_after_its_attempt_closed_is_ended_at_once() {
+        let rig = Arc::new(Rig::new());
+        *rig.fx.open_delay.lock().unwrap() = Duration::from_millis(500);
+        let opening = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.sessions.ensure_for(&attempt(), Some(0)))
+        };
+        std::thread::sleep(Duration::from_millis(150));
+        rig.sessions.close_attempt(&attempt());
+        let e = opening.join().unwrap().unwrap_err();
+        assert!(e.contains("ended"), "{e}");
+        assert_eq!(rig.fx.ops("open").len(), 1);
+        assert_eq!(
+            rig.fx.ops("end").len(),
+            2,
+            "the close's end and the late open's own end"
+        );
+        let account = rig.sessions.accounts().attempts.get(&attempt()).cloned().unwrap();
+        assert!(account.open_cap_usd.is_none(), "nothing is left open: {account:?}");
     }
 
     impl Rig {

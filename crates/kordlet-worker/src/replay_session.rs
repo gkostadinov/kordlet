@@ -502,6 +502,8 @@ pub struct SessionCase {
 pub const END_TRIES: u32 = 8;
 /// The longest wait between two sends of an end report.
 pub const END_WAIT_MAX: Duration = Duration::from_secs(30);
+/// How often a wait between two sends looks at the cancel token.
+const END_WAIT_SLICE: Duration = Duration::from_millis(50);
 
 /// Why an end report was not acknowledged.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -620,7 +622,19 @@ impl AttemptLink {
                 }
                 Err(_) if tried == END_TRIES || cancel.is_cancelled() => break,
                 Err(_) => {
-                    std::thread::sleep(wait);
+                    // The wait ends early when the worker is told to stop: a stopping worker does not sit out a
+                    // backoff, and the end it could not report goes with the workspace's destruction or a restart.
+                    let until = std::time::Instant::now() + wait;
+                    while !cancel.is_cancelled() {
+                        let left = until.saturating_duration_since(std::time::Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        std::thread::sleep(left.min(END_WAIT_SLICE));
+                    }
+                    if cancel.is_cancelled() {
+                        break;
+                    }
                     wait = (wait * 2).min(END_WAIT_MAX);
                 }
             }
@@ -1343,5 +1357,23 @@ mod tests {
             Err(EndReport::Unacknowledged)
         );
         assert_eq!(*flaky.posts.lock().unwrap(), END_TRIES as usize);
+        // A stop ends the backoff at once: a long wait is cut short and no further send follows.
+        let (flaky, attempt) = link(vec![Err(ControllerError::transport())]);
+        let stopping = CancelToken::new();
+        let stopper = {
+            let stopping = stopping.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                stopping.cancel();
+            })
+        };
+        let began = std::time::Instant::now();
+        assert_eq!(
+            attempt.report_end(0, false, &stopping, Duration::from_secs(20)),
+            Err(EndReport::Unacknowledged)
+        );
+        stopper.join().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        assert_eq!(*flaky.posts.lock().unwrap(), 1);
     }
 }
