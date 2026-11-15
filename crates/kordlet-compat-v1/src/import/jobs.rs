@@ -1,6 +1,6 @@
 //! v1 `jobs`: steps, their live leases and the lease tokens.
 //!
-//! A job row becomes the domain's `step` document with two changes (`ARCHITECTURE.md` 3.4, 10.2):
+//! A job row becomes the domain's `step` document with three changes (`ARCHITECTURE.md` 3.4, 10.2):
 //!
 //! * the plaintext `lease_token` is replaced by `lease_token_sha256` (lower hex), the only form the journal ever
 //!   holds; for a job with a live lease the plaintext goes to the token vault (`crate::tokens`) so its worker keeps
@@ -12,7 +12,11 @@
 //!   vault. v1's idempotent-completion check (`controller.py:1324`) compares a finished job's stored token with the
 //!   presented one, so the facade must compare hashes for those;
 //! * `lease_until`, which v1 rewrites on every five-second heartbeat, is not a document field: its exact value is
-//!   kept in the non-journaled `volatile` table (for the mirror) and, for a running job, as the lease row's deadline.
+//!   kept in the non-journaled `volatile` table (for the mirror) and, for a running job, as the lease row's deadline;
+//! * `publication_polling`, a waiting merge step's poll counters and deadline, is not a document field either
+//!   (`kordlet_domain::publication::state::POLLING_KEY`): the deciders keep it in the volatile table under the step,
+//!   so the import puts v1's value there and the mirror writes the deciders' value back onto the job. Without it a
+//!   handback left v1 a pending merge with no deadline, which v1 reads as its poll limit reached and stops.
 //!
 //! The lease row's `lease_until_us` is v1's wall-clock deadline in unix microseconds, and `last_beat_us` is that
 //! deadline less v1's 90-second lease (v1 renews 90 s ahead on every heartbeat and records no beat time). Each
@@ -29,7 +33,7 @@ pub const JOBS: Typed = Typed {
     table: "jobs",
     kind: kordlet_domain::entities::step::KIND,
     columns: &["run_id", "status"],
-    volatile: &["lease_until"],
+    volatile: &["lease_until", kordlet_domain::publication::state::POLLING_KEY],
 };
 
 /// v1's lease length: every heartbeat renews the lease 90 seconds ahead (`controller.py`).
@@ -127,6 +131,36 @@ mod tests {
             .unwrap(),
             nonfinite: false,
         }
+    }
+
+    // A waiting merge's poll counters go where the deciders read them, the volatile row under the step, not into the
+    // document, and the row still joins back to v1's job exactly.
+    #[test]
+    fn a_waiting_merges_poll_counters_go_to_the_volatile_table() {
+        let mut row = job("queued", Value::Null);
+        let polling = json!({"first_pending_at": 1767225600.5, "deadline": 1767236400.5, "polls": 3});
+        if let Some(Value::Object(data)) = row.columns.get_mut("data") {
+            data.insert("publication_polling".into(), polling.clone());
+        }
+        let ops = ops_for_row(&row);
+        let kept = ops.ops.iter().find_map(|op| match op {
+            Op::Volatile { key, value, .. } if key == "publication_polling" => Some(value.clone()),
+            _ => None,
+        });
+        assert_eq!(kept, Some(Some(polling)));
+        let docs: Vec<&Map<String, Value>> = ops
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Doc { doc, .. } => Some(doc),
+                _ => None,
+            })
+            .collect();
+        assert!(!docs[0].contains_key("publication_polling"));
+        assert!(
+            docs.iter().all(|d| !d.contains_key("row")),
+            "the typed row rebuilds exactly, so no verbatim copy is kept"
+        );
     }
 
     #[test]

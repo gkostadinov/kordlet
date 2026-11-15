@@ -420,3 +420,40 @@ fn a_handback_writes_back_the_dedupe_rows_the_rust_controller_wrote() {
         json!({"draft": {"id": "draft-1"}})
     );
 }
+
+#[test]
+fn a_handback_writes_back_a_waiting_merges_poll_counters() {
+    // Under Rust authority a merge step answered `publication_pending`: the deciders keep its poll counters and
+    // deadline in the volatile table, not in the document.
+    let (_v1, _dir, j, epoch) = flagged();
+    let step = kordlet_domain::entities::step::Step::from_v1(&json!({"id": "job-merge", "run_id": "run-merge",
+        "project": "demo", "stage": "merge", "title": "Merge", "prompt": "", "harness": null, "status": "queued",
+        "depends_on": [], "attempt": 1, "max_attempts": 2, "cycle": 0,
+        "created_at": "2026-01-01T00:00:00+00:00", "publication_not_before": 1_767_225_720.5,
+        "publication_pending": {"pending": true, "pr_number": 17, "head": "d".repeat(40),
+            "target_branch": "release", "phase": "waiting_checks"}}))
+    .unwrap()
+    .to_doc("job-merge", 1);
+    let polling = json!({"first_pending_at": 1_767_225_600.5, "deadline": 1_767_236_400.5, "polls": 1});
+    let kept = polling.clone();
+    j.writer()
+        .submit(move |tx| {
+            tx.put_entity(&step)?;
+            tx.volatile_put(
+                kordlet_domain::entities::step::KIND,
+                "job-merge",
+                kordlet_domain::publication::state::POLLING_KEY,
+                Some(&kept),
+            )
+        })
+        .wait()
+        .unwrap();
+    let report = handback::handback(&j, &opts()).unwrap();
+    assert_eq!(report.released_epoch, Some(epoch));
+    // v1 reads the deadline from the job (`controller.py` 962-968): without it a pending merge stops at once, as if
+    // its poll limit were reached.
+    let conn = db::open(&report.mirror.path, Mode::ReadOnly, pragmas()).unwrap();
+    let job = data_of(&conn, "SELECT data FROM jobs WHERE id = ?1", "job-merge");
+    assert_eq!(job["publication_polling"], polling);
+    assert_eq!(job["publication_pending"]["pr_number"], json!(17));
+}
