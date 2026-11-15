@@ -129,6 +129,52 @@ pub fn eligible(view: &dyn View, step: &Step, worker: &Worker, config: &Config, 
     Eligibility::Eligible { preferred: !failed }
 }
 
+/// The setting the controller journals its custody isolation fact under (`kordlet_controller::release::CUSTODY_KEY`):
+/// `{"isolation": "isolated" | "shared_user", ...}`.
+pub const CUSTODY_SETTING: &str = "release.custody_isolation";
+/// How long a worker's canary pass holds for a replay (`kordlet_worker::canary::FRESH_US`).
+pub const REPLAY_CANARY_FRESH_US: i64 = 24 * 3_600 * 1_000_000;
+/// How old the beat that attested it may be.
+pub const REPLAY_ATTESTATION_MAX_AGE_US: i64 = 60 * 1_000_000;
+/// The systems a replay runs on: the ones with an enforced egress proxy and an OS sandbox
+/// (`kordlet_eval::replay::runner::REPLAY_OS`).
+pub const REPLAY_OS: &[&str] = &["macos", "linux"];
+
+/// Whether `worker_id` may take a candidate replay step at `now`: only while the controller's custody is isolated
+/// (nothing runs where custody is `shared_user`, nor before the fact is known), and only on a worker whose last beat,
+/// at most a minute old, attested a replay system, egress enforcement and a canary pass that is still fresh.
+pub fn replay_allows(view: &dyn View, worker_id: &str, now: TsUs) -> Result<(), String> {
+    let custody = view
+        .setting(CUSTODY_SETTING)
+        .and_then(|s| s.get("isolation").and_then(Value::as_str).map(str::to_string));
+    if custody.as_deref() != Some("isolated") {
+        return Err("replays run only while custody is isolated".to_string());
+    }
+    let attested = view
+        .volatile(
+            crate::command::link::LINK,
+            worker_id,
+            crate::command::link::REPLAY_ATTESTED,
+        )
+        .ok_or("the worker attests nothing for replays")?;
+    let at = attested.get("at").and_then(Value::as_i64).unwrap_or(i64::MIN);
+    if now.0.saturating_sub(at) > REPLAY_ATTESTATION_MAX_AGE_US {
+        return Err("the worker's replay attestation is stale".to_string());
+    }
+    let os = attested.get("os").and_then(Value::as_str).unwrap_or_default();
+    if !REPLAY_OS.contains(&os) {
+        return Err("replays run only on macOS and Linux".to_string());
+    }
+    if attested.get("egress_enforced") != Some(&Value::Bool(true)) {
+        return Err("the worker does not attest egress enforcement".to_string());
+    }
+    let canary = attested.get("canary_at_us").and_then(Value::as_i64);
+    if !canary.is_some_and(|c| c <= now.0 && now.0 - c < REPLAY_CANARY_FRESH_US) {
+        return Err("the worker has no fresh canary pass".to_string());
+    }
+    Ok(())
+}
+
 /// v1 `_eligible(job, run, workers, jobs)` over every worker of the view and the running steps: the eligible
 /// workers in the view's order, the ones the step has not failed on first-and-only when there are any.
 pub fn eligible_workers(view: &dyn View, step: &Step, config: &Config, now: TsUs) -> Result<Vec<Worker>, Raised> {
@@ -322,6 +368,9 @@ impl<'a> Pool<'a> {
         let policy = self.policy().map_err(|r| r.message)?;
         let id = field(w, "id").as_str().unwrap_or_default();
         let stage = field(job, "stage").as_str().unwrap_or_default();
+        if stage == crate::entities::step::REPLAY_STAGE {
+            replay_allows(self.view, id, self.now)?;
+        }
         if stage == "merge" && truthy(field(&policy, "managed")) {
             let policy_name = field(&policy, "merge_policy");
             let scope = publication_scope(w, field(&policy, "github_repo"), policy_name.as_str());
@@ -1328,6 +1377,55 @@ mod tests {
 
     fn state(jobs: Vec<Value>, workers: Vec<Value>) -> Value {
         json!({"runs": [run()], "jobs": jobs, "workers": workers})
+    }
+
+    // A candidate replay step goes only to a worker whose last beat, at most a minute old, attested macOS or Linux,
+    // egress enforcement and a canary pass within a day, and only while the controller's custody is isolated:
+    // nothing runs on shared_user custody or before the fact is known.
+    #[test]
+    fn a_replay_goes_only_to_an_attested_worker_on_isolated_custody() {
+        let now = fixture::now().0;
+        let attest = |os: &str, egress: bool, canary_ago_s: i64, beat_ago_s: i64| {
+            json!({"os": os, "egress_enforced": egress, "canary_at_us": now - canary_ago_s * 1_000_000,
+                "at": now - beat_ago_s * 1_000_000})
+        };
+        let workers = ["w-ok", "w-windows", "w-open", "w-old-canary", "w-old-beat", "w-silent"];
+        let j = job("job-1", crate::entities::step::REPLAY_STAGE, None);
+        let mut s = state(vec![j.clone()], workers.iter().map(|w| worker(w, &["codex"])).collect());
+        s["settings"] = json!({CUSTODY_SETTING: {"isolation": "isolated"}});
+        let mut view = fixture::view(&s);
+        for (w, a) in [
+            ("w-ok", attest("macos", true, 3_600, 5)),
+            ("w-windows", attest("windows", true, 3_600, 5)),
+            ("w-open", attest("linux", false, 3_600, 5)),
+            ("w-old-canary", attest("linux", true, 25 * 3_600, 5)),
+            ("w-old-beat", attest("linux", true, 3_600, 120)),
+        ] {
+            view.volatile.insert(
+                ("link".into(), w.into(), crate::command::link::REPLAY_ATTESTED.into()),
+                a,
+            );
+        }
+        assert_eq!(ids(&view, &demo(), &j), ["w-ok"]);
+        for (w, why) in [
+            ("w-windows", "macOS and Linux"),
+            ("w-open", "egress"),
+            ("w-old-canary", "canary"),
+            ("w-old-beat", "stale"),
+            ("w-silent", "attests nothing"),
+        ] {
+            let e = replay_allows(&view, w, fixture::now()).unwrap_err();
+            assert!(e.contains(why), "{w}: {e}");
+        }
+        // Another stage is not gated: every worker takes it.
+        let other = job("job-2", "test", None);
+        assert_eq!(ids(&view, &demo(), &other).len(), workers.len());
+        for custody in [json!({"isolation": "shared_user"}), Value::Null] {
+            s["settings"] = json!({CUSTODY_SETTING: custody});
+            let mut shared = fixture::view(&s);
+            shared.volatile = view.volatile.clone();
+            assert!(ids(&shared, &demo(), &j).is_empty(), "{custody}");
+        }
     }
 
     #[test]

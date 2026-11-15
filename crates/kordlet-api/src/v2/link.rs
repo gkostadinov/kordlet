@@ -48,7 +48,7 @@ pub const MAX_FRAMES: usize = 256;
 /// (`kordlet_exec::apiloop::transport::MAX_REQUEST_BYTES`, 4 MiB) and room for the request around it.
 pub const MAX_TURN_BYTES: usize = 4 * 1024 * 1024 + 64 * 1024;
 /// The stage of a candidate replay step: only its sessions' model turns are relayed.
-pub const REPLAY_STAGE: &str = "replay";
+pub use kordlet_domain::entities::step::REPLAY_STAGE;
 
 fn hub(state: &AppState) -> Result<Arc<LinkHub>, ApiError> {
     state

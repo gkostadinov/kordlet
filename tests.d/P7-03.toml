@@ -5,3 +5,4 @@ package = "P7-03"
 kordlet-eval = 8
 kordlet-worker = 5
 kordlet-compat-v1 = 3
+kordlet-domain = 2

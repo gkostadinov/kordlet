@@ -9,6 +9,11 @@ use crate::entities::run::{Field, text_of, v1_entity};
 /// The kind of document this file owns.
 pub const KIND: EntityKind = EntityKind::new("step");
 
+/// The stage of a candidate replay step (P7-03, P7-04): offered only to a worker that attests egress enforcement and
+/// a fresh canary, and only while custody is isolated (`crate::sched::eligible::replay_allows`); only its session's
+/// model turns are relayed to the custody process.
+pub const REPLAY_STAGE: &str = "replay";
+
 /// A step's status: v1's six written job statuses plus `parked` and `superseded` (written only with flags on).
 ///
 /// v1 tests for `lost` in about ten places and never writes it; an imported `lost` stays verbatim in `ext`.

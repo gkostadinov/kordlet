@@ -129,6 +129,19 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
 /// The longest telemetry a beat keeps, in bytes.
 pub const MAX_TELEMETRY: usize = 4096;
 
+/// The volatile key of a worker's last replay attestation (`link`/`<worker id>`).
+pub const REPLAY_ATTESTED: &str = "replay_attested";
+
+/// What a beat's telemetry attests for candidate replays, `{"replay": {"os", "egress_enforced", "canary_at_us"}}`,
+/// as kept with the time of the beat; `None` when the beat attests nothing well-formed.
+fn replay_attestation(telemetry: &Value, now: TsUs) -> Option<Value> {
+    let r = telemetry.get("replay")?;
+    let os = r.get("os").and_then(Value::as_str).filter(|s| s.len() <= 16)?;
+    let egress = r.get("egress_enforced").and_then(Value::as_bool)?;
+    let canary = r.get("canary_at_us").and_then(Value::as_i64);
+    Some(json!({"os": os, "egress_enforced": egress, "canary_at_us": canary, "at": now.0}))
+}
+
 fn beat(
     ctx: &mut Ctx<'_>,
     worker_id: &str,
@@ -177,6 +190,14 @@ fn beat(
         });
         renewed.push(job_id.clone());
     }
+    // What the worker attests for candidate replays (`crate::sched::eligible::replay_allows`), refreshed by every beat
+    // and cleared by a beat without it.
+    d.volatile.push(VolatileOp {
+        kind: LINK,
+        id: worker_id.to_string(),
+        key: REPLAY_ATTESTED.into(),
+        value: replay_attestation(&telemetry, ctx.now),
+    });
     let mut telemetry = telemetry.to_string();
     if telemetry.len() > MAX_TELEMETRY {
         telemetry = "null".into();
@@ -424,6 +445,42 @@ mod tests {
             decide(&view, &Flags::none(), beat(9, 1)).unwrap_err(),
             Rejection::BadRequest("not built".into())
         );
+    }
+
+    // A beat keeps what the worker attests for replays (its system, egress enforcement and last canary pass) with the
+    // beat's time; a beat that attests nothing, or nothing well-formed, clears it.
+    #[test]
+    fn a_beat_keeps_the_workers_replay_attestation() {
+        let flags = Flags::from_iter([Flag::LinkV2]);
+        let view = world();
+        let attested = |telemetry: Value| {
+            let cmd = Cmd::Beat {
+                worker_id: "w1".into(),
+                boot: 1,
+                sequence: 1,
+                telemetry,
+                held: Vec::new(),
+            };
+            let d = decide(&view, &flags, cmd).expect("a beat");
+            d.volatile
+                .into_iter()
+                .find(|v| v.key == REPLAY_ATTESTED)
+                .expect("the attestation is always written")
+                .value
+        };
+        let r = json!({"replay": {"os": "linux", "egress_enforced": true, "canary_at_us": NOW - 5}});
+        assert_eq!(
+            attested(r),
+            Some(json!({"os": "linux", "egress_enforced": true, "canary_at_us": NOW - 5, "at": NOW}))
+        );
+        for bad in [
+            json!({"free_slots": 1}),
+            json!({"replay": {"os": "linux"}}),
+            json!({"replay": {"os": "linux", "egress_enforced": "yes"}}),
+            json!({"replay": {"os": "x".repeat(40), "egress_enforced": true}}),
+        ] {
+            assert_eq!(attested(bad.clone()), None, "{bad}");
+        }
     }
 
     #[test]
