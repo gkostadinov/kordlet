@@ -20,7 +20,10 @@
 //! and stops), the decision keeps v1's budget label so v1's own totals (infrastructure 8, code repairs, replans)
 //! still count it, a spent budget takes the ladder's wait when it has one (a recoverable failure parks instead of
 //! stopping for the owner) and is a stop otherwise, and a replan counts as one against the replan ceiling whatever
-//! ladder produced it. Every ladder therefore ends in success, a wait or a stop, inside v1's totals.
+//! ladder produced it. Every ladder therefore ends in success, a wait or a stop, inside v1's totals. Quota and
+//! capacity ladders ([`unbudgeted`]) spend none of v1's totals: their own limit and their wait bound them. A
+//! `park_until` wait has a deadline (a quota failure's reported reset, else a bounded backoff) after which the step
+//! is retried, so no park repeats until the elapsed limit ([`apply_with`]).
 //!
 //! This file is a frozen safety surface (`frozen.d/`): the ceilings and the stop rule live here.
 
@@ -409,6 +412,40 @@ pub fn apply_on(
     history: &[serde_json::Value],
     failure_code: Option<&str>,
 ) -> bool {
+    apply_with(table, decision, history, failure_code, None)
+}
+
+/// How long a quota park lasts when the failure reports no reset time.
+pub const QUOTA_PARK_DEFAULT_S: f64 = 900.0;
+/// The longest park a reported reset time may ask for (a seven-day window, with a day to spare).
+pub const PARK_MAX_S: f64 = 8.0 * 86_400.0;
+/// The first park of a lineage that is not a quota failure, doubled on each later park up to [`PARK_BACKOFF_MAX_S`].
+pub const PARK_BACKOFF_S: f64 = 60.0;
+/// The longest backoff park.
+pub const PARK_BACKOFF_MAX_S: f64 = 900.0;
+
+/// Whether a ladder's decisions spend no v1 budget: quota has no retry budget and capacity is never a failure of the
+/// work (4.8), so waiting out a quota window, a busy or locked workspace or a full node never stops a card through
+/// v1's infrastructure total. The ladder itself bounds them: its moves within its own limit, then its wait.
+pub fn unbudgeted(class: FailureClass, code: &str) -> bool {
+    matches!(class, FailureClass::Quota | FailureClass::Capacity)
+        || (class == FailureClass::Workspace && code == "locked")
+}
+
+/// [`apply_on`] with the time until the failure's reported reset (`reset_in_s`, for a quota failure: the provider's
+/// `reset_at` or `retry_after`). A `park_until` wait carries a deadline (`retry_after_s`): for quota the reported reset,
+/// clamped to [`PARK_MAX_S`], or [`QUOTA_PARK_DEFAULT_S`] without one; otherwise a backoff from [`PARK_BACKOFF_S`]
+/// doubling per earlier park of the lineage up to [`PARK_BACKOFF_MAX_S`]. Asked again about the same failure before
+/// the deadline, the ladder keeps the park for the time left; after it, the ladder takes its next rung, and where
+/// that would be the park again (the park is the last rung, or the budget is spent) it retries the step, so a park
+/// always ends and a new failure takes the next decision as usual.
+pub fn apply_with(
+    table: &Table,
+    decision: &mut super::decide::RecoveryDecision,
+    history: &[serde_json::Value],
+    failure_code: Option<&str>,
+    reset_in_s: Option<f64>,
+) -> bool {
     if !decision.action.is_applied() {
         return false;
     }
@@ -432,11 +469,48 @@ pub fn apply_on(
     if admissible(ladder, base).is_err() {
         return false;
     }
+    // The failure's lineage: the earlier decisions with its fingerprint, leaving out those another failure code's ladder
+    // made (v1's fingerprint does not tell a lock from a provider stall with the same summary), so one ladder never
+    // spends another's rungs or budget.
+    let own = format!("ladder:{}.{code}:", class.as_str());
     let lineage: Vec<&serde_json::Value> = history
         .iter()
         .filter(|e| e.get("fingerprint").and_then(serde_json::Value::as_str) == Some(decision.fingerprint.as_str()))
+        .filter(|e| {
+            let reason = e.get("reason").and_then(serde_json::Value::as_str).unwrap_or_default();
+            !reason.starts_with("ladder:") || reason.starts_with(&own)
+        })
         .collect();
     let text = |e: &serde_json::Value, key: &str| e.get(key).and_then(serde_json::Value::as_str).map(str::to_string);
+    let number = |e: &serde_json::Value, key: &str| e.get(key).and_then(serde_json::Value::as_f64);
+    let ladder_wait = |e: &&serde_json::Value| {
+        text(e, "action").as_deref() == Some("wait") && text(e, "reason").is_some_and(|r| r.starts_with("ladder:"))
+    };
+    let rung_of = |e: &serde_json::Value| -> Option<usize> { text(e, "reason")?.rsplit_once(':')?.1.parse().ok() };
+    let now = decision.at.as_f64();
+    // This failure's own park, if the ladder parked it before: the deadline it set.
+    let own_park = lineage
+        .iter()
+        .find(|e| ladder_wait(e) && text(e, "failure_id").as_deref() == Some(decision.failure_id.as_str()))
+        .filter(|e| rung_of(e).and_then(|r| ladder.remedies.get(r)) == Some(&Remedy::ParkUntil))
+        .map(|e| number(e, "at").unwrap_or(now) + number(e, "retry_after_s").unwrap_or(0.0));
+    let parks_before = lineage
+        .iter()
+        .filter(|e| ladder_wait(e))
+        .filter(|e| rung_of(e).and_then(|r| ladder.remedies.get(r)) == Some(&Remedy::ParkUntil))
+        .count();
+    if let Some(deadline) = own_park.filter(|d| now < *d) {
+        let rung = ladder
+            .remedies
+            .iter()
+            .position(|r| *r == Remedy::ParkUntil)
+            .unwrap_or(0);
+        decision.action = RecoveryAction::Wait;
+        decision.retry_after_s = Some(super::classify::py::PyNum::Float(deadline - now));
+        label(decision, class, &code);
+        decision.reason = format!("ladder:{}.{code}:{rung}", class.as_str());
+        return true;
+    }
     // The budget counts applied attempts only; the rung counts every earlier ladder decision of the lineage, its waits
     // included, so a ladder that starts with a wait waits once and then moves on.
     let used = lineage
@@ -447,11 +521,7 @@ pub fn apply_on(
                 .is_some_and(RecoveryAction::is_applied)
         })
         .count();
-    let waited = lineage
-        .iter()
-        .filter(|e| text(e, "action").as_deref() == Some("wait"))
-        .filter(|e| text(e, "reason").is_some_and(|r| r.starts_with("ladder:")))
-        .count();
+    let waited = lineage.iter().filter(|e| ladder_wait(e)).count();
     let next = step(ladder, used + waited);
     let mut action = next.action;
     let mut rung = next.rung;
@@ -468,6 +538,11 @@ pub fn apply_on(
             None => action = RecoveryAction::Stop,
         }
     }
+    let parking = action == RecoveryAction::Wait && ladder.remedies[rung] == Remedy::ParkUntil;
+    if parking && own_park.is_some() {
+        // The park this failure waited out has ended: retry the step rather than park it again.
+        action = RecoveryAction::Retry;
+    }
     let replan_cap = ceiling("replan").unwrap_or(0);
     if action == RecoveryAction::Replan && decision.counts.replan >= replan_cap {
         action = RecoveryAction::Stop;
@@ -478,16 +553,30 @@ pub fn apply_on(
         other => other,
     };
     decision.action = action;
-    // v1's label stays, so v1's own totals count the decision; a replan counts as a replan whatever produced it. A quota
-    // ladder's decision carries no v1 label: quota has no retry budget (4.8), so switching account or provider never
-    // spends v1's totals; the ladder bounds it (its moves, then its park, within its own limit).
-    if action == RecoveryAction::Replan {
-        decision.budget = Some("replan".to_string());
-    } else if class == FailureClass::Quota {
-        decision.budget = None;
+    if action == RecoveryAction::Wait && ladder.remedies[rung] == Remedy::ParkUntil {
+        let park = if class == FailureClass::Quota {
+            reset_in_s
+                .filter(|s| s.is_finite())
+                .map_or(QUOTA_PARK_DEFAULT_S, |s| s.clamp(1.0, PARK_MAX_S))
+        } else {
+            let doublings = i32::try_from(parks_before.min(16)).unwrap_or(16);
+            (PARK_BACKOFF_S * 2f64.powi(doublings)).min(PARK_BACKOFF_MAX_S)
+        };
+        decision.retry_after_s = Some(super::classify::py::PyNum::Float(park));
     }
+    label(decision, class, &code);
     decision.reason = format!("ladder:{}.{code}:{rung}", class.as_str());
     true
+}
+
+/// The budget label of a ladder decision: v1's stays, so v1's own totals count it; a replan counts as a replan
+/// whatever produced it; an [`unbudgeted`] ladder's decision carries none.
+fn label(decision: &mut super::decide::RecoveryDecision, class: FailureClass, code: &str) {
+    if decision.action == RecoveryAction::Replan {
+        decision.budget = Some("replan".to_string());
+    } else if unbudgeted(class, code) {
+        decision.budget = None;
+    }
 }
 
 #[cfg(test)]
@@ -874,8 +963,12 @@ mod tests {
                 "{name}: {:?}",
                 d.action
             );
-            let label = (*class != FailureClass::Quota).then_some("infrastructure");
-            assert_eq!(d.budget.as_deref(), label, "{name}: v1's label, none for quota");
+            let label = (!unbudgeted(*class, code)).then_some("infrastructure");
+            assert_eq!(
+                d.budget.as_deref(),
+                label,
+                "{name}: v1's label, none for quota and capacity"
+            );
         }
         // The cases the review named. A busy workspace or a locked one, and a capacity failure in general, no longer
         // move nodes without end: other_node is bounded by the infrastructure budget, then a stop.
@@ -899,7 +992,7 @@ mod tests {
                 assert_eq!(d.action, RecoveryAction::Wait, "{code} after {moves} moves");
                 assert_eq!(ladder.remedies[0], Remedy::ParkUntil, "{code}");
                 assert!(d.reason.ends_with(":0"), "{code}: {}", d.reason);
-                assert_eq!(d.budget.as_deref(), Some("infrastructure"));
+                assert_eq!(d.budget, None, "{code}: capacity spends no v1 budget");
             }
         }
         // A ladder without a wait still stops when its budget is spent: a moved destination after 12 iterations.

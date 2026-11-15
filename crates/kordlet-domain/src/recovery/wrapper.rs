@@ -360,6 +360,32 @@ fn ladder_executor(job: &Value) -> &str {
         .unwrap_or_else(|| text_of(job, "harness"))
 }
 
+/// The seconds until the reset a failed step's result reports (a quota window's `reset_at`, as epoch seconds or an
+/// RFC 3339 time, or a `retry_after_s` / `retry_after` duration), looked up where workers report it: the failure, the
+/// result data, the result. `None` when none is reported.
+fn reported_reset_in(job: &Value, now: f64) -> Option<f64> {
+    let result = job.get("result")?;
+    let data = result.get("data").unwrap_or(&Value::Null);
+    let failure = data
+        .get("failure")
+        .or_else(|| result.get("failure"))
+        .unwrap_or(&Value::Null);
+    let places = [failure, data, result];
+    let at = places.iter().find_map(|p| match p.get("reset_at") {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(t)) => kordlet_types::parse_rfc3339(&t.replace('Z', "+00:00")).map(|ts| ts.0 as f64 / 1e6),
+        _ => None,
+    });
+    let after = || {
+        places.iter().find_map(|p| {
+            ["retry_after_s", "retry_after"]
+                .iter()
+                .find_map(|k| p.get(*k).and_then(Value::as_f64))
+        })
+    };
+    at.map(|at| at - now).or_else(after).filter(|s| s.is_finite())
+}
+
 /// Drops the kit a ladder decision recorded when a wrapper rule replaces that decision, so a recorded decision names
 /// a kit only when the kit's ladder made it.
 fn unset_kit(decision: &mut Value) {
@@ -1209,7 +1235,8 @@ fn gather(
             Some((table, kit)) => (table, Some(kit)),
             None => (ladders::builtin(), None),
         };
-        if ladders::apply_on(table, &mut decision, &state.history, code)
+        let reset_in = reported_reset_in(job, now);
+        if ladders::apply_with(table, &mut decision, &state.history, code, reset_in)
             && let Some(kit) = kit
         {
             let mut out = decision.to_v1();
@@ -1812,6 +1839,8 @@ mod tests {
     struct World {
         view: MemView,
         config: Config,
+        /// When [`World::recover_on`] runs.
+        now: TsUs,
     }
 
     impl World {
@@ -1868,7 +1897,7 @@ mod tests {
                 .unwrap(),
             );
             let config = Config::from_v1(&json!({"projects": {"demo": {"managed": true}}}));
-            World { view, config }
+            World { view, config, now: NOW }
         }
 
         fn recover(&mut self, step_id: &str, seams: &Seams) -> Option<Vec<NewEvent>> {
@@ -1889,7 +1918,7 @@ mod tests {
             let mut entropy = Counter(0);
             let mut ctx = Ctx {
                 view: &self.view,
-                now: NOW,
+                now: self.now,
                 config: &self.config,
                 flags,
                 prompts,
@@ -2498,6 +2527,135 @@ mod tests {
         );
         assert_eq!(stall["budget"], json!("infrastructure"));
         assert_eq!(stall["evidence"]["counts"]["infrastructure"], json!(0), "{stall}");
+    }
+
+    /// Fails run-1's review as attempt `attempt` on `worker` with `failure_code`, v1 category `category` and the
+    /// extra failure fields `extra`, recovers it with the ladders on, and answers the decision recorded last.
+    fn fail_coded(world: &mut World, attempt: i64, worker: &str, code: &str, category: &str, extra: Value) -> Value {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let mut failure = json!({"category": category});
+        if let (Some(f), Some(e)) = (failure.as_object_mut(), extra.as_object()) {
+            f.extend(e.clone());
+        }
+        let mut review = world.step("job-review");
+        review["attempt"] = json!(attempt);
+        review["status"] = json!("failed");
+        review["worker_id"] = json!(worker);
+        review["result"] = json!({"ok": false, "summary": "the step could not run",
+            "data": {"failure_code": code, "failure": failure, "git": {"base_commit": a, "head": b}}});
+        world.view.put(&Step::from_v1(&review).unwrap());
+        world
+            .recover_on("run-1", "job-review", &FAKES, &ladders_on(), &EchoKit)
+            .unwrap();
+        last_decision(world, "run-1")
+    }
+
+    // Capacity is never a failure of the work (4.8): a file lock held on every node, met ten times on different
+    // nodes, never stops the card for budget and spends none of v1's infrastructure total, so an unrelated provider
+    // stall afterwards still gets its retry.
+    #[test]
+    fn a_lock_on_every_node_never_spends_v1s_infrastructure_total() {
+        let mut world = World::new();
+        // A fleet with a node for every attempt, so v1 always has an untried one to move to.
+        for n in 1..=30 {
+            world.view.put(
+                &Worker::from_v1(&json!({"id": format!("worker-{n}"), "machine": format!("host-{n}"),
+                    "harnesses": ["codex"], "projects": ["demo"], "capacity": 1}))
+                .unwrap(),
+            );
+        }
+        let mut actions = Vec::new();
+        for attempt in 1..=10 {
+            let worker = format!("worker-{attempt}");
+            let d = fail_coded(&mut world, attempt, &worker, "workspace.locked", "network", json!({}));
+            assert!(d["budget"].is_null(), "{d}");
+            assert!(
+                d["reason"].as_str().unwrap().starts_with("ladder:workspace.locked:"),
+                "{d}"
+            );
+            actions.push(d["action"].as_str().unwrap().to_string());
+        }
+        assert!(actions.iter().all(|a| a != "stop"), "{actions:?}");
+        assert!(actions.iter().any(|a| a == "retry" || a == "failover"), "{actions:?}");
+        let stall = fail_coded(
+            &mut world,
+            11,
+            "worker-b",
+            "transient.provider_stream_stalled",
+            "network",
+            json!({}),
+        );
+        assert!(
+            ["retry", "failover"].contains(&stall["action"].as_str().unwrap()),
+            "{stall}"
+        );
+        assert_eq!(stall["evidence"]["counts"]["infrastructure"], json!(0), "{stall}");
+    }
+
+    // A quota park lasts until the reported reset: asked again before it, the ladder keeps parking for the time left;
+    // after it, the step is retried, and its success settles the recovery. Without a reported reset the park lasts the
+    // default, then the step is retried.
+    #[test]
+    fn a_quota_park_ends_at_the_reset_and_the_step_is_retried() {
+        let start = NOW.0 as f64 / 1e6;
+        let at = |s: f64| TsUs(((start + s) * 1e6) as i64);
+        for (reset, park) in [(Some(start + 3_600.0), 3_600.0), (None, ladders::QUOTA_PARK_DEFAULT_S)] {
+            let mut world = World::new();
+            let extra = reset.map_or(json!({}), |r| json!({"reset_at": r}));
+            // An account switch, a provider switch, then the park.
+            for attempt in 1..=2 {
+                let d = fail_coded(
+                    &mut world,
+                    attempt,
+                    "worker-a",
+                    "quota.window_exhausted",
+                    "quota",
+                    extra.clone(),
+                );
+                assert!(["retry", "failover"].contains(&d["action"].as_str().unwrap()), "{d}");
+            }
+            let parked = fail_coded(
+                &mut world,
+                3,
+                "worker-a",
+                "quota.window_exhausted",
+                "quota",
+                extra.clone(),
+            );
+            assert_eq!(parked["action"], json!("wait"), "{parked}");
+            assert_eq!(parked["retry_after_s"], json!(park), "{parked}");
+            assert_eq!(world.run()["recovery"]["not_before"], json!(start + park));
+            // Asked again halfway (a restart, say), the park holds for the time left.
+            world.now = at(park / 2.0);
+            world
+                .recover_on("run-1", "job-review", &FAKES, &ladders_on(), &EchoKit)
+                .unwrap();
+            assert_eq!(world.step("job-review")["status"], json!("failed"));
+            assert_eq!(world.run()["recovery"]["status"], json!("waiting"));
+            assert_eq!(world.run()["recovery"]["not_before"], json!(start + park));
+            // After the reset the step is retried.
+            world.now = at(park + 1.0);
+            world
+                .recover_on("run-1", "job-review", &FAKES, &ladders_on(), &EchoKit)
+                .unwrap();
+            let retried = last_decision(&world, "run-1");
+            assert_eq!(retried["action"], json!("retry"), "{retried}");
+            assert!(retried["budget"].is_null(), "{retried}");
+            let job = world.step("job-review");
+            assert_eq!(job["status"], json!("queued"), "{job}");
+            // It succeeds, and the recovery is settled.
+            let mut done = world.view.step("job-review").unwrap();
+            done.status.set(step::StepStatus::Succeeded);
+            world.view.put(&done);
+            let events = succeeded(&world.view, &world.view.run("run-1").unwrap(), &done, world.now);
+            world.view.apply_events(&events);
+            assert_eq!(
+                world.run()["recovery"]["status"],
+                json!("recovered"),
+                "{}",
+                world.run()["recovery"]
+            );
+        }
     }
 
     // Without a champion pointer every recovery decision, step document and claim is byte-identical whatever the kit
