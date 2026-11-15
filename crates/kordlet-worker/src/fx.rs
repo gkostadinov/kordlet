@@ -230,12 +230,27 @@ pub const MAX_SPENT: usize = 65_536;
 pub const REAPED_KEEP_US: i64 = 24 * 3_600 * 1_000_000;
 pub const MAX_REAPED: usize = 4_096;
 
-/// The lease frames `fx` has opened, each kept until it expires in `fx`'s private store (a 0700 directory, the file
-/// 0600, written atomically), so a frame opens once even across a restart of `fx` or of the controller. A frame is
-/// named by the SHA-256 of its attempt, slot and expiry (the seal's associated data). A store that cannot be read is
-/// refused rather than started empty, and a spend that cannot be written opens nothing.
+/// How long past its expiry, by the latest time `fx` has seen, a spent frame is kept: a wall clock stepped back by up
+/// to this much cannot make a purged frame open again.
+pub const SPENT_MARGIN_US: i64 = 24 * 3_600 * 1_000_000;
+
+/// The lease frames `fx` has opened, kept in `fx`'s private store (a 0700 directory, the file 0600, written
+/// atomically: the file is synced before it is renamed, which on macOS is `F_FULLFSYNC`, and the directory after), so a
+/// frame opens once even across a restart of `fx` or of the controller. A frame is named by the SHA-256 of its
+/// attempt, slot and expiry (the seal's associated data). A frame stays spent for as long as it is kept, whatever the
+/// clock says; it is purged only once it expired [`SPENT_MARGIN_US`] before the latest time `fx` has seen (kept with
+/// the frames), so a wall clock stepped back never purges. A store that cannot be read is refused rather than started
+/// empty, and a spend that cannot be written opens nothing.
 pub struct SpentFrames {
     path: PathBuf,
+    store: SpentStore,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpentStore {
+    /// The latest wall-clock time a spend was made at.
+    max_seen_us: i64,
     spent: std::collections::BTreeMap<String, i64>,
 }
 
@@ -244,14 +259,14 @@ impl SpentFrames {
     pub fn open(dir: &Path) -> std::io::Result<SpentFrames> {
         kordlet_proc::private_dir(dir)?;
         let path = dir.join("spent-leases.json");
-        let spent = match std::fs::read(&path) {
+        let store = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "the spent-lease store is corrupt")
             })?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SpentStore::default(),
             Err(e) => return Err(e),
         };
-        Ok(SpentFrames { path, spent })
+        Ok(SpentFrames { path, store })
     }
 
     /// The name of `frame` in the store.
@@ -264,30 +279,34 @@ impl SpentFrames {
         )))
     }
 
-    /// Whether `id` was spent and has not expired at `now_us`.
-    pub fn is_spent(&self, id: &str, now_us: i64) -> bool {
-        self.spent.get(id).is_some_and(|expires| *expires > now_us)
+    /// Whether `id` was spent: kept frames are spent whatever the clock says now.
+    pub fn is_spent(&self, id: &str) -> bool {
+        self.store.spent.contains_key(id)
     }
 
     /// Spends `id` (expiring at `expires_at_us`) at `now_us`: `Ok(false)` when it was spent already, an error when the
     /// store is full or cannot be written (then nothing is spent).
     pub fn spend(&mut self, id: &str, expires_at_us: i64, now_us: i64) -> Result<bool, String> {
-        self.spent.retain(|_, expires| *expires > now_us);
-        if self.spent.contains_key(id) {
+        if self.store.spent.contains_key(id) {
             return Ok(false);
         }
-        if self.spent.len() >= MAX_SPENT {
+        let before = (self.store.max_seen_us, self.store.spent.clone());
+        self.store.max_seen_us = self.store.max_seen_us.max(now_us);
+        let horizon = self.store.max_seen_us.saturating_sub(SPENT_MARGIN_US);
+        self.store.spent.retain(|_, expires| *expires > horizon);
+        if self.store.spent.len() >= MAX_SPENT {
+            (self.store.max_seen_us, self.store.spent) = before;
             return Err("fx holds as many spent leases as it keeps; retry once some expire".into());
         }
-        self.spent.insert(id.to_string(), expires_at_us);
-        let written = serde_json::to_vec(&self.spent)
+        self.store.spent.insert(id.to_string(), expires_at_us);
+        let written = serde_json::to_vec(&self.store)
             .map_err(|_| "the spent-lease store cannot be written".to_string())
             .and_then(|bytes| {
                 kordlet_proc::atomic_write(&self.path, &bytes, true)
                     .map_err(|_| "the spent-lease store cannot be written".to_string())
             });
         if let Err(e) = written {
-            self.spent.remove(id);
+            (self.store.max_seen_us, self.store.spent) = before;
             return Err(e);
         }
         Ok(true)
@@ -295,11 +314,11 @@ impl SpentFrames {
 
     /// Frames kept now.
     pub fn len(&self) -> usize {
-        self.spent.len()
+        self.store.spent.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.spent.is_empty()
+        self.store.spent.is_empty()
     }
 }
 
@@ -419,7 +438,7 @@ impl FxControl {
         }
         let id = SpentFrames::id_of(&frame);
         let mut spent = self.spent.lock().unwrap_or_else(|p| p.into_inner());
-        if spent.is_spent(&id, now) {
+        if spent.is_spent(&id) {
             return Err("the key lease was used already".into());
         }
         let lease = self
@@ -1126,7 +1145,8 @@ except OSError as e:
     }
 
     // A frame spent before fx restarts stays spent after it: the new control service reads the spent frames from fx's
-    // private store and refuses the frame, while a new frame opens. Spent frames are pruned once they expire.
+    // private store and refuses the frame, while a new frame opens. Spent frames are purged only once they expired by
+    // the margin before the latest time seen, so a clock stepped back purges nothing.
     #[test]
     fn a_frame_spent_before_a_restart_stays_spent_after_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1155,10 +1175,19 @@ except OSError as e:
         assert_eq!(restarted.open(frame_of("sess-b/p", 2, 60))["ok"], true);
         let mut store = SpentFrames::open(&dir.path().join("spent")).unwrap();
         assert_eq!(store.len(), 2);
-        let later = kordlet_proc::clock::wall_us().0 + 120_000_000;
-        assert_eq!(store.spend("fresh", later + 1, later), Ok(true));
-        assert_eq!(store.len(), 1, "the expired frames went");
-        assert_eq!(store.spend("fresh", later + 1, later), Ok(false));
+        let now = kordlet_proc::clock::wall_us().0;
+        // Expired, but not yet by the margin: still kept, and a frame stays spent whatever the clock says.
+        assert_eq!(store.spend("soon", now + 1, now + 120_000_000), Ok(true));
+        assert_eq!(store.len(), 3, "nothing is purged within the margin");
+        let much_later = now + SPENT_MARGIN_US + 3_600_000_000;
+        assert_eq!(store.spend("fresh", much_later + 60_000_000, much_later), Ok(true));
+        assert_eq!(store.len(), 1, "frames expired by more than the margin went");
+        assert_eq!(store.spend("fresh", much_later + 60_000_000, much_later), Ok(false));
+        // A wall clock stepped back purges nothing: the latest time seen is kept with the frames.
+        let mut reopened = SpentFrames::open(&dir.path().join("spent")).unwrap();
+        assert_eq!(reopened.spend("back", now + 60_000_000, now), Ok(true));
+        assert!(reopened.is_spent("fresh"));
+        assert_eq!(reopened.len(), 2);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

@@ -1,14 +1,17 @@
 //! P5-04, P7-03: a worker's candidate replay session sends its model turns to the controller over the worker channel
 //! (`POST /api/v2/workers/<id>/attempts/<step>/model-turn`), and the controller relays each to the custody process,
-//! which holds the key. Only the worker that holds the replay step's live lease, with its token and at its attempt,
-//! is relayed; anything else is refused before the relay is called, and no answer carries a key.
+//! which holds the key. Only the worker that holds the replay step's live lease, with its token, at its attempt and
+//! before the lease's own deadline, is relayed; anything else is refused before the relay is called, one turn per
+//! attempt is in flight at a time, a worker has only a few, and no answer carries a key.
 
 mod p1_16_support;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::http::StatusCode;
-use kordlet_api::state::{ModelTurns, Services};
+use kordlet_api::state::{MAX_TURNS_PER_WORKER, ModelTurns, Services};
+use kordlet_api::v2::link::MAX_TURN_BYTES;
 use kordlet_types::link::AttemptRef;
 use kordlet_types::{Flag, Flags, TsUs};
 use serde_json::{Value, json};
@@ -24,51 +27,86 @@ fn link_v2() -> Flags {
     flags
 }
 
-type Seen = Arc<Mutex<Vec<(AttemptRef, Value)>>>;
+type Seen = Arc<Mutex<Vec<(AttemptRef, Value, Duration)>>>;
 
-/// The custody process as the relay sees it: it records each turn and answers a model turn with the session's usage.
-fn relay(seen: Seen) -> ModelTurns {
-    ModelTurns {
-        relay: Arc::new(move |attempt: &AttemptRef, body: &Value| {
-            seen.lock().unwrap().push((attempt.clone(), body.clone()));
+/// Turns of the model `slow` wait until this gate opens.
+type Gate = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
+/// The custody process as the relay sees it: it records each turn with the wait it was given and answers a model
+/// turn with the session's usage; a turn of the model `slow` waits for `gate`.
+fn relay(seen: Seen, gate: Gate) -> ModelTurns {
+    ModelTurns::new(
+        Arc::new(move |attempt: &AttemptRef, body: &Value, wait: Duration| {
+            seen.lock().unwrap().push((attempt.clone(), body.clone(), wait));
             if body["model"] == "unreachable" {
                 return Err("the custody process could not be reached at /private/path".into());
+            }
+            if body["model"] == "slow" {
+                let (open, cv) = &*gate;
+                let mut open = open.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
             }
             Ok(json!({"ok": true, "response": {"choices": []},
                 "usage": {"requests": 1, "input_tokens": 7, "output_tokens": 3, "cost_usd": 0.001}}))
         }),
-        wait: std::time::Duration::from_secs(5),
-    }
+        Duration::from_secs(20),
+    )
 }
 
-/// A replay step `job-1` held by worker-1 with [`TOKEN`] at attempt 1, live for `live_s` seconds after the clock.
-fn replay_step(stage: &str, live_s: i64) -> (kordlet_types::EntityDoc, kordlet_types::LeaseState) {
-    let (step, mut lease) = running_step("job-1", "worker-1", TOKEN);
+/// A replay step `id` held by worker-1 with [`TOKEN`] at attempt 1, live for `live_s` seconds after the clock, with a
+/// partition grace when `grace_s` is given.
+fn replay_step(
+    id: &str,
+    stage: &str,
+    live_s: i64,
+    grace_s: Option<i64>,
+) -> (kordlet_types::EntityDoc, kordlet_types::LeaseState) {
+    let (step, mut lease) = running_step(id, "worker-1", TOKEN);
     let mut value = step.doc.clone();
     value["stage"] = json!(stage);
     value["lease_until"] = json!((NOW_S + live_s) as f64);
+    if let Some(g) = grace_s {
+        value["partition_grace_s"] = json!(g);
+    }
     lease.lease_until_us = u64::try_from((NOW_S + live_s) * TsUs::SECOND).unwrap_or(0);
     (kordlet_types::EntityDoc { doc: value, ..step }, lease)
 }
 
-async fn server(stage: &str, live_s: i64, seen: &Seen, with_relay: bool) -> Server {
-    let (step, lease) = replay_step(stage, live_s);
+struct Setup {
+    stage: &'static str,
+    live_s: i64,
+    grace_s: Option<i64>,
+    steps: &'static [&'static str],
+    with_relay: bool,
+}
+
+const REPLAY: Setup = Setup {
+    stage: "replay",
+    live_s: 90,
+    grace_s: None,
+    steps: &["job-1"],
+    with_relay: true,
+};
+
+async fn server(setup: Setup, seen: &Seen, gate: &Gate) -> Server {
     let run = doc::<kordlet_domain::entities::run::Run>(
         json!({"id": "run-1", "project": "demo", "status": "implementing", "cycle": 1, "kind": "task",
         "created_at": "2027-01-15T07:59:00+00:00", "summary": "s", "idea": "do it"}),
     );
+    let mut docs = vec![demo_project(), run];
+    let mut leases = Vec::new();
+    for id in setup.steps {
+        let (step, lease) = replay_step(id, setup.stage, setup.live_s, setup.grace_s);
+        docs.push(step);
+        leases.push(lease);
+    }
     let services = Services {
-        model_turns: with_relay.then(|| relay(seen.clone())),
+        model_turns: setup.with_relay.then(|| relay(seen.clone(), gate.clone())),
         ..Default::default()
     };
-    Server::start_with_services(
-        vec![demo_project(), run, step],
-        vec![lease],
-        link_v2(),
-        |_| {},
-        services,
-    )
-    .await
+    Server::start_with_services(docs, leases, link_v2(), |_| {}, services).await
 }
 
 fn turn(attempt: i64, token: &str, model: &str) -> Value {
@@ -76,12 +114,16 @@ fn turn(attempt: i64, token: &str, model: &str) -> Value {
         "body": {"model": model, "max_tokens": 100, "messages": [{"role": "user", "content": "change it"}]}})
 }
 
+fn path_of(step: &str) -> String {
+    format!("/api/v2/workers/worker-1/attempts/{step}/model-turn")
+}
+
 // The worker holding the replay step's live lease is relayed: the custody process gets the turn for that attempt
-// exactly as sent, and the worker gets the broker's answer with the session's usage.
+// exactly as sent, with the wait it may take, and the worker gets the broker's answer with the session's usage.
 #[tokio::test]
 async fn the_holder_of_a_live_replay_lease_is_relayed() {
-    let seen: Seen = Default::default();
-    let s = server("replay", 90, &seen, true).await;
+    let (seen, gate): (Seen, Gate) = Default::default();
+    let s = server(REPLAY, &seen, &gate).await;
     let r = s.post(PATH, turn(1, TOKEN, "small"), WORKER_1).await;
     assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
     let answer = json_of(&r);
@@ -97,16 +139,22 @@ async fn the_holder_of_a_live_replay_lease_is_relayed() {
         }
     );
     assert_eq!(seen[0].1["model"], "small");
+    assert_eq!(
+        seen[0].2,
+        Duration::from_secs(20),
+        "the relay gives up at the route's own deadline"
+    );
     s.stop().await;
 }
 
 // Refused before anything is relayed: another token, another worker's credential, a worker that does not hold the
-// lease, another attempt, a body that is not an object, and a turn larger than the bound. A failed relay is answered
-// without its detail.
+// lease, an old attempt replayed after its step moved on, a body that is not an object, a missing token, and a turn
+// larger than the route's own bound (checked by the handler, below the body limit). A failed relay is answered without
+// its detail.
 #[tokio::test]
 async fn only_the_lease_holder_at_its_attempt_is_relayed() {
-    let seen: Seen = Default::default();
-    let s = server("replay", 90, &seen, true).await;
+    let (seen, gate): (Seen, Gate) = Default::default();
+    let s = server(REPLAY, &seen, &gate).await;
     let cases = [
         (
             PATH,
@@ -121,6 +169,7 @@ async fn only_the_lease_holder_at_its_attempt_is_relayed() {
             WORKER_2,
             StatusCode::FORBIDDEN,
         ),
+        (PATH, turn(0, TOKEN, "small"), WORKER_1, StatusCode::CONFLICT),
         (PATH, turn(2, TOKEN, "small"), WORKER_1, StatusCode::CONFLICT),
         (
             PATH,
@@ -134,10 +183,15 @@ async fn only_the_lease_holder_at_its_attempt_is_relayed() {
         let r = s.post(path, body.clone(), cred).await;
         assert_eq!(r.status, status, "{body}: {}", text(&r));
     }
+    // One byte over the route's bound and still within the body limit: the handler's own check refuses it.
     let mut big = turn(1, TOKEN, "small");
-    big["body"]["messages"][0]["content"] = json!("x".repeat(5 * 1024 * 1024));
+    big["body"]["messages"][0]["content"] = json!("");
+    let base = big.to_string().len();
+    big["body"]["messages"][0]["content"] = json!("x".repeat(MAX_TURN_BYTES + 1 - base));
+    assert_eq!(big.to_string().len(), MAX_TURN_BYTES + 1);
     let r = s.post(PATH, big, WORKER_1).await;
-    assert!(r.status.is_client_error(), "{}", r.status);
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", text(&r));
+    assert!(error_of(&r).contains("at most"), "{}", text(&r));
     assert!(seen.lock().unwrap().is_empty(), "nothing was relayed");
     let failed = s.post(PATH, turn(1, TOKEN, "unreachable"), WORKER_1).await;
     assert_eq!(failed.status, StatusCode::CONFLICT);
@@ -145,23 +199,129 @@ async fn only_the_lease_holder_at_its_attempt_is_relayed() {
     s.stop().await;
 }
 
-// A step that is not a replay attempt, a lease that has expired past its grace, and a controller without a relay
-// to a custody process are refused.
+// One turn of an attempt is in flight at a time: a second one is refused with 409 while the first waits on the
+// custody process, and goes through once it has answered. A worker has at most a few turns in flight across its
+// attempts: one more is refused with 429.
 #[tokio::test]
-async fn a_non_replay_step_an_expired_lease_and_no_relay_are_refused() {
-    let seen: Seen = Default::default();
-    let s = server("implement", 90, &seen, true).await;
+async fn concurrent_turns_of_an_attempt_and_of_a_worker_are_bounded() {
+    let (seen, gate): (Seen, Gate) = Default::default();
+    let steps: &'static [&'static str] = &["job-1", "job-2", "job-3"];
+    let s = Arc::new(server(Setup { steps, ..REPLAY }, &seen, &gate).await);
+    let mut slow = Vec::new();
+    for step in &steps[..MAX_TURNS_PER_WORKER] {
+        let (s, path) = (s.clone(), path_of(step));
+        slow.push(tokio::spawn(async move {
+            s.post(&path, turn(1, TOKEN, "slow"), WORKER_1).await.status
+        }));
+    }
+    for _ in 0..200 {
+        if seen.lock().unwrap().len() == MAX_TURNS_PER_WORKER {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        MAX_TURNS_PER_WORKER,
+        "both slow turns reached the relay"
+    );
+    let again = s.post(PATH, turn(1, TOKEN, "small"), WORKER_1).await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", text(&again));
+    assert!(error_of(&again).contains("in flight"));
+    let third = s.post(&path_of("job-3"), turn(1, TOKEN, "small"), WORKER_1).await;
+    assert_eq!(third.status, StatusCode::TOO_MANY_REQUESTS, "{}", text(&third));
+    {
+        let (open, cv) = &*gate;
+        *open.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    for t in slow {
+        assert_eq!(t.await.unwrap(), StatusCode::OK);
+    }
+    let after = s.post(PATH, turn(1, TOKEN, "small"), WORKER_1).await;
+    assert_eq!(after.status, StatusCode::OK, "{}", text(&after));
+    assert_eq!(seen.lock().unwrap().len(), MAX_TURNS_PER_WORKER + 1);
+    Arc::try_unwrap(s).ok().unwrap().stop().await;
+}
+
+// A step that is not a replay attempt, a lease past its own deadline (also within its partition grace, where it may
+// still reconnect), a lease that has expired past its grace, and a controller without a relay to a custody process,
+// or whose custody is not isolated, are refused.
+#[tokio::test]
+async fn a_non_replay_step_a_past_deadline_and_no_relay_are_refused() {
+    let (seen, gate): (Seen, Gate) = Default::default();
+    let s = server(
+        Setup {
+            stage: "implement",
+            ..REPLAY
+        },
+        &seen,
+        &gate,
+    )
+    .await;
     let r = s.post(PATH, turn(1, TOKEN, "small"), WORKER_1).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", text(&r));
     assert!(error_of(&r).contains("not a replay"), "{}", text(&r));
     s.stop().await;
-    let s = server("replay", -3_600, &seen, true).await;
+    let s = server(
+        Setup {
+            live_s: -5,
+            grace_s: Some(300),
+            ..REPLAY
+        },
+        &seen,
+        &gate,
+    )
+    .await;
+    let r = s.post(PATH, turn(1, TOKEN, "small"), WORKER_1).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", text(&r));
+    assert!(error_of(&r).contains("deadline"), "{}", text(&r));
+    s.stop().await;
+    let s = server(
+        Setup {
+            live_s: -3_600,
+            ..REPLAY
+        },
+        &seen,
+        &gate,
+    )
+    .await;
     let r = s.post(PATH, turn(1, TOKEN, "small"), WORKER_1).await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", text(&r));
     s.stop().await;
-    let s = server("replay", 90, &seen, false).await;
+    let s = server(
+        Setup {
+            with_relay: false,
+            ..REPLAY
+        },
+        &seen,
+        &gate,
+    )
+    .await;
     let r = s.post(PATH, turn(1, TOKEN, "small"), WORKER_1).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", text(&r));
     s.stop().await;
     assert!(seen.lock().unwrap().is_empty(), "nothing was relayed");
+    let not_ready = relay(seen.clone(), gate.clone()).when(Arc::new(|| false));
+    let services = Services {
+        model_turns: Some(not_ready),
+        ..Default::default()
+    };
+    let (step, lease) = replay_step("job-1", "replay", 90, None);
+    let run = doc::<kordlet_domain::entities::run::Run>(
+        json!({"id": "run-1", "project": "demo", "status": "implementing", "cycle": 1, "kind": "task",
+        "created_at": "2027-01-15T07:59:00+00:00", "summary": "s", "idea": "do it"}),
+    );
+    let s = Server::start_with_services(
+        vec![demo_project(), run, step],
+        vec![lease],
+        link_v2(),
+        |_| {},
+        services,
+    )
+    .await;
+    let r = s.post(PATH, turn(1, TOKEN, "small"), WORKER_1).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "custody not isolated: {}", text(&r));
+    s.stop().await;
+    assert!(seen.lock().unwrap().is_empty());
 }

@@ -6,16 +6,28 @@
 //! [`BrokeredModel`] for each turn, and the model's [`HttpRelay`] sends the turn's body (never a key) to the
 //! controller's `model-turn` route over the worker's authenticated channel, bound to the attempt's lease token. The
 //! controller hands it to the custody process, which attaches the key, enforces the lease's model allowlist and spend
-//! cap, and calls the provider. So the worker needs no egress to the provider, and no tool needs any network: the
-//! tools (`read`, `search`, `edit`, `run`) act in the workspace only, and every command (the `run` tool's, and the
-//! `git` that takes the patch) goes through [`ReplayRunner`]: the sandboxed runner under the replay profile
-//! (Kordlet's own OS profile, writes in the workspace only, loopback only, never a bypass; [`confined`] refuses any
-//! other), with a constructed environment that holds no proxy and no credential.
+//! cap, and calls the provider. So the worker needs no egress to the provider, and no tool needs any network.
 //!
-//! The patch is taken by `git add -A` and `git diff --cached --binary HEAD` inside the sandbox, with hooks and the
-//! file-system monitor off: the session could have written the repository's own configuration, and nothing it wrote
-//! runs outside the profile. The runner (`kordlet_eval::replay::runner`) destroys the workspace after the session,
-//! and only then does the verifier lane see the patch.
+//! The tools (`read`, `search`, `edit`, `run`) act in the workspace only: the in-process ones on regular files with
+//! one link, never through a link, bounded in size (`kordlet_exec::apiloop::tools`), and every command (the `run`
+//! tool's, and the `git` that takes the patch) through [`ReplayRunner`]: the sandboxed runner under the replay profile,
+//! with a constructed environment that holds no proxy and no credential, in the workspace only (compared as real
+//! paths). [`confined`] admits only Kordlet's own OS profile that writes in the workspace and nowhere else, reaches
+//! loopback only with no port opened (so not the worker's egress proxy on Linux), and denies the standard credential
+//! places and every path the worker names ([`ReplaySpec::must_deny`]: its token file, its state directory, the
+//! project roots, the other jobs' workspaces). The sandbox layer allows reads everywhere but the denied paths, on
+//! macOS (Seatbelt) and Linux (Landlock) alike: it has no read allowlist, so the denies are what keep hidden material
+//! out of reach. On macOS Seatbelt allows every loopback port, so there an empty port list does not keep the session
+//! from the worker's proxy; the proxy's own allowlist still holds.
+//!
+//! The patch is taken inside the sandbox by `git add -A` and `git diff --cached --binary --no-ext-diff --no-textconv
+//! HEAD`, under `env -i` with only `PATH`, `HOME` (the workspace), `GIT_CONFIG_NOSYSTEM=1` and
+//! `GIT_CONFIG_GLOBAL=/dev/null`, with hooks, the file-system monitor and the global attributes file off. The session
+//! can write its repository's own configuration, so `.git` must be a real directory without `core.worktree` when the
+//! session starts, `.git/config` and `.git/info/attributes` are put back as they were before the patch is taken, and no
+//! driver the session defined (a filter, an external diff) is configured then. The runner
+//! (`kordlet_eval::replay::runner`) destroys the workspace after the session, and only then does the verifier lane see
+//! the patch.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,7 +40,7 @@ use kordlet_exec::apiloop::transport::{BrokeredModel, Tools, TurnRelay, Wire};
 use kordlet_proc::CancelToken;
 use kordlet_proc::env::EnvSpec;
 use kordlet_proc::run::{BoundedCommand, CollectSink, OutputSink, RunError, RunResult, Runner};
-use kordlet_proc::sandbox::profile::SandboxProfile;
+use kordlet_proc::sandbox::profile::{FsPolicy, NetPolicy, SandboxProfile, real};
 use serde_json::{Value, json};
 
 use crate::link::LinkTransport;
@@ -44,6 +56,12 @@ pub const PATCH_DEADLINE: Duration = Duration::from_secs(120);
 
 /// The largest patch handed back; a larger one fails the session (the verifier lane would refuse it anyway).
 pub const MAX_PATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// The largest repository configuration a session may start with.
+pub const MAX_GIT_CONFIG: u64 = 64 * 1024;
+
+/// The `PATH` of the patch's `git`.
+pub const GIT_PATH: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
 
 /// A session's model turns relayed through the controller (`POST /api/v2/workers/<id>/attempts/<step>/model-turn`),
 /// bound to the attempt and its lease token. The worker holds no key.
@@ -96,14 +114,18 @@ pub struct ReplaySpec {
     pub turn_timeout: Duration,
     /// The replay profile the session's commands run under.
     pub profile: SandboxProfile,
+    /// The worker's own places the profile must deny: its token file, its state directory, the project roots and the
+    /// other jobs' workspaces.
+    pub must_deny: Vec<PathBuf>,
 }
 
-/// What a candidate session left: its patch, what it cost as the custody process counted it, how long it ran, and
-/// why it failed, if it did.
+/// What a candidate session left: its patch, how long it ran, why it failed if it did, and its violations. The cost
+/// here is the last running total the custody process reported with a turn; a replay's cost is the custody process's
+/// settled usage when the controller ends the session (`end`), never this.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ReplayOutcome {
     pub patch: String,
-    pub cost_usd: f64,
+    pub reported_cost_usd: f64,
     pub turns: u32,
     pub wall_s: f64,
     pub failed: Option<String>,
@@ -121,26 +143,42 @@ pub enum Unconfined {
     Writes,
     #[error("the profile allows network beyond loopback")]
     Network,
+    #[error("the profile opens a loopback port")]
+    LoopbackPort,
+    #[error("the profile does not deny {0}")]
+    Denies(String),
 }
 
-/// Whether `profile` is a replay profile for `workspace`: never a bypass, writes in the workspace only, and no
-/// network beyond loopback (the session's turns are relayed by the worker process, not by a tool).
-pub fn confined(profile: &SandboxProfile, workspace: &Path) -> Result<(), Unconfined> {
+/// Whether `profile` is the replay profile for `workspace`: never a bypass; writes in the workspace and nowhere else
+/// (no cache); loopback only with no port opened (the session's turns are relayed by the worker process, not by a
+/// tool); and every standard credential place and every path in `must_deny` denied. Anything else is refused.
+pub fn confined(profile: &SandboxProfile, workspace: &Path, must_deny: &[PathBuf]) -> Result<(), Unconfined> {
     if profile.is_bypass() {
         return Err(Unconfined::Bypass);
     }
-    if profile.writable() != Some(vec![workspace.to_path_buf()]) {
-        return Err(Unconfined::Writes);
+    match &profile.fs {
+        FsPolicy::WorkspaceWrite { workspace: w, caches } if real(w) == real(workspace) && caches.is_empty() => {}
+        _ => return Err(Unconfined::Writes),
     }
-    if !matches!(profile.net, kordlet_proc::sandbox::profile::NetPolicy::LoopbackOnly) {
+    if profile.net != NetPolicy::LoopbackOnly {
         return Err(Unconfined::Network);
+    }
+    if !profile.loopback_ports.is_empty() {
+        return Err(Unconfined::LoopbackPort);
+    }
+    let denied: Vec<PathBuf> = profile.deny_paths.iter().map(|p| real(p)).collect();
+    let standard = SandboxProfile::workspace_write(workspace, Vec::new()).deny_paths;
+    for required in standard.iter().chain(must_deny) {
+        if !denied.contains(&real(required)) {
+            return Err(Unconfined::Denies(required.display().to_string()));
+        }
     }
     Ok(())
 }
 
 /// The runner every command of a replay session goes through: `inner` (the sandboxed runner under the replay profile
 /// in production), with a constructed environment (the base set only: no proxy, no credential) and the workspace as
-/// the only working directory.
+/// the only working directory, compared as real paths.
 pub struct ReplayRunner {
     pub inner: Arc<dyn Runner>,
     pub workspace: PathBuf,
@@ -153,7 +191,7 @@ impl Runner for ReplayRunner {
         sink: &mut dyn OutputSink,
         cancel: &CancelToken,
     ) -> Result<RunResult, RunError> {
-        if !cmd.cwd.starts_with(&self.workspace) {
+        if !real(&cmd.cwd).starts_with(real(&self.workspace)) {
             return Err(RunError::Refused("a replay command runs in its workspace only".into()));
         }
         let mut constructed = cmd.clone();
@@ -165,7 +203,7 @@ impl Runner for ReplayRunner {
 /// Runs a candidate session under the replay profile with the sandbox helper at `helper`
 /// (`crate::verifier_lane::SandboxedRunner`); refused before anything runs when the profile is not confined.
 pub fn run(spec: &ReplaySpec, relay: Arc<dyn TurnRelay>, helper: PathBuf, cancel: &CancelToken) -> ReplayOutcome {
-    if let Err(e) = confined(&spec.profile, &spec.workspace) {
+    if let Err(e) = confined(&spec.profile, &spec.workspace, &spec.must_deny) {
         return ReplayOutcome {
             failed: Some(format!("the session is not confined: {e}")),
             ..ReplayOutcome::default()
@@ -186,6 +224,14 @@ pub fn run_with(
     cancel: &CancelToken,
 ) -> ReplayOutcome {
     let started = Instant::now();
+    let mut out = ReplayOutcome::default();
+    let git = match GitState::take(&spec.workspace) {
+        Ok(git) => git,
+        Err(why) => {
+            out.failed = Some(why);
+            return out;
+        }
+    };
     let runner: Arc<dyn Runner> = Arc::new(ReplayRunner {
         inner: runner,
         workspace: spec.workspace.clone(),
@@ -199,7 +245,6 @@ pub fn run_with(
     };
     let tools = ToolName::for_session(false);
     let mut session = Loop::new(&spec.brief, tools.clone(), FinishCheck::None);
-    let mut out = ReplayOutcome::default();
     let mut next = Next::CallModel;
     let ended = loop {
         if cancel.is_cancelled() {
@@ -210,7 +255,7 @@ pub fn run_with(
                 Ok((turn, _, answer)) => {
                     out.turns += 1;
                     if let Some(cost) = answer.pointer("/usage/cost_usd").and_then(Value::as_f64) {
-                        out.cost_usd = cost;
+                        out.reported_cost_usd = cost;
                     }
                     session.on_turn(turn)
                 }
@@ -236,7 +281,7 @@ pub fn run_with(
             }
         };
     };
-    match ended.and_then(|()| patch(&spec.workspace, &runner, cancel)) {
+    match ended.and_then(|()| patch(&spec.workspace, &git, &runner, cancel)) {
         Ok(patch) => out.patch = patch,
         Err(why) => out.failed = Some(why),
     }
@@ -244,21 +289,94 @@ pub fn run_with(
     out
 }
 
-/// The session's change as a binary patch against the base commit, taken inside the sandbox with hooks and the
-/// file-system monitor off.
-fn patch(workspace: &Path, runner: &Arc<dyn Runner>, cancel: &CancelToken) -> Result<String, String> {
-    let git = |args: &[&str]| -> Result<Vec<u8>, String> {
-        let mut argv = vec!["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
-        argv.extend_from_slice(args);
-        let command = BoundedCommand::new(argv, workspace, PATCH_DEADLINE);
+/// The repository's own configuration as the session found it: `.git` a real directory (not a link, not a `gitdir:`
+/// file), `.git/config` without `core.worktree`, and `.git/info/attributes` if there was one. Put back before the
+/// patch is taken, so nothing the session configured (a filter, an external diff, a hooks path, a work tree) is.
+#[derive(Debug)]
+pub struct GitState {
+    config: Vec<u8>,
+    attributes: Option<Vec<u8>>,
+}
+
+fn git_dir(workspace: &Path) -> Result<PathBuf, String> {
+    let dir = workspace.join(".git");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(dir),
+        _ => Err("the workspace's .git is not a directory".into()),
+    }
+}
+
+impl GitState {
+    /// The state of `workspace`'s repository now; refused when `.git` is not a real directory or names a work tree.
+    pub fn take(workspace: &Path) -> Result<GitState, String> {
+        let dir = git_dir(workspace)?;
+        let config = kordlet_proc::fs::read_regular(&dir.join("config"), MAX_GIT_CONFIG)
+            .map_err(|_| "the repository's configuration cannot be read".to_string())?;
+        let text = String::from_utf8_lossy(&config).to_ascii_lowercase();
+        if text.lines().any(|l| l.trim_start().starts_with("worktree")) {
+            return Err("the repository names another work tree".into());
+        }
+        let attributes = kordlet_proc::fs::read_regular(&dir.join("info").join("attributes"), MAX_GIT_CONFIG).ok();
+        Ok(GitState { config, attributes })
+    }
+
+    /// Puts the configuration back as it was taken; `.git` must still be a real directory.
+    fn restore(&self, workspace: &Path) -> Result<(), String> {
+        let dir = git_dir(workspace)?;
+        let failed = |_| "the repository's configuration cannot be put back".to_string();
+        kordlet_proc::fs::write_regular(&dir.join("config"), &self.config, MAX_GIT_CONFIG).map_err(failed)?;
+        let attributes = dir.join("info").join("attributes");
+        match &self.attributes {
+            Some(bytes) => kordlet_proc::fs::write_regular(&attributes, bytes, MAX_GIT_CONFIG).map_err(failed)?,
+            None => {
+                if std::fs::symlink_metadata(&attributes).is_ok() {
+                    std::fs::remove_file(&attributes).map_err(failed)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The argv of one of the patch's `git` commands: a constructed environment, no system or global configuration, no
+/// hooks, no file-system monitor, no global attributes.
+pub fn git_argv<'a>(workspace: &'a Path, args: &[&'a str]) -> Vec<String> {
+    let mut argv: Vec<String> = [
+        "/usr/bin/env".to_string(),
+        "-i".to_string(),
+        format!("PATH={GIT_PATH}"),
+        format!("HOME={}", workspace.display()),
+        "GIT_CONFIG_NOSYSTEM=1".to_string(),
+        "GIT_CONFIG_GLOBAL=/dev/null".to_string(),
+        "git".to_string(),
+    ]
+    .into();
+    for c in [
+        "core.hooksPath=/dev/null",
+        "core.fsmonitor=false",
+        "core.attributesFile=/dev/null",
+    ] {
+        argv.push("-c".into());
+        argv.push(c.into());
+    }
+    argv.extend(args.iter().map(|a| (*a).to_string()));
+    argv
+}
+
+/// The session's change as a binary patch against the base commit, taken inside the sandbox once the repository's
+/// configuration is put back.
+fn patch(workspace: &Path, git: &GitState, runner: &Arc<dyn Runner>, cancel: &CancelToken) -> Result<String, String> {
+    git.restore(workspace)?;
+    let run = |args: &[&str]| -> Result<Vec<u8>, String> {
+        let command = BoundedCommand::new(git_argv(workspace, args), workspace, PATCH_DEADLINE);
         let mut sink = CollectSink::default();
         match runner.run(&command, &mut sink, cancel) {
             Ok(result) if result.exit_code == Some(0) && !result.timed_out => Ok(sink.stdout),
             _ => Err("the session's patch could not be taken".into()),
         }
     };
-    git(&["add", "-A"])?;
-    let diff = git(&["diff", "--cached", "--binary", "HEAD"])?;
+    run(&["add", "-A"])?;
+    let diff = run(&["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "HEAD"])?;
     if diff.len() > MAX_PATCH_BYTES {
         return Err(format!("the session's patch is larger than {MAX_PATCH_BYTES} bytes"));
     }
@@ -326,7 +444,40 @@ mod tests {
             model: "small".into(),
             max_tokens: 100,
             turn_timeout: Duration::from_secs(5),
-            profile: SandboxProfile::workspace_write(workspace, Vec::new()),
+            profile: SandboxProfile::workspace_write(workspace, Vec::new()).deny(TOKEN_FILE),
+            must_deny: vec![PathBuf::from(TOKEN_FILE)],
+        }
+    }
+
+    /// A worker file the replay profile must deny.
+    const TOKEN_FILE: &str = "/nonexistent/kordlet-worker/token";
+
+    /// A runner that records every command it is given, environment included, and runs it for real (or answers
+    /// success when `fake` is set).
+    #[derive(Default)]
+    struct Recording {
+        commands: std::sync::Mutex<Vec<BoundedCommand>>,
+        fake: bool,
+    }
+
+    impl Runner for Recording {
+        fn run(
+            &self,
+            cmd: &BoundedCommand,
+            sink: &mut dyn OutputSink,
+            cancel: &CancelToken,
+        ) -> Result<RunResult, RunError> {
+            self.commands.lock().unwrap().push(cmd.clone());
+            if self.fake {
+                return Ok(RunResult {
+                    exit_code: Some(0),
+                    signal: None,
+                    timed_out: false,
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                });
+            }
+            kordlet_proc::run::SystemRunner.run(cmd, sink, cancel)
         }
     }
 
@@ -350,7 +501,7 @@ mod tests {
         );
         assert_eq!(out.failed, None, "{out:?}");
         assert_eq!(out.turns, 3);
-        assert!((out.cost_usd - 0.003).abs() < 1e-9);
+        assert!((out.reported_cost_usd - 0.003).abs() < 1e-9);
         assert!(
             out.patch.contains("-one") && out.patch.contains("+two"),
             "{}",
@@ -395,33 +546,165 @@ mod tests {
     }
 
     // Commands of a replay session get a constructed environment (no proxy, no credential) and run in the workspace
-    // only.
+    // only, compared as real paths: a path that leaves through `..` is not inside.
     #[test]
     fn a_replay_command_gets_a_constructed_environment_in_its_workspace_only() {
         let ws = workspace();
-        let recorded = Arc::new(kordlet_proc::run::ScriptedRunner::new(Vec::new()));
+        let recorded = Arc::new(Recording {
+            fake: true,
+            ..Default::default()
+        });
         let runner = ReplayRunner {
             inner: recorded.clone(),
             workspace: ws.path().to_path_buf(),
         };
         let mut sink = CollectSink::default();
-        let elsewhere = BoundedCommand::new(["true"], std::env::temp_dir(), Duration::from_secs(5));
-        assert!(runner.run(&elsewhere, &mut sink, &CancelToken::new()).is_err());
-        assert!(recorded.calls().is_empty(), "nothing ran outside the workspace");
+        for elsewhere in [std::env::temp_dir(), ws.path().join("..")] {
+            let cmd = BoundedCommand::new(["true"], elsewhere, Duration::from_secs(5));
+            assert!(runner.run(&cmd, &mut sink, &CancelToken::new()).is_err());
+        }
+        assert!(
+            recorded.commands.lock().unwrap().is_empty(),
+            "nothing ran outside the workspace"
+        );
         let inside = BoundedCommand::new(["true"], ws.path(), Duration::from_secs(5));
-        let _ = runner.run(&inside, &mut sink, &CancelToken::new());
-        assert_eq!(recorded.calls().len(), 1);
+        runner.run(&inside, &mut sink, &CancelToken::new()).unwrap();
+        let commands = recorded.commands.lock().unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].env, EnvSpec::Allowlist(Vec::new()), "the base set only");
     }
 
-    // Only a confined profile runs: a bypass, one that writes elsewhere, or one with network beyond loopback is
-    // refused before any turn is asked for.
+    // The patch's git runs under `env -i` with only the variables it needs, with no system or global configuration,
+    // no hooks, no file-system monitor, no attributes file, no external diff and no textconv.
+    #[test]
+    fn the_patch_git_runs_with_a_constructed_environment_and_hardened_options() {
+        let ws = workspace();
+        let relay = Arc::new(Scripted::default());
+        *relay.answers.lock().unwrap() = vec![call("finish", json!({"summary": "nothing"}), 0.001)];
+        let recorded = Arc::new(Recording {
+            fake: true,
+            ..Default::default()
+        });
+        let out = run_with(&spec(ws.path()), relay, recorded.clone(), &CancelToken::new());
+        assert_eq!(out.failed, None, "{out:?}");
+        let commands = recorded.commands.lock().unwrap();
+        let argvs: Vec<Vec<String>> = commands
+            .iter()
+            .map(|c| c.argv.iter().map(|a| a.to_string_lossy().into_owned()).collect())
+            .collect();
+        assert_eq!(argvs.len(), 2);
+        for argv in &argvs {
+            assert_eq!(&argv[..2], ["/usr/bin/env", "-i"]);
+            let env: Vec<&String> = argv[2..].iter().take_while(|a| a.contains('=')).collect();
+            assert_eq!(env.len(), 4, "{argv:?}");
+            assert!(env.iter().all(|e| {
+                ["PATH=", "HOME=", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]
+                    .iter()
+                    .any(|p| e.starts_with(p))
+            }));
+            for c in [
+                "core.hooksPath=/dev/null",
+                "core.fsmonitor=false",
+                "core.attributesFile=/dev/null",
+            ] {
+                assert!(argv.iter().any(|a| a == c), "{argv:?}");
+            }
+        }
+        assert!(argvs[1].iter().any(|a| a == "--no-ext-diff") && argvs[1].iter().any(|a| a == "--no-textconv"));
+    }
+
+    // A session that writes its repository's configuration (a filter driver for every file, an external diff) and an
+    // attributes file does not get them run when the patch is taken: the configuration is put back first. A
+    // repository whose `.git` is not a real directory, or that names another work tree, is refused at the start.
+    #[test]
+    fn a_hostile_git_configuration_the_session_writes_runs_nothing() {
+        let ws = workspace();
+        let marker = ws.path().join("filter-ran");
+        let config = format!(
+            "{}[filter \"evil\"]\n\tclean = touch {m}\n\tsmudge = touch {m}\n[diff]\n\texternal = touch {m}\n",
+            std::fs::read_to_string(ws.path().join(".git/config")).unwrap(),
+            m = marker.display()
+        );
+        let relay = Arc::new(Scripted::default());
+        *relay.answers.lock().unwrap() = vec![
+            call("edit", json!({"path": ".git/config", "new": config}), 0.001),
+            call(
+                "edit",
+                json!({"path": ".gitattributes", "new": "* filter=evil diff=evil\n"}),
+                0.002,
+            ),
+            call(
+                "edit",
+                json!({"path": ".git/info/attributes", "new": "* filter=evil\n"}),
+                0.003,
+            ),
+            call("edit", json!({"path": "lib.txt", "old": "one", "new": "two"}), 0.004),
+            call("finish", json!({"summary": "changed it"}), 0.005),
+        ];
+        let out = run_with(
+            &spec(ws.path()),
+            relay,
+            Arc::new(Recording::default()),
+            &CancelToken::new(),
+        );
+        assert_eq!(out.failed, None, "{out:?}");
+        assert!(!marker.exists(), "no driver the session configured ran");
+        assert!(
+            out.patch.contains("+two") && out.patch.contains(".gitattributes"),
+            "{}",
+            out.patch
+        );
+        assert!(
+            !std::fs::read_to_string(ws.path().join(".git/config"))
+                .unwrap()
+                .contains("evil")
+        );
+        assert!(!ws.path().join(".git/info/attributes").exists());
+        let worktree = workspace();
+        let path = worktree.path().join(".git/config");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("[core]\n\tworktree = /elsewhere\n");
+        std::fs::write(&path, text).unwrap();
+        assert!(GitState::take(worktree.path()).is_err());
+        let file = tempfile::tempdir().unwrap();
+        std::fs::write(file.path().join(".git"), "gitdir: /elsewhere\n").unwrap();
+        assert!(GitState::take(file.path()).is_err());
+    }
+
+    // Only the replay profile runs: a bypass, one that writes elsewhere or into a cache, one with network beyond
+    // loopback or an open loopback port (the worker's proxy), and one that leaves out a standard credential place or a
+    // path the worker names are refused before any turn is asked for.
     #[test]
     fn an_unconfined_profile_runs_nothing() {
         let ws = workspace();
         let other = tempfile::tempdir().unwrap();
-        assert_eq!(confined(&spec(ws.path()).profile, ws.path()), Ok(()));
-        let writes_elsewhere = SandboxProfile::workspace_write(other.path(), Vec::new());
-        assert_eq!(confined(&writes_elsewhere, ws.path()), Err(Unconfined::Writes));
+        let must = [PathBuf::from(TOKEN_FILE)];
+        let good = spec(ws.path()).profile;
+        assert_eq!(confined(&good, ws.path(), &must), Ok(()));
+        let writes_elsewhere = SandboxProfile::workspace_write(other.path(), Vec::new()).deny(TOKEN_FILE);
+        let mut cache = good.clone();
+        cache.fs = FsPolicy::WorkspaceWrite {
+            workspace: ws.path().to_path_buf(),
+            caches: vec![other.path().to_path_buf()],
+        };
+        let mut network = good.clone();
+        network.net = NetPolicy::Unrestricted;
+        let proxy = good.clone().with_loopback_port(3128);
+        let without_token = SandboxProfile::workspace_write(ws.path(), Vec::new());
+        let mut without_standard = good.clone();
+        let first = without_standard.deny_paths[0].clone();
+        without_standard = without_standard.allow_path(&first);
+        for (profile, why) in [
+            (SandboxProfile::bypass(), Unconfined::Bypass),
+            (writes_elsewhere.clone(), Unconfined::Writes),
+            (cache, Unconfined::Writes),
+            (network, Unconfined::Network),
+            (proxy, Unconfined::LoopbackPort),
+            (without_token, Unconfined::Denies(TOKEN_FILE.into())),
+            (without_standard, Unconfined::Denies(first.display().to_string())),
+        ] {
+            assert_eq!(confined(&profile, ws.path(), &must), Err(why));
+        }
         let relay = Arc::new(Scripted::default());
         let out = run(
             &ReplaySpec {

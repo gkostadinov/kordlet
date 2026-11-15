@@ -17,9 +17,12 @@
 //! * `POST .../attempts/<step>/model-turn` `{attempt, lease_token, body}`: one model turn of a candidate replay session
 //!   the worker runs (P5-04, P7-03). The worker must hold the step's live lease with that token, the step must be a
 //!   replay attempt ([`REPLAY_STAGE`]) at that attempt, and the body is at most [`MAX_TURN_BYTES`]. The controller
-//!   relays it to the custody process on its host (`Services::model_turns`), which attaches the key, enforces the
-//!   lease's model allowlist and spend cap, and calls the provider; the answer is the broker's (`{ok, response,
-//!   usage}` or `{ok: false, error}`). No key reaches the worker, and the worker needs no egress to the provider.
+//!   relays it to the custody process on its host (`Services::model_turns`, unavailable while the controller's
+//!   custody is not isolated) before the lease's own deadline (a partition grace does not count), one turn per attempt
+//!   and a few per worker in flight at a time, the relay giving up at the route's deadline. The custody process
+//!   attaches the key, enforces the lease's model allowlist and spend cap, and calls the provider; the answer is the
+//!   broker's (`{ok, response, usage}` or `{ok: false, error}`). No key reaches the worker, and the worker needs no
+//!   egress to the provider.
 //! * A `probe_result` frame answers a `probe` the probe service sent this worker (`kordlet_controller::probe_svc`):
 //!   it is taken from that worker only, once, and submitted as `effect.observe`; its acknowledgement says whether.
 
@@ -40,7 +43,7 @@ use serde_json::{Value, json};
 
 use crate::auth::identity::{Identity, Role};
 use crate::errors::{ApiError, json_reply};
-use crate::state::AppState;
+use crate::state::{AppState, Busy};
 
 /// The most frames one request may carry.
 pub const MAX_FRAMES: usize = 256;
@@ -346,7 +349,12 @@ async fn post_model_turn(
 ) -> Result<Response, ApiError> {
     require_worker(&caller, &id)?;
     hub(&state)?;
-    let turns = state.services.model_turns.clone().ok_or(ApiError::NotFound)?;
+    let turns = state
+        .services
+        .model_turns
+        .clone()
+        .filter(|t| (t.ready)())
+        .ok_or(ApiError::NotFound)?;
     if body.len() > MAX_TURN_BYTES {
         return Err(ApiError::BadRequest(format!(
             "A model turn is at most {MAX_TURN_BYTES} bytes"
@@ -375,8 +383,19 @@ async fn post_model_turn(
         if held.attempt() != attempt {
             return Err(ApiError::Conflict("The attempt is not the step's current one".into()));
         }
+        // Not within a partition grace either: a turn is relayed only before the lease's own deadline.
+        if kordlet_domain::lease::deadline_us(&*live, &held) <= now.0 {
+            return Err(ApiError::Conflict("The lease's deadline has passed".into()));
+        }
+        // One turn of an attempt at a time, and a few per worker; the slot is held until the relay answers or gives
+        // up, also when the route stopped waiting first.
+        let _slot = turns.begin(&id, &step, attempt).map_err(|busy| match busy {
+            Busy::Attempt => ApiError::Conflict("The attempt has a model turn in flight".into()),
+            Busy::Worker => ApiError::RateLimited("The worker has as many model turns in flight as it may".into()),
+        })?;
         let attempt = kordlet_types::link::AttemptRef { step_id: step, attempt };
-        (turns.relay)(&attempt, &turn).map_err(|_| ApiError::Conflict("The model turn could not be relayed".into()))
+        (turns.relay)(&attempt, &turn, wait)
+            .map_err(|_| ApiError::Conflict("The model turn could not be relayed".into()))
     });
     let answer = tokio::time::timeout(wait + Duration::from_secs(5), relayed)
         .await

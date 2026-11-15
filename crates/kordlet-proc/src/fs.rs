@@ -64,6 +64,85 @@ fn unique() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Why [`read_regular`] or [`write_regular`] refused a file.
+fn not_regular(why: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, why.to_string())
+}
+
+/// Checks an open file: a regular file (not a FIFO, a device or a socket), with one link only (a hard link would
+/// reach a file elsewhere), of at most `max` bytes.
+fn check_regular(file: &std::fs::File, max: u64) -> io::Result<()> {
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(not_regular("not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(not_regular("the file has another hard link"));
+        }
+    }
+    if meta.len() > max {
+        return Err(not_regular("the file is larger than may be read"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn no_follow(options: &mut std::fs::OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Never through a link at the last component, and never blocked by a FIFO that has no writer.
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+}
+
+#[cfg(not(unix))]
+fn no_follow(options: &mut std::fs::OpenOptions) {
+    let _ = options;
+}
+
+/// Reads a regular file of at most `max` bytes, opened without following a link and without blocking on a FIFO: a
+/// link, a FIFO, a device, a file with another hard link or a larger file is refused.
+pub fn read_regular(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(not_regular("the path is a symbolic link"));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    no_follow(&mut options);
+    let file = options.open(path)?;
+    check_regular(&file, max)?;
+    let mut out = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut out)?;
+    if out.len() as u64 > max {
+        return Err(not_regular("the file is larger than may be read"));
+    }
+    Ok(out)
+}
+
+/// Writes `bytes` (at most `max`) to a regular file, creating it when it does not exist, without following a link and
+/// without blocking on a FIFO: an existing link, FIFO, device or file with another hard link is refused before
+/// anything is written.
+pub fn write_regular(path: &Path, bytes: &[u8], max: u64) -> io::Result<()> {
+    if bytes.len() as u64 > max {
+        return Err(not_regular("the content is larger than may be written"));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => return Err(not_regular("the path is a symbolic link")),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true);
+    no_follow(&mut options);
+    let mut file = options.open(path)?;
+    check_regular(&file, u64::MAX)?;
+    file.set_len(0)?;
+    file.write_all(bytes)
+}
+
 /// Flushes a file's data to its storage the way Python's `os.fsync` does: a plain `fsync` on Unix (accepted by network
 /// filesystems that refuse macOS's `F_FULLFSYNC`), `FlushFileBuffers` elsewhere.
 pub fn sync_file(file: &std::fs::File) -> io::Result<()> {
@@ -309,6 +388,44 @@ fn copy_file(src: &Path, dst: &Path, all_cloned: &mut bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A regular file is read and written; a link, a FIFO, a file with a second hard link and an oversize file are
+    // refused, and writing never follows a link or truncates a hard-linked file.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_regular_file_with_one_link_is_read_or_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        write_regular(&file, b"one", 16).unwrap();
+        assert_eq!(read_regular(&file, 16).unwrap(), b"one");
+        assert!(read_regular(&file, 2).is_err(), "larger than allowed");
+        assert!(write_regular(&file, b"too long", 4).is_err());
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, b"secret").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(read_regular(&link, 16).is_err());
+        assert!(write_regular(&link, b"x", 16).is_err());
+        let hard = dir.path().join("hard");
+        std::fs::hard_link(&outside, &hard).unwrap();
+        assert!(read_regular(&hard, 16).is_err());
+        assert!(write_regular(&hard, b"x", 16).is_err());
+        assert_eq!(
+            std::fs::read(&outside).unwrap(),
+            b"secret",
+            "nothing was written through a link"
+        );
+        let fifo = dir.path().join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(read_regular(&fifo, 16).is_err(), "a FIFO is refused without blocking");
+        assert!(read_regular(Path::new("/dev/null"), 16).is_err());
+    }
 
     #[test]
     fn sync_file_flushes_an_open_file_and_reports_a_closed_descriptor() {

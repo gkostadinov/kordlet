@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use kordlet_controller::Handle;
 use kordlet_journal::Journal;
+use kordlet_types::link::AttemptRef;
 use kordlet_types::{FailureCode, GateResult};
 
 use crate::auth::identity::Auth;
@@ -62,18 +63,101 @@ pub struct Services {
     pub model_turns: Option<ModelTurns>,
 }
 
-/// One relayed turn: the attempt and the turn's body in, the broker's answer out.
+/// One relayed turn: the attempt, the turn's body and how long the custody process may take in, the broker's answer
+/// out. The relay itself gives up at that wait, so a turn the route stopped waiting for does not hold the custody
+/// process's connection longer.
 pub type RelayTurn =
-    dyn Fn(&kordlet_types::link::AttemptRef, &serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync;
+    dyn Fn(&AttemptRef, &serde_json::Value, std::time::Duration) -> Result<serde_json::Value, String> + Send + Sync;
+
+/// Whether the relay may be used now (the controller's custody is isolated); while it answers `false` the route
+/// answers that it is unavailable.
+pub type RelayReady = dyn Fn() -> bool + Send + Sync;
+
+/// The most model turns one worker has in flight at once.
+pub const MAX_TURNS_PER_WORKER: usize = 2;
 
 /// Relays one brokered model turn of the session opened for an attempt to the custody process (`kordlet fx`, over
 /// its control socket on this host), which attaches the key, enforces the lease and calls the provider: the
-/// broker's answer, `{"ok": true, "response", "usage"}` or `{"ok": false, "error"}`. No key is in it.
+/// broker's answer, `{"ok": true, "response", "usage"}` or `{"ok": false, "error"}`. No key is in it. One turn per
+/// attempt is in flight at a time, and at most [`MAX_TURNS_PER_WORKER`] per worker ([`ModelTurns::begin`]).
 #[derive(Clone)]
 pub struct ModelTurns {
     pub relay: Arc<RelayTurn>,
+    pub ready: Arc<RelayReady>,
     /// The longest one turn may take, the provider's time included.
     pub wait: std::time::Duration,
+    in_flight: Arc<std::sync::Mutex<InFlight>>,
+}
+
+#[derive(Default)]
+struct InFlight {
+    attempts: std::collections::BTreeSet<(String, String, i64)>,
+    workers: std::collections::BTreeMap<String, usize>,
+}
+
+/// Why a turn was not started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Busy {
+    /// The attempt has a turn in flight.
+    Attempt,
+    /// The worker has [`MAX_TURNS_PER_WORKER`] turns in flight.
+    Worker,
+}
+
+/// A turn in flight, counted until it is dropped (when the relay has answered or given up, not when the route
+/// stopped waiting).
+pub struct TurnSlot {
+    key: (String, String, i64),
+    in_flight: Arc<std::sync::Mutex<InFlight>>,
+}
+
+impl Drop for TurnSlot {
+    fn drop(&mut self) {
+        let mut f = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+        f.attempts.remove(&self.key);
+        if let Some(n) = f.workers.get_mut(&self.key.0) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                f.workers.remove(&self.key.0);
+            }
+        }
+    }
+}
+
+impl ModelTurns {
+    /// A relay always ready.
+    pub fn new(relay: Arc<RelayTurn>, wait: std::time::Duration) -> ModelTurns {
+        ModelTurns {
+            relay,
+            ready: Arc::new(|| true),
+            wait,
+            in_flight: Default::default(),
+        }
+    }
+
+    /// The same relay, ready only while `ready` says so.
+    pub fn when(mut self, ready: Arc<RelayReady>) -> ModelTurns {
+        self.ready = ready;
+        self
+    }
+
+    /// Starts a turn of `worker`'s `attempt` of `step`, or says why not.
+    pub fn begin(&self, worker: &str, step: &str, attempt: i64) -> Result<TurnSlot, Busy> {
+        let mut f = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+        let key = (worker.to_string(), step.to_string(), attempt);
+        if f.attempts.iter().any(|(_, s, a)| s == step && *a == attempt) {
+            return Err(Busy::Attempt);
+        }
+        if f.workers.get(worker).copied().unwrap_or(0) >= MAX_TURNS_PER_WORKER {
+            return Err(Busy::Worker);
+        }
+        f.attempts.insert(key.clone());
+        *f.workers.entry(worker.to_string()).or_insert(0) += 1;
+        Ok(TurnSlot {
+            key,
+            in_flight: self.in_flight.clone(),
+        })
+    }
 }
 
 /// The memory store, one connection behind a lock, used off the async threads.

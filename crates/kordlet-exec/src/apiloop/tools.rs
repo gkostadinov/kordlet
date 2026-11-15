@@ -2,7 +2,11 @@
 //!
 //! Every path is confined to the workspace: an absolute path, a `..` that leaves it, or a path through any symbolic
 //! link (inside or out, dangling or not) is refused, so `edit` can never write through a link `run` made. `search`
-//! walks real files only, never a link, and stops after [`MAX_WALK`] entries. `edit` replaces one exact, unique occurrence of a text (or creates a file). `run` executes an
+//! walks real files only, never a link, and stops after [`MAX_WALK`] entries. `edit` replaces one exact, unique
+//! occurrence of a text (or creates a file). `read`, `search` and `edit` touch regular files only, opened without
+//! following a link and without blocking on a FIFO, never a file with a second hard link (which could be a file
+//! outside the workspace), and at most [`MAX_FILE`] bytes (`kordlet_proc::fs::read_regular`, `write_regular`). The
+//! sandbox profile's deny list names places outside the workspace, which these tools never reach. `run` executes an
 //! argv (no shell) under the session's bounded runner and reports the exit code, which `finish` can require. Outputs
 //! are clipped. A read-only session gets `read` and `search` only.
 
@@ -20,6 +24,8 @@ pub const MAX_OUTPUT: usize = 32 * 1024;
 pub const MAX_WALK: usize = 50_000;
 /// The largest file `search` reads.
 pub const MAX_SEARCH_FILE: u64 = 4 * 1024 * 1024;
+/// The largest file `read` and `edit` touch, and the largest file `edit` writes.
+pub const MAX_FILE: u64 = 4 * 1024 * 1024;
 /// The longest a `run` takes.
 pub const RUN_DEADLINE: Duration = Duration::from_secs(600);
 
@@ -78,6 +84,12 @@ fn clip(text: &str) -> String {
     format!("{}\n[clipped at {MAX_OUTPUT} bytes]", &text[..end])
 }
 
+/// A regular file's text, at most `max` bytes (`kordlet_proc::fs::read_regular`), or why not.
+fn read_text(path: &Path, max: u64) -> Result<String, String> {
+    let bytes = kordlet_proc::fs::read_regular(path, max).map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|_| "the file is not text".to_string())
+}
+
 /// A path inside the workspace, or why not.
 pub fn confined(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let rel_path = Path::new(rel);
@@ -129,16 +141,14 @@ fn fail(why: String) -> ToolOutcome {
 pub fn run_tool(root: &Path, name: &str, input: &Value, runner: &Arc<dyn Runner>, cancel: &CancelToken) -> ToolOutcome {
     let text = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
     match name {
-        "read" => {
-            match confined(root, text("path")).and_then(|p| std::fs::read_to_string(p).map_err(|e| e.to_string())) {
-                Ok(content) => ToolOutcome {
-                    output: clip(&content),
-                    is_error: false,
-                    observed: None,
-                },
-                Err(why) => fail(why),
-            }
-        }
+        "read" => match confined(root, text("path")).and_then(|p| read_text(&p, MAX_FILE)) {
+            Ok(content) => ToolOutcome {
+                output: clip(&content),
+                is_error: false,
+                observed: None,
+            },
+            Err(why) => fail(why),
+        },
         "search" => {
             let pattern = text("pattern");
             if pattern.is_empty() {
@@ -169,8 +179,7 @@ pub fn run_tool(root: &Path, name: &str, input: &Value, runner: &Arc<dyn Runner>
                     if kind.is_dir() {
                         stack.push(p);
                     } else if kind.is_file()
-                        && e.metadata().is_ok_and(|m| m.len() <= MAX_SEARCH_FILE)
-                        && let Ok(content) = std::fs::read_to_string(&p)
+                        && let Ok(content) = read_text(&p, MAX_SEARCH_FILE)
                     {
                         for (n, line) in content.lines().enumerate() {
                             if line.contains(pattern) {
@@ -198,8 +207,12 @@ pub fn run_tool(root: &Path, name: &str, input: &Value, runner: &Arc<dyn Runner>
             let content = match old {
                 None => new.to_string(),
                 Some(old) => {
-                    let Ok(current) = std::fs::read_to_string(&path) else {
-                        return fail("the file does not exist; leave `old` out to create it".into());
+                    let current = match read_text(&path, MAX_FILE) {
+                        Ok(current) => current,
+                        Err(_) if std::fs::symlink_metadata(&path).is_err() => {
+                            return fail("the file does not exist; leave `old` out to create it".into());
+                        }
+                        Err(why) => return fail(why),
                     };
                     match current.matches(old).count() {
                         1 => current.replacen(old, new, 1),
@@ -211,7 +224,7 @@ pub fn run_tool(root: &Path, name: &str, input: &Value, runner: &Arc<dyn Runner>
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            match std::fs::write(&path, content) {
+            match kordlet_proc::fs::write_regular(&path, content.as_bytes(), MAX_FILE) {
                 Ok(()) => ToolOutcome {
                     output: "edited".into(),
                     is_error: false,
