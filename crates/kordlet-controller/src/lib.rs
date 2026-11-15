@@ -26,6 +26,7 @@ pub mod push;
 pub mod reactor;
 pub mod release;
 pub mod resources_svc;
+pub mod retention_svc;
 pub mod router_choice;
 pub mod sentinel_proto;
 pub mod session_history;
@@ -70,6 +71,7 @@ pub fn projections() -> Vec<Box<dyn kordlet_journal::Projection>> {
     all.extend(link_svc::projection());
     all.extend(session_svc::projection());
     all.extend(watchdog::projection());
+    all.extend(retention_svc::projection());
     all.extend(objectives::projection());
     all.extend(memory_svc::projection());
     all.extend(hub_svc::projection());
@@ -109,6 +111,7 @@ pub fn async_projections() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     all.extend(link_svc::async_projection());
     all.extend(session_svc::async_projection());
     all.extend(watchdog::async_projection());
+    all.extend(retention_svc::async_projection());
     all.extend(objectives::async_projection());
     all.extend(memory_svc::async_projection());
     all.extend(hub_svc::async_projection());
@@ -139,6 +142,7 @@ pub fn services() -> Vec<ServiceFactory> {
         link_svc::service,
         session_svc::service,
         watchdog::service,
+        retention_svc::service,
         objectives::service,
         memory_svc::service,
         hub_svc::service,
