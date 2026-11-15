@@ -1302,6 +1302,11 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
     if run_row.get("kind") == &json!("brainstorm") && stage == "brainstorm" {
         return Ok(crate::brainstorm::complete(ctx, run, step));
     }
+    if run_row.get("kind") == &json!(crate::command::system::ARCHIVE_RUN_KIND) && stage == "archive" {
+        // An archive import (P6-06) is one step: its counts are the run's summary.
+        let summary = py::str(gv(job_row.get("result"), "summary"));
+        return Ok(finish_run(ctx, run, RunStatus::Completed, &summary, None));
+    }
     if stage == "answer" {
         let summary = py::str(gv(job_row.get("result"), "summary"));
         let source = if job_row.get("evidence_only") == &Value::Bool(true) || job_row.truthy("evidence_only") {
@@ -1799,6 +1804,13 @@ pub fn validate_git(view: &dyn View, config: &Config, step: &Step, result: &Map<
                 || gv(&answer, "context_sha256") != g(&job, "evidence_context_sha256"))
         {
             return Err("Context-only answer lacks the exact leased evidence receipt".into());
+        }
+        return Ok(());
+    }
+    if stage == "archive" {
+        // An archive import (P6-06) opens no checkout: it has no source, commands or artifacts to show.
+        if py::truthy(g(result, "artifacts")) || py::truthy(g(&data, "git")) || py::truthy(g(&data, "commands")) {
+            return Err("An archive import cannot supply source, command, or artifact receipts".into());
         }
         return Ok(());
     }

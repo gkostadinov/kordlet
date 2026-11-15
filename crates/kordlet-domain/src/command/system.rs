@@ -40,7 +40,15 @@ pub enum Cmd {
     /// `session_history.py:312`) or the history cursor (`session_history.py:300`). Only [`POLLER_SETTINGS`] are
     /// accepted.
     PollerSetting { key: String, data: Value },
+    /// `kordlet import archive` (P6-06): queues one `archive` step per project on the machine that hosts the private
+    /// transcript reader, decided by [`queue_archive`]. `body` is `{machine?, project?, since?, budget?}`.
+    QueueArchive { body: Map<String, Value> },
 }
+
+/// The run kind of an archive import; its one step has stage `archive`.
+pub const ARCHIVE_RUN_KIND: &str = "archive_import";
+/// The most sessions one archive step may summarise.
+pub const ARCHIVE_MAX_BUDGET: u64 = 500;
 
 /// The settings `Cmd::PollerSetting` may write: v1's `hub_intake:status`, `session_history:status` and
 /// `session_history:cursor`.
@@ -114,7 +122,203 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             }
             Ok(Decision::events(events))
         }
+        Cmd::QueueArchive { body } => queue_archive(ctx, &body),
     }
+}
+
+fn bad(text: &str) -> Rejection {
+    Rejection::BadRequest(text.to_string())
+}
+
+/// The providers that may summarise a project's archived sessions: the project's `archive_privacy` list when it names
+/// one, otherwise the providers that ran its work (the harnesses of its open runs' steps and its configured harness),
+/// never more than the harnesses it allows.
+pub fn archive_privacy(view: &dyn View, project_id: &str, policy: &Value) -> Vec<String> {
+    if let Some(list) = policy.get("archive_privacy").and_then(Value::as_array) {
+        return list.iter().filter_map(Value::as_str).map(str::to_string).collect();
+    }
+    let allowed = crate::plan::allowed_harnesses(policy);
+    let mut ran: Vec<String> = Vec::new();
+    let mut add = |h: &str| {
+        if !h.is_empty() && allowed.iter().any(|a| a == h) && !ran.iter().any(|r| r == h) {
+            ran.push(h.to_string());
+        }
+    };
+    for key in ["harness", "brain_harness"] {
+        add(policy.get(key).and_then(Value::as_str).unwrap_or_default());
+    }
+    for run in view.nonterminal_runs() {
+        let doc = crate::entities::run::V1Entity::to_v1(&run);
+        if doc.get("project").and_then(Value::as_str) != Some(project_id) {
+            continue;
+        }
+        for step in view.steps_of_run(doc.get("id").and_then(Value::as_str).unwrap_or_default()) {
+            let s = crate::entities::run::V1Entity::to_v1(&step);
+            add(s.get("harness").and_then(Value::as_str).unwrap_or_default());
+        }
+    }
+    ran
+}
+
+/// [`Cmd::QueueArchive`]: one run of kind [`ARCHIVE_RUN_KIND`] with one queued `archive` step per project, pinned to
+/// the machine (`requirements.machines`) in the `background` lane, carrying `archive: {since, budget, privacy}`. The
+/// machine defaults to the one machine whose worker reports the private reader; the projects to those a worker on
+/// that machine is enrolled for. A project that already has an archive step queued or running there is left alone.
+/// Nothing of the archive is read here: the step is only the schedule.
+pub fn queue_archive(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, Rejection> {
+    use crate::entities::run::V1Entity;
+    if body
+        .keys()
+        .any(|k| !matches!(k.as_str(), "machine" | "project" | "since" | "budget"))
+    {
+        return Err(bad("An archive import takes machine, project, since and budget only"));
+    }
+    let workers: Vec<Value> = ctx.view.workers().iter().map(V1Entity::to_v1).collect();
+    let field = |w: &Value, k: &str| w.get(k).cloned().unwrap_or(Value::Null);
+    let machine = match body.get("machine") {
+        Some(Value::String(m)) if crate::session_history::is_node(m) => m.clone(),
+        Some(Value::Null) | None => {
+            let mut hosts: Vec<String> = workers
+                .iter()
+                .filter(|w| field(w, "private_history") == Value::Bool(true))
+                .filter_map(|w| w.get("machine").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            hosts.sort();
+            hosts.dedup();
+            match hosts.as_slice() {
+                [one] => one.clone(),
+                [] => {
+                    return Err(bad(
+                        "No registered worker reports the private archive reader; name its machine with --machine",
+                    ));
+                }
+                _ => {
+                    return Err(bad(
+                        "Several machines host a private archive reader; name one with --machine",
+                    ));
+                }
+            }
+        }
+        Some(_) => return Err(bad("Invalid machine")),
+    };
+    let since = match body.get("since") {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(t))
+            if (10..=40).contains(&t.len())
+                && t.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+                && t.as_bytes()[4] == b'-'
+                && !t.chars().any(char::is_control) =>
+        {
+            json_str(t)
+        }
+        Some(_) => return Err(bad("since must be a date such as 2026-11-01")),
+    };
+    let budget = match body.get("budget") {
+        None | Some(Value::Null) => Value::Null,
+        Some(v) => match v.as_u64().filter(|b| (1..=ARCHIVE_MAX_BUDGET).contains(b)) {
+            Some(b) => Value::from(b),
+            None => return Err(bad("budget must be a number of sessions from 1 to 500")),
+        },
+    };
+    let on_machine: Vec<&Value> = workers
+        .iter()
+        .filter(|w| w.get("machine").and_then(Value::as_str) == Some(machine.as_str()))
+        .collect();
+    let enrolled = |p: &str| {
+        on_machine.iter().any(|w| {
+            w.get("projects")
+                .and_then(Value::as_array)
+                .is_some_and(|ps| ps.iter().any(|x| x.as_str() == Some(p)))
+        })
+    };
+    let projects: Vec<String> = match body.get("project") {
+        Some(Value::String(p)) => {
+            crate::pipeline::project_policy(ctx.view, ctx.config, p)?;
+            vec![p.clone()]
+        }
+        None | Some(Value::Null) => {
+            let mut all: Vec<String> = on_machine
+                .iter()
+                .flat_map(|w| w.get("projects").and_then(Value::as_array).cloned().unwrap_or_default())
+                .filter_map(|p| p.as_str().map(str::to_string))
+                .filter(|p| crate::pipeline::project_policy(ctx.view, ctx.config, p).is_ok())
+                .collect();
+            all.sort();
+            all.dedup();
+            all
+        }
+        Some(_) => return Err(bad("Invalid project")),
+    };
+    if projects.is_empty() {
+        return Err(bad("No worker on that machine is enrolled for a configured project"));
+    }
+    let busy = |p: &str| {
+        ctx.view
+            .queued_steps()
+            .into_iter()
+            .chain(ctx.view.running_steps())
+            .map(|s| s.to_v1())
+            .any(|s| {
+                s.get("stage").and_then(Value::as_str) == Some("archive")
+                    && s.get("project").and_then(Value::as_str) == Some(p)
+                    && s.pointer("/requirements/machines/0").and_then(Value::as_str) == Some(machine.as_str())
+            })
+    };
+    let now = crate::lease::v1_now(ctx.now);
+    let mut events = Vec::new();
+    let mut queued = Vec::new();
+    let mut skipped = Vec::new();
+    for project in projects {
+        if busy(&project) {
+            skipped.push(Value::String(project));
+            continue;
+        }
+        if !enrolled(&project) {
+            return Err(bad("No worker on that machine is enrolled for that project"));
+        }
+        let policy = crate::pipeline::project_policy(ctx.view, ctx.config, &project)?;
+        let privacy = archive_privacy(ctx.view, &project, &policy);
+        let run_id = crate::pipeline::uid(ctx, "run");
+        let job_id = crate::pipeline::uid(ctx, "job");
+        let summary = format!("Archive import queued on {machine}");
+        let run = serde_json::json!({"id": run_id, "project": project, "kind": ARCHIVE_RUN_KIND,
+            "execution_mode": ARCHIVE_RUN_KIND, "status": "running", "idea": "Import archived conversations",
+            "cycle": 0, "base_commit": null, "terminal_permissions": {"merge": false, "deploy": false},
+            "completion_action": "verify", "summary": summary, "created_at": now, "updated_at": now});
+        let step = serde_json::json!({"id": job_id, "run_id": run_id, "project": project, "stage": "archive",
+            "title": "Import archived conversations", "prompt": "Import archived conversations",
+            "harness": null, "requested_harness": null, "status": "queued", "depends_on": [], "result": {},
+            "attempt": 0, "max_attempts": 1, "worker_id": null, "lease_token": null, "lease_until": null,
+            "created_at": now, "cycle": 0, "limits": {"timeout_s": 3600},
+            "requirements": {"machines": [machine], "lane": "background"},
+            "archive": {"machine": machine, "since": since, "budget": budget, "privacy": privacy}});
+        events.push(crate::view::fields_set(
+            crate::entities::run::KIND,
+            &run_id,
+            run.as_object().cloned().unwrap_or_default(),
+            vec![],
+        ));
+        events.push(crate::view::fields_set(
+            crate::entities::step::KIND,
+            &job_id,
+            step.as_object().cloned().unwrap_or_default(),
+            vec![],
+        ));
+        let mut data = Map::new();
+        data.insert("job_id".into(), Value::String(job_id.clone()));
+        data.insert("stage".into(), Value::from("archive"));
+        data.insert("title".into(), Value::from("Import archived conversations"));
+        events.extend(v1_event("job.queued", data, Some(&run_id)));
+        queued.push(serde_json::json!({"project": project, "run_id": run_id, "job_id": job_id}));
+    }
+    let mut decision = Decision::events(events);
+    decision.reply = AnyReply::V1(serde_json::json!({"ok": true, "machine": machine, "queued": queued,
+        "already_queued": skipped}));
+    Ok(decision)
+}
+
+fn json_str(t: &str) -> Value {
+    Value::String(t.to_string())
 }
 
 /// `Started` with its rehydration part passed in (see [`Cmd::Started`]).
@@ -233,5 +437,71 @@ mod tests {
         assert_eq!(decision.events.len(), 1);
         assert_eq!(decision.events[0].event.kind_name(), "controller.started");
         assert_eq!(decision.reply, AnyReply::RejectedAfterCommit(refused));
+    }
+
+    // P6-06: `kordlet import archive` queues one background step pinned to the reader's machine; the worker there
+    // claims it, and its completion ends the run with the counts.
+    #[test]
+    fn an_archive_import_is_one_pinned_background_step_that_ends_its_run() {
+        use crate::entities::worker::Worker;
+        use crate::lease::testing::{World, body};
+        let mut w = World::new();
+        w.put_worker("worker-1");
+        let none = queue_archive(&mut w.ctx(), &body(json!({})));
+        assert!(matches!(none, Err(Rejection::BadRequest(t)) if t.contains("--machine")));
+        assert!(queue_archive(&mut w.ctx(), &body(json!({"body": "x"}))).is_err());
+        assert!(queue_archive(&mut w.ctx(), &body(json!({"machine": "host-a", "budget": 0}))).is_err());
+        assert!(queue_archive(&mut w.ctx(), &body(json!({"machine": "host-a", "since": "yesterday"}))).is_err());
+        // The reader's machine is found from the worker that reports it; the project's work ran on Codex.
+        let mut doc = w.view.worker("worker-1").unwrap().to_v1();
+        doc["private_history"] = json!(true);
+        w.view.put(&Worker::from_v1(&doc).unwrap());
+        w.run_1();
+        w.put_step(
+            json!({"id": "job-0", "run_id": "run-1", "project": "demo", "stage": "implement",
+            "status": "succeeded", "harness": "codex", "depends_on": [], "result": {}}),
+        );
+        let d = queue_archive(&mut w.ctx(), &body(json!({"since": "2026-11-01", "budget": 5}))).unwrap();
+        w.commit(&d);
+        let AnyReply::V1(reply) = &d.reply else {
+            panic!("{:?}", d.reply)
+        };
+        assert_eq!(reply["machine"], "host-a");
+        let job_id = reply["queued"][0]["job_id"].as_str().unwrap().to_string();
+        let step = w.view.step(&job_id).unwrap().to_v1();
+        assert_eq!(step["stage"], "archive");
+        assert_eq!(
+            step["requirements"],
+            json!({"machines": ["host-a"], "lane": "background"})
+        );
+        assert_eq!(
+            step["archive"],
+            json!({"machine": "host-a", "since": "2026-11-01", "budget": 5, "privacy": ["codex"]})
+        );
+        // Once queued, the same import again queues nothing.
+        let again = queue_archive(&mut w.ctx(), &body(json!({}))).unwrap();
+        let AnyReply::V1(again) = &again.reply else { panic!() };
+        assert_eq!(again["already_queued"], json!(["demo"]));
+        assert_eq!(again["queued"], json!([]));
+        // The worker on that machine claims it and completes it; the run ends with the counts.
+        let claimed = crate::claim::claim(&mut w.ctx(), "worker-1", false, None).unwrap();
+        w.commit(&claimed);
+        let AnyReply::Claim { job: Some(job) } = &claimed.reply else {
+            panic!("{:?}", claimed.reply)
+        };
+        assert_eq!(job["stage"], "archive");
+        let token = job["lease_token"].as_str().unwrap();
+        let run_id = job["run_id"].as_str().unwrap().to_string();
+        let done = crate::complete::complete(
+            &mut w.ctx(),
+            "worker-1",
+            &body(json!({"job_id": job_id, "lease_token": token,
+                "result": {"ok": true, "summary": "Archive import on host-a: 3 summarised"}})),
+        )
+        .unwrap();
+        w.commit(&done);
+        let run = w.view.run(&run_id).unwrap().to_v1();
+        assert_eq!(run["status"], "completed", "{run}");
+        assert_eq!(run["summary"], "Archive import on host-a: 3 summarised");
     }
 }

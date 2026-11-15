@@ -59,6 +59,16 @@ pub fn try_on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<N
     if run_row.get("kind") == &json!("brainstorm") && stage == "brainstorm" {
         return Ok(crate::brainstorm::failure(ctx, run, step));
     }
+    if run_row.get("kind") == &json!(crate::command::system::ARCHIVE_RUN_KIND) && stage == "archive" {
+        // An archive import (P6-06) is not retried: its result says what was missing.
+        return Ok(crate::pipeline::finish_run(
+            ctx,
+            run,
+            crate::entities::run::RunStatus::Failed,
+            &summary,
+            None,
+        ));
+    }
     if stage == "merge"
         && g(&result, "error") == &json!("cancelled")
         && g(&result, "summary") == &json!("Job cancelled before execution.")

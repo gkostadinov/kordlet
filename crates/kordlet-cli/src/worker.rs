@@ -277,6 +277,32 @@ fn handover_trial(path: &Path) -> Result<ExitCode, String> {
     })
 }
 
+/// Installs the archive stage (P6-06) from the worker's `private_history` section: the loopback reader when the
+/// section enables it, the summariser it names, and the controller's archive route. What is missing is kept as the
+/// reason an archive job reports; nothing here opens a connection.
+fn install_archive(
+    cfg: &WorkerConfig,
+    grant: &LiveGrant,
+    runtime: &tokio::runtime::Handle,
+    client: &V1Client,
+    host: Arc<WorkerHost>,
+) {
+    use kordlet_worker::execute::archive::{self, ArchiveHost, ArchiveRead, ControllerSink, LoopbackReader};
+    let section = &cfg.private_history;
+    let reader = archive::ReaderSettings::from_section(section)
+        .and_then(|s| LoopbackReader::connect(grant, &s, runtime.clone()))
+        .map(|r| Arc::new(r) as Arc<dyn ArchiveRead>)
+        .map_err(|e| e.to_string());
+    archive::install(Arc::new(ArchiveHost {
+        worker_id: cfg.id.clone(),
+        machine: cfg.machine.clone(),
+        reader,
+        summariser: archive::summariser_from(section, grant, runtime.clone()),
+        sink: Arc::new(ControllerSink(client.clone())),
+        project: Arc::new(move |id| host.project(id)),
+    }));
+}
+
 fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     let cfg = WorkerConfig::load(path).map_err(|e| e.0)?;
     cfg.validate().map_err(|e| e.0)?;
@@ -406,6 +432,7 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     let stop = host.stop.clone();
     let host = Arc::new(host);
     agent::install(host.clone());
+    install_archive(&cfg, &grant, runtime.handle(), &client, host.clone());
     let live = live::Live::new(&cfg, host.clone(), client.clone(), &state, &worktrees);
     // The hub is tried before the first registration, so the worker advertises what it can really do.
     live.hub_heartbeat("active", false);

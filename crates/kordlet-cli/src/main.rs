@@ -27,12 +27,6 @@ mod worker;
 /// A command's entry point.
 type Runner = fn(&ArgMatches) -> ExitCode;
 
-/// What every command that has no body yet answers.
-pub(crate) fn not_built(command: &str) -> ExitCode {
-    eprintln!("kordlet {command}: not built yet");
-    ExitCode::FAILURE
-}
-
 /// Every top-level command with its entry point.
 fn commands() -> Vec<(Command, Runner)> {
     vec![

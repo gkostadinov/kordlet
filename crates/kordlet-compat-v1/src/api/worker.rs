@@ -222,6 +222,7 @@ async fn workers(State(state): State<AppState>, identity: Identity, request: Req
             return claim(&state, &id, interactive).await;
         }
         "artifacts" => return upload_artifact(&state, &id, request).await,
+        "archive" => return kordlet_api::v2::archive::receive(&state, &id, request).await,
         "heartbeat" => {
             let worker = id.clone();
             let reply = submit(

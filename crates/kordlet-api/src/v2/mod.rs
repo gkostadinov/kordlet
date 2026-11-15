@@ -2,6 +2,7 @@
 
 pub mod accounts;
 pub mod approvals;
+pub mod archive;
 pub mod ask;
 pub mod campaigns;
 pub mod cards;
@@ -40,6 +41,7 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
         .merge(release::routes())
         .merge(campaigns::routes())
         .merge(machines::routes())
+        .merge(archive::routes())
 }
 
 /// Registration point: collects the projections of every module in this directory.
@@ -63,6 +65,7 @@ pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     all.extend(release::projection());
     all.extend(campaigns::projection());
     all.extend(machines::projection());
+    all.extend(archive::projection());
     all
 }
 
@@ -87,5 +90,6 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     all.extend(release::async_projection());
     all.extend(campaigns::async_projection());
     all.extend(machines::async_projection());
+    all.extend(archive::async_projection());
     all
 }

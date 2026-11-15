@@ -507,6 +507,16 @@ impl WorkerHost {
     /// Runs one leased job (v1 `execute`).
     pub fn execute(&self, job: &Job, ctx: &JobCtx) -> JobResult {
         let spec = &job.spec;
+        if job.stage == "archive" {
+            // Transcript archive ingestion (P6-06): no checkout, no session of this host; its own lease checks.
+            let mut own = JobCtx {
+                runtime: ctx.runtime.clone(),
+                cancel: ctx.cancel.clone(),
+                emitter: ctx.emitter.clone(),
+                steering: None,
+            };
+            return super::archive::run(job, &mut own);
+        }
         if let Err(e) = self.validate(spec) {
             return e.to_result(None, &self.secret_refs());
         }

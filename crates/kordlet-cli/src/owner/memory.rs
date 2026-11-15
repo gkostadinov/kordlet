@@ -5,8 +5,11 @@
 //!   controller, which records each line as an owner-stated fact (stale until re-verified); a line of an exported
 //!   note that was edited by hand comes back as a candidate, never a fact.
 //! - `kordlet export knowledge <dir>`: writes the notes memory generates into a directory on this machine.
+//! - `kordlet import archive [--machine] [--project] [--since] [--budget]`: queues the archive import on the machine
+//!   that hosts the private transcript reader (P6-06); the worker there reads, summarises and sends back summaries,
+//!   entities and locators only.
 //!
-//! The directory is always an argument. `kordlet import archive` waits for the transcript-archive worker (P6-06).
+//! The directory is always an argument.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -196,34 +199,78 @@ pub fn import_command() -> Command {
                 .arg(scope_arg())
                 .arg(json_flag()),
         ))
-        .subcommand(
+        .subcommand(with_endpoint_args(
             Command::new("archive")
-                .about("Import archived conversations")
+                .about("Import archived conversations: summaries, entities and locators, read on the reader's machine")
                 .arg(
                     Arg::new("machine")
                         .long("machine")
                         .value_name("ID")
-                        .help("Machine that hosts the reader"),
+                        .help("Machine that hosts the reader (default: the one whose worker reports it)"),
                 )
                 .arg(
                     Arg::new("project")
                         .long("project")
                         .value_name("ID")
-                        .help("Project to import for"),
+                        .help("Project to import for (default: every project a worker there is enrolled for)"),
                 )
                 .arg(
                     Arg::new("since")
                         .long("since")
                         .value_name("DATE")
-                        .help("Only newer than this"),
+                        .help("Only sessions updated after this date, such as 2026-11-01"),
                 )
                 .arg(
                     Arg::new("budget")
                         .long("budget")
-                        .value_name("AMOUNT")
-                        .help("Spending budget"),
-                ),
-        )
+                        .value_name("SESSIONS")
+                        .value_parser(clap::value_parser!(u16).range(1..=500))
+                        .help("At most this many sessions summarised, newest first (1-500, default 25)"),
+                )
+                .arg(json_flag()),
+        ))
+}
+
+/// The body of `kordlet import archive`: only the options given.
+pub fn archive_body(m: &ArgMatches) -> Value {
+    let mut body = json!({});
+    for key in ["machine", "project", "since"] {
+        if let Some(v) = m.get_one::<String>(key) {
+            body[key] = json!(v);
+        }
+    }
+    if let Some(b) = m.get_one::<u16>("budget") {
+        body["budget"] = json!(b);
+    }
+    body
+}
+
+/// What `kordlet import archive` queued, in one line per project.
+pub fn render_archive(body: &Value) -> String {
+    let machine = body.get("machine").and_then(Value::as_str).unwrap_or_default();
+    let mut out = String::new();
+    for q in body.get("queued").and_then(Value::as_array).into_iter().flatten() {
+        out.push_str(&format!(
+            "Queued the archive import of {} on {machine} (run {}).\n",
+            q.get("project").and_then(Value::as_str).unwrap_or_default(),
+            q.get("run_id").and_then(Value::as_str).unwrap_or_default()
+        ));
+    }
+    for p in body
+        .get("already_queued")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        out.push_str(&format!(
+            "{} already has an archive import queued on {machine}.\n",
+            p.as_str().unwrap_or_default()
+        ));
+    }
+    if out.is_empty() {
+        out.push_str("Nothing was queued.\n");
+    }
+    out
 }
 
 /// The body that sends the notes of `dir`: its own name and each `*.md` file with its text and date.
@@ -298,7 +345,18 @@ pub fn import_run(matches: &ArgMatches) -> ExitCode {
                 render_imported,
             )
         }
-        Some(("archive", _)) => crate::not_built("import archive"),
+        Some(("archive", m)) => {
+            let ep = match resolve(m) {
+                Ok(ep) => ep,
+                Err(code) => return code,
+            };
+            print(
+                send(&ep, "/api/v2/archive/import", &archive_body(m), &new_key()),
+                &[200],
+                m.get_flag("json"),
+                render_archive,
+            )
+        }
         _ => ExitCode::from(2),
     }
 }
@@ -379,6 +437,42 @@ pub fn export_run(matches: &ArgMatches) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_archive_sends_only_the_options_given_and_renders_what_was_queued() {
+        let parse = |args: &[&str]| {
+            let m = import_command().try_get_matches_from(args).unwrap();
+            let (_, sub) = m.subcommand().unwrap();
+            archive_body(sub)
+        };
+        assert_eq!(parse(&["import", "archive"]), json!({}));
+        assert_eq!(
+            parse(&[
+                "import",
+                "archive",
+                "--machine",
+                "macbook",
+                "--project",
+                "demo",
+                "--since",
+                "2026-11-01",
+                "--budget",
+                "40"
+            ]),
+            json!({"machine": "macbook", "project": "demo", "since": "2026-11-01", "budget": 40})
+        );
+        assert!(
+            import_command()
+                .try_get_matches_from(["import", "archive", "--budget", "0"])
+                .is_err()
+        );
+        let text = render_archive(
+            &json!({"machine": "macbook", "queued": [{"project": "demo", "run_id": "run-1"}],
+            "already_queued": ["web"]}),
+        );
+        assert!(text.contains("Queued the archive import of demo on macbook (run run-1)."));
+        assert!(text.contains("web already has an archive import queued on macbook."));
+    }
 
     #[test]
     fn an_import_sends_each_note_with_its_text_date_and_the_directory_name() {
