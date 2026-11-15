@@ -356,6 +356,62 @@ pub fn outgoing_body(
     Ok((serde_json::Value::Object(out), max_tokens))
 }
 
+/// Why the controller issued no key lease.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LeaseRefusal {
+    /// Custody is not isolated from the agents on this host: the controller holds no metered key there.
+    #[error("custody is shared with the agents on this host: no metered key is leased")]
+    SharedCustody,
+    /// The custody store has no usable key in the slot.
+    #[error("the custody store has no key for this provider")]
+    NoKey,
+    /// The request names no price for its models: the broker could not count the session's turns.
+    #[error("the lease names no price for its models")]
+    NoPrice,
+}
+
+/// What a lease is for: the session, the provider, the models it may call, its spend cap and the models' price.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeaseRequest {
+    pub session_id: String,
+    pub provider: String,
+    pub models: Vec<String>,
+    pub spend_cap_usd: f64,
+    pub price: Option<Price>,
+}
+
+/// The controller's side of a key lease: the provider key comes from the custody store's `slot` and from nowhere else,
+/// and only while custody is isolated (`kordlet_secrets::custody`): with `shared_user` the store is not even read, nor
+/// for a request without a price.
+pub fn issue_lease(
+    isolation: kordlet_secrets::custody::CustodyIsolation,
+    store: &dyn kordlet_secrets::SecretStore,
+    grant: &kordlet_net::LiveGrant,
+    slot: &kordlet_secrets::Slot,
+    request: LeaseRequest,
+) -> Result<KeyLease, LeaseRefusal> {
+    if isolation != kordlet_secrets::custody::CustodyIsolation::Isolated {
+        return Err(LeaseRefusal::SharedCustody);
+    }
+    if !request.price.is_some_and(|p| p.valid()) {
+        return Err(LeaseRefusal::NoPrice);
+    }
+    let secret = store.read(grant, slot).map_err(|_| LeaseRefusal::NoKey)?;
+    let key = secret
+        .expose_str()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .ok_or(LeaseRefusal::NoKey)?;
+    Ok(KeyLease {
+        session_id: request.session_id,
+        provider: request.provider,
+        key: SecretKey::new(key),
+        models: request.models,
+        spend_cap_usd: request.spend_cap_usd,
+        price: request.price,
+    })
+}
+
 /// One session's model turns, carried by the broker: the session sends a turn's body without any credential over its
 /// own socket ([`crate::apiloop::transport::BrokeredModel`]), and the broker checks it against the session's lease
 /// (the provider, the model on its allowlist, the fields its wire allows, the turn's worst case within the cap),
@@ -918,6 +974,84 @@ mod tests {
         let _ = outsider.kill();
         let _ = outsider.wait();
         s.stopper.stop();
+    }
+
+    /// A custody store that counts its reads and holds one slot.
+    struct Counted {
+        reads: std::sync::atomic::AtomicUsize,
+        value: Option<&'static str>,
+    }
+
+    impl kordlet_secrets::SecretStore for Counted {
+        fn read(
+            &self,
+            _: &kordlet_net::LiveGrant,
+            _: &kordlet_secrets::Slot,
+        ) -> Result<kordlet_secrets::Secret, kordlet_secrets::SecretError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.value {
+                Some(v) => Ok(kordlet_secrets::Secret::from_string(v.to_string())),
+                None => Err(kordlet_secrets::SecretError::NotFound),
+            }
+        }
+        fn write(
+            &self,
+            _: &kordlet_net::LiveGrant,
+            _: &kordlet_secrets::Slot,
+            _: &kordlet_secrets::Secret,
+        ) -> Result<(), kordlet_secrets::SecretError> {
+            Ok(())
+        }
+    }
+
+    // A lease's key comes from the custody store's slot only, and only while custody is isolated: with `shared_user`
+    // the store is not even read, nor for a request without a price. An empty or missing slot is no lease.
+    #[test]
+    fn a_lease_is_issued_from_the_custody_store_only_where_custody_is_isolated() {
+        use kordlet_secrets::custody::CustodyIsolation;
+        let grant = kordlet_testkit::sut::test_grant();
+        let slot: kordlet_secrets::Slot = "metered/provider-a".parse().unwrap();
+        let request = || LeaseRequest {
+            session_id: "sess-1".into(),
+            provider: "provider-a".into(),
+            models: vec!["small".into()],
+            spend_cap_usd: 0.5,
+            price: Some(PRICE),
+        };
+        let store = Counted {
+            reads: Default::default(),
+            value: Some(CANARY),
+        };
+        assert_eq!(
+            issue_lease(CustodyIsolation::SharedUser, &store, &grant, &slot, request()).unwrap_err(),
+            LeaseRefusal::SharedCustody
+        );
+        assert_eq!(
+            store.reads.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the store is not read"
+        );
+        let unpriced = LeaseRequest {
+            price: None,
+            ..request()
+        };
+        assert_eq!(
+            issue_lease(CustodyIsolation::Isolated, &store, &grant, &slot, unpriced).unwrap_err(),
+            LeaseRefusal::NoPrice
+        );
+        assert_eq!(store.reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let lease = issue_lease(CustodyIsolation::Isolated, &store, &grant, &slot, request()).unwrap();
+        assert_eq!(lease.key.expose(), CANARY.as_bytes());
+        assert_eq!((lease.session_id.as_str(), lease.spend_cap_usd), ("sess-1", 0.5));
+        assert!(!format!("{lease:?}").contains(CANARY));
+        let empty = Counted {
+            reads: Default::default(),
+            value: None,
+        };
+        assert_eq!(
+            issue_lease(CustodyIsolation::Isolated, &empty, &grant, &slot, request()).unwrap_err(),
+            LeaseRefusal::NoKey
+        );
     }
 
     #[test]
