@@ -32,15 +32,29 @@ fn truthy_at(doc: &Value, key: &str) -> bool {
 
 /// A field change of each Auto card whose run v1 may still move and whose current cycle has a routed implementation
 /// on another harness than the card's assignee: the assignee's harness becomes the implementation's.
-pub fn align_assignees(view: &dyn View) -> Vec<NewEvent> {
+///
+/// Each card is decided by one run only: its live run when it has one, otherwise its newest restartable one, so an
+/// abandoned failed run never realigns a card that has moved on. A project whose `review_harness` is configured is
+/// left alone (v1 reviews there whatever the card's agent is).
+pub fn align_assignees(view: &dyn View, config: &kordlet_domain::config::Config) -> Vec<NewEvent> {
     let mut runs: Vec<Value> = view.nonterminal_runs().iter().map(|r| r.to_v1()).collect();
-    for status in RESTARTABLE {
-        runs.extend(
-            view.query("run_status", &[IndexArg::from(status)])
-                .into_iter()
-                .map(|d| d.doc),
-        );
-    }
+    let mut restartable: Vec<Value> = RESTARTABLE
+        .iter()
+        .flat_map(|status| view.query("run_status", &[IndexArg::from(*status)]))
+        .map(|d| d.doc)
+        .collect();
+    // Newest first, so a card's most recent restartable run decides it.
+    restartable.sort_by(|a, b| {
+        let at = |r: &Value| {
+            r.get("created_at")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        at(b).cmp(&at(a))
+    });
+    runs.extend(restartable);
+    let projects = kordlet_domain::config::effective_projects(view, config);
     let mut events: Vec<NewEvent> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for run in runs {
@@ -51,6 +65,17 @@ pub fn align_assignees(view: &dyn View) -> Vec<NewEvent> {
             continue;
         };
         if seen.iter().any(|c| c == card_id) {
+            continue;
+        }
+        // The first run met for a card decides it, whether or not it changes anything.
+        seen.push(card_id.to_string());
+        let project = run.get("project").and_then(Value::as_str).unwrap_or_default();
+        let review_pinned = projects.get(project).is_some_and(|p| {
+            kordlet_domain::routing_policy::project_pins("review")
+                .iter()
+                .any(|k| p.get(*k).is_some_and(Value::is_string))
+        });
+        if review_pinned {
             continue;
         }
         let Some(card) = view.card(card_id).map(|c| c.to_v1()) else {
@@ -84,7 +109,6 @@ pub fn align_assignees(view: &dyn View) -> Vec<NewEvent> {
         let mut event = fields_set(card::KIND, card_id, set, Vec::new());
         event.actor = crate::handback::ACTOR.to_string();
         events.push(event);
-        seen.push(card_id.to_string());
     }
     events
 }
@@ -99,7 +123,7 @@ impl MirrorMap for Map {
     }
 
     fn at_handback(&self, ctx: &mut Ctx<'_>) -> Vec<NewEvent> {
-        align_assignees(ctx.view)
+        align_assignees(ctx.view, ctx.config)
     }
 }
 
@@ -175,7 +199,8 @@ mod tests {
             Some("claude"),
         );
         lane(&mut view, "6", "implementing", json!({}), None);
-        let events = align_assignees(&view);
+        let config = kordlet_domain::config::Config::default();
+        let events = align_assignees(&view, &config);
         let streams: Vec<&str> = events.iter().map(|e| e.stream.as_str()).collect();
         assert_eq!(streams, ["card:card-1", "card:card-5"]);
         assert!(events.iter().all(|e| e.actor == crate::handback::ACTOR));
@@ -183,6 +208,37 @@ mod tests {
         let harness = |id: &str| view.card(id).unwrap().to_v1()["assignee"]["harness"].clone();
         assert_eq!(harness("card-1"), "claude", "v1's review then takes codex");
         assert_eq!(harness("card-2"), "codex", "the owner's choice stays");
-        assert!(align_assignees(&view).is_empty(), "a second handback changes nothing");
+        assert!(
+            align_assignees(&view, &config).is_empty(),
+            "a second handback changes nothing"
+        );
+    }
+
+    #[test]
+    fn a_review_pinned_project_and_an_abandoned_run_leave_the_card_alone() {
+        // A card that moved on to a new live run is decided by that run, not by its old failed one.
+        let mut view = MemView::new();
+        lane(&mut view, "7", "failed", json!({}), Some("claude"));
+        view.put(
+            &Run::from_v1(
+                &json!({"id": "run-7b", "project": "demo", "status": "planning", "execution_mode": "lane",
+                "card_id": "card-7", "cycle": 0}),
+            )
+            .unwrap(),
+        );
+        let config = kordlet_domain::config::Config::default();
+        assert!(
+            align_assignees(&view, &config).is_empty(),
+            "the live run has no implementation yet"
+        );
+
+        // A project whose review harness is configured reviews there in v1 whatever the card's agent is.
+        let mut view = MemView::new();
+        lane(&mut view, "8", "implementing", json!({}), Some("claude"));
+        let mut config = kordlet_domain::config::Config::default();
+        config
+            .projects
+            .insert("demo".into(), json!({"review_harness": "codex"}));
+        assert!(align_assignees(&view, &config).is_empty());
     }
 }
