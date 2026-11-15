@@ -126,6 +126,9 @@ async fn the_eval_channel_journals_only_the_loops_kit_commands_as_eval() {
             "reason": "owner", "cause": null, "by": "eval", "expect_latest_us": null}}),
         json!({"op": "kit-command", "command": {"op": "set_promotions", "scope": scope, "paused": false,
             "needs_you": null, "audit": null, "by": "eval"}}),
+        // A rollback goes back only to a kit the scope ran before.
+        json!({"op": "kit-command", "command": {"op": "set_champion", "scope": scope, "variant": "c".repeat(64),
+            "reason": "rolled_back", "cause": "x", "by": "eval", "expect_latest_us": null}}),
         // A field the domain would ignore is refused, not dropped.
         json!({"op": "kit-command", "command": {"op": "set_canary", "scope": scope, "candidate": candidate,
             "phase": "probation", "by": "eval", "force": true}}),

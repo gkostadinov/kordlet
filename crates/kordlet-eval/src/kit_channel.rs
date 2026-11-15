@@ -108,16 +108,19 @@ pub struct ChannelConfig {
     pub run_dir: PathBuf,
 }
 
-/// What the monitors count for a finished card. A failure for infrastructure (a lost worker, a full disk, a
-/// provider outage) marks the card `infrastructure`, which the monitors leave out. The record carries no safety
+/// What the monitors count for a finished card. A card that ended on a failure for infrastructure (its last step
+/// failed for a lost worker, a full disk, a provider outage) is `infrastructure`, which the monitors leave out; an
+/// infrastructure failure that a later step got past does not excuse how the card ended. The record carries no safety
 /// signal, so `critical_violation` is never set from it: a critical violation reaches the loop through the
 /// controller's own stop, not through this record.
 pub fn outcome_of(card: &CardRecord) -> CardOutcome {
     let implement: Vec<_> = card.steps.iter().filter(|s| s.stage == "implement").collect();
     let first = implement.iter().min_by_key(|s| s.cycle);
-    let failed_codes: Vec<&str> = card.steps.iter().filter_map(|s| s.failure.as_deref()).collect();
-    let infrastructure = !failed_codes.is_empty() && failed_codes.iter().all(|c| crate::mine::is_infrastructure(c));
-    let failed = matches!(card.status.as_str(), "failed" | "blocked") && !infrastructure;
+    let ended_badly = matches!(card.status.as_str(), "failed" | "blocked");
+    let infra =
+        |c: &str| crate::mine::is_infrastructure(c) || crate::mine::is_infrastructure(&crate::mine::failure_code(c));
+    let infrastructure = ended_badly && card.steps.last().and_then(|s| s.failure.as_deref()).is_some_and(infra);
+    let failed = ended_badly && !infrastructure;
     let time_to_done_s = card
         .created_us
         .known()
@@ -128,7 +131,7 @@ pub fn outcome_of(card: &CardRecord) -> CardOutcome {
         findings: card.steps.iter().any(|s| s.findings),
         repair_rounds: implement.iter().filter(|s| s.cycle > 0).count() as u32,
         failed,
-        infrastructure: infrastructure && card.status != "completed",
+        infrastructure,
         owner_touches: card.owner_touches.len() as u32,
         time_to_done_s,
         critical_violation: false,
@@ -137,11 +140,18 @@ pub fn outcome_of(card: &CardRecord) -> CardOutcome {
 
 /// A scope's champion lineage from its `kit` document, oldest first and the champion last: each pointer move to a
 /// variant, with when it moved. Sealed scores are not in the document; they stay with the sealed material, so each
-/// [`Ancestor::sealed`] is none here and the audit compares nothing until they are scored.
+/// [`Ancestor::sealed`] is none here and the audit compares nothing until they are scored. A scope whose latest move
+/// left it with no champion has no lineage to audit.
 pub fn lineage_of(doc: Option<&Value>) -> Vec<Ancestor> {
     let Some(history) = doc.and_then(|d| d.get("history")).and_then(Value::as_array) else {
         return Vec::new();
     };
+    if history
+        .last()
+        .is_some_and(|h| h.get("variant").is_none_or(Value::is_null))
+    {
+        return Vec::new();
+    }
     history
         .iter()
         .filter_map(|h| {
@@ -247,6 +257,16 @@ mod tests {
             ],
         ));
         assert!(broken.failed && !broken.infrastructure);
+        // A lost worker the retry got past does not excuse a card the review then blocked.
+        let blocked = outcome_of(&card(
+            "blocked",
+            vec![
+                step("implement", "failed", Some("worker_lost"), 0, false),
+                step("implement", "completed", None, 1, false),
+                step("review", "completed", None, 0, true),
+            ],
+        ));
+        assert!(blocked.failed && !blocked.infrastructure);
     }
 
     #[test]
@@ -263,6 +283,12 @@ mod tests {
         );
         assert!(lineage.iter().all(|a| a.sealed.is_none()));
         assert!(lineage_of(None).is_empty());
+        let mut none = doc.clone();
+        none["history"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"variant": null, "previous": "b", "reason": "rolled_back", "at_us": 4, "cause": "x"}));
+        assert!(lineage_of(Some(&none)).is_empty(), "no champion, nothing to audit");
     }
 
     #[test]

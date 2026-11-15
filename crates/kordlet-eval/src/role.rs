@@ -553,6 +553,49 @@ pub struct Observer {
     finished: BTreeMap<String, Vec<crate::canary::Finished>>,
 }
 
+/// Where a scope's finished cards wait for its canary in `eval.db`, so a restart keeps them.
+const FINISHED_FACT: &str = "loop:finished:";
+
+/// The finished cards that waited for their canary when the role stopped.
+fn load_finished(store: &EvalStore) -> BTreeMap<String, Vec<crate::canary::Finished>> {
+    let mut out = BTreeMap::new();
+    for (key, value) in store.facts(FINISHED_FACT) {
+        let Some(scope) = key.strip_prefix(FINISHED_FACT) else {
+            continue;
+        };
+        let Ok(rows) = serde_json::from_str::<Vec<Value>>(&value) else {
+            continue;
+        };
+        let cards: Vec<crate::canary::Finished> = rows
+            .iter()
+            .filter_map(|r| {
+                Some(crate::canary::Finished {
+                    card_id: r.get("card_id")?.as_str()?.to_string(),
+                    started_us: r.get("started_us")?.as_i64()?,
+                    outcome: serde_json::from_value(r.get("outcome")?.clone()).ok()?,
+                })
+            })
+            .collect();
+        if !cards.is_empty() {
+            out.insert(scope.to_string(), cards);
+        }
+    }
+    out
+}
+
+/// Keeps a scope's waiting cards (none: the canary counted them). A failed write is not fatal: the cards are still
+/// held in memory, and only a restart before the next write would lose them.
+fn save_finished(store: &EvalStore, scope: &str, cards: Option<&[crate::canary::Finished]>) {
+    let rows: Vec<Value> = cards
+        .unwrap_or_default()
+        .iter()
+        .map(|f| json!({"card_id": f.card_id, "started_us": f.started_us, "outcome": f.outcome}))
+        .collect();
+    if let Err(e) = store.record_fact(&format!("{FINISHED_FACT}{scope}"), &Value::Array(rows).to_string()) {
+        eprintln!("kordlet eval: the finished cards of {scope} could not be kept: {e}");
+    }
+}
+
 /// Where a scope's rollout is kept in `eval.db` (`crate::canary`).
 const ROLLOUT_FACT: &str = "loop:rollout:";
 
@@ -576,6 +619,7 @@ impl Observer {
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0)
             .max(0);
+        let finished = load_finished(&store);
         let mut folded = Folded::default();
         for (key, value) in store.facts("loop:mode:") {
             if let (Some(scope), Some(mode)) = (key.strip_prefix("loop:mode:"), Mode::parse(&value)) {
@@ -596,7 +640,7 @@ impl Observer {
             metered_eval_usd: 0.0,
             eval_spent: Default::default(),
             kits: None,
-            finished: BTreeMap::new(),
+            finished,
         }
     }
 
@@ -1057,6 +1101,7 @@ impl Observer {
         if queue.len() > FINISHED_QUEUE {
             queue.drain(..queue.len() - FINISHED_QUEUE);
         }
+        save_finished(&self.store, scope, self.finished.get(scope).map(Vec::as_slice));
     }
 
     /// One canary pass ([`crate::canary::drive`]) for every scope that needs one: in `auto`, with a saved rollout
@@ -1107,6 +1152,7 @@ impl Observer {
             ) {
                 Ok(drove) => {
                     self.finished.remove(&scope);
+                    save_finished(&self.store, &scope, None);
                     json!({"at_us": now_us, "mode": mode.as_str(), "actions": drove.actions,
                         "journaled": drove.journaled, "counted": finished.len()})
                 }
@@ -1674,6 +1720,26 @@ mod tests {
         // Nothing is left to do on the next pass.
         o.pass(&mut Rows(Vec::new()), 3 * DAY + 2).unwrap();
         assert_eq!(fact(&o)["journaled"], 0);
+    }
+
+    #[test]
+    fn finished_cards_waiting_for_their_canary_survive_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let card = crate::canary::Finished {
+            card_id: "card-1".into(),
+            started_us: 5,
+            outcome: crate::monitor::CardOutcome {
+                failed: true,
+                repair_rounds: 2,
+                ..Default::default()
+            },
+        };
+        save_finished(&store, "project:demo", Some(std::slice::from_ref(&card)));
+        let o = Observer::new(store, Custody::SharedUser);
+        assert_eq!(o.finished.get("project:demo"), Some(&vec![card]));
+        save_finished(o.store(), "project:demo", None);
+        assert!(load_finished(o.store()).is_empty(), "counted cards are not held again");
     }
 
     /// A source over fixed rows, for the pure tests.

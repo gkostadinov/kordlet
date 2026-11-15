@@ -26,7 +26,8 @@
 //! | `{"op": "kit-command", "command": <kordlet_domain kit command, wire form>}` | `{"ok": true}` |
 //!
 //! A command is read strictly (`kit::Cmd::from_json`), must be one the eval plane may issue
-//! (`kit::Cmd::eval_may_issue`: a promotion with its canary, a canary phase move, a rollback, a pause), is
+//! (`kit::Cmd::eval_may_issue`: a promotion with its canary, a canary phase move, a rollback to no champion or to a
+//! kit the scope ran before, a pause that is not in force yet), is
 //! journaled as the actor `eval` whatever `by` it claims, and is decided by the domain like any other. Its peer
 //! must run as the controller's user, as for the admin socket; an eval role under its own OS user needs a peer rule
 //! and a reachable directory that are not built yet.
@@ -63,6 +64,43 @@ pub fn eval_endpoint(dir: &Path) -> Endpoint {
     Endpoint::in_dir(dir, EVAL_ENDPOINT_NAME)
 }
 
+/// What the eval plane may do given the scope as journaled: a rollback goes back to no champion or to a kit that
+/// was the scope's champion before (the rollout's baseline, the audit's best ancestor), never to a kit the scope never
+/// ran; a pause does not overwrite a pause already in force (its needs-you text is the owner's to read).
+fn eval_fits_scope(cmd: &kordlet_domain::command::kit::Cmd, doc: Option<&Value>) -> Result<(), &'static str> {
+    use kordlet_domain::command::kit::Cmd;
+    match cmd {
+        Cmd::SetChampion {
+            variant: Some(target), ..
+        } => {
+            let was_champion = doc
+                .and_then(|d| d.get("history"))
+                .and_then(Value::as_array)
+                .is_some_and(|h| {
+                    h.iter().any(|e| {
+                        e.get("variant").and_then(Value::as_str) == Some(target.as_str())
+                            || e.get("previous").and_then(Value::as_str) == Some(target.as_str())
+                    })
+                });
+            if was_champion {
+                Ok(())
+            } else {
+                Err("a rollback goes back to a kit the scope ran before")
+            }
+        }
+        Cmd::SetPromotions { paused: true, .. }
+            if doc
+                .and_then(|d| d.get("promotions"))
+                .and_then(|p| p.get("paused"))
+                .and_then(Value::as_bool)
+                == Some(true) =>
+        {
+            Err("promotions are paused already")
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Answers one request of the eval channel: `kit-doc` and `kit-command` only. Blocking, like [`handle_request`].
 pub fn handle_eval_request(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Value {
     let op = req.get("op").and_then(Value::as_str).unwrap_or_default();
@@ -87,6 +125,11 @@ pub fn handle_eval_request(handle: &Handle, rt: &tokio::runtime::Handle, req: &V
                 Err(e) => return error(e),
             };
             if let Err(why) = cmd.eval_may_issue() {
+                return error(why);
+            }
+            let kind = kordlet_types::EntityKind::new(kordlet_domain::command::kit::KIND);
+            let doc = handle.live().doc(&kind, cmd.scope()).map(|d| d.doc);
+            if let Err(why) = eval_fits_scope(&cmd, doc.as_ref()) {
                 return error(why);
             }
             cmd.set_by(EVAL_ACTOR);
