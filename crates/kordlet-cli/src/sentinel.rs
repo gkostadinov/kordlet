@@ -5,7 +5,9 @@
 //! "controller not responding since <time>", once per outage, through Web Push with its own copy of the VAPID key, and
 //! records the gap in `<data dir>/sentinel/gaps.log`. Before it pages it checks that it did not just wake from sleep
 //! (its continuous clock moved more than its awake clock), that the wall clock did not jump, and that a second target
-//! answers (its own network is up); if one check fails it waits one more tick instead. Run it on an always-on machine.
+//! answers (its own network is up); if one check fails it waits one more tick instead. A controller that still beats
+//! but reports a degraded mode (`disk_full`: it serves reads only) pages too, "controller degraded: <mode>", once each
+//! time it enters a mode, and the gap log records it. Run it on an always-on machine.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -61,6 +63,10 @@ pub enum Verdict {
     Page {
         since_wall_ms: u64,
     },
+    /// Page: the controller beats but entered these degraded modes.
+    Degraded {
+        modes: Vec<String>,
+    },
 }
 
 /// The sentinel's memory.
@@ -73,14 +79,25 @@ pub struct Watch {
     last_seq: u64,
     last_ts_ms: u64,
     pub subscriptions: Vec<Subscription>,
+    /// The degraded modes of the last heartbeat.
+    degraded: Vec<String>,
+    /// The degraded modes already paged; a mode that ends leaves it, so entering it again pages again.
+    paged_degraded: Vec<String>,
 }
 
 impl Watch {
     /// Records a verified heartbeat. One stamped more than [`FRESH_MS`] away from this clock is refused, so a captured
     /// heartbeat replayed later keeps nobody quiet; within that window a repeat (neither a higher sequence nor a later
     /// stamp) is refused too. A later stamp counts even with a lower sequence: a controller restarted after its clock
-    /// stepped back still beats.
-    pub fn beat(&mut self, now: Clocks, seq: u64, ts_ms: u64, subscriptions: Vec<Subscription>) -> bool {
+    /// stepped back still beats. `degraded` is the modes the heartbeat reports.
+    pub fn beat(
+        &mut self,
+        now: Clocks,
+        seq: u64,
+        ts_ms: u64,
+        subscriptions: Vec<Subscription>,
+        degraded: Vec<String>,
+    ) -> bool {
         if now.wall_ms.abs_diff(ts_ms) > FRESH_MS || (seq <= self.last_seq && ts_ms <= self.last_ts_ms) {
             return false;
         }
@@ -89,6 +106,8 @@ impl Watch {
         self.last_beat = Some((now.wall_ms, now.awake_ms));
         self.subscriptions = subscriptions;
         self.paged = false;
+        self.paged_degraded.retain(|m| degraded.contains(m));
+        self.degraded = degraded;
         true
     }
 
@@ -108,7 +127,18 @@ impl Watch {
         });
         let (since_wall, since_awake) = self.last_beat.unwrap_or((now.wall_ms, started));
         if now.awake_ms.saturating_sub(since_awake) < SILENCE.as_millis() as u64 || self.paged {
-            return Verdict::Fine;
+            // A controller that beats needs no sleep, clock or network check to be believed about its own state.
+            let fresh: Vec<String> = self
+                .degraded
+                .iter()
+                .filter(|m| !self.paged_degraded.contains(m))
+                .cloned()
+                .collect();
+            if fresh.is_empty() || self.paged {
+                return Verdict::Fine;
+            }
+            self.paged_degraded.extend(fresh.iter().cloned());
+            return Verdict::Degraded { modes: fresh };
         }
         if slept {
             return Verdict::Waiting("the sentinel just woke from sleep");
@@ -124,6 +154,16 @@ impl Watch {
             since_wall_ms: since_wall,
         }
     }
+}
+
+/// The page for a controller that entered degraded modes: the mode names and what they mean for the owner, no detail.
+pub fn degraded_title(modes: &[String]) -> String {
+    let reads_only = modes.iter().any(|m| m == "disk_full");
+    format!(
+        "Controller degraded: {}{}",
+        modes.join(", "),
+        if reads_only { " (serving reads only)" } else { "" }
+    )
 }
 
 /// The `sentinel` command.
@@ -189,6 +229,7 @@ async fn heartbeat(State(shared): State<Arc<Shared>>, body: axum::body::Bytes) -
         signed.heartbeat.seq,
         signed.heartbeat.ts_ms,
         signed.heartbeat.subscriptions,
+        signed.heartbeat.degraded,
     ) {
         StatusCode::NO_CONTENT
     } else {
@@ -245,18 +286,29 @@ fn serve(matches: &ArgMatches) -> Result<(), String> {
             let v = watch.tick(Clocks::now(), network_ok);
             (v, watch.subscriptions.clone())
         };
+        let page = |title: String| {
+            let body = PushBody {
+                id: "controller".into(),
+                title,
+            };
+            subscriptions
+                .iter()
+                .filter(|s| sender.send(s, &body) == kordlet_controller::push::Outcome::Delivered)
+                .count()
+        };
         match verdict {
             Verdict::Page { since_wall_ms } => {
                 let since = kordlet_types::rfc3339(kordlet_types::TsUs(since_wall_ms as i64 * 1000));
-                let body = PushBody {
-                    id: "controller".into(),
-                    title: format!("Controller not responding since {since}"),
-                };
-                let delivered = subscriptions
-                    .iter()
-                    .filter(|s| sender.send(s, &body) == kordlet_controller::push::Outcome::Delivered)
-                    .count();
+                let delivered = page(format!("Controller not responding since {since}"));
                 record_gap(&dir, &format!("silent since {since}; paged {delivered} devices"));
+            }
+            Verdict::Degraded { modes } => {
+                let at = kordlet_types::rfc3339(kordlet_proc::clock::wall_us());
+                let delivered = page(degraded_title(&modes));
+                record_gap(
+                    &dir,
+                    &format!("degraded ({}) at {at}; paged {delivered} devices", modes.join(", ")),
+                );
             }
             Verdict::Waiting(why) => eprintln!("kordlet sentinel: silent, not paging yet: {why}"),
             Verdict::Fine => {}
@@ -313,7 +365,8 @@ mod tests {
                 t += 15;
                 if up(t) {
                     self.seq += 1;
-                    self.watch.beat(self.clocks, self.seq, self.clocks.wall_ms, Vec::new());
+                    self.watch
+                        .beat(self.clocks, self.seq, self.clocks.wall_ms, Vec::new(), Vec::new());
                 }
                 if let Verdict::Page { .. } = self.watch.tick(self.clocks, network) {
                     return Some(t);
@@ -377,6 +430,64 @@ mod tests {
         assert!(matches!(sim.watch.tick(sim.clocks, true), Verdict::Page { .. }));
     }
 
+    // A controller that beats but entered a degraded mode pages once per mode it enters, at once, and again when it
+    // enters the mode again after leaving it; a silent controller's page is unchanged.
+    #[test]
+    fn a_degraded_controller_pages_once_per_mode_it_enters() {
+        let mut sim = Sim::new();
+        assert_eq!(sim.run(60, |_| true, true), None);
+        let full = vec!["disk_full".to_string()];
+        let beat = |sim: &mut Sim, modes: &[String]| {
+            sim.advance(15_000);
+            sim.seq += 1;
+            assert!(
+                sim.watch
+                    .beat(sim.clocks, sim.seq, sim.clocks.wall_ms, Vec::new(), modes.to_vec())
+            );
+            sim.watch.tick(sim.clocks, true)
+        };
+        assert_eq!(beat(&mut sim, &full), Verdict::Degraded { modes: full.clone() });
+        assert_eq!(
+            degraded_title(&full),
+            "Controller degraded: disk_full (serving reads only)"
+        );
+        for _ in 0..10 {
+            assert_eq!(beat(&mut sim, &full), Verdict::Fine, "once per mode");
+        }
+        let both = vec!["chain".to_string(), "disk_full".to_string()];
+        assert_eq!(
+            beat(&mut sim, &both),
+            Verdict::Degraded {
+                modes: vec!["chain".into()]
+            },
+            "only the new mode"
+        );
+        assert_eq!(beat(&mut sim, &[]), Verdict::Fine, "space returned");
+        assert_eq!(
+            beat(&mut sim, &full),
+            Verdict::Degraded { modes: full.clone() },
+            "entered again"
+        );
+        // Its own network down does not hide a mode a heartbeat reported.
+        sim.advance(15_000);
+        sim.seq += 1;
+        sim.watch.beat(
+            sim.clocks,
+            sim.seq,
+            sim.clocks.wall_ms,
+            Vec::new(),
+            vec!["clock_failed".into()],
+        );
+        assert_eq!(
+            sim.watch.tick(sim.clocks, false),
+            Verdict::Degraded {
+                modes: vec!["clock_failed".into()]
+            }
+        );
+        // Then silence: the not-responding page as before.
+        assert!(sim.run(120, |_| false, true).is_some());
+    }
+
     #[test]
     fn a_replayed_heartbeat_is_ignored() {
         let mut w = Watch::default();
@@ -385,13 +496,13 @@ mod tests {
             awake_ms: 1,
             continuous_ms: 1,
         };
-        assert!(w.beat(c, 5, 1, Vec::new()));
-        assert!(!w.beat(c, 5, 1, Vec::new()));
-        assert!(!w.beat(c, 4, 1, Vec::new()));
+        assert!(w.beat(c, 5, 1, Vec::new(), Vec::new()));
+        assert!(!w.beat(c, 5, 1, Vec::new(), Vec::new()));
+        assert!(!w.beat(c, 4, 1, Vec::new(), Vec::new()));
         // A restarted controller whose clock stepped back beats with a lower sequence but a later stamp.
         let later = Clocks { wall_ms: 60_000, ..c };
-        assert!(w.beat(later, 2, 59_000, Vec::new()));
+        assert!(w.beat(later, 2, 59_000, Vec::new(), Vec::new()));
         // A stamp far from this clock is a replay.
-        assert!(!w.beat(later, 99, 59_000 + 3_600_000, Vec::new()));
+        assert!(!w.beat(later, 99, 59_000 + 3_600_000, Vec::new(), Vec::new()));
     }
 }

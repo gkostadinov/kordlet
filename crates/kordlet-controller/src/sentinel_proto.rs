@@ -1,10 +1,14 @@
 //! The sentinel's heartbeat: a dead controller pages (`ARCHITECTURE.md` 9.3).
 //!
 //! While it holds authority and `KORDLET_SENTINEL_URL` names a sentinel, the controller posts a signed heartbeat there
-//! every [`INTERVAL`]: its id, a sequence that only rises, the time, and the push subscriptions, so the sentinel keeps
-//! its own copy to page with. Heartbeats are signed with Ed25519 under `kordlet/sentinel/v1` with the key in
-//! `<data dir>/sentinel/heartbeat.key` (made on first use, 0600); the sentinel pins its public half
-//! ([`public_key_hex`]). A heartbeat carries no card or run text.
+//! every [`INTERVAL`]: its id, a sequence that only rises, the time, the push subscriptions, so the sentinel keeps its
+//! own copy to page with, and the degraded modes it is in (`disk_full`, ...: `LiveState::degraded`), so a controller
+//! that still beats but serves reads only pages the owner too. Heartbeats are signed with Ed25519 under
+//! `kordlet/sentinel/v1` with the key in `<data dir>/sentinel/heartbeat.key` (made on first use, 0600); the sentinel
+//! pins its public half ([`public_key_hex`]). A heartbeat carries no card or run text, and the modes by name only.
+//!
+//! A heartbeat without degraded modes signs the same bytes as before the field existed, so an older sentinel keeps
+//! verifying it; one with modes does not verify there, and that sentinel pages "not responding" instead.
 
 use std::path::Path;
 use std::time::Duration;
@@ -32,6 +36,23 @@ pub struct Heartbeat {
     pub ts_ms: u64,
     #[serde(default)]
     pub subscriptions: Vec<Subscription>,
+    /// The degraded modes the controller is in, by name; absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded: Vec<String>,
+}
+
+/// The heartbeat of a controller now: its subscriptions and its degraded modes.
+pub fn heartbeat_of(handle: &crate::Handle, controller: &str, seq: u64, ts_ms: u64) -> Heartbeat {
+    let mut degraded: Vec<String> = handle.live().degraded().into_iter().map(|d| d.mode).collect();
+    degraded.sort();
+    degraded.dedup();
+    Heartbeat {
+        controller: controller.to_string(),
+        seq,
+        ts_ms,
+        subscriptions: crate::push::subscriptions(handle.journal()),
+        degraded,
+    }
 }
 
 /// A heartbeat with its signature (128 hex characters).
@@ -97,7 +118,8 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 /// authority and a sentinel is configured.
 pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
     let url = std::env::var(URL_ENV).ok().filter(|u| !u.is_empty())?;
-    let journal = deps.handle.journal().clone();
+    let handle = deps.handle.clone();
+    let journal = handle.journal().clone();
     if journal.readers().epoch().unwrap_or(0) == 0 {
         return None;
     }
@@ -117,12 +139,7 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
         let mut seq: u64 = clock.now().0.max(0) as u64;
         loop {
             seq += 1;
-            let heartbeat = Heartbeat {
-                controller: controller.clone(),
-                seq,
-                ts_ms: (clock.now().0 / 1000).max(0) as u64,
-                subscriptions: crate::push::subscriptions(&journal),
-            };
+            let heartbeat = heartbeat_of(&handle, &controller, seq, (clock.now().0 / 1000).max(0) as u64);
             let body = serde_json::to_value(sign(&signer, heartbeat)).unwrap_or_default();
             if let Ok(req) =
                 kordlet_net::Request::post(&format!("{}{PATH}", url.trim_end_matches('/'))).map(|r| r.json(&body))
@@ -154,9 +171,23 @@ mod tests {
                 seq: 7,
                 ts_ms: 1_767_225_600_000,
                 subscriptions: Vec::new(),
+                degraded: Vec::new(),
             },
         );
         assert!(verify(&signer.public_key(), &signed));
+        // Without degraded modes the signed bytes are those of a heartbeat that never had the field.
+        assert!(
+            !String::from_utf8(bytes(&signed.heartbeat))
+                .unwrap()
+                .contains("degraded")
+        );
+        let mut full = signed.heartbeat.clone();
+        full.degraded = vec!["disk_full".into()];
+        let full = sign(&signer, full);
+        assert!(verify(&signer.public_key(), &full));
+        let mut hidden = full.clone();
+        hidden.heartbeat.degraded.clear();
+        assert!(!verify(&signer.public_key(), &hidden), "the modes are signed");
         let mut later = signed.clone();
         later.heartbeat.seq = 8;
         assert!(!verify(&signer.public_key(), &later));

@@ -115,6 +115,9 @@ async fn a_full_disk_keeps_reads_rejects_writes_with_the_cause_and_recovers_by_i
         .unwrap();
     assert_eq!(stored.map(|d| d.doc["data"].clone()), Some(json!(1)));
     assert!(h.live().degraded().iter().any(|d| d.mode == DISK_FULL));
+    // The sentinel's heartbeat carries the mode, so the owner is paged.
+    let beat = kordlet_controller::sentinel_proto::heartbeat_of(&h, "controller:a", 1, 0);
+    assert_eq!(beat.degraded, [DISK_FULL]);
     let mut stream = h.subscribe(0);
     assert!(stream.next().await.is_some());
     assert_eq!(h.check_disk().await, DiskState::ReadOnly, "no space yet");
@@ -123,6 +126,11 @@ async fn a_full_disk_keeps_reads_rejects_writes_with_the_cause_and_recovers_by_i
     assert_eq!(h.check_disk().await, DiskState::Writable);
     assert!(!h.read_only() && !journal.disk_full() && journal.reserve_present());
     assert!(h.live().degraded().is_empty());
+    assert!(
+        kordlet_controller::sentinel_proto::heartbeat_of(&h, "controller:a", 2, 0)
+            .degraded
+            .is_empty()
+    );
     ok(&h, cmd("test:set:after", json!(1))).await;
     let modes = degraded_events(&readers);
     assert_eq!(modes.len(), 2, "{modes:?}");

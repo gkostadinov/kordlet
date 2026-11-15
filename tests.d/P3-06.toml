@@ -4,4 +4,4 @@ package = "P3-06"
 [added]
 kordlet-controller = 4
 kordlet-api = 3
-kordlet-cli = 6
+kordlet-cli = 7
