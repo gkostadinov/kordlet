@@ -39,32 +39,33 @@ pub const SLICE_EVENTS: usize = 20;
 const SLICE_SCAN: i64 = 2000;
 const DAY_US: i64 = 86_400 * TsUs::SECOND;
 
-/// The defect cards filed today, for the daily bound.
-#[derive(Debug, Default)]
-pub struct Defects {
-    day: i64,
-    filed: usize,
-}
+/// The prefix of every defect card's title ([`defect_title`]).
+pub const DEFECT_PREFIX: &str = "Liveness: run ";
 
-impl Defects {
-    /// Whether one more card may be filed now; counts it when it may.
-    pub fn take(&mut self, now: TsUs) -> bool {
-        let day = now.0.div_euclid(DAY_US);
-        if day != self.day {
-            self.day = day;
-            self.filed = 0;
-        }
-        if self.filed >= DEFECT_CARDS_PER_DAY {
-            return false;
-        }
-        self.filed += 1;
-        true
-    }
+/// How many defect cards the board holds on `project` that were created on `now`'s (UTC) day: the daily bound is
+/// read from the cards themselves, so a restart does not reset it.
+pub fn defects_filed_today(cards: &[Value], project: &str, now: TsUs) -> usize {
+    let day = now.0.div_euclid(DAY_US);
+    cards
+        .iter()
+        .filter(|c| c.get("project").and_then(Value::as_str) == Some(project))
+        .filter(|c| {
+            c.get("title")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.starts_with(DEFECT_PREFIX))
+        })
+        .filter(|c| {
+            c.get("created_at")
+                .and_then(Value::as_str)
+                .and_then(kordlet_types::parse_rfc3339)
+                .is_some_and(|t| t.0.div_euclid(DAY_US) == day)
+        })
+        .count()
 }
 
 /// The title of a stalled run's defect card: one per run.
 pub fn defect_title(run_id: &str) -> String {
-    format!("Liveness: run {run_id} held none of L1-L4")
+    format!("{DEFECT_PREFIX}{run_id} held none of L1-L4")
 }
 
 /// The body of a stalled run's defect card on `project`: what was found, whether the repair moved the run, and the
@@ -122,11 +123,10 @@ fn run_slice(journal: &kordlet_journal::Journal, run_id: &str) -> Vec<(i64, Stri
 #[derive(Debug, Default)]
 pub struct Sweep {
     pub recorded: Recorded,
-    pub defects: Defects,
 }
 
 /// One sweep: due waits cleared or escalated, then each fresh liveness violation repaired, recorded and filed as a
-/// defect card on `project` (bounded, [`Defects`]).
+/// defect card on `project` (bounded, [`defects_filed_today`]).
 pub async fn sweep_once(handle: &crate::Handle, state: &mut Sweep, project: Option<&str>, now: TsUs) {
     let live = handle.live();
     for (wait_id, owner) in kordlet_domain::wait::due(&*live, now) {
@@ -173,16 +173,22 @@ pub async fn sweep_once(handle: &crate::Handle, state: &mut Sweep, project: Opti
         .into_iter()
         .map(|v| v.run_id)
         .collect();
-    let filed: std::collections::BTreeSet<String> = live
+    let cards: Vec<Value> = live
         .docs_of(&kordlet_domain::entities::card::KIND)
         .into_iter()
-        .filter(|c| c.doc.get("project").and_then(Value::as_str) == Some(project))
-        .filter_map(|c| c.doc.get("title").and_then(Value::as_str).map(str::to_string))
+        .map(|c| c.doc)
         .collect();
+    let filed: std::collections::BTreeSet<String> = cards
+        .iter()
+        .filter(|c| c.get("project").and_then(Value::as_str) == Some(project))
+        .filter_map(|c| c.get("title").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let mut today = defects_filed_today(&cards, project, now);
     for v in &found {
-        if filed.contains(&defect_title(&v.run_id)) || !state.defects.take(now) {
+        if filed.contains(&defect_title(&v.run_id)) || today >= DEFECT_CARDS_PER_DAY {
             continue;
         }
+        today += 1;
         let journal = handle.journal().clone();
         let run_id = v.run_id.clone();
         let slice = tokio::task::spawn_blocking(move || run_slice(&journal, &run_id))
@@ -301,13 +307,21 @@ mod tests {
     // At most DEFECT_CARDS_PER_DAY cards a day, counted again the next day; one title per run.
     #[test]
     fn defect_cards_are_bounded_per_day_and_named_per_run() {
-        let mut d = Defects::default();
-        let t = TsUs(10 * DAY_US + 1);
-        for _ in 0..DEFECT_CARDS_PER_DAY {
-            assert!(d.take(t));
-        }
-        assert!(!d.take(t), "the day's bound");
-        assert!(d.take(TsUs(11 * DAY_US)), "a new day");
+        let t = kordlet_types::parse_rfc3339("2026-03-04T12:00:00Z").unwrap();
+        let card =
+            |title: String, at: &str| serde_json::json!({"project": "kordlet", "title": title, "created_at": at});
+        let cards = vec![
+            card(defect_title("run-1"), "2026-03-04T01:00:00+00:00"),
+            card(defect_title("run-2"), "2026-03-04T23:00:00Z"),
+            card(defect_title("run-3"), "2026-03-03T23:59:00Z"),
+            card("Another card".into(), "2026-03-04T02:00:00Z"),
+            serde_json::json!({"project": "demo", "title": defect_title("run-4"), "created_at": "2026-03-04T02:00:00Z"}),
+        ];
+        assert_eq!(
+            defects_filed_today(&cards, "kordlet", t),
+            2,
+            "today's, on the project, by title"
+        );
         assert_eq!(defect_title("run-1"), defect_title("run-1"));
         assert_ne!(defect_title("run-1"), defect_title("run-2"));
         let body = defect_body("kordlet", &v("run-1"), false, &[(7, "job.completed".into())], t);

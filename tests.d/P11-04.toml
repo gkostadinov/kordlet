@@ -3,7 +3,7 @@ package = "P11-04"
 
 [added]
 kordlet-journal = 1
-kordlet-controller = 2
+kordlet-controller = 3
 kordlet-cli = 1
 kordlet-api = 1
 kordlet-testkit = 2

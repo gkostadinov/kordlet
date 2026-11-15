@@ -6,9 +6,12 @@
 //!   refused connection is reported as such; the verdict makes it `health_unverified`, never "the old revision
 //!   serves".
 //! - [`PrProbe`]: the pull request read through the forge client (`gh api repos/<repo>/pulls/<number>`, read-only),
-//!   with whether it merged and its merge commit. Absent needs proof: a 404 counts only when the repository itself
-//!   reads, since GitHub answers 404 for a repository the credential cannot see too. Any other failure is reported
-//!   as unreachable, never as absent.
+//!   with whether it merged and its merge commit. The effect names the base repository the pull request targets;
+//!   a pull request read there must have that repository as its base. Absent needs proof: a 404 counts only when the
+//!   repository itself reads (GitHub answers 404 for a repository the credential cannot see too) and is not a fork
+//!   (a fork may be the head side of the change, and a number missing there says nothing about the base). Number 0,
+//!   a mismatched base, and every other failure are reported as unreachable, never as absent. The reads run on a
+//!   blocking thread.
 
 use std::time::Duration;
 
@@ -152,6 +155,7 @@ impl Probe for RefProbe {
 }
 
 /// The pull request probe, through the forge client's bounded read-only reads.
+#[derive(Clone)]
 pub struct PrProbe {
     pub gh: crate::forge::github::Gh,
 }
@@ -160,9 +164,23 @@ impl PrProbe {
     /// What a read of the pull request (and, when it is missing, of its repository) shows.
     pub fn observe_pr(&self, repo: &str, number: u64) -> Observation {
         use crate::forge::github::{GitHubReader, ReadError};
+        let unreachable = |detail: &str| Observation::Unreachable {
+            detail: detail.to_string(),
+        };
+        if number == 0 {
+            return unreachable("the effect names no pull request number");
+        }
         let reader = GitHubReader::new(self.gh.clone(), repo);
         match reader.read(&format!("/pulls/{number}")) {
             Ok(pr) => {
+                let base = pr
+                    .get("base")
+                    .and_then(|b| b.get("repo"))
+                    .and_then(|r| r.get("full_name"))
+                    .and_then(Value::as_str);
+                if !base.is_some_and(|b| b.eq_ignore_ascii_case(repo)) {
+                    return unreachable("the pull request read there does not target the effect's base repository");
+                }
                 let merged = pr.get("merged").and_then(Value::as_bool) == Some(true)
                     || pr.get("merged_at").and_then(Value::as_str).is_some();
                 Observation::Pr {
@@ -174,15 +192,14 @@ impl PrProbe {
                 }
             }
             Err(ReadError::NotFound) => match reader.read("") {
-                // The repository reads and has no such pull request: proof of absence.
-                Ok(_) => Observation::Pr {
+                // The base repository reads, is no fork, and has no such pull request: proof of absence.
+                Ok(meta) if meta.get("fork").and_then(Value::as_bool) == Some(false) => Observation::Pr {
                     found: false,
                     merged: false,
                     merge_commit: None,
                 },
-                Err(_) => Observation::Unreachable {
-                    detail: "the repository cannot be read, so a missing pull request proves nothing".into(),
-                },
+                Ok(_) => unreachable("the repository may be a fork, so a missing pull request proves nothing"),
+                Err(_) => unreachable("the repository cannot be read, so a missing pull request proves nothing"),
             },
             Err(ReadError::Unavailable(detail)) => Observation::Unreachable { detail },
         }
@@ -195,7 +212,10 @@ impl Probe for PrProbe {
             let Expect::Pr { repo, number, .. } = expect else {
                 return Err(unknown());
             };
-            Ok(self.observe_pr(repo, *number))
+            let (probe, repo, number) = (self.clone(), repo.clone(), *number);
+            tokio::task::spawn_blocking(move || probe.observe_pr(&repo, number))
+                .await
+                .map_err(|_| unknown())
         })
     }
 }
@@ -269,7 +289,8 @@ mod tests {
     const MISSING: &str = r#"{"message": "Not Found", "status": "404"}"#;
 
     // A merged pull request reports its merge commit, an open one is found but not merged, and a missing one is
-    // absent only when the repository itself reads; an unreadable repository or a failed read proves nothing.
+    // absent only when the base repository itself reads and is no fork; an unreadable repository, a fork, a pull
+    // request of another base, number 0 or a failed read proves nothing.
     #[test]
     fn a_pull_request_is_read_and_absence_needs_a_readable_repository() {
         let commit = "c".repeat(40);
@@ -277,7 +298,8 @@ mod tests {
             "repos/acme/demo/pulls/7",
             0,
             format!(
-                r#"{{"number": 7, "merged": true, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "{commit}"}}"#
+                r#"{{"number": 7, "merged": true, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "{commit}",
+                    "base": {{"repo": {{"full_name": "Acme/Demo"}}}}}}"#
             ),
         )]);
         assert_eq!(
@@ -291,7 +313,9 @@ mod tests {
         let open = probe(vec![(
             "repos/acme/demo/pulls/7",
             0,
-            r#"{"number": 7, "merged": false, "merged_at": null, "merge_commit_sha": "tentative"}"#.into(),
+            r#"{"number": 7, "merged": false, "merged_at": null, "merge_commit_sha": "tentative",
+                "base": {"repo": {"full_name": "acme/demo"}}}"#
+                .into(),
         )]);
         assert_eq!(
             open.observe_pr("acme/demo", 7),
@@ -304,7 +328,11 @@ mod tests {
         );
         let absent = probe(vec![
             ("repos/acme/demo/pulls/7", 1, MISSING.into()),
-            ("repos/acme/demo", 0, r#"{"full_name": "acme/demo"}"#.into()),
+            (
+                "repos/acme/demo",
+                0,
+                r#"{"full_name": "acme/demo", "fork": false}"#.into(),
+            ),
         ]);
         assert_eq!(
             absent.observe_pr("acme/demo", 7),
@@ -322,6 +350,35 @@ mod tests {
             matches!(hidden.observe_pr("acme/demo", 7), Observation::Unreachable { .. }),
             "a repository the credential cannot see"
         );
+        let unreachable = |o: Observation| matches!(o, Observation::Unreachable { .. });
+        let fork = probe(vec![
+            ("repos/acme/demo/pulls/7", 1, MISSING.into()),
+            (
+                "repos/acme/demo",
+                0,
+                r#"{"full_name": "acme/demo", "fork": true}"#.into(),
+            ),
+        ]);
+        assert!(
+            unreachable(fork.observe_pr("acme/demo", 7)),
+            "a fork may be the head side"
+        );
+        let unknown_fork = probe(vec![
+            ("repos/acme/demo/pulls/7", 1, MISSING.into()),
+            ("repos/acme/demo", 0, r#"{"full_name": "acme/demo"}"#.into()),
+        ]);
+        assert!(
+            unreachable(unknown_fork.observe_pr("acme/demo", 7)),
+            "whether it is a fork is not known"
+        );
+        let elsewhere = probe(vec![(
+            "repos/acme/demo/pulls/7",
+            0,
+            r#"{"number": 7, "merged": true, "merge_commit_sha": "x", "base": {"repo": {"full_name": "other/demo"}}}"#
+                .into(),
+        )]);
+        assert!(unreachable(elsewhere.observe_pr("acme/demo", 7)), "another base");
+        assert!(unreachable(absent.observe_pr("acme/demo", 0)), "number 0");
         let down = probe(vec![]);
         assert!(matches!(
             down.observe_pr("acme/demo", 7),

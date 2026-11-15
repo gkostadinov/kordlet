@@ -172,10 +172,13 @@ impl Tx<'_> {
         crate::idempotency::purge_expired(self.conn, now)
     }
 
-    /// Runs every retention job in this transaction ([`crate::retention::run_jobs`]): nothing while the compat window
-    /// is open.
-    pub fn run_retention(&mut self, now: TsUs) -> Result<Vec<crate::retention::Pruned>, TxError> {
-        crate::retention::run_jobs(self.conn, now.0)
+    /// One bounded retention pass in this transaction ([`crate::retention::run_batch`]): nothing while the compat
+    /// window is open or while this journal's latest authority epoch is not held.
+    pub fn run_retention(&mut self, now: TsUs, limit: usize) -> Result<Vec<crate::retention::Pruned>, TxError> {
+        if !crate::retention::authority_held(self.conn)? {
+            return Ok(Vec::new());
+        }
+        crate::retention::run_batch(self.conn, now.0, limit)
     }
 
     pub fn entity(&self, kind: EntityKind, id: &str) -> Result<Option<EntityDoc>, TxError> {
