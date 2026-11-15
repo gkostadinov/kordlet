@@ -335,6 +335,7 @@ mod tests {
         let curve = crate::gate::power_test(&crate::gate::ScopeVolume {
             min_cases: 20,
             per_window: 60.0,
+            cases_per_card: 1.0,
         });
         assert!(curve.passes());
         PowerEvidence {
@@ -358,6 +359,7 @@ mod tests {
         let thin = crate::gate::power_test(&crate::gate::ScopeVolume {
             min_cases: 20,
             per_window: 24.0,
+            cases_per_card: 1.0,
         });
         assert!(!thin.passes());
         let thin = PowerEvidence {

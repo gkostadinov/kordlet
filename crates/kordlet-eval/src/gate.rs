@@ -13,14 +13,19 @@
 //! Each case runs once per replicate in each arm. A case's success in an arm is the mean of its scored replicates:
 //! an unscored replicate (its oracle could not run, or the run passed its case budget) is left out, never counted
 //! as a failure, and a case with no scored replicate in an arm is unscored and left out of the paired estimate.
-//! A candidate still cannot win by not finishing the hard cases: a case the champion scored that the candidate did
-//! not (unscored, or not run at all) counts toward the candidate's unscored share, and a win must survive those
-//! cases taken at their worst for the candidate; a win that does not is inconclusive, never a pass.
+//! A candidate still cannot win by not finishing the hard cases: every replicate the candidate left unscored or did
+//! not run (a whole case, or one replicate of it) counts toward its unscored share, and a win must survive every
+//! case the champion scored taken at its worst for the candidate (each unscored or missing candidate replicate a
+//! failure, each unscored champion replicate a success); a win that does not is inconclusive, never a pass. So a
+//! candidate whose failing replicates run out of time or budget (and are voided as unscored) cannot raise its mean.
 //!
 //! [`decide`] is what the `gate.decide` write-back applies: it takes the variant's one shot in `eval.db` before it
 //! decides, so the shot holds across restarts, and it holds the scope to its gate queries per epoch.
 //! [`power_test`] answers, for a scope's case volume, the probability that this rule detects a real +15 point
-//! improvement ([`POWER_EFFECT`]); [`simulate`] runs the rule itself on synthetic arms of known effect.
+//! improvement ([`POWER_EFFECT`]); [`simulate`] runs the rule itself on synthetic arms of known effect. The curve
+//! is cluster-aware: the gate resamples whole cards and needs [`MIN_CLUSTERS`] of them, so the power comes from the
+//! distinct cards (the cases per card observed in the scope), not the case count; it is zero below the cards G0
+//! needs, and until the correlation of a card's cases is measured it takes them to move together.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -80,6 +85,11 @@ pub struct CasePair {
     /// Mean wall time and cost of each arm's replicates (spent whether or not the oracle ran).
     pub wall_s: (f64, f64),
     pub cost_usd: (f64, f64),
+    /// The difference at its worst for the candidate (each of its unscored or missing replicates a failure, each
+    /// unscored champion replicate a success), when the champion scored the case.
+    pub worst: Option<f64>,
+    /// The candidate left a replicate of this case unscored or did not run it.
+    pub dropped: bool,
 }
 
 /// The pre-registered cases (the champion's) paired with the candidate's runs.
@@ -99,6 +109,11 @@ impl Pairing {
             .iter()
             .filter_map(|c| Some((c, c.candidate? - c.champion?)))
             .collect()
+    }
+
+    /// Every case the champion scored, with its difference at its worst for the candidate.
+    pub fn worst(&self) -> Vec<(&CasePair, f64)> {
+        self.cases.iter().filter_map(|c| Some((c, c.worst?))).collect()
     }
 
     /// The cases the champion scored and the candidate did not.
@@ -133,21 +148,29 @@ pub fn pair(champion: &[RunRecord], candidate: &[RunRecord]) -> Pairing {
         let ys: &[&RunRecord] = b.get(case_id).map_or(&[], Vec::as_slice);
         out.unscored.0 += unscored(xs);
         out.runs.0 += xs.len();
-        // A case the candidate did not run counts as many unscored runs as the champion ran.
-        let (ys_unscored, ys_runs) = if ys.is_empty() {
-            (xs.len(), xs.len())
-        } else {
-            (unscored(ys), ys.len())
-        };
+        // Every replicate the champion ran and the candidate did not (the whole case, or one replicate of it) is an
+        // unscored candidate run.
+        let ran: BTreeSet<u32> = ys.iter().map(|r| r.replicate).collect();
+        let missing = xs.iter().filter(|r| !ran.contains(&r.replicate)).count();
+        let ys_unscored = unscored(ys) + missing;
         out.unscored.1 += ys_unscored;
-        out.runs.1 += ys_runs;
+        out.runs.1 += ys.len() + missing;
+        let passes = |rs: &[&RunRecord]| rs.iter().filter(|r| r.oracle_passed == Some(true)).count() as f64;
+        let champion = case_success(xs);
+        let worst = champion.map(|_| {
+            let candidate_worst = passes(ys) / (ys.len() + missing).max(1) as f64;
+            let champion_best = (passes(xs) + unscored(xs) as f64) / xs.len().max(1) as f64;
+            candidate_worst - champion_best
+        });
         out.cases.push(CasePair {
             case_id: (*case_id).to_string(),
             card_id: xs[0].card_id.clone(),
-            champion: case_success(xs),
+            champion,
             candidate: case_success(ys),
             wall_s: (mean(xs.iter().map(|r| r.wall_s)), mean(ys.iter().map(|r| r.wall_s))),
             cost_usd: (mean(xs.iter().map(|r| r.cost_usd)), mean(ys.iter().map(|r| r.cost_usd))),
+            worst,
+            dropped: ys_unscored > 0,
         });
     }
     out
@@ -254,23 +277,23 @@ pub fn gate(champion: &[RunRecord], candidate: &[RunRecord], input: &GateInput) 
     let Some((point, lower)) = bound(&pairs, input.seed) else {
         return inconclusive("G0: nothing scored".into());
     };
-    // The same estimate with every case the candidate left unscored at its worst for the candidate.
-    let left = pairing.left_by_candidate();
-    let (worst_point, worst_lower) = if left.is_empty() {
-        (point, lower)
-    } else {
-        let mut worst = pairs.clone();
-        worst.extend(left.iter().map(|c| (c.card_id.clone(), -c.champion.unwrap_or(0.0))));
-        bound(&worst, input.seed).unwrap_or((point, lower))
-    };
+    // The same estimate over every case the champion scored, at its worst for the candidate: its unscored and
+    // missing replicates failures, the champion's unscored replicates successes.
+    let worst_cases = pairing.worst();
+    let left = worst_cases
+        .iter()
+        .filter(|(c, _)| c.dropped || c.candidate.is_none())
+        .count();
+    let worst: Vec<(String, f64)> = worst_cases.iter().map(|(c, d)| (c.card_id.clone(), *d)).collect();
+    let (worst_point, worst_lower) = bound(&worst, input.seed).unwrap_or((0.0, f64::NEG_INFINITY));
     // G2: it wins, on success first, then on efficiency.
     let success_win = |p: f64, lb: f64| lb > 0.0 && p >= SUCCESS_MARGIN;
     let won = if success_win(point, lower) {
         if !success_win(worst_point, worst_lower) {
             return inconclusive(format!(
-                "G2: the success win (mean {point:+.3}, lower bound {lower:+.3}) does not hold with the {} cases \
-                 the candidate left unscored counted against it (lower bound {worst_lower:+.3})",
-                left.len()
+                "G2: the success win (mean {point:+.3}, lower bound {lower:+.3}) does not hold with the replicates \
+                 of the {left} cases the candidate left unscored or did not run counted as failures (lower bound \
+                 {worst_lower:+.3})"
             ));
         }
         format!("G2a: success {point:+.3} (lower bound {lower:+.3})")
@@ -288,9 +311,8 @@ pub fn gate(champion: &[RunRecord], candidate: &[RunRecord], input: &GateInput) 
         }
         if worst_lower <= NON_INFERIOR {
             return inconclusive(format!(
-                "G2: success is non-inferior only without the {} cases the candidate left unscored (lower bound \
-                 {worst_lower:+.3})",
-                left.len()
+                "G2: success is non-inferior only without the replicates of the {left} cases the candidate left \
+                 unscored or did not run (lower bound {worst_lower:+.3})"
             ));
         }
         format!(
@@ -380,6 +402,8 @@ pub struct ScopeVolume {
     pub min_cases: u64,
     /// Replay cases per 28-day gate window.
     pub per_window: f64,
+    /// Replay cases per distinct card (at least 1): the gate resamples cards, not cases.
+    pub cases_per_card: f64,
 }
 
 /// A scope's power curve: the probability that the gate passes a real [`POWER_EFFECT`] improvement, by case count.
@@ -400,13 +424,32 @@ impl PowerCurve {
     }
 }
 
-/// The power of the acceptance rule with `n` paired cases of [`REPLICATES`] replicates when G0 needs `min_cases`.
+/// The power of the acceptance rule with `n` paired cases of [`REPLICATES`] replicates, each case on its own card,
+/// when G0 needs `min_cases`.
 pub fn power_at(n: u64, min_cases: u64) -> f64 {
-    if n < min_cases.max(MIN_CLUSTERS as u64) {
+    power_on_cards(n, min_cases, 1.0)
+}
+
+/// The cards `n` cases at `cases_per_card` stand on.
+fn cards_of(n: u64, cases_per_card: f64) -> u64 {
+    let m = if cases_per_card.is_finite() {
+        cases_per_card.max(1.0)
+    } else {
+        1.0
+    };
+    (n as f64 / m).floor() as u64
+}
+
+/// The power with `n` paired cases spread `cases_per_card` to a card. Zero below the cases G0 needs or below
+/// [`MIN_CLUSTERS`] cards. The cases of one card are taken to move together (the gate resamples whole cards), so
+/// the power is that of as many independent cases as there are cards: never more than the gate can deliver.
+pub fn power_on_cards(n: u64, min_cases: u64, cases_per_card: f64) -> f64 {
+    let cards = cards_of(n, cases_per_card);
+    if n < min_cases.max(MIN_CLUSTERS as u64) || cards < MIN_CLUSTERS as u64 {
         return 0.0;
     }
     power(
-        n,
+        cards,
         paired_sd(POWER_BASE, POWER_EFFECT, REPLICATES),
         POWER_EFFECT,
         CONFIDENCE,
@@ -417,14 +460,24 @@ pub fn power_at(n: u64, min_cases: u64) -> f64 {
 /// The power test of a scope: its power curve from its case volume, by the normal approximation of the rule
 /// (`crate::stats::power`), which [`simulate`] checks against the rule itself on synthetic arms.
 pub fn power_test(volume: &ScopeVolume) -> PowerCurve {
+    let m = if volume.cases_per_card.is_finite() {
+        volume.cases_per_card.max(1.0)
+    } else {
+        1.0
+    };
     let min_cases = volume.min_cases.max(MIN_CLUSTERS as u64);
-    let formula = cases_needed(
+    let cards_formula = cases_needed(
         paired_sd(POWER_BASE, POWER_EFFECT, REPLICATES),
         POWER_EFFECT,
         CONFIDENCE,
         POWER_TARGET,
-    );
-    let cases_needed = formula.max(min_cases);
+    )
+    .max(MIN_CLUSTERS as u64);
+    // The fewest cases whose cards reach the formula's count.
+    let mut cases_needed = ((cards_formula as f64) * m).ceil().max(min_cases as f64) as u64;
+    while cards_of(cases_needed, m) < cards_formula {
+        cases_needed += 1;
+    }
     let at = volume.per_window.max(0.0).floor() as u64;
     let mut ns: BTreeSet<u64> = [min_cases, 2 * min_cases, cases_needed, 2 * cases_needed]
         .into_iter()
@@ -433,9 +486,9 @@ pub fn power_test(volume: &ScopeVolume) -> PowerCurve {
         ns.insert(at);
     }
     PowerCurve {
-        points: ns.into_iter().map(|n| (n, power_at(n, min_cases))).collect(),
+        points: ns.into_iter().map(|n| (n, power_on_cards(n, min_cases, m))).collect(),
         cases_needed,
-        at_volume: power_at(at, min_cases),
+        at_volume: power_on_cards(at, min_cases, m),
     }
 }
 
@@ -810,6 +863,7 @@ mod tests {
         let curve = power_test(&ScopeVolume {
             min_cases: 20,
             per_window: 24.0,
+            cases_per_card: 1.0,
         });
         let sd = paired_sd(POWER_BASE, POWER_EFFECT, REPLICATES);
         let z = crate::stats::normal_quantile(CONFIDENCE) + crate::stats::normal_quantile(POWER_TARGET);
@@ -832,13 +886,15 @@ mod tests {
         assert!(
             power_test(&ScopeVolume {
                 min_cases: 12,
-                per_window: 60.0
+                per_window: 60.0,
+                cases_per_card: 1.0,
             })
             .passes()
         );
         let quiet = power_test(&ScopeVolume {
             min_cases: 20,
             per_window: 0.0,
+            cases_per_card: 1.0,
         });
         assert_eq!(quiet.at_volume, 0.0);
         assert_eq!(quiet.points.first().map(|p| p.0), Some(20));
@@ -866,5 +922,74 @@ mod tests {
             (small - power_at(24, 20)).abs() <= tolerance(power_at(24, 20)) && small < planted,
             "fewer cases, less power: {small} vs {planted}"
         );
+    }
+    #[test]
+    fn voided_failing_replicates_do_not_fake_a_win() {
+        // Both arms pass the first replicate and fail the second of every case: 50% each. On eight cases (10% of
+        // its runs) the candidate's failing replicate ran out of time or budget and was voided as unscored.
+        let champ = arm(40, 2, |_, r| Some(r == 0));
+        let cand = arm(40, 2, |i, r| match r {
+            0 => Some(true),
+            _ if i % 5 == 0 => None,
+            _ => Some(false),
+        });
+        let p = pair(&champ, &cand);
+        assert_eq!(p.unscored, (0, 8), "at the 10% cap, not over it");
+        let mean_gain: f64 = p.scored().iter().map(|(_, d)| d).sum::<f64>() / 40.0;
+        assert!(
+            mean_gain >= SUCCESS_MARGIN,
+            "the scored replicates alone look like a win: {mean_gain}"
+        );
+        assert!(
+            p.worst().iter().all(|(_, d)| *d == 0.0),
+            "at its worst it is the champion"
+        );
+        let d = gate(&champ, &cand, &input("v1"));
+        assert!(!matches!(d, GateDecision::Pass { .. }), "{d:?}");
+        assert!(reasons(&d).contains("left unscored or did not run"), "{d:?}");
+        // An unscored champion replicate counts as a success at the candidate's worst.
+        let gap = arm(40, 2, |i, r| if i == 0 && r == 1 { None } else { Some(r == 0) });
+        let p = pair(&gap, &champ);
+        assert_eq!(p.cases[0].worst, Some(0.5 - 1.0));
+    }
+
+    #[test]
+    fn a_missing_replicate_counts_toward_the_unscored_cap() {
+        let champ = arm(40, 2, |i, _| Some(i % 2 == 0));
+        // The candidate passes everything but ran only the first replicate of nine cases.
+        let cand: Vec<RunRecord> = arm(40, 2, |_, _| Some(true))
+            .into_iter()
+            .filter(|r| !(r.replicate == 1 && r.case_id.trim_start_matches("case-").parse::<usize>().unwrap() < 9))
+            .collect();
+        let p = pair(&champ, &cand);
+        assert_eq!(p.unscored, (0, 9));
+        assert_eq!(p.runs, (80, 80), "a missing replicate is a run the candidate owes");
+        let d = gate(&champ, &cand, &input("m1"));
+        assert!(matches!(d, GateDecision::Inconclusive { .. }), "{d:?}");
+        assert!(reasons(&d).contains("9 of the candidate's 80 runs unscored"), "{d:?}");
+    }
+
+    #[test]
+    fn the_power_curve_counts_cards_not_cases() {
+        let one = power_test(&ScopeVolume {
+            min_cases: 20,
+            per_window: 60.0,
+            cases_per_card: 1.0,
+        });
+        assert!(one.passes());
+        // The same sixty cases from fifteen cards: the gate resamples fifteen cards, which cannot reach the target.
+        let four = power_test(&ScopeVolume {
+            min_cases: 20,
+            per_window: 60.0,
+            cases_per_card: 4.0,
+        });
+        assert!(!four.passes(), "{four:?}");
+        assert_eq!(four.at_volume, power_at(15, 12));
+        assert_eq!(four.cases_needed, 49 * 4);
+        assert!(four.points.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1));
+        // Many cases from fewer cards than G0 needs: no power at all.
+        assert_eq!(power_on_cards(40, 20, 8.0), 0.0, "five cards");
+        assert!(power_on_cards(48, 20, 8.0) > 0.0, "six cards");
+        assert_eq!(power_on_cards(49, 20, f64::NAN), power_at(49, 20));
     }
 }

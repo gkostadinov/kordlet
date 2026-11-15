@@ -317,6 +317,7 @@ fn the_loop_runs_on_the_seed_pack_with_fake_providers() {
     let curve = kordlet_eval::gate::power_test(&kordlet_eval::gate::ScopeVolume {
         min_cases: 20,
         per_window: 60.0,
+        cases_per_card: 1.0,
     });
     let power = kordlet_eval::modes::PowerEvidence {
         points: curve.points,

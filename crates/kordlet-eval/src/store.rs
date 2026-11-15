@@ -104,6 +104,10 @@ pub struct Observed {
     pub v1_builtin: u64,
     /// Replay candidates (admitted or awaiting the verifier lane) per 28-day gate window: the power test's volume.
     pub replay_per_window: f64,
+    /// Those replay candidates per distinct card (at least 1 once there are any): the gate resamples cards, so the
+    /// power test counts cards. A record from before this field reads 0, taken as 1.
+    #[serde(default)]
+    pub replay_cases_per_card: f64,
     /// Paired cases the gate needs in this scope (G0).
     pub min_cases: u64,
     /// Days until the gate window holds `min_cases` replay candidates at the observed rate; `None` when the window

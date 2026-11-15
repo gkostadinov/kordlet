@@ -823,11 +823,13 @@ impl Observer {
             .collect();
         let first = cases.iter().map(|c| c.closed_us).min().unwrap_or(now_us);
         let span_days = ((now_us - first) / DAY_US).clamp(GATE_DAYS, RATE_DAYS);
-        let recent = replay
+        let recent: Vec<&&CaseRow> = replay
             .iter()
             .filter(|c| c.closed_us >= now_us - span_days * DAY_US)
-            .count();
-        o.replay_per_window = recent as f64 * GATE_DAYS as f64 / span_days as f64;
+            .collect();
+        let recent_cards: BTreeSet<&str> = recent.iter().map(|c| c.card.as_str()).collect();
+        o.replay_per_window = recent.len() as f64 * GATE_DAYS as f64 / span_days as f64;
+        o.replay_cases_per_card = (recent.len() as f64 / recent_cards.len().max(1) as f64).max(1.0);
         let in_gate = replay.iter().filter(|c| c.split == "gate").count() as u64;
         o.est_days_to_decision = if in_gate >= o.min_cases {
             Some(0.0)
@@ -841,6 +843,7 @@ impl Observer {
         let curve = crate::gate::power_test(&crate::gate::ScopeVolume {
             min_cases: o.min_cases,
             per_window: o.replay_per_window,
+            cases_per_card: o.replay_cases_per_card,
         });
         self.store
             .record_power_curve(scope, &curve.points)
@@ -1230,7 +1233,9 @@ mod tests {
         let curve = crate::gate::power_test(&crate::gate::ScopeVolume {
             min_cases: observed.min_cases,
             per_window: observed.replay_per_window,
+            cases_per_card: observed.replay_cases_per_card,
         });
+        assert!(observed.replay_cases_per_card >= 1.0);
         assert!(!demo.power_curve.is_empty());
         assert_eq!(
             demo.power_curve, curve.points,
