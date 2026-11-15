@@ -3,8 +3,9 @@
 //! online, its total slots per class, the harnesses it runs and the permission mode each runs in, so a machine
 //! whose agents run without permission checks carries a visible badge. Owner only.
 //!
-//! Attested network routes are not recorded by the controller yet; the answer says so (`routes: null`) rather than
-//! show an empty list as if there were none.
+//! `routes` are the routes the node attested (P5-01, journaled with `QuotaDispatch`), keyed
+//! `account|provider|model|effort`, each with whether it is eligible and why not; `null` when it never attested any,
+//! rather than an empty list.
 
 use axum::Router;
 use axum::extract::{Path, State};
@@ -83,7 +84,14 @@ pub fn machine_json(
         "bypass": bypass,
         "slots": slot_map,
         "projects": doc.get("projects").cloned().unwrap_or_else(|| json!([])),
-        "routes": Value::Null,
+        // P5-01: the routes the node attested (`node.route_attested`, journaled with `QuotaDispatch`), by
+        // `account|provider|model|effort`; null when it never attested any.
+        "routes": node
+            .as_ref()
+            .and_then(|n| n.get("routes"))
+            .filter(|r| r.as_object().is_some_and(|m| !m.is_empty()))
+            .cloned()
+            .unwrap_or(Value::Null),
     })
 }
 
@@ -198,10 +206,14 @@ mod tests {
         assert_eq!(m["permission_modes"]["claude"], "bypass_permissions");
         assert_eq!(m["bypass"], true);
         assert!(m["slots"]["agent"].as_u64().is_some());
-        assert!(
-            m["routes"].is_null(),
-            "routes are not recorded yet, and the answer says so"
-        );
+        assert!(m["routes"].is_null(), "a node that never attested has null routes");
+        // P5-01: an attesting node shows its routes, with eligibility and why not.
+        let mut attested = MemView::default();
+        let routes = json!({"default|claude|default|default": {"eligible": false,
+            "reasons": ["the micro-request failed: env.tool_missing"]}});
+        attested.put(&kordlet_domain::entities::node::Node::from_v1(&json!({"id": "mac", "routes": routes})).unwrap());
+        let m = machine_json(&attested, &config, kordlet_types::TsUs(0), &doc);
+        assert_eq!(m["routes"], routes);
         let none = machine_json(
             &view,
             &config,

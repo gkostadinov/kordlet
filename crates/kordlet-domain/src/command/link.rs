@@ -17,10 +17,12 @@
 //! Offers and acceptance are the controller's link service (`kordlet_controller::link_svc`): an accepted offer is a
 //! v1 claim, decided by `command::worker`.
 
-use kordlet_types::{EntityKind, Flag, IdemReceipt, IndexSpec, TsUs};
+use kordlet_types::events::node::{NodeEvent, RouteAttested};
+use kordlet_types::{EntityKind, Flag, IdemReceipt, IndexSpec, NewEvent, TsUs};
 use serde_json::{Map, Value, json};
 
 use crate::engine::{Ctx, Decision, IdemRecord, LeaseOp, Rejection, VolatileOp};
+use crate::view::View;
 
 /// Where the last beat of a worker is kept (non-journaled).
 pub const LINK: EntityKind = EntityKind::new("link");
@@ -147,6 +149,120 @@ fn replay_attestation(telemetry: &Value, now: TsUs) -> Option<Value> {
     )
 }
 
+/// The most routes one beat may attest, and the most reasons kept per route.
+pub const MAX_ROUTES: usize = 16;
+/// See [`MAX_ROUTES`].
+pub const MAX_REASONS: usize = 8;
+/// How long a route's attestation holds before it is journaled again (`kordlet_exec::attest::IDLE_REATTEST_S`, the
+/// same six hours: the worker attests again then), in seconds.
+pub const ATTESTATION_FRESH_S: i64 = 6 * 3600;
+/// The sandbox layers a route can run under (`kordlet_exec::attest::SandboxLayer`).
+const LAYERS: [&str; 3] = ["provider_tool", "kordlet_os", "none"];
+
+fn bounded(v: Option<&Value>, max: usize) -> Option<String> {
+    v.and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= max && !s.contains('|') && !s.chars().any(char::is_control))
+        .map(str::to_string)
+}
+
+/// One attestation of a beat's `telemetry.routes` (`kordlet_exec::attest::RouteAttestation`), checked and bounded:
+/// its route names this worker's node, its strings are short and plain, and `at` is the controller's time of the
+/// beat. `None` when it is malformed.
+fn route_attestation(worker_id: &str, item: &Value, now: TsUs) -> Option<(String, bool, Value)> {
+    let route = item.get("route")?;
+    if route.get("node").and_then(Value::as_str) != Some(worker_id) {
+        return None;
+    }
+    let [account, provider, model, effort] =
+        ["account", "provider", "model", "effort"].map(|k| bounded(route.get(k), 120));
+    let (account, provider, model, effort) = (account?, provider?, model?, effort?);
+    let eligible = item.get("eligible")?.as_bool()?;
+    let reasons: Vec<String> = item
+        .get("reasons")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .take(MAX_REASONS)
+        .map(|r| r.chars().take(300).collect())
+        .collect();
+    let layer = item
+        .get("layer")
+        .and_then(Value::as_str)
+        .filter(|l| LAYERS.contains(l))?;
+    let tools: Map<String, Value> = item
+        .get("tools")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(k, v)| k.chars().count() <= 64 && v.is_boolean())
+        .take(32)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let key = format!("{account}|{provider}|{model}|{effort}");
+    let record = json!({
+        "route": {"node": worker_id, "account": account, "provider": provider, "model": model, "effort": effort},
+        "eligible": eligible && reasons.is_empty(),
+        "reasons": reasons,
+        "layer": layer,
+        "egress_enforced": item.get("egress_enforced").and_then(Value::as_bool).unwrap_or(false),
+        "tools": tools,
+        "cli_version": bounded(item.get("cli_version"), 64),
+        "at": now.0.div_euclid(TsUs::SECOND),
+    });
+    let eligible = record["eligible"].as_bool().unwrap_or(false);
+    Some((key, eligible, record))
+}
+
+/// The `node.route_attested` events of a beat (P5-01): one per attested route of this worker's enrolled node whose
+/// eligibility, reasons, sandbox layer or CLI version changed since its last record, or whose record is older than
+/// [`ATTESTATION_FRESH_S`]. A worker without an enrolled node, or a beat without `routes`, attests nothing.
+pub fn route_attestations(view: &dyn View, worker_id: &str, telemetry: &Value, now: TsUs) -> Vec<NewEvent> {
+    let Some(list) = telemetry.get("routes").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let Some(node) = view.node(worker_id).map(|n| crate::entities::run::V1Entity::to_v1(&n)) else {
+        return Vec::new();
+    };
+    let now_s = now.0.div_euclid(TsUs::SECOND);
+    let mut out = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for item in list.iter().take(MAX_ROUTES) {
+        let Some((key, eligible, record)) = route_attestation(worker_id, item, now) else {
+            continue;
+        };
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key.clone());
+        let prev = node.get("routes").and_then(|r| r.get(&key));
+        let same = prev.is_some_and(|p| {
+            ["eligible", "reasons", "layer", "cli_version", "egress_enforced"]
+                .iter()
+                .all(|k| p.get(*k) == record.get(*k))
+                && p.get("at")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|at| now_s - at < ATTESTATION_FRESH_S)
+        });
+        if same {
+            continue;
+        }
+        out.push(NewEvent {
+            stream: format!("{}:{worker_id}", crate::entities::node::KIND.as_str()),
+            event: kordlet_types::Event::Node(NodeEvent::RouteAttested(Box::new(RouteAttested {
+                node: worker_id.to_string(),
+                route_key: key,
+                eligible,
+                attestation: record,
+            }))),
+            actor: String::new(),
+            cause: None,
+            corr: None,
+        });
+    }
+    out
+}
+
 fn beat(
     ctx: &mut Ctx<'_>,
     worker_id: &str,
@@ -203,6 +319,12 @@ fn beat(
         key: REPLAY_ATTESTED.into(),
         value: replay_attestation(&telemetry, ctx.now),
     });
+    // P5-01, behind `QuotaDispatch` (route eligibility belongs with account-aware dispatch): the routes the worker
+    // attested, journaled as `node.route_attested` when one changed or its record is older than an attestation lasts.
+    if ctx.flags.on(Flag::QuotaDispatch) {
+        d.events
+            .extend(route_attestations(ctx.view, worker_id, &telemetry, ctx.now));
+    }
     let mut telemetry = telemetry.to_string();
     if telemetry.len() > MAX_TELEMETRY {
         telemetry = "null".into();
@@ -558,5 +680,92 @@ mod tests {
             Rejection::Conflict("Another frame was already applied under this sequence".into())
         );
         assert!(Frame::parse(&json!({"kind": "steer", "body": {}})).is_none());
+    }
+
+    fn attestation(node: &str, provider: &str, eligible: bool, reasons: &[&str]) -> Value {
+        json!({"route": {"node": node, "account": "default", "provider": provider, "model": "default",
+            "effort": "default"}, "eligible": eligible, "reasons": reasons, "layer": "kordlet_os",
+            "egress_enforced": false, "tools": {}, "cli_version": null, "at": 1})
+    }
+
+    // P5-01: with `QuotaDispatch` a beat's route attestations are journaled on the enrolled node when they change (or
+    // grow old), and dispatch refuses a harness whose route failed; with the flag off nothing is journaled.
+    #[test]
+    fn a_beats_route_attestations_are_journaled_when_they_change_and_dispatch_follows_them() {
+        let mut view = world();
+        view.put(&crate::entities::node::Node::from_v1(&json!({"id": "w1", "machine": "m1"})).unwrap());
+        let routes = |list: Vec<Value>| json!({"routes": list});
+        let beat_with = |view: &MemView, flags: &Flags, sequence: u64, telemetry: Value| {
+            let cmd = Cmd::Beat {
+                worker_id: "w1".into(),
+                boot: 1,
+                sequence,
+                telemetry,
+                held: Vec::new(),
+            };
+            decide(view, flags, cmd).expect("a beat").events
+        };
+        let on = Flags::from_iter([Flag::LinkV2, Flag::QuotaDispatch]);
+        let off = Flags::from_iter([Flag::LinkV2]);
+        let failing = routes(vec![
+            attestation("w1", "codex", false, &["the micro-request failed: env.tool_missing"]),
+            attestation("w2", "codex", true, &[]),
+            json!({"route": {"node": "w1"}, "eligible": true}),
+        ]);
+        assert!(
+            beat_with(&view, &off, 1, failing.clone()).is_empty(),
+            "flag off: v1's beat"
+        );
+        let events = beat_with(&view, &on, 1, failing.clone());
+        assert_eq!(events.len(), 1, "another node's and a malformed one are ignored");
+        assert_eq!(events[0].stream, "node:w1");
+        view.apply_events(&events);
+        assert!(
+            beat_with(&view, &on, 2, failing).is_empty(),
+            "unchanged, not journaled again"
+        );
+        let now = TsUs(NOW);
+        let why = crate::sched::quota::route_refusal(&view, "w1", "codex", now).expect("refused");
+        assert!(why.contains("env.tool_missing"), "{why}");
+        // The dispatch admission defers an agent step on that route, and a command stage needs no route.
+        let config = Config::default();
+        let worker = view.worker("w1").unwrap();
+        let step = |stage: &str| {
+            crate::entities::step::Step::from_v1(&json!({"id": "q1", "run_id": "run-1", "project": "demo",
+                "stage": stage, "status": "queued", "harness": "codex", "attempt": 0}))
+            .unwrap()
+        };
+        let admit = |flags: &Flags, stage: &str| {
+            crate::sched::quota::Ledger::new(&view, &config, flags).admit(&step(stage), &worker, now)
+        };
+        assert!(matches!(
+            admit(&on, "implement"),
+            crate::sched::quota::Admission::Defer { until: None, .. }
+        ));
+        assert_eq!(admit(&on, "test"), crate::sched::quota::Admission::Admit);
+        assert_eq!(
+            admit(&off, "implement"),
+            crate::sched::quota::Admission::Admit,
+            "flag off: v1's dispatch"
+        );
+        assert!(
+            crate::sched::quota::route_refusal(&view, "w1", "claude", now).is_some(),
+            "never attested"
+        );
+        assert_eq!(
+            crate::sched::quota::route_refusal(&view, "w9", "codex", now),
+            None,
+            "a node that never attests"
+        );
+        let passing = routes(vec![attestation("w1", "codex", true, &[])]);
+        let events = beat_with(&view, &on, 3, passing);
+        assert_eq!(events.len(), 1, "the eligibility changed");
+        view.apply_events(&events);
+        assert_eq!(crate::sched::quota::route_refusal(&view, "w1", "codex", now), None);
+        let later = TsUs(NOW + 2 * ATTESTATION_FRESH_S * TsUs::SECOND);
+        assert!(
+            crate::sched::quota::route_refusal(&view, "w1", "codex", later).is_some(),
+            "stale"
+        );
     }
 }

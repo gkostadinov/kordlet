@@ -4,3 +4,5 @@ package = "P5-01"
 [added]
 kordlet-exec = 5
 kordlet-types = 1
+kordlet-domain = 1
+kordlet-worker = 1

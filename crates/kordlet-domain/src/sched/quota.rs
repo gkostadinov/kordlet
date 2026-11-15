@@ -288,6 +288,55 @@ struct Held(Vec<Reserved>);
 
 /// The admission of one step on one worker: the account it would run on (`None` when no account covers it), or the
 /// earliest known reset and the reasons.
+/// Why a node may not run `harness` now by its route attestations (P5-01, `ARCHITECTURE.md` 5.3), or `None`. It is
+/// read here, in the `QuotaDispatch` admission, because a route is (node, account, provider, model, effort) and its
+/// eligibility belongs with account-aware dispatch: with the flag off nothing is read and dispatch is v1's.
+///
+/// A node that attests routes (its beats carry `routes`, journaled as `node.route_attested` on the node) may run a
+/// harness only through a route of that provider whose last attestation passed and is fresh (twice the six hours a
+/// worker attests again in, so one missed refresh is no outage). A node that never attested anything (a v1 worker, or
+/// a Rust worker without link v2) keeps v1's eligibility.
+pub fn route_refusal(view: &dyn View, worker_id: &str, harness: &str, now: TsUs) -> Option<String> {
+    if harness.is_empty() {
+        return None;
+    }
+    let node = view
+        .node(worker_id)
+        .map(|n| crate::entities::run::V1Entity::to_v1(&n))?;
+    let routes = node.get("routes")?.as_object().filter(|r| !r.is_empty())?;
+    let now_s = now.0.div_euclid(TsUs::SECOND);
+    let fresh = 2 * crate::command::link::ATTESTATION_FRESH_S;
+    let mine: Vec<&Value> = routes
+        .iter()
+        .filter(|(key, _)| key.split('|').nth(1) == Some(harness))
+        .map(|(_, v)| v)
+        .collect();
+    if mine.is_empty() {
+        return Some(format!("{harness} has no attested route on {worker_id}"));
+    }
+    let ok = mine.iter().any(|a| {
+        a.get("eligible") == Some(&Value::Bool(true))
+            && a.get("at").and_then(Value::as_i64).is_some_and(|at| now_s - at < fresh)
+    });
+    if ok {
+        return None;
+    }
+    let reasons: Vec<&str> = mine
+        .iter()
+        .flat_map(|a| a.get("reasons").and_then(Value::as_array).into_iter().flatten())
+        .filter_map(Value::as_str)
+        .take(3)
+        .collect();
+    Some(if reasons.is_empty() {
+        format!("{harness}'s route on {worker_id} has no fresh passing attestation")
+    } else {
+        format!(
+            "{harness}'s route on {worker_id} failed attestation: {}",
+            reasons.join("; ")
+        )
+    })
+}
+
 fn decide(
     view: &dyn View,
     config: &Config,
@@ -302,6 +351,10 @@ fn decide(
     }
     let harness = text(step, "harness");
     let worker_id = text(worker, "id");
+    // P5-01: a route is eligible only while its last attestation passed (`command::link::route_attestations`).
+    if let Some(why) = route_refusal(view, worker_id, harness, now) {
+        return Err((None, why));
+    }
     let all = accounts_of(view, harness);
     let accounts: Vec<&Value> = all.iter().filter(|a| bound_to(a, worker_id)).collect();
     if accounts.is_empty() {

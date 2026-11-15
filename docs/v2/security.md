@@ -162,6 +162,13 @@ on your own machines. Provider terms may forbid sharing or pooling subscriptions
 default (it is the `quota_dispatch` flag): each worker then uses the login its CLI already has. Kordlet never
 proxies a subscription credential.
 
+The same flag enforces route attestation, because a route is a node, an account, a provider, a model and an effort,
+and its eligibility belongs with account-aware dispatch. A worker on link v2 attests each route it can serve in its
+beats (its executable resolves, the sandbox canary passed, no key file readable by others); the controller records
+each change as `node.route_attested` and, with `quota_dispatch` on, gives a node that attests routes agent work
+only through a route whose last attestation passed within the last twelve hours. A node that never attests (a v1
+worker) keeps v1's dispatch. With the flag off nothing is recorded or enforced.
+
 ## Defaults
 
 A fresh install has the sandbox on and bypass off, the account pool off, the external route scorer off, learning in
