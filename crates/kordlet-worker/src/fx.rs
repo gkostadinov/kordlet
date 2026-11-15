@@ -11,6 +11,13 @@
 //! dedicated OS user on the controller's host, and the controller opens, relays and ends brokered sessions through
 //! the control service ([`FxControl`], served to the controller process itself only) with sealed `KeyLease` frames.
 //! A worker's session sends its turns up its worker channel; the key never leaves this host.
+//!
+//! With a `[custody]` table ([`FxCustody`]) the process serves that control service until its parent goes: the
+//! controller starts `kordlet fx` as its child and restarts it when it dies, and `fx` serves its parent process only
+//! (`kordlet_net::ipc::PeerRule::process_of`) and exits once that process has gone, so a restarted controller always
+//! finds the socket free. Its X25519 key (the one the controller seals leases to) is made once in its custody store
+//! and read afterwards; its public half is printed at start for the controller's `custody.fx_seal_key`. Live sessions
+//! end with the process; their frames stay spent ([`SpentFrames`]).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -25,6 +32,23 @@ pub struct FxConfig {
     /// The controller's permit public key, 64 hex characters.
     pub permit_key: String,
     pub epoch: u64,
+    /// The credential broker's settings; without them `fx` serves no broker.
+    pub custody: Option<FxCustody>,
+}
+
+/// `[custody]`: where `fx` serves the credential broker, and what it sends where.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FxCustody {
+    /// The control socket, in a private directory; the controller's `custody.fx_socket` names the same path.
+    pub socket: PathBuf,
+    /// The spent-lease store's directory ([`SpentFrames`]).
+    pub spent_dir: PathBuf,
+    /// The custody store (`kordlet_secrets::file::FileStore`) that holds `fx`'s X25519 key.
+    pub store_dir: PathBuf,
+    /// The slot of that key, made on the first start.
+    pub key_slot: String,
+    /// The providers `fx` sends to, by id: each one's model-provider settings and the slot its key comes from.
+    pub providers: serde_json::Value,
 }
 
 #[derive(serde::Deserialize)]
@@ -34,9 +58,22 @@ struct Raw {
     receipts_dir: PathBuf,
     permit_key: String,
     epoch: u64,
+    custody: Option<RawCustody>,
 }
 
-/// Parses the configuration: absolute directories and a well-formed key.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCustody {
+    socket: PathBuf,
+    spent_dir: PathBuf,
+    store_dir: PathBuf,
+    key_slot: String,
+    #[serde(default)]
+    providers: toml::Table,
+}
+
+/// Parses the configuration: absolute directories and a well-formed key, and with `[custody]` absolute paths, a slot
+/// name, and each provider with a `slot` and settings `kordlet_exec::apiloop::transport::ApiProviders` accepts.
 pub fn parse_config(text: &str) -> Result<FxConfig, String> {
     let raw: Raw = toml::from_str(text).map_err(|e| e.message().to_string())?;
     if !raw.intent_dir.is_absolute() || !raw.receipts_dir.is_absolute() {
@@ -45,17 +82,65 @@ pub fn parse_config(text: &str) -> Result<FxConfig, String> {
     if kordlet_secrets::sign::PublicKey::from_hex(&raw.permit_key).is_none() {
         return Err("permit_key is not a public key".into());
     }
+    let custody = match raw.custody {
+        None => None,
+        Some(c) => {
+            if ![&c.socket, &c.spent_dir, &c.store_dir].iter().all(|p| p.is_absolute()) {
+                return Err("custody.socket, spent_dir and store_dir are absolute paths".into());
+            }
+            c.key_slot
+                .parse::<kordlet_secrets::Slot>()
+                .map_err(|_| "custody.key_slot is not a slot name".to_string())?;
+            let providers = serde_json::to_value(&c.providers).map_err(|e| e.to_string())?;
+            provider_routes(&providers)?;
+            Some(FxCustody {
+                socket: c.socket,
+                spent_dir: c.spent_dir,
+                store_dir: c.store_dir,
+                key_slot: c.key_slot,
+                providers,
+            })
+        }
+    };
     Ok(FxConfig {
         intent_dir: raw.intent_dir,
         receipts_dir: raw.receipts_dir,
         permit_key: raw.permit_key,
         epoch: raw.epoch,
+        custody,
     })
+}
+
+/// Each configured provider's settings and the slot its key comes from: `{"<id>": {"slot", ...settings}}`.
+fn provider_routes(
+    providers: &serde_json::Value,
+) -> Result<std::collections::BTreeMap<String, (kordlet_exec::apiloop::transport::ApiProvider, String)>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(table) = providers.as_object() else {
+        return Ok(out);
+    };
+    for (id, entry) in table {
+        let mut entry = entry.clone();
+        let slot = entry
+            .as_object_mut()
+            .and_then(|e| e.remove("slot"))
+            .and_then(|s| s.as_str().map(str::to_string))
+            .ok_or_else(|| format!("custody.providers.{id}.slot names the slot of its key"))?;
+        slot.parse::<kordlet_secrets::Slot>()
+            .map_err(|_| format!("custody.providers.{id}.slot is not a slot name"))?;
+        let section = serde_json::json!({ id: entry });
+        let parsed = kordlet_exec::apiloop::transport::ApiProviders::from_section(Some(&section))?;
+        let provider = parsed
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("custody.providers.{id} is not a provider"))?;
+        out.insert(id.clone(), (provider, slot));
+    }
+    Ok(out)
 }
 
 /// Runs the `fx` process with a grant issued by the binary.
 pub fn run(grant: LiveGrant, config: &Path) -> ExitCode {
-    let _ = grant.reason();
     let parsed = match std::fs::read_to_string(config)
         .map_err(|e| format!("{:?}", e.kind()))
         .and_then(|t| parse_config(&t))
@@ -66,16 +151,97 @@ pub fn run(grant: LiveGrant, config: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match kordlet_targets::effects::intent::IntentStore::open(&parsed.intent_dir) {
-        Ok(_) => {
-            println!("{}", serde_json::json!({"custody": "ready", "epoch": parsed.epoch}));
-            ExitCode::SUCCESS
-        }
+    if let Err(e) = kordlet_targets::effects::intent::IntentStore::open(&parsed.intent_dir) {
+        eprintln!("kordlet fx: {e}");
+        return ExitCode::FAILURE;
+    }
+    let Some(custody) = parsed.custody else {
+        println!("{}", serde_json::json!({"custody": "ready", "epoch": parsed.epoch}));
+        return ExitCode::SUCCESS;
+    };
+    match serve_custody(grant, &custody, parsed.epoch) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("kordlet fx: {e}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// `fx`'s X25519 key in the custody store's `slot`: read, or made on the first start.
+pub fn open_key(
+    store: &dyn kordlet_secrets::SecretStore,
+    grant: &LiveGrant,
+    slot: &kordlet_secrets::Slot,
+) -> Result<kordlet_secrets::seal::OpenKey, String> {
+    match kordlet_secrets::seal::OpenKey::from_store(store, grant, slot) {
+        Ok(key) => Ok(key),
+        Err(kordlet_secrets::SecretError::NotFound) => {
+            kordlet_secrets::seal::OpenKey::create_in(store, grant, slot, &mut kordlet_secrets::sign::OsEntropy)
+                .map_err(|e| format!("fx's key cannot be made: {e}"))
+        }
+        Err(e) => Err(format!("fx's key cannot be read: {e}")),
+    }
+}
+
+/// The control service of `custody`, for `parent`.
+pub fn custody_control(
+    grant: &LiveGrant,
+    custody: &FxCustody,
+    parent: kordlet_proc::tree::ProcIdentity,
+) -> Result<(FxControl, kordlet_secrets::seal::SealKey), String> {
+    let store = kordlet_secrets::file::FileStore::new(&custody.store_dir);
+    let slot: kordlet_secrets::Slot = custody
+        .key_slot
+        .parse()
+        .map_err(|_| "custody.key_slot is not a slot name")?;
+    let key = open_key(&store, grant, &slot)?;
+    let seal_key = key.seal_key();
+    let spent = SpentFrames::open(&custody.spent_dir).map_err(|e| format!("the spent-lease store: {e}"))?;
+    let routes = provider_routes(&custody.providers)?;
+    let grant = grant.clone();
+    let models: ProviderModels = Box::new(move |id: &str| {
+        let (provider, slot) = routes.get(id)?;
+        let model = kordlet_exec::apiloop::transport::HttpModel::new(provider.clone(), grant.clone(), None).ok()?;
+        Some(ProviderRoute {
+            model,
+            slot: slot.clone(),
+        })
+    });
+    let control = FxControl::new(
+        BrokerHost::new(),
+        Box::new(SealedLeases::new(key)),
+        models,
+        parent,
+        spent,
+    );
+    Ok((control, seal_key))
+}
+
+/// Serves the credential broker for the parent process (the controller that started `fx`) until it has gone.
+fn serve_custody(grant: LiveGrant, custody: &FxCustody, epoch: u64) -> Result<(), String> {
+    let me = kordlet_proc::tree::process(std::process::id()).ok_or("fx cannot read its own process")?;
+    let parent = kordlet_proc::tree::identity(me.ppid).ok_or("fx's parent process has gone")?;
+    let (control, seal_key) = custody_control(&grant, custody, parent)?;
+    let endpoint = kordlet_net::ipc::Endpoint::Unix(custody.socket.clone());
+    let listener = kordlet_net::ipc::bind(&endpoint).map_err(|e| format!("the control socket: {e}"))?;
+    let stopper = listener.stopper();
+    // Once the parent has gone fx exits, so the controller that starts the next one finds the socket free.
+    std::thread::Builder::new()
+        .name("kordlet-fx-parent".into())
+        .spawn(move || {
+            while kordlet_proc::tree::alive(&parent) {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            stopper.stop();
+        })
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::json!({"custody": "serving", "epoch": epoch, "seal_key": seal_key.to_hex(),
+            "parent": parent.pid})
+    );
+    serve_control(listener, std::sync::Arc::new(control)).map_err(|e| e.to_string())
 }
 
 /// The broker's sessions in the `fx` process (P5-04). `fx`, the controller and the eval role run as one dedicated OS
@@ -583,6 +749,66 @@ mod tests {
         assert!(parse_config(&ok.replace("/var/kordlet/fx/intents", "intents")).is_err());
         assert!(parse_config(&ok.replace(&key, "nothex")).is_err());
         assert!(parse_config(&format!("{ok}extra = 1\n")).is_err());
+        assert_eq!(parse_config(&ok).unwrap().custody, None);
+        let custody = custody_table("/var/kordlet/fx", "http://127.0.0.1:9");
+        let c = parse_config(&format!("{ok}{custody}")).unwrap().custody.unwrap();
+        assert_eq!(c.socket, PathBuf::from("/var/kordlet/fx/run/fx.sock"));
+        assert_eq!(c.key_slot, "fx/lease-seal");
+        for bad in [
+            custody.replace("/var/kordlet/fx/run/fx.sock", "fx.sock"),
+            custody.replace("slot = \"metered/p\"\n", ""),
+            custody.replace("key_slot = \"fx/lease-seal\"", "key_slot = \"../x\""),
+            custody.replace("preset = \"openai-compatible\"", "preset = \"unknown\""),
+            format!("{custody}extra = 1\n"),
+        ] {
+            assert!(parse_config(&format!("{ok}{bad}")).is_err(), "{bad}");
+        }
+    }
+
+    /// A `[custody]` table under `root`, sending provider `p` (slot `metered/p`) to `url`.
+    fn custody_table(root: &str, url: &str) -> String {
+        format!(
+            "[custody]\nsocket = \"{root}/run/fx.sock\"\nspent_dir = \"{root}/spent\"\nstore_dir = \"{root}/store\"\n\
+             key_slot = \"fx/lease-seal\"\n[custody.providers.p]\nslot = \"metered/p\"\npreset = \"openai-compatible\"\n\
+             endpoint = \"{url}\"\nmodel = \"small\"\ncost_basis = \"metered\"\nroles_allowed = [\"implementer\"]\n\
+             timeout_s = 20\nloopback_unauthenticated = true\n"
+        )
+    }
+
+    // fx's key is made in its custody store on the first start and read afterwards, the same key; and the service
+    // built from a `[custody]` table opens a lease the controller sealed to that key's public half, relays its turns to
+    // the configured provider and ends it.
+    #[test]
+    fn the_custody_service_serves_leases_sealed_to_its_stored_key() {
+        let dir = short_dir();
+        let (server, _) = provider(dir.path());
+        let root = dir.path().display().to_string();
+        let key = kordlet_secrets::sign::Signer::from_seed(&[3; 32]).public_key().to_hex();
+        let text = format!(
+            "intent_dir = \"{root}/intents\"\nreceipts_dir = \"{root}/receipts\"\npermit_key = \"{key}\"\nepoch = 1\n{}",
+            custody_table(&root, &server.url())
+        );
+        let custody = parse_config(&text).unwrap().custody.unwrap();
+        let grant = kordlet_testkit::sut::test_grant();
+        let (control, seal_key) = custody_control(&grant, &custody, me()).unwrap();
+        let (_, again) = custody_control(&grant, &custody, me()).unwrap();
+        assert_eq!(again, seal_key, "the key is made once and read afterwards");
+        let control = std::sync::Arc::new(control);
+        let endpoint = kordlet_net::ipc::Endpoint::Unix(custody.socket.clone());
+        let listener = kordlet_net::ipc::bind(&endpoint).unwrap();
+        let stopper = listener.stopper();
+        let served = control.clone();
+        std::thread::spawn(move || serve_control(listener, served));
+        let frame = sealed(&lease("sess-a"), &seal_key, 1);
+        let opened = kordlet_net::ipc::call(&endpoint, &serde_json::json!({"op": "open", "lease": frame})).unwrap();
+        assert_eq!(opened["ok"], true, "{opened}");
+        let turn = serde_json::json!({"op": "turn", "session": "sess-a", "attempt": attempt(1), "body": body()});
+        let answered = kordlet_net::ipc::call_within(&endpoint, &turn, std::time::Duration::from_secs(30)).unwrap();
+        assert_eq!(answered["ok"], true, "{answered}");
+        let ended = kordlet_net::ipc::call(&endpoint, &serde_json::json!({"op": "end", "session": "sess-a"})).unwrap();
+        assert_eq!(ended["usage"]["requests"], 1);
+        assert_eq!(server.requests().len(), 1);
+        stopper.stop();
     }
 
     const CANARY: &str = "sk-fx-canary-0123456789";
