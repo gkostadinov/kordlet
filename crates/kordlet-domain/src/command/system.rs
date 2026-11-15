@@ -130,12 +130,20 @@ fn bad(text: &str) -> Rejection {
     Rejection::BadRequest(text.to_string())
 }
 
-/// The providers that may summarise a project's archived sessions: the project's `archive_privacy` list when it names
-/// one, otherwise the providers that ran its work (the harnesses of its open runs' steps and its configured harness),
-/// never more than the harnesses it allows.
-pub fn archive_privacy(view: &dyn View, project_id: &str, policy: &Value) -> Vec<String> {
-    if let Some(list) = policy.get("archive_privacy").and_then(Value::as_array) {
-        return list.iter().filter_map(Value::as_str).map(str::to_string).collect();
+/// The providers that may summarise a project's archived sessions, and whether the owner set them: the project's
+/// `archive_privacy` list when it names one (exactly that list: an empty one allows no provider, and an entry that
+/// is not a provider name refuses the import rather than being skipped), otherwise the providers that ran its work
+/// (the harnesses of its open runs' steps and its configured harness), never more than the harnesses it allows.
+pub fn archive_privacy(view: &dyn View, project_id: &str, policy: &Value) -> Result<(Vec<String>, bool), Rejection> {
+    if let Some(list) = policy.get("archive_privacy") {
+        let names: Option<Vec<String>> = list.as_array().and_then(|l| {
+            l.iter()
+                .map(|v| v.as_str().filter(|s| !s.trim().is_empty()).map(str::to_string))
+                .collect()
+        });
+        return names
+            .map(|n| (n, true))
+            .ok_or_else(|| bad("The project's archive_privacy must be a list of provider names"));
     }
     let allowed = crate::plan::allowed_harnesses(policy);
     let mut ran: Vec<String> = Vec::new();
@@ -157,7 +165,7 @@ pub fn archive_privacy(view: &dyn View, project_id: &str, policy: &Value) -> Vec
             add(s.get("harness").and_then(Value::as_str).unwrap_or_default());
         }
     }
-    ran
+    Ok((ran, false))
 }
 
 /// [`Cmd::QueueArchive`]: one run of kind [`ARCHIVE_RUN_KIND`] with one queued `archive` step per project, pinned to
@@ -169,7 +177,8 @@ pub fn queue_archive(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Dec
     use crate::entities::run::V1Entity;
     if body
         .keys()
-        .any(|k| !matches!(k.as_str(), "machine" | "project" | "since" | "budget"))
+        // `known` is set by the API route from memory (the sessions already imported), never by the caller.
+        .any(|k| !matches!(k.as_str(), "machine" | "project" | "since" | "budget" | "known"))
     {
         return Err(bad("An archive import takes machine, project, since and budget only"));
     }
@@ -277,7 +286,7 @@ pub fn queue_archive(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Dec
             return Err(bad("No worker on that machine is enrolled for that project"));
         }
         let policy = crate::pipeline::project_policy(ctx.view, ctx.config, &project)?;
-        let privacy = archive_privacy(ctx.view, &project, &policy);
+        let (privacy, privacy_explicit) = archive_privacy(ctx.view, &project, &policy)?;
         let run_id = crate::pipeline::uid(ctx, "run");
         let job_id = crate::pipeline::uid(ctx, "job");
         let summary = format!("Archive import queued on {machine}");
@@ -291,7 +300,8 @@ pub fn queue_archive(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Dec
             "attempt": 0, "max_attempts": 1, "worker_id": null, "lease_token": null, "lease_until": null,
             "created_at": now, "cycle": 0, "limits": {"timeout_s": 3600},
             "requirements": {"machines": [machine], "lane": "background"},
-            "archive": {"machine": machine, "since": since, "budget": budget, "privacy": privacy}});
+            "archive": {"machine": machine, "since": since, "budget": budget, "privacy": privacy,
+                "privacy_explicit": privacy_explicit, "known": known_sessions(body, &project)}});
         events.push(crate::view::fields_set(
             crate::entities::run::KIND,
             &run_id,
@@ -315,6 +325,27 @@ pub fn queue_archive(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Dec
     decision.reply = AnyReply::V1(serde_json::json!({"ok": true, "machine": machine, "queued": queued,
         "already_queued": skipped}));
     Ok(decision)
+}
+
+/// The most imported session keys one archive step carries.
+pub const ARCHIVE_MAX_KNOWN: usize = 5_000;
+
+/// The session keys of `project` the controller already holds an episode of, as the API route looked them up
+/// (`known: {project: [keys]}`), at most [`ARCHIVE_MAX_KNOWN`].
+fn known_sessions(body: &Map<String, Value>, project: &str) -> Value {
+    let keys: Vec<Value> = body
+        .get("known")
+        .and_then(|k| k.get(project))
+        .and_then(Value::as_array)
+        .map(|k| {
+            k.iter()
+                .filter(|v| v.is_string())
+                .take(ARCHIVE_MAX_KNOWN)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    Value::Array(keys)
 }
 
 fn json_str(t: &str) -> Value {
@@ -366,6 +397,29 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn an_owner_set_archive_privacy_list_is_kept_exactly_and_a_malformed_one_is_refused() {
+        let view = crate::view::MemView::new();
+        let explicit =
+            |list: serde_json::Value| archive_privacy(&view, "demo", &serde_json::json!({"archive_privacy": list}));
+        assert_eq!(
+            explicit(serde_json::json!([])),
+            Ok((Vec::new(), true)),
+            "an empty list allows nothing"
+        );
+        assert_eq!(
+            explicit(serde_json::json!(["claude"])),
+            Ok((vec!["claude".to_string()], true))
+        );
+        assert!(explicit(serde_json::json!(["claude", 3])).is_err());
+        assert!(explicit(serde_json::json!("claude")).is_err());
+        let (derived, set) = archive_privacy(&view, "demo", &serde_json::json!({})).unwrap();
+        assert!(
+            !set && derived.is_empty(),
+            "without a list it is derived from who ran the work"
+        );
+    }
     use crate::entities::settings;
     use crate::prompts::{PromptKey, PromptVars, Prompts, Rendered};
     use crate::view::MemView;
@@ -476,7 +530,8 @@ mod tests {
         );
         assert_eq!(
             step["archive"],
-            json!({"machine": "host-a", "since": "2026-11-01", "budget": 5, "privacy": ["codex"]})
+            json!({"machine": "host-a", "since": "2026-11-01", "budget": 5, "privacy": ["codex"],
+                "privacy_explicit": false, "known": []})
         );
         // Once queued, the same import again queues nothing.
         let again = queue_archive(&mut w.ctx(), &body(json!({}))).unwrap();

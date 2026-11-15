@@ -29,10 +29,17 @@ async fn post_import(
 ) -> Result<Response, V2Error> {
     require_owner(&caller)?;
     super::approvals::require_mutation_headers(&state, &headers)?;
-    let body = body
+    let mut body = body
         .as_object()
         .cloned()
         .ok_or_else(|| ApiError::BadRequest("An archive import is a JSON object".into()))?;
+    // The sessions already imported, per project, so the worker spends its budget on new ones. Looked up here and
+    // never taken from the caller.
+    let known = match state.services.memory.clone() {
+        Some(store) => store.with(imported_sessions).await?,
+        None => serde_json::Map::new(),
+    };
+    body.insert("known".into(), Value::Object(known));
     let reply = state
         .controller
         .submit(Submission::new(
@@ -45,6 +52,31 @@ async fn post_import(
         Reply::V1(answer) => Ok(json_reply(StatusCode::OK, &answer)),
         _ => Err(ApiError::Internal.into()),
     }
+}
+
+/// The session keys each project already holds an archive episode of (from the episodes' `archive_session:` refs),
+/// the newest first, at most `ARCHIVE_MAX_KNOWN` per project.
+pub fn imported_sessions(m: &kordlet_memory::facts::Memory) -> serde_json::Map<String, Value> {
+    let mut out: serde_json::Map<String, Value> = serde_json::Map::new();
+    let Ok(mut stmt) = m
+        .conn()
+        .prepare("SELECT project, refs FROM episodes WHERE stage = 'archive' ORDER BY at_us DESC")
+    else {
+        return out;
+    };
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
+    for (project, refs) in rows.into_iter().flatten().flatten() {
+        let list = out.entry(project).or_insert_with(|| Value::Array(Vec::new()));
+        let Some(list) = list.as_array_mut() else { continue };
+        if list.len() >= kordlet_domain::command::system::ARCHIVE_MAX_KNOWN {
+            continue;
+        }
+        let refs: Vec<String> = serde_json::from_str(&refs).unwrap_or_default();
+        if let Some(key) = refs.iter().find_map(|r| r.strip_prefix("archive_session:")) {
+            list.push(Value::String(key.to_string()));
+        }
+    }
+    out
 }
 
 /// `POST /api/v1/workers/<id>/archive`: stores the frames of the archive step `worker` holds. The lease is checked

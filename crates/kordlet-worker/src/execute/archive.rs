@@ -64,6 +64,8 @@ pub const MAX_CONTEXT: usize = 24_000;
 pub const DEFAULT_BUDGET: usize = 25;
 /// The most sessions one job summarises.
 pub const MAX_BUDGET: usize = 500;
+/// The most sessions one archive step lists from the reader, already-imported ones included.
+pub const MAX_LISTED: usize = 5_500;
 /// Frames per request to the controller.
 pub const FRAMES_PER_POST: usize = 10;
 /// The longest summary sent.
@@ -782,6 +784,8 @@ pub struct Counts {
     pub summarised: usize,
     pub stored: usize,
     pub skipped_privacy: usize,
+    /// Sessions the controller already holds an episode of: skipped without spending the budget.
+    pub already_imported: usize,
     pub withheld_echo: usize,
     pub unreadable: usize,
     pub failed_summary: usize,
@@ -802,6 +806,10 @@ pub struct Params {
     pub budget: usize,
     /// The project's privacy list: the providers that may summarise its sessions.
     pub privacy: Vec<String>,
+    /// Whether the owner set the list (then it is exactly that list) or it was derived from who ran the work.
+    pub privacy_explicit: bool,
+    /// The session keys the controller already holds an episode of, for this project.
+    pub known: std::collections::HashSet<String>,
 }
 
 /// Validates the lease and reads the parameters. The job must be an `archive` step for this worker, with an
@@ -842,16 +850,26 @@ pub fn params(host: &ArchiveHost, job: &Job) -> Result<Params, String> {
             .filter(|b| (1..=MAX_BUDGET as u64).contains(b))
             .ok_or("Invalid budget")? as usize,
     };
-    let privacy = a
-        .get("privacy")
-        .and_then(Value::as_array)
-        .map(|p| p.iter().filter_map(Value::as_str).map(str::to_string).collect())
-        .unwrap_or_default();
+    let privacy_explicit = a.get("privacy_explicit").and_then(Value::as_bool).unwrap_or(false);
+    // A list that is not a list of names is refused, never read as "no list".
+    let privacy: Vec<String> = match a.get("privacy") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => v
+            .as_array()
+            .and_then(|l| l.iter().map(|x| x.as_str().map(str::to_string)).collect())
+            .ok_or("Invalid privacy list")?,
+    };
     Ok(Params {
         project: spec["project"].as_str().unwrap_or_default().to_string(),
         since,
         budget,
         privacy,
+        privacy_explicit,
+        known: a
+            .get("known")
+            .and_then(Value::as_array)
+            .map(|k| k.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default(),
     })
 }
 
@@ -895,7 +913,12 @@ pub fn frame(project: &str, meta: &SessionMeta, summariser: &str, summary: &Summ
 /// The privacy rule (`kordlet_memory::import::archive::may_summarise`): a session whose origin provider is not on
 /// the project's list is skipped; otherwise a local model may summarise it, and a provider only when it is on the list
 /// (with no list, only the origin provider itself).
-pub fn may_summarise(origin: &str, summariser: &str, allowed: &[String], local: bool) -> bool {
+pub fn may_summarise(origin: &str, summariser: &str, allowed: &[String], local: bool, explicit: bool) -> bool {
+    // A list the owner set is exactly that list: an empty one allows nothing, and a local model summarises only
+    // when the list names it.
+    if explicit {
+        return allowed.iter().any(|a| a == origin) && allowed.iter().any(|a| a == summariser);
+    }
     if !allowed.is_empty() && !allowed.iter().any(|a| a == origin) {
         return false;
     }
@@ -945,7 +968,9 @@ pub fn execute(host: &ArchiveHost, job: &Job, ctx: &JobCtx) -> JobResult {
         );
     };
     let mut counts = Counts::default();
-    let (chosen, listed) = match candidates(reader.as_ref(), &host.machine, &[root], p.since.as_deref(), MAX_BUDGET) {
+    // Enough sessions are listed to reach past those already imported, so older ones are not starved.
+    let limit = (MAX_BUDGET + p.known.len()).min(MAX_LISTED);
+    let (chosen, listed) = match candidates(reader.as_ref(), &host.machine, &[root], p.since.as_deref(), limit) {
         Ok(found) => found,
         Err(e) => {
             return result(
@@ -975,7 +1000,17 @@ pub fn execute(host: &ArchiveHost, job: &Job, ctx: &JobCtx) -> JobResult {
         if counts.summarised >= p.budget {
             break;
         }
-        if !may_summarise(&meta.provider, summariser.name(), &p.privacy, summariser.local()) {
+        if p.known.contains(&meta.session_key) {
+            counts.already_imported += 1;
+            continue;
+        }
+        if !may_summarise(
+            &meta.provider,
+            summariser.name(),
+            &p.privacy,
+            summariser.local(),
+            p.privacy_explicit,
+        ) {
             counts.skipped_privacy += 1;
             continue;
         }
@@ -1037,7 +1072,8 @@ pub fn execute(host: &ArchiveHost, job: &Job, ctx: &JobCtx) -> JobResult {
     }
     let summary = format!(
         "Archive import on {}: {} sessions listed, {} chosen, {} summarised by {} ({} stored), {} skipped by the \
-         project's privacy list, {} withheld as a quote of the archive, {} unreadable, {} not summarised. The quota \
+         project's privacy list, {} already imported, {} withheld as a quote of the archive, {} unreadable, {} not \
+         summarised. The quota \
          ledger was not consulted (the step names no provider); it ran while this worker was idle.",
         host.machine,
         counts.listed,
@@ -1046,6 +1082,7 @@ pub fn execute(host: &ArchiveHost, job: &Job, ctx: &JobCtx) -> JobResult {
         summariser.name(),
         counts.stored,
         counts.skipped_privacy,
+        counts.already_imported,
         counts.withheld_echo,
         counts.unreadable,
         counts.failed_summary
@@ -1390,6 +1427,42 @@ mod tests {
 
     // tests/test_worker_private_history.py: newest first within the budget; the privacy list skips and counts; the
     // quote-echo guard withholds; no frame, event or result the worker sends carries body text.
+    #[test]
+    fn an_already_imported_session_costs_no_budget_and_an_explicit_empty_list_allows_nothing() {
+        let fake = Arc::new(Fake {
+            name: "claude",
+            local: false,
+            echo_of: None,
+            seen: Mutex::default(),
+        });
+        let job = spec(json!({"since": "2026-10-15", "budget": 1, "privacy": ["claude"], "known": [key(4)]}));
+        let (result, controller) = run_job(archive(), Ok(fake.clone() as Arc<dyn Summariser>), job);
+        assert_eq!(result["ok"], true, "{result}");
+        let summary = result["summary"].as_str().unwrap();
+        assert!(summary.contains("1 already imported"), "{summary}");
+        let frames: Vec<Value> = controller
+            .bodies("/archive")
+            .iter()
+            .flat_map(|b| b["frames"].as_array().cloned().unwrap_or_default())
+            .collect();
+        assert_eq!(frames.len(), 1, "the budget went to a session not yet imported");
+        assert_ne!(frames[0]["session_key"], json!(key(4)));
+        // The owner's explicit empty list allows no provider, a local model included.
+        let local = Arc::new(Fake {
+            name: "local",
+            local: true,
+            echo_of: None,
+            seen: Mutex::default(),
+        });
+        let job = spec(json!({"since": "2026-10-15", "budget": 5, "privacy": [], "privacy_explicit": true}));
+        let (result, _) = run_job(archive(), Ok(local.clone() as Arc<dyn Summariser>), job);
+        assert!(local.seen.lock().unwrap().is_empty(), "nothing is summarised: {result}");
+        // A malformed list is refused, never read as no list.
+        let job = spec(json!({"since": "2026-10-15", "budget": 5, "privacy": [1, 2]}));
+        let (result, _) = run_job(archive(), Ok(local.clone() as Arc<dyn Summariser>), job);
+        assert_eq!(result["ok"], false, "{result}");
+    }
+
     #[test]
     fn an_import_summarises_newest_first_skips_by_privacy_withholds_echoes_and_sends_no_body_text() {
         let archive = archive();

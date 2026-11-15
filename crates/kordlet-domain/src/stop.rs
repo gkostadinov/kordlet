@@ -12,8 +12,30 @@ use kordlet_types::events::wait::{Stop, StopAction};
 /// The longest headline: one short sentence the owner reads first.
 pub const MAX_HEADLINE_CHARS: usize = 120;
 
-/// Action ids that would throw the kept work away, which no stop offers as its primary action.
-pub const START_OVER: [&str; 4] = ["start_over", "restart", "new_run", "reset"];
+/// Words of an action id that would throw the kept work away, which no stop offers as its primary action. An id is
+/// matched by its words (split on `_`, `-` and `.`, any case), so `Start_Over` and `restart_run` are caught too.
+pub const START_OVER: [&str; 5] = ["restart", "reset", "startover", "start over", "new run"];
+
+/// Whether action id `id` starts over.
+pub fn starts_over(id: &str) -> bool {
+    let words: Vec<String> = id
+        .split(['_', '-', '.', ' '])
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let joined = words.join(" ");
+    words.iter().any(|w| START_OVER.contains(&w.as_str()))
+        || START_OVER.iter().any(|p| p.contains(' ') && joined.contains(p))
+}
+
+/// Whether `headline` holds more than one sentence: a `.`, `!` or `?` followed by a space and a capital letter
+/// (so "Retry v1.5" is one sentence and "It stopped. Then it failed" two).
+fn several_sentences(headline: &str) -> bool {
+    let chars: Vec<char> = headline.chars().collect();
+    chars
+        .windows(3)
+        .any(|w| matches!(w[0], '.' | '!' | '?') && w[1] == ' ' && w[2].is_uppercase())
+}
 
 /// Why a stop breaks the rules.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -39,11 +61,7 @@ fn action_ok(a: &StopAction) -> bool {
 /// Checks `stop` against the rules of this module.
 pub fn check(stop: &Stop) -> Result<(), StopRule> {
     let headline = stop.headline.trim();
-    let sentences = headline
-        .trim_end_matches(['.', '!', '?'])
-        .matches(['.', '!', '?'])
-        .count();
-    if headline.is_empty() || headline.chars().count() > MAX_HEADLINE_CHARS || sentences > 0 {
+    if headline.is_empty() || headline.chars().count() > MAX_HEADLINE_CHARS || several_sentences(headline) {
         return Err(StopRule::Headline);
     }
     if stop.because.trim().is_empty() {
@@ -55,7 +73,7 @@ pub fn check(stop: &Stop) -> Result<(), StopRule> {
     if !action_ok(&stop.primary) {
         return Err(StopRule::PrimaryEmpty);
     }
-    if START_OVER.contains(&stop.primary.id.as_str()) {
+    if starts_over(&stop.primary.id) {
         return Err(StopRule::StartsOver(stop.primary.id.clone()));
     }
     let mut seen = vec![stop.primary.id.as_str()];
@@ -137,6 +155,12 @@ mod tests {
         let mut repeated = stop("cancel");
         repeated.primary.label = "Cancel".into();
         assert_eq!(check(&repeated), Err(StopRule::Repeated("cancel".into())));
+        for id in ["Start_Over", "restart_run", "reset-workspace", "new-run"] {
+            assert!(matches!(check(&stop(id)), Err(StopRule::StartsOver(_))), "{id}");
+        }
+        let mut versioned = stop("retry");
+        versioned.headline = "Retry with v1.5 of the tool".into();
+        assert_eq!(check(&versioned), Ok(()), "a dotted version is not a second sentence");
         let mut silent = stop("retry");
         silent.because = " ".into();
         assert_eq!(check(&silent), Err(StopRule::NoCause));
