@@ -125,14 +125,29 @@ pub fn rows_from_journal(journal: &Journal, pragmas: &Pragmas) -> Result<Vec<(Va
         let Some(last) = batch.last() else { break };
         after = last.v1_seq;
         for row in batch {
+            let data = v1_data(row.data, &row.job_id, &row.run_id, row.v1_seq);
             out.push((
                 json!([row.job_id, row.entry_id]),
                 json!({"job_id": row.job_id, "entry_id": row.entry_id, "run_id": row.run_id,
-                       "seq": row.v1_seq, "data": row.data}),
+                       "seq": row.v1_seq, "data": data}),
             ));
         }
     }
     Ok(out)
+}
+
+/// An entry's `data` as v1 stores it: `{**entry, "seq": seq, "job_id": job_id, "run_id": run_id}`
+/// (`store.upsert_transcript`). v1 reads those fields back from `data` (`live.job_transcript` answers
+/// `entries[-1]["seq"]` as the next cursor), so an entry this controller wrote, whose stored data is the bare entry,
+/// gets them at handback; an entry imported from v1 already holds the same values.
+pub fn v1_data(data: Value, job_id: &str, run_id: &str, seq: i64) -> Value {
+    let Value::Object(mut map) = data else {
+        return data;
+    };
+    map.insert("seq".to_string(), json!(seq));
+    map.insert("job_id".to_string(), json!(job_id));
+    map.insert("run_id".to_string(), json!(run_id));
+    Value::Object(map)
 }
 
 /// Registration point: the projections this module contributes.
@@ -167,5 +182,18 @@ mod tests {
         let mut bad = row.clone();
         bad.columns.remove("seq");
         assert!(to_row(&bad).is_none());
+    }
+
+    // An entry the Rust controller wrote reaches v1 with the fields v1 reads from `data` (`seq`, `job_id`, `run_id`);
+    // an entry imported from v1, which holds them already, is unchanged.
+    #[test]
+    fn a_handed_back_entry_carries_the_fields_v1_reads_from_its_data() {
+        let bare = json!({"id": "e1", "kind": "message", "text": "Working"});
+        assert_eq!(
+            v1_data(bare, "job-1", "run-1", 7),
+            json!({"id": "e1", "kind": "message", "text": "Working", "seq": 7, "job_id": "job-1", "run_id": "run-1"})
+        );
+        let imported = json!({"id": "e1", "kind": "message", "seq": 42, "job_id": "job-1", "run_id": "run-1"});
+        assert_eq!(v1_data(imported.clone(), "job-1", "run-1", 42), imported);
     }
 }
