@@ -1135,6 +1135,13 @@ impl WorkerHost {
             spec.start.kit_hash = Known::Value(kit.hash.clone());
             spec.start.kit_layers = kit.layers.clone();
         }
+        // The claim's routing decision and the account it reserved, as the claim carried them.
+        if let Some(route) = &call.route {
+            spec.start.route = Known::Value(route.clone());
+        }
+        if let Some(account) = &call.account {
+            spec.start.account = Known::Value(account.clone());
+        }
         // Rule R9; the learning fields carry no archived text, so a private answer emits them too.
         ctx.emit("attempt.started", start_json(&spec.start));
         if let Some(refusal) = exec.refusal(&spec) {
@@ -1353,6 +1360,8 @@ impl WorkerHost {
                     permission: (stage == "implement").then(|| permission_policy(spec)).flatten(),
                     retrieval_id,
                     kit: job_kit(spec),
+                    route: job_route(spec),
+                    account: job_account(spec),
                 },
                 ctx,
             )
@@ -1411,6 +1420,10 @@ pub(crate) struct SessionCall<'a> {
     /// The kit the controller rendered the prompt from and recorded on the attempt ([`job_kit`]); `None` is the
     /// builtin kit alone, reported as before.
     pub kit: Option<JobKit>,
+    /// The routing decision the claim recorded for the attempt ([`job_route`]); `None` when it recorded none.
+    pub route: Option<kordlet_types::session::RouteDecision>,
+    /// The account a `QuotaDispatch` grant reserved the attempt on ([`job_account`]).
+    pub account: Option<String>,
 }
 
 /// The kit a job's attempt runs on, as the claim carries it: the resolved hash and its layers.
@@ -1439,6 +1452,92 @@ pub fn job_kit(spec: &Value) -> Option<JobKit> {
         hash: hash.to_string(),
         layers,
     })
+}
+
+/// The step key under which `RoleRouting` records the role table's decision (`kordlet_domain::routing_policy::STEP_KEY`).
+pub const ROLE_ROUTE_KEY: &str = "role_route";
+/// The claim reply key that names the account a `QuotaDispatch` grant reserved (`kordlet_domain::claim::ACCOUNT_KEY`).
+pub const ACCOUNT_KEY: &str = "account_id";
+
+/// The routing decision the claimed job carries, for the session's start record:
+///
+/// - with `RoleRouting`, the role table's decision recorded on the step (`role_route.decision`): the harness the
+///   role took among the eligible ones, with every candidate's propensity;
+/// - otherwise v1's route of the claim when the claim recorded one (`routing`: the eligible workers and the route
+///   chosen among them, which the external route scorer or its deterministic fallback picked). Its propensities are
+///   the scorer's distribution when it covers every candidate and sums to one, and the chosen worker alone for a
+///   deterministic or policy route; a scorer's choice without a usable distribution has no known propensities.
+///
+/// `None` when the claim recorded no decision (a plan, a brainstorm round, an answer or a trusted command stage is
+/// dispatched by policy without a `routing` record, and the claim reply stays v1's), or anything is malformed.
+pub fn job_route(spec: &Value) -> Option<kordlet_types::session::RouteDecision> {
+    use kordlet_types::session::RouteDecision;
+    let role = spec
+        .get(ROLE_ROUTE_KEY)
+        .and_then(|r| r.get("decision"))
+        .and_then(|d| serde_json::from_value::<RouteDecision>(d.clone()).ok())
+        .filter(|d| d.validate().is_ok());
+    role.or_else(|| v1_route(spec))
+}
+
+/// v1's `routing` record of a claim as a [`kordlet_types::session::RouteDecision`] ([`job_route`]).
+fn v1_route(spec: &Value) -> Option<kordlet_types::session::RouteDecision> {
+    use kordlet_types::session::{RouteCandidate, RouteDecision};
+    let routing = spec.get("routing")?.as_object()?;
+    let route = routing.get("route")?.as_object()?;
+    let ids: Vec<&str> = routing
+        .get("candidates")?
+        .as_array()?
+        .iter()
+        .map(|c| c.as_str().filter(|c| !c.is_empty()))
+        .collect::<Option<_>>()?;
+    let chosen = ids
+        .iter()
+        .position(|id| Some(*id) == route.get("worker_id").and_then(Value::as_str))?;
+    let source = route.get("source").and_then(Value::as_str).unwrap_or_default();
+    let reason = route.get("reason").and_then(Value::as_str).unwrap_or_default();
+    let distribution = route.get("distribution").and_then(Value::as_object);
+    let stated: Option<Vec<f64>> = distribution.and_then(|d| ids.iter().map(|id| d.get(*id)?.as_f64()).collect());
+    let propensities = match stated {
+        Some(p) if (p.iter().sum::<f64>() - 1.0).abs() <= 1e-6 => p,
+        _ if matches!(source, "deterministic" | "policy") => {
+            (0..ids.len()).map(|i| if i == chosen { 1.0 } else { 0.0 }).collect()
+        }
+        _ => return None,
+    };
+    let harness = route
+        .get("harness")
+        .and_then(Value::as_str)
+        .or_else(|| spec.get("harness").and_then(Value::as_str))
+        .filter(|h| !h.is_empty());
+    let known = |v: Option<&str>| v.map_or(Known::Unknown, |v| Known::Value(v.to_string()));
+    let provider = harness.map(|h| if h == "claude" { "claude-code" } else { h });
+    let decision = RouteDecision {
+        candidates: ids
+            .iter()
+            .map(|id| RouteCandidate {
+                id: (*id).to_string(),
+                executor: known(harness),
+                provider: known(provider),
+                model: Known::Unknown,
+                account: Known::Unknown,
+                node: Known::Value((*id).to_string()),
+                features: Map::new(),
+            })
+            .collect(),
+        propensities,
+        chosen,
+        policy_version: format!("v1:{source}:{reason}"),
+    };
+    decision.validate().is_ok().then_some(decision)
+}
+
+/// The account a `QuotaDispatch` grant reserved the attempt on ([`ACCOUNT_KEY`]); `None` without one.
+pub fn job_account(spec: &Value) -> Option<String> {
+    spec.get(ACCOUNT_KEY)
+        .and_then(Value::as_str)
+        .filter(|a| !a.is_empty() && a.len() <= 200)
+        .map(str::to_string)
 }
 
 /// The longest memory block a job may carry (the core block and the task brief with their labels).
@@ -2728,6 +2827,82 @@ pub(crate) mod tests {
         ] {
             assert_eq!(job_kit(&bad), None, "{bad}");
         }
+    }
+
+    // The session's start record carries the routing decision and the account the claim made for the attempt: the
+    // role table's decision with `RoleRouting`, else v1's route of the claim; the account a `QuotaDispatch` grant
+    // reserved. A claim that recorded neither (v1's claim of a policy-dispatched stage) reports them unknown, and none of
+    // it reaches the prompt.
+    #[test]
+    fn the_session_start_reports_the_claims_route_and_account() {
+        let rig = rig(
+            Script {
+                write: vec![("feature.txt".into(), "done\n".into())],
+                text: "Implemented.".into(),
+                session_id: Some(session_id()),
+                ..Script::default()
+            },
+            |_| {},
+        );
+        let role = json!({"candidates": [
+                {"id": "claude", "executor": "claude", "provider": "claude-code", "model": "unknown",
+                 "account": "unknown", "node": "unknown"},
+                {"id": "codex", "executor": "codex", "provider": "codex", "model": "unknown",
+                 "account": "unknown", "node": "unknown"}],
+            "propensities": [0.975, 0.025], "chosen": 0, "policy_version": "builtin-1"});
+        let v1 = json!({"candidates": ["worker-a", "worker-b"], "at": 1.0,
+            "route": {"worker_id": "worker-b", "harness": "claude", "source": "deterministic",
+                      "reason": "router_unavailable", "usage": {}}});
+        let plain = rig.run(rig.job("implement", json!({})));
+        assert_eq!(plain["ok"], true, "{plain}");
+        let routed = rig.run(rig.job(
+            "implement",
+            json!({"id": "job-2", ROLE_ROUTE_KEY: {"role": "lead", "decision": role}, "routing": v1,
+                   ACCOUNT_KEY: "pro"}),
+        ));
+        assert_eq!(routed["ok"], true, "{routed}");
+        let scored = rig.run(rig.job("implement", json!({"id": "job-3", "routing": v1})));
+        assert_eq!(scored["ok"], true, "{scored}");
+        let starts = rig.events("attempt.started");
+        assert_eq!(
+            (starts[0]["route"].clone(), starts[0]["account"].clone()),
+            (json!("unknown"), json!("unknown"))
+        );
+        assert_eq!(starts[1]["route"], role, "the role table's decision wins");
+        assert_eq!(starts[1]["account"], json!("pro"));
+        let v1_route = &starts[2]["route"];
+        assert_eq!(v1_route["chosen"], json!(1));
+        assert_eq!(v1_route["propensities"], json!([0.0, 1.0]));
+        assert_eq!(v1_route["policy_version"], json!("v1:deterministic:router_unavailable"));
+        assert_eq!(v1_route["candidates"][1]["node"], json!("worker-b"));
+        assert_eq!(starts[2]["account"], json!("unknown"));
+        let seen = rig.drivers.seen.lock().unwrap();
+        assert_eq!(seen[0].prompt, seen[1].prompt, "the route never reaches the prompt");
+    }
+
+    // v1's route of a claim is reported only with known propensities: the scorer's distribution when it covers every
+    // candidate and sums to one, the chosen worker alone for a deterministic or policy route, and nothing otherwise.
+    #[test]
+    fn a_v1_route_is_reported_only_with_known_propensities() {
+        let job = |route: Value| json!({"routing": {"candidates": ["w000", "w001"], "route": route}});
+        let scored = job_route(&job(
+            json!({"worker_id": "w001", "harness": "codex", "source": "fixture-router",
+            "reason": "router_choice", "distribution": {"w000": 0.1, "w001": 0.9}}),
+        ))
+        .expect("a scored route");
+        assert_eq!((scored.chosen, scored.propensities.clone()), (1, vec![0.1, 0.9]));
+        assert_eq!(scored.candidates[0].provider, Known::Value("codex".into()));
+        for unknown in [
+            json!({"worker_id": "w001", "source": "fixture-router", "reason": "router_choice", "distribution": {}}),
+            json!({"worker_id": "w001", "source": "fixture-router", "distribution": {"w000": 0.1, "w001": 0.8}}),
+            json!({"worker_id": "w009", "source": "deterministic"}),
+        ] {
+            assert_eq!(job_route(&job(unknown.clone())), None, "{unknown}");
+        }
+        let policy = job_route(&job(json!({"worker_id": "w000", "source": "policy", "reason": "x"}))).unwrap();
+        assert_eq!(policy.propensities, vec![1.0, 0.0]);
+        assert_eq!(job_route(&json!({})), None);
+        assert_eq!(job_account(&json!({ACCOUNT_KEY: ""})), None);
     }
 
     // tests/test_worker.py:463-518: an implementation commits its work, uploads the bundle and reports the session.

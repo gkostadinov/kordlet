@@ -248,6 +248,8 @@ fn answer(host: &WorkerHost, job: &Job, ctx: &JobCtx) -> Result<JobResult, Fail>
             // A context-only answer carries no memory.
             retrieval_id: None,
             kit: crate::execute::agent::job_kit(spec),
+            route: crate::execute::agent::job_route(spec),
+            account: crate::execute::agent::job_account(spec),
         },
         ctx,
     );

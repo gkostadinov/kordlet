@@ -37,6 +37,8 @@ use crate::sched::workspace::WorkspaceDecision;
 pub const TICKET_SECONDS: f64 = 60.0;
 /// How long a chosen route is reused for the same candidates (`controller.py:780`).
 pub const ROUTE_CACHE_SECONDS: f64 = 30.0;
+/// The key of the claim reply that names the account a `QuotaDispatch` grant reserved the attempt on.
+pub const ACCOUNT_KEY: &str = "account_id";
 
 /// The project configuration a claimed step carries to its worker (`controller.py:871`).
 pub const PROJECT_CONFIG_KEYS: [&str; 16] = [
@@ -555,12 +557,12 @@ fn grant(
     let token = work.with(|c| new_token(&mut *c.entropy));
     let lease_until = now.0 + work.ctx.config.lease_seconds * 1_000_000;
     let attempt = step.attempt() + 1;
-    if let Some(account) = account {
+    if let Some(account) = &account {
         // The new attempt's share of every window of its account, held until it ends and is trued up.
         let mut granted = job.clone();
         granted.insert("attempt".into(), Value::from(attempt));
         let granted: Step = crate::lease::typed(&granted);
-        let reserved = work.with(|c| Ledger::new(c.view, c.config, c.flags).reserve(&granted, &account));
+        let reserved = work.with(|c| Ledger::new(c.view, c.config, c.flags).reserve(&granted, account));
         work.events.extend(reserved.into_iter().map(reserved_event));
     }
     let machine = valid.machine.as_deref().unwrap_or_default().to_string();
@@ -674,6 +676,11 @@ fn grant(
     claimed.remove("lease_token_sha256");
     claimed.insert("lease_token".into(), Value::from(token.as_str()));
     claimed.insert("workspace".into(), workspace);
+    // `QuotaDispatch`: the account the attempt was granted and reserved on, for the worker's session record. Only in
+    // the reply (the reservation is journaled on the account); with the flag off there is none and the claim is v1's.
+    if let Some(account) = account {
+        claimed.insert(ACCOUNT_KEY.into(), Value::from(account));
+    }
     let projects = work.with(|c| crate::config::effective_projects(c.view, c.config));
     let live = projects
         .get(run.project())
@@ -1289,6 +1296,25 @@ mod tests {
         // The granted attempt's key, so the accounts service finds it held and trues it up when it ends.
         assert_eq!(reservations(&w, "pro"), json!({"job-1:1": 2.0}));
         assert_eq!(reservations(&w, "max"), json!({}));
+    }
+
+    // The reply of a `QuotaDispatch` grant names the account it reserved the attempt on, for the worker's session
+    // record; the step document does not carry it. With the flag off the reply has no such key: it is v1's.
+    #[test]
+    fn a_quota_grant_names_its_account_in_the_reply_only() {
+        let fake = Fake::default();
+        let mut w = world();
+        w.flags = kordlet_types::Flags::from_iter([kordlet_types::Flag::QuotaDispatch]);
+        account(&mut w, "pro", "codex", &["worker-1"], 10.0);
+        queued(&mut w, "job-1", "plan", json!("codex"));
+        let granted = job_of(&take(&mut w, "worker-1", &fake)).expect("granted");
+        assert_eq!(granted[ACCOUNT_KEY], json!("pro"));
+        assert!(w.view.step("job-1").unwrap().to_v1().get(ACCOUNT_KEY).is_none());
+        let mut off = world();
+        account(&mut off, "pro", "codex", &["worker-1"], 10.0);
+        queued(&mut off, "job-1", "plan", json!("codex"));
+        let granted = job_of(&take(&mut off, "worker-1", &fake)).expect("granted");
+        assert!(granted.get(ACCOUNT_KEY).is_none(), "{granted}");
     }
 
     #[test]
