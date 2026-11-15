@@ -11,6 +11,8 @@
 //!   own tables ([`carry_live_state`]): a live job's `lease_until` from the lease table when a beat renewed it later,
 //!   and a worker's `last_seen` from its last recorded contact (`worker_seen`) when that is later, or the time of the
 //!   journal's last event when the worker has none at all, so the column v1's claim reads is never missing;
+//! - no job keeps a routing ticket (`routing_pending`, [`drop_routing_ticket`]): a ticket belongs to a claim in flight
+//!   on the controller that issued it, which a handback ends, so v1 would otherwise skip the job until it expires;
 //! - a job whose lease is still live gets its plaintext `lease_token` back from the token vault, so a worker that holds
 //!   it keeps working across the handback; every other job keeps the journal's `lease_token_sha256` (v1 reads the
 //!   token with `.get`, and a finished job's token is never presented again);
@@ -326,6 +328,7 @@ fn carry_live_state(
                 Restored::NotLive => {}
             }
             renew_lease(read, form)?;
+            drop_routing_ticket(form);
         }
     }
     if let Some(workers) = rows.get_mut("workers") {
@@ -353,6 +356,17 @@ fn hashed(rows: &JournalRows) -> JournalRows {
 /// Seconds as v1 writes `time.time()`.
 fn v1_seconds(us: u64) -> Value {
     serde_json::Number::from_f64(us as f64 / 1e6).map_or(Value::Null, Value::Number)
+}
+
+/// Removes a job's routing ticket (`routing_pending`). The Rust claim stores one on a queued step while the external
+/// router answers and grants on it when the worker asks again (`kordlet_domain::claim`); v1's claim keeps its ticket
+/// id only in the claiming thread (`controller.py:765-797`). A claim in flight when authority moves never completes on
+/// either side, and v1 skips a job whose unexpired ticket it does not hold (`controller.py:762-764`), so a mirrored
+/// ticket left the step unclaimed for up to a minute after the handback while its worker kept asking.
+pub fn drop_routing_ticket(form: &mut Value) {
+    if let Some(Value::Object(data)) = form.get_mut("data") {
+        data.remove("routing_pending");
+    }
 }
 
 /// A live job's `lease_until` from the lease table when the lease of the same attempt runs later than the row says

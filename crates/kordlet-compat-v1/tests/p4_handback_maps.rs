@@ -514,3 +514,33 @@ fn a_handback_writes_rows_in_the_order_they_were_written() {
     );
     assert_eq!(ids("SELECT id FROM jobs WHERE run_id = ?1"), ["job-z", "job-a"]);
 }
+
+#[test]
+fn a_handback_drops_the_routing_ticket_of_a_claim_it_cut_short() {
+    // Under Rust authority a worker's claim asked the router: the queued step holds the ticket and its answer, and
+    // the handback ends the claim before the worker asks again.
+    let (_v1, _dir, j, epoch) = flagged();
+    let routing = json!({"route": {"worker_id": "worker-1", "harness": "claude"}, "candidates": ["worker-1"],
+        "at": 1_767_225_600.5});
+    let step = kordlet_domain::entities::step::Step::from_v1(&json!({"id": "job-ticket", "run_id": "run-ticket",
+        "project": "demo", "stage": "implement", "title": "Write alpha", "prompt": "p", "harness": "claude",
+        "status": "queued", "depends_on": [], "attempt": 0, "max_attempts": 1, "cycle": 0,
+        "created_at": "2026-01-01T00:00:00+00:00", "routing": routing,
+        "routing_pending": {"id": "1a1a3aeac209944a7b302d1c5eb0cf42", "until": 4_102_444_800.0,
+            "candidates": ["worker-1"], "answer": {"worker_id": "worker-1", "harness": "claude"}}}))
+    .unwrap()
+    .to_doc("job-ticket", 1);
+    j.writer().submit(move |tx| tx.put_entity(&step)).wait().unwrap();
+    let report = handback::handback(&j, &opts()).unwrap();
+    assert_eq!(report.released_epoch, Some(epoch));
+    // v1 skips a queued job whose unexpired ticket it does not hold (`controller.py` 762-764): without the ticket its
+    // first claim takes the step. Everything else on the job, its route cache included, is as the journal holds it.
+    let conn = db::open(&report.mirror.path, Mode::ReadOnly, pragmas()).unwrap();
+    let job = data_of(&conn, "SELECT data FROM jobs WHERE id = ?1", "job-ticket");
+    assert!(job.get("routing_pending").is_none(), "{job}");
+    assert_eq!(job["routing"], routing);
+    assert_eq!(
+        (job["status"].clone(), job["attempt"].clone()),
+        (json!("queued"), json!(0))
+    );
+}
