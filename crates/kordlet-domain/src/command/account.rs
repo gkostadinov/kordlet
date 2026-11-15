@@ -7,6 +7,10 @@
 //! it ends. `Park` holds a queued step whose pinned provider has no headroom anywhere until the earliest reset (the
 //! step's `recovery_not_before`, which every claim already honours, plus `quota_wait`); `Unpark` gives it back early
 //! when headroom returns before the reset. Neither touches the step's attempts, results or retry counts.
+//!
+//! A park is the step's own only while its `recovery_not_before` is still the park's `until`: a claim clears
+//! `quota_wait`, and a recovery backoff set after it is never overwritten by a release. `Unpark` is the one command
+//! accepted with the flag off, so steps parked while it was on are given back when it is turned off.
 
 use kordlet_types::events::account::{AccountDefined, AccountEvent, Reserved, TruedUp, WindowRead};
 use kordlet_types::{EntityDoc, Envelope, Event, Flag, Flags, NewEvent, TsUs};
@@ -16,6 +20,7 @@ use crate::config::Config;
 use crate::engine::{Ctx, Decision, Rejection, Submission};
 use crate::entities::account::KIND;
 use crate::entities::step;
+use crate::sched::quota::CLOCK_SKEW_S;
 use crate::view::{View, fields_set};
 
 /// Commands of the `account` family.
@@ -76,7 +81,8 @@ fn pct_ok(p: f64) -> bool {
 
 /// Registration point: decides one command of this family.
 pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection> {
-    if !ctx.flags.on(Flag::QuotaDispatch) {
+    // With the flag off only a release is accepted: a step parked while it was on must not stay held.
+    if !ctx.flags.on(Flag::QuotaDispatch) && !matches!(cmd, Cmd::Unpark { .. }) {
         return Err(Rejection::BadRequest("not built".to_string()));
     }
     match cmd {
@@ -106,11 +112,17 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         }
         Cmd::Read(mut r) => {
             window_known(ctx.view, &r.account_id, &r.window)?;
+            // A skewed worker clock never pins a window: this reading counts as no later than now plus the allowed
+            // skew, and an applied time beyond that (journaled before this rule) is no reading to keep.
+            let latest = ctx.now.0.div_euclid(TsUs::SECOND) + CLOCK_SKEW_S;
+            r.observed_at = r.observed_at.map(|at| at.min(latest));
             let seen = ctx
                 .view
                 .entity(KIND, &r.account_id)
-                .and_then(|d| d["windows"][r.window.as_str()]["observed_at"].as_i64());
-            if let (Some(seen), Some(at)) = (seen, r.observed_at)
+                .and_then(|d| d["windows"][r.window.as_str()]["observed_at"].as_i64())
+                .filter(|seen| *seen <= latest);
+            // A rejection is authoritative: the provider refused just now, whatever an earlier reading said.
+            if let (Some(seen), Some(at), false) = (seen, r.observed_at, r.source == "rejection")
                 && at <= seen
             {
                 return Err(Rejection::Conflict("a newer reading is already applied".into()));
@@ -145,10 +157,11 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             if own.is_some_and(|o| o >= until as f64) || until <= ctx.now.0.div_euclid(TsUs::SECOND) {
                 return Err(Rejection::Conflict("the step already waits as long".into()));
             }
-            // The first park remembers the step's own not-before time, so an early release restores it.
-            let prior = match doc.get("quota_wait") {
-                Some(w) if w.is_object() => w.get("prior_not_before").cloned().unwrap_or(Value::Null),
-                _ => own.map_or(Value::Null, |o| json!(o)),
+            // The first park remembers the step's own not-before time, so an early release restores it. A wait left
+            // from before the step was claimed again is not this park's: the step's current time is its own.
+            let prior = match own_park(&doc) {
+                Some(w) => w.get("prior_not_before").cloned().unwrap_or(Value::Null),
+                None => own.map_or(Value::Null, |o| json!(o)),
             };
             let mut set = Map::new();
             set.insert("recovery_not_before".into(), json!(until as f64));
@@ -160,20 +173,30 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         }
         Cmd::Unpark { step_id } => {
             let doc = queued_step(ctx.view, &step_id)?;
-            let Some(wait) = doc.get("quota_wait").filter(|w| w.is_object()) else {
+            if !doc.get("quota_wait").is_some_and(Value::is_object) {
                 return Err(Rejection::Conflict("the step is not parked for quota".into()));
-            };
+            }
             let mut set = Map::new();
             let mut unset = vec!["quota_wait".to_string()];
-            match wait.get("prior_not_before").and_then(Value::as_f64) {
-                Some(prior) => {
-                    set.insert("recovery_not_before".into(), json!(prior));
+            // Only the park's own wait is given back; a stale wait is dropped and the step's not-before time stays.
+            if let Some(wait) = own_park(&doc) {
+                match wait.get("prior_not_before").and_then(Value::as_f64) {
+                    Some(prior) => {
+                        set.insert("recovery_not_before".into(), json!(prior));
+                    }
+                    None => unset.push("recovery_not_before".into()),
                 }
-                None => unset.push("recovery_not_before".into()),
             }
             Ok(step_answer(&step_id, fields_set(step::KIND, &step_id, set, unset)))
         }
     }
+}
+
+/// The step's quota wait when it still holds the step: its `recovery_not_before` is the park's `until`.
+fn own_park(doc: &Value) -> Option<&Value> {
+    let wait = doc.get("quota_wait").filter(|w| w.is_object())?;
+    let until = wait.get("until").and_then(Value::as_f64)?;
+    (doc.get("recovery_not_before").and_then(Value::as_f64) == Some(until)).then_some(wait)
 }
 
 fn queued_step(view: &dyn View, step_id: &str) -> Result<Value, Rejection> {
@@ -322,11 +345,15 @@ mod tests {
     }
 
     fn run(view: &mut MemView, flags: &Flags, cmd: Cmd) -> Result<(), Rejection> {
+        run_at(view, flags, 1_800_000_000, cmd)
+    }
+
+    fn run_at(view: &mut MemView, flags: &Flags, now_s: i64, cmd: Cmd) -> Result<(), Rejection> {
         let config = Config::default();
         let mut entropy = Counter(0);
         let mut ctx = Ctx {
             view,
-            now: TsUs(1_800_000_000_000_000),
+            now: TsUs::from_secs(now_s),
             config: &config,
             flags,
             prompts: &NoKit,
@@ -514,5 +541,115 @@ mod tests {
         );
         assert!(doc.get("quota_wait").is_none_or(Value::is_null));
         assert!(run(&mut view, &flags, Cmd::Unpark { step_id: "s1".into() }).is_err());
+    }
+
+    #[test]
+    fn a_stale_wait_never_overwrites_a_retry_backoff_and_a_release_is_accepted_with_the_flag_off() {
+        use crate::entities::step::Step;
+        let flags = Flags::from_iter([Flag::QuotaDispatch]);
+        let mut view = MemView::new();
+        // Parked once until 1_800_000_600 (its own wait was 1_700_000_000), then claimed after the reset, failed,
+        // and requeued by recovery with a backoff; the old wait was left behind.
+        let backoff = 1_800_000_300.0;
+        let job = json!({"id": "s1", "run_id": "run-1", "project": "demo", "stage": "implement", "status": "queued",
+            "harness": "claude", "depends_on": [], "requirements": {}, "attempt": 3, "cycle": 0,
+            "recovery_not_before": backoff,
+            "quota_wait": {"until": 1_800_000_600, "reason": "old", "prior_not_before": 1_700_000_000.0}});
+        view.put(&Step::from_v1(&job).unwrap());
+        run(&mut view, &flags, Cmd::Unpark { step_id: "s1".into() }).unwrap();
+        let doc = view.step("s1").unwrap().to_v1();
+        assert_eq!(doc["recovery_not_before"], json!(backoff), "the backoff stands");
+        assert!(doc.get("quota_wait").is_none_or(Value::is_null));
+        // A later park after a stale wait remembers the backoff, not the stale prior.
+        view.put(&Step::from_v1(&job).unwrap());
+        run(
+            &mut view,
+            &flags,
+            Cmd::Park {
+                step_id: "s1".into(),
+                until: 1_800_003_600,
+                reason: "full".into(),
+            },
+        )
+        .unwrap();
+        let doc = view.step("s1").unwrap().to_v1();
+        assert_eq!(doc["quota_wait"]["prior_not_before"], json!(backoff));
+        // With the flag off nothing is parked or read, but the park is given back, restoring its own prior.
+        let off = Flags::none();
+        assert!(
+            run(
+                &mut view,
+                &off,
+                Cmd::Park {
+                    step_id: "s1".into(),
+                    until: 1_800_007_200,
+                    reason: "full".into()
+                }
+            )
+            .is_err()
+        );
+        run(&mut view, &off, Cmd::Unpark { step_id: "s1".into() }).unwrap();
+        assert_eq!(view.step("s1").unwrap().to_v1()["recovery_not_before"], json!(backoff));
+    }
+
+    #[test]
+    fn a_future_reading_never_pins_a_window_and_a_rejection_always_applies() {
+        let flags = Flags::from_iter([Flag::QuotaDispatch]);
+        let mut view = MemView::new();
+        let define = AccountDefined {
+            account_id: "max".into(),
+            provider: "claude-code".into(),
+            harness: Some("claude".into()),
+            cost_basis: "subscription".into(),
+            owner_reserve_pct: 15.0,
+            windows: vec!["five_hour".into()],
+            bindings: vec!["w1".into()],
+            refresh_checked: Vec::new(),
+            spend_caps: Default::default(),
+            account_ref: None,
+        };
+        run(&mut view, &flags, Cmd::Define(Box::new(define))).unwrap();
+        let now = 1_800_000_000;
+        let read = |at: i64, used: f64, source: &str| {
+            Cmd::Read(WindowRead {
+                account_id: "max".into(),
+                window: "five_hour".into(),
+                utilization_pct: Some(used),
+                reset_at: Some(now + 3600),
+                source: source.into(),
+                observed_at: Some(at),
+            })
+        };
+        // A worker whose clock runs a day ahead: its reading counts as now plus the skew.
+        run(&mut view, &flags, read(now + 86_400, 20.0, "provider")).unwrap();
+        let w = &view.entity(KIND, "max").unwrap()["windows"]["five_hour"];
+        assert_eq!(w["observed_at"], json!(now + CLOCK_SKEW_S));
+        // The provider rejects now: authoritative, even though the skewed reading looks later.
+        run(&mut view, &flags, read(now, 100.0, "rejection")).unwrap();
+        assert_eq!(
+            view.entity(KIND, "max").unwrap()["windows"]["five_hour"]["utilization_pct"],
+            100.0
+        );
+        // A window pinned far ahead before the clamp existed: the next reading applies.
+        let mut doc = view.entity(KIND, "max").unwrap();
+        doc["windows"]["five_hour"]["observed_at"] = json!(now + 86_400);
+        view.put_doc(kordlet_types::EntityDoc {
+            kind: KIND,
+            id: "max".into(),
+            rev: 9,
+            status: None,
+            doc,
+        });
+        run(&mut view, &flags, read(now + 30, 40.0, "provider")).unwrap();
+        assert!(matches!(
+            run(&mut view, &flags, read(now + 20, 50.0, "provider")),
+            Err(Rejection::Conflict(_))
+        ));
+        // Ten seconds later the controller's clock has moved on, and so has what a reading may claim.
+        run_at(&mut view, &flags, now + 10, read(now + 86_400, 60.0, "provider")).unwrap();
+        assert_eq!(
+            view.entity(KIND, "max").unwrap()["windows"]["five_hour"]["utilization_pct"],
+            60.0
+        );
     }
 }

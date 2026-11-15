@@ -16,7 +16,16 @@
 //! The account pool is off by default and is for accounts one person holds (`docs/v2/security.md`, "Provider
 //! terms"): without `account_pool: true` only the first subscription account of each provider is defined. A
 //! configured account never carries a credential: a subscription login lives on its machine and Kordlet never reads,
-//! copies or proxies it. With the flag off the service does not start and nothing here runs.
+//! copies or proxies it: an entry whose keys, at any depth, name a key, token, secret, auth, cookie, password or
+//! bearer, or whose values look like a credential, is refused without echoing it.
+//!
+//! The sweep covers every account in the journal, not only the configured ones: an account the owner removed (or that
+//! the pool left out) is redefined with no bindings, so nothing is admitted against it, and its reservations are
+//! trued up and released. A worker's reading time is clamped to now plus [`CLOCK_SKEW_S`], so a clock running ahead
+//! never pins a window.
+//!
+//! With the flag off the service starts only when steps it parked are still waiting: it gives each back (restoring
+//! the step's own wait, never a later one) and does nothing else.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -25,7 +34,7 @@ use kordlet_domain::command::account::Cmd;
 use kordlet_domain::config::Config;
 use kordlet_domain::entities::account::KIND;
 use kordlet_domain::sched::quota::{
-    self, Ledger, REJECTION_PROBE_S, Window, accounts_of, attempt_key, parked, reserve_pct, step_of_key,
+    self, CLOCK_SKEW_S, Ledger, REJECTION_PROBE_S, Window, accounts_of, attempt_key, parked, reserve_pct, step_of_key,
 };
 use kordlet_domain::{Actor, Command, Submission, View};
 use kordlet_types::events::account::{AccountDefined, WindowRead, default_owner_reserve};
@@ -37,19 +46,37 @@ pub const SWEEP: Duration = Duration::from_secs(10);
 /// The service's name.
 pub const SERVICE: &str = "accounts";
 
-/// Keys that would put a credential into Kordlet's configuration; an account carrying one is refused.
-const CREDENTIAL_KEYS: [&str; 10] = [
-    "token",
-    "api_key",
-    "key",
-    "password",
-    "secret",
-    "credential",
-    "credentials",
-    "oauth",
-    "access_token",
-    "refresh_token",
-];
+/// Words that make a key name a credential once it is lowercased with `-` and `_` removed (`apiKey`, `API_KEY`,
+/// `session_key`, `Authorization`, `cookie`, `passwd`, `bearer`); an account carrying one, at any depth, is refused.
+const CREDENTIAL_WORDS: [&str; 7] = ["key", "token", "secret", "auth", "cookie", "pass", "bearer"];
+/// Whole key names, normalised the same way, that are a credential too.
+const CREDENTIAL_NAMES: [&str; 2] = ["credential", "credentials"];
+
+/// Whether a string looks like a credential to the workspace's redactors (provider keys, JWTs, bearer and
+/// authorization values, key/token/password/secret assignments, URL credentials and query strings).
+fn looks_like_credential(text: &str) -> bool {
+    kordlet_domain::pipeline::redact_text(text) != text || kordlet_domain::lease::redact_text(text) != text
+}
+
+/// Whether an account entry carries a credential: a key that names one, or a value that looks like one, at any depth.
+fn carries_credential(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            let norm: String = k
+                .chars()
+                .filter(|c| *c != '-' && *c != '_')
+                .flat_map(char::to_lowercase)
+                .collect();
+            CREDENTIAL_WORDS.iter().any(|w| norm.contains(w))
+                || CREDENTIAL_NAMES.contains(&norm.as_str())
+                || looks_like_credential(k)
+                || carries_credential(v)
+        }),
+        Value::Array(items) => items.iter().any(carries_credential),
+        Value::String(text) => looks_like_credential(text),
+        _ => false,
+    }
+}
 
 /// The accounts the owner configured, and what was refused or left out, as notices for the log.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -83,7 +110,12 @@ pub fn configured(config: &Config) -> Configured {
             out.notices.push("an account without an id is ignored".into());
             continue;
         };
-        if CREDENTIAL_KEYS.iter().any(|k| e.get(*k).is_some()) {
+        if looks_like_credential(id) {
+            out.notices
+                .push("an account whose id looks like a credential is ignored".into());
+            continue;
+        }
+        if carries_credential(e) {
             out.notices.push(format!(
                 "account {id} carries a credential; Kordlet never holds or proxies one, so it is ignored"
             ));
@@ -174,7 +206,8 @@ fn ledger_source(observation_source: &str) -> &'static str {
 }
 
 /// The window readings in the workers' observations that are newer than what each account window holds.
-fn readings(view: &dyn View, accounts: &[Value]) -> Vec<WindowRead> {
+fn readings(view: &dyn View, accounts: &[Value], now_s: i64) -> Vec<WindowRead> {
+    let latest = now_s + CLOCK_SKEW_S;
     let mut newest: BTreeMap<(String, String), WindowRead> = BTreeMap::new();
     for account in accounts {
         let id = account["id"].as_str().unwrap_or("");
@@ -198,7 +231,7 @@ fn readings(view: &dyn View, accounts: &[Value]) -> Vec<WindowRead> {
                 let Some(at) = obs["observed_at"]
                     .as_str()
                     .and_then(parse_rfc3339)
-                    .map(|t| t.0.div_euclid(TsUs::SECOND))
+                    .map(|t| t.0.div_euclid(TsUs::SECOND).min(latest))
                 else {
                     continue;
                 };
@@ -216,7 +249,10 @@ fn readings(view: &dyn View, accounts: &[Value]) -> Vec<WindowRead> {
                     let Some(used) = limit["used_percent"].as_f64().filter(|u| u.is_finite() && *u >= 0.0) else {
                         continue;
                     };
-                    let seen = account["windows"][window.as_str()]["observed_at"].as_i64();
+                    // An applied time beyond now plus the skew (journaled before the clamp) is no reading to keep.
+                    let seen = account["windows"][window.as_str()]["observed_at"]
+                        .as_i64()
+                        .filter(|s| *s <= latest);
                     if seen.is_some_and(|s| s >= at) {
                         continue;
                     }
@@ -269,14 +305,73 @@ pub fn quota_rejection(step: &Value) -> Option<(Option<String>, Option<i64>)> {
     Some((window, reset))
 }
 
-/// One pass: the commands that bring the ledger up to date with the live state. Nothing with the flag off.
+/// The releases of every queued step the service parked: what runs with the flag off.
+pub fn releases(view: &dyn View) -> Vec<Cmd> {
+    view.queued_steps()
+        .into_iter()
+        .filter(|s| s.to_v1()["quota_wait"].is_object())
+        .map(|s| Cmd::Unpark {
+            step_id: s.id().to_string(),
+        })
+        .collect()
+}
+
+/// Every account in the journal that admission could read: the accounts of each harness that is configured, that a
+/// worker offers, or that a queued or running step uses. Admission reads only the accounts of a step's harness.
+fn journal_accounts(view: &dyn View, configured: &[AccountDefined]) -> Vec<Value> {
+    let mut harnesses: BTreeSet<String> = configured.iter().filter_map(|a| a.harness.clone()).collect();
+    for w in view.workers() {
+        harnesses.extend(strings(w.to_v1().get("harnesses")));
+    }
+    for s in view.queued_steps().into_iter().chain(view.running_steps()) {
+        if let Some(h) = s.to_v1()["harness"].as_str().filter(|h| !h.is_empty()) {
+            harnesses.insert(h.to_string());
+        }
+    }
+    let mut seen = BTreeSet::new();
+    harnesses
+        .iter()
+        .flat_map(|h| accounts_of(view, h))
+        .filter(|doc| seen.insert(doc["id"].as_str().unwrap_or("").to_string()))
+        .collect()
+}
+
+/// An account left out of the configuration, redefined as it stands but bound to no worker: admission skips it.
+fn retired(doc: &Value) -> Option<AccountDefined> {
+    if strings(doc.get("bindings")).is_empty() {
+        return None;
+    }
+    Some(AccountDefined {
+        account_id: doc["id"].as_str()?.to_string(),
+        provider: doc["provider"].as_str().unwrap_or("").to_string(),
+        harness: doc["harness"].as_str().map(str::to_string),
+        cost_basis: doc["cost_basis"].as_str().unwrap_or("subscription").to_string(),
+        owner_reserve_pct: doc["owner_reserve_pct"].as_f64().unwrap_or(0.0),
+        windows: doc["windows"]
+            .as_object()
+            .map(|w| w.keys().cloned().collect())
+            .unwrap_or_default(),
+        bindings: Vec::new(),
+        refresh_checked: strings(doc.get("refresh_checked")),
+        spend_caps: doc["spend_caps"]
+            .as_object()
+            .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect())
+            .unwrap_or_default(),
+        account_ref: doc["account_ref"].as_str().map(str::to_string),
+    })
+}
+
+/// One pass: the commands that bring the ledger up to date with the live state. With the flag off only the
+/// [`releases`] of the steps it parked.
 pub fn sweep(view: &dyn View, config: &Config, flags: &Flags, now: TsUs) -> Vec<Cmd> {
     if !flags.on(Flag::QuotaDispatch) {
-        return Vec::new();
+        return releases(view);
     }
     let now_s = now.0.div_euclid(TsUs::SECOND);
     let mut out = Vec::new();
     let defined = configured(config);
+    let configured_ids: BTreeSet<String> = defined.accounts.iter().map(|a| a.account_id.clone()).collect();
+    let journal = journal_accounts(view, &defined.accounts);
     let mut accounts = Vec::new();
     for a in defined.accounts {
         match view.entity(KIND, &a.account_id) {
@@ -288,11 +383,21 @@ pub fn sweep(view: &dyn View, config: &Config, flags: &Flags, now: TsUs) -> Vec<
             None => out.push(Cmd::Define(Box::new(a))),
         }
     }
+    // Accounts no longer configured: nothing is admitted against them any more.
+    for doc in journal
+        .iter()
+        .filter(|d| !configured_ids.contains(d["id"].as_str().unwrap_or("")))
+    {
+        out.extend(retired(doc).map(|a| Cmd::Define(Box::new(a))));
+    }
     let mut ledger = Ledger::new(view, config, flags);
-    // Ended attempts: true-up, and a rejection marks the windows it emptied.
+    // Ended attempts: true-up, and a rejection marks the windows it emptied. On an account no longer configured
+    // every reservation is released, the running ones too.
     let mut ended: BTreeSet<String> = BTreeSet::new();
-    for account in &accounts {
+    for account in &journal {
         let harness = account["harness"].as_str().unwrap_or("");
+        let id = account["id"].as_str().unwrap_or("");
+        let gone = !configured_ids.contains(id);
         for name in account["windows"]
             .as_object()
             .map(|w| w.keys().cloned().collect::<Vec<_>>())
@@ -303,6 +408,16 @@ pub fn sweep(view: &dyn View, config: &Config, flags: &Flags, now: TsUs) -> Vec<
                 let live = step
                     .as_ref()
                     .is_some_and(|s| s["status"].as_str() == Some("running") && attempt_key(s) == *key);
+                if live && gone {
+                    out.extend(
+                        ledger
+                            .true_up(harness, key, |_, reserved| reserved)
+                            .into_iter()
+                            .filter(|t| t.account_id == id && t.window == name)
+                            .map(Cmd::TrueUp),
+                    );
+                    continue;
+                }
                 if live || !ended.insert(key.clone()) {
                     continue;
                 }
@@ -338,7 +453,7 @@ pub fn sweep(view: &dyn View, config: &Config, flags: &Flags, now: TsUs) -> Vec<
             }
         }
     }
-    out.extend(readings(view, &accounts).into_iter().map(Cmd::Read));
+    out.extend(readings(view, &accounts, now_s).into_iter().map(Cmd::Read));
     // Running attempts without a reservation: reserve on the binding's account.
     for s in view.running_steps() {
         let doc = s.to_v1();
@@ -353,6 +468,7 @@ pub fn sweep(view: &dyn View, config: &Config, flags: &Flags, now: TsUs) -> Vec<
         }
         let bound: Vec<&Value> = all
             .iter()
+            .filter(|a| configured_ids.contains(a["id"].as_str().unwrap_or("")))
             .filter(|a| strings(a.get("bindings")).iter().any(|b| b == worker))
             .collect();
         let chosen = bound
@@ -397,20 +513,27 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     Vec::new()
 }
 
-/// Registration point: starts the sweep when `QuotaDispatch` is on.
+/// Registration point: starts the sweep when `QuotaDispatch` is on. With it off the service starts only when steps it
+/// parked are still waiting, and then only gives them back, the first time at once.
 pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
-    if !deps.config.flags.on(Flag::QuotaDispatch) {
+    let off = !deps.config.flags.on(Flag::QuotaDispatch);
+    if off && releases(&*deps.handle.live()).is_empty() {
         return None;
     }
-    for notice in configured(&deps.config.domain).notices {
-        tracing::warn!(%notice, "account configuration");
+    if !off {
+        for notice in configured(&deps.config.domain).notices {
+            tracing::warn!(%notice, "account configuration");
+        }
     }
     let handle = deps.handle.clone();
     let clock = deps.clock.clone();
     let config = deps.config.clone();
     let task = tokio::spawn(async move {
+        let mut first = off;
         loop {
-            tokio::time::sleep(SWEEP).await;
+            if !std::mem::take(&mut first) {
+                tokio::time::sleep(SWEEP).await;
+            }
             let live = handle.live();
             let cmds = sweep(&*live, &config.domain, &config.flags, clock.now());
             for cmd in cmds {
@@ -756,6 +879,180 @@ mod tests {
             (spent(&view) - room).abs() < 1e-9,
             "everything up to the owner's reserve was used"
         );
+    }
+
+    #[test]
+    fn a_credential_is_refused_at_any_depth_under_any_spelling_and_never_echoed() {
+        let base = json!({"provider": "claude-code", "harness": "claude", "bindings": ["w1"]});
+        let with = |id: &str, extra: Value| {
+            let mut e = base.clone();
+            e["id"] = json!(id);
+            for (k, v) in extra.as_object().unwrap() {
+                e[k] = v.clone();
+            }
+            e
+        };
+        let secret = "sk-ant-api03-abcdefghijklmnopqrstuv";
+        let leaky = [
+            with("a", json!({"apiKey": "x"})),
+            with("b", json!({"API_KEY": "x"})),
+            with("c", json!({"authorization": "x"})),
+            with("d", json!({"bearer": "x"})),
+            with("e", json!({"Cookie": "x"})),
+            with("f", json!({"session_key": "x"})),
+            with("g", json!({"env": {"ANTHROPIC_API_KEY": "x"}})),
+            with("h", json!({"options": [{"refresh-token": "x"}]})),
+            with("i", json!({"account_ref": secret})),
+            with("j", json!({"account_ref": "Authorization: Bearer abcdefghijklmnop"})),
+            with("k", json!({"note": format!("key={secret}")})),
+            with(secret, json!({})),
+        ];
+        let mut accounts: Vec<Value> = leaky.to_vec();
+        accounts.push(with(
+            "ok",
+            json!({"account_ref": "acct-7f3a", "refresh_checked": ["2.1.0"]}),
+        ));
+        let c = configured(&config(Value::Array(accounts)));
+        let ids: Vec<&str> = c.accounts.iter().map(|a| a.account_id.as_str()).collect();
+        assert_eq!(ids, ["ok"], "{:?}", c.notices);
+        assert_eq!(c.notices.len(), leaky.len());
+        assert!(c.notices.iter().all(|n| !n.contains("sk-ant")), "{:?}", c.notices);
+    }
+
+    #[test]
+    fn a_worker_clock_running_ahead_never_pins_a_window() {
+        let config = config(json!([{"id": "max", "provider": "claude-code", "harness": "claude",
+            "bindings": ["w1"]}]));
+        let mut view = world(&["w1"], Vec::new());
+        tick(&mut view, &config, &on(), at(NOW));
+        // A day ahead: the reading counts as now plus the skew.
+        observe(&mut view, "w1", NOW + 86_400, 20.0, NOW + 3600);
+        tick(&mut view, &config, &on(), at(NOW));
+        assert_eq!(
+            window(&view, "max", "five_hour")["observed_at"].as_i64(),
+            Some(NOW + CLOCK_SKEW_S)
+        );
+        // Once the clock is past it, a correct worker's reading applies again.
+        observe(&mut view, "w1", NOW + CLOCK_SKEW_S + 5, 30.0, NOW + 3600);
+        tick(&mut view, &config, &on(), at(NOW + CLOCK_SKEW_S + 10));
+        assert_eq!(
+            window(&view, "max", "five_hour")["utilization_pct"].as_f64(),
+            Some(30.0)
+        );
+    }
+
+    #[test]
+    fn a_step_parked_with_the_flag_on_is_released_when_it_is_turned_off() {
+        let config = config(json!([{"id": "max", "provider": "claude-code", "harness": "claude",
+            "bindings": ["w1"], "refresh_checked": ["2.1.0"]}]));
+        let mut view = world(&["w1"], vec![job("s1", "queued")]);
+        tick(&mut view, &config, &on(), at(NOW));
+        observe(&mut view, "w1", NOW, 100.0, NOW + 3600);
+        tick(&mut view, &config, &on(), at(NOW + 1));
+        let cmds = tick(&mut view, &config, &on(), at(NOW + 2));
+        assert!(cmds.iter().any(|c| matches!(c, Cmd::Park { .. })), "{cmds:?}");
+        assert_eq!(
+            view.step("s1").unwrap().to_v1()["recovery_not_before"],
+            json!((NOW + 3600) as f64)
+        );
+        // The flag off: the next pass only gives the park back, and the step's own (absent) wait is restored.
+        let cmds = tick(&mut view, &config, &Flags::none(), at(NOW + 3));
+        assert_eq!(cmds, vec![Cmd::Unpark { step_id: "s1".into() }]);
+        let doc = view.step("s1").unwrap().to_v1();
+        assert!(doc.get("quota_wait").is_none_or(Value::is_null));
+        assert!(
+            doc.get("recovery_not_before").is_none_or(Value::is_null),
+            "claimable now"
+        );
+        assert!(sweep(&view, &config, &Flags::none(), at(NOW + 4)).is_empty());
+    }
+
+    #[test]
+    fn a_stale_wait_never_overrides_a_recovery_backoff() {
+        let config = config(json!([{"id": "max", "provider": "claude-code", "harness": "claude",
+            "bindings": ["w1"], "refresh_checked": ["2.1.0"]}]));
+        // Parked, claimed after the reset, failed: recovery requeued it with a backoff, the old wait left behind.
+        let mut failed = job("s1", "queued");
+        failed["attempt"] = json!(2);
+        failed["recovery_not_before"] = json!((NOW + 120) as f64);
+        failed["quota_wait"] = json!({"until": NOW - 60, "reason": "old", "prior_not_before": null});
+        let mut view = world(&["w1"], vec![failed]);
+        tick(&mut view, &config, &on(), at(NOW));
+        tick(&mut view, &config, &on(), at(NOW + 1));
+        let doc = view.step("s1").unwrap().to_v1();
+        assert_eq!(
+            doc["recovery_not_before"],
+            json!((NOW + 120) as f64),
+            "the backoff stands"
+        );
+        assert!(doc.get("quota_wait").is_none_or(Value::is_null));
+    }
+
+    #[test]
+    fn reservations_on_an_account_no_longer_configured_are_released_and_it_admits_nothing() {
+        let two = config(json!([
+            {"id": "max", "provider": "claude-code", "harness": "claude", "bindings": ["w1"],
+                "refresh_checked": ["2.1.0"]},
+            {"id": "pro", "provider": "claude-code", "harness": "claude", "bindings": ["w1"],
+                "refresh_checked": ["2.1.0"]}]));
+        let mut view = world(&["w1"], vec![job("s1", "running"), job("s2", "running")]);
+        tick(&mut view, &two, &on(), at(NOW));
+        tick(&mut view, &two, &on(), at(NOW + 1));
+        // Both attempts reserved on max (the first bound account); move s2's to pro, as a claim on pro would.
+        let held = window(&view, "max", "five_hour")["reservations"].clone();
+        assert_eq!(held, json!({"s1:1": 5.0, "s2:1": 5.0}));
+        for cmd in [
+            Cmd::TrueUp(kordlet_types::events::account::TruedUp {
+                account_id: "max".into(),
+                window: "five_hour".into(),
+                attempt: "s2:1".into(),
+                used_pct: 0.0,
+            }),
+            Cmd::TrueUp(kordlet_types::events::account::TruedUp {
+                account_id: "max".into(),
+                window: "seven_day".into(),
+                attempt: "s2:1".into(),
+                used_pct: 0.0,
+            }),
+        ] {
+            assert!(submit(&mut view, &two, &on(), at(NOW + 2), cmd));
+        }
+        let mut ledger = Ledger::new(&view, &two, &on());
+        for cmd in ledger.reserve(&view.step("s2").unwrap(), "pro") {
+            assert!(submit(&mut view, &two, &on(), at(NOW + 2), Cmd::Reserve(cmd)));
+        }
+        // s2 ends while pro is still configured but without a true-up yet; then pro is removed from the config.
+        let mut done = job("s2", "succeeded");
+        done["worker_id"] = json!("w1");
+        put_step(&mut view, &done);
+        let one = config(json!([{"id": "max", "provider": "claude-code", "harness": "claude",
+            "bindings": ["w1"], "refresh_checked": ["2.1.0"]}]));
+        let cmds = tick(&mut view, &one, &on(), at(NOW + 3));
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, Cmd::TrueUp(t) if t.account_id == "pro" && t.attempt == "s2:1")),
+            "{cmds:?}"
+        );
+        let pro = view.entity(KIND, "pro").unwrap();
+        assert_eq!(pro["bindings"], json!([]), "retired");
+        for w in ["five_hour", "seven_day"] {
+            assert_eq!(pro["windows"][w]["reservations"], json!({}), "{w}");
+        }
+        // A running attempt held on a removed account is released too, and nothing is admitted against it.
+        let mut ledger = Ledger::new(&view, &two, &on());
+        for cmd in ledger.reserve(&view.step("s1").unwrap(), "pro") {
+            assert!(submit(&mut view, &one, &on(), at(NOW + 4), Cmd::Reserve(cmd)));
+        }
+        tick(&mut view, &one, &on(), at(NOW + 5));
+        assert_eq!(window(&view, "pro", "five_hour")["reservations"], json!({}));
+        let worker = view.worker("w1").unwrap();
+        let ledger = Ledger::new(&view, &one, &on());
+        let queued = Step::from_v1(&job("s3", "queued")).unwrap();
+        assert_eq!(
+            ledger.account_for(&queued, &worker, at(NOW + 5)),
+            Ok(Some("max".to_string()))
+        );
+        assert!(sweep(&view, &one, &on(), at(NOW + 6)).is_empty(), "settled");
     }
 
     #[test]

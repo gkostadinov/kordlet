@@ -11,7 +11,8 @@
 //! machine) runs at most 2 sessions at once until the concurrent-refresh check has passed for its CLI version: several
 //! sessions refreshing one OAuth login at the same moment could sign it out. A step with no headroom anywhere waits
 //! (`queued.quota`) until the earliest reset; no retry budget is spent. With no account defined for the step's
-//! provider every dispatch is admitted, as v1.
+//! provider every dispatch is admitted, as v1, and so is a step that spends no model quota (a command stage, a
+//! publication or its verification).
 //!
 //! [`Ledger`] is the flag-aware entry: with `QuotaDispatch` off it admits everything and reserves nothing, so dispatch
 //! is exactly as before, even when accounts defined while the flag was on are still in the journal. `schedule()` and
@@ -28,6 +29,7 @@ use serde_json::Value;
 
 use crate::config::Config;
 use crate::entities::account::{HARNESS_INDEX, KIND};
+use crate::entities::run::truthy;
 use crate::entities::step::Step;
 use crate::entities::worker::Worker;
 use crate::sched::lanes::{Lane, lane_of};
@@ -171,9 +173,17 @@ pub fn admit_window(
     }
 }
 
+/// How far ahead of the controller's clock a reading's `observed_at` may be: a worker whose clock runs further ahead
+/// is taken to have read the window now plus this skew, so its timestamp never pins the window against later readings.
+pub const CLOCK_SKEW_S: i64 = 60;
+
 /// What a step is expected to use of a window, in percent: the 75th percentile of (project, work type, model) once
-/// the history has it; until then by stage. A command stage runs no model.
+/// the history has it; until then by stage. A command stage runs no model, and neither does a publication or its
+/// verification (`publication_pending`): those spend no quota and pass admission whatever the windows hold.
 pub fn reserve_pct(step: &Value) -> f64 {
+    if step.get("publication_pending").is_some_and(truthy) {
+        return 0.0;
+    }
     match step.get("stage").and_then(Value::as_str).unwrap_or("") {
         "test" | "deploy" | "merge" => 0.0,
         "plan" | "answer" => 2.0,
@@ -286,6 +296,10 @@ fn decide(
     worker: &Value,
     now: TsUs,
 ) -> Result<Option<String>, (Option<i64>, String)> {
+    // A step that spends no model quota is never held back by it.
+    if reserve_pct(step) <= 0.0 {
+        return Ok(None);
+    }
     let harness = text(step, "harness");
     let worker_id = text(worker, "id");
     let all = accounts_of(view, harness);

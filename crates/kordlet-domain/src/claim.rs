@@ -575,6 +575,8 @@ fn grant(
     job.insert("lease_until".into(), float(lease_until as f64 / 1e6));
     job.insert("attempt".into(), Value::from(attempt));
     job.insert("started_at".into(), Value::from(v1_now(now)));
+    // `QuotaDispatch`: a quota wait ends with the grant, so a later release never touches the attempt's own backoff.
+    job.remove("quota_wait");
     // `PartitionGrace`: a workspace-confined phase carries its grace; a phase with an effect never does.
     if work.ctx.flags.on(kordlet_types::Flag::PartitionGrace)
         && crate::lease::confined(job.get("stage").and_then(Value::as_str).unwrap_or(""))
@@ -1284,6 +1286,70 @@ mod tests {
         assert_eq!(job_of(&take(&mut w, "worker-2", &fake)), None, "the window is spent");
         assert_eq!(reservations(&w, "max"), json!({"job-1:1": 2.0}));
         assert_eq!(status_of(&w.view.step("job-2").unwrap()), "queued");
+    }
+
+    #[test]
+    fn a_grant_ends_the_quota_wait_and_a_publication_passes_a_full_window() {
+        let mut w = world();
+        w.flags = kordlet_types::Flags::from_iter([kordlet_types::Flag::QuotaDispatch]);
+        account(&mut w, "max", "codex", &["worker-1"], 10.0);
+        w.put_step(
+            json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "plan", "status": "queued",
+            "attempt": 0, "max_attempts": 2, "depends_on": [], "result": {}, "harness": "codex",
+            "worker_id": null, "lease_token": null, "lease_until": null, "limits": {"timeout_s": 1800},
+            "recovery_not_before": 1_000.0,
+            "quota_wait": {"until": 1_000, "reason": "full", "prior_not_before": null}}),
+        );
+        let fake = Fake::default();
+        let granted = take(&mut w, "worker-1", &fake);
+        assert_eq!(job_of(&granted).expect("granted")["id"], "job-1");
+        let doc = w.view.step("job-1").unwrap().to_v1();
+        assert!(doc.get("quota_wait").is_none_or(Value::is_null), "{doc}");
+        // A publication spends no model quota: a full window does not hold it back.
+        let mut w = world();
+        w.flags = kordlet_types::Flags::from_iter([kordlet_types::Flag::QuotaDispatch]);
+        account(&mut w, "max", "codex", &["worker-1", "worker-2"], 100.0);
+        queued(&mut w, "job-p", "plan", json!("codex"));
+        assert_eq!(job_of(&take(&mut w, "worker-1", &fake)), None, "a plan step waits");
+        w.put_step(
+            json!({"id": "job-p", "run_id": "run-1", "project": "demo", "stage": "plan", "status": "queued",
+            "attempt": 0, "max_attempts": 2, "depends_on": [], "result": {}, "harness": "codex",
+            "worker_id": null, "lease_token": null, "lease_until": null, "limits": {"timeout_s": 1800},
+            "publication_pending": {"pending": true}, "publication_polling": {"deadline": 1_800_000_000.0}}),
+        );
+        let granted = take(&mut w, "worker-1", &fake);
+        assert_eq!(job_of(&granted).expect("granted")["id"], "job-p");
+        assert!(!kinds(&granted).contains(&"account.reserved".to_string()));
+    }
+
+    #[test]
+    fn a_step_parked_while_quota_dispatch_was_on_is_claimable_once_released_with_it_off() {
+        let mut w = world();
+        let far = 1_900_000_000;
+        w.put_step(
+            json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "plan", "status": "queued",
+            "attempt": 0, "max_attempts": 2, "depends_on": [], "result": {}, "harness": "codex",
+            "worker_id": null, "lease_token": null, "lease_until": null, "limits": {"timeout_s": 1800},
+            "recovery_not_before": far as f64,
+            "quota_wait": {"until": far, "reason": "full", "prior_not_before": null}}),
+        );
+        let fake = Fake::default();
+        assert_eq!(job_of(&take(&mut w, "worker-1", &fake)), None, "held by the park");
+        let release = crate::engine::decide(
+            &mut w.ctx(),
+            crate::engine::Submission::new(
+                crate::engine::Command::Account(crate::command::account::Cmd::Unpark {
+                    step_id: "job-1".into(),
+                }),
+                crate::engine::Actor::new("system"),
+            ),
+        )
+        .expect("a release is accepted with the flag off");
+        w.commit(&release);
+        assert_eq!(
+            job_of(&take(&mut w, "worker-1", &fake)).expect("granted")["id"],
+            "job-1"
+        );
     }
 
     /// Plays the existing claim fixtures: a policy route, a router ticket answered and granted, a trusted command
