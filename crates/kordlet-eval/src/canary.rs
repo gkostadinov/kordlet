@@ -12,9 +12,14 @@
 //! pointer back in one journaled move (`crate::rollback`). A scope whose promotions are paused (the sealed audit
 //! failed) starts no canary.
 //!
-//! Everything here acts only in `auto` (`crate::modes::serving`): in `off`, `observe` and `shadow` no canary starts,
-//! no card is assigned to a candidate, no outcome is counted and nothing graduates or rolls back. A scope that leaves
-//! `auto` mid-canary stops exposing new cards to the candidate; its in-flight cards keep their kits.
+//! Everything here but the rollback acts only in `auto` (`crate::modes::serving`): in `off`, `observe` and `shadow`
+//! no canary starts, no card is assigned to a candidate, no outcome is counted and nothing graduates. A scope that
+//! leaves `auto` while its rollout is open (the owner set another mode, custody isolation was lost, or the power test
+//! stopped passing) does not keep the candidate as an unwatched champion: [`Rollout::left_auto`] ends the rollout and
+//! rolls the pointer back to the champion before the promotion, through `crate::rollback::rollback`, which refuses
+//! when the pointer moved since (an owner's undo stands). A rollback only restores a kit already in force before, so
+//! it is allowed outside `auto`. Cards already running on the candidate finish on it; new cards get the champion
+//! restored.
 //!
 //! A rollout is persisted in `eval.db` as the loop fact `loop:rollout:<scope>`, so a restart resumes it.
 
@@ -127,7 +132,7 @@ pub struct Rollout {
     pub phase: Phase,
     pub canary_cards: u32,
     pub probation_cards: u32,
-    /// The trip that rolled it back, in plain words.
+    /// What rolled it back, in plain words: a monitor trip, or the scope leaving `auto`.
     pub tripped: Option<String>,
     monitors: Monitors,
     /// Cards that started while the rollout was open, with the kit they got (`None`: the less specific layers).
@@ -270,15 +275,33 @@ impl Rollout {
         }
     }
 
-    /// The pointer move that rolls the tripped rollout back, with its cause in plain words.
-    pub fn rollback(&self, pointer: &Pointer, mode: Mode) -> Result<Cmd, Refused> {
+    /// The pointer move that rolls the tripped rollout back, with its cause in plain words. Allowed in every mode
+    /// (`crate::rollback::rollback`); refused when the pointer moved since the promotion.
+    pub fn rollback(&self, pointer: &Pointer) -> Result<Cmd, Refused> {
         let trip = self.tripped.as_deref().ok_or(Refused::NoCause)?;
         rollback(
             pointer,
             &self.candidate,
             &format!("Rolled back kit {} {trip}.", short(&self.candidate)),
-            mode,
         )
+    }
+
+    /// The scope is in `mode`. When that is not `auto` and the rollout is still open (canary or probation), the
+    /// rollout ends and this answers the one pointer move back to the champion before the promotion, its cause
+    /// "learning for <scope> left auto during the canary of <variant>"; `Err(Refused::Moved)` when the pointer moved
+    /// since (the owner's undo stands and nothing is journaled). `None` in `auto` or once the rollout is over: there
+    /// is nothing to do. Cards already started keep their kits; new cards get the restored champion.
+    pub fn left_auto(&mut self, pointer: &Pointer, mode: Mode) -> Option<Result<Cmd, Refused>> {
+        if mode.serves() || !self.open() {
+            return None;
+        }
+        self.phase = Phase::RolledBack;
+        self.tripped = Some(format!(
+            "because learning for {} left auto during the canary of {}",
+            self.scope,
+            short(&self.candidate)
+        ));
+        Some(self.rollback(pointer))
     }
 
     /// Keeps the rollout in `store` (`loop:rollout:<scope>`).
@@ -413,7 +436,7 @@ mod tests {
         assert!(exposed <= EXPOSURE_LIMIT, "exposed {exposed} cards");
         assert_eq!(r.phase, Phase::RolledBack);
         assert!(r.tripped.as_deref().is_some_and(|t| t.starts_with("in its canary")));
-        let cmd = r.rollback(&kits.pointer("project:demo"), Mode::Auto).unwrap();
+        let cmd = r.rollback(&kits.pointer("project:demo")).unwrap();
         let journaled = kits.journaled.len();
         kits.submit(cmd, 3 * DAY).unwrap();
         assert_eq!(kits.journaled.len(), journaled + 1, "one journaled pointer move");
@@ -476,7 +499,7 @@ mod tests {
         );
         assert_eq!(r.kit_for("after", Mode::Auto), a);
         assert!(
-            r.rollback(&kits.pointer("project:demo"), Mode::Auto)
+            r.rollback(&kits.pointer("project:demo"))
                 .is_ok_and(|c| matches!(c, Cmd::SetChampion { ref variant, .. } if *variant == a))
         );
         // A healthy rollout settles: graduation, then twenty probation cards.
@@ -567,19 +590,150 @@ mod tests {
         );
         assert_eq!(r.tick(Mode::Observe, TsUs(30 * DAY)), Step::Inert);
         assert_eq!(r, held, "nothing counted, nothing graduated");
-        assert!(matches!(
-            r.rollback(&kits.pointer("project:demo"), Mode::Observe),
-            Err(Refused::NoCause) | Err(Refused::Inert(_))
-        ));
+        assert_eq!(
+            r.rollback(&kits.pointer("project:demo")),
+            Err(Refused::NoCause),
+            "nothing tripped, nothing to roll back"
+        );
+        // A trip seen in auto is still rolled back after the scope left auto: a rollback is a safety action.
         let mut tripped = held.clone();
         assert!(matches!(
             tripped.observe(&in_slice_card, &critical, Mode::Auto, TsUs(3 * DAY)),
             Step::Tripped(_)
         ));
+        assert!(
+            tripped
+                .rollback(&kits.pointer("project:demo"))
+                .is_ok_and(|c| matches!(c, Cmd::SetChampion { ref variant, .. } if *variant == a))
+        );
+    }
+
+    /// The cause of the scope's third pointer move (owner's champion, promotion, rollback).
+    fn third_cause(kits: &Kits) -> String {
+        let doc = kits
+            .view
+            .entity(kordlet_types::EntityKind::new("kit"), "project:demo")
+            .unwrap();
+        doc["history"][2]["cause"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_scope_that_leaves_auto_mid_canary_rolls_back_once_and_a_running_card_keeps_its_kit() {
+        for mode in [Mode::Observe, Mode::Off, Mode::Shadow] {
+            let mut kits = Kits::new();
+            let mut r = started(&mut kits);
+            let (a, b) = (Some("a".repeat(64)), Some("b".repeat(64)));
+            let running = (0..200)
+                .map(|n| format!("r-{n}"))
+                .find(|id| in_slice(id, "project:demo"))
+                .unwrap();
+            assert_eq!(r.kit_for(&running, Mode::Auto), b, "started on the candidate");
+            assert_eq!(
+                r.left_auto(&kits.pointer("project:demo"), Mode::Auto),
+                None,
+                "in auto the canary runs on"
+            );
+            // The scope leaves auto (the owner, lost isolation or a failing power test) while the canary runs.
+            let before = kits.journaled.len();
+            let cmd = r.left_auto(&kits.pointer("project:demo"), mode).unwrap().unwrap();
+            kits.submit(cmd, 3 * DAY).unwrap();
+            assert_eq!(kits.journaled.len(), before + 1, "one journaled pointer move");
+            let pointer = kits.pointer("project:demo");
+            assert_eq!(pointer.champion, a, "the champion before the promotion");
+            assert_eq!(pointer.latest().unwrap().reason, "rolled_back");
+            let cause = third_cause(&kits);
+            assert!(
+                cause.contains("learning for project:demo left auto during the canary of bbbbbbbbbbbb"),
+                "{cause}"
+            );
+            assert_eq!(r.phase, Phase::RolledBack);
+            assert!(!r.open(), "the rollout ended");
+            // Once: nothing more to do, in this mode or back in auto.
+            assert_eq!(r.left_auto(&kits.pointer("project:demo"), mode), None);
+            assert_eq!(r.left_auto(&kits.pointer("project:demo"), Mode::Auto), None);
+            assert!(matches!(
+                r.rollback(&kits.pointer("project:demo")),
+                Err(Refused::Moved(_))
+            ));
+            // The running card finishes on the kit it started with; new cards get the restored champion.
+            assert_eq!(r.kit_for(&running, mode), b);
+            assert!((0..200).all(|n| r.kit_for(&format!("n-{n}"), mode) == a));
+            assert!(
+                (0..200).all(|n| r.kit_for(&format!("m-{n}"), Mode::Auto) == a),
+                "the canary never resumes"
+            );
+            // Outside auto nothing else is promoted, canaried, graduated or reverted.
+            assert_eq!(r.tick(mode, TsUs(30 * DAY)), Step::Inert);
+            assert_eq!(r.tick(Mode::Auto, TsUs(30 * DAY)), Step::Nothing);
+            let candidate = "b".repeat(64);
+            assert!(matches!(
+                Rollout::start(&pointer, &candidate, &pass(), &history(11), mode, false, TsUs(3 * DAY)),
+                Err(NotStarted::Inert(_))
+            ));
+            assert!(matches!(
+                crate::rollback::revert_to(&pointer, b.clone(), "revert", mode),
+                Err(Refused::Inert(_))
+            ));
+            assert_eq!(kits.journaled.len(), before + 1, "nothing else journaled");
+        }
+    }
+
+    #[test]
+    fn a_scope_that_leaves_auto_on_probation_rolls_back_and_a_settled_one_does_not() {
+        let mut kits = Kits::new();
+        let mut r = started(&mut kits);
+        assert_eq!(r.tick(Mode::Auto, TsUs(9 * DAY + 1)), Step::Graduated);
+        let cmd = r
+            .left_auto(&kits.pointer("project:demo"), Mode::Observe)
+            .unwrap()
+            .unwrap();
+        kits.submit(cmd, 10 * DAY).unwrap();
+        assert_eq!(kits.pointer("project:demo").champion, Some("a".repeat(64)));
+        assert_eq!(r.phase, Phase::RolledBack);
+        // A rollout that settled made the candidate the champion for good: leaving auto then moves nothing.
+        let mut kits = Kits::new();
+        let mut r = started(&mut kits);
+        r.phase = Phase::Settled;
+        assert_eq!(r.left_auto(&kits.pointer("project:demo"), Mode::Observe), None);
+        assert_eq!(r.phase, Phase::Settled);
+    }
+
+    #[test]
+    fn leaving_auto_after_the_owner_undid_the_promotion_refuses_the_rollback_and_changes_nothing() {
+        let mut kits = Kits::new();
+        let mut r = started(&mut kits);
+        let b = Some("b".repeat(64));
+        let running = (0..200)
+            .map(|n| format!("u-{n}"))
+            .find(|id| in_slice(id, "project:demo"))
+            .unwrap();
+        assert_eq!(r.kit_for(&running, Mode::Auto), b);
+        // The owner undoes the promotion to a kit of their own, then sets the scope to observe.
+        let c = "c".repeat(64);
+        kits.submit(
+            Cmd::SetChampion {
+                scope: "project:demo".into(),
+                variant: Some(c.clone()),
+                reason: "owner".into(),
+                cause: None,
+                by: "owner".into(),
+                expect_latest_us: None,
+            },
+            3 * DAY,
+        )
+        .unwrap();
+        let before = kits.journaled.len();
+        let pointer = kits.pointer("project:demo");
         assert!(matches!(
-            tripped.rollback(&kits.pointer("project:demo"), Mode::Observe),
-            Err(Refused::Inert(_))
+            r.left_auto(&pointer, Mode::Observe),
+            Some(Err(Refused::Moved(_)))
         ));
+        assert_eq!(kits.journaled.len(), before, "nothing journaled");
+        assert_eq!(kits.pointer("project:demo"), pointer, "the owner's undo stands");
+        assert_eq!(kits.pointer("project:demo").champion, Some(c));
+        assert!(!r.open(), "the rollout ended all the same");
+        assert_eq!(r.left_auto(&pointer, Mode::Observe), None, "and is not retried");
+        assert_eq!(r.kit_for(&running, Mode::Observe), b, "the running card keeps its kit");
     }
 
     #[test]

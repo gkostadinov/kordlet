@@ -11,8 +11,11 @@
 //! gate window, so the gate can tell a real improvement from noise there before it may promote anything. A scope
 //! with no stored curve or volume has no evidence and stays out of `auto`.
 //!
-//! Only `auto` serves: [`serving`] is the one check the canary, the monitors' rollback and the sealed audit make
-//! before they act, so in `off`, `observe` and `shadow` nothing is promoted, canaried or rolled back.
+//! Only `auto` serves: [`serving`] is the one check the canary and the sealed audit make before they act, so in
+//! `off`, `observe` and `shadow` nothing is promoted, canaried or reverted. A rollback is the one exception: it only
+//! restores the kit in force before the loop's own promotion, so it is allowed in every mode, and a scope that leaves
+//! `auto` while a canary is in flight is rolled back (`crate::canary::Rollout::left_auto`) instead of keeping an
+//! unwatched candidate as its champion.
 
 use std::collections::BTreeMap;
 
@@ -53,7 +56,8 @@ impl Mode {
         matches!(self, Mode::Shadow | Mode::Auto)
     }
 
-    /// Whether the loop may change what live cards are served: promote, canary, roll back, revert. Only `auto`.
+    /// Whether the loop may change what live cards are served: promote, canary, revert. Only `auto`. (A rollback to
+    /// the kit in force before is a safety action allowed in every mode, `crate::rollback::rollback`.)
     pub fn serves(self) -> bool {
         self == Mode::Auto
     }
@@ -61,7 +65,7 @@ impl Mode {
 
 /// The loop was asked to act in a scope whose mode does not serve: nothing happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the scope is in {0}: nothing is promoted, canaried or rolled back")]
+#[error("the scope is in {0}: nothing is promoted, canaried or reverted")]
 pub struct Inert(pub &'static str);
 
 /// The check every serving action makes first: `Ok` only in `auto`.

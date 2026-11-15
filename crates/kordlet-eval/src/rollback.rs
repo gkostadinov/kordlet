@@ -7,8 +7,11 @@
 //! scope's latest move: if anything moved the pointer since (the owner's undo, another rollback), the command is
 //! refused by the domain instead of overwriting the newer move.
 //!
-//! Only a scope in `auto` is rolled back by the loop ([`crate::modes::serving`]); in any other mode nothing moves
-//! here. The owner's undo (`POST /api/v2/learning/<id>/undo`) is separate and always available.
+//! A rollback ([`rollback`]) only restores the kit that was in force before the loop's own promotion, so it is a
+//! safety action allowed in every mode: a monitor trip, or a scope leaving `auto` while a canary is in flight
+//! (`crate::canary::Rollout::left_auto`), rolls the pointer back whatever the scope's mode is now. Every other move
+//! here, the sealed audit's revert ([`revert_to`]) included, is made only in `auto` ([`crate::modes::serving`]). The
+//! owner's undo (`POST /api/v2/learning/<id>/undo`) is separate and always available.
 
 use std::collections::BTreeMap;
 
@@ -85,10 +88,10 @@ pub enum Refused {
 }
 
 /// Rolls `scope` back from `variant`, the kit the loop promoted, to the champion before it: one pointer move with
-/// its plain-language `cause`. Refused unless the scope is in `auto` and the latest move is still the loop's
-/// promotion of `variant`.
-pub fn rollback(pointer: &Pointer, variant: &str, cause: &str, mode: Mode) -> Result<Cmd, Refused> {
-    serving(mode)?;
+/// its plain-language `cause`. Refused unless the latest move is still the loop's promotion of `variant`, so an
+/// owner's undo or any newer move is never overwritten. Allowed in every mode: it only restores a kit already in
+/// force before.
+pub fn rollback(pointer: &Pointer, variant: &str, cause: &str) -> Result<Cmd, Refused> {
     let latest = pointer
         .latest()
         .ok_or_else(|| Refused::Moved("the scope has no champion history".into()))?;
@@ -310,14 +313,15 @@ mod tests {
         promote(&mut kits, "project:demo", &b, 2);
         let before = kits.journaled.len();
         let cause = "first-pass test failures rose above the champion's 20% after 9 cards";
-        // Inert outside auto: nothing moves.
+        // A rollback needs no mode: it only restores the kit in force before, so it is built whatever the mode.
+        // The sealed audit's revert to any other kit stays inert outside auto.
         for mode in [Mode::Off, Mode::Observe, Mode::Shadow] {
             assert!(matches!(
-                rollback(&kits.pointer("project:demo"), &b, cause, mode),
+                revert_to(&kits.pointer("project:demo"), Some(a.clone()), cause, mode),
                 Err(Refused::Inert(_))
             ));
         }
-        let cmd = rollback(&kits.pointer("project:demo"), &b, cause, Mode::Auto).unwrap();
+        let cmd = rollback(&kits.pointer("project:demo"), &b, cause).unwrap();
         kits.submit(cmd.clone(), 3).unwrap();
         assert_eq!(kits.journaled.len(), before + 1, "one journaled event");
         let Event::Kit(KitEvent::ChampionSet(e)) = &kits.journaled[before].event else {
@@ -330,12 +334,12 @@ mod tests {
         assert_eq!(kits.pointer("project:demo").champion, Some(a.clone()));
         // The same rollback again is refused: the latest move is no longer the promotion of b.
         assert!(matches!(
-            rollback(&kits.pointer("project:demo"), &b, cause, Mode::Auto),
+            rollback(&kits.pointer("project:demo"), &b, cause),
             Err(Refused::Moved(_))
         ));
         // A stale command (built before the owner moved the pointer) is refused by the domain.
         promote(&mut kits, "project:demo", &b, 4);
-        let stale = rollback(&kits.pointer("project:demo"), &b, cause, Mode::Auto).unwrap();
+        let stale = rollback(&kits.pointer("project:demo"), &b, cause).unwrap();
         kits.submit(
             Cmd::SetChampion {
                 scope: "project:demo".into(),
