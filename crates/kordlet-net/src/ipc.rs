@@ -563,10 +563,30 @@ fn accept(listener: &mut LocalListener) -> Option<Conn> {
     }
 }
 
+/// Whether the directory of a Unix socket is the caller's own and private (owned by this user, no access for group or
+/// others): a socket anyone could have put there is never trusted with a request.
+#[cfg(unix)]
+fn private_socket_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let meta = std::fs::metadata(parent)?;
+    if meta.uid() != kordlet_proc::peer::current_uid() || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the socket's directory is not this user's private directory",
+        ));
+    }
+    Ok(())
+}
+
 fn connect(endpoint: &Endpoint) -> Result<Stream, IpcError> {
     match endpoint {
         #[cfg(unix)]
         Endpoint::Unix(path) => {
+            private_socket_dir(path).map_err(IpcError::Connect)?;
             let s = std::os::unix::net::UnixStream::connect(path).map_err(IpcError::Connect)?;
             s.set_read_timeout(Some(IO_TIMEOUT)).map_err(IpcError::Io)?;
             s.set_write_timeout(Some(IO_TIMEOUT)).map_err(IpcError::Io)?;
@@ -997,7 +1017,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_listener_bound_elsewhere_is_served_and_its_socket_is_left_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.path().join("outer.sock");
         let raw = std::os::unix::net::UnixListener::bind(&path).unwrap();
         raw.set_nonblocking(true).unwrap();
@@ -1008,6 +1030,36 @@ mod tests {
         stopper.stop();
         server.join().unwrap();
         assert!(path.exists(), "the socket file belongs to whoever bound it");
+    }
+
+    // A client never sends a request to a socket whose directory others may write: one anyone could have put there.
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_in_a_directory_others_may_use_is_not_called() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let open = dir.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        let path = open.join("s.sock");
+        let raw = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        raw.set_nonblocking(true).unwrap();
+        let listener = LocalListener::from_unix(raw, &path).unwrap();
+        let (stopper, stats) = (listener.stopper(), listener.stats());
+        let server = std::thread::spawn(move || serve(listener, PeerRule::same_user(), |_: &PeerCred, v: Value| v));
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            call(&Endpoint::Unix(path.clone()), &json!(1)),
+            Err(IpcError::Connect(_))
+        ));
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            call(&Endpoint::Unix(path.clone()), &json!(1)).unwrap(),
+            json!(1),
+            "the control"
+        );
+        stopper.stop();
+        server.join().unwrap();
+        assert_eq!(stats.served.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -135,6 +135,12 @@ impl ModelTurns {
         }
     }
 
+    /// Ready while the controller's journaled custody fact is `isolated` (`crate::v2::learning::custody_isolation`), as
+    /// the production controller's relay is. It reads the journal: call it off the async threads.
+    pub fn custody_ready(journal: kordlet_journal::Journal) -> Arc<RelayReady> {
+        Arc::new(move || crate::v2::learning::custody_isolation(&journal).as_deref() == Some("isolated"))
+    }
+
     /// The same relay, ready only while `ready` says so.
     pub fn when(mut self, ready: Arc<RelayReady>) -> ModelTurns {
         self.ready = ready;

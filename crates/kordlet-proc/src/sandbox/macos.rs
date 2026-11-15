@@ -2,7 +2,10 @@
 //!
 //! The policy allows by default and then denies, because later rules win in SBPL: every write except the writable
 //! directories and the terminal devices, every read and write under the denied paths, and every network operation
-//! except to and from loopback. The policy text is built on every platform so it can be checked anywhere.
+//! except to and from loopback. Under [`NetPolicy::None`] (a candidate replay's tools) every network operation is
+//! denied, Unix sockets included, and so is every lookup of the services that hold or broker credentials
+//! ([`CREDENTIAL_SERVICES`], [`CREDENTIAL_SERVICE_PREFIXES`]). The policy text is built on every platform so it can be
+//! checked anywhere.
 
 use std::path::Path;
 
@@ -10,6 +13,23 @@ use super::profile::{FsPolicy, NetPolicy, SandboxProfile, real};
 
 /// The system helper that applies a Seatbelt profile.
 pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// The Mach services a session without network never looks up: the security server and keychain daemons, the
+/// authorization and local-authentication daemons, the token and account stores.
+pub const CREDENTIAL_SERVICES: &[&str] = &[
+    "com.apple.SecurityServer",
+    "com.apple.secd",
+    "com.apple.authd",
+    "com.apple.CoreAuthentication.daemon",
+    "com.apple.CoreAuthentication.agent",
+    "com.apple.sbd",
+    "com.apple.accountsd.accountmanager",
+    "com.apple.AccountPolicyHelper",
+    "com.apple.identityservicesd.desktop.auth",
+];
+
+/// Prefixes of further such services (`com.apple.securityd`, `com.apple.security.agent`, the token kit).
+pub const CREDENTIAL_SERVICE_PREFIXES: &[&str] = &["com.apple.security", "com.apple.ctkd", "com.apple.ctkahp"];
 
 /// An SBPL string literal.
 fn quote(path: &Path) -> String {
@@ -48,6 +68,19 @@ pub fn policy(profile: &SandboxProfile) -> String {
             "(deny file-read* file-write* (literal {q}) (subpath {q}))\n",
             q = quote(&path)
         ));
+    }
+    if profile.net == NetPolicy::None {
+        p.push_str("(deny network*)\n");
+        let names: Vec<String> = CREDENTIAL_SERVICES
+            .iter()
+            .map(|s| format!("(global-name \"{s}\")"))
+            .chain(
+                CREDENTIAL_SERVICE_PREFIXES
+                    .iter()
+                    .map(|s| format!("(global-name-prefix \"{s}\")")),
+            )
+            .collect();
+        p.push_str(&format!("(deny mach-lookup {})\n", names.join(" ")));
     }
     if profile.net == NetPolicy::LoopbackOnly {
         p.push_str("(deny network*)\n");
@@ -88,12 +121,39 @@ mod tests {
         assert!(!ro.contains("(subpath \"/no/such/ws\")"));
         let open = policy(&SandboxProfile::bypass());
         assert_eq!(open, "(version 1)\n(allow default)\n");
+        let none = policy(&SandboxProfile::replay("/no/such/ws"));
+        assert!(none.contains("(deny network*)"));
+        assert!(!none.contains("(allow network"), "no network rule is opened again");
+        assert!(none.contains("(deny mach-lookup (global-name \"com.apple.SecurityServer\")"));
+        assert!(none.contains("(global-name-prefix \"com.apple.security\")"));
     }
 
     #[cfg(target_os = "macos")]
     mod live {
         use super::super::*;
         use std::fs;
+
+        /// A child process listening on a loopback TCP port and on a Unix socket at `sock` (kordlet-proc binds no socket
+        /// itself); answers it with the port.
+        fn listeners(sock: &std::path::Path) -> (std::process::Child, u16) {
+            use std::io::BufRead as _;
+            let script = "import socket, sys, time\n\
+                          t = socket.socket(); t.bind(('127.0.0.1', 0)); t.listen()\n\
+                          u = socket.socket(socket.AF_UNIX); u.bind(sys.argv[1]); u.listen()\n\
+                          print(t.getsockname()[1], flush=True)\n\
+                          time.sleep(120)\n";
+            let mut child = std::process::Command::new("python3")
+                .args(["-I", "-c", script])
+                .arg(sock)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            (child, line.trim().parse().unwrap())
+        }
 
         fn sh(profile: &SandboxProfile, script: &str) -> std::process::Output {
             command(profile, &["/bin/sh".into(), "-c".into(), script.into()])
@@ -152,6 +212,51 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr).contains("not permitted"),
                 "{out:?}"
             );
+        }
+
+        // A replay's tools reach no socket at all: not a loopback port another process listens on, not a Unix socket,
+        // and they cannot look up the keychain's services.
+        #[test]
+        fn no_network_refuses_a_loopback_port_a_unix_socket_and_the_keychain() {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("ws");
+            fs::create_dir(&ws).unwrap();
+            let sock = dir.path().join("s.sock");
+            let (mut held, port) = listeners(&sock);
+            let replay = SandboxProfile::replay(&ws);
+            let loopback = SandboxProfile::workspace_write(&ws, vec![]);
+            let tcp_try = format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
+            assert!(
+                sh(&loopback, &tcp_try).status.success(),
+                "the control: loopback is reachable otherwise"
+            );
+            let out = sh(&replay, &tcp_try);
+            assert!(!out.status.success(), "{out:?}");
+            let unix_try = format!(
+                "/usr/bin/python3 -I -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect(\"{}\")'",
+                sock.display()
+            );
+            assert!(
+                sh(&loopback, &unix_try).status.success(),
+                "the control: the Unix socket is reachable otherwise"
+            );
+            let out = sh(&replay, &unix_try);
+            assert!(!out.status.success(), "{out:?}");
+            assert!(
+                sh(&loopback, "/usr/bin/security list-keychains").status.success(),
+                "the control"
+            );
+            let keychain = sh(&replay, "/usr/bin/security list-keychains");
+            assert!(
+                !keychain.status.success(),
+                "the keychain's services cannot be looked up: {keychain:?}"
+            );
+            assert!(
+                sh(&replay, "/usr/bin/true").status.success(),
+                "a toolchain command still runs"
+            );
+            let _ = held.kill();
+            let _ = held.wait();
         }
 
         #[test]

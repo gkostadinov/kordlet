@@ -27,6 +27,11 @@ pub enum NetPolicy {
     /// Loopback only. On macOS any loopback address and port; on Linux Landlock filters TCP by port only, so the
     /// profile's `loopback_ports` are the only TCP ports that may be connected to (on any address).
     LoopbackOnly,
+    /// No network at all: no socket of any family, so no loopback port and no Unix socket (an SSH agent, a container
+    /// engine, another session's proxy). On macOS every network operation is denied, and so is every lookup of the
+    /// security, keychain and credential services; on Linux the sandbox refuses the `socket` system call (seccomp). A
+    /// candidate replay's tools run so: its model turns are relayed by the worker process, never by a tool.
+    None,
     /// No network restriction.
     Unrestricted,
 }
@@ -88,6 +93,34 @@ fn standard_denies() -> Vec<PathBuf> {
     out
 }
 
+/// System places a replay never reads: the system's SSH and Kordlet configuration and the superuser's home.
+pub const SYSTEM_DENIES: &[&str] = &[
+    "/etc/ssh",
+    "/etc/kordlet",
+    "/var/lib/kordlet",
+    "/root",
+    "/Library/Application Support/kordlet",
+    "/private/var/root",
+];
+
+/// What a replay denies beyond the standard denies: [`SYSTEM_DENIES`] and every other user's home directory (each
+/// sibling of `$HOME` but the shared folders).
+pub fn replay_denies() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = SYSTEM_DENIES.iter().map(PathBuf::from).collect();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && let Some(parent) = home.parent()
+    {
+        for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if path != home && name != "Shared" && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
 impl SandboxProfile {
     /// Reads anywhere but the denied paths, writes nowhere, loopback only.
     pub fn read_only(workspace: impl Into<PathBuf>) -> Self {
@@ -112,6 +145,16 @@ impl SandboxProfile {
             deny_paths: standard_denies(),
             loopback_ports: Vec::new(),
         }
+    }
+
+    /// The profile of a candidate replay's tools: writes in the workspace only, no network at all ([`NetPolicy::None`]),
+    /// and besides the standard denies, the other users' home directories and the system's credential and Kordlet
+    /// places ([`replay_denies`]). The caller adds the worker's own places.
+    pub fn replay(workspace: impl Into<PathBuf>) -> Self {
+        let mut profile = SandboxProfile::workspace_write(workspace, Vec::new());
+        profile.net = NetPolicy::None;
+        profile.deny_paths.extend(replay_denies());
+        profile
     }
 
     /// No sandbox. Only for an enrollment the owner marked so.
@@ -265,6 +308,16 @@ mod tests {
         assert!(!ro.is_bypass());
         let back = SandboxProfile::from_json(&ww.to_json()).unwrap();
         assert_eq!(back, ww);
+        let replay = SandboxProfile::replay("/w");
+        assert_eq!(replay.net, NetPolicy::None);
+        assert_eq!(replay.writable(), Some(vec![PathBuf::from("/w")]));
+        assert!(replay.loopback_ports.is_empty());
+        assert!(replay.deny_paths.iter().any(|p| p == Path::new("/etc/kordlet")));
+        assert!(
+            ww.deny_paths.iter().all(|p| replay.deny_paths.contains(p)),
+            "the standard denies too"
+        );
+        assert_eq!(SandboxProfile::from_json(&replay.to_json()).unwrap(), replay);
     }
 
     #[test]

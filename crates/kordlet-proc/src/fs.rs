@@ -143,6 +143,176 @@ pub fn write_regular(path: &Path, bytes: &[u8], max: u64) -> io::Result<()> {
     file.write_all(bytes)
 }
 
+/// The components of a relative path inside a directory: every one a plain name (no root, no `..`, no `.`).
+fn plain_components(rel: &Path) -> io::Result<Vec<&std::ffi::OsStr>> {
+    let mut out = Vec::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(name) => out.push(name),
+            std::path::Component::CurDir => {}
+            _ => return Err(not_regular("the path leaves its directory")),
+        }
+    }
+    if out.is_empty() {
+        return Err(not_regular("the path names no file"));
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+mod beneath {
+    use std::ffi::{CString, OsStr};
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    fn cstr(name: &OsStr) -> io::Result<CString> {
+        CString::new(name.as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in the path"))
+    }
+
+    fn owned(fd: libc::c_int) -> io::Result<OwnedFd> {
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just returned by the kernel and is owned by nobody else.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Opens the directory `root` (following links in `root` itself, which the caller chose).
+    pub fn open_root(root: &Path) -> io::Result<OwnedFd> {
+        let path = cstr(root.as_os_str())?;
+        // SAFETY: a NUL-terminated path and integer flags.
+        owned(unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) })
+    }
+
+    /// Opens the directory `name` in `dir`, never through a link; makes it first when `create` and it is missing.
+    pub fn open_dir_at(dir: &OwnedFd, name: &OsStr, create: bool) -> io::Result<OwnedFd> {
+        let name = cstr(name)?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: an open directory descriptor, a NUL-terminated name and integer flags.
+        match owned(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) }) {
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+                // SAFETY: as above, with a mode.
+                if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o755) } != 0 {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(e);
+                    }
+                }
+                // SAFETY: as above.
+                owned(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) })
+            }
+            other => other,
+        }
+    }
+
+    /// Opens the file `name` in `dir` with `flags`, never through a link and never blocked by a FIFO.
+    pub fn open_file_at(dir: &OwnedFd, name: &OsStr, flags: libc::c_int) -> io::Result<std::fs::File> {
+        let name = cstr(name)?;
+        let flags = flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        // SAFETY: an open directory descriptor, a NUL-terminated name, integer flags and a mode.
+        let fd = owned(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o644 as libc::c_uint) })?;
+        Ok(std::fs::File::from(fd))
+    }
+
+    /// Removes the file `name` from `dir`; a missing one is not an error.
+    pub fn unlink_at(dir: &OwnedFd, name: &OsStr) -> io::Result<()> {
+        let name = cstr(name)?;
+        // SAFETY: an open directory descriptor and a NUL-terminated name.
+        if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The directory that holds `rel` beneath `root`, reached one component at a time from `root`'s descriptor and never
+/// through a link (made on the way when `create`), and the file's own name.
+#[cfg(unix)]
+fn parent_beneath(root: &Path, rel: &Path, create: bool) -> io::Result<(std::os::fd::OwnedFd, std::ffi::OsString)> {
+    let parts = plain_components(rel)?;
+    let (name, dirs) = parts
+        .split_last()
+        .ok_or_else(|| not_regular("the path names no file"))?;
+    let mut dir = beneath::open_root(root)?;
+    for part in dirs {
+        dir = beneath::open_dir_at(&dir, part, create)?;
+    }
+    Ok((dir, name.to_os_string()))
+}
+
+/// [`read_regular`] of `rel` beneath `root`: every directory on the way opened from `root`'s descriptor with
+/// `O_NOFOLLOW`, so a link swapped in anywhere on the path is refused, not followed.
+pub fn read_beneath(root: &Path, rel: &Path, max: u64) -> io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let (dir, name) = parent_beneath(root, rel, false)?;
+        let file = beneath::open_file_at(&dir, &name, libc::O_RDONLY)?;
+        check_regular(&file, max)?;
+        let mut out = Vec::new();
+        file.take(max.saturating_add(1)).read_to_end(&mut out)?;
+        if out.len() as u64 > max {
+            return Err(not_regular("the file is larger than may be read"));
+        }
+        Ok(out)
+    }
+    #[cfg(not(unix))]
+    {
+        plain_components(rel)?;
+        read_regular(&root.join(rel), max)
+    }
+}
+
+/// [`write_regular`] of `rel` beneath `root`, the same way as [`read_beneath`]: the directories on the way are made
+/// when `create_dirs`, each one never through a link.
+pub fn write_beneath(root: &Path, rel: &Path, bytes: &[u8], max: u64, create_dirs: bool) -> io::Result<()> {
+    if bytes.len() as u64 > max {
+        return Err(not_regular("the content is larger than may be written"));
+    }
+    #[cfg(unix)]
+    {
+        let (dir, name) = parent_beneath(root, rel, create_dirs)?;
+        let mut file = beneath::open_file_at(&dir, &name, libc::O_WRONLY | libc::O_CREAT)?;
+        check_regular(&file, u64::MAX)?;
+        file.set_len(0)?;
+        file.write_all(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        plain_components(rel)?;
+        let path = root.join(rel);
+        if create_dirs && let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_regular(&path, bytes, max)
+    }
+}
+
+/// Removes the file `rel` beneath `root`, reached as [`read_beneath`] reaches it; a missing one is not an error.
+pub fn remove_beneath(root: &Path, rel: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        match parent_beneath(root, rel, false) {
+            Ok((dir, name)) => beneath::unlink_at(&dir, &name),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        plain_components(rel)?;
+        match std::fs::remove_file(root.join(rel)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Flushes a file's data to its storage the way Python's `os.fsync` does: a plain `fsync` on Unix (accepted by network
 /// filesystems that refuse macOS's `F_FULLFSYNC`), `FlushFileBuffers` elsewhere.
 pub fn sync_file(file: &std::fs::File) -> io::Result<()> {
@@ -388,6 +558,45 @@ fn copy_file(src: &Path, dst: &Path, all_cloned: &mut bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Beneath a root, every directory on the way is opened without following a link: a link swapped in for a
+    // directory, or for the file, is refused for reading, writing and removing; `..` and absolute paths are refused;
+    // directories are made on the way only when asked.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_beneath_a_root_never_goes_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("f"), b"secret").unwrap();
+        write_beneath(&root, Path::new("a/b/c.txt"), b"one", 16, true).unwrap();
+        assert_eq!(read_beneath(&root, Path::new("a/b/c.txt"), 16).unwrap(), b"one");
+        assert!(
+            write_beneath(&root, Path::new("x/y.txt"), b"one", 16, false).is_err(),
+            "no directory made"
+        );
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        assert!(read_beneath(&root, Path::new("link/f"), 16).is_err());
+        assert!(write_beneath(&root, Path::new("link/f"), b"x", 16, false).is_err());
+        assert!(write_beneath(&root, Path::new("link/new"), b"x", 16, true).is_err());
+        assert!(remove_beneath(&root, Path::new("link/f")).is_err());
+        std::os::unix::fs::symlink(outside.join("f"), root.join("filelink")).unwrap();
+        assert!(read_beneath(&root, Path::new("filelink"), 16).is_err());
+        assert!(write_beneath(&root, Path::new("filelink"), b"x", 16, false).is_err());
+        assert_eq!(
+            std::fs::read(outside.join("f")).unwrap(),
+            b"secret",
+            "nothing was written through a link"
+        );
+        for bad in ["../outside/f", "/etc/hosts", ""] {
+            assert!(read_beneath(&root, Path::new(bad), 16).is_err(), "{bad}");
+        }
+        remove_beneath(&root, Path::new("a/b/c.txt")).unwrap();
+        remove_beneath(&root, Path::new("a/b/c.txt")).unwrap();
+        assert!(!root.join("a/b/c.txt").exists());
+    }
 
     // A regular file is read and written; a link, a FIFO, a file with a second hard link and an oversize file are
     // refused, and writing never follows a link or truncates a hard-linked file.

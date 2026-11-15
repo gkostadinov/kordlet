@@ -79,7 +79,24 @@ owner's approval. Under this topology:
   attempt's lease token. The controller hands each turn to the custody process, which attaches the key, so no key
   reaches a worker. Each lease frame opens once, also across restarts, and runs at most twelve hours.
 
+**Candidate replays.** A replay runs only on a worker whose beat, at most a minute old, attests all of the following,
+and only while custody is `isolated`:
+
+- macOS or Linux, the same system its registration names;
+- egress enforcement and a canary pass less than a day old;
+- that it runs as a dedicated OS user with no keychain items, SSH agent or other credentials.
+
+Dispatch checks this, and so does the model-turn route for every turn, which also caps a turn at the lease's own
+deadline. The replay's tools run with no network at all: no loopback port and no Unix socket. On macOS the profile
+denies every network operation and every lookup of the keychain and credential services; on Linux a seccomp filter
+refuses the `socket` call. They also cannot read the other users' homes, the system's credential and Kordlet places,
+or the worker's own token, state and other workspaces.
+
 ## Residual risks
+
+- **Replay attestation is the worker's own word.** Whoever holds a worker's token can claim egress enforcement, a
+  fresh canary and a dedicated user. Replays therefore trust enrolled workers: enroll a replay worker only on a
+  machine and OS user you set up for it.
 
 - **Subscription logins.** An agent CLI on a subscription login keeps its token where a process running as the
   same OS user can read it. Kordlet's OS profile cannot close this, because the CLI must read its own login and its

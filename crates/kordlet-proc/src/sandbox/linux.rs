@@ -9,6 +9,11 @@
 //! Landlock allows; it cannot deny below an allowed directory. Reads are therefore granted beneath every sibling on
 //! the way from `/` to each denied path, never beneath an ancestor of one. Network rules need ABI 4 and filter TCP by
 //! port only: under `LoopbackOnly` the session may connect to the profile's `loopback_ports` and bind nothing.
+//!
+//! Under `None` (a candidate replay's tools) Landlock is not enough: it does not cover a Unix socket bound to a path.
+//! The helper then also installs a seccomp filter ([`socket_filter`]) that refuses the `socket` system call of every
+//! family, and `io_uring_setup` (whose rings can make sockets), with `EACCES`, and stops a process of another
+//! architecture's system call table; `socketpair` stays, since its two ends reach nothing outside.
 
 #[cfg(target_os = "linux")]
 pub use imp::*;
@@ -92,6 +97,44 @@ mod imp {
         parent_fd: i32,
     }
 
+    /// The `seccomp_data` architecture of this build.
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH: u32 = 0xc000_003e;
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH: u32 = 0xc000_00b7;
+    /// `io_uring_setup`, the same number on both architectures.
+    const SYS_IO_URING_SETUP: u32 = 425;
+    /// x32 system calls carry this bit; none is allowed through.
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_JEQ_K: u16 = 0x15;
+    const BPF_JGE_K: u16 = 0x35;
+    const BPF_RET_K: u16 = 0x06;
+    const RET_KILL_PROCESS: u32 = 0x8000_0000;
+    const RET_ERRNO: u32 = 0x0005_0000;
+    const RET_ALLOW: u32 = 0x7fff_0000;
+
+    fn bpf(code: u16, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
+        libc::sock_filter { code, jt, jf, k }
+    }
+
+    /// The seccomp program of a session without network: another architecture is stopped; `socket` and
+    /// `io_uring_setup` (and any x32 call) answer `EACCES`; everything else is allowed.
+    pub fn socket_filter() -> Vec<libc::sock_filter> {
+        vec![
+            bpf(BPF_LD_W_ABS, 0, 0, 4),
+            bpf(BPF_JEQ_K, 1, 0, AUDIT_ARCH),
+            bpf(BPF_RET_K, 0, 0, RET_KILL_PROCESS),
+            bpf(BPF_LD_W_ABS, 0, 0, 0),
+            bpf(BPF_JGE_K, 3, 0, X32_SYSCALL_BIT),
+            bpf(BPF_JEQ_K, 2, 0, libc::SYS_socket as u32),
+            bpf(BPF_JEQ_K, 1, 0, SYS_IO_URING_SETUP),
+            bpf(BPF_RET_K, 0, 0, RET_ALLOW),
+            bpf(BPF_RET_K, 0, 0, RET_ERRNO | libc::EACCES as u32),
+        ]
+    }
+
     #[repr(C)]
     struct NetPortAttr {
         allowed_access: u64,
@@ -130,6 +173,8 @@ mod imp {
     pub struct Ruleset {
         fd: OwnedFd,
         enforcement: Enforcement,
+        /// The socket filter of a session without network, built before `fork`.
+        sockets: Option<Vec<libc::sock_filter>>,
     }
 
     fn open_path(path: &Path) -> io::Result<OwnedFd> {
@@ -178,7 +223,8 @@ mod imp {
         pub fn build(profile: &SandboxProfile) -> Result<Ruleset, SandboxError> {
             let abi = abi().ok_or_else(|| SandboxError::Unsupported("this kernel has no Landlock".into()))?;
             let handled_fs = fs_mask(abi);
-            let net_enforced = profile.net == NetPolicy::LoopbackOnly && abi >= 4;
+            let no_network = profile.net == NetPolicy::None;
+            let net_enforced = matches!(profile.net, NetPolicy::LoopbackOnly | NetPolicy::None) && abi >= 4;
             let attr = RulesetAttr {
                 handled_access_fs: handled_fs,
                 handled_access_net: if net_enforced {
@@ -210,8 +256,9 @@ mod imp {
                 fd,
                 enforcement: Enforcement {
                     fs: true,
-                    net: net_enforced || profile.net != NetPolicy::LoopbackOnly,
+                    net: net_enforced || no_network || profile.net == NetPolicy::Unrestricted,
                 },
+                sockets: no_network.then(socket_filter),
             };
             let writable = profile.writable().unwrap_or_else(|| vec![PathBuf::from("/")]);
             for root in read_roots(&profile.deny_paths) {
@@ -226,7 +273,7 @@ mod imp {
                     (READ_FILE | WRITE_FILE | TRUNCATE | IOCTL_DEV) & handled_fs,
                 )?;
             }
-            if net_enforced {
+            if net_enforced && !no_network {
                 for port in &profile.loopback_ports {
                     ruleset.add_port(*port)?;
                 }
@@ -291,8 +338,9 @@ mod imp {
             self.enforcement
         }
 
-        /// Restricts the calling thread (and everything it later executes). Only `prctl` and
-        /// `landlock_restrict_self`: async-signal-safe, so it may run between `fork` and `exec`.
+        /// Restricts the calling thread (and everything it later executes). Only `prctl` (no new privileges, and the
+        /// prebuilt socket filter of a session without network) and `landlock_restrict_self`: async-signal-safe, so it
+        /// may run between `fork` and `exec`.
         pub fn restrict_self(&self) -> io::Result<()> {
             // SAFETY: plain system calls with integer arguments.
             unsafe {
@@ -301,6 +349,20 @@ mod imp {
                 }
                 if libc::syscall(libc::SYS_landlock_restrict_self, self.fd.as_raw_fd(), 0u32) != 0 {
                     return Err(io::Error::last_os_error());
+                }
+                if let Some(filter) = &self.sockets {
+                    let prog = libc::sock_fprog {
+                        len: filter.len() as u16,
+                        filter: filter.as_ptr() as *mut libc::sock_filter,
+                    };
+                    if libc::prctl(
+                        libc::PR_SET_SECCOMP,
+                        libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                        &prog as *const libc::sock_fprog,
+                    ) != 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
             }
             Ok(())
@@ -335,6 +397,28 @@ mod imp {
         use super::*;
         use std::fs;
         use std::process::Command;
+
+        /// A child process listening on a loopback TCP port and on a Unix socket at `sock` (kordlet-proc binds no socket
+        /// itself); answers it with the port.
+        fn listeners(sock: &std::path::Path) -> (std::process::Child, u16) {
+            use std::io::BufRead as _;
+            let script = "import socket, sys, time\n\
+                          t = socket.socket(); t.bind(('127.0.0.1', 0)); t.listen()\n\
+                          u = socket.socket(socket.AF_UNIX); u.bind(sys.argv[1]); u.listen()\n\
+                          print(t.getsockname()[1], flush=True)\n\
+                          time.sleep(120)\n";
+            let mut child = std::process::Command::new("python3")
+                .args(["-I", "-c", script])
+                .arg(sock)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            (child, line.trim().parse().unwrap())
+        }
 
         /// Runs a shell script under the ruleset, applied between fork and exec as the helper would apply it before
         /// its own exec. Returns `None` on a kernel without Landlock, after checking that it reports `unsupported`.
@@ -412,6 +496,45 @@ mod imp {
                 String::from_utf8_lossy(&out.stderr).contains("Permission denied"),
                 "{out:?}"
             );
+        }
+
+        // A replay's tools reach no socket: not a loopback port another process listens on, not a Unix socket bound to
+        // a path (which Landlock does not cover); the same scripts reach both under a loopback profile.
+        #[test]
+        fn no_network_refuses_a_loopback_port_and_a_unix_socket() {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("ws");
+            fs::create_dir(&ws).unwrap();
+            let sock = dir.path().join("s.sock");
+            let (mut held, port) = listeners(&sock);
+            let unix_try = format!(
+                "python3 -I -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect(\"{}\")'",
+                sock.display()
+            );
+            let tcp_try = format!("python3 -I -c 'import socket; socket.create_connection((\"127.0.0.1\", {port}))'");
+            let mut loopback = SandboxProfile::workspace_write(&ws, vec![]);
+            loopback.loopback_ports.push(port);
+            let Some(control) = sh(&loopback, &unix_try) else {
+                eprintln!("skipped: this kernel has no Landlock");
+                let _ = held.kill();
+                return;
+            };
+            assert!(control.status.success(), "the control: {control:?}");
+            let replay = SandboxProfile::replay(&ws);
+            for script in [&unix_try, &tcp_try] {
+                let out = sh(&replay, script).unwrap();
+                assert!(!out.status.success(), "{script}: {out:?}");
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains("Permission denied"),
+                    "{out:?}"
+                );
+            }
+            assert!(
+                sh(&replay, "true").unwrap().status.success(),
+                "a toolchain command still runs"
+            );
+            let _ = held.kill();
+            let _ = held.wait();
         }
 
         #[test]

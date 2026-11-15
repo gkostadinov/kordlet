@@ -249,17 +249,27 @@ fn v1_classify(result: &Value, stage: &str) -> (Option<FailureCode>, Option<Gate
     (classified.failure, classified.gate)
 }
 
-/// The memory store beside the journal (`memory.db`). A store that does not open leaves the controller running
-/// without memory, and says so.
 /// The relay of a worker's brokered model turns to the custody process on this host (`[custody] fx_socket`): each
-/// turn of an attempt goes to the session the custody process holds for that attempt (`broker::session_for`), the call
+/// turn of an attempt goes to the session the custody process holds for that attempt (`broker::session_for`), opened
+/// first by the controller's custody sessions (`fx_sessions::FxSessions::ensure`) when the sweep has not yet, the call
 /// giving up at the route's wait, and only while the controller's journaled custody fact is `isolated`; otherwise the
 /// route answers that it is unavailable. `None` without a socket.
-fn model_turns(custody: &config::Custody, journal: &Journal) -> Option<kordlet_api::state::ModelTurns> {
+fn model_turns(
+    custody: &config::Custody,
+    journal: &Journal,
+    controller: &kordlet_controller::Handle,
+) -> Option<kordlet_api::state::ModelTurns> {
     let socket = custody.fx_socket.clone()?;
+    let controller = controller.clone();
     let relay = Arc::new(
         move |attempt: &kordlet_types::link::AttemptRef, body: &Value, wait: std::time::Duration| {
             use kordlet_exec::apiloop::transport::TurnRelay as _;
+            if let Some(sessions) = controller
+                .service_state("fx_sessions")
+                .and_then(|s| s.downcast::<kordlet_controller::fx_sessions::FxSessions>().ok())
+            {
+                sessions.ensure(attempt)?;
+            }
             kordlet_exec::apiloop::transport::FxTurns {
                 endpoint: kordlet_net::ipc::Endpoint::Unix(socket.clone()),
                 session: kordlet_exec::broker::session_for(attempt),
@@ -268,12 +278,12 @@ fn model_turns(custody: &config::Custody, journal: &Journal) -> Option<kordlet_a
             .turn(body, wait)
         },
     );
-    let journal = journal.clone();
-    let isolated =
-        Arc::new(move || kordlet_api::v2::learning::custody_isolation(&journal).as_deref() == Some("isolated"));
-    Some(kordlet_api::state::ModelTurns::new(relay, custody.turn_timeout).when(isolated))
+    let ready = kordlet_api::state::ModelTurns::custody_ready(journal.clone());
+    Some(kordlet_api::state::ModelTurns::new(relay, custody.turn_timeout).when(ready))
 }
 
+/// The memory store beside the journal (`memory.db`). A store that does not open leaves the controller running
+/// without memory, and says so.
 fn open_memory(data_dir: &Path) -> Option<kordlet_api::state::MemoryStore> {
     match kordlet_api::state::MemoryStore::open(&data_dir.join("memory.db")) {
         Ok(store) => Some(store),
@@ -396,7 +406,7 @@ async fn run_controller(boot: Boot) -> Result<(), Failure> {
             memory: open_memory(&config.server.data_dir),
             // The same setting `kordlet eval report` reads.
             eval_dir: std::env::var_os("KORDLET_EVAL_DIR").map(std::path::PathBuf::from),
-            model_turns: model_turns(&config.custody, &journal),
+            model_turns: model_turns(&config.custody, &journal, &controller),
             ..Default::default()
         }),
     };

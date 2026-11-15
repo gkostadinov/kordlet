@@ -370,7 +370,12 @@ pub fn local_custody(data_dir: &Path) -> CustodyCheck {
 /// Journals the custody fact when it changed; answers the current one.
 pub fn record_custody(journal: &Journal, check: CustodyCheck, now: TsUs) -> Result<CustodyIsolation, ReleaseError> {
     let value = serde_json::to_value(check).map_err(|e| ReleaseError::Storage(e.to_string()))?;
-    if journal.readers().setting(CUSTODY_KEY)?.as_ref() == Some(&value) {
+    use kordlet_domain::sched::eligible::{CUSTODY_FACT, CUSTODY_ID, CUSTODY_KIND};
+    let unchanged = journal.readers().setting(CUSTODY_KEY)?.as_ref() == Some(&value);
+    // The deciders read the fact as a volatile value (`kordlet_domain::sched::eligible::custody_isolated`): kept with
+    // the setting, and written again when only it is missing.
+    let seen = journal.readers().volatile(CUSTODY_KIND, CUSTODY_ID, CUSTODY_FACT)?;
+    if unchanged && seen.as_ref() == Some(&value) {
         return Ok(check.isolation);
     }
     let payload = CustodyChecked {
@@ -388,6 +393,10 @@ pub fn record_custody(journal: &Journal, check: CustodyCheck, now: TsUs) -> Resu
     journal
         .writer()
         .submit(move |tx| {
+            tx.volatile_put(CUSTODY_KIND, CUSTODY_ID, CUSTODY_FACT, Some(&value))?;
+            if unchanged {
+                return Ok(());
+            }
             tx.put_setting(CUSTODY_KEY, &value)?;
             tx.append(
                 vec![NewEvent {

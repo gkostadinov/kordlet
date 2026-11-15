@@ -132,14 +132,18 @@ pub const MAX_TELEMETRY: usize = 4096;
 /// The volatile key of a worker's last replay attestation (`link`/`<worker id>`).
 pub const REPLAY_ATTESTED: &str = "replay_attested";
 
-/// What a beat's telemetry attests for candidate replays, `{"replay": {"os", "egress_enforced", "canary_at_us"}}`,
-/// as kept with the time of the beat; `None` when the beat attests nothing well-formed.
+/// What a beat's telemetry attests for candidate replays, `{"replay": {"os", "egress_enforced", "canary_at_us",
+/// "dedicated_user"}}`, as kept with the time of the beat; `None` when the beat attests nothing well-formed.
 fn replay_attestation(telemetry: &Value, now: TsUs) -> Option<Value> {
     let r = telemetry.get("replay")?;
     let os = r.get("os").and_then(Value::as_str).filter(|s| s.len() <= 16)?;
     let egress = r.get("egress_enforced").and_then(Value::as_bool)?;
     let canary = r.get("canary_at_us").and_then(Value::as_i64);
-    Some(json!({"os": os, "egress_enforced": egress, "canary_at_us": canary, "at": now.0}))
+    let dedicated = r.get("dedicated_user").and_then(Value::as_bool).unwrap_or(false);
+    Some(
+        json!({"os": os, "egress_enforced": egress, "canary_at_us": canary, "dedicated_user": dedicated,
+        "at": now.0}),
+    )
 }
 
 fn beat(
@@ -468,10 +472,20 @@ mod tests {
                 .expect("the attestation is always written")
                 .value
         };
-        let r = json!({"replay": {"os": "linux", "egress_enforced": true, "canary_at_us": NOW - 5}});
+        let r = json!({"replay": {"os": "linux", "egress_enforced": true, "canary_at_us": NOW - 5,
+            "dedicated_user": true}});
         assert_eq!(
             attested(r),
-            Some(json!({"os": "linux", "egress_enforced": true, "canary_at_us": NOW - 5, "at": NOW}))
+            Some(
+                json!({"os": "linux", "egress_enforced": true, "canary_at_us": NOW - 5, "dedicated_user": true,
+                "at": NOW})
+            )
+        );
+        let unsaid = json!({"replay": {"os": "linux", "egress_enforced": true}});
+        assert_eq!(
+            attested(unsaid).unwrap()["dedicated_user"],
+            false,
+            "not said is not dedicated"
         );
         for bad in [
             json!({"free_slots": 1}),

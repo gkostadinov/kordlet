@@ -351,12 +351,7 @@ async fn post_model_turn(
 ) -> Result<Response, ApiError> {
     require_worker(&caller, &id)?;
     hub(&state)?;
-    let turns = state
-        .services
-        .model_turns
-        .clone()
-        .filter(|t| (t.ready)())
-        .ok_or(ApiError::NotFound)?;
+    let turns = state.services.model_turns.clone().ok_or(ApiError::NotFound)?;
     if body.len() > MAX_TURN_BYTES {
         return Err(ApiError::BadRequest(format!(
             "A model turn is at most {MAX_TURN_BYTES} bytes"
@@ -377,6 +372,10 @@ async fn post_model_turn(
         .ok_or_else(|| ApiError::BadRequest("body is required".into()))?;
     let (live, now, wait) = (state.controller.live(), state.auth.now(), turns.wait);
     let relayed = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        // The custody fact is read from the journal, here off the async threads.
+        if !(turns.ready)() {
+            return Err(ApiError::NotFound);
+        }
         // The worker holds the step's lease, live, with this token: v1's own check of a worker's request.
         let held = kordlet_domain::lease::check(&*live, &id, &step, &token, now, false)?;
         if held.stage() != REPLAY_STAGE {
@@ -386,9 +385,17 @@ async fn post_model_turn(
             return Err(ApiError::Conflict("The attempt is not the step's current one".into()));
         }
         // Not within a partition grace either: a turn is relayed only before the lease's own deadline.
-        if kordlet_domain::lease::deadline_us(&*live, &held) <= now.0 {
+        let deadline = kordlet_domain::lease::deadline_us(&*live, &held);
+        if deadline <= now.0 {
             return Err(ApiError::Conflict("The lease's deadline has passed".into()));
         }
+        // What dispatch required still holds for every turn: custody isolated, and the worker's attestation fresh,
+        // on a registered replay system, with egress enforced, a fresh canary and a dedicated user.
+        kordlet_domain::sched::eligible::replay_allows(&*live, &id, now)
+            .map_err(|why| ApiError::Forbidden(format!("The worker may not run replays now: {why}")))?;
+        // The relay gives up at the lease's own deadline at the latest.
+        let left = Duration::from_micros(u64::try_from(deadline - now.0).unwrap_or(0));
+        let wait = wait.min(left);
         // One turn of an attempt at a time, and a few per worker; the slot is held until the relay answers or gives
         // up, also when the route stopped waiting first.
         let _slot = turns.begin(&id, &step, attempt).map_err(|busy| match busy {

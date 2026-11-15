@@ -34,7 +34,7 @@ type Gate = Arc<(Mutex<bool>, std::sync::Condvar)>;
 
 /// The custody process as the relay sees it: it records each turn with the wait it was given and answers a model
 /// turn with the session's usage; a turn of the model `slow` waits for `gate`.
-fn relay(seen: Seen, gate: Gate) -> ModelTurns {
+fn relay(seen: Seen, gate: Gate, wait: Duration) -> ModelTurns {
     ModelTurns::new(
         Arc::new(move |attempt: &AttemptRef, body: &Value, wait: Duration| {
             seen.lock().unwrap().push((attempt.clone(), body.clone(), wait));
@@ -51,7 +51,7 @@ fn relay(seen: Seen, gate: Gate) -> ModelTurns {
             Ok(json!({"ok": true, "response": {"choices": []},
                 "usage": {"requests": 1, "input_tokens": 7, "output_tokens": 3, "cost_usd": 0.001}}))
         }),
-        Duration::from_secs(20),
+        wait,
     )
 }
 
@@ -80,6 +80,10 @@ struct Setup {
     grace_s: Option<i64>,
     steps: &'static [&'static str],
     with_relay: bool,
+    /// Whether worker-1's beat attests what a replay needs.
+    attested: bool,
+    /// The relay's turn time.
+    wait: Duration,
 }
 
 const REPLAY: Setup = Setup {
@@ -88,7 +92,47 @@ const REPLAY: Setup = Setup {
     grace_s: None,
     steps: &["job-1"],
     with_relay: true,
+    attested: true,
+    wait: Duration::from_secs(20),
 };
+
+/// Records the controller's custody fact as its check does (`release::record_custody`).
+async fn custody(s: &Server, isolation: kordlet_secrets::custody::CustodyIsolation) {
+    let journal = s.journal.clone();
+    tokio::task::spawn_blocking(move || {
+        let check = kordlet_secrets::custody::CustodyCheck {
+            isolation,
+            reason: None,
+        };
+        kordlet_controller::release::record_custody(&journal, check, TsUs(NOW_S * TsUs::SECOND)).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// Registers worker-1 (naming the system it runs on) and beats once, attesting a replay's needs when `attested`.
+async fn attest(s: &Server, attested: bool) {
+    custody(s, kordlet_secrets::custody::CustodyIsolation::Isolated).await;
+    let r = s
+        .post(
+            "/api/v1/workers/register",
+            json!({"id": "worker-1", "machine": "host-a", "harnesses": ["codex"], "projects": ["demo"],
+                "capacity": 3, "version": "release-a", "capabilities": ["os:linux"]}),
+            WORKER_1,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
+    let replay = json!({"os": "linux", "egress_enforced": true, "canary_at_us": NOW_S * TsUs::SECOND - 1,
+        "dedicated_user": attested});
+    let beat = s
+        .post(
+            "/api/v2/workers/worker-1/beat",
+            json!({"boot": 1, "sequence": 1, "free_slots": 1, "telemetry": {"replay": replay}, "held": []}),
+            WORKER_1,
+        )
+        .await;
+    assert_eq!(beat.status, StatusCode::OK, "{}", text(&beat));
+}
 
 async fn server(setup: Setup, seen: &Seen, gate: &Gate) -> Server {
     let run = doc::<kordlet_domain::entities::run::Run>(
@@ -103,10 +147,12 @@ async fn server(setup: Setup, seen: &Seen, gate: &Gate) -> Server {
         leases.push(lease);
     }
     let services = Services {
-        model_turns: setup.with_relay.then(|| relay(seen.clone(), gate.clone())),
+        model_turns: setup.with_relay.then(|| relay(seen.clone(), gate.clone(), setup.wait)),
         ..Default::default()
     };
-    Server::start_with_services(docs, leases, link_v2(), |_| {}, services).await
+    let s = Server::start_with_services(docs, leases, link_v2(), |_| {}, services).await;
+    attest(&s, setup.attested).await;
+    s
 }
 
 fn turn(attempt: i64, token: &str, model: &str) -> Value {
@@ -302,7 +348,7 @@ async fn a_non_replay_step_a_past_deadline_and_no_relay_are_refused() {
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", text(&r));
     s.stop().await;
     assert!(seen.lock().unwrap().is_empty(), "nothing was relayed");
-    let not_ready = relay(seen.clone(), gate.clone()).when(Arc::new(|| false));
+    let not_ready = relay(seen.clone(), gate.clone(), Duration::from_secs(20)).when(Arc::new(|| false));
     let services = Services {
         model_turns: Some(not_ready),
         ..Default::default()
@@ -324,4 +370,82 @@ async fn a_non_replay_step_a_past_deadline_and_no_relay_are_refused() {
     assert_eq!(r.status, StatusCode::NOT_FOUND, "custody not isolated: {}", text(&r));
     s.stop().await;
     assert!(seen.lock().unwrap().is_empty());
+}
+
+// The production readiness check reads the controller's journaled custody fact: not ready before the fact is known
+// or while it is shared_user, ready once it is isolated.
+#[tokio::test]
+async fn the_production_readiness_follows_the_journaled_custody_fact() {
+    let s = Server::start_flagged(vec![demo_project()], Vec::new(), link_v2()).await;
+    let ready = ModelTurns::custody_ready(s.journal.clone());
+    let check = |ready: Arc<kordlet_api::state::RelayReady>| tokio::task::spawn_blocking(move || ready());
+    assert!(!check(ready.clone()).await.unwrap(), "no fact yet");
+    use kordlet_secrets::custody::CustodyIsolation;
+    for (fact, want) in [
+        (CustodyIsolation::SharedUser, false),
+        (CustodyIsolation::Isolated, true),
+    ] {
+        custody(&s, fact).await;
+        assert_eq!(check(ready.clone()).await.unwrap(), want, "{fact:?}");
+    }
+    s.stop().await;
+}
+
+// A worker that does not attest what a replay needs (here, a dedicated user) is refused at the route for every turn,
+// not only at dispatch, before anything is relayed.
+#[tokio::test]
+async fn the_attestation_is_checked_again_for_every_turn() {
+    let (seen, gate): (Seen, Gate) = Default::default();
+    let s = server(
+        Setup {
+            attested: false,
+            ..REPLAY
+        },
+        &seen,
+        &gate,
+    )
+    .await;
+    let r = s.post(PATH, turn(1, TOKEN, "small"), WORKER_1).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", text(&r));
+    assert!(error_of(&r).contains("dedicated user"), "{}", text(&r));
+    assert!(seen.lock().unwrap().is_empty());
+    s.stop().await;
+}
+
+// A turn the route stopped waiting for keeps its attempt's slot until the relay itself answers: a second turn of
+// the attempt is refused meanwhile, and goes through once the first has answered.
+#[tokio::test]
+async fn a_slot_is_held_past_the_routes_timeout_until_the_relay_answers() {
+    let (seen, gate): (Seen, Gate) = Default::default();
+    let s = server(
+        Setup {
+            wait: Duration::from_millis(100),
+            ..REPLAY
+        },
+        &seen,
+        &gate,
+    )
+    .await;
+    let r = s.post(PATH, turn(1, TOKEN, "slow"), WORKER_1).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", text(&r));
+    assert!(error_of(&r).contains("longer than its timeout"), "{}", text(&r));
+    let again = s.post(PATH, turn(1, TOKEN, "small"), WORKER_1).await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", text(&again));
+    assert!(error_of(&again).contains("in flight"), "{}", text(&again));
+    {
+        let (open, cv) = &*gate;
+        *open.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let mut after = None;
+    for _ in 0..100 {
+        let r = s.post(PATH, turn(1, TOKEN, "small"), WORKER_1).await;
+        if r.status == StatusCode::OK {
+            after = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(after.is_some(), "the slot came back once the relay answered");
+    s.stop().await;
 }

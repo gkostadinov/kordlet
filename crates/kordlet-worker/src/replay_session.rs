@@ -9,23 +9,26 @@
 //! cap, and calls the provider. So the worker needs no egress to the provider, and no tool needs any network.
 //!
 //! The tools (`read`, `search`, `edit`, `run`) act in the workspace only: the in-process ones on regular files with
-//! one link, never through a link, bounded in size (`kordlet_exec::apiloop::tools`), and every command (the `run`
-//! tool's, and the `git` that takes the patch) through [`ReplayRunner`]: the sandboxed runner under the replay profile,
-//! with a constructed environment that holds no proxy and no credential, in the workspace only (compared as real
-//! paths). [`confined`] admits only Kordlet's own OS profile that writes in the workspace and nowhere else, reaches
-//! loopback only with no port opened (so not the worker's egress proxy on Linux), and denies the standard credential
-//! places and every path the worker names ([`ReplaySpec::must_deny`]: its token file, its state directory, the
-//! project roots, the other jobs' workspaces). The sandbox layer allows reads everywhere but the denied paths, on
-//! macOS (Seatbelt) and Linux (Landlock) alike: it has no read allowlist, so the denies are what keep hidden material
-//! out of reach. On macOS Seatbelt allows every loopback port, so there an empty port list does not keep the session
-//! from the worker's proxy; the proxy's own allowlist still holds.
+//! one link, reached from the workspace's directory descriptor one component at a time without following a link,
+//! bounded in size (`kordlet_exec::apiloop::tools`), and every command (the `run` tool's, and the `git` that takes the
+//! patch) through [`ReplayRunner`]: the sandboxed runner under the replay profile, with a constructed environment that
+//! holds no proxy and no credential, in the workspace only (compared as real paths). [`confined`] admits only
+//! Kordlet's own OS profile (`SandboxProfile::replay`) that writes in the workspace and nowhere else, has no network
+//! at all (`NetPolicy::None`: no socket of any family, so no loopback port, SSH agent, container engine or other
+//! session's proxy; on macOS no lookup of the keychain and credential services either), and denies the standard
+//! credential places, the other users' homes, the system's credential and Kordlet places, and every path the worker
+//! names ([`ReplaySpec::must_deny`]: its token file, its state directory, the project roots, the other jobs'
+//! workspaces). The sandbox layer allows reads everywhere but the denied paths, on macOS (Seatbelt) and Linux
+//! (Landlock) alike: it has no read allowlist, so the denies are what keep hidden material out of reach. A replay
+//! worker runs as a dedicated OS user with no credential of its own (`crate::canary` attests it).
 //!
 //! The patch is taken inside the sandbox by `git add -A` and `git diff --cached --binary --no-ext-diff --no-textconv
 //! HEAD`, under `env -i` with only `PATH`, `HOME` (the workspace), `GIT_CONFIG_NOSYSTEM=1` and
 //! `GIT_CONFIG_GLOBAL=/dev/null`, with hooks, the file-system monitor and the global attributes file off. The session
-//! can write its repository's own configuration, so `.git` must be a real directory without `core.worktree` when the
-//! session starts, `.git/config` and `.git/info/attributes` are put back as they were before the patch is taken, and no
-//! driver the session defined (a filter, an external diff) is configured then. The runner
+//! can write its repository's own configuration, so `.git` and `.git/info` must be real directories, and the
+//! configuration must name no work tree and include no other file, when the session starts; `.git/config` and
+//! `.git/info/attributes` are put back as they were before the patch is taken (beneath the workspace, never through a
+//! link), and no driver the session defined (a filter, an external diff) is configured then. The runner
 //! (`kordlet_eval::replay::runner`) destroys the workspace after the session, and only then does the verifier lane see
 //! the patch.
 
@@ -141,7 +144,7 @@ pub enum Unconfined {
     Bypass,
     #[error("the profile writes elsewhere than the workspace")]
     Writes,
-    #[error("the profile allows network beyond loopback")]
+    #[error("the profile allows network")]
     Network,
     #[error("the profile opens a loopback port")]
     LoopbackPort,
@@ -150,7 +153,7 @@ pub enum Unconfined {
 }
 
 /// Whether `profile` is the replay profile for `workspace`: never a bypass; writes in the workspace and nowhere else
-/// (no cache); loopback only with no port opened (the session's turns are relayed by the worker process, not by a
+/// (no cache); no network at all and no loopback port (the session's turns are relayed by the worker process, not by a
 /// tool); and every standard credential place and every path in `must_deny` denied. Anything else is refused.
 pub fn confined(profile: &SandboxProfile, workspace: &Path, must_deny: &[PathBuf]) -> Result<(), Unconfined> {
     if profile.is_bypass() {
@@ -160,14 +163,14 @@ pub fn confined(profile: &SandboxProfile, workspace: &Path, must_deny: &[PathBuf
         FsPolicy::WorkspaceWrite { workspace: w, caches } if real(w) == real(workspace) && caches.is_empty() => {}
         _ => return Err(Unconfined::Writes),
     }
-    if profile.net != NetPolicy::LoopbackOnly {
+    if profile.net != NetPolicy::None {
         return Err(Unconfined::Network);
     }
     if !profile.loopback_ports.is_empty() {
         return Err(Unconfined::LoopbackPort);
     }
     let denied: Vec<PathBuf> = profile.deny_paths.iter().map(|p| real(p)).collect();
-    let standard = SandboxProfile::workspace_write(workspace, Vec::new()).deny_paths;
+    let standard = SandboxProfile::replay(workspace).deny_paths;
     for required in standard.iter().chain(must_deny) {
         if !denied.contains(&real(required)) {
             return Err(Unconfined::Denies(required.display().to_string()));
@@ -298,41 +301,40 @@ pub struct GitState {
     attributes: Option<Vec<u8>>,
 }
 
-fn git_dir(workspace: &Path) -> Result<PathBuf, String> {
-    let dir = workspace.join(".git");
-    match std::fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.file_type().is_dir() => Ok(dir),
-        _ => Err("the workspace's .git is not a directory".into()),
-    }
-}
+const GIT_CONFIG: &str = ".git/config";
+const GIT_ATTRIBUTES: &str = ".git/info/attributes";
 
 impl GitState {
-    /// The state of `workspace`'s repository now; refused when `.git` is not a real directory or names a work tree.
+    /// The state of `workspace`'s repository now, read beneath the workspace without following a link (so `.git` and
+    /// `.git/info` must be real directories); refused when the configuration names a work tree or includes another
+    /// file (`include`, `includeIf`), on any line and in any spelling.
     pub fn take(workspace: &Path) -> Result<GitState, String> {
-        let dir = git_dir(workspace)?;
-        let config = kordlet_proc::fs::read_regular(&dir.join("config"), MAX_GIT_CONFIG)
+        let config = kordlet_proc::fs::read_beneath(workspace, Path::new(GIT_CONFIG), MAX_GIT_CONFIG)
             .map_err(|_| "the repository's configuration cannot be read".to_string())?;
         let text = String::from_utf8_lossy(&config).to_ascii_lowercase();
-        if text.lines().any(|l| l.trim_start().starts_with("worktree")) {
-            return Err("the repository names another work tree".into());
+        if text.contains("worktree") || text.contains("include") {
+            return Err("the repository's configuration names a work tree or includes another file".into());
         }
-        let attributes = kordlet_proc::fs::read_regular(&dir.join("info").join("attributes"), MAX_GIT_CONFIG).ok();
+        let attributes = match kordlet_proc::fs::read_beneath(workspace, Path::new(GIT_ATTRIBUTES), MAX_GIT_CONFIG) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err("the repository's attributes cannot be read".into()),
+        };
         Ok(GitState { config, attributes })
     }
 
-    /// Puts the configuration back as it was taken; `.git` must still be a real directory.
+    /// Puts the configuration back as it was taken, beneath the workspace without following a link: a `.git` or
+    /// `.git/info` the session replaced with a link is refused, and nothing is written through it.
     fn restore(&self, workspace: &Path) -> Result<(), String> {
-        let dir = git_dir(workspace)?;
         let failed = |_| "the repository's configuration cannot be put back".to_string();
-        kordlet_proc::fs::write_regular(&dir.join("config"), &self.config, MAX_GIT_CONFIG).map_err(failed)?;
-        let attributes = dir.join("info").join("attributes");
+        kordlet_proc::fs::write_beneath(workspace, Path::new(GIT_CONFIG), &self.config, MAX_GIT_CONFIG, false)
+            .map_err(failed)?;
         match &self.attributes {
-            Some(bytes) => kordlet_proc::fs::write_regular(&attributes, bytes, MAX_GIT_CONFIG).map_err(failed)?,
-            None => {
-                if std::fs::symlink_metadata(&attributes).is_ok() {
-                    std::fs::remove_file(&attributes).map_err(failed)?;
-                }
+            Some(bytes) => {
+                kordlet_proc::fs::write_beneath(workspace, Path::new(GIT_ATTRIBUTES), bytes, MAX_GIT_CONFIG, false)
+                    .map_err(failed)?
             }
+            None => kordlet_proc::fs::remove_beneath(workspace, Path::new(GIT_ATTRIBUTES)).map_err(failed)?,
         }
         Ok(())
     }
@@ -444,7 +446,7 @@ mod tests {
             model: "small".into(),
             max_tokens: 100,
             turn_timeout: Duration::from_secs(5),
-            profile: SandboxProfile::workspace_write(workspace, Vec::new()).deny(TOKEN_FILE),
+            profile: SandboxProfile::replay(workspace).deny(TOKEN_FILE),
             must_deny: vec![PathBuf::from(TOKEN_FILE)],
         }
     }
@@ -643,11 +645,20 @@ mod tests {
         ];
         let out = run_with(
             &spec(ws.path()),
-            relay,
+            relay.clone(),
             Arc::new(Recording::default()),
             &CancelToken::new(),
         );
         assert_eq!(out.failed, None, "{out:?}");
+        // The hostile edits were written: each edit's result the model was sent is `edited`.
+        let last = relay.sent.lock().unwrap().last().cloned().unwrap();
+        let edited = last["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool" && m["content"] == "edited")
+            .count();
+        assert_eq!(edited, 4, "{last}");
         assert!(!marker.exists(), "no driver the session configured ran");
         assert!(
             out.patch.contains("+two") && out.patch.contains(".gitattributes"),
@@ -663,17 +674,65 @@ mod tests {
         let worktree = workspace();
         let path = worktree.path().join(".git/config");
         let mut text = std::fs::read_to_string(&path).unwrap();
-        text.push_str("[core]\n\tworktree = /elsewhere\n");
-        std::fs::write(&path, text).unwrap();
-        assert!(GitState::take(worktree.path()).is_err());
+        for hostile in [
+            "[core]\n\tworktree = /elsewhere\n",
+            "[core] worktree = /elsewhere\n",
+            "[include]\n\tpath = /elsewhere/config\n",
+            "[includeIf \"gitdir:/\"]\n\tpath = /elsewhere/config\n",
+        ] {
+            std::fs::write(&path, format!("{text}{hostile}")).unwrap();
+            assert!(GitState::take(worktree.path()).is_err(), "{hostile}");
+        }
+        text.clear();
         let file = tempfile::tempdir().unwrap();
         std::fs::write(file.path().join(".git"), "gitdir: /elsewhere\n").unwrap();
         assert!(GitState::take(file.path()).is_err());
     }
 
-    // Only the replay profile runs: a bypass, one that writes elsewhere or into a cache, one with network beyond
-    // loopback or an open loopback port (the worker's proxy), and one that leaves out a standard credential place or a
-    // path the worker names are refused before any turn is asked for.
+    // A `.git/info` that is a link is refused at the start; one the session swaps in for a link fails the patch, and
+    // nothing is written through it.
+    #[test]
+    fn a_linked_git_info_is_refused_and_never_written_through() {
+        let outside = tempfile::tempdir().unwrap();
+        let ws = workspace();
+        let info = ws.path().join(".git/info");
+        let _ = std::fs::remove_dir_all(&info);
+        std::os::unix::fs::symlink(outside.path(), &info).unwrap();
+        assert!(GitState::take(ws.path()).is_err());
+        let ws = workspace();
+        let info = ws.path().join(".git/info");
+        let relay = Arc::new(Scripted::default());
+        *relay.answers.lock().unwrap() = vec![
+            call(
+                "run",
+                json!({"argv": ["/bin/sh", "-c", format!("rm -rf .git/info && ln -s '{}' .git/info", outside.path().display())]}),
+                0.001,
+            ),
+            call("finish", json!({"summary": "linked"}), 0.002),
+        ];
+        let out = run_with(
+            &spec(ws.path()),
+            relay,
+            Arc::new(Recording::default()),
+            &CancelToken::new(),
+        );
+        assert!(
+            std::fs::symlink_metadata(&info).unwrap().file_type().is_symlink(),
+            "the link was made"
+        );
+        assert!(
+            out.failed.as_deref().unwrap_or_default().contains("put back"),
+            "{out:?}"
+        );
+        assert!(
+            !outside.path().join("attributes").exists(),
+            "nothing was written through the link"
+        );
+    }
+
+    // Only the replay profile runs: a bypass, one that writes elsewhere or into a cache, one with any network (loopback
+    // included) or an open loopback port, and one that leaves out a standard credential place, a replay deny or a path
+    // the worker names are refused before any turn is asked for.
     #[test]
     fn an_unconfined_profile_runs_nothing() {
         let ws = workspace();
@@ -681,7 +740,7 @@ mod tests {
         let must = [PathBuf::from(TOKEN_FILE)];
         let good = spec(ws.path()).profile;
         assert_eq!(confined(&good, ws.path(), &must), Ok(()));
-        let writes_elsewhere = SandboxProfile::workspace_write(other.path(), Vec::new()).deny(TOKEN_FILE);
+        let writes_elsewhere = SandboxProfile::replay(other.path()).deny(TOKEN_FILE);
         let mut cache = good.clone();
         cache.fs = FsPolicy::WorkspaceWrite {
             workspace: ws.path().to_path_buf(),
@@ -689,8 +748,11 @@ mod tests {
         };
         let mut network = good.clone();
         network.net = NetPolicy::Unrestricted;
+        let mut loopback = good.clone();
+        loopback.net = NetPolicy::LoopbackOnly;
         let proxy = good.clone().with_loopback_port(3128);
-        let without_token = SandboxProfile::workspace_write(ws.path(), Vec::new());
+        let without_token = SandboxProfile::replay(ws.path());
+        let without_homes = SandboxProfile::workspace_write(ws.path(), Vec::new()).deny(TOKEN_FILE);
         let mut without_standard = good.clone();
         let first = without_standard.deny_paths[0].clone();
         without_standard = without_standard.allow_path(&first);
@@ -699,12 +761,19 @@ mod tests {
             (writes_elsewhere.clone(), Unconfined::Writes),
             (cache, Unconfined::Writes),
             (network, Unconfined::Network),
+            (loopback, Unconfined::Network),
             (proxy, Unconfined::LoopbackPort),
             (without_token, Unconfined::Denies(TOKEN_FILE.into())),
             (without_standard, Unconfined::Denies(first.display().to_string())),
         ] {
             assert_eq!(confined(&profile, ws.path(), &must), Err(why));
         }
+        let mut no_network = without_homes;
+        no_network.net = NetPolicy::None;
+        assert!(
+            matches!(confined(&no_network, ws.path(), &must), Err(Unconfined::Denies(_))),
+            "the replay denies (other homes, system places) are required too"
+        );
         let relay = Arc::new(Scripted::default());
         let out = run(
             &ReplaySpec {

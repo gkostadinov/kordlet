@@ -129,9 +129,20 @@ pub fn eligible(view: &dyn View, step: &Step, worker: &Worker, config: &Config, 
     Eligibility::Eligible { preferred: !failed }
 }
 
-/// The setting the controller journals its custody isolation fact under (`kordlet_controller::release::CUSTODY_KEY`):
-/// `{"isolation": "isolated" | "shared_user", ...}`.
-pub const CUSTODY_SETTING: &str = "release.custody_isolation";
+/// Where the controller keeps its custody isolation fact for the deciders: a volatile value (`custody`/`controller`/
+/// `isolation`), `{"isolation": "isolated" | "shared_user", "reason"}`, written with the journaled fact by
+/// `kordlet_controller::release::record_custody` at every check, so the deciders read it through their view.
+pub const CUSTODY_KIND: kordlet_types::EntityKind = kordlet_types::EntityKind::new("custody");
+/// The volatile id of the custody fact.
+pub const CUSTODY_ID: &str = "controller";
+/// The volatile key of the custody fact.
+pub const CUSTODY_FACT: &str = "isolation";
+
+/// Whether the controller's custody is isolated now, as its last check found.
+pub fn custody_isolated(view: &dyn View) -> bool {
+    view.volatile(CUSTODY_KIND, CUSTODY_ID, CUSTODY_FACT)
+        .is_some_and(|f| f.get("isolation").and_then(Value::as_str) == Some("isolated"))
+}
 /// How long a worker's canary pass holds for a replay (`kordlet_worker::canary::FRESH_US`).
 pub const REPLAY_CANARY_FRESH_US: i64 = 24 * 3_600 * 1_000_000;
 /// How old the beat that attested it may be.
@@ -142,12 +153,12 @@ pub const REPLAY_OS: &[&str] = &["macos", "linux"];
 
 /// Whether `worker_id` may take a candidate replay step at `now`: only while the controller's custody is isolated
 /// (nothing runs where custody is `shared_user`, nor before the fact is known), and only on a worker whose last beat,
-/// at most a minute old, attested a replay system, egress enforcement and a canary pass that is still fresh.
+/// at most a minute old, attested a replay system that its registration names too (an `os:<name>` capability),
+/// egress enforcement, a canary pass that is still fresh, and that it runs as a dedicated OS user with no credential
+/// of its own. The model-turn route checks this again for every turn. The worker attests this itself: a holder of a
+/// worker's token could attest falsely, so replays trust enrolled workers (`docs/v2/security.md`).
 pub fn replay_allows(view: &dyn View, worker_id: &str, now: TsUs) -> Result<(), String> {
-    let custody = view
-        .setting(CUSTODY_SETTING)
-        .and_then(|s| s.get("isolation").and_then(Value::as_str).map(str::to_string));
-    if custody.as_deref() != Some("isolated") {
+    if !custody_isolated(view) {
         return Err("replays run only while custody is isolated".to_string());
     }
     let attested = view
@@ -164,6 +175,17 @@ pub fn replay_allows(view: &dyn View, worker_id: &str, now: TsUs) -> Result<(), 
     let os = attested.get("os").and_then(Value::as_str).unwrap_or_default();
     if !REPLAY_OS.contains(&os) {
         return Err("replays run only on macOS and Linux".to_string());
+    }
+    let registered = view.worker(worker_id).map(|w| w.to_v1()).unwrap_or_default();
+    let names_os = registered
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|c| c.iter().any(|c| c.as_str() == Some(&format!("os:{os}"))));
+    if !names_os {
+        return Err("the worker's registration does not name the system it attests".to_string());
+    }
+    if attested.get("dedicated_user") != Some(&Value::Bool(true)) {
+        return Err("the worker does not run as a dedicated user".to_string());
     }
     if attested.get("egress_enforced") != Some(&Value::Bool(true)) {
         return Err("the worker does not attest egress enforcement".to_string());
@@ -1387,19 +1409,50 @@ mod tests {
         let now = fixture::now().0;
         let attest = |os: &str, egress: bool, canary_ago_s: i64, beat_ago_s: i64| {
             json!({"os": os, "egress_enforced": egress, "canary_at_us": now - canary_ago_s * 1_000_000,
-                "at": now - beat_ago_s * 1_000_000})
+                "dedicated_user": true, "at": now - beat_ago_s * 1_000_000})
         };
-        let workers = ["w-ok", "w-windows", "w-open", "w-old-canary", "w-old-beat", "w-silent"];
+        let workers = [
+            "w-ok",
+            "w-windows",
+            "w-open",
+            "w-old-canary",
+            "w-old-beat",
+            "w-silent",
+            "w-shared-user",
+            "w-other-os",
+        ];
         let j = job("job-1", crate::entities::step::REPLAY_STAGE, None);
-        let mut s = state(vec![j.clone()], workers.iter().map(|w| worker(w, &["codex"])).collect());
-        s["settings"] = json!({CUSTODY_SETTING: {"isolation": "isolated"}});
+        let registered = |w: &&str| {
+            let mut doc = worker(w, &["codex"]);
+            // Each registers the system it runs on; w-other-os registered Linux and attests macOS.
+            let os = if *w == "w-other-os" { "linux" } else { "macos" };
+            doc["capabilities"] = json!([format!("os:{os}"), "os:linux"]);
+            if *w == "w-other-os" {
+                doc["capabilities"] = json!(["os:linux"]);
+            }
+            doc
+        };
+        let s = state(vec![j.clone()], workers.iter().map(registered).collect());
         let mut view = fixture::view(&s);
+        let custody = (
+            CUSTODY_KIND.as_str().to_string(),
+            CUSTODY_ID.to_string(),
+            CUSTODY_FACT.to_string(),
+        );
+        view.volatile
+            .insert(custody.clone(), json!({"isolation": "isolated", "reason": null}));
         for (w, a) in [
             ("w-ok", attest("macos", true, 3_600, 5)),
             ("w-windows", attest("windows", true, 3_600, 5)),
             ("w-open", attest("linux", false, 3_600, 5)),
             ("w-old-canary", attest("linux", true, 25 * 3_600, 5)),
             ("w-old-beat", attest("linux", true, 3_600, 120)),
+            ("w-shared-user", {
+                let mut a = attest("macos", true, 3_600, 5);
+                a["dedicated_user"] = json!(false);
+                a
+            }),
+            ("w-other-os", attest("macos", true, 3_600, 5)),
         ] {
             view.volatile.insert(
                 ("link".into(), w.into(), crate::command::link::REPLAY_ATTESTED.into()),
@@ -1413,6 +1466,8 @@ mod tests {
             ("w-old-canary", "canary"),
             ("w-old-beat", "stale"),
             ("w-silent", "attests nothing"),
+            ("w-shared-user", "dedicated user"),
+            ("w-other-os", "registration does not name"),
         ] {
             let e = replay_allows(&view, w, fixture::now()).unwrap_err();
             assert!(e.contains(why), "{w}: {e}");
@@ -1420,11 +1475,14 @@ mod tests {
         // Another stage is not gated: every worker takes it.
         let other = job("job-2", "test", None);
         assert_eq!(ids(&view, &demo(), &other).len(), workers.len());
-        for custody in [json!({"isolation": "shared_user"}), Value::Null] {
-            s["settings"] = json!({CUSTODY_SETTING: custody});
+        for fact in [Some(json!({"isolation": "shared_user"})), None] {
             let mut shared = fixture::view(&s);
             shared.volatile = view.volatile.clone();
-            assert!(ids(&shared, &demo(), &j).is_empty(), "{custody}");
+            match &fact {
+                Some(f) => shared.volatile.insert(custody.clone(), f.clone()),
+                None => shared.volatile.remove(&custody),
+            };
+            assert!(ids(&shared, &demo(), &j).is_empty(), "{fact:?}");
         }
     }
 

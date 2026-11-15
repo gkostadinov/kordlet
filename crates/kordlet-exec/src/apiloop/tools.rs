@@ -5,7 +5,9 @@
 //! walks real files only, never a link, and stops after [`MAX_WALK`] entries. `edit` replaces one exact, unique
 //! occurrence of a text (or creates a file). `read`, `search` and `edit` touch regular files only, opened without
 //! following a link and without blocking on a FIFO, never a file with a second hard link (which could be a file
-//! outside the workspace), and at most [`MAX_FILE`] bytes (`kordlet_proc::fs::read_regular`, `write_regular`). The
+//! outside the workspace), and at most [`MAX_FILE`] bytes. Each is reached from the workspace's directory descriptor
+//! one component at a time with `O_NOFOLLOW` (`kordlet_proc::fs::read_beneath`, `write_beneath`, which also makes the
+//! directories of a new file that way), so a link swapped in after the path was checked is refused, not followed. The
 //! sandbox profile's deny list names places outside the workspace, which these tools never reach. `run` executes an
 //! argv (no shell) under the session's bounded runner and reports the exit code, which `finish` can require. Outputs
 //! are clipped. A read-only session gets `read` and `search` only.
@@ -84,9 +86,13 @@ fn clip(text: &str) -> String {
     format!("{}\n[clipped at {MAX_OUTPUT} bytes]", &text[..end])
 }
 
-/// A regular file's text, at most `max` bytes (`kordlet_proc::fs::read_regular`), or why not.
-fn read_text(path: &Path, max: u64) -> Result<String, String> {
-    let bytes = kordlet_proc::fs::read_regular(path, max).map_err(|e| e.to_string())?;
+/// The text of the regular file `path` beneath `root`, at most `max` bytes, reached from `root`'s descriptor one
+/// component at a time without following a link (`kordlet_proc::fs::read_beneath`), or why not.
+fn read_text(root: &Path, path: &Path, max: u64) -> Result<String, String> {
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|_| "the path is outside the workspace".to_string())?;
+    let bytes = kordlet_proc::fs::read_beneath(root, rel, max).map_err(|e| e.to_string())?;
     String::from_utf8(bytes).map_err(|_| "the file is not text".to_string())
 }
 
@@ -141,7 +147,7 @@ fn fail(why: String) -> ToolOutcome {
 pub fn run_tool(root: &Path, name: &str, input: &Value, runner: &Arc<dyn Runner>, cancel: &CancelToken) -> ToolOutcome {
     let text = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
     match name {
-        "read" => match confined(root, text("path")).and_then(|p| read_text(&p, MAX_FILE)) {
+        "read" => match confined(root, text("path")).and_then(|p| read_text(root, &p, MAX_FILE)) {
             Ok(content) => ToolOutcome {
                 output: clip(&content),
                 is_error: false,
@@ -179,7 +185,7 @@ pub fn run_tool(root: &Path, name: &str, input: &Value, runner: &Arc<dyn Runner>
                     if kind.is_dir() {
                         stack.push(p);
                     } else if kind.is_file()
-                        && let Ok(content) = read_text(&p, MAX_SEARCH_FILE)
+                        && let Ok(content) = read_text(root, &p, MAX_SEARCH_FILE)
                     {
                         for (n, line) in content.lines().enumerate() {
                             if line.contains(pattern) {
@@ -207,7 +213,7 @@ pub fn run_tool(root: &Path, name: &str, input: &Value, runner: &Arc<dyn Runner>
             let content = match old {
                 None => new.to_string(),
                 Some(old) => {
-                    let current = match read_text(&path, MAX_FILE) {
+                    let current = match read_text(root, &path, MAX_FILE) {
                         Ok(current) => current,
                         Err(_) if std::fs::symlink_metadata(&path).is_err() => {
                             return fail("the file does not exist; leave `old` out to create it".into());
@@ -221,10 +227,8 @@ pub fn run_tool(root: &Path, name: &str, input: &Value, runner: &Arc<dyn Runner>
                     }
                 }
             };
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match kordlet_proc::fs::write_regular(&path, content.as_bytes(), MAX_FILE) {
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            match kordlet_proc::fs::write_beneath(root, rel, content.as_bytes(), MAX_FILE, true) {
                 Ok(()) => ToolOutcome {
                     output: "edited".into(),
                     is_error: false,
