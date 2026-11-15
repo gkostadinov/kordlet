@@ -10,8 +10,10 @@
 //!   schema is answered "method not found" and reported once.
 //! * Helper agents run in threads of their own on the same connection: their messages never end this session or
 //!   supply its answer.
-//! * Message and reasoning deltas are coalesced (at most one `Delta` per half second per item) and held back to the
-//!   last whitespace so a secret split across two deltas is never published in two harmless-looking halves.
+//! * Message and reasoning deltas are coalesced (at most one `Delta` per half second per item, or per
+//!   [`LIVE_DELTA_US`] while `TokenDeltas` streams them to the live view) and held back to a safe end
+//!   ([`crate::events::live_piece`]) so a secret split across two deltas is never published in two harmless-looking
+//!   halves.
 //! * Rate limits are read on the open connection (`account/rateLimits/read`) instead of spawning a process.
 //! * The exec fallback happens only before the first turn started; that is decided by the supervisor, from
 //!   [`AppServer::started`] and [`AppServer::fallback`].
@@ -27,8 +29,8 @@ use super::exec::{CodexCore, CodexDriver};
 use super::map::{USAGE_NAMES, app_item};
 use super::schema::{Class, pinned};
 use crate::events::{
-    Delta, EntryKind, EntryStatus, ExecEvent, LIST_ITEMS, OUTPUT_CHARS, PermissionRequest, RateLimit, TEXT_CHARS, clip,
-    entry_id,
+    Delta, EntryKind, EntryStatus, ExecEvent, LIST_ITEMS, LIVE_DELTA_US, OUTPUT_CHARS, PermissionRequest, RateLimit,
+    TEXT_CHARS, entry_id, live_piece,
 };
 use crate::session_links::valid_session_id;
 use crate::steer::{Lead, Steer, steer_prompt};
@@ -65,6 +67,8 @@ pub(crate) struct AppParams {
     pub(crate) app_root: Option<PathBuf>,
     /// The envelope permission requests are answered against (`RoutedPermissionPrompts`); `None` declines all.
     pub(crate) envelope: Option<kordlet_kit::hooks::Envelope>,
+    /// `TokenDeltas`: message and reasoning deltas are published every [`LIVE_DELTA_US`], not every half second.
+    pub(crate) token_deltas: bool,
 }
 
 /// The permission prompt a Codex approval request asks, as declared data: a command's argv and working directory,
@@ -635,20 +639,19 @@ impl AppServer {
 
     /// The piece of a message that can be published now: the redacted text up to the last whitespace, minus what
     /// was published before. Text that a later pattern match would have rewritten is not repeated.
+    /// How often a message or reasoning entry's live text is published: every [`LIVE_DELTA_US`] while `TokenDeltas`
+    /// streams it to the live view, else at most every half second.
+    fn delta_interval(&self) -> u64 {
+        if self.params.token_deltas {
+            LIVE_DELTA_US
+        } else {
+            AGENT_DELTA_US
+        }
+    }
+
     fn delta_text(&mut self, id: &str, secrets: &[&str]) -> Option<String> {
         let (_, buf) = self.deltas.iter_mut().find(|(k, _)| k.as_str() == id)?;
-        let safe = buf
-            .acc
-            .char_indices()
-            .rfind(|(_, c)| c.is_whitespace())
-            .map_or(0, |(i, c)| i + c.len_utf8());
-        if safe == 0 {
-            return None;
-        }
-        let red = clip(&buf.acc[..safe], TEXT_CHARS, secrets, false);
-        let piece = red.strip_prefix(buf.published.as_str()).map(str::to_string);
-        buf.published = red;
-        piece.filter(|p| !p.is_empty())
+        live_piece(&buf.acc, &mut buf.published, secrets)
     }
 
     fn notification(&mut self, core: &mut CodexCore, method: &str, params: &Value) -> Vec<Value> {
@@ -693,8 +696,9 @@ impl AppServer {
                 } else {
                     EntryKind::Reasoning
                 };
+                let interval = self.delta_interval();
                 if let Some(id) = self.buffer(params, TEXT_CHARS + 2048, false)
-                    && self.throttled(&id, AGENT_DELTA_US, now)
+                    && self.throttled(&id, interval, now)
                 {
                     let secrets: Vec<String> = core.secrets.clone();
                     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
@@ -1114,6 +1118,7 @@ mod tests {
                 label: String::new(),
                 app_root: None,
                 envelope: None,
+                token_deltas: false,
             },
             0,
         );
@@ -1128,5 +1133,9 @@ mod tests {
         }
         assert!(!published.contains("sk-abcdefghijklmnop"), "{published}");
         assert!(!published.contains("sk-abcdefgh"), "{published}");
+        // P5-06: with `TokenDeltas` the live text is published every few tens of milliseconds; off, as before.
+        assert_eq!(server.delta_interval(), AGENT_DELTA_US);
+        server.params.token_deltas = true;
+        assert_eq!(server.delta_interval(), LIVE_DELTA_US);
     }
 }

@@ -13,7 +13,8 @@
 //! * `POST .../frames` `{frames: [{boot, sequence, payload_sha256, kind, body}]}`: journaled frames from the spool,
 //!   each acknowledged with the v1 route's `answer`; idempotent on (worker, boot, sequence), except `probe_result`
 //!   (below). `POST .../report` is the same for one frame.
-//! * `POST .../deltas`: ephemeral frames (token deltas, progress); accepted and not journaled.
+//! * `POST .../deltas`: ephemeral frames (token deltas, progress); accepted and not journaled. With `TokenDeltas` only
+//!   (404 without it), and only for steps the worker runs now; each text is redacted again before any viewer sees it.
 //! * `POST .../attempts/<step>/model-turn` `{attempt, lease_token, body}`: one model turn of a candidate replay session
 //!   the worker runs (P5-04, P7-03). The worker must hold the step's live lease with that token, the step must be a
 //!   replay attempt ([`REPLAY_STAGE`]) at that attempt, and the body is at most [`MAX_TURN_BYTES`]. The controller
@@ -337,6 +338,10 @@ async fn post_deltas(
 ) -> Result<Response, ApiError> {
     require_worker(&caller, &id)?;
     hub(&state)?;
+    // `TokenDeltas`: without the flag the route has nothing to serve (a worker then stops posting a job's deltas).
+    if !state.controller.config().flags.on(kordlet_types::Flag::TokenDeltas) {
+        return Err(ApiError::NotFound);
+    }
     // Ephemeral: fanned out from memory, never journaled (`v2::stream`).
     // Only deltas of steps this worker runs now: a worker cannot write into another card's live view.
     let live = state.controller.live();

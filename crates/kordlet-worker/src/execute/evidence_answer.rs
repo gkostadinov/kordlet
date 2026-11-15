@@ -255,6 +255,8 @@ fn answer(host: &WorkerHost, job: &Job, ctx: &JobCtx) -> Result<JobResult, Fail>
             // No job variables and no app project: an evidence answer has no workspace.
             job: kordlet_proc::env::JobVars::default(),
             app_root: None,
+            // An evidence answer streams nothing to the live view.
+            token_deltas: false,
         },
         ctx,
     );

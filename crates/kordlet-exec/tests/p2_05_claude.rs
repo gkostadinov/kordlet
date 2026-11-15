@@ -181,6 +181,122 @@ async fn usage_carries_the_billed_cost_only_for_a_paid_login() {
     }
 }
 
+/// A clock whose continuous time moves 30 ms at every look, so every delta of a scripted stream is due.
+struct Ticking(std::sync::atomic::AtomicU64);
+
+impl kordlet_types::Clock for Ticking {
+    fn now(&self) -> kordlet_types::TsUs {
+        kordlet_types::TsUs(1_700_000_000_000_000)
+    }
+    fn monotonic_us(&self) -> u64 {
+        self.continuous_us()
+    }
+    fn continuous_us(&self) -> u64 {
+        self.0.fetch_add(30_000, std::sync::atomic::Ordering::SeqCst) + 30_000
+    }
+}
+
+/// A turn written with partial messages: a thinking block and a text block streamed in deltas, then the whole message.
+fn partial_turn() -> Vec<String> {
+    let event = |e: Value| serde_json::json!({"type": "stream_event", "event": e, "session_id": "s1"}).to_string();
+    let delta = |i: u64, kind: &str, key: &str, text: &str| {
+        event(serde_json::json!({"type": "content_block_delta", "index": i, "delta": {"type": kind, key: text}}))
+    };
+    vec![
+        event(serde_json::json!({"type": "message_start", "message": {"id": "msg_live", "content": []}})),
+        event(serde_json::json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}})),
+        delta(0, "thinking_delta", "thinking", "Let me "),
+        delta(0, "thinking_delta", "thinking", "think. "),
+        event(serde_json::json!({"type": "content_block_stop", "index": 0})),
+        event(serde_json::json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text"}})),
+        delta(1, "text_delta", "text", "Hello wor"),
+        delta(1, "text_delta", "text", "ld, the key is sk-ant-abcdefgh"),
+        delta(1, "text_delta", "text", "ijklmnopqrstuvwxyz and "),
+        delta(1, "text_delta", "text", "done"),
+        event(serde_json::json!({"type": "content_block_stop", "index": 1})),
+        serde_json::json!({"type": "assistant", "message": {"id": "msg_live", "content": [
+            {"type": "thinking", "thinking": "Let me think. "}]}, "session_id": "s1"})
+        .to_string(),
+        serde_json::json!({"type": "assistant", "message": {"id": "msg_live", "content": [
+            {"type": "text", "text": "Hello world, the key is sk-ant-abcdefghijklmnopqrstuvwxyz and done"}]},
+            "session_id": "s1"})
+        .to_string(),
+        event(serde_json::json!({"type": "message_stop"})),
+        r#"{"type":"result","subtype":"success","result":"done","session_id":"s1"}"#.into(),
+    ]
+}
+
+// P5-06: with `TokenDeltas` the CLI is asked for its partial messages and the driver turns their text and thinking
+// deltas into `Delta` events, redacted and keyed as the entry the whole block becomes; the partial lines make no
+// transcript entry. Without it the argv is v1's and the same lines make no delta.
+#[tokio::test]
+async fn partial_messages_become_redacted_deltas_of_their_entries_only_with_token_deltas() {
+    let bin = bin_dir();
+    let run = |deltas: bool| {
+        let bin = bin.path().to_path_buf();
+        async move {
+            let runner = Arc::new(ScriptedRunner::new([scripted(&partial_turn(), 0)]));
+            let mut cfg = config();
+            cfg.token_deltas = deltas;
+            let mut opts = options(&bin, runner.clone(), cfg);
+            opts.clock = Arc::new(Ticking(std::sync::atomic::AtomicU64::new(0)));
+            let mut exec = ClaudeCli::new(opts);
+            let events = run_to_end(&mut exec, SessionSpec::new("implement", std::env::temp_dir(), "go")).await;
+            let argv: Vec<String> = runner.calls()[0]
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            (events, argv)
+        }
+    };
+    let (events, argv) = run(true).await;
+    assert!(argv.iter().any(|a| a == "--include-partial-messages"), "{argv:?}");
+    let deltas: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            ExecEvent::Delta(d) => Some(d.clone()),
+            _ => None,
+        })
+        .collect();
+    let text = |id: &str| -> String {
+        deltas
+            .iter()
+            .filter(|d| d.entry_id == id)
+            .map(|d| d.text.as_str())
+            .collect()
+    };
+    assert_eq!(text("msg_live:0"), "Let me think. ");
+    assert!(
+        deltas
+            .iter()
+            .filter(|d| d.entry_id == "msg_live:0")
+            .all(|d| d.kind == EntryKind::Reasoning)
+    );
+    let message = text("msg_live:1");
+    assert_eq!(message, "Hello world, the key is [redacted] and ", "{deltas:?}");
+    assert!(deltas.iter().all(|d| !d.text.contains("sk-ant")), "{deltas:?}");
+    let entries: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            ExecEvent::Entry(entry) if entry.kind == EntryKind::Message || entry.kind == EntryKind::Reasoning => {
+                Some(entry.id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        ["msg_live:0", "msg_live:1"],
+        "the deltas name the entries the blocks become"
+    );
+    assert!(matches!(events.last(), Some(ExecEvent::Result(_))));
+
+    let (events, argv) = run(false).await;
+    assert!(!argv.iter().any(|a| a == "--include-partial-messages"), "{argv:?}");
+    assert!(!events.iter().any(|e| matches!(e, ExecEvent::Delta(_))));
+    assert!(matches!(events.last(), Some(ExecEvent::Result(_))));
+}
+
 #[tokio::test]
 async fn rate_limit_events_become_signals_and_nothing_else_of_them() {
     let bin = bin_dir();
@@ -726,6 +842,7 @@ fn the_sandbox_layer_changes_the_argv_not_the_policy() {
         names_sessions: false,
         inherit_permission: false,
         permission_prompts: false,
+        partial_messages: false,
     };
     let provider = build(&mk(SandboxLayer::ProviderTool)).unwrap();
     let os = build(&mk(SandboxLayer::KordletOs)).unwrap();

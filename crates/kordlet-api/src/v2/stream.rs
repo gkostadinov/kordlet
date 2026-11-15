@@ -81,6 +81,8 @@ pub fn hub() -> Arc<DeltaHub> {
 
 /// Reads a deltas body `{"deltas": [{step_id, item_id, text}]}` from a worker and fans out the deltas of steps it
 /// runs now (`runs(step_id)`); answers how many. A delta for another worker's step, or a step not running, is dropped.
+/// Every text is redacted again as the live feed redacts what it shows (`kordlet_secrets::redact::redact`): the worker
+/// already redacted it with the session's secrets, a piece at a time and never a secret in halves.
 pub fn accept(worker: &str, body: &Value, runs: &dyn Fn(&str) -> bool) -> usize {
     let hub = hub();
     let mut n = 0;
@@ -93,9 +95,10 @@ pub fn accept(worker: &str, body: &Value, runs: &dyn Fn(&str) -> bool) -> usize 
     {
         let s = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let text = s("text");
-        if text.is_empty() || text.len() > 64 * 1024 || !runs(&s("step_id")) {
+        if text.is_empty() || text.len() > 64 * 1024 || s("item_id").is_empty() || !runs(&s("step_id")) {
             continue;
         }
+        let text = kordlet_secrets::redact::redact(&text).into_owned();
         hub.publish(Delta {
             worker: worker.to_string(),
             step_id: s("step_id"),
@@ -408,5 +411,20 @@ mod tests {
         );
         assert_eq!(n, 1, "only the worker's own running step");
         assert_eq!(accept("w1", &json!({}), &mine), 0);
+        // What reaches a viewer is redacted again.
+        let mut rx = hub().subscribe();
+        let token = format!("ghp_{}", "a".repeat(36));
+        let n = accept(
+            "w1",
+            &json!({"deltas": [{"step_id": "s", "item_id": "i", "text": format!("push with {token} now ")}]}),
+            &mine,
+        );
+        assert_eq!(n, 1);
+        let mut seen = rx.try_recv().unwrap();
+        while seen.worker != "w1" || seen.item_id != "i" || !seen.text.starts_with("push") {
+            seen = rx.try_recv().unwrap();
+        }
+        assert!(!seen.text.contains(&token), "{}", seen.text);
+        assert!(seen.text.contains("[redacted]"), "{}", seen.text);
     }
 }

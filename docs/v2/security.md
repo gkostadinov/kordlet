@@ -37,7 +37,10 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
 - **Structural dry run.** Every side effect, including reading a credential, needs a `LiveGrant`; the test suites
   run with trap listeners that fail on any non-loopback socket.
 - **Redaction** runs on the worker and again on the controller; canary tests assert that planted markers never
-  reach events, results, transcripts, memory or exports.
+  reach events, results, transcripts, memory or exports. Live token deltas (`token_deltas`) are redacted the same
+  way: a driver publishes a message's text only up to a safe end (after whitespace, never inside a private key block
+  or an explicit secret that has begun), redacted as a whole, so a secret split across two deltas never shows in
+  halves; the worker and the controller redact each piece again, and the controller journals none of them.
 
 ## Approvals
 

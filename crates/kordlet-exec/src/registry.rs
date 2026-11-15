@@ -271,6 +271,11 @@ pub struct ExecutorConfig {
     /// never from the enrollment file, and not held to the enrollment's argument rules: they are the worker's.
     #[serde(skip)]
     pub kit_args: Vec<String>,
+    /// `TokenDeltas`: the session's message and reasoning text is streamed as it is written (Claude's
+    /// `--include-partial-messages`, the Codex app-server's deltas every few tens of milliseconds) for the live view.
+    /// Set from the job, never from the enrollment file; off, the session's argv and events are v1's.
+    #[serde(skip)]
+    pub token_deltas: bool,
 }
 
 /// Where an executor's approvals happen.
@@ -321,6 +326,7 @@ impl ExecutorConfig {
             permission_envelope: None,
             approvals: Approvals::Kordlet,
             kit_args: Vec::new(),
+            token_deltas: false,
         }
     }
 }

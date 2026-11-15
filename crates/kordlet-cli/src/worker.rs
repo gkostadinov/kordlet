@@ -2186,3 +2186,202 @@ mod kit_e2e_tests {
         rt.block_on(handle.shutdown());
     }
 }
+
+/// P5-06 end to end: the worker's link posts a session's coalesced token deltas to the controller's real route over
+/// loopback HTTP, and the controller fans them out to the live stream, redacted again, without writing anything.
+#[cfg(test)]
+mod deltas_e2e_tests {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    use kordlet_api::auth::identity::{Auth, AuthConfig, AuthSettings, Tokens};
+    use kordlet_api::state::{ApiConfig, AppState, Services};
+    use kordlet_net::NetPolicy;
+    use kordlet_secrets::Secret;
+    use kordlet_types::{EntityDoc, LeaseState, TsUs};
+    use kordlet_worker::link::{HttpLink, LinkClient};
+    use kordlet_worker::run_loop::{DeltaFeed, deliver_deltas};
+    use serde_json::json;
+
+    const TOKEN: &str = "worker-1-token-of-the-deltas-test-0123456";
+
+    /// A controller serving the v2 routes on loopback with `flags`, with job-1 running on worker-1; its base URL, its
+    /// handle and its journal.
+    fn controller(
+        rt: &tokio::runtime::Runtime,
+        data: &std::path::Path,
+        flags: kordlet_types::Flags,
+    ) -> (String, kordlet_controller::Handle, kordlet_journal::Journal) {
+        let clock: Arc<dyn kordlet_types::Clock> = Arc::new(kordlet_proc::clock::SystemClock);
+        let mut opts = kordlet_journal::OpenOpts::new(clock.clone());
+        opts.reserve_bytes = 4096;
+        opts.indexes = kordlet_domain::indexes();
+        let journal = kordlet_journal::Journal::open(data, opts).unwrap();
+        let now = clock.now().0;
+        let created = kordlet_types::rfc3339(TsUs(now - 60 * TsUs::SECOND));
+        let doc = |kind: &'static str, id: &str, body: serde_json::Value| EntityDoc {
+            kind: kordlet_types::EntityKind::new(kind),
+            id: id.into(),
+            rev: 1,
+            status: None,
+            doc: body,
+        };
+        let docs = vec![
+            doc(
+                "run",
+                "run-1",
+                json!({"id": "run-1", "project": "demo", "kind": "workspace", "status": "running",
+                    "created_at": created}),
+            ),
+            doc(
+                "step",
+                "job-1",
+                json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "implement",
+                    "status": "running", "worker_id": "worker-1", "harness": "claude", "attempt": 1,
+                    "created_at": created}),
+            ),
+        ];
+        let lease = LeaseState {
+            step: "job-1".into(),
+            attempt: 1,
+            token_hash: vec![0; 32],
+            lease_until_us: u64::try_from(now + 600 * TsUs::SECOND).unwrap(),
+            last_beat_us: u64::try_from(now).unwrap(),
+        };
+        rt.block_on(journal.writer().submit(move |tx| {
+            for d in &docs {
+                tx.put_entity(d)?;
+            }
+            tx.lease_put(&lease)
+        }))
+        .unwrap();
+        let config = kordlet_controller::Config {
+            flags,
+            ..kordlet_controller::Config::default()
+        };
+        let _in = rt.enter();
+        let handle = kordlet_testkit::sut::start_controller_with(config, journal.clone(), clock.clone());
+        let settings = AuthSettings::new(&AuthConfig {
+            rp_id: "example.com".into(),
+            origin: "https://app.example.com".into(),
+            ..AuthConfig::default()
+        })
+        .unwrap();
+        let tokens = Tokens {
+            admin: None,
+            workers: vec![("worker-1".into(), Secret::from_string(TOKEN.into()))],
+            brains: Vec::new(),
+        };
+        let auth = Auth::new(journal.clone(), clock.clone(), settings, tokens, Vec::new());
+        let state = AppState {
+            controller: handle.clone(),
+            journal: journal.clone(),
+            auth,
+            cfg: Arc::new(ApiConfig::default()),
+            v1_classify: None,
+            services: Arc::new(Services::default()),
+        };
+        let app = kordlet_api::server::app(state, vec![kordlet_compat_v1::api::routes()]);
+        let public = kordlet_net::listen::tcp(SocketAddr::from(([127, 0, 0, 1], 0)), NetPolicy::new()).unwrap();
+        let addr = public.local_addr().unwrap();
+        let listeners = kordlet_api::server::Listeners { public, worker: None };
+        rt.spawn(kordlet_api::server::serve(app, listeners, std::future::pending::<()>()));
+        (format!("http://{addr}"), handle, journal)
+    }
+
+    fn link(rt: &tokio::runtime::Runtime, base: &str, spool: &std::path::Path) -> LinkClient {
+        let http = HttpLink::new(
+            kordlet_testkit::sut::test_grant(),
+            base,
+            TOKEN.into(),
+            true,
+            None,
+            rt.handle().clone(),
+        )
+        .unwrap();
+        LinkClient::new(
+            "worker-1",
+            Arc::new(http),
+            kordlet_worker::spool::Spool::open(spool, 1).unwrap(),
+        )
+    }
+
+    // A delta reaches a viewer of the live stream within 100 ms of the session writing it, redacted again by the
+    // controller, and nothing of it is journaled: the journal's head does not move. Without `TokenDeltas` the route
+    // refuses and the job's deltas stop.
+    #[test]
+    fn a_delta_reaches_the_live_stream_on_loopback_redacted_and_unjournaled() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut flags = kordlet_types::Flags::none();
+        flags.set(kordlet_types::Flag::LinkV2, true);
+        flags.set(kordlet_types::Flag::TokenDeltas, true);
+        let (base, handle, journal) = controller(&rt, data.path(), flags);
+        let client = link(&rt, &base, &data.path().join("spool"));
+        let mut viewer = kordlet_api::v2::stream::hub().subscribe();
+        let head = || journal.readers().head().unwrap().map_or(0, |c| c.seq);
+        let feed = DeltaFeed::new("job-1");
+        let closing = AtomicBool::new(false);
+        let code_host = format!("ghp_{}", "b".repeat(36));
+        let seen = std::thread::scope(|scope| {
+            scope.spawn(|| deliver_deltas(&feed, &client, &closing));
+            let mut next = |item: &str| {
+                rt.block_on(async {
+                    loop {
+                        let d = tokio::time::timeout(Duration::from_secs(5), viewer.recv())
+                            .await
+                            .expect("a delta within five seconds")
+                            .unwrap();
+                        if d.worker == "worker-1" && d.item_id == item {
+                            return d;
+                        }
+                    }
+                })
+            };
+            // The first post opens the connection; the latency is measured on the open link, as a session streams.
+            feed.push("msg-e2e:warm", "warming up ");
+            next("msg-e2e:warm");
+            let before = head();
+            let began = Instant::now();
+            feed.push("msg-e2e:0", &format!("pushed with {code_host} then "));
+            let seen = next("msg-e2e:0");
+            let latency = began.elapsed();
+            for n in 1..=20 {
+                feed.push(&format!("msg-e2e:{n}"), "more ");
+                next(&format!("msg-e2e:{n}"));
+            }
+            closing.store(true, std::sync::atomic::Ordering::SeqCst);
+            (seen, latency, before)
+        });
+        let (delta, latency, before) = seen;
+        assert!(latency < Duration::from_millis(100), "{latency:?}");
+        assert_eq!(delta.step_id, "job-1");
+        assert!(!delta.text.contains(&code_host), "{}", delta.text);
+        assert!(delta.text.starts_with("pushed with [redacted]"), "{}", delta.text);
+        let rows = journal.readers().events_after(before, 1000).unwrap();
+        assert!(
+            rows.iter().all(|e| !e.payload.to_string().contains("msg-e2e")),
+            "no delta is journaled"
+        );
+        assert!(rows.is_empty(), "no row per delta: {}", rows.len());
+        rt.block_on(handle.shutdown());
+
+        let off = tempfile::tempdir().unwrap();
+        let mut flags = kordlet_types::Flags::none();
+        flags.set(kordlet_types::Flag::LinkV2, true);
+        let (base, handle, _journal) = controller(&rt, off.path(), flags);
+        let client = link(&rt, &base, &off.path().join("spool"));
+        let feed = DeltaFeed::new("job-1");
+        feed.push("msg-e2e:1", "never shown ");
+        deliver_deltas(&feed, &client, &AtomicBool::new(false));
+        feed.push("msg-e2e:1", "again ");
+        assert_eq!(feed.take(true), None, "the refusal closed the job's deltas");
+        rt.block_on(handle.shutdown());
+    }
+}

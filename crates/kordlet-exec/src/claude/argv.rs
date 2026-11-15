@@ -141,6 +141,9 @@ pub struct ArgvSpec<'a> {
     /// `RoutedPermissionPrompts`: the CLI asks Kordlet over stdin (`--permission-prompt-tool stdio`) instead of
     /// declining; stream-json transport and writing stages only.
     pub permission_prompts: bool,
+    /// `TokenDeltas`: the CLI also writes the partial messages of each turn (`--include-partial-messages`), which the
+    /// driver turns into token deltas for the live view. Never for an evidence-only answer. Off, the argv is v1's.
+    pub partial_messages: bool,
 }
 
 /// The flags that follow the program (`claude`), in v1's order.
@@ -166,6 +169,9 @@ pub fn build(spec: &ArgvSpec<'_>) -> Result<Vec<String>, ArgvError> {
         argv.extend(["--resume".into(), resume.to_string()]);
     }
     argv.extend(["--output-format".into(), "stream-json".into(), "--verbose".into()]);
+    if spec.partial_messages && stage != "evidence_answer" {
+        argv.push("--include-partial-messages".into());
+    }
     if spec.transport == Transport::StreamJson {
         // The prompt and steering arrive as stream-json user messages on an open stdin; replays confirm consumption
         // and the session id is known up front.
@@ -258,6 +264,7 @@ mod tests {
             names_sessions: false,
             inherit_permission: false,
             permission_prompts: false,
+            partial_messages: false,
         }
     }
 
@@ -375,6 +382,30 @@ mod tests {
         assert!(build(&s).unwrap().windows(2).any(|w| w == ["--resume", "abc"]));
     }
 
+    // P5-06: `TokenDeltas` adds the partial messages to a session's output, never to an evidence-only answer; off, the
+    // argv is exactly v1's.
+    #[test]
+    fn partial_messages_are_asked_for_only_with_token_deltas() {
+        let plain = build(&spec("implement")).unwrap();
+        assert!(!plain.iter().any(|a| a == "--include-partial-messages"));
+        let live = build(&ArgvSpec {
+            partial_messages: true,
+            ..spec("implement")
+        })
+        .unwrap();
+        let mut without = live.clone();
+        without.retain(|a| a != "--include-partial-messages");
+        assert_eq!(without, plain, "the flag is the only difference");
+        let at = live.iter().position(|a| a == "--include-partial-messages").unwrap();
+        assert_eq!(live[at - 1], "--verbose");
+        let evidence = build(&ArgvSpec {
+            partial_messages: true,
+            ..spec("evidence_answer")
+        })
+        .unwrap();
+        assert_eq!(evidence, build(&spec("evidence_answer")).unwrap());
+    }
+
     #[test]
     fn permission_prompts_go_to_kordlet_only_for_a_writing_stream_json_stage() {
         // A session id, assembled so the source holds no UUID-shaped literal.
@@ -394,6 +425,7 @@ mod tests {
             names_sessions: false,
             inherit_permission: false,
             permission_prompts: true,
+            partial_messages: false,
         };
         let has = |argv: &[String]| argv.windows(2).any(|w| w == ["--permission-prompt-tool", "stdio"]);
         assert!(has(&build(&spec("implement", Transport::StreamJson)).unwrap()));

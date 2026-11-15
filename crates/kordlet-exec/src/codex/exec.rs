@@ -869,6 +869,7 @@ impl<K: Kind> Executor for CodexDriver<K> {
                         .or(cfg.permission_envelope.as_ref()),
                     &cwd_text,
                 ),
+                token_deltas: cfg.token_deltas,
             };
             let ctx = Ctx {
                 runner: self.opts.runner.clone(),

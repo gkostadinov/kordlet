@@ -30,6 +30,8 @@ pub const OFFER_TTL: Duration = Duration::from_secs(1);
 pub const LONG_POLL: Duration = Duration::from_secs(20);
 /// The most frames one frames request carries (`v2::link::MAX_FRAMES`).
 pub const MAX_FRAMES: usize = 256;
+/// How long a deltas post may take: a slower one is given up, and the deltas after it are coalesced meanwhile.
+pub const DELTAS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why a link request did not do its work.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -244,23 +246,48 @@ impl LinkTransport for HttpLink {
 
 /// How long the coalescer collects deltas before it sends them.
 pub const COALESCE: Duration = Duration::from_millis(40);
+/// The most deltas one body carries (the controller reads at most 512).
+pub const MAX_PENDING_DELTAS: usize = 256;
+/// The most bytes of one delta's text (the controller drops one over 64 KiB): a longer run of an item's text is
+/// sent as several deltas of it, in order.
+pub const MAX_DELTA_TEXT: usize = 32 * 1024;
+/// The most bytes of text waiting to be sent. What comes beyond it is dropped: deltas are ephemeral, and the entry
+/// the item becomes carries its whole text.
+pub const MAX_PENDING_BYTES: usize = 1024 * 1024;
 
 /// Coalesces a session's token deltas per item for [`COALESCE`] (30 to 50 ms), so the worker posts a few dozen
-/// small requests a second at most, never one per token.
+/// small requests a second at most, never one per token. Bounded: [`MAX_PENDING_DELTAS`], [`MAX_DELTA_TEXT`] and
+/// [`MAX_PENDING_BYTES`]; what does not fit is dropped and counted.
 #[derive(Debug, Default)]
 pub struct DeltaCoalescer {
     pending: Vec<(String, String, String)>,
     since_us: Option<u64>,
+    bytes: usize,
+    /// Deltas dropped because the bounds were reached.
+    pub dropped: u64,
 }
 
 impl DeltaCoalescer {
     /// Adds a delta of `item_id` in `step_id` at `now_us` (a monotonic clock).
     pub fn push(&mut self, step_id: &str, item_id: &str, text: &str, now_us: u64) {
-        self.since_us.get_or_insert(now_us);
-        match self.pending.iter_mut().find(|(s, i, _)| s == step_id && i == item_id) {
-            Some((_, _, t)) => t.push_str(text),
-            None => self.pending.push((step_id.into(), item_id.into(), text.into())),
+        if text.is_empty() {
+            return;
         }
+        if self.bytes + text.len() > MAX_PENDING_BYTES || text.len() > MAX_DELTA_TEXT {
+            self.dropped += 1;
+            return;
+        }
+        let last = self.pending.iter().rposition(|(s, i, _)| s == step_id && i == item_id);
+        match last {
+            Some(at) if self.pending[at].2.len() + text.len() <= MAX_DELTA_TEXT => self.pending[at].2.push_str(text),
+            _ if self.pending.len() >= MAX_PENDING_DELTAS => {
+                self.dropped += 1;
+                return;
+            }
+            _ => self.pending.push((step_id.into(), item_id.into(), text.into())),
+        }
+        self.bytes += text.len();
+        self.since_us.get_or_insert(now_us);
     }
 
     /// The deltas body to post when the window passed, emptying the coalescer.
@@ -270,6 +297,7 @@ impl DeltaCoalescer {
             return None;
         }
         self.since_us = None;
+        self.bytes = 0;
         let deltas: Vec<Value> = self
             .pending
             .drain(..)
@@ -478,6 +506,15 @@ impl LinkClient {
             Err(e) if e.status == Some(410) => Ok(false),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Posts coalesced token deltas (`{"deltas": [...]}`, [`DeltaCoalescer`]): ephemeral, never spooled. The controller
+    /// fans them out to the live view and writes nothing of them; a lost post is not sent again.
+    pub fn post_deltas(&self, body: &Value) -> Result<(), LinkError> {
+        self.transport
+            .post_within(&self.path("deltas"), body, DELTAS_TIMEOUT)
+            .map(|_| ())
+            .map_err(LinkError::from)
     }
 
     /// Spools a journaled frame durably; it is sent by [`LinkClient::flush`] (or [`LinkClient::flush_v1`]).
@@ -983,6 +1020,24 @@ mod tests {
         assert_eq!(body["deltas"][0]["text"], "Hello");
         assert_eq!(body["deltas"].as_array().map(Vec::len), Some(2));
         assert!(c.take_due(100_000).is_none(), "nothing pending");
+        // Bounded: a long run of one item is split into deltas of it in order, and what does not fit is dropped.
+        let chunk = "x".repeat(MAX_DELTA_TEXT / 2 + 1);
+        c.push("s1", "i1", &chunk, 0);
+        c.push("s1", "i1", &chunk, 1);
+        let body = c.take_due(COALESCE.as_micros() as u64).unwrap();
+        assert_eq!(
+            body["deltas"].as_array().map(Vec::len),
+            Some(2),
+            "split, not merged past the bound"
+        );
+        c.push("s1", "i1", &"y".repeat(MAX_DELTA_TEXT + 1), 0);
+        assert_eq!((c.dropped, c.take_due(u64::MAX)), (1, None));
+        for n in 0..MAX_PENDING_DELTAS + 3 {
+            c.push("s1", &format!("i{n}"), "z", 0);
+        }
+        assert_eq!(c.dropped, 4);
+        let body = c.take_due(u64::MAX).unwrap();
+        assert_eq!(body["deltas"].as_array().map(Vec::len), Some(MAX_PENDING_DELTAS));
     }
 
     #[test]

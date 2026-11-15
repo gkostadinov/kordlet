@@ -1139,6 +1139,8 @@ impl WorkerHost {
         sandbox.env = sandbox.env.clone().with_job(job_vars);
         let mut config = executor_config(call.harness, call.settings).map_err(|e| StageError::config(&e))?;
         config.inherit_permission = call.harness == "claude" && effective == "default";
+        // `TokenDeltas`: the driver streams the session's text as it is written; never a private answer's.
+        config.token_deltas = call.token_deltas && !call.private;
         config.permission_envelope = call.permission.clone();
         // #17: the kit the claim recorded, installed for this session alone and removed when it ends (`kit_install`
         // is held until then). A job on the builtin kit alone installs nothing: its session is unchanged.
@@ -1486,6 +1488,7 @@ impl WorkerHost {
                     account: job_account(spec),
                     job: job_vars,
                     app_root: checkout.owner().map(Path::to_path_buf),
+                    token_deltas: spec.get(TOKEN_DELTAS_KEY) == Some(&Value::Bool(true)),
                 },
                 ctx,
             )
@@ -1559,6 +1562,8 @@ pub(crate) struct SessionCall<'a> {
     pub job: kordlet_proc::env::JobVars,
     /// The owner's checkout the worktree belongs to (`Checkout::owner`), for the Codex app-server.
     pub app_root: Option<PathBuf>,
+    /// `TokenDeltas`: the claim asked for the session's token deltas ([`TOKEN_DELTAS_KEY`]).
+    pub token_deltas: bool,
 }
 
 /// The hosts a provider's CLI reaches by default, when its enrollment names none (`api_hosts`): its model API and the
@@ -1752,6 +1757,9 @@ pub fn job_kit_checked(spec: &Value) -> Result<Option<JobKit>, StageError> {
 pub const ROLE_ROUTE_KEY: &str = "role_route";
 /// The claim reply key that names the account a `QuotaDispatch` grant reserved (`kordlet_domain::claim::ACCOUNT_KEY`).
 pub const ACCOUNT_KEY: &str = "account_id";
+/// The claim reply key that asks for the session's token deltas (`TokenDeltas`,
+/// `kordlet_domain::claim::TOKEN_DELTAS_KEY`).
+pub const TOKEN_DELTAS_KEY: &str = "token_deltas";
 
 /// The routing decision the claimed job carries, for the session's start record:
 ///
@@ -2331,6 +2339,12 @@ pub(crate) fn drive(
                 ExecEvent::Entry(entry) if !private => {
                     ctx.emit("transcript", super::brainstorm::redacted(&entry.to_json(), &refs));
                 }
+                // `TokenDeltas`: a redacted piece of an entry's text, redacted again as an entry is; the job's feed
+                // takes it only when the claim asked for deltas.
+                ExecEvent::Delta(delta) if !private => {
+                    let text = kordlet_secrets::redact::redact_with(&delta.text, &refs).into_owned();
+                    ctx.emit("delta", json!({"item_id": delta.entry_id, "text": text}));
+                }
                 ExecEvent::SessionStarted(start) if !private => {
                     pending = Some(start);
                 }
@@ -2761,6 +2775,8 @@ pub(crate) mod tests {
         pub entry: Option<String>,
         /// Never answer (for timeouts).
         pub hang: bool,
+        /// Token deltas (entry id, text) sent before the entry.
+        pub deltas: Vec<(String, String)>,
     }
 
     /// A provider stand-in: no process, no binary, nothing outside the session's directory.
@@ -2779,6 +2795,8 @@ pub(crate) mod tests {
         pub made: AtomicUsize,
         /// Each session's kit arguments, and whether the settings file they name existed when it started.
         pub kit_args: Mutex<Vec<(Vec<String>, bool)>>,
+        /// Whether each session was asked to stream token deltas (`ExecutorConfig::token_deltas`).
+        pub token_deltas: Mutex<Vec<bool>>,
     }
 
     impl FakeDrivers {
@@ -2789,6 +2807,7 @@ pub(crate) mod tests {
                 envs: Mutex::default(),
                 made: AtomicUsize::new(0),
                 kit_args: Mutex::default(),
+                token_deltas: Mutex::default(),
             })
         }
     }
@@ -2820,6 +2839,7 @@ pub(crate) mod tests {
                 .lock()
                 .unwrap()
                 .push((config.kit_args.clone(), settings_present));
+            self.token_deltas.lock().unwrap().push(config.token_deltas);
             let (tx, rx) = ExecEventStream::channel(64);
             Ok(Box::new(FakeExec {
                 spec: kordlet_exec::registry::claude_code(),
@@ -2873,6 +2893,15 @@ pub(crate) mod tests {
                 self.seen.lock().unwrap().push(spec.clone());
                 let s = self.script.clone();
                 if !s.hang {
+                    for (id, text) in &s.deltas {
+                        self.tx
+                            .send(ExecEvent::Delta(kordlet_exec::events::Delta {
+                                entry_id: id.clone(),
+                                kind: EntryKind::Message,
+                                text: text.clone(),
+                            }))
+                            .await;
+                    }
                     if let Some(text) = s.entry {
                         let mut entry = TranscriptEntry::new(EntryKind::Message, "e1", 0.0, 0);
                         entry.text = Some(text);
@@ -3813,6 +3842,48 @@ pub(crate) mod tests {
             url.split_once('@').map(|p| p.0),
             "every session has its own credential"
         );
+    }
+
+    // P5-06: a claim that asks for token deltas gets a session that streams them, and each delta reaches the job's feed
+    // redacted again with the worker's secrets; a claim that does not ask gets v1's session, and its deltas go nowhere.
+    #[test]
+    fn a_session_streams_redacted_token_deltas_only_when_its_claim_asked() {
+        let rig = rig(
+            Script {
+                write: vec![("feature.txt".into(), "done\n".into())],
+                text: "Implemented".into(),
+                session_id: Some(session_id()),
+                deltas: vec![
+                    ("m:0".into(), "Hello ".into()),
+                    ("m:0".into(), format!("the token is {TOKEN} ")),
+                ],
+                ..Script::default()
+            },
+            |_| {},
+        );
+        let feed = Arc::new(crate::run_loop::DeltaFeed::new("job-1"));
+        let mut ctx = crate::run_loop::tests::job_ctx_with(Some(feed.clone()));
+        ctx.runtime = rig.rt.handle().clone();
+        let mut spec = rig.job("implement", json!({TOKEN_DELTAS_KEY: true}));
+        spec["lease_until"] = json!(9.0e9);
+        let result = WorkerHost::execute(&rig.host, &Job::from_claim(spec).unwrap(), &ctx);
+        assert!(result.ok, "{result:?}");
+        assert_eq!(*rig.drivers.token_deltas.lock().unwrap(), [true]);
+        let body = feed.take(true).expect("the deltas reached the feed");
+        let text: String = body["deltas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["text"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(text, "Hello the token is [redacted] ");
+        assert_eq!(body["deltas"][0]["step_id"], "job-1");
+        assert_eq!(body["deltas"][0]["item_id"], "m:0");
+
+        let plain = rig.run(rig.job("implement", json!({"id": "job-2"})));
+        assert_eq!(plain["ok"], true, "{plain}");
+        assert_eq!(*rig.drivers.token_deltas.lock().unwrap(), [true, false]);
+        rig.scan(TOKEN);
     }
 
     /// An L3 kit variant of `files` above the builtin kit: the controller's answer for it and the kit's hash.

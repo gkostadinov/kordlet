@@ -403,6 +403,94 @@ pub fn clip(value: &str, limit: usize, secrets: &[&str], tail: bool) -> String {
     }
 }
 
+/// How often a driver publishes the live text of one message or reasoning entry while `TokenDeltas` streams it: the
+/// worker coalesces what it gets every 30 to 50 ms (`kordlet_worker::link::COALESCE`), so a piece waits little here.
+pub const LIVE_DELTA_US: u64 = 25_000;
+
+/// The text of one message or reasoning entry as its deltas arrive, and what of it was published.
+#[derive(Debug, Default, Clone)]
+pub struct LiveText {
+    /// Everything received, at most [`TEXT_CHARS`] and 2048 more characters.
+    pub acc: String,
+    /// The redacted text of the safe prefix that was already published.
+    pub published: String,
+    /// When a piece was last published ([`Clock::continuous_us`](kordlet_types::Clock::continuous_us)).
+    pub last_us: u64,
+}
+
+impl LiveText {
+    /// Adds a delta, keeping the first [`TEXT_CHARS`] and 2048 characters (the entry's own bound and the window
+    /// [`clip`] redacts in).
+    pub fn push(&mut self, delta: &str) {
+        let limit = TEXT_CHARS + 2048;
+        self.acc.push_str(delta);
+        if let Some((at, _)) = self.acc.char_indices().nth(limit) {
+            self.acc.truncate(at);
+        }
+    }
+
+    /// Whether `interval_us` passed since the last piece; when it did, the next piece is counted from `now_us`.
+    pub fn due(&mut self, interval_us: u64, now_us: u64) -> bool {
+        if now_us.saturating_sub(self.last_us) >= interval_us {
+            self.last_us = now_us;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The piece that can be published now ([`live_piece`]).
+    pub fn piece(&mut self, secrets: &[&str]) -> Option<String> {
+        live_piece(&self.acc, &mut self.published, secrets)
+    }
+}
+
+/// The piece of a growing text that can be published now: the redacted text up to a safe end ([`live_safe_end`]),
+/// minus what was published before (`published`, updated). A secret split across two deltas is never published in two
+/// harmless-looking halves: what is published was redacted whole, and a later match that would rewrite text already
+/// published publishes nothing of that rewrite.
+pub fn live_piece(acc: &str, published: &mut String, secrets: &[&str]) -> Option<String> {
+    let safe = live_safe_end(acc, secrets);
+    if safe == 0 {
+        return None;
+    }
+    let red = clip(&acc[..safe], TEXT_CHARS, secrets, false);
+    let piece = red.strip_prefix(published.as_str()).map(str::to_string);
+    *published = red;
+    piece.filter(|p| !p.is_empty())
+}
+
+/// Where a growing text can be cut for publishing: after its last whitespace (a token, a key or a URL is whole only
+/// once something follows it), but before a private key block that has begun and not ended, and before a tail that
+/// begins one of the session's explicit secrets (one that holds whitespace would otherwise be cut inside).
+pub fn live_safe_end(acc: &str, secrets: &[&str]) -> usize {
+    let mut safe = acc
+        .char_indices()
+        .rfind(|(_, c)| c.is_whitespace())
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let text = &acc[..safe];
+    let closed = text
+        .rfind("-----END")
+        .and_then(|end| text[end + 8..].find("-----").map(|close| end + 8 + close + 5))
+        .unwrap_or(0);
+    if let Some(open) = text[closed..].find("-----BEGIN") {
+        safe = closed + open;
+    }
+    for secret in secrets.iter().filter(|s| s.chars().count() >= 6) {
+        let text = &acc[..safe];
+        let held = secret
+            .char_indices()
+            .map(|(i, _)| i)
+            .skip(1)
+            .filter(|&k| text.ends_with(&secret[..k]))
+            .max();
+        if let Some(k) = held {
+            safe -= k;
+        }
+    }
+    safe
+}
+
 /// [`clip`] for a value that may not be text: a string is used as it is, null is empty, anything else is its JSON.
 pub fn clip_value(value: &Value, limit: usize, secrets: &[&str], tail: bool) -> String {
     match value {
@@ -1063,5 +1151,53 @@ mod tests {
             drop(tx);
             assert!(rx.recv().await.is_none());
         });
+    }
+
+    // P5-06: a live text is published in redacted pieces cut after whitespace; a secret split across deltas, a private
+    // key block not yet ended, and an explicit secret that holds a space are never published in part.
+    #[test]
+    fn live_text_is_published_in_whole_redacted_pieces() {
+        let secret = "open sesame 42";
+        let mut live = LiveText::default();
+        let mut out = String::new();
+        let feed = |live: &mut LiveText, delta: &str, out: &mut String| {
+            live.push(delta);
+            if let Some(piece) = live.piece(&[secret]) {
+                out.push_str(&piece);
+            }
+        };
+        for delta in [
+            "Hello wor",
+            "ld, the key is sk-ant-abc",
+            "defghijklmnopqrstuvw and ",
+            "the rest",
+        ] {
+            feed(&mut live, delta, &mut out);
+            assert!(!out.contains("sk-ant"), "{out}");
+        }
+        assert!(out.starts_with("Hello world, the key is [redacted] and "), "{out}");
+        assert!(!out.contains("rest"), "the last word waits for what follows it");
+        // An explicit secret with a space is held back until it is whole, then published redacted.
+        for delta in ["say open ", "sesame 42 now "] {
+            feed(&mut live, delta, &mut out);
+            assert!(!out.contains("open "), "{out}");
+        }
+        assert!(out.ends_with("say [redacted] now "), "{out}");
+        // A private key block is held back until its end line.
+        let mut pem = LiveText::default();
+        let mut shown = String::new();
+        for delta in [
+            "key:\n-----BEGIN PRIVATE KEY-----\n",
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n",
+            "-----END PRIVATE KEY-----\n done ",
+        ] {
+            feed(&mut pem, delta, &mut shown);
+            assert!(!shown.contains("MIIEvQ"), "{shown}");
+        }
+        assert!(shown.contains("done"), "{shown}");
+        let mut live = LiveText::default();
+        assert!(live.due(LIVE_DELTA_US, 1_000_000));
+        assert!(!live.due(LIVE_DELTA_US, 1_010_000));
+        assert!(live.due(LIVE_DELTA_US, 1_025_000));
     }
 }

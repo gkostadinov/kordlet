@@ -3,4 +3,7 @@ package = "P5-06"
 
 [added]
 kordlet-api = 2
-kordlet-worker = 1
+kordlet-worker = 4
+kordlet-exec = 3
+kordlet-domain = 1
+kordlet-cli = 1

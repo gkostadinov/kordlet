@@ -39,6 +39,9 @@ pub const TICKET_SECONDS: f64 = 60.0;
 pub const ROUTE_CACHE_SECONDS: f64 = 30.0;
 /// The key of the claim reply that names the account a `QuotaDispatch` grant reserved the attempt on.
 pub const ACCOUNT_KEY: &str = "account_id";
+/// The key of the claim reply that tells the worker to stream the session's token deltas (`TokenDeltas`;
+/// `kordlet_worker::execute::agent::TOKEN_DELTAS_KEY` holds the same literal).
+pub const TOKEN_DELTAS_KEY: &str = "token_deltas";
 
 /// The project configuration a claimed step carries to its worker (`controller.py:871`).
 pub const PROJECT_CONFIG_KEYS: [&str; 16] = [
@@ -681,6 +684,12 @@ fn grant(
     if let Some(account) = account {
         claimed.insert(ACCOUNT_KEY.into(), Value::from(account));
     }
+    // `TokenDeltas`: the worker streams the session's message text to the live view as it is written (ephemeral, over
+    // link v2, never journaled). Only in the reply; with the flag off there is none and the claim is v1's.
+    claimed.remove(TOKEN_DELTAS_KEY);
+    if work.ctx.flags.on(kordlet_types::Flag::TokenDeltas) {
+        claimed.insert(TOKEN_DELTAS_KEY.into(), Value::Bool(true));
+    }
     let projects = work.with(|c| crate::config::effective_projects(c.view, c.config));
     let live = projects
         .get(run.project())
@@ -1296,6 +1305,25 @@ mod tests {
         // The granted attempt's key, so the accounts service finds it held and trues it up when it ends.
         assert_eq!(reservations(&w, "pro"), json!({"job-1:1": 2.0}));
         assert_eq!(reservations(&w, "max"), json!({}));
+    }
+
+    // P5-06: with `TokenDeltas` the claim reply tells the worker to stream the session's token deltas; the step
+    // document does not carry it, and with the flag off the reply has no such key: it is v1's. The worker reads the
+    // same literal.
+    #[test]
+    fn token_deltas_ride_on_the_claim_reply_only() {
+        assert_eq!(TOKEN_DELTAS_KEY, "token_deltas");
+        let fake = Fake::default();
+        let mut w = world();
+        w.flags = kordlet_types::Flags::from_iter([kordlet_types::Flag::TokenDeltas]);
+        queued(&mut w, "job-1", "plan", json!("codex"));
+        let granted = job_of(&take(&mut w, "worker-1", &fake)).expect("granted");
+        assert_eq!(granted[TOKEN_DELTAS_KEY], json!(true));
+        assert!(w.view.step("job-1").unwrap().to_v1().get(TOKEN_DELTAS_KEY).is_none());
+        let mut off = world();
+        queued(&mut off, "job-1", "plan", json!("codex"));
+        let granted = job_of(&take(&mut off, "worker-1", &fake)).expect("granted");
+        assert!(granted.get(TOKEN_DELTAS_KEY).is_none(), "{granted}");
     }
 
     // The reply of a `QuotaDispatch` grant names the account it reserved the attempt on, for the worker's session

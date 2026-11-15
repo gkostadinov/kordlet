@@ -103,17 +103,25 @@ impl Job {
     }
 }
 
-/// Publishes what a running job produces: transcript entries go to the coalescing buffer, everything else to the
-/// bounded progress queue.
+/// Publishes what a running job produces: transcript entries go to the coalescing buffer, token deltas to the job's
+/// [`DeltaFeed`] (dropped when it has none), everything else to the bounded progress queue.
 #[derive(Clone)]
 pub struct Emitter {
     transcript: Arc<TranscriptBuffer>,
     posting: Arc<AtomicBool>,
     events: SyncSender<(String, Value)>,
+    deltas: Option<Arc<DeltaFeed>>,
 }
 
 impl Emitter {
     pub fn emit(&self, kind: &str, data: Value) {
+        if kind == "delta" {
+            if let Some(feed) = &self.deltas {
+                let field = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or_default();
+                feed.push(field("item_id"), field("text"));
+            }
+            return;
+        }
         if kind == "transcript" {
             if self.posting.load(Ordering::SeqCst) {
                 self.transcript.add(data);
@@ -123,6 +131,77 @@ impl Emitter {
         match self.events.try_send((kind.to_string(), data)) {
             Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
         }
+    }
+}
+
+/// `TokenDeltas`: the token deltas of one running job, coalesced ([`crate::link::DeltaCoalescer`]) and posted to the
+/// controller over link v2 by [`deliver_deltas`]. A job gets one only when its claim asked for deltas
+/// (`kordlet_domain::claim::TOKEN_DELTAS_KEY`) and it runs over link v2; the texts are the drivers' redacted pieces,
+/// redacted again by the session ([`crate::execute::agent`]) before they get here.
+pub struct DeltaFeed {
+    step_id: String,
+    pending: Mutex<crate::link::DeltaCoalescer>,
+    closed: AtomicBool,
+}
+
+/// How often [`deliver_deltas`] looks for deltas due: well inside the coalescing window, so a delta waits at most
+/// [`crate::link::COALESCE`] and this.
+pub const DELTA_TICK: Duration = Duration::from_millis(10);
+
+impl DeltaFeed {
+    pub fn new(step_id: &str) -> DeltaFeed {
+        DeltaFeed {
+            step_id: step_id.to_string(),
+            pending: Mutex::new(crate::link::DeltaCoalescer::default()),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// Adds a delta of `item_id`, at the time it arrived (the continuous clock: the coalescing window is real time).
+    pub fn push(&self, item_id: &str, text: &str) {
+        if item_id.is_empty() || self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let now = kordlet_proc::continuous_us();
+        self.lock().push(&self.step_id, item_id, text, now);
+    }
+
+    /// The body to post now: what is due, or with `all` everything pending.
+    pub fn take(&self, all: bool) -> Option<Value> {
+        let now = if all { u64::MAX } else { kordlet_proc::continuous_us() };
+        self.lock().take_due(now)
+    }
+
+    /// Stops taking deltas: the controller refused them.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let _ = self.lock().take_due(u64::MAX);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, crate::link::DeltaCoalescer> {
+        self.pending.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// Posts a job's coalesced deltas until `closing` (the job's session is over), then what is left. A transport failure
+/// drops that post (deltas are ephemeral); a refusal (the controller has no deltas route, the flag is off, the lease
+/// is gone) stops the job's deltas for good.
+pub fn deliver_deltas(feed: &DeltaFeed, client: &LinkClient, closing: &AtomicBool) {
+    loop {
+        let last = closing.load(Ordering::SeqCst);
+        if let Some(body) = feed.take(last) {
+            match client.post_deltas(&body) {
+                Ok(()) | Err(LinkError::Transient(_)) => {}
+                Err(_) => {
+                    feed.close();
+                    return;
+                }
+            }
+        }
+        if last {
+            return;
+        }
+        std::thread::sleep(DELTA_TICK);
     }
 }
 
@@ -885,10 +964,16 @@ impl Supervisor {
             link.hold(&state);
         }
         let (tx, rx) = sync_channel::<(String, Value)>(PROGRESS_QUEUE);
+        // `TokenDeltas`: only a job whose claim asked for deltas, over link v2, and never an evidence-only answer.
+        let feed = (link.is_some()
+            && job.spec.get(crate::execute::agent::TOKEN_DELTAS_KEY) == Some(&Value::Bool(true))
+            && !job.evidence_only())
+        .then(|| Arc::new(DeltaFeed::new(&job.id)));
         let emitter = Emitter {
             transcript: state.transcript.clone(),
             posting: state.posting_enabled.clone(),
             events: tx,
+            deltas: feed.clone(),
         };
         let steering = state.refusal.is_none().then(|| state.inbox.clone());
         let done = AtomicBool::new(false);
@@ -908,6 +993,9 @@ impl Supervisor {
                 }
             });
             scope.spawn(|| report(self, &state, rx, &done, &closing, &drained));
+            if let (Some(feed), Some(link)) = (&feed, state.link) {
+                scope.spawn(|| deliver_deltas(feed, &link.client, &closing));
+            }
             let ctx = JobCtx {
                 runtime: self.runtime.clone(),
                 cancel: state.cancel.clone(),
@@ -1636,6 +1724,11 @@ pub(crate) mod tests {
 
     /// A job context for a stage module's tests: a lease far in the future, events dropped, no steering.
     pub(crate) fn job_ctx() -> JobCtx {
+        job_ctx_with(None)
+    }
+
+    /// [`job_ctx`] whose token deltas go to `deltas`.
+    pub(crate) fn job_ctx_with(deltas: Option<Arc<DeltaFeed>>) -> JobCtx {
         let (events, _) = sync_channel(PROGRESS_QUEUE);
         JobCtx {
             runtime: runtime().handle().clone(),
@@ -1648,6 +1741,7 @@ pub(crate) mod tests {
                 transcript: Arc::new(TranscriptBuffer::default()),
                 posting: Arc::new(AtomicBool::new(false)),
                 events,
+                deltas,
             },
             steering: None,
         }
@@ -1863,6 +1957,8 @@ pub(crate) mod tests {
                 "transcript",
                 json!({"id": format!("t-{}", job.id), "kind": "assistant"}),
             );
+            // Dropped unless the job's claim asked for token deltas.
+            ctx.emit("delta", json!({"item_id": format!("m-{}", job.id), "text": "Hello "}));
             wait_until(20, || self.open.load(Ordering::SeqCst) || ctx.cancelled());
             if ctx.cancelled() {
                 self.cancelled.fetch_add(1, Ordering::SeqCst);
@@ -2022,6 +2118,98 @@ pub(crate) mod tests {
             [edge, refused],
             "only the enrolled addresses of this node were asked"
         );
+    }
+
+    // P5-06: over link v2 a job whose claim asked for token deltas posts them, coalesced and ephemeral (never a
+    // spooled frame), while it runs; a job that did not ask posts none.
+    #[test]
+    fn over_link_v2_only_a_job_that_asked_for_token_deltas_posts_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeController::new();
+        let net = Arc::new(crate::link::fake::FakeLink::new());
+        for (n, id) in ["j1", "j2"].iter().enumerate() {
+            net.queue(
+                "offer",
+                json!({"offer_id": format!("offer-{n}"), "ttl_ms": 1_000_000_000u64}),
+            );
+            let mut job = far_job(id);
+            if *id == "j1" {
+                job[crate::execute::agent::TOKEN_DELTAS_KEY] = json!(true);
+            }
+            fake.answer("/claim", Ok(json!({ "job": job })));
+        }
+        let gate = Gate::default();
+        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 2);
+        assert!(wait_until(10, || gate.running.load(Ordering::SeqCst) == 2));
+        assert!(
+            wait_until(10, || !net.bodies("/deltas").is_empty()),
+            "the deltas leave while the job runs"
+        );
+        gate.open.store(true, Ordering::SeqCst);
+        let completes = || {
+            net.bodies("/frames")
+                .iter()
+                .flat_map(|b| b["frames"].as_array().unwrap().clone())
+                .filter(|f| f["kind"] == "complete")
+                .count()
+                >= 2
+        };
+        assert!(wait_until(10, completes));
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
+        let deltas: Vec<Value> = net
+            .bodies("/deltas")
+            .iter()
+            .flat_map(|b| b["deltas"].as_array().unwrap().clone())
+            .collect();
+        assert_eq!(
+            deltas,
+            [json!({"step_id": "j1", "item_id": "m-j1", "text": "Hello "})],
+            "j2 asked for none"
+        );
+        let frames: Vec<Value> = net
+            .bodies("/frames")
+            .iter()
+            .flat_map(|b| b["frames"].as_array().unwrap().clone())
+            .collect();
+        assert!(frames.iter().all(|f| f["kind"] != "delta"), "never a spooled frame");
+    }
+
+    // P5-06: a delta leaves within the coalescing window (under 100 ms on loopback), what is left goes when the
+    // session is over, and a controller that refuses deltas stops them for the job.
+    #[test]
+    fn deltas_leave_within_the_coalescing_window_and_a_refusal_stops_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = Arc::new(crate::link::fake::FakeLink::new());
+        let spool = crate::spool::Spool::open(&dir.path().join("spool"), 1).unwrap();
+        let client = LinkClient::new("worker-1", net.clone(), spool);
+        let feed = DeltaFeed::new("job-1");
+        let closing = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| deliver_deltas(&feed, &client, &closing));
+            let began = std::time::Instant::now();
+            feed.push("m:0", "Hel");
+            feed.push("m:0", "lo ");
+            assert!(wait_until(5, || !net.bodies("/deltas").is_empty()));
+            let latency = began.elapsed();
+            assert!(latency < Duration::from_millis(100), "{latency:?}");
+            assert_eq!(
+                net.bodies("/deltas")[0],
+                json!({"deltas": [{"step_id": "job-1", "item_id": "m:0", "text": "Hello "}]})
+            );
+            feed.push("m:0", "world ");
+            closing.store(true, Ordering::SeqCst);
+        });
+        let last = net.bodies("/deltas").pop().unwrap();
+        assert_eq!(last["deltas"][0]["text"], "world ", "what was left went at the end");
+
+        net.gone.store(true, Ordering::SeqCst);
+        let refused = DeltaFeed::new("job-2");
+        refused.push("m:0", "x ");
+        let open = AtomicBool::new(false);
+        deliver_deltas(&refused, &client, &open);
+        refused.push("m:0", "y ");
+        assert_eq!(refused.take(true), None, "closed for the job");
     }
 
     fn held_in_beats(net: &crate::link::fake::FakeLink) -> usize {

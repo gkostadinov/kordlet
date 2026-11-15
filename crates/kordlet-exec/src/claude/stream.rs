@@ -44,8 +44,9 @@ use crate::contract::{
     SessionHandle, SessionRecord, SessionSpec, TurnInput, default_readiness,
 };
 use crate::events::{
-    EntryKind, EntryStatus, ExecEvent, ExecEventSender, ExecEventStream, TEXT_CHARS, TranscriptState, TurnResult,
-    UsageDelta, clip, result_chars, sum_usage, transcript_entries, usage_fields,
+    Delta, EntryKind, EntryStatus, ExecEvent, ExecEventSender, ExecEventStream, LIVE_DELTA_US, LiveText, TEXT_CHARS,
+    TranscriptState, TurnResult, UsageDelta, clip, entry_id, entry_id_str, result_chars, sum_usage, transcript_entries,
+    usage_fields,
 };
 use crate::failure_map::{DriverSignal, FailureMap, V1FailureMap, diagnose};
 use crate::probe::{self, Env, ProbeRunner};
@@ -259,6 +260,8 @@ struct Ctx {
     cli: crate::registry::CliSpec,
     /// `RoutedPermissionPrompts`: the session's envelope; the CLI's permission prompts are answered against it.
     envelope: Option<kordlet_kit::hooks::Envelope>,
+    /// `TokenDeltas`: the CLI writes its partial messages (`--include-partial-messages`).
+    partial_messages: bool,
 }
 
 /// The mutable state of one session.
@@ -311,7 +314,22 @@ struct Core {
     envelope: Option<kordlet_kit::hooks::Envelope>,
     /// The session's working directory (a command runs there).
     cwd: String,
+    /// `TokenDeltas`: the message being streamed and its entries' live text; `None` when the flag is off.
+    live: Option<LiveMessage>,
 }
+
+/// The message a stream-json session is writing, read from its partial messages (`stream_event` lines): its id, the
+/// kind of each content block by index, and the live text of each block, keyed as the transcript keys the block's
+/// entry (`<message id>:<block index>`), so the entry the whole block becomes replaces what the deltas showed.
+#[derive(Debug, Default)]
+struct LiveMessage {
+    message: Option<String>,
+    blocks: Vec<(u64, EntryKind)>,
+    items: Vec<(String, LiveText)>,
+}
+
+/// The most content blocks of one message whose live text is kept.
+const LIVE_BLOCKS: usize = 64;
 
 /// The permission prompt a Claude Code tool call asks, as declared data; `None` (a decline) for a tool or an input
 /// that is not understood. `Bash` is read as the Codex app-server reads a command line (whitespace only, in the
@@ -705,6 +723,12 @@ impl Core {
             self.cancel.cancel();
             return;
         }
+        if kind == "stream_event" && self.live.is_some() {
+            // A partial message: live text for the viewers, never a transcript entry, a sign of progress or a turn's
+            // end. The whole block arrives after it as an `assistant` event.
+            self.stream_event(event.get("event").unwrap_or(&Value::Null));
+            return;
+        }
         self.events_seen += 1;
         if init {
             if let Some(model) = event
@@ -816,6 +840,87 @@ impl Core {
                 } else {
                     self.cancel.terminal();
                 }
+            }
+            _ => {}
+        }
+    }
+
+    /// One event of a partial message (`TokenDeltas`): a text or thinking delta grows its block's live text, published
+    /// every [`LIVE_DELTA_US`] as a redacted piece ([`LiveText::piece`]).
+    fn stream_event(&mut self, event: &Value) {
+        let now = self.clock.continuous_us();
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        let index = || event.get("index").and_then(Value::as_u64);
+        match event.get("type").and_then(Value::as_str) {
+            Some("message_start") => {
+                live.message = event.get("message").and_then(|m| m.get("id")).and_then(entry_id);
+                live.blocks.clear();
+                live.items.clear();
+            }
+            Some("content_block_start") => {
+                let kind = match event
+                    .get("content_block")
+                    .and_then(|b| b.get("type"))
+                    .and_then(Value::as_str)
+                {
+                    Some("text") => EntryKind::Message,
+                    Some("thinking") => EntryKind::Reasoning,
+                    _ => return,
+                };
+                if let Some(i) = index()
+                    && live.blocks.len() < LIVE_BLOCKS
+                {
+                    live.blocks.push((i, kind));
+                }
+            }
+            Some("content_block_delta") => {
+                let (Some(i), Some(message)) = (index(), live.message.clone()) else {
+                    return;
+                };
+                let Some(kind) = live.blocks.iter().find(|(b, _)| *b == i).map(|(_, k)| *k) else {
+                    return;
+                };
+                let delta = event.get("delta");
+                let text = match (kind, delta.and_then(|d| d.get("type")).and_then(Value::as_str)) {
+                    (EntryKind::Message, Some("text_delta")) => delta.and_then(|d| d.get("text")),
+                    (EntryKind::Reasoning, Some("thinking_delta")) => delta.and_then(|d| d.get("thinking")),
+                    _ => None,
+                };
+                let (Some(text), Some(id)) = (text.and_then(Value::as_str), entry_id_str(&format!("{message}:{i}")))
+                else {
+                    return;
+                };
+                let slot = match live.items.iter().position(|(k, _)| *k == id) {
+                    Some(slot) => slot,
+                    None => {
+                        live.items.push((id.clone(), LiveText::default()));
+                        live.items.len() - 1
+                    }
+                };
+                let item = &mut live.items[slot].1;
+                item.push(text);
+                if !item.due(LIVE_DELTA_US, now) {
+                    return;
+                }
+                let refs: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
+                if let Some(piece) = item.piece(&refs) {
+                    self.out.push(ExecEvent::Delta(Delta {
+                        entry_id: id,
+                        kind,
+                        text: piece,
+                    }));
+                }
+            }
+            Some("content_block_stop") => {
+                if let (Some(i), Some(message)) = (index(), live.message.as_deref()) {
+                    let id = entry_id_str(&format!("{message}:{i}"));
+                    live.items.retain(|(k, _)| Some(k) != id.as_ref());
+                }
+            }
+            Some("message_stop") => {
+                *live = LiveMessage::default();
             }
             _ => {}
         }
@@ -1307,6 +1412,7 @@ impl Executor for ClaudeCli {
                 resume: spec.resume.clone(),
                 cli,
                 envelope: crate::registry::session_envelope(cfg.permission_envelope.as_ref(), &cwd_text),
+                partial_messages: cfg.token_deltas && stage != "evidence_answer",
             };
             // A resumed session continues the turn count of its provider session: it starts at turn 1.
             let first_turn = u32::from(spec.resume.is_some());
@@ -1359,6 +1465,7 @@ impl Executor for ClaudeCli {
                 events_seen: 0,
                 evidence_violation: false,
                 last_exit: None,
+                live: (cfg.token_deltas && stage != "evidence_answer").then(LiveMessage::default),
             };
             let core = Arc::new(Mutex::new(core));
             let tx = self
@@ -1605,6 +1712,7 @@ fn argv_spec<'a>(ctx: &'a Ctx, session_id: Option<&'a str>, resume: Option<&'a s
         names_sessions: ctx.names_sessions,
         inherit_permission: ctx.inherit_permission,
         permission_prompts: ctx.envelope.is_some(),
+        partial_messages: ctx.partial_messages,
     }
 }
 
@@ -1827,6 +1935,7 @@ mod kit_args_tests {
             names_sessions: false,
             inherit_permission: false,
             permission_prompts: false,
+            partial_messages: false,
         })
         .unwrap()
     }
