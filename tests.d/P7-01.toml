@@ -7,4 +7,4 @@ kordlet-exec = 2
 kordlet-domain = 9
 kordlet-types = 1
 kordlet-controller = 1
-kordlet-worker = 2
+kordlet-worker = 3

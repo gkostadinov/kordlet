@@ -508,6 +508,18 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     if cfg.hub_configured() {
         host.hub = Some(std::sync::Mutex::new(HubLink::new(cfg.hub.clone(), &state, &cfg.id)));
     }
+    // A session's kit comes from the controller's link route (#17); a worker without link v2 runs builtin-kit jobs
+    // only. The body is capped before it is parsed: the kit's files with room for their JSON escaping.
+    if let Some((_, _, http)) = &link_client {
+        let http = http.clone();
+        host.kit_get = Arc::new(move |path| {
+            http.get_bytes(
+                path,
+                2 * kordlet_worker::kit_surface::MAX_KIT_BYTES,
+                Duration::from_secs(60),
+            )
+        });
+    }
     let stop = host.stop.clone();
     let host = Arc::new(host);
     let replay_attester = match (&cfg.replay, &link_client) {
@@ -1962,6 +1974,205 @@ mod replay_e2e_tests {
         );
         assert_eq!(read["status"], "succeeded", "{read}");
         assert_eq!(read["records"][0]["oracle_passed"], true, "{read}");
+        rt.block_on(handle.shutdown());
+    }
+}
+
+/// #17: a session's kit end to end through the real controller and its API: the route serves the kit of this worker's
+/// leased attempt over the worker channel, the worker fetches it with its own link and installs it for the session
+/// (its settings and skill in place, outside the worktree, named by the kit's arguments), and dropping the install
+/// removes it. A kit of no attempt the worker holds is not served. The driver's side (the session gets the arguments
+/// while the kit is in place, and nothing is left after) is `kordlet_worker::execute::agent`'s
+/// `a_session_runs_on_its_kit_installed_for_it_alone_and_removed_after`.
+#[cfg(all(test, unix))]
+mod kit_e2e_tests {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use kordlet_api::auth::identity::{Auth, AuthConfig, AuthSettings, Tokens};
+    use kordlet_api::state::{ApiConfig, AppState, Services};
+    use kordlet_kit::format::{KitFile, KitTree, Layer};
+    use kordlet_net::NetPolicy;
+    use kordlet_secrets::Secret;
+    use kordlet_types::{EntityDoc, LeaseState, TsUs};
+    use kordlet_worker::link::HttpLink;
+    use serde_json::json;
+
+    const TOKEN: &str = "worker-1-token-of-the-kit-test-0123456789ab";
+
+    fn doc(kind: &'static str, id: &str, body: serde_json::Value) -> EntityDoc {
+        EntityDoc {
+            kind: kordlet_types::EntityKind::new(kind),
+            id: id.into(),
+            rev: 1,
+            status: None,
+            doc: body,
+        }
+    }
+
+    #[test]
+    fn a_leased_attempts_kit_is_served_fetched_installed_and_removed() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let clock: Arc<dyn kordlet_types::Clock> = Arc::new(kordlet_proc::clock::SystemClock);
+        let mut opts = kordlet_journal::OpenOpts::new(clock.clone());
+        opts.reserve_bytes = 4096;
+        opts.indexes = kordlet_domain::indexes();
+        let journal = kordlet_journal::Journal::open(data.path(), opts).unwrap();
+        // A project-level (L3) variant with one skill, the project's champion, and an attempt leased to worker-1 on
+        // the kit it makes.
+        let mut tree = KitTree::new();
+        tree.insert(
+            "kit.toml",
+            KitFile::text(format!(
+                "id = \"demo\"\nlayer = \"L3\"\nparent = \"{}\"\ncontext_cost = 0\n",
+                "a".repeat(64)
+            )),
+        );
+        tree.insert(
+            "skills/fixture-notes/SKILL.md",
+            KitFile::text("---\nname: fixture-notes\ndescription: Notes about the fixture\n---\nRead the notes.\n"),
+        );
+        let store = kordlet_kit::store::KitStore::new(journal.cas());
+        let variant = store.put(&tree, &kordlet_kit::validate::Policy::default()).unwrap();
+        let hash = kordlet_kit::layers::resolve_variants(&[(Layer::L3, variant.clone())], &store)
+            .unwrap()
+            .hash;
+        let now = clock.now().0;
+        let created = kordlet_types::rfc3339(TsUs(now - 60 * TsUs::SECOND));
+        let docs = vec![
+            doc(
+                "kit",
+                "project:demo",
+                json!({"history": [{"variant": variant, "at_us": 0}]}),
+            ),
+            doc(
+                "run",
+                "run-1",
+                json!({"id": "run-1", "project": "demo", "kind": "workspace", "status": "running",
+                    "created_at": created}),
+            ),
+            doc(
+                "step",
+                "job-1",
+                json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "implement",
+                    "status": "running", "worker_id": "worker-1", "harness": "claude", "kit_executor": "claude",
+                    "kit_hash": hash, "kit_layers": ["builtin", "L3"], "attempt": 1, "created_at": created}),
+            ),
+        ];
+        let lease = LeaseState {
+            step: "job-1".into(),
+            attempt: 1,
+            token_hash: vec![0; 32],
+            lease_until_us: u64::try_from(now + 600 * TsUs::SECOND).unwrap(),
+            last_beat_us: u64::try_from(now).unwrap(),
+        };
+        rt.block_on(journal.writer().submit(move |tx| {
+            for d in &docs {
+                tx.put_entity(d)?;
+            }
+            tx.lease_put(&lease)
+        }))
+        .unwrap();
+        let mut flags = kordlet_types::Flags::none();
+        flags.set(kordlet_types::Flag::LinkV2, true);
+        let config = kordlet_controller::Config {
+            flags,
+            ..kordlet_controller::Config::default()
+        };
+        let (base_url, handle) = {
+            let _in = rt.enter();
+            let handle = kordlet_testkit::sut::start_controller_with(config, journal.clone(), clock.clone());
+            let settings = AuthSettings::new(&AuthConfig {
+                rp_id: "example.com".into(),
+                origin: "https://app.example.com".into(),
+                ..AuthConfig::default()
+            })
+            .unwrap();
+            let tokens = Tokens {
+                admin: None,
+                workers: vec![("worker-1".into(), Secret::from_string(TOKEN.into()))],
+                brains: Vec::new(),
+            };
+            let auth = Auth::new(journal.clone(), clock.clone(), settings, tokens, Vec::new());
+            let state = AppState {
+                controller: handle.clone(),
+                journal: journal.clone(),
+                auth,
+                cfg: Arc::new(ApiConfig::default()),
+                v1_classify: None,
+                services: Arc::new(Services::default()),
+            };
+            let app = kordlet_api::server::app(state, vec![kordlet_compat_v1::api::routes()]);
+            let public = kordlet_net::listen::tcp(SocketAddr::from(([127, 0, 0, 1], 0)), NetPolicy::new()).unwrap();
+            let addr = public.local_addr().unwrap();
+            let listeners = kordlet_api::server::Listeners { public, worker: None };
+            rt.spawn(kordlet_api::server::serve(app, listeners, std::future::pending::<()>()));
+            (format!("http://{addr}"), handle)
+        };
+
+        // The worker's own link fetches the kit, capped before it is parsed, and installs it for one session.
+        let http = HttpLink::new(
+            kordlet_testkit::sut::test_grant(),
+            &base_url,
+            TOKEN.into(),
+            true,
+            None,
+            rt.handle().clone(),
+        )
+        .unwrap();
+        let get = |path: &str| {
+            http.get_bytes(
+                path,
+                2 * kordlet_worker::kit_surface::MAX_KIT_BYTES,
+                Duration::from_secs(30),
+            )
+        };
+        let worktree = tempfile::tempdir().unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let session_dir = sessions.path().join("job-1-attempt-1");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let installed = kordlet_worker::kit_surface::for_job(
+            &json!({"kit_hash": hash}),
+            "claude",
+            worktree.path(),
+            &session_dir,
+            "worker-1",
+            &get,
+        )
+        .unwrap()
+        .expect("the kit was installed");
+        let flags = installed.receipt.flags.clone();
+        let settings = flags.windows(2).find(|w| w[0] == "--settings").unwrap()[1].clone();
+        assert!(std::path::Path::new(&settings).is_file(), "{flags:?}");
+        assert!(
+            std::path::Path::new(&settings).starts_with(&session_dir),
+            "outside the worktree"
+        );
+        assert!(
+            installed.receipt.written.iter().any(|p| p.ends_with("SKILL.md")),
+            "{:?}",
+            installed.receipt.written
+        );
+        assert!(installed.receipt.turn_hooks.is_empty());
+        let written = installed.receipt.written.clone();
+        drop(installed);
+        assert!(written.iter().all(|p| !p.exists()), "removed with the install");
+        // A kit no attempt of this worker runs on is not served.
+        let other = kordlet_worker::kit_surface::for_job(
+            &json!({"kit_hash": "b".repeat(64)}),
+            "claude",
+            worktree.path(),
+            &session_dir,
+            "worker-1",
+            &get,
+        );
+        assert!(other.is_err());
         rt.block_on(handle.shutdown());
     }
 }

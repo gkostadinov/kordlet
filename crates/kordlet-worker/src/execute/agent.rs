@@ -369,6 +369,9 @@ const EVIDENCE_MODIFIED: &str =
 /// Posts one evidence file to the controller and returns its answer.
 pub type PostArtifact = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
 
+/// An authenticated GET of a controller path: its body, `None` for a 404 ([`WorkerHost::kit_get`]).
+pub type KitGet = Arc<dyn Fn(&str) -> Result<Option<Vec<u8>>, String> + Send + Sync>;
+
 /// Everything a job runs with besides its lease.
 pub struct WorkerHost {
     pub worker_id: String,
@@ -409,6 +412,9 @@ pub struct WorkerHost {
     pub fetch: Fetch,
     /// Uploads one evidence file (v1 `/artifacts`), answering the controller's reply.
     pub upload_evidence: PostArtifact,
+    /// An authenticated GET of a controller path (its body, at most `kit_surface::MAX_KIT_BYTES` and some, `None` for
+    /// 404): how a session's kit is fetched (`crate::kit_surface::for_job`). A job on the builtin kit never asks.
+    pub kit_get: KitGet,
     current: Mutex<Option<(String, PathBuf)>>,
     /// The running job's event emitter and cancel signal, for the stages that run through [`StageHost`].
     current_ctx: Mutex<Option<(Emitter, CancelSignal)>>,
@@ -464,6 +470,7 @@ impl WorkerHost {
             history_grants: Arc::new(|| Err("Private history grants are unavailable".into())),
             fetch: Arc::new(|_| Err(FetchError::Network)),
             upload_evidence: Arc::new(|_| Err("Controller transport is unavailable".into())),
+            kit_get: Arc::new(|_| Err("the controller's kit route is unavailable".into())),
             current: Mutex::new(None),
             current_ctx: Mutex::new(None),
             accounts: Mutex::new(Vec::new()),
@@ -1133,11 +1140,19 @@ impl WorkerHost {
         let mut config = executor_config(call.harness, call.settings).map_err(|e| StageError::config(&e))?;
         config.inherit_permission = call.harness == "claude" && effective == "default";
         config.permission_envelope = call.permission.clone();
+        // #17: the kit the claim recorded, installed for this session alone and removed when it ends (`kit_install`
+        // is held until then). A job on the builtin kit alone installs nothing: its session is unchanged.
+        let kit_install = self.install_kit(&call)?;
+        let mut prompt = call.prompt.clone();
+        if let Some(installed) = &kit_install {
+            config.kit_args = installed.receipt.flags.clone();
+            prompt.push_str(&installed.receipt.prompt_addendum);
+        }
         let mut exec = self
             .drivers
             .driver(call.harness, config.clone(), &sandbox)
             .map_err(|e| StageError::config(&e))?;
-        let mut spec = SessionSpec::new(call.stage, call.cwd, &call.prompt);
+        let mut spec = SessionSpec::new(call.stage, call.cwd, &prompt);
         spec.title = call.title.chars().take(240).collect();
         spec.model = config.model.clone();
         spec.effort = config.effort.clone();
@@ -1187,7 +1202,58 @@ impl WorkerHost {
         );
         run.permission_mode = effective;
         drop(proxy);
+        // The session has ended: what the kit wrote is removed, then its emptied session directory.
+        let session_dir = kit_install
+            .as_ref()
+            .and_then(|k| k.receipt.root.as_ref()?.parent().map(Path::to_path_buf));
+        drop(kit_install);
+        if let Some(dir) = session_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         Ok(run)
+    }
+
+    /// The session's kit (#17), fetched from the controller with [`WorkerHost::kit_get`] and installed under a private
+    /// directory of the worker's state outside the worktree; `None` for a job on the builtin kit alone. A kit that
+    /// cannot be fetched, checked or installed refuses the session, as does one whose hooks this worker cannot
+    /// enforce: the drivers have no point between turns to apply the receipt's `turn_hooks` yet, so a kit that carries
+    /// any is refused rather than run with them ignored. Codex takes no kit flags; one that asked for any is refused.
+    fn install_kit(&self, call: &SessionCall<'_>) -> Result<Option<crate::kit_surface::Installed>, StageError> {
+        let Some(kit) = &call.kit else {
+            return Ok(None);
+        };
+        let refused = |why: &str| StageError::new(&format!("The session's kit: {why}"), "kit_unavailable", "kit");
+        let attempt = call
+            .cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "session".into());
+        let parent = self.state.join("kit-sessions");
+        kordlet_proc::private_dir(&parent).map_err(|e| refused(&e.to_string()))?;
+        let session_dir = parent.join(attempt);
+        let _ = std::fs::remove_dir_all(&session_dir);
+        kordlet_proc::private_dir(&session_dir).map_err(|e| refused(&e.to_string()))?;
+        let get = |path: &str| (self.kit_get)(path);
+        let installed = crate::kit_surface::for_job(
+            &json!({"kit_hash": kit.hash}),
+            call.harness,
+            call.cwd,
+            &session_dir,
+            &self.worker_id,
+            &get,
+        )
+        .map_err(|e| refused(&e))?;
+        if let Some(installed) = &installed {
+            if !installed.receipt.turn_hooks.is_empty() {
+                return Err(refused(
+                    "it carries hooks this provider enforces only between turns, which this worker does not apply yet",
+                ));
+            }
+            if call.harness != "claude" && !installed.receipt.flags.is_empty() {
+                return Err(refused("this provider's driver takes no kit arguments"));
+            }
+        }
+        Ok(installed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2668,6 +2734,8 @@ pub(crate) mod tests {
         pub seen: Arc<Mutex<Vec<SessionSpec>>>,
         pub envs: Mutex<Vec<kordlet_proc::EnvSpec>>,
         pub made: AtomicUsize,
+        /// Each session's kit arguments, and whether the settings file they name existed when it started.
+        pub kit_args: Mutex<Vec<(Vec<String>, bool)>>,
     }
 
     impl FakeDrivers {
@@ -2677,6 +2745,7 @@ pub(crate) mod tests {
                 seen: Arc::default(),
                 envs: Mutex::default(),
                 made: AtomicUsize::new(0),
+                kit_args: Mutex::default(),
             })
         }
     }
@@ -2699,6 +2768,15 @@ pub(crate) mod tests {
             let _ = harness;
             self.made.fetch_add(1, Ordering::SeqCst);
             self.envs.lock().unwrap().push(sandbox.env.clone());
+            let settings_present = config
+                .kit_args
+                .windows(2)
+                .find(|w| w[0] == "--settings")
+                .is_some_and(|w| Path::new(&w[1]).is_file());
+            self.kit_args
+                .lock()
+                .unwrap()
+                .push((config.kit_args.clone(), settings_present));
             let (tx, rx) = ExecEventStream::channel(64);
             Ok(Box::new(FakeExec {
                 spec: kordlet_exec::registry::claude_code(),
@@ -3012,16 +3090,17 @@ pub(crate) mod tests {
     // builtin kit alone) reports exactly what it did before.
     #[test]
     fn the_session_start_reports_the_kit_recorded_on_the_attempt() {
-        let rig = rig(
+        // The controller serves the attempt's kit (#17): a project layer with nothing the session sees in its prompt.
+        let (answer, hash) = kit_answer(&[("review/rubric.md", "Check that tests cover the change.")]);
+        let rig = rig_with_answer(
             Script {
                 write: vec![("feature.txt".into(), "done\n".into())],
                 text: "Implemented.".into(),
                 session_id: Some(session_id()),
                 ..Script::default()
             },
-            |_| {},
+            answer,
         );
-        let hash = "c".repeat(64);
         let layers = json!(["L0", format!("L3:{}", "b".repeat(64))]);
         let plain = rig.run(rig.job("implement", json!({})));
         assert_eq!(plain["ok"], true, "{plain}");
@@ -3600,6 +3679,117 @@ pub(crate) mod tests {
             ..crate::preflight::PreflightResult::default()
         };
         assert!(implementation_vars("implement", None, Some(&runtime), None).is_err());
+    }
+
+    /// An L3 kit variant of `files` above the builtin kit: the controller's answer for it and the kit's hash.
+    fn kit_answer(files: &[(&str, &str)]) -> (Value, String) {
+        use kordlet_kit::format::{KitFile, KitTree, Layer};
+        let mut tree = KitTree::new();
+        tree.insert(
+            "kit.toml",
+            KitFile::text(format!(
+                "id = \"demo\"\nlayer = \"L3\"\nparent = \"{}\"\ncontext_cost = 0\n",
+                "a".repeat(64)
+            )),
+        );
+        for (path, text) in files {
+            tree.insert(*path, KitFile::text(*text));
+        }
+        let name = kordlet_kit::hash::tree_hash(&tree);
+        let builtin = kordlet_kit::load::embedded_tree();
+        let hash = kordlet_kit::layers::merge(&[
+            (Layer::L0, kordlet_kit::hash::tree_hash(&builtin), &builtin),
+            (Layer::L3, name.clone(), &tree),
+        ])
+        .hash;
+        let wire: Map<String, Value> = tree
+            .iter()
+            .map(|(p, f)| {
+                (
+                    p.to_string(),
+                    json!({"text": f.as_str().unwrap(), "executable": f.executable()}),
+                )
+            })
+            .collect();
+        (
+            json!({"hash": hash, "variants": [{"layer": "L3", "variant": name, "files": wire}]}),
+            hash,
+        )
+    }
+
+    // #17: a session on a card's kit gets the kit fetched from the controller's route for this worker and installed
+    // for it alone: the driver gets the kit's arguments with the settings they name in place while it runs, and once the
+    // session ends nothing the kit wrote is left. A job on the builtin kit alone never asks the controller and its
+    // driver gets no kit argument. A kit with hooks this worker can only enforce between turns is refused.
+    #[test]
+    fn a_session_runs_on_its_kit_installed_for_it_alone_and_removed_after() {
+        let skill = "---\nname: fixture-notes\ndescription: Notes about the fixture\n---\nRead the notes.\n";
+        let (answer, hash) = kit_answer(&[("skills/fixture-notes/SKILL.md", skill)]);
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let served = {
+            let (asked, answer) = (asked.clone(), answer.clone());
+            move |host: &mut WorkerHost| {
+                host.kit_get = Arc::new(move |path| {
+                    asked.lock().unwrap().push(path.to_string());
+                    Ok(Some(answer.to_string().into_bytes()))
+                });
+            }
+        };
+        let script = Script {
+            write: vec![("feature.txt".into(), "done\n".into())],
+            text: "Implemented".into(),
+            session_id: Some(session_id()),
+            ..Script::default()
+        };
+        let rig = rig(script.clone(), served);
+        let builtin = rig.run(rig.job("implement", json!({})));
+        assert_eq!(builtin["ok"], true, "{builtin}");
+        assert!(asked.lock().unwrap().is_empty(), "the builtin kit is never fetched");
+        assert_eq!(rig.drivers.kit_args.lock().unwrap()[0], (Vec::new(), false));
+        let mut job = rig.job("implement", json!({"kit_hash": hash, "kit_layers": ["builtin", "L3"]}));
+        job["id"] = json!("job-2");
+        let on_kit = rig.run(job);
+        assert_eq!(on_kit["ok"], true, "{on_kit}");
+        assert_eq!(
+            asked.lock().unwrap().as_slice(),
+            [format!("/api/v2/workers/worker-1/kits/{hash}")]
+        );
+        let (args, present) = rig.drivers.kit_args.lock().unwrap()[1].clone();
+        assert!(
+            present,
+            "the kit's settings were in place while the session ran: {args:?}"
+        );
+        let settings = args.windows(2).find(|w| w[0] == "--settings").unwrap()[1].clone();
+        assert!(Path::new(&settings).starts_with(rig.host.state.join("kit-sessions")));
+        assert!(!Path::new(&settings).exists(), "removed once the session ended");
+        assert!(
+            std::fs::read_dir(rig.host.state.join("kit-sessions"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "no session directory is left"
+        );
+        // A kit carrying a hook Claude has no native form for is refused, not run with it ignored.
+        let hooks =
+            "[[hooks]]\nid = \"tests\"\nevent = \"stop\"\naction = \"ask_continue\"\nreason = \"run the tests\"\n";
+        let (hooked, hooked_hash) = kit_answer(&[("hooks/hooks.toml", hooks)]);
+        let refusing = rig_with_answer(script, hooked);
+        let mut job = refusing.job(
+            "implement",
+            json!({"kit_hash": hooked_hash, "kit_layers": ["builtin", "L3"]}),
+        );
+        job["id"] = json!("job-3");
+        let refused = refusing.run(job);
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(refused.to_string().contains("between turns"), "{refused}");
+        assert_eq!(refusing.drivers.made.load(Ordering::SeqCst), 0, "no session started");
+    }
+
+    /// A rig whose controller serves `answer` for every kit.
+    fn rig_with_answer(script: Script, answer: Value) -> Rig {
+        rig(script, move |host| {
+            host.kit_get = Arc::new(move |_| Ok(Some(answer.to_string().into_bytes())));
+        })
     }
 
     // P2-10: a session under Kordlet's own OS profile reaches its provider through a loopback egress proxy that only

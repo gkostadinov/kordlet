@@ -249,6 +249,8 @@ struct Ctx {
     effort: Option<String>,
     schema: Option<Value>,
     args: Vec<String>,
+    /// The session kit's arguments (`ExecutorConfig::kit_args`), after the enrollment's.
+    kit_args: Vec<String>,
     inherit_permission: bool,
     title: Option<String>,
     names_sessions: bool,
@@ -1297,6 +1299,7 @@ impl Executor for ClaudeCli {
                 effort: spec.effort.clone().or(cfg.effort.clone()),
                 schema: spec.schema.clone(),
                 args: cfg.args.clone(),
+                kit_args: cfg.kit_args.clone(),
                 inherit_permission: cfg.inherit_permission,
                 title: Some(spec.title.clone()),
                 names_sessions,
@@ -1553,7 +1556,11 @@ fn supervise(core: &Arc<Mutex<Core>>, ctx: &Ctx, emit: &Emitter, map: &dyn Failu
                 transport,
                 ..argv_spec(ctx, session.as_deref(), resume.as_deref())
             };
-            argv::build(&spec)
+            // The session kit's arguments go last: they are the worker's, not held to the enrollment's rules.
+            argv::build(&spec).map(|mut argv| {
+                argv.extend(ctx.kit_args.iter().cloned());
+                argv
+            })
         };
         let (cmd, writer, _profile) = {
             let mut c = lock(core);

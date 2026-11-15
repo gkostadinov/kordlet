@@ -266,6 +266,11 @@ pub struct ExecutorConfig {
     /// outside Kordlet (Swifty); Kordlet then never answers an approval on the owner's behalf and records none.
     #[serde(default)]
     pub approvals: Approvals,
+    /// The arguments the session's kit surface adds (`kordlet_kit::InstallReceipt::flags`, for example Claude's
+    /// `--settings <session kit>`), appended after the enrollment's own. Set by the worker from the installed kit,
+    /// never from the enrollment file, and not held to the enrollment's argument rules: they are the worker's.
+    #[serde(skip)]
+    pub kit_args: Vec<String>,
 }
 
 /// Where an executor's approvals happen.
@@ -315,6 +320,7 @@ impl ExecutorConfig {
             inherit_permission: false,
             permission_envelope: None,
             approvals: Approvals::Kordlet,
+            kit_args: Vec::new(),
         }
     }
 }

@@ -133,6 +133,25 @@ impl HttpLink {
         })
     }
 
+    /// An authenticated GET of a controller path answering its body, at most `max` bytes before anything parses it;
+    /// `None` for a 404. A session's kit is fetched this way (`crate::kit_surface::for_job`).
+    pub fn get_bytes(&self, path: &str, max: usize, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
+        let req = Request::get(&format!("{}{path}", self.base))
+            .and_then(|r| r.bearer(&self.token))
+            .map_err(|e| e.to_string())?
+            .timeout(timeout)
+            .max_body(max);
+        let resp = self
+            .runtime
+            .block_on(self.client.send(&self.grant, req))
+            .map_err(|e| e.to_string())?;
+        match resp.status.as_u16() {
+            200 => Ok(Some(resp.body.to_vec())),
+            404 => Ok(None),
+            status => Err(format!("the controller answered {status}")),
+        }
+    }
+
     fn send(&self, req: Result<Request, NetError>, timeout: Duration) -> Result<Value, ControllerError> {
         let req = req
             .and_then(|r| r.bearer(&self.token))
