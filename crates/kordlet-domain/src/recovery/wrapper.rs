@@ -480,6 +480,8 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
     }
     let idea = text_of(&run_doc, "idea").to_string();
     let mut task_repair_prefix = None;
+    // (the original task's kit marker, the repair text's kit marker) of an implement repair.
+    let mut repair_markers: Option<(Option<String>, Option<String>)> = None;
     if action == "repair" && stage == "implement" {
         let original = job
             .get("recovery_original_prompt")
@@ -491,13 +493,23 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
             idea: idea.clone(),
             original_task: original,
         });
-        // Rendered for the executor the repair is re-queued on (the decision's target), whose kit the claim records.
+        // The repair text quotes the original task. When a kit's layers rendered that original, the prefix is
+        // rendered by the same executor's kit, so one kit made every kit-rendered part of the text; otherwise (the
+        // original came from the builtin kit) by the executor the repair is re-queued on, the decision's target.
+        // The marker the render answers is what the claim records ([`crate::prompts::step_kit`]).
+        let original_marker = repair_original_marker(job.as_object());
         let target_harness = decision.get("target").and_then(|t| t.get("harness"));
-        let harness = target_harness.and_then(Value::as_str).unwrap_or_default();
-        let prefix = match run_doc.as_object() {
-            Some(run) => crate::prompts::render_step(ctx, run, harness, &vars).text,
-            None => ctx.prompts.render(PromptKey::RepairPrefix, &vars).text,
+        let harness = original_marker
+            .clone()
+            .unwrap_or_else(|| target_harness.and_then(Value::as_str).unwrap_or_default().to_string());
+        let (prefix, marker) = match run_doc.as_object() {
+            Some(run) => {
+                let (rendered, marker) = crate::prompts::render_step_marked(ctx, run, &harness, &vars);
+                (rendered.text, marker)
+            }
+            None => (ctx.prompts.render(PromptKey::RepairPrefix, &vars).text, None),
         };
+        repair_markers = Some((original_marker, marker));
         if prefix.chars().count() > REPAIR_PREFIX_LIMIT {
             set(&mut decision, "action", json!("stop"));
             set(&mut decision, "reason", json!("repair_scope_budget_exhausted"));
@@ -665,10 +677,7 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
         });
         let mut updated = tx.step(ctx.view, &job_id).unwrap_or_else(|| step.clone()).to_v1();
         let not_before = now + retry_after.as_f64();
-        // The prompt stays as rendered: the claim records the kit of the executor that rendered it.
-        if let (Some(run), Some(doc)) = (run_doc.as_object(), updated.as_object_mut()) {
-            crate::prompts::keep_rendering_executor(ctx.view, run, doc, &target_harness);
-        }
+        // The prompt stays as rendered, and so does its kit marker: the claim records the kit that rendered it.
         set(&mut updated, "harness", target_harness.clone());
         set(&mut updated, "recovery_target", target.clone());
         set(&mut updated, "recovery_failure_id", json!(failure_id));
@@ -711,9 +720,18 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
         set(&mut updated, "recovery_target", target.clone());
         set(&mut updated, "recovery_not_before", float(not_before));
         set(&mut updated, "harness", target_harness.clone());
-        // The repair prompt was rendered for the target harness, which the claim now records.
+        // The repair text's kit marker, and the original's beside it for a later repair that quotes it again.
+        let (original_marker, marker) = repair_markers.clone().unwrap_or_default();
         if let Some(doc) = updated.as_object_mut() {
-            doc.remove(crate::prompts::KIT_EXECUTOR);
+            crate::prompts::mark(doc, marker);
+            match original_marker {
+                Some(executor) => {
+                    doc.insert(ORIGINAL_KIT_EXECUTOR.into(), json!(executor));
+                }
+                None => {
+                    doc.remove(ORIGINAL_KIT_EXECUTOR);
+                }
+            }
         }
         set(
             &mut updated,
@@ -753,6 +771,8 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
             );
         }
         let mut merged: Vec<Value> = Vec::new();
+        // Only the combine prompt is the kit's; a recovery replan or repair is fixed text and records no kit.
+        let mut kit_executor = None;
         if combine {
             merged = match job.get("dispatch_workspace").filter(|w| truthy(Some(w))) {
                 Some(frozen) => frozen
@@ -790,11 +810,14 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
                 steps: clip(&steps, 12_000),
                 failure: clip(&failure_summary, 2000),
             });
-            let rendered = match run_doc.as_object() {
-                Some(run) => crate::prompts::render_step(ctx, run, target_harness.as_str().unwrap_or_default(), &vars),
-                None => ctx.prompts.render(PromptKey::CombineParallel, &vars),
+            let (rendered, marker) = match run_doc.as_object() {
+                Some(run) => {
+                    crate::prompts::render_step_marked(ctx, run, target_harness.as_str().unwrap_or_default(), &vars)
+                }
+                None => (ctx.prompts.render(PromptKey::CombineParallel, &vars), None),
             };
             prompt = clip(&rendered.text, PROMPT_LIMIT);
+            kit_executor = marker;
         }
         if action == "repair" {
             let mut current = tx.run(ctx.view, &run_id).unwrap_or_else(|| run.clone());
@@ -810,6 +833,7 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
                 format!("Automatic {action}")
             }),
             harness: target_harness.as_str().map(str::to_string),
+            kit_executor,
             ..StepOptions::default()
         };
         let queued = on_top(ctx, &tx.events, |c| {
@@ -1345,10 +1369,7 @@ fn refresh_one(ctx: &mut Ctx<'_>, seams: &Seams, tx: &mut Tx, run: &Run, job: &m
         }
     }
     if let Some(chosen) = chosen {
-        // A retarget keeps the prompt as rendered: the claim records the kit of the executor that rendered it.
-        if let (Some(run), Some(doc)) = (run_doc.as_object(), job.as_object_mut()) {
-            crate::prompts::keep_rendering_executor(view, run, doc, &json!(chosen.harness));
-        }
+        // A retarget keeps the prompt and its kit marker: the claim records the kit that rendered it.
         set(job, "harness", json!(chosen.harness));
         set(
             job,
@@ -1540,6 +1561,25 @@ pub fn succeeded(view: &dyn View, run: &Run, step: &Step, now: TsUs) -> Vec<NewE
     let mut after = run.clone();
     after.recovery.set(public);
     view::put(Some(run), &after).into_iter().collect()
+}
+
+/// The step field naming the executor whose kit layers rendered `recovery_original_prompt`, the original task a
+/// repair quotes (set only when a kit rendered it, so a step on the builtin kit is exactly v1's).
+pub const ORIGINAL_KIT_EXECUTOR: &str = "recovery_original_kit_executor";
+
+/// The kit marker of the original task an implement repair quotes: [`ORIGINAL_KIT_EXECUTOR`] once the step was
+/// repaired (its prompt is then the repair text, its original `recovery_original_prompt`), otherwise the step's own
+/// marker, its prompt being the original. `None` when the builtin kit rendered the original.
+fn repair_original_marker(job: Option<&Map<String, Value>>) -> Option<String> {
+    let job = job?;
+    if job.contains_key("recovery_original_prompt") {
+        job.get(ORIGINAL_KIT_EXECUTOR)
+            .and_then(Value::as_str)
+            .filter(|e| !e.is_empty())
+            .map(str::to_string)
+    } else {
+        crate::prompts::marker(job).map(str::to_string)
+    }
 }
 
 #[cfg(test)]
@@ -1957,53 +1997,10 @@ mod tests {
         assert_eq!(run["recovery"]["last_failure_category"], json!("network"));
     }
 
-    // P7-01, P7-07: a failover moves the review from claude to codex without re-rendering its prompt. With an
-    // executor-scoped pointer the claim records the kit that rendered it (claude's), not codex's; without one the
-    // step is exactly as before.
-    #[test]
-    fn a_failover_keeps_recording_the_kit_that_rendered_the_prompt() {
-        let infra = json!({"ok": false, "summary": "connection reset",
-            "data": {"failure": {"category": "network", "reason": "transport_unavailable"},
-                "git": {"base_commit": "a".repeat(40), "head": "b".repeat(40)}}});
-        let build = |pointer: bool| {
-            let mut world = World::new();
-            let mut run = world.view.run("run-1").unwrap().to_v1();
-            run["created_at"] = json!("2023-11-14T22:00:00+00:00");
-            world.view.put(&Run::from_v1(&run).unwrap());
-            if pointer {
-                world.view.apply_events(&[
-                    champion("executor:claude", &"c".repeat(64)),
-                    champion("executor:codex", &"d".repeat(64)),
-                ]);
-            }
-            world.fail("job-review", infra.clone());
-            world.recover("job-review", &FAKES).unwrap();
-            world
-        };
-        let plain = build(false);
-        let job = plain.step("job-review");
-        assert_eq!(job["harness"], json!("codex"));
-        assert!(job.get(crate::prompts::KIT_EXECUTOR).is_none());
-        assert_eq!(recorded(&plain, "job-review"), None);
-        let world = build(true);
-        let job = world.step("job-review");
-        assert_eq!(job["harness"], json!("codex"));
-        assert_eq!(job[crate::prompts::KIT_EXECUTOR], json!("claude"));
-        let rendered_with =
-            crate::command::kit::step_layers(&world.view, world.run().as_object().unwrap(), "claude", NOW);
-        assert_eq!(rendered_with, vec![(2, "c".repeat(64))]);
-        assert_eq!(
-            recorded(&world, "job-review"),
-            Some(vec![format!("L2:{}", "c".repeat(64))])
-        );
-    }
-
-    // A code repair re-queued on another executor renders its repair prefix for that executor, whose kit the claim
-    // records.
-    #[test]
-    fn a_repair_on_another_executor_renders_its_prefix_from_that_executors_kit() {
+    /// The world of [`World::new`] with a parsable run start and executor-scoped champions: claude's kit is `c…`,
+    /// codex's `d…`.
+    fn with_executor_pointers() -> World {
         let mut world = World::new();
-        let (a, b) = ("a".repeat(40), "b".repeat(40));
         let mut run = world.view.run("run-1").unwrap().to_v1();
         run["created_at"] = json!("2023-11-14T22:00:00+00:00");
         world.view.put(&Run::from_v1(&run).unwrap());
@@ -2011,14 +2008,137 @@ mod tests {
             champion("executor:claude", &"c".repeat(64)),
             champion("executor:codex", &"d".repeat(64)),
         ]);
-        world.view.put(
-            &Step::from_v1(&json!({"id": "job-impl", "run_id": "run-1", "project": "demo",
+        world
+    }
+
+    /// Stores `step` with its prompt marked as rendered by `marker`'s kit (as the render path marks it).
+    fn put_marked(world: &mut World, mut step: Value, marker: Option<&str>) {
+        if let Some(m) = marker {
+            step[crate::prompts::KIT_EXECUTOR] = json!(m);
+        }
+        world.view.put(&Step::from_v1(&step).unwrap());
+    }
+
+    // P7-01, P7-07: a failover moves the review from claude to codex without re-rendering its prompt. The step keeps
+    // the marker of the kit that rendered it, so the claim records claude's kit, not codex's; a step without a marker
+    // (the builtin kit, or no champion) records nothing and is exactly as before.
+    #[test]
+    fn a_failover_keeps_recording_the_kit_that_rendered_the_prompt() {
+        let infra = json!({"ok": false, "summary": "connection reset",
+            "data": {"failure": {"category": "network", "reason": "transport_unavailable"},
+                "git": {"base_commit": "a".repeat(40), "head": "b".repeat(40)}}});
+        let build = |marker: Option<&str>| {
+            let mut world = with_executor_pointers();
+            let review = world.step("job-review");
+            put_marked(&mut world, review, marker);
+            world.fail("job-review", infra.clone());
+            world.recover("job-review", &FAKES).unwrap();
+            world
+        };
+        let plain = build(None);
+        let job = plain.step("job-review");
+        assert_eq!(job["harness"], json!("codex"));
+        assert!(job.get(crate::prompts::KIT_EXECUTOR).is_none());
+        assert_eq!(recorded(&plain, "job-review"), None);
+        let world = build(Some("claude"));
+        let job = world.step("job-review");
+        assert_eq!(job["harness"], json!("codex"));
+        assert_eq!(job[crate::prompts::KIT_EXECUTOR], json!("claude"));
+        assert_eq!(
+            recorded(&world, "job-review"),
+            Some(vec![format!("L2:{}", "c".repeat(64))])
+        );
+    }
+
+    /// A failed claude implementation, its prompt marked with `marker`, with a checkpoint to repair from.
+    fn failed_claude_implementation(marker: Option<&str>) -> World {
+        let mut world = with_executor_pointers();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        put_marked(
+            &mut world,
+            json!({"id": "job-impl", "run_id": "run-1", "project": "demo",
             "stage": "implement", "status": "failed", "attempt": 1, "cycle": 0, "depends_on": [], "harness": "claude",
             "worker_id": "worker-a", "prompt": "Build the page",
             "result": {"ok": false, "summary": "tests failed in a.rs",
                 "data": {"failure": {"category": "test"}, "git": {"base_commit": a, "head": b,
-                    "bundle": {"id": "artifact-2", "sha256": "d".repeat(64), "base_commit": a, "head": b}}}}}))
-            .unwrap(),
+                    "bundle": {"id": "artifact-2", "sha256": "d".repeat(64), "base_commit": a, "head": b}}}}}),
+            marker,
+        );
+        world.view.put_doc(kordlet_types::EntityDoc {
+            kind: ARTIFACT_KIND,
+            id: "artifact-2".into(),
+            rev: 1,
+            status: None,
+            doc: json!({"id": "artifact-2", "run_id": "run-1", "project": "demo", "job_id": "job-impl",
+                "kind": "git_bundle", "suffix": ".bundle", "sha256": "d".repeat(64), "size": 100}),
+        });
+        world
+    }
+
+    // A code repair moved from claude to codex quotes the original task. When claude's kit rendered that original,
+    // the prefix is rendered by claude's kit too, so the whole text is one kit's and the claim records it; when the
+    // builtin kit rendered the original, the prefix is the target's (codex's) kit and the claim records that. A second
+    // repair still knows which kit rendered the original.
+    #[test]
+    fn a_repair_records_the_one_kit_that_rendered_its_text() {
+        let (c, d) = ("c".repeat(64), "d".repeat(64));
+        let mut world = failed_claude_implementation(Some("claude"));
+        world.recover("job-impl", &FAKES).unwrap();
+        let job = world.step("job-impl");
+        assert_eq!(job["harness"], json!("codex"), "{}", world.run()["recovery"]);
+        let prompt = job["prompt"].as_str().unwrap();
+        assert!(prompt.starts_with(&format!("[(2, \"{c}\")][repair]")), "{prompt}");
+        assert_eq!(job[crate::prompts::KIT_EXECUTOR], json!("claude"));
+        assert_eq!(job[ORIGINAL_KIT_EXECUTOR], json!("claude"));
+        assert_eq!(recorded(&world, "job-impl"), Some(vec![format!("L2:{c}")]));
+        // A later repair of an already repaired step quotes the same original, which claude's kit rendered: its text
+        // and record are still claude's, although the step's prompt is now the earlier repair text.
+        let mut world = failed_claude_implementation(Some("claude"));
+        let mut doc = world.step("job-impl");
+        doc["prompt"] = json!("an earlier repair text");
+        doc["recovery_original_prompt"] = json!("Build the page");
+        doc[ORIGINAL_KIT_EXECUTOR] = json!("claude");
+        world.view.put(&Step::from_v1(&doc).unwrap());
+        world.recover("job-impl", &FAKES).unwrap();
+        let again = world.step("job-impl");
+        let prompt = again["prompt"].as_str().unwrap();
+        assert!(
+            prompt.starts_with(&format!(
+                "[(2, \"{c}\")][repair]<idea>Add a page<original_task>Build the page"
+            )),
+            "{prompt}"
+        );
+        assert_eq!(again[crate::prompts::KIT_EXECUTOR], json!("claude"));
+        assert_eq!(recorded(&world, "job-impl"), Some(vec![format!("L2:{c}")]));
+        // The original from the builtin kit: the prefix is codex's, and so is the record.
+        let mut world = failed_claude_implementation(None);
+        world.recover("job-impl", &FAKES).unwrap();
+        let job = world.step("job-impl");
+        assert_eq!(job["harness"], json!("codex"));
+        let prompt = job["prompt"].as_str().unwrap();
+        assert!(prompt.starts_with(&format!("[(2, \"{d}\")][repair]")), "{prompt}");
+        assert_eq!(job[crate::prompts::KIT_EXECUTOR], json!("codex"));
+        assert!(job.get(ORIGINAL_KIT_EXECUTOR).is_none());
+        assert_eq!(recorded(&world, "job-impl"), Some(vec![format!("L2:{d}")]));
+    }
+
+    // Without a champion a repair is exactly v1's: no marker on the step and nothing recorded.
+    #[test]
+    fn without_a_champion_a_repair_adds_no_kit_fields() {
+        let mut world = World::new();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let mut run = world.view.run("run-1").unwrap().to_v1();
+        run["created_at"] = json!("2023-11-14T22:00:00+00:00");
+        world.view.put(&Run::from_v1(&run).unwrap());
+        put_marked(
+            &mut world,
+            json!({"id": "job-impl", "run_id": "run-1", "project": "demo",
+            "stage": "implement", "status": "failed", "attempt": 1, "cycle": 0, "depends_on": [], "harness": "codex",
+            "worker_id": "worker-a", "prompt": "Build the page",
+            "result": {"ok": false, "summary": "tests failed in a.rs",
+                "data": {"failure": {"category": "test"}, "git": {"base_commit": a, "head": b,
+                    "bundle": {"id": "artifact-2", "sha256": "d".repeat(64), "base_commit": a, "head": b}}}}}),
+            None,
         );
         world.view.put_doc(kordlet_types::EntityDoc {
             kind: ARTIFACT_KIND,
@@ -2030,17 +2150,13 @@ mod tests {
         });
         world.recover("job-impl", &FAKES).unwrap();
         let job = world.step("job-impl");
-        assert_eq!(job["harness"], json!("codex"), "{}", world.run()["recovery"]);
-        let prompt = job["prompt"].as_str().unwrap();
-        assert!(
-            prompt.starts_with(&format!("[(2, \"{}\")][repair]", "d".repeat(64))),
-            "{prompt}"
+        assert_eq!(
+            job["prompt"],
+            json!("[repair]<idea>Add a page<original_task>Build the pagetests failed in a.rs")
         );
         assert!(job.get(crate::prompts::KIT_EXECUTOR).is_none());
-        assert_eq!(
-            recorded(&world, "job-impl"),
-            Some(vec![format!("L2:{}", "d".repeat(64))])
-        );
+        assert!(job.get(ORIGINAL_KIT_EXECUTOR).is_none());
+        assert_eq!(recorded(&world, "job-impl"), None);
     }
 
     #[test]

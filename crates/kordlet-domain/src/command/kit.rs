@@ -244,7 +244,8 @@ pub fn is_workspace(run: &Map<String, Value>) -> bool {
 /// repair or a destination update: `continuation.seed_mode` `integration`, `continuation.source_run_id`) continues
 /// that run's card, so it runs on the kit of the work it carries on, and the text its parent rendered for it agrees
 /// with what its attempts record. A snapshot follow-up is new work and its own card. The lineage is followed at most
-/// [`LINEAGE_DEPTH`] links and never into a workspace conversation. `None` when no creation time parses.
+/// [`LINEAGE_DEPTH`] links, never into a workspace conversation and never into another project's run. `None` when no
+/// creation time parses.
 pub fn card_of_run(view: &dyn View, run: &Map<String, Value>) -> Option<(String, TsUs)> {
     let mut current = run.clone();
     let mut seen = vec![
@@ -264,7 +265,7 @@ pub fn card_of_run(view: &dyn View, run: &Map<String, Value>) -> Option<(String,
         let Some(parent) = source
             .and_then(|id| view.run(id))
             .and_then(|r| crate::entities::run::V1Entity::to_v1(&r).as_object().cloned())
-            .filter(|p| !is_workspace(p))
+            .filter(|p| !is_workspace(p) && p.get("project") == current.get("project"))
         else {
             break;
         };
@@ -1395,7 +1396,8 @@ mod dispatch_tests {
     }
 
     /// A world with one queued plan step of `run-1`, a run of `card` created at `created`; the card's earlier run
-    /// `run-0` (if any) was created at `earlier`.
+    /// `run-0` (if any) was created at `earlier`. The step's prompt is marked as rendered by codex's kit, as the
+    /// render path marks it when layers rendered it (with none, the marker names layers that are not there).
     fn world(card: Option<&str>, created: i64, earlier: Option<i64>) -> World {
         let mut w = World::new();
         let mut run = json!({"id": "run-1", "project": "demo", "status": "planning", "cycle": 0,
@@ -1418,7 +1420,7 @@ mod dispatch_tests {
             json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "plan",
             "status": "queued", "attempt": 0, "max_attempts": 2, "depends_on": [], "result": {},
             "harness": "codex", "worker_id": null, "lease_token": null, "lease_until": null,
-            "prompt": "plan", "limits": {"timeout_s": 1800}}),
+            "prompt": "plan", "limits": {"timeout_s": 1800}, "kit_executor": "codex"}),
         );
         w
     }
@@ -1723,7 +1725,7 @@ mod dispatch_tests {
         // included; a stage that renders no prompt records none.
         use crate::prompts::step_kit;
         let step = |stage: &str| {
-            json!({"stage": stage, "created_at": iso(T0)})
+            json!({"stage": stage, "created_at": iso(T0), "kit_executor": "codex"})
                 .as_object()
                 .cloned()
                 .unwrap()
@@ -1773,7 +1775,7 @@ mod dispatch_tests {
         // The claim records the kit as of the step's creation, which is when its prompt was rendered.
         use crate::prompts::step_kit;
         let step = |at: i64| {
-            json!({"stage": "answer", "created_at": iso(at)})
+            json!({"stage": "answer", "created_at": iso(at), "kit_executor": "codex"})
                 .as_object()
                 .cloned()
                 .unwrap()
@@ -1819,5 +1821,97 @@ mod dispatch_tests {
         ws["kind"] = json!("workspace");
         w.put_run(ws);
         assert_eq!(of(&w, "run-2"), Some(("card-run-2".to_string(), TsUs(T0 - 5 * MIN))));
+        // Never into another project's run: an integration names its source, and only a source in its own project
+        // lends its card.
+        let mut stranger = child("run-6", "run-3", "integration", T0 - MIN);
+        stranger["project"] = json!("other");
+        w.put_run(stranger);
+        assert_eq!(of(&w, "run-6"), Some(("card-run-6".to_string(), TsUs(T0 - MIN))));
+    }
+
+    // Only a step whose prompt the card's kit rendered records a kit: a step of a kit stage queued with fixed text
+    // (an imported-session discussion, an answer about an approved task group, a follow-up's planner) carries no
+    // marker, and an empty marker counts as none.
+    #[test]
+    fn only_a_step_the_kit_rendered_records_a_kit_and_an_empty_marker_is_none() {
+        use crate::prompts::{KIT_EXECUTOR, step_kit};
+        let mut w = world(Some(&slice_card(true)), T0 - 10 * MIN, None);
+        w.view.apply_events(&[moved(&"a".repeat(64), T0 - 120 * MIN)]);
+        let run = w.view.run("run-1").unwrap().to_v1();
+        let run = run.as_object().unwrap();
+        let step = |marker: Option<&str>| {
+            let mut s = json!({"stage": "answer", "created_at": iso(T0)});
+            if let Some(m) = marker {
+                s[KIT_EXECUTOR] = json!(m);
+            }
+            s.as_object().cloned().unwrap()
+        };
+        assert!(step_kit(&w.view, &Overlay, run, &step(Some("codex")), "codex").is_some());
+        assert!(
+            step_kit(&w.view, &Overlay, run, &step(None), "codex").is_none(),
+            "fixed text"
+        );
+        assert!(
+            step_kit(&w.view, &Overlay, run, &step(Some("")), "codex").is_none(),
+            "empty"
+        );
+        // The plain claim of a fixed-text step: nothing recorded although its card has a champion.
+        let mut unmarked = w.view.step("job-1").unwrap().to_v1();
+        unmarked.as_object_mut().unwrap().remove(KIT_EXECUTOR);
+        w.put_step(unmarked);
+        let granted = job(&claim(&mut w, &Overlay));
+        assert!(granted.get("kit_hash").is_none() && granted.get("kit_layers").is_none());
+        // The render path marks only what layers rendered, never with an empty executor; the queue stores exactly
+        // that marker and nothing for none.
+        let marked = |w: &mut World, executor: &str| {
+            let vars = PromptVars::ImplementTask(ImplementTaskVars::default());
+            with_ctx(w, &Overlay, |c| {
+                crate::prompts::render_step_marked(c, run, executor, &vars).1
+            })
+        };
+        assert_eq!(marked(&mut w, "codex"), Some("codex".to_string()));
+        assert_eq!(marked(&mut w, ""), None);
+        let mut plain = world(Some(&slice_card(true)), T0 - 10 * MIN, None);
+        assert_eq!(marked(&mut plain, "codex"), None, "no champion, no marker");
+        for (given, stored) in [(None, None), (Some(""), None), (Some("claude"), Some("claude"))] {
+            let mut doc = serde_json::Map::new();
+            crate::prompts::mark(&mut doc, given.map(str::to_string));
+            assert_eq!(doc.get(KIT_EXECUTOR).and_then(Value::as_str), stored);
+        }
+    }
+
+    // A variant's review texts replace v1's only when they say something: an empty or blank rubric or addition keeps
+    // the builtin text, so a kit cannot drop the blocking standard.
+    #[test]
+    fn a_blank_variant_rubric_or_addition_keeps_the_builtin_review_text() {
+        struct Blank;
+        impl Prompts for Blank {
+            fn render(&self, key: PromptKey, vars: &PromptVars) -> Rendered {
+                NoKit.render(key, vars)
+            }
+            fn data(&self, _: &str) -> Option<&str> {
+                None
+            }
+            fn data_paths(&self, _: &str) -> Vec<&str> {
+                Vec::new()
+            }
+            fn data_layered(&self, _: &Layers, path: &str) -> Option<std::borrow::Cow<'_, str>> {
+                Some(std::borrow::Cow::Borrowed(match path {
+                    crate::pipeline::STANDARDS_PATH => "[destination_update]\naddition = \"  \"\n",
+                    _ => " \n\t",
+                }))
+            }
+        }
+        let mut w = world(Some(&slice_card(true)), T0 - 10 * MIN, None);
+        w.view.apply_events(&[moved(&"a".repeat(64), T0 - 120 * MIN)]);
+        let mut run = w.view.run("run-1").unwrap().to_v1();
+        run["recovery_kind"] = json!("destination_update");
+        let run = run.as_object().unwrap().clone();
+        with_ctx(&mut w, &Blank, |c| {
+            let brief = crate::pipeline::review_brief_on_kit(c, &run, "codex");
+            assert_eq!(brief.standard, crate::pipeline::REVIEW_STANDARD);
+            assert_eq!(brief.destination_update, crate::pipeline::DESTINATION_UPDATE_STANDARD);
+            assert_eq!(brief, crate::pipeline::review_brief(c.view, &run));
+        });
     }
 }

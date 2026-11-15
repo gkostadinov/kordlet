@@ -217,11 +217,46 @@ pub fn render_step(
     executor: &str,
     vars: &PromptVars,
 ) -> Rendered {
+    render_step_marked(ctx, run, executor, vars).0
+}
+
+/// [`render_step`] for a step's own prompt, with the step's [`KIT_EXECUTOR`] marker: `Some(executor)` when layers
+/// above L0 rendered it, `None` when the builtin kit did (every installation without a champion, whose step is then
+/// exactly v1's) or the executor is empty. The caller stores it on the step it queues
+/// (`pipeline::StepOptions::kit_executor`) or re-prompts ([`mark`]), so only a step whose prompt this rendered
+/// records a kit.
+pub fn render_step_marked(
+    ctx: &crate::engine::Ctx<'_>,
+    run: &serde_json::Map<String, serde_json::Value>,
+    executor: &str,
+    vars: &PromptVars,
+) -> (Rendered, Option<String>) {
     let layers = crate::command::kit::step_layers(ctx.view, run, executor, ctx.now);
     if layers.is_empty() {
-        return ctx.prompts.render(vars.key(), vars);
+        return (ctx.prompts.render(vars.key(), vars), None);
     }
-    ctx.prompts.render_layered(&layers, vars.key(), vars)
+    let marker = (!executor.is_empty()).then(|| executor.to_string());
+    (ctx.prompts.render_layered(&layers, vars.key(), vars), marker)
+}
+
+/// Sets or clears a stored step's [`KIT_EXECUTOR`] marker after its prompt was rendered again
+/// ([`render_step_marked`]). Without a marker before or after, the step is left exactly as it is.
+pub fn mark(step: &mut serde_json::Map<String, serde_json::Value>, marker: Option<String>) {
+    match marker.filter(|e| !e.is_empty()) {
+        Some(executor) => {
+            step.insert(KIT_EXECUTOR.into(), serde_json::Value::from(executor));
+        }
+        None => {
+            step.remove(KIT_EXECUTOR);
+        }
+    }
+}
+
+/// The executor whose kit rendered a stored step's prompt: its non-empty [`KIT_EXECUTOR`] marker.
+pub fn marker(step: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
+    step.get(KIT_EXECUTOR)
+        .and_then(serde_json::Value::as_str)
+        .filter(|e| !e.is_empty())
 }
 
 /// A kit data file a step of `run` that runs on `executor` uses, from the kit [`render_step`] renders its prompt
@@ -239,14 +274,20 @@ pub fn step_data<'a>(
     ctx.prompts.data_layered(&layers, path)
 }
 
-/// The stages whose prompts are rendered with [`render_step`]: the plan brief; a plan task, with its repair prefix
-/// or the combine prompt, and the text of a CI repair or a destination update, which runs as its integration's
-/// implement task; the review brief with its rubric; a brainstorm round; a follow-up answer.
+/// The stages whose prompts may be rendered with [`render_step_marked`]: the plan brief; a plan task, with its repair
+/// prefix or the combine prompt, and the text of a CI repair or a destination update, which runs as its
+/// integration's implement task; the review brief with its rubric; a brainstorm round; a follow-up answer. A step of
+/// these stages queued with fixed text (a follow-up's planner, a recovery replan, an imported-session discussion, an
+/// answer about an approved task group) carries no marker and records no kit.
 pub const KIT_STAGES: [&str; 5] = ["plan", "implement", "review", "brainstorm", "answer"];
 
-/// The kit the stored step `step` of `run` that runs on `executor` is granted with, for its attempt and the claim
-/// reply: the one [`render_step`] rendered its prompt from (for a workspace answer, as of the step's `created_at`).
-/// `None` for the builtin kit alone, whose claim stays exactly v1's, and for a stage outside [`KIT_STAGES`].
+/// The kit the stored step `step` of `run` is granted with, for its attempt and the claim reply: the one
+/// [`render_step_marked`] rendered its prompt from, named by the step's [`KIT_EXECUTOR`] marker (for a workspace
+/// answer, as of the step's `created_at`). The marker, not the step's current harness, decides, so a retry, a
+/// failover or a retarget that moves the step to another executor with the same prompt records the same kit. `None`
+/// for a step without a marker (its prompt came from the builtin kit or is fixed text), an empty marker, the builtin
+/// kit alone (whose claim stays exactly v1's) and a stage outside [`KIT_STAGES`]. `executor`, the harness the claim
+/// grants, is not read.
 pub fn step_kit(
     view: &dyn crate::view::View,
     prompts: &dyn Prompts,
@@ -254,6 +295,7 @@ pub fn step_kit(
     step: &serde_json::Map<String, serde_json::Value>,
     executor: &str,
 ) -> Option<KitRecord> {
+    let _ = executor;
     let stage = step
         .get("stage")
         .and_then(serde_json::Value::as_str)
@@ -261,51 +303,19 @@ pub fn step_kit(
     if !KIT_STAGES.contains(&stage) {
         return None;
     }
-    let executor = step
-        .get(KIT_EXECUTOR)
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or(executor);
+    let rendered_by = marker(step)?;
     let at = created(step).unwrap_or(kordlet_types::TsUs(0));
-    let layers = crate::command::kit::step_layers(view, run, executor, at);
+    let layers = crate::command::kit::step_layers(view, run, rendered_by, at);
     if layers.is_empty() {
         return None;
     }
     prompts.resolved(&layers)
 }
 
-/// The step field naming the executor whose kit rendered the step's prompt, when that is no longer the step's
-/// harness: an infrastructure retry or a failover moves a step to another executor without re-rendering its prompt
-/// ([`keep_rendering_executor`]). [`step_kit`] then records the kit that rendered the prompt.
+/// The step field naming the executor whose kit rendered the step's prompt ([`render_step_marked`]). It is set only
+/// when layers above L0 rendered the prompt, is never empty, and stays when the step moves to another executor
+/// without a new prompt; [`step_kit`] records the kit it names.
 pub const KIT_EXECUTOR: &str = "kit_executor";
-
-/// Before `step` of `run` moves from its harness to `harness` with its prompt unchanged: when the two executors'
-/// layers differ ([`crate::command::kit::step_layers`]), remembers the executor that rendered the prompt as
-/// [`KIT_EXECUTOR`] (kept from an earlier move, which rendered nothing either). With the same layers, which is every
-/// installation without a champion, the step is left exactly as it is.
-pub fn keep_rendering_executor(
-    view: &dyn crate::view::View,
-    run: &serde_json::Map<String, serde_json::Value>,
-    step: &mut serde_json::Map<String, serde_json::Value>,
-    harness: &serde_json::Value,
-) {
-    if step.contains_key(KIT_EXECUTOR) {
-        return;
-    }
-    let from = step
-        .get("harness")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let to = harness.as_str().unwrap_or_default();
-    if from == to {
-        return;
-    }
-    let at = created(step).unwrap_or(kordlet_types::TsUs(0));
-    let layers = |executor: &str| crate::command::kit::step_layers(view, run, executor, at);
-    if layers(&from) != layers(to) {
-        step.insert(KIT_EXECUTOR.into(), serde_json::Value::from(from));
-    }
-}
 
 #[cfg(test)]
 mod tests {

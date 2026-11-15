@@ -1587,9 +1587,12 @@ fn queue_round(
         instructions: ROUND_INSTRUCTIONS.to_string(),
     });
     // From the kit the run's card runs on, on the brain's executor (P7-01, P7-07); the claim records it.
-    let prompt = match run.to_v1().as_object() {
-        Some(doc) => crate::prompts::render_step(ctx, doc, s(draft, "brain_harness"), &vars).text,
-        None => ctx.prompts.render(PromptKey::BrainstormRound, &vars).text,
+    let (prompt, kit_executor) = match run.to_v1().as_object() {
+        Some(doc) => {
+            let (rendered, marker) = crate::prompts::render_step_marked(ctx, doc, s(draft, "brain_harness"), &vars);
+            (rendered.text, marker)
+        }
+        None => (ctx.prompts.render(PromptKey::BrainstormRound, &vars).text, None),
     };
     let now = ctx.now;
     put_run(
@@ -1603,6 +1606,7 @@ fn queue_round(
     queued.status.set(crate::entities::run::RunStatus::Brainstorming);
     let opts = StepOptions {
         harness: Some(s(draft, "brain_harness").to_string()),
+        kit_executor,
         ..StepOptions::default()
     };
     let (step, created) = on_top(ctx, events, |ctx| {

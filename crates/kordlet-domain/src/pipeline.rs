@@ -721,6 +721,9 @@ pub struct StepOptions {
     pub requirements: Map<String, Value>,
     pub evidence_only: bool,
     pub workspace_source: Option<Value>,
+    /// The executor whose kit layers rendered the prompt (`prompts::render_step_marked`), stored on the step as
+    /// `kit_executor` so its claim records that kit; `None` (the builtin kit, or fixed text) stores nothing.
+    pub kit_executor: Option<String>,
 }
 
 /// v1 `_job` (`controller.py:181-214`): the new queued step and its events (`job.queued`, and the run's frozen
@@ -828,6 +831,7 @@ pub fn job(
     if opts.evidence_only {
         doc.insert("evidence_only".into(), Value::Bool(true));
     }
+    crate::prompts::mark(&mut doc, opts.kit_executor);
     if stage == "merge" {
         let named = if py::truthy(run.get("publication_title")) {
             run.get("publication_title").clone()
@@ -1048,9 +1052,12 @@ pub fn submit(
     let idea_text = run.str("idea").to_string();
     put_message(ctx, &mut out, &run_id, "user", &idea_text);
     let vars = plan_brief_vars(&p, &idea_text)?;
-    let prompt = crate::prompts::render_step(ctx, &run.cur, &brain, &PromptVars::PlanBrief(vars)).text;
+    let (rendered, kit_executor) =
+        crate::prompts::render_step_marked(ctx, &run.cur, &brain, &PromptVars::PlanBrief(vars));
+    let prompt = rendered.text;
     let planner_opts = StepOptions {
         harness: Some(brain.clone()),
+        kit_executor,
         ..StepOptions::default()
     };
     let mut planner = on_top_mut(ctx, &mut out, |ctx, out| {
@@ -1357,16 +1364,17 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
                     .unwrap_or_default()
             };
             for task in &tasks {
-                let prompt = crate::prompts::render_step(
+                let (rendered, kit_executor) = crate::prompts::render_step_marked(
                     ctx,
                     &run_row.cur,
                     text(g(task, "harness")),
                     &PromptVars::ImplementTask(ImplementTaskVars {
                         task: text(g(task, "prompt")).to_string(),
                     }),
-                )
-                .text;
+                );
+                let prompt = rendered.text;
                 let opts = StepOptions {
+                    kit_executor,
                     title: Some(text(g(task, "title")).to_string()),
                     harness: Some(text(g(task, "harness")).to_string()),
                     job_id: Some(lookup(text(g(task, "id")))),
@@ -1416,14 +1424,15 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
                 review = planner;
             }
             let vars = review_brief_on_kit(ctx, &run_row.cur, review.as_str().unwrap_or_default());
-            let prompt = crate::prompts::render_step(
+            let (rendered, kit_executor) = crate::prompts::render_step_marked(
                 ctx,
                 &run_row.cur,
                 review.as_str().unwrap_or_default(),
                 &PromptVars::ReviewBrief(vars),
-            )
-            .text;
+            );
+            let prompt = rendered.text;
             let opts = StepOptions {
+                kit_executor,
                 harness: review.as_str().map(str::to_string),
                 depends_on: vec![job_row.id().to_string()],
                 ..StepOptions::default()
@@ -1472,14 +1481,15 @@ pub const STANDARDS_PATH: &str = "review/standards.toml";
 /// [`review_brief`] for a review of `run` that runs on `executor`, with the review texts from the kit the card runs
 /// on (P7-01, P7-07): the blocking standard from its `review/rubric.md` and the destination-update addition from its
 /// `review/standards.toml`, read through the same layers the brief is rendered from
-/// ([`crate::prompts::step_data`]). A layer that does not resolve reads the builtin files, which hold v1's texts.
-/// Without a layer above L0 nothing is read and the brief is exactly [`review_brief`]'s.
+/// ([`crate::prompts::step_data`]). A layer that does not resolve reads the builtin files, which hold v1's texts. A
+/// variant's text that is empty or only whitespace, or missing, keeps v1's: a kit can reword the blocking standard,
+/// never drop it. Without a layer above L0 nothing is read and the brief is exactly [`review_brief`]'s.
 pub fn review_brief_on_kit(ctx: &Ctx<'_>, run: &Map<String, Value>, executor: &str) -> ReviewBriefVars {
     let mut vars = review_brief(ctx.view, run);
     if crate::command::kit::step_layers(ctx.view, run, executor, ctx.now).is_empty() {
         return vars;
     }
-    if let Some(rubric) = crate::prompts::step_data(ctx, run, executor, RUBRIC_PATH) {
+    if let Some(rubric) = crate::prompts::step_data(ctx, run, executor, RUBRIC_PATH).filter(|t| !t.trim().is_empty()) {
         vars.standard = rubric.into_owned();
     }
     if !vars.destination_update.is_empty()
@@ -1489,6 +1499,7 @@ pub fn review_brief_on_kit(ctx: &Ctx<'_>, run: &Map<String, Value>, executor: &s
                 t.get("destination_update")?
                     .get("addition")?
                     .as_str()
+                    .filter(|t| !t.trim().is_empty())
                     .map(str::to_string)
             })
     {

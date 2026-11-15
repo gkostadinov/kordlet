@@ -222,12 +222,6 @@ pub fn retry_rows(
         Ok(failover_harness(&alternatives, &matching, &failed, evidence))
     })?;
     if let Some(chosen) = chosen {
-        // The failover keeps the prompt as rendered: the claim records the kit of the executor that rendered it.
-        let mut doc = job.cur.clone();
-        crate::prompts::keep_rendering_executor(ctx.view, &run.cur, &mut doc, &json!(chosen));
-        if let Some(executor) = doc.get(crate::prompts::KIT_EXECUTOR) {
-            job.set(crate::prompts::KIT_EXECUTOR, executor.clone());
-        }
         job.set("harness", json!(chosen));
     }
     requeue(job);

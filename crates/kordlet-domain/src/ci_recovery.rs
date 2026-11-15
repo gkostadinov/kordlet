@@ -3184,8 +3184,18 @@ mod tests {
         let card = crate::command::kit::card_of_run(&world.view, root);
         assert_eq!(card, Some(("card-root".to_string(), TsUs(started))));
         assert_eq!(crate::command::kit::card_of_run(&world.view, child), card);
-        let kit = crate::prompts::step_kit(&world.view, &Layered, child, implement.as_object().unwrap(), "codex");
+        // The live advance renders the implement task over this text on the child's layers and marks the step with
+        // its executor (the stand-in queues the text as it is); that marker records the same kit.
+        let mut marked = implement.as_object().unwrap().clone();
+        assert!(marked.get(crate::prompts::KIT_EXECUTOR).is_none());
+        crate::prompts::mark(&mut marked, Some("codex".into()));
+        let kit = crate::prompts::step_kit(&world.view, &Layered, child, &marked, "codex");
         assert_eq!(kit.map(|k| k.layers), Some(vec![format!("L3:{variant}")]));
+        assert_eq!(
+            crate::command::kit::step_layers(&world.view, child, "codex", world.now),
+            crate::command::kit::step_layers(&world.view, root, "codex", world.now),
+            "the parent rendered the text on the layers the child records"
+        );
     }
 
     #[test]

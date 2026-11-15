@@ -973,17 +973,21 @@ fn message_inner(
     }
     // From the kit the run's card runs on, on the answering executor; an answer in a project's workspace
     // conversation has no card and uses the project's kit (`command::kit::step_layers`). The claim records it.
-    let render = |ctx: &Ctx<'_>, context_text: &str| -> String {
+    let render_marked = |ctx: &Ctx<'_>, context_text: &str| -> (String, Option<String>) {
         let vars = PromptVars::EvidenceAnswer(EvidenceAnswerVars {
             question: text.clone(),
             context: context_text.to_string(),
             facts: facts_text.clone(),
         });
         match run_doc.as_object() {
-            Some(doc) => crate::prompts::render_step(ctx, doc, &harness, &vars).text,
-            None => ctx.prompts.render(PromptKey::EvidenceAnswer, &vars).text,
+            Some(doc) => {
+                let (rendered, marker) = crate::prompts::render_step_marked(ctx, doc, &harness, &vars);
+                (rendered.text, marker)
+            }
+            None => (ctx.prompts.render(PromptKey::EvidenceAnswer, &vars).text, None),
         }
     };
+    let render = |ctx: &Ctx<'_>, context_text: &str| -> String { render_marked(ctx, context_text).0 };
     let budget = 29500usize.saturating_sub(
         render(ctx, &conversation)
             .chars()
@@ -1005,7 +1009,7 @@ fn message_inner(
     while !evidence_items.is_empty() && encode(&evidence_items).chars().count() > budget {
         evidence_items.remove(0);
     }
-    let prompt = render(ctx, &format!("{}{conversation}", encode(&evidence_items)));
+    let (prompt, kit_executor) = render_marked(ctx, &format!("{}{conversation}", encode(&evidence_items)));
     let probe = json!({"stage": "answer", "status": "queued", "harness": harness, "project": run.project(), "requirements": {}});
     let dispatch = answer_dispatch(host, ctx, &probe, &run);
     let configured_workers = ctx.config.get("evidence_answer_workers").is_some_and(truthy);
@@ -1032,6 +1036,7 @@ fn message_inner(
         title: Some("Answer follow-up".into()),
         harness: Some(harness.clone()),
         evidence_only,
+        kit_executor: kit_executor.clone(),
         ..StepOptions::default()
     };
     if let Some(source) = &delegated_source {
@@ -1052,6 +1057,7 @@ fn message_inner(
                 title: Some("Answer follow-up".into()),
                 harness: Some(harness.clone()),
                 evidence_only: true,
+                kit_executor: kit_executor.clone(),
                 ..StepOptions::default()
             };
             let (step, created) = on_top(ctx, &events, |ctx| {
