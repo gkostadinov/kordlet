@@ -3,8 +3,10 @@
 //! [`replay`] runs one case against one kit, once per replicate: a fresh session from the recorded base checkpoint
 //! with the case's handoff brief and memory as of the case's base time, in a repository built from a bundle truncated
 //! at the base with no remote (`super::bundle`; the runner checks that the accepted commit is not in it before the
-//! session starts), under Kordlet's own OS profile (layer `kordlet_os`) that writes only the workspace and also denies
-//! the project mirror, the eval directory and the verifier's base copy, never under a bypass enrollment, behind the
+//! session starts), under Kordlet's own OS profile (layer `kordlet_os`) that writes only the workspace and denies
+//! every other place that can hold the accepted commit or hidden material (the project mirror, the project's enrolled
+//! checkouts and worktree roots, the verifier lane's directory, the eval directory, the verifier's base copy and the
+//! bundle scratch; a workspace under any of them is refused), never under a bypass enrollment, behind the
 //! egress proxy with only the provider's API hosts, and only on a node that attests `egress_enforced` and holds a
 //! fresh canary pass (so never on Windows). Candidate sessions are model sessions: without a configured model they
 //! are skipped and counted, never run on some default. When the session has ended the runner destroys its workspace,
@@ -101,8 +103,9 @@ pub struct SessionSpec {
     pub layer: SandboxLayer,
     /// The truncated repository at the base, the only place the session writes.
     pub workspace: PathBuf,
-    /// The profile the session runs under: workspace writes, loopback only (egress through the proxy), and the
-    /// mirror, the eval directory and the verifier's base copy denied.
+    /// The profile the session runs under: workspace writes, loopback only (egress through the proxy), and every
+    /// path that can hold the accepted commit denied (see [`ReplayEnv`]), with the eval directory and the verifier's
+    /// base copy.
     pub profile: SandboxProfile,
     /// The only hosts the egress proxy lets through.
     pub egress_hosts: Vec<String>,
@@ -202,6 +205,11 @@ pub fn label(case: &str, kit: &str, replicate: u32, stage: &str) -> String {
 pub struct ReplayEnv {
     /// The project mirror: the bundle is built from it, and the session's profile denies it.
     pub mirror: PathBuf,
+    /// The project's enrolled checkouts and worktree roots: each holds the accepted commit, so the session's profile
+    /// denies every one.
+    pub checkouts: Vec<PathBuf>,
+    /// The verifier lane's directory: its clones hold the accepted commit, so the session's profile denies it.
+    pub lane_dir: PathBuf,
     pub eval_dir: PathBuf,
     /// Where the runner makes each replicate's fresh directory.
     pub work_root: PathBuf,
@@ -328,13 +336,13 @@ pub fn replay(
                 return Err(e);
             }
         };
-        let profile = replay_profile(
-            &workspace,
-            &env.mirror,
-            &env.eval_dir,
-            &[&base_repo, &slot.join("scratch")],
-        );
-        if profile.is_bypass() || profile.writable() != Some(vec![workspace.clone()]) {
+        let scratch = slot.join("scratch");
+        let mut deny: Vec<&Path> = vec![&base_repo, &scratch, &env.lane_dir];
+        deny.extend(env.checkouts.iter().map(PathBuf::as_path));
+        let profile = replay_profile(&workspace, &env.mirror, &env.eval_dir, &deny);
+        // A workspace inside a denied path (a work root under a checkout or the lane) is not a confined session.
+        let inside_denied = profile.deny_paths.iter().any(|d| workspace.starts_with(d));
+        if profile.is_bypass() || profile.writable() != Some(vec![workspace.clone()]) || inside_denied {
             destroy(&slot);
             return Err(ReplayError::Unconfined);
         }
@@ -416,6 +424,12 @@ pub struct OracleRequest {
 /// answers one result per check. An error means the oracle could not run: unscored.
 pub trait OracleLane {
     fn measure(&mut self, request: &OracleRequest) -> Result<Vec<CheckResult>, String>;
+    /// Whether the lane can measure at all right now (its canary pass is fresh, renewed or retried on a back-off
+    /// here). An error says why it cannot; that is not an oracle run: the case stays pending, no attempt is counted,
+    /// and it is measured once the lane is ready again.
+    fn ready(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// What measuring a case's oracle gave.
@@ -425,6 +439,8 @@ pub enum Measured {
     Checks(Vec<CheckResult>),
     /// The oracle run failed: unscored, never zero; the case stays pending.
     Unscored(String),
+    /// The lane could not measure at all (no fresh canary pass): not an oracle run; the case stays pending.
+    Unavailable(String),
     /// Nothing to measure: not a replay case, or no oracle material.
     Nothing,
 }
@@ -437,6 +453,9 @@ pub fn measure_oracle(lane: &mut dyn OracleLane, case: &EvalCase, card: &CardRec
     let Some(b) = bundle(case, card) else {
         return Measured::Nothing;
     };
+    if let Err(why) = lane.ready() {
+        return Measured::Unavailable(why);
+    }
     let request = OracleRequest {
         case_id: case.id.clone(),
         project: card.project.known().cloned().unwrap_or_default(),
@@ -572,6 +591,8 @@ mod tests {
         };
         let env = ReplayEnv {
             mirror: repo,
+            checkouts: vec![tmp.path().join("checkout"), tmp.path().join("worktrees")],
+            lane_dir: tmp.path().join("kordlet-verifier-1"),
             eval_dir: tmp.path().join("eval"),
             work_root: tmp.path().join("work"),
             provider_hosts: vec!["api.anthropic.com".into()],
@@ -616,9 +637,35 @@ mod tests {
             spec.profile.net,
             kordlet_proc::sandbox::profile::NetPolicy::LoopbackOnly
         );
-        for denied in [&w.env.mirror, &w.env.eval_dir, &fake.verified[0].base_repo] {
+        // Every path that can hold the accepted commit is denied: the mirror, the enrolled checkouts and worktree
+        // roots, the verifier lane's directory; and the eval directory and the verifier's base copy.
+        let checkouts = &w.env.checkouts;
+        for denied in [
+            &w.env.mirror,
+            &checkouts[0],
+            &checkouts[1],
+            &w.env.lane_dir,
+            &w.env.eval_dir,
+            &fake.verified[0].base_repo,
+        ] {
             assert!(spec.profile.deny_paths.contains(denied), "{denied:?}");
         }
+        // A work root inside a denied path (here an enrolled checkout) is refused before any session starts.
+        let mut inside = w.env.clone();
+        inside.work_root = checkouts[0].join("replays");
+        let mut never = Fake::new(Ok(BTreeMap::new()), &w.case.accepted_commit);
+        assert_eq!(
+            replay(
+                &w.case,
+                &"c".repeat(64),
+                1,
+                &node("macos", true, true),
+                &inside,
+                &mut never
+            ),
+            Err(ReplayError::Unconfined)
+        );
+        assert!(never.specs.is_empty());
         assert_eq!(spec.egress_hosts, ["api.anthropic.com"]);
         assert_eq!(spec.memory_as_of_us, 5);
         assert_eq!(
@@ -903,5 +950,22 @@ mod tests {
             measure_oracle(&mut twice, &case, &card),
             Measured::Unscored(_)
         ));
+        // A lane that cannot measure (its canary failed) runs nothing: unavailable, not an unscored oracle run.
+        struct Unready(u32);
+        impl OracleLane for Unready {
+            fn measure(&mut self, _: &OracleRequest) -> Result<Vec<CheckResult>, String> {
+                self.0 += 1;
+                Ok(vec![])
+            }
+            fn ready(&mut self) -> Result<(), String> {
+                Err("the worker's last canary failed".into())
+            }
+        }
+        let mut unready = Unready(0);
+        assert_eq!(
+            measure_oracle(&mut unready, &case, &card),
+            Measured::Unavailable("the worker's last canary failed".into())
+        );
+        assert_eq!(unready.0, 0);
     }
 }

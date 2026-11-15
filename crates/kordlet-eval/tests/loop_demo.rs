@@ -201,6 +201,8 @@ fn the_loop_runs_on_the_seed_pack_with_fake_providers() {
         .map(|(id, (src, _, _))| {
             let env = ReplayEnv {
                 mirror: src.clone(),
+                checkouts: Vec::new(),
+                lane_dir: tmp.path().join("lane"),
                 eval_dir: tmp.path().join("eval"),
                 work_root: tmp.path().join("replays"),
                 provider_hosts: vec!["api.example.com".into()],

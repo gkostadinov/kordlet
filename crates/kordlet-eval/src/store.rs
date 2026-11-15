@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS mined(scope TEXT NOT NULL, key TEXT NOT NULL, count I
   source_card INTEGER NOT NULL, PRIMARY KEY(scope, key));
 ";
 
+/// The meta key that marks the one-time rewrite of gate and sealed documents to stubs as done.
+const HIDDEN_DOC_MIGRATION: &str = "migrated:hidden_doc_stub";
+
 /// Every split, for a reader that counts cases of all of them (never to show their documents).
 pub const ALL_SPLITS: &[&str] = &["dev", "gate", "sealed"];
 
@@ -146,6 +149,7 @@ impl EvalStore {
             conn,
             gated,
         };
+        store.migrate_hidden_docs()?;
         store.put_meta("isolation", level.as_str())?;
         store.put_meta("custody", custody.as_str())?;
         let left_over = [GATE_DIR, SEALED_DIR].iter().any(|d| dir.join(d).exists());
@@ -161,6 +165,55 @@ impl EvalStore {
             }
         }
         Ok(store)
+    }
+
+    /// The one-time rewrite (meta [`HIDDEN_DOC_MIGRATION`]): gate and sealed rows recorded before their documents
+    /// became stubs (and of cards retired since, which are never recorded again) still hold task text; every one is
+    /// rewritten to its stub in one transaction. When any was rewritten the database is vacuumed and its log
+    /// truncated, best effort, so the old text does not linger in free pages.
+    fn migrate_hidden_docs(&self) -> Result<(), StoreError> {
+        if self.meta(HIDDEN_DOC_MIGRATION).is_some() {
+            return Ok(());
+        }
+        let db = |e: rusqlite::Error| StoreError::Db(e.to_string());
+        let tx = self.conn.unchecked_transaction().map_err(db)?;
+        let rows: Vec<CaseRow> = {
+            let mut stmt = tx
+                .prepare("SELECT id, scope, card, kind, split, state, kit, closed_us FROM cases WHERE split <> 'dev'")
+                .map_err(db)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(CaseRow {
+                        id: r.get(0)?,
+                        scope: r.get(1)?,
+                        card: r.get(2)?,
+                        kind: r.get(3)?,
+                        split: r.get(4)?,
+                        state: r.get(5)?,
+                        reason: None,
+                        kit: r.get(6)?,
+                        closed_us: r.get(7)?,
+                        doc: serde_json::Value::Null,
+                    })
+                })
+                .map_err(db)?;
+            rows.collect::<Result<_, _>>().map_err(db)?
+        };
+        let mut rewritten = 0;
+        for row in &rows {
+            rewritten += tx
+                .execute(
+                    "UPDATE cases SET doc = ?2 WHERE id = ?1 AND doc <> ?2",
+                    params![row.id, hidden_doc(row).to_string()],
+                )
+                .map_err(db)?;
+        }
+        self.put_meta(HIDDEN_DOC_MIGRATION, &rewritten.to_string())?;
+        tx.commit().map_err(db)?;
+        if rewritten > 0 {
+            let _ = self.conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        Ok(())
     }
 
     fn put_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {
@@ -462,21 +515,34 @@ impl EvalStore {
             .is_some()
     }
 
-    /// Adds one retired dev card's signals to the mined totals of its scope (once per card): with the signals of
-    /// the dev cards still in memory they give what [`crate::mine::mine`] gives over all dev cards.
-    pub fn add_signals(&self, scope: &str, signals: &[crate::mine::Signal]) -> Result<(), StoreError> {
+    /// Retires a run's card and adds its signals (a dev card's; none otherwise) to the mined totals of its scope, in
+    /// one transaction and once: a crash leaves both or neither, and a card already retired adds nothing again.
+    pub fn retire_with_signals(
+        &self,
+        run: &str,
+        scope: &str,
+        signals: &[crate::mine::Signal],
+        now_us: i64,
+    ) -> Result<(), StoreError> {
         let db = |e: rusqlite::Error| StoreError::Db(e.to_string());
-        for s in signals {
-            self.conn
-                .execute(
-                    "INSERT INTO mined(scope, key, count, cost, source_card) VALUES (?1, ?2, 1, ?3, ?4)
-                     ON CONFLICT(scope, key) DO UPDATE SET count = count + 1, cost = cost + excluded.cost,
-                       source_card = MAX(source_card, excluded.source_card)",
-                    params![scope, s.key, s.cost.max(0.0), !s.kit_addressable],
-                )
-                .map_err(db)?;
+        let tx = self.conn.unchecked_transaction().map_err(db)?;
+        let inserted = tx
+            .execute(
+                "INSERT INTO retired(run, at_us) VALUES (?1, ?2) ON CONFLICT(run) DO NOTHING",
+                params![run, now_us],
+            )
+            .map_err(db)?;
+        if inserted == 1 {
+            add_signals_on(&tx, scope, signals)?;
         }
-        Ok(())
+        tx.commit().map_err(db)
+    }
+
+    /// Adds one retired dev card's signals to the mined totals of its scope (once per card): with the signals of
+    /// the dev cards still in memory they give what [`crate::mine::mine`] gives over all dev cards. The role uses
+    /// [`EvalStore::retire_with_signals`], which retires the card in the same transaction.
+    pub fn add_signals(&self, scope: &str, signals: &[crate::mine::Signal]) -> Result<(), StoreError> {
+        add_signals_on(&self.conn, scope, signals)
     }
 
     /// The mined totals of a scope's retired dev cards, as one signal-equivalent per key: (key, count, cost,
@@ -664,6 +730,20 @@ impl EvalStore {
     }
 }
 
+/// Adds signals to the mined totals of a scope on `conn` (the store's connection or a transaction on it).
+fn add_signals_on(conn: &Connection, scope: &str, signals: &[crate::mine::Signal]) -> Result<(), StoreError> {
+    for s in signals {
+        conn.execute(
+            "INSERT INTO mined(scope, key, count, cost, source_card) VALUES (?1, ?2, 1, ?3, ?4)
+             ON CONFLICT(scope, key) DO UPDATE SET count = count + 1, cost = cost + excluded.cost,
+               source_card = MAX(source_card, excluded.source_card)",
+            params![scope, s.key, s.cost.max(0.0), !s.kit_addressable],
+        )
+        .map_err(|e| StoreError::Db(e.to_string()))?;
+    }
+    Ok(())
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -796,5 +876,68 @@ mod tests {
             [("loop:mode:project:demo".to_string(), "shadow".to_string())]
         );
         assert!(s.facts("observed:").is_empty(), "only loop facts are listed");
+    }
+
+    #[test]
+    fn retiring_a_card_adds_its_signals_in_the_same_transaction_and_only_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let sig = |key: &str| crate::mine::Signal {
+            key: key.into(),
+            cost: 1.0,
+            kit_addressable: true,
+        };
+        s.retire_with_signals("r1", "global", &[sig("a")], 5).unwrap();
+        // A replay of the card (a restart from an earlier resume point) adds nothing again.
+        s.retire_with_signals("r1", "global", &[sig("a")], 6).unwrap();
+        assert!(s.is_retired("r1"));
+        assert_eq!(s.mined("global").unwrap(), [("a".to_string(), 1, 1.0, false)]);
+        // When adding the signals fails, the card is not retired either: both or neither.
+        s.conn.execute_batch("DROP TABLE mined").unwrap();
+        assert!(s.retire_with_signals("r2", "global", &[sig("b")], 7).is_err());
+        assert!(!s.is_retired("r2"), "a failed retirement leaves the card held");
+    }
+
+    #[test]
+    fn opening_a_store_rewrites_hidden_documents_recorded_with_task_text_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        assert_eq!(s.meta(HIDDEN_DOC_MIGRATION).as_deref(), Some("0"));
+        // Rows as a release before the stub change wrote them (a retired card's gate and sealed cases).
+        let task = r#"{"id":"x","task":"the owner's private task text"}"#;
+        for (id, split) in [("case-g", "gate"), ("case-s", "sealed"), ("case-d", "dev")] {
+            s.conn
+                .execute(
+                    "INSERT INTO cases(id, scope, card, kind, split, state, reason, kit, closed_us, observed_us, doc)
+                     VALUES (?1, 'project:demo', 'card-1', 'replay.implement', ?2, 'admitted', NULL, 'k', 1, 1, ?3)",
+                    params![id, split, task],
+                )
+                .unwrap();
+        }
+        s.conn
+            .execute("DELETE FROM meta WHERE key = ?1", [HIDDEN_DOC_MIGRATION])
+            .unwrap();
+        drop(s);
+        let s = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let stored = |id: &str| -> String {
+            s.conn
+                .query_row("SELECT doc FROM cases WHERE id = ?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        for id in ["case-g", "case-s"] {
+            assert!(!stored(id).contains("private task"), "{id}: {}", stored(id));
+            let doc: serde_json::Value = serde_json::from_str(&stored(id)).unwrap();
+            assert_eq!(doc["id"], id);
+            assert_eq!(doc["kind"], "replay.implement");
+        }
+        assert_eq!(stored("case-d"), task, "a dev document keeps its text");
+        assert_eq!(s.meta(HIDDEN_DOC_MIGRATION).as_deref(), Some("2"));
+        drop(s);
+        let s = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        assert_eq!(
+            s.meta(HIDDEN_DOC_MIGRATION).as_deref(),
+            Some("2"),
+            "the rewrite runs once"
+        );
     }
 }

@@ -17,8 +17,9 @@
 //! records, per scope, what it observed: case volume per gate window (the power test's input) and the time to the
 //! gate's first decision at that volume.
 //!
-//! Memory stays bounded: a recorded card outside the gate window, quiet for ten minutes and not awaiting an oracle
-//! retry is retired (its dev signals added once to the mined totals, its folds dropped, later events for it ignored).
+//! Memory stays bounded: a recorded card outside the gate window, quiet for ten minutes and, with a lane, with no
+//! replay case still pending on its oracle is retired (in one transaction with its dev signals, added once to the
+//! mined totals; its folds dropped, later events for it ignored).
 //! The role persists where a restart resumes (just before the first event of any card it still holds) and the modes
 //! the journal set, and observes again only the scopes whose cases changed, plus every scope once an hour.
 //!
@@ -29,7 +30,9 @@
 //! lane ([`Observer::with_oracle_lane`], built by the binary from the `[[oracle]]` sources of the configuration) the
 //! loop measures each pending replay case's oracle against its accepted commit, with no candidate session, and moves
 //! the case to admitted, regression-only, `flaky` or refused by the corpus rules; a failed oracle run leaves it
-//! pending as unscored, never zero, and is retried a bounded number of times. A model-backed
+//! pending as unscored, never zero, and is retried a bounded number of times (then held until a restart measures it
+//! again). A lane that cannot measure at all (no fresh canary pass) is not an attempt: the case waits, pending, until
+//! the lane is ready. A model-backed
 //! step (a plain-language description of a weakness) is skipped and counted when no model is configured; no model
 //! is configurable yet. On an `os_user` host the journal belongs to another user: the IPC source over
 //! `kordlet_net::ipc` that replaces [`JournalFile`] there is not built yet.
@@ -436,11 +439,15 @@ pub struct Observer {
     lane: Option<Box<dyn OracleLane + Send>>,
     /// Failed oracle runs per card, and the last reason: unscored, retried up to [`MAX_ORACLE_ATTEMPTS`] times.
     unscored: BTreeMap<String, (u32, String)>,
+    /// Cards whose oracle the lane could not measure at all (no fresh canary pass), and why: not an attempt; they
+    /// are measured once the lane is ready again.
+    waiting: BTreeMap<String, String>,
     /// When every scope was last observed (rates move with time even when no case changed).
     observed_all_us: Option<i64>,
 }
 
-/// Oracle runs of one card that may fail before the role stops retrying it (it stays pending, unscored).
+/// Oracle runs of one card that may fail before the role stops retrying it (it stays pending, unscored, and held:
+/// a restart measures it again). A lane that could not measure at all does not count.
 pub const MAX_ORACLE_ATTEMPTS: u32 = 3;
 /// How long a finished card must be quiet in the journal before the role retires it from memory.
 pub const QUIET_US: i64 = 10 * 60 * 1_000_000;
@@ -470,12 +477,14 @@ impl Observer {
             cursor,
             lane: None,
             unscored: BTreeMap::new(),
+            waiting: BTreeMap::new(),
             observed_all_us: None,
         }
     }
 
     /// Whether a recorded card is final, so the role can forget it: not in the gate window (whose cards age into
-    /// dev), quiet in the journal for [`QUIET_US`], and not awaiting a retry of its oracle run.
+    /// dev), quiet in the journal for [`QUIET_US`], and, with a lane, no replay case still pending on its oracle:
+    /// such a card is held (also past the attempt cap), so a restart replays it from the journal and measures again.
     fn is_final(&self, run: &str, card: &CardRecord, split: Split, now_us: i64) -> bool {
         if split == Split::Gate {
             return false;
@@ -487,7 +496,6 @@ impl Observer {
             .is_none_or(|t| now_us.saturating_sub(*t) >= QUIET_US);
         let awaiting_lane = self.lane.is_some()
             && card.checks.is_empty()
-            && self.unscored.get(run).is_none_or(|(n, _)| *n < MAX_ORACLE_ATTEMPTS)
             && build_cases(card)
                 .iter()
                 .any(|c| matches!(assess(c, card), CaseState::Pending(_)) && bundle(c, card).is_some());
@@ -523,9 +531,17 @@ impl Observer {
                 Measured::Checks(checks) => {
                     card.checks = checks;
                     self.unscored.remove(&card.run_id);
+                    self.waiting.remove(&card.run_id);
                     return None;
                 }
+                Measured::Unavailable(why) => {
+                    // Not an oracle run: no attempt is counted, and the card is measured once the lane is ready.
+                    let reason = format!("the verifier lane cannot measure yet ({why})");
+                    self.waiting.insert(card.run_id.clone(), reason.clone());
+                    return Some(reason);
+                }
                 Measured::Unscored(reason) => {
+                    self.waiting.remove(&card.run_id);
                     let entry = self.unscored.entry(card.run_id.clone()).or_insert((0, String::new()));
                     entry.0 += 1;
                     entry.1 = reason.clone();
@@ -592,12 +608,19 @@ impl Observer {
             }
         }
         let mut touched_scopes = BTreeSet::new();
-        // A card whose oracle run failed is retried on later passes, up to the attempt cap.
+        // A card whose oracle run failed is retried on later passes, up to the attempt cap; one the lane could not
+        // measure at all, once the lane is ready again (asked once per pass, so a failed canary costs nothing more).
+        let lane_ready = !self.waiting.is_empty() && self.lane.as_mut().is_some_and(|l| l.ready().is_ok());
         let retry: Vec<String> = self
             .cards
             .iter()
             .filter(|(run, (c, _))| {
-                c.checks.is_empty() && self.unscored.get(*run).is_some_and(|(n, _)| *n < MAX_ORACLE_ATTEMPTS)
+                c.checks.is_empty()
+                    && if self.waiting.contains_key(*run) {
+                        lane_ready
+                    } else {
+                        self.unscored.get(*run).is_some_and(|(n, _)| *n < MAX_ORACLE_ATTEMPTS)
+                    }
             })
             .map(|(run, _)| run.clone())
             .collect();
@@ -635,7 +658,11 @@ impl Observer {
         for run in aged {
             if let Some((card, _)) = self.cards.get(&run).cloned() {
                 let split = assign_split(&card.card_id, card.closed_us, now_us);
-                let unscored = self.unscored.get(&run).map(|(_, r)| r.clone());
+                let unscored = self
+                    .unscored
+                    .get(&run)
+                    .map(|(_, r)| r.clone())
+                    .or_else(|| self.waiting.get(&run).cloned());
                 self.record_card(&card, split, now_us, unscored.as_deref())?;
                 touched_scopes.insert(scope_of(&card));
                 self.cards.insert(run, (card, split));
@@ -651,14 +678,19 @@ impl Observer {
         for run in finals {
             if let Some((card, split)) = self.cards.remove(&run) {
                 let scope = scope_of(&card);
-                if split == Split::Dev {
-                    self.store
-                        .add_signals(&scope, &crate::mine::signals(&card))
-                        .map_err(|e| e.to_string())?;
-                }
-                self.store.retire(&run, now_us).map_err(|e| e.to_string())?;
+                // One transaction: a crash cannot leave the signals added without the card retired (a restart
+                // would replay it and add them again), nor retired without them.
+                let signals = if split == Split::Dev {
+                    crate::mine::signals(&card)
+                } else {
+                    Vec::new()
+                };
+                self.store
+                    .retire_with_signals(&run, &scope, &signals, now_us)
+                    .map_err(|e| e.to_string())?;
                 self.folded.drop_run(&run);
                 self.unscored.remove(&run);
+                self.waiting.remove(&run);
                 touched_scopes.insert(scope);
             }
         }
@@ -1183,9 +1215,19 @@ mod tests {
         work: PathBuf,
         fail: u32,
         calls: u32,
+        /// Whether the lane can measure (its canary passed); shared so a test can flip it.
+        ready: Arc<AtomicBool>,
     }
 
     impl OracleLane for SyntheticLane {
+        fn ready(&mut self) -> Result<(), String> {
+            if self.ready.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err("the worker's last canary failed".into())
+            }
+        }
+
         fn measure(
             &mut self,
             r: &crate::replay::runner::OracleRequest,
@@ -1237,10 +1279,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_observe_loop_moves_a_pending_case_to_admitted_after_measuring_its_oracle() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mirror = tmp.path().join("mirror");
+    const NOW: i64 = 1_794_700_800_000_000;
+
+    /// A mirror with a base and an accepted commit that adds a test, the lane's work directory, and the journal of
+    /// one finished card whose replay case awaits its oracle.
+    fn replay_fixture(root: &Path) -> (PathBuf, PathBuf, Rows) {
+        let mirror = root.join("mirror");
         std::fs::create_dir_all(&mirror).unwrap();
         git(&mirror, &["init", "-q"]);
         std::fs::write(mirror.join("value.txt"), "1\n").unwrap();
@@ -1253,26 +1297,33 @@ mod tests {
         git(&mirror, &["add", "."]);
         git(&mirror, &["commit", "-qm", "accepted"]);
         let accepted = git(&mirror, &["rev-parse", "HEAD"]);
-        let work = tmp.path().join("lane");
+        let work = root.join("lane");
         std::fs::create_dir_all(&work).unwrap();
-
-        let now = 1_794_700_800_000_000_i64;
-        let closed = (now - 40 * 86_400_000_000) as f64 / 1e6;
+        let closed = (NOW - 40 * 86_400_000_000) as f64 / 1e6;
         let run = serde_json::json!({"project": "demo", "idea": "Make the value two", "status": "completed",
             "created_at": closed - 7200.0, "completed_at": closed});
         let step = serde_json::json!({"run_id": "r1", "stage": "implement", "status": "succeeded", "cycle": 0,
             "started_at": closed - 3600.0, "completed_at": closed - 1800.0,
             "result": {"ok": true, "data": {"git": {"base_commit": base, "head": accepted,
                 "changed_files": ["value.txt", "tests/check.sh"]}}}});
-        let mut rows = Rows(vec![
+        let rows = Rows(vec![
             fields(1, "run", "r1", run, None),
             fields(2, "step", "s1", step, None),
         ]);
-        let replay_state = |o: &Observer| {
-            let c = o.store().cases("project:demo", crate::store::ALL_SPLITS).unwrap();
-            let c = c.iter().find(|c| c.kind == "replay.implement").unwrap();
-            (c.state.clone(), c.reason.clone())
-        };
+        (mirror, work, rows)
+    }
+
+    fn replay_state(o: &Observer) -> (String, Option<String>) {
+        let c = o.store().cases("project:demo", crate::store::ALL_SPLITS).unwrap();
+        let c = c.iter().find(|c| c.kind == "replay.implement").unwrap();
+        (c.state.clone(), c.reason.clone())
+    }
+
+    #[test]
+    fn the_observe_loop_moves_a_pending_case_to_admitted_after_measuring_its_oracle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mirror, work, mut rows) = replay_fixture(tmp.path());
+        let now = NOW;
 
         // Without a lane the case is pending.
         let dir = tmp.path().join("eval-a");
@@ -1289,6 +1340,7 @@ mod tests {
             work: work.clone(),
             fail: 1,
             calls: 0,
+            ready: Arc::new(AtomicBool::new(true)),
         };
         let mut o = Observer::new(store, Custody::SharedUser).with_oracle_lane(Box::new(lane));
         o.pass(&mut rows, now).unwrap();
@@ -1300,6 +1352,71 @@ mod tests {
         // Measured once: a later pass does not run the oracle again.
         o.pass(&mut rows, now + 2).unwrap();
         assert_eq!(replay_state(&o).0, "admitted");
+    }
+
+    #[test]
+    fn a_lane_that_cannot_measure_counts_no_attempt_and_a_pending_case_keeps_its_card_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mirror, work, mut rows) = replay_fixture(tmp.path());
+        let dir = tmp.path().join("eval");
+        let open = |lane: SyntheticLane| {
+            let store = EvalStore::open(&dir, Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+            Observer::new(store, Custody::SharedUser).with_oracle_lane(Box::new(lane))
+        };
+        let ready = Arc::new(AtomicBool::new(false));
+        let mut o = open(SyntheticLane {
+            mirror: mirror.clone(),
+            work: work.clone(),
+            fail: 0,
+            calls: 0,
+            ready: ready.clone(),
+        });
+        // A failed canary: many quiet passes later the case is still pending, no attempt was counted and the card
+        // was not retired.
+        for n in 0..(2 * i64::from(MAX_ORACLE_ATTEMPTS) + 2) {
+            o.pass(&mut rows, NOW + n * QUIET_US).unwrap();
+        }
+        let (state, reason) = replay_state(&o);
+        assert_eq!(state, "pending");
+        assert!(reason.unwrap().contains("cannot measure yet"));
+        assert!(o.unscored.is_empty(), "{:?}", o.unscored);
+        assert!(!o.store().is_retired("r1") && o.cards.contains_key("r1"));
+        // The canary passes again: the case is measured on the next pass, then the card is retired.
+        ready.store(true, Ordering::SeqCst);
+        o.pass(&mut rows, NOW + 20 * QUIET_US).unwrap();
+        assert_eq!(replay_state(&o), ("admitted".to_string(), None));
+        assert!(o.store().is_retired("r1"));
+
+        // Oracle runs that really fail past the cap: still pending, and the card stays held, so a restart (which
+        // resumes before its events) measures it again.
+        let tmp = tempfile::tempdir().unwrap();
+        let (mirror, work, mut rows) = replay_fixture(tmp.path());
+        let dir = tmp.path().join("eval");
+        let open = |lane: SyntheticLane| {
+            let store = EvalStore::open(&dir, Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+            Observer::new(store, Custody::SharedUser).with_oracle_lane(Box::new(lane))
+        };
+        let lane = |fail: u32| SyntheticLane {
+            mirror: mirror.clone(),
+            work: work.clone(),
+            fail,
+            calls: 0,
+            ready: Arc::new(AtomicBool::new(true)),
+        };
+        let mut o = open(lane(u32::MAX));
+        for n in 0..(2 * i64::from(MAX_ORACLE_ATTEMPTS)) {
+            o.pass(&mut rows, NOW + n * QUIET_US).unwrap();
+        }
+        assert_eq!(o.unscored["r1"].0, MAX_ORACLE_ATTEMPTS);
+        assert_eq!(replay_state(&o).0, "pending");
+        assert!(
+            !o.store().is_retired("r1"),
+            "a card whose case is pending is never retired"
+        );
+        drop(o);
+        let mut o = open(lane(0));
+        o.pass(&mut rows, NOW + 20 * QUIET_US).unwrap();
+        assert_eq!(replay_state(&o), ("admitted".to_string(), None));
     }
 
     /// A journal source that remembers the sequence of its first read.
