@@ -133,6 +133,18 @@ pub struct RecoveryDecision {
     pub checkpoint: Option<Value>,
 }
 
+/// The flagged departures from v1 a decision applies (`ARCHITECTURE.md` 16 item 9). The default is v1.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Behaviour {
+    /// `ActiveTimeBudget`: the run's active time since its recovery clock started, used for the elapsed budget
+    /// instead of wall-clock time.
+    pub active_elapsed_s: Option<PyNum>,
+    /// `R2UnknownCostBlocks`: when the observed cost is incomplete, the cap is checked against the larger of the
+    /// observed total and the attempts' known billed costs, so an unknown share never keeps metered spend going
+    /// past the cap. v1 checks the observed total only (`recovery.py:323`).
+    pub unknown_cost_blocks: bool,
+}
+
 impl RecoveryDecision {
     /// The v1 dict, `applied: false`.
     pub fn to_v1(&self) -> Value {
@@ -207,6 +219,30 @@ pub fn decide_recovery(
     candidates: &[Value],
     checkpoints: &[Value],
     policy: &Value,
+) -> Result<RecoveryDecision, PyError> {
+    decide_recovery_with(
+        run,
+        job,
+        now,
+        history,
+        candidates,
+        checkpoints,
+        policy,
+        &Behaviour::default(),
+    )
+}
+
+/// [`decide_recovery`] with the flagged departures of `behaviour`; the default is exactly v1.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_recovery_with(
+    run: &Value,
+    job: &Value,
+    now: &Value,
+    history: &[Value],
+    candidates: &[Value],
+    checkpoints: &[Value],
+    policy: &Value,
+    behaviour: &Behaviour,
 ) -> Result<RecoveryDecision, PyError> {
     let now = number(Some(now), "time")?;
     let limits = parse_policy(policy)?;
@@ -291,7 +327,10 @@ pub fn decide_recovery(
         let base = number(Some(&created), "creation time")?;
         created = PyNum::max(base, clock).to_value();
     }
-    let elapsed = PyNum::max(PyNum::Int(0), now.minus(number(Some(&created), "creation time")?));
+    let elapsed = match behaviour.active_elapsed_s {
+        Some(active) => PyNum::max(PyNum::Int(0), active),
+        None => PyNum::max(PyNum::Int(0), now.minus(number(Some(&created), "creation time")?)),
+    };
     let observed = owner.get("observed_cost_usd").filter(|v| !v.is_null()).cloned();
     let cost_complete = observed.is_some()
         && owner
@@ -302,6 +341,35 @@ pub fn decide_recovery(
     let attempt_cost = match billed_cost_v1(usage) {
         Some(value) => Some(number(Some(&value), "attempt cost")?),
         None => None,
+    };
+    // `R2UnknownCostBlocks` only: the attempts' known billed costs, one per failure (the latest record wins), and
+    // this attempt's. Not read at all otherwise, so v1's decision (and every error it raises) stays exactly v1's.
+    let attempts_total = if !(behaviour.unknown_cost_blocks && !cost_complete) {
+        None
+    } else {
+        let mut costs: Vec<(Value, PyNum)> = Vec::new();
+        for entry in &relevant {
+            let Some(value) = entry.get("attempt_cost_usd").filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let n = number(Some(value), "recorded attempt cost")?;
+            let key = entry.get("failure_id").cloned().unwrap_or(Value::Null);
+            if !hashable(&key) {
+                return Err(PyError::type_error("unhashable type"));
+            }
+            match costs.iter_mut().find(|(k, _)| eq(k, &key)) {
+                Some(slot) => slot.1 = n,
+                None => costs.push((key, n)),
+            }
+        }
+        if let Some(n) = attempt_cost {
+            let key = Value::String(failure_id.clone());
+            match costs.iter_mut().find(|(k, _)| eq(k, &key)) {
+                Some(slot) => slot.1 = n,
+                None => costs.push((key, n)),
+            }
+        }
+        (!costs.is_empty()).then(|| costs.iter().fold(PyNum::Int(0), |sum, (_, n)| sum.plus(*n)))
     };
     let observed_cost = match observed {
         Some(value) => Some(number(Some(&value), "observed cost")?),
@@ -365,6 +433,16 @@ pub fn decide_recovery(
         target: None,
         checkpoint: None,
     };
+    // `R2UnknownCostBlocks`: an incomplete observation never hides the attempts' known spend from the cap.
+    let capped_cost = match (
+        behaviour.unknown_cost_blocks && !cost_complete,
+        observed_cost,
+        attempts_total,
+    ) {
+        (true, Some(o), Some(a)) => Some(PyNum::max(o, a)),
+        (true, None, a) => a,
+        (_, o, _) => o,
+    };
     let defer = |reason: &str, exhausted: &str| -> Result<RecoveryDecision, PyError> {
         let mut first = now;
         for entry in &relevant {
@@ -426,7 +504,7 @@ pub fn decide_recovery(
     if elapsed.ge(limits.max_elapsed_s) {
         return Ok(decision.finish(RecoveryAction::Stop, "elapsed_budget_exhausted", None));
     }
-    if observed_cost.is_some_and(|c| c.ge(limits.max_cost_usd)) {
+    if capped_cost.is_some_and(|c| c.ge(limits.max_cost_usd)) {
         return Ok(decision.finish(RecoveryAction::Stop, "cost_budget_exhausted", None));
     }
     let head_value = source_head.clone().map(Value::String);
@@ -1025,6 +1103,62 @@ mod tests {
             fx.history(&[applied(&first), applied(&second)])["action"],
             json!("stop")
         );
+    }
+
+    // The flagged departures (ARCHITECTURE 16 item 9): with ActiveTimeBudget the elapsed budget is the active time
+    // given, not the wall clock; with R2UnknownCostBlocks an incomplete observation does not hide the attempts' known
+    // spend from the cap. The default Behaviour is v1.
+    #[test]
+    fn active_time_and_unknown_cost_change_only_their_budget_checks() {
+        let mut fx = Fx::new();
+        fx.infrastructure("network", "transport_unavailable");
+        let late = json!(1000 + 72 * 3600);
+        let with = |fx: &Fx, now: &Value, history: &[Value], b: &Behaviour| {
+            let points = [fx.point.clone()];
+            decide_recovery_with(&fx.run, &fx.job, now, history, &fx.fleet, &points, &Value::Null, b)
+                .unwrap()
+                .to_v1()
+        };
+        assert_eq!(
+            with(&fx, &late, &[], &Behaviour::default())["reason"],
+            json!("elapsed_budget_exhausted"),
+            "v1: wall clock"
+        );
+        let active = Behaviour {
+            active_elapsed_s: Some(PyNum::Float(3600.0)),
+            ..Behaviour::default()
+        };
+        let d = with(&fx, &late, &[], &active);
+        assert_eq!(d["action"], json!("failover"), "an hour of active time");
+        assert_eq!(d["evidence"]["elapsed_s"], json!(3600.0));
+        let spent = Behaviour {
+            active_elapsed_s: Some(PyNum::Float(72.0 * 3600.0)),
+            ..Behaviour::default()
+        };
+        assert_eq!(
+            with(&fx, &late, &[], &spent)["reason"],
+            json!("elapsed_budget_exhausted")
+        );
+        // An observed $10 that is not complete, while the attempts' known billed costs reach $30.
+        fx.run["observed_cost_usd"] = json!(10);
+        fx.run["observed_cost_complete"] = json!(false);
+        fx.job["result"]["usage"] = json!({"billed_cost_usd": 30});
+        let now = json!(1010);
+        assert_ne!(
+            with(&fx, &now, &[], &Behaviour::default())["reason"],
+            json!("cost_budget_exhausted"),
+            "v1 checks the observed total only"
+        );
+        let r2 = Behaviour {
+            unknown_cost_blocks: true,
+            ..Behaviour::default()
+        };
+        let d = with(&fx, &now, &[], &r2);
+        assert_eq!(d["reason"], json!("cost_budget_exhausted"));
+        assert_eq!(d["evidence"]["observed_cost_usd"], json!(10), "the evidence stays v1's");
+        // A complete observation is believed as it is.
+        fx.run["observed_cost_complete"] = json!(true);
+        assert_ne!(with(&fx, &now, &[], &r2)["reason"], json!("cost_budget_exhausted"));
     }
 
     #[test]

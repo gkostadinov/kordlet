@@ -254,3 +254,8 @@ reason = "the lease is fenced after the partition grace, not at the deadline"
 scenario = "a-lost-github-access-while-comparing-never-starts-the-owner-update"
 flag = "waits_stops"
 reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror"
+
+[[flag-difference]]
+scenario = "recovery-stops-after-seventy-two-hours"
+flag = "active_time_budget"
+reason = "the 72 h budget counts the time attempts ran, not wall-clock time since the run began: a run that waited out the hours has not spent them"

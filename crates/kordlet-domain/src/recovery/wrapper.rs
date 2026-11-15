@@ -16,7 +16,7 @@ use super::candidates::{Fleet, recovery_candidates};
 use super::checkpoint::{ARTIFACT_KIND, recovery_points, verify_bundle};
 use super::classify::classify_failure;
 use super::classify::py::{PyError, PyErrorClass, PyNum, eq_opt, identity, is_hex, truthy};
-use super::decide::decide_recovery;
+use super::decide::{Behaviour, decide_recovery_with};
 use super::ladders;
 use super::state::{RecoveryLedger, ledger_key};
 use crate::config::{Config, effective_project, effective_projects};
@@ -1209,7 +1209,23 @@ fn gather(
     .iter()
     .map(|c| c.to_v1())
     .collect();
-    let mut decision = decide_recovery(
+    // `ActiveTimeBudget` (not for answers, which keep v1's clock) and `R2UnknownCostBlocks`.
+    let active = (ctx.flags.on(kordlet_types::Flag::ActiveTimeBudget) && !answer)
+        .then(|| active_time(run_doc, job, jobs, &state.history, now));
+    let behaviour = Behaviour {
+        active_elapsed_s: active.map(|(total, _)| PyNum::Float(total)),
+        unknown_cost_blocks: ctx.flags.on(kordlet_types::Flag::R2UnknownCostBlocks),
+    };
+    let attempt_active = active.map(|(_, attempt)| attempt);
+    let with_attempt = |mut out: Value| {
+        if let Some(seconds) = attempt_active
+            && let Some(evidence) = out.get_mut("evidence").and_then(Value::as_object_mut)
+        {
+            evidence.insert("attempt_active_s".to_string(), json!(seconds));
+        }
+        out
+    };
+    let mut decision = decide_recovery_with(
         &workflow,
         &facts,
         &float(now),
@@ -1217,6 +1233,7 @@ fn gather(
         &candidates,
         &points,
         &policy,
+        &behaviour,
     )?;
     if ctx.flags.on(kordlet_types::Flag::RecoveryLadders) {
         let code = facts
@@ -1248,7 +1265,7 @@ fn gather(
         if ladders::apply_with(table, &mut decision, &state.history, code, hints)
             && let Some(kit) = kit
         {
-            let mut out = decision.to_v1();
+            let mut out = with_attempt(decision.to_v1());
             set(&mut out, "kit_hash", json!(kit.hash));
             set(&mut out, "kit_layers", json!(kit.layers));
             return Ok(Facts {
@@ -1259,10 +1276,73 @@ fn gather(
         }
     }
     Ok(Facts {
-        decision: decision.to_v1(),
+        decision: with_attempt(decision.to_v1()),
         classification: classification.to_v1(),
         policy,
     })
+}
+
+/// A v1 time (seconds, or an RFC 3339 text) in seconds.
+fn seconds_of(value: Option<&Value>) -> Option<f64> {
+    match value? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(text) => kordlet_types::parse_rfc3339(text).map(|t| t.0 as f64 / 1_000_000.0),
+        _ => None,
+    }
+}
+
+/// `ActiveTimeBudget` (`ARCHITECTURE.md` 4.8): the run's active time since its recovery clock started (its creation,
+/// or an owner retry's `recovery_clock_at`), and how long the failed `job` attempt ran. Active time is the time its
+/// steps' attempts ran: each running or finished step's current attempt (a queued one waits, it does not run), plus
+/// every earlier attempt a recovery decision recorded (`evidence.attempt_active_s`), once per failure. Waits, parks,
+/// queues and owner time do not count.
+fn active_time(run: &Value, job: &Value, jobs: &[Value], history: &[Value], now: f64) -> (f64, f64) {
+    let start = seconds_of(run.get("created_at"))
+        .into_iter()
+        .chain(seconds_of(run.get("recovery_clock_at")))
+        .fold(f64::MIN, f64::max);
+    let ran = |step: &Value| -> Option<(f64, f64)> {
+        let began = seconds_of(step.get("started_at"))?;
+        // A queued or parked step waits; its times, if any, belong to an attempt history already counts.
+        let ended = match text_of(step, "status") {
+            "running" => now,
+            "queued" | "parked" | "" => return None,
+            _ => seconds_of(step.get("completed_at"))?,
+        };
+        Some((began, ended.min(now)))
+    };
+    let mut total = 0.0;
+    for step in jobs {
+        if text_of(step, "id") == text_of(job, "id") {
+            continue;
+        }
+        if let Some((began, ended)) = ran(step) {
+            total += (ended - began.max(start)).max(0.0);
+        }
+    }
+    let attempt = ran(job).map_or(0.0, |(began, ended)| (ended - began).max(0.0));
+    if let Some((began, ended)) = ran(job) {
+        total += (ended - began.max(start)).max(0.0);
+    }
+    let mut counted: Vec<&str> = Vec::new();
+    for entry in history {
+        let failure = text_of(entry, "failure_id");
+        let at = entry.get("at").and_then(Value::as_f64).unwrap_or(f64::MIN);
+        if entry.get("applied") != Some(&Value::Bool(true)) || at < start || counted.contains(&failure) {
+            continue;
+        }
+        if text_of(entry, "run_id") != text_of(run, "id") {
+            continue;
+        }
+        counted.push(failure);
+        total += entry
+            .get("evidence")
+            .and_then(|e| e.get("attempt_active_s"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .max(0.0);
+    }
+    (total, attempt)
 }
 
 /// v1 `_refresh_recovery_queue()` with the real seams: a vanished routing recommendation cannot strand an unstarted
@@ -3168,5 +3248,36 @@ mod tests {
         assert!(validate_plan_receipt(&run, git.as_object().unwrap()).is_err());
         assert!(validate_plan_receipt(&json!({}), git.as_object().unwrap()).is_ok());
         assert!(validate_plan_receipt(&json!({}), json!({"head": "x"}).as_object().unwrap()).is_err());
+    }
+
+    // ActiveTimeBudget: the time attempts ran since the recovery clock started (finished steps' attempts, a running
+    // one up to now, earlier attempts as recorded once per failure), never a queued step's or a wait's time.
+    #[test]
+    fn active_time_counts_only_the_time_attempts_ran() {
+        let t = |s: i64| json!(kordlet_types::rfc3339(TsUs(s * TsUs::SECOND)));
+        let run = json!({"id": "run-1", "created_at": t(1_000), "recovery_clock_at": 1_050.0});
+        let job = json!({"id": "job-r", "status": "failed", "started_at": t(1_500), "completed_at": t(1_520)});
+        let jobs = vec![
+            json!({"id": "job-i", "status": "succeeded", "started_at": t(1_100), "completed_at": t(1_400)}),
+            json!({"id": "job-t", "status": "running", "started_at": t(2_000)}),
+            json!({"id": "job-q", "status": "queued", "started_at": t(1_000), "completed_at": t(1_900)}),
+            job.clone(),
+        ];
+        let entry = |failure: &str, at: f64, s: f64| {
+            json!({"run_id": "run-1", "failure_id": failure, "applied": true, "at": at,
+                "evidence": {"attempt_active_s": s}})
+        };
+        let history = vec![
+            entry("f-1", 1_200.0, 50.0),
+            entry("f-1", 1_210.0, 50.0),
+            entry("f-0", 1_010.0, 900.0),
+            json!({"run_id": "run-1", "failure_id": "f-2", "applied": false, "at": 1_300.0,
+                "evidence": {"attempt_active_s": 70.0}}),
+        ];
+        let (total, attempt) = active_time(&run, &job, &jobs, &history, 2_200.0);
+        assert_eq!(attempt, 20.0);
+        // 300 (implement) + 200 (running test) + 20 (this attempt) + 50 (f-1, once); not f-0 (before the clock),
+        // not f-2 (not applied), not the queued step.
+        assert_eq!(total, 570.0);
     }
 }
