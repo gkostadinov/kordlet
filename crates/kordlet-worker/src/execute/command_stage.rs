@@ -540,8 +540,34 @@ pub fn run_test_stage(input: &StageInput<'_>, scope: &DependencyScope<'_>) -> Jo
         );
     } else {
         result.summary = format!("All {} enrolled test commands passed.", expected.len());
+        if let Some(seen) = atlas_of(input) {
+            data(&mut result).insert(ATLAS_KEY.into(), seen);
+        }
     }
     result
+}
+
+/// The claim key that asks a test step for the repository structure at its tested head (`MemoryBriefs`, the repo
+/// atlas; `kordlet_domain::claim::ATLAS_KEY` holds the same literal), and the result key that carries it.
+pub const ATLAS_KEY: &str = "atlas";
+/// The most bytes the structure may take as JSON in a result; a larger one is left out.
+pub const MAX_ATLAS_BYTES: usize = 256 * 1024;
+
+/// The repository structure at the tested head for the repo atlas (P6-04): only when the claim asked for it
+/// ([`ATLAS_KEY`], sent only with `MemoryBriefs`), read from Git by this trusted stage (`Git::atlas`), never by an
+/// agent, and left out when Git cannot list it or it is larger than [`MAX_ATLAS_BYTES`]. It never fails the stage.
+fn atlas_of(input: &StageInput<'_>) -> Option<Value> {
+    if input.job.get(ATLAS_KEY) != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let head = input
+        .git
+        .git(input.cwd, &["rev-parse", "HEAD"])
+        .ok()?
+        .text()
+        .to_string();
+    let seen = input.git.atlas(input.cwd, &head).ok()?;
+    (serde_json::to_vec(&seen).ok()?.len() <= MAX_ATLAS_BYTES).then_some(seen)
 }
 
 /// Reads the forge with the worker's own read credential (filled by the forge adapter).
@@ -772,6 +798,47 @@ mod tests {
 
     fn sh(args: &[&str]) -> Value {
         json!(args)
+    }
+
+    // P6-04: a passing test stage whose claim asked for it (`MemoryBriefs`) reports the repository structure at the
+    // tested head as `data.atlas`, read from Git; without the ask, or when the stage fails, the result is v1's.
+    #[test]
+    fn a_passing_test_stage_reports_the_atlas_only_when_its_claim_asks() {
+        let (dir, root) = repo();
+        let exec = FakeExec {
+            calls: Mutex::default(),
+            act: Box::new(|_, _| exit(0)),
+        };
+        let commands = json!([["cargo", "test"]]);
+        let mut asked = job(commands.clone());
+        asked[ATLAS_KEY] = json!(true);
+        let (result, _) = check(dir.path(), &root, &local(commands.clone()), &asked, &exec);
+        assert!(result.ok, "{result:?}");
+        let seen = &result.extra["data"][ATLAS_KEY];
+        let head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(seen["head"], String::from_utf8_lossy(&head.stdout).trim());
+        assert_eq!(seen["subtrees"][0]["path"], ".");
+        assert_eq!(seen["subtrees"][0]["entries"], json!(["app.txt"]));
+        let (plain, _) = check(
+            dir.path(),
+            &root,
+            &local(commands.clone()),
+            &job(commands.clone()),
+            &exec,
+        );
+        assert!(plain.extra["data"].get(ATLAS_KEY).is_none(), "no ask, v1's result");
+        let failing = FakeExec {
+            calls: Mutex::default(),
+            act: Box::new(|_, _| exit(1)),
+        };
+        let (failed, _) = check(dir.path(), &root, &local(commands), &asked, &failing);
+        assert!(!failed.ok);
+        assert!(failed.extra["data"].get(ATLAS_KEY).is_none());
     }
 
     #[test]

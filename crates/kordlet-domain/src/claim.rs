@@ -42,6 +42,10 @@ pub const ACCOUNT_KEY: &str = "account_id";
 /// The key of the claim reply that tells the worker to stream the session's token deltas (`TokenDeltas`;
 /// `kordlet_worker::execute::agent::TOKEN_DELTAS_KEY` holds the same literal).
 pub const TOKEN_DELTAS_KEY: &str = "token_deltas";
+/// The key of the claim reply that asks a test step for the repository structure at its tested head (`MemoryBriefs`,
+/// the repo atlas; `kordlet_worker::execute::command_stage::ATLAS_KEY` holds the same literal, and the result carries
+/// it as `data.atlas`).
+pub const ATLAS_KEY: &str = "atlas";
 
 /// The project configuration a claimed step carries to its worker (`controller.py:871`).
 pub const PROJECT_CONFIG_KEYS: [&str; 16] = [
@@ -690,6 +694,12 @@ fn grant(
     if work.ctx.flags.on(kordlet_types::Flag::TokenDeltas) {
         claimed.insert(TOKEN_DELTAS_KEY.into(), Value::Bool(true));
     }
+    // `MemoryBriefs` (P6-04): a test step reports the repository structure at its tested head for the repo atlas. Only
+    // in the reply; with the flag off there is none and the claim is v1's.
+    claimed.remove(ATLAS_KEY);
+    if work.ctx.flags.on(kordlet_types::Flag::MemoryBriefs) && step.stage() == "test" {
+        claimed.insert(ATLAS_KEY.into(), Value::Bool(true));
+    }
     let projects = work.with(|c| crate::config::effective_projects(c.view, c.config));
     let live = projects
         .get(run.project())
@@ -1324,6 +1334,31 @@ mod tests {
         queued(&mut off, "job-1", "plan", json!("codex"));
         let granted = job_of(&take(&mut off, "worker-1", &fake)).expect("granted");
         assert!(granted.get(TOKEN_DELTAS_KEY).is_none(), "{granted}");
+    }
+
+    // P6-04: with `MemoryBriefs` the claim reply of a test step asks the worker for the repository structure at its
+    // tested head; no other stage is asked, the step document never carries it, and with the flag off the reply is
+    // v1's.
+    #[test]
+    fn a_test_step_is_asked_for_the_atlas_in_the_claim_reply_only() {
+        assert_eq!(ATLAS_KEY, "atlas");
+        let fake = Fake::default();
+        let claim = |on: bool, stage: &str| {
+            let mut w = world();
+            if on {
+                w.flags = kordlet_types::Flags::from_iter([kordlet_types::Flag::MemoryBriefs]);
+            }
+            // A command stage runs no agent, so it names no harness.
+            let harness = if stage == "test" { json!(null) } else { json!("codex") };
+            queued(&mut w, "job-1", stage, harness);
+            let granted = job_of(&take(&mut w, "worker-1", &fake)).expect("granted");
+            assert!(w.view.step("job-1").unwrap().to_v1().get(ATLAS_KEY).is_none());
+            granted
+        };
+        assert_eq!(claim(true, "test")[ATLAS_KEY], json!(true));
+        assert!(claim(true, "plan").get(ATLAS_KEY).is_none());
+        let off = claim(false, "test");
+        assert!(off.get(ATLAS_KEY).is_none(), "{off}");
     }
 
     // The reply of a `QuotaDispatch` grant names the account it reserved the attempt on, for the worker's session
