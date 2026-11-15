@@ -2336,8 +2336,16 @@ fn stall_progress(event: &ExecEvent) -> crate::stall::Progress {
     use crate::stall::Progress;
     match event {
         ExecEvent::Entry(entry) if entry.kind == kordlet_exec::events::EntryKind::Tool => match entry.status {
-            Some(kordlet_exec::events::EntryStatus::Running) => Progress::ToolStarted { timeout: None },
-            _ => Progress::ToolEnded,
+            Some(kordlet_exec::events::EntryStatus::Running) => Progress::ToolStarted {
+                id: entry.id.clone(),
+                timeout: Some(crate::stall::DEFAULT_TOOL_TIMEOUT),
+            },
+            // Waiting on an approval: not silence, and not timed out.
+            Some(kordlet_exec::events::EntryStatus::Pending) => Progress::ToolStarted {
+                id: entry.id.clone(),
+                timeout: None,
+            },
+            _ => Progress::ToolEnded { id: entry.id.clone() },
         },
         _ => Progress::Stream,
     }

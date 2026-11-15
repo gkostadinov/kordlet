@@ -65,6 +65,9 @@ pub struct GcReport {
     pub locked: Vec<(PathBuf, Option<String>)>,
     /// `WarmWorktrees`: the warm trees still do not fit after eviction: `capacity.disk_low` with the numbers.
     pub disk_low: Option<String>,
+    /// `WarmWorktrees`: attempt branches that could not be put into the enrolled repository yet; each stays in the
+    /// project's mirror with its worktree, and the next pass tries again.
+    pub unpublished: Vec<String>,
 }
 
 impl GcReport {
@@ -76,6 +79,7 @@ impl GcReport {
         if other.disk_low.is_some() {
             self.disk_low = other.disk_low;
         }
+        self.unpublished.extend(other.unpublished);
     }
 }
 
@@ -424,8 +428,13 @@ impl Workspace {
         // The attempt's branch goes to the enrolled repository, as v1's checkout leaves it there; with a retention of
         // zero the agent's worktree goes at once too.
         if let Ok((true, mine)) = self.registry.finish_job(WARM_WORKTREES, job_id, seconds(now)) {
-            for (_, entry) in mine.iter().filter(|(_, e)| is_agent_stage(e.stage.as_deref())) {
-                self.warm_publish_branch(entry);
+            for (path, entry) in mine.iter().filter(|(_, e)| is_agent_stage(e.stage.as_deref())) {
+                if let Some(branch) = self.warm_publish_branch(entry) {
+                    let _ = self.registry.record(WARM_WORKTREES, path, |e| {
+                        e.extra.insert("unpublished".into(), serde_json::Value::Bool(true));
+                    });
+                    report.unpublished.push(branch);
+                }
             }
             if self.cfg.job_retention_hours == 0.0 || mine.iter().any(|(_, e)| !is_agent_stage(e.stage.as_deref())) {
                 report.merge(self.warm_gc(&GcPolicy::from_config(&self.cfg, false), seconds(now)));

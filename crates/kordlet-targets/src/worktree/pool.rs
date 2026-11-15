@@ -303,6 +303,17 @@ impl Workspace {
                 kept.push((path, entry));
                 continue;
             }
+            // A branch not yet in the enrolled repository keeps its worktree until it is.
+            if entry.extra.get("unpublished") == Some(&serde_json::Value::Bool(true)) {
+                if let Some(branch) = self.warm_publish_branch(&entry) {
+                    report.unpublished.push(branch);
+                    kept.push((path, entry));
+                    continue;
+                }
+                let _ = self.registry.record(WARM_WORKTREES, &path, |e| {
+                    e.extra.remove("unpublished");
+                });
+            }
             match self.warm_remove(&path) {
                 Some(true) => report.removed.push(path),
                 Some(false) => {
@@ -387,7 +398,10 @@ impl Workspace {
     /// Puts a finished attempt's branch into the enrolled repository, as v1's checkout leaves it there: the step's
     /// commits stay reachable in the owner's repository whatever becomes of the warm worktree. Objects and the one
     /// branch only; nothing is checked out and no hook runs.
-    pub(crate) fn warm_publish_branch(&self, entry: &Entry) {
+    ///
+    /// Answers the branch when it could not be put there: the branch stays in the mirror (a fetch never prunes the
+    /// mirror's own branches), the worktree is kept, and the next retention pass tries again.
+    pub(crate) fn warm_publish_branch(&self, entry: &Entry) -> Option<String> {
         let text = |k: &str| {
             entry
                 .extra
@@ -396,13 +410,16 @@ impl Workspace {
                 .map(str::to_string)
         };
         let (Some(project), Some(root), Some(branch)) = (text("project"), text("root"), text("branch")) else {
-            return;
+            return None;
         };
         let mirror = self.cfg.state.join("projects").join(&project).join("mirror.git");
-        if !mirror.join("HEAD").exists() || !branch.starts_with("codex/swarm-") {
-            return;
+        if !branch.starts_with("codex/swarm-") {
+            return None;
         }
-        let _ = self.git.run_unchecked(
+        if !mirror.join("HEAD").exists() {
+            return Some(branch);
+        }
+        let fetched = self.git.run_unchecked(
             Path::new(&root),
             &[
                 "fetch",
@@ -414,6 +431,12 @@ impl Workspace {
             ],
             std::time::Duration::from_secs(300),
         );
+        if fetched.is_ok_and(|o| o.ok()) {
+            None
+        } else {
+            tracing::warn!(target: "kordlet::worktree", %branch, "an attempt's branch could not be put into the enrolled repository; it stays in the project's mirror");
+            Some(branch)
+        }
     }
 
     /// Removes one warm worktree under its lock: `Some(true)` removed, `Some(false)` it holds work (kept), `None` it
@@ -576,5 +599,20 @@ mod tests {
         pool.remove(&gate).unwrap();
         assert!(!gate.exists());
         assert!(pool.allocate("../escape", &base).is_err());
+        // A live attempt's branch is the mirror's own: a fetch, while the card works on it, never prunes it.
+        git(&card, &["switch", "-q", "-C", "codex/swarm-w-live-attempt-1"]);
+        std::fs::write(card.join("work.txt"), "committed").unwrap();
+        git(&card, &["add", "work.txt"]);
+        git(&card, &["commit", "-q", "-m", "attempt work"]);
+        let tip = git(&card, &["rev-parse", "HEAD"]);
+        std::fs::write(origin.join("f1.txt"), "moved\n").unwrap();
+        git(&origin, &["commit", "-q", "-am", "origin moves"]);
+        pool.mirror.fetch().unwrap();
+        let live = git(
+            pool.mirror.path(),
+            &["rev-parse", "refs/heads/codex/swarm-w-live-attempt-1"],
+        );
+        assert_eq!(live, tip, "the live branch survived the fetch");
+        assert_eq!(pool.mirror.head("main").unwrap(), git(&origin, &["rev-parse", "HEAD"]));
     }
 }

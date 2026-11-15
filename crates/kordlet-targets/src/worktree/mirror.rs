@@ -43,7 +43,9 @@ impl BareMirror {
         &self.git
     }
 
-    /// Fetches every branch of the remote into the mirror's own branches.
+    /// Fetches every branch of the remote into the mirror's remote-tracking refs (`refs/remotes/origin/*`). The
+    /// mirror's own branches (`refs/heads/*`: the attempts' `codex/swarm-*` branches, live in its worktrees) are never
+    /// written or pruned by a fetch; `--prune` only drops remote-tracking refs the remote no longer has.
     pub fn fetch(&self) -> Result<(), FailureCode> {
         self.git.git(
             &self.path,
@@ -53,17 +55,17 @@ impl BareMirror {
                 "--prune",
                 "--no-tags",
                 "origin",
-                "+refs/heads/*:refs/heads/*",
+                "+refs/heads/*:refs/remotes/origin/*",
             ],
         )?;
         Ok(())
     }
 
-    /// The commit a branch of the mirror points at.
+    /// The commit a branch of the remote points at, as the mirror last fetched it.
     pub fn head(&self, branch: &str) -> Result<String, FailureCode> {
         Ok(self
             .git
-            .git(&self.path, &["rev-parse", &format!("refs/heads/{branch}")])?
+            .git(&self.path, &["rev-parse", &format!("refs/remotes/origin/{branch}")])?
             .text()
             .to_string())
     }

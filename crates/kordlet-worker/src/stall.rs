@@ -59,7 +59,7 @@ impl Thresholds {
 }
 
 /// A sign of life the session or its tool gave.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
     /// A streamed token delta or any event of the session's stream.
     Stream,
@@ -69,7 +69,11 @@ pub enum Progress {
         net_bytes: u64,
     },
     /// A tool call started, with its declared timeout.
+    ///
+    /// Tools run side by side (a session calls several at once), each by its id. `None` is a call that waits on
+    /// someone else (an approval prompt): never a stall and never timed out.
     ToolStarted {
+        id: String,
         timeout: Option<Duration>,
     },
     /// The running tool printed something.
@@ -78,8 +82,16 @@ pub enum Progress {
     ToolCpu {
         cpu_ms: u64,
     },
-    ToolEnded,
+    ToolEnded {
+        id: String,
+    },
 }
+
+/// The timeout of a running tool that declares none: past it the tool is `transient.tool_timeout`, so a hung tool is
+/// caught whatever it said. Above the agent CLIs' own longest command timeouts.
+pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// The most tool calls tracked at once; one started beyond it is not tracked.
+const MAX_TOOLS: usize = 64;
 
 /// What the caller must do now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +114,6 @@ pub const TOOL_TIMEOUT: &str = "transient.tool_timeout";
 struct Tool {
     started_us: u64,
     timeout: Option<Duration>,
-    cpu_ms: u64,
 }
 
 /// The watchdog of one session.
@@ -113,7 +124,10 @@ pub struct Watchdog {
     watermark_us: u64,
     cpu_ms: u64,
     net_bytes: u64,
-    tool: Option<Tool>,
+    /// The tool calls running now, by id: silence counts only while none runs.
+    tools: std::collections::BTreeMap<String, Tool>,
+    /// The running tools' child CPU time so far.
+    tool_cpu_ms: u64,
     /// 0: nothing done for this silence; 1: probed; 2: interrupted; 3: killed.
     stage: u8,
 }
@@ -131,7 +145,8 @@ impl Watchdog {
             watermark_us: now_us,
             cpu_ms: 0,
             net_bytes: 0,
-            tool: None,
+            tools: std::collections::BTreeMap::new(),
+            tool_cpu_ms: 0,
             stage: 0,
         }
     }
@@ -156,25 +171,30 @@ impl Watchdog {
                     self.progress(now_us);
                 }
             }
-            Progress::ToolStarted { timeout } => {
-                self.tool = Some(Tool {
-                    started_us: now_us,
-                    timeout,
-                    cpu_ms: 0,
-                });
+            Progress::ToolStarted { id, timeout } => {
+                if self.tools.len() < MAX_TOOLS || self.tools.contains_key(&id) {
+                    self.tools.insert(
+                        id,
+                        Tool {
+                            started_us: now_us,
+                            timeout,
+                        },
+                    );
+                }
                 self.progress(now_us);
             }
             Progress::ToolCpu { cpu_ms } => {
-                let grew = self.tool.as_ref().is_some_and(|t| cpu_ms > t.cpu_ms);
-                if let Some(t) = self.tool.as_mut() {
-                    t.cpu_ms = t.cpu_ms.max(cpu_ms);
-                }
+                let grew = !self.tools.is_empty() && cpu_ms > self.tool_cpu_ms;
+                self.tool_cpu_ms = self.tool_cpu_ms.max(cpu_ms);
                 if grew {
                     self.progress(now_us);
                 }
             }
-            Progress::ToolEnded => {
-                self.tool = None;
+            Progress::ToolEnded { id } => {
+                self.tools.remove(&id);
+                if self.tools.is_empty() {
+                    self.tool_cpu_ms = 0;
+                }
                 self.progress(now_us);
             }
         }
@@ -190,11 +210,14 @@ impl Watchdog {
         if !self.enabled || self.stage >= 3 {
             return None;
         }
-        if let Some(tool) = self.tool {
-            // A running tool is judged by its own timeout; its CPU and output already move the watermark.
-            if let Some(timeout) = tool.timeout
-                && now_us.saturating_sub(tool.started_us) > us(timeout)
-            {
+        if !self.tools.is_empty() {
+            // Running tools are judged by their own timeouts; their CPU and output already move the watermark, and
+            // silence counts only while no tool runs.
+            let late = self.tools.values().any(|tool| {
+                tool.timeout
+                    .is_some_and(|timeout| now_us.saturating_sub(tool.started_us) > us(timeout))
+            });
+            if late {
                 self.stage = 3;
                 return Some(StallAction::Kill {
                     failure_code: TOOL_TIMEOUT,
@@ -264,7 +287,13 @@ mod tests {
     #[test]
     fn a_long_build_that_prints_is_never_a_stall() {
         let mut w = Watchdog::new(Thresholds::default(), true, 0);
-        w.observe(Progress::ToolStarted { timeout: None }, 0);
+        w.observe(
+            Progress::ToolStarted {
+                id: "build".into(),
+                timeout: None,
+            },
+            0,
+        );
         let actions = run(&mut w, 0, 20 * 60, |w, s| {
             if s % 30 == 0 {
                 w.observe(Progress::ToolOutput, s * S);
@@ -311,6 +340,7 @@ mod tests {
         );
         w.observe(
             Progress::ToolStarted {
+                id: "t1".into(),
                 timeout: Some(Duration::from_secs(60)),
             },
             260 * S,
@@ -320,6 +350,47 @@ mod tests {
             actions,
             [(
                 321,
+                StallAction::Kill {
+                    failure_code: TOOL_TIMEOUT
+                }
+            )]
+        );
+    }
+
+    // Review of 670a087: tools run side by side. While any runs (an approval waiting on the owner among them) there
+    // is no silence; it counts from the end of the last one. A hung tool without a declared timeout is caught at the
+    // default one.
+    #[test]
+    fn parallel_tools_and_approval_waits_are_never_silence_and_a_hung_tool_times_out() {
+        let start = |w: &mut Watchdog, id: &str, timeout: Option<Duration>, at: u64| {
+            w.observe(Progress::ToolStarted { id: id.into(), timeout }, at * S)
+        };
+        let mut w = Watchdog::new(Thresholds::default(), true, 0);
+        start(&mut w, "a", Some(Duration::from_secs(900)), 0);
+        start(&mut w, "b", Some(Duration::from_secs(900)), 0);
+        w.observe(Progress::ToolEnded { id: "a".into() }, 10 * S);
+        assert!(run(&mut w, 10, 600, |_, _| {}).is_empty(), "b still runs");
+        w.observe(Progress::ToolEnded { id: "b".into() }, 600 * S);
+        assert_eq!(
+            run(&mut w, 601, 730, |_, _| {}),
+            [(720, StallAction::Probe)],
+            "silence counts from the last end"
+        );
+
+        let mut w = Watchdog::new(Thresholds::default(), true, 0);
+        start(&mut w, "approval", None, 0);
+        assert!(
+            run(&mut w, 0, 3600, |_, _| {}).is_empty(),
+            "an approval wait is not silence"
+        );
+
+        let mut w = Watchdog::new(Thresholds::default(), true, 0);
+        start(&mut w, "hung", Some(DEFAULT_TOOL_TIMEOUT), 0);
+        let actions = run(&mut w, 0, 2000, |_, _| {});
+        assert_eq!(
+            actions,
+            [(
+                DEFAULT_TOOL_TIMEOUT.as_secs() + 1,
                 StallAction::Kill {
                     failure_code: TOOL_TIMEOUT
                 }
