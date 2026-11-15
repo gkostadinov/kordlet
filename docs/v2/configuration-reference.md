@@ -56,6 +56,7 @@ See [configuration](configuration.md) for how the pieces fit together.
 | `fx_config` | string (optional) |  | The custody process's configuration. Optional: with it the controller starts `kordlet fx --config <file>` as its child, and starts it again when it ends. |
 | `fx_seal_key` | string (optional) |  | The custody process's public key (64 hex characters, printed by `kordlet fx` at start): the controller seals replay leases to it. Optional: without it no replay session is opened. |
 | `fx_socket` | string (optional) |  | The custody process's control socket. Optional: without it no brokered turn is relayed. |
+| `host_agent_uids` | list of integer (optional) |  | The OS user ids agent enrollments run as on this host. Optional: unset, the controller's own user counts as one (a worker may run beside it as the same user), so its custody store is never isolated. Set it only when every worker on this host runs under its own user; the custody check then needs the custody and eval directories owned by a user not listed. |
 | `providers` | tables by name |  | Each metered provider a replay may use, by id: the custody slot its key is in and its models' price. |
 | `store_dir` | string (optional) |  | The custody store the controller reads metered provider keys from (a directory of private files). Required with `fx_seal_key`. |
 | `turn_timeout_s` | integer | `300` | The longest one relayed model turn may take, the provider's time included, in seconds (10 to 3,600). |

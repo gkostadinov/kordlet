@@ -461,6 +461,10 @@ async fn run_controller(boot: Boot) -> Result<(), Failure> {
         }
     };
     kordlet_controller::push::install(Arc::new(kordlet_api::v2::push_native::Routed { web, expo }));
+    // The owner's declaration of the users agents run as here, before the first custody check at start.
+    if let Some(uids) = config.custody.host_agent_uids.clone() {
+        kordlet_controller::release::set_host_agent_uids(uids);
+    }
     let controller = try_start_with(
         config.controller_config(),
         journal.clone(),

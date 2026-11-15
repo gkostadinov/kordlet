@@ -305,6 +305,11 @@ struct RawCustody {
     store_dir: Option<PathBuf>,
     /// Each metered provider a replay may use, by id: the custody slot its key is in and its models' price.
     providers: BTreeMap<String, RawCustodyProvider>,
+    /// The OS user ids agent enrollments run as on this host. Optional: unset, the controller's own user counts as
+    /// one (a worker may run beside it as the same user), so its custody store is never isolated. Set it only when
+    /// every worker on this host runs under its own user; the custody check then needs the custody and eval
+    /// directories owned by a user not listed.
+    host_agent_uids: Option<Vec<u32>>,
 }
 
 /// `[custody.providers.<id>]`.
@@ -334,6 +339,7 @@ impl Default for RawCustody {
             fx_seal_key: None,
             store_dir: None,
             providers: BTreeMap::new(),
+            host_agent_uids: None,
         }
     }
 }
@@ -558,6 +564,8 @@ pub struct Custody {
     pub fx_config: Option<PathBuf>,
     /// What the controller opens replay sessions in the custody process with.
     pub sessions: Option<kordlet_controller::fx_sessions::CustodyConfig>,
+    /// The OS users agents run as on this host, as declared (`custody.host_agent_uids`).
+    pub host_agent_uids: Option<Vec<u32>>,
 }
 
 /// What kind of file a secret reference names.
@@ -1085,6 +1093,7 @@ impl Kordlet {
             turn_timeout: std::time::Duration::from_secs(c.turn_timeout_s),
             fx_config,
             sessions,
+            host_agent_uids: c.host_agent_uids.clone(),
         };
 
         // The keys the deciders read, in v1's shape.

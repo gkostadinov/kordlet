@@ -357,14 +357,32 @@ pub fn sign_fleet(
     }
 }
 
-/// The custody check of this host: the custody store and the eval directory of the data directory against the uid
-/// this controller (and so every agent enrolled as its user) runs as.
+/// The OS users agent enrollments run as on this host, as the owner declared them (`custody.host_agent_uids`). Unset,
+/// the controller's own user counts as one: a worker may run beside it under the same user.
+static HOST_AGENT_UIDS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+
+/// Sets [`HOST_AGENT_UIDS`] once, at start. The owner's declaration: on a host where every agent runs under its own
+/// user (a dedicated worker user), the controller's user can own the custody store.
+pub fn set_host_agent_uids(uids: Vec<u32>) {
+    let _ = HOST_AGENT_UIDS.set(uids);
+}
+
+/// The custody check of this host: the custody store and the eval directory of the data directory against the uids
+/// agent enrollments here run as ([`HOST_AGENT_UIDS`], or else the controller's own user).
 pub fn local_custody(data_dir: &Path) -> CustodyCheck {
     #[cfg(unix)]
-    let agents = vec![kordlet_proc::posix::euid()];
+    let agents = HOST_AGENT_UIDS
+        .get()
+        .cloned()
+        .unwrap_or_else(|| vec![kordlet_proc::posix::euid()]);
     #[cfg(not(unix))]
     let agents: Vec<u32> = Vec::new();
-    kordlet_secrets::custody::local_check(&data_dir.join("custody"), &data_dir.join("eval"), &agents)
+    local_custody_with(data_dir, &agents)
+}
+
+/// [`local_custody`] against the given agent uids.
+pub fn local_custody_with(data_dir: &Path, agent_uids: &[u32]) -> CustodyCheck {
+    kordlet_secrets::custody::local_check(&data_dir.join("custody"), &data_dir.join("eval"), agent_uids)
 }
 
 /// Journals the custody fact when it changed; answers the current one.
@@ -664,6 +682,29 @@ mod tests {
         publish_staging(&j, &signed, &req.artifacts, "owner", NOW).unwrap();
         assert_eq!(manifest(&j, "staging").unwrap(), Some(signed));
         assert!(manifest(&j, "nightly").is_err());
+    }
+
+    // With the owner's declaration that agents run only as another user, private custody and eval directories the
+    // controller's own user owns are isolated; listing the controller's user, or no declaration, keeps them shared.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_whose_agents_run_as_another_user_is_isolated() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for d in ["custody", "eval"] {
+            std::fs::create_dir(dir.path().join(d)).unwrap();
+            std::fs::set_permissions(dir.path().join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let me = kordlet_proc::posix::euid();
+        let other = me.wrapping_add(4242);
+        assert_eq!(
+            local_custody_with(dir.path(), &[other]).isolation,
+            kordlet_secrets::custody::CustodyIsolation::Isolated
+        );
+        assert_ne!(
+            local_custody_with(dir.path(), &[me, other]).isolation,
+            kordlet_secrets::custody::CustodyIsolation::Isolated
+        );
     }
 
     #[test]
