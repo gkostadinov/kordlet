@@ -5,8 +5,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::tx::TxError;
 
-/// The setting that keeps the compatibility window open; nothing is pruned while it is true.
+/// The setting that keeps the compatibility window open; nothing is pruned while it is true. `false` is the owner's
+/// closing of the window; without the setting, the window is open once v1's data was imported ([`V1_IMPORTED`]).
 pub const COMPAT_WINDOW_OPEN: &str = "compat_window_open";
+
+/// The setting a v1 import (the flip) leaves: the import's manifest (`kordlet_compat_v1::manifest::MANIFEST_KEY`).
+pub const V1_IMPORTED: &str = "v1.import.manifest";
 
 /// A setting's value.
 pub fn get(conn: &Connection, key: &str) -> Result<Option<serde_json::Value>, TxError> {

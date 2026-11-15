@@ -1,7 +1,10 @@
 //! Retention (`ARCHITECTURE.md` 3.6, P11-04). One job per journal table that grows without bound ([`JOBS`]);
-//! [`run_jobs`] runs them, and does nothing at all while the `compat_window_open` setting is true ([`may_prune`]):
-//! v1's data and the handback must stay complete until the owner closes the window. Events and entity documents
-//! are never pruned (the journal is the record); transcripts follow their own policy, kept in full by default.
+//! [`run_jobs`] runs them, and does nothing at all while the compat window is open ([`may_prune`]): v1's data and the
+//! handback must stay complete until the owner closes the window. The window is open while `compat_window_open` is
+//! true, and also while it was never set on a journal that holds a v1 import (a flipped controller), so a flip that
+//! did not set it prunes nothing either; only the owner's explicit `false` closes it. Events and entity documents are
+//! never pruned (the journal is the record); transcripts follow their own policy, kept in full by default. The
+//! controller runs the jobs (`kordlet_controller::retention_svc`).
 
 use rusqlite::Connection;
 
@@ -14,7 +17,8 @@ pub enum TranscriptRetention {
     /// Kept in full (the default).
     #[default]
     Keep,
-    /// Compacted to gzip JSONL blobs in the CAS after this many days.
+    /// Compacted to gzip JSONL blobs in the CAS after this many days. Not applied yet: the journal has no gzip codec
+    /// and the transcript readers no path to a compacted blob, so every transcript is kept in full.
     CompactAfterDays(u32),
 }
 
@@ -107,9 +111,13 @@ pub fn run_jobs(conn: &Connection, now_us: i64) -> Result<Vec<Pruned>, TxError> 
     Ok(out)
 }
 
-/// Whether anything may be pruned now: false while the `compat_window_open` setting is true.
+/// Whether anything may be pruned now: false while the compat window is open, which is while `compat_window_open`
+/// is true, or never set on a journal that holds a v1 import. The owner's `false` closes it.
 pub fn may_prune(conn: &Connection) -> Result<bool, TxError> {
-    Ok(crate::settings::get(conn, COMPAT_WINDOW_OPEN)? != Some(serde_json::Value::Bool(true)))
+    Ok(match crate::settings::get(conn, COMPAT_WINDOW_OPEN)? {
+        Some(serde_json::Value::Bool(open)) => !open,
+        _ => crate::settings::get(conn, crate::settings::V1_IMPORTED)?.is_none(),
+    })
 }
 
 #[cfg(test)]
@@ -166,6 +174,13 @@ mod tests {
             run_jobs(&conn, now).unwrap().is_empty(),
             "the compat window keeps everything"
         );
+        assert_eq!((count("idempotency"), count("timers"), count("lease_state")), (3, 2, 2));
+        // A flipped journal that never set the window keeps everything too; only the owner's `false` closes it.
+        conn.execute("DELETE FROM settings WHERE key = ?1", [COMPAT_WINDOW_OPEN])
+            .unwrap();
+        crate::settings::put(&conn, crate::settings::V1_IMPORTED, &serde_json::json!({"tables": {}})).unwrap();
+        assert!(!may_prune(&conn).unwrap());
+        assert!(run_jobs(&conn, now).unwrap().is_empty(), "a v1 import opens the window");
         assert_eq!((count("idempotency"), count("timers"), count("lease_state")), (3, 2, 2));
         crate::settings::put(&conn, COMPAT_WINDOW_OPEN, &serde_json::json!(false)).unwrap();
         let pruned = run_jobs(&conn, now).unwrap();

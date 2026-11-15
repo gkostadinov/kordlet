@@ -172,6 +172,12 @@ impl Tx<'_> {
         crate::idempotency::purge_expired(self.conn, now)
     }
 
+    /// Runs every retention job in this transaction ([`crate::retention::run_jobs`]): nothing while the compat window
+    /// is open.
+    pub fn run_retention(&mut self, now: TsUs) -> Result<Vec<crate::retention::Pruned>, TxError> {
+        crate::retention::run_jobs(self.conn, now.0)
+    }
+
     pub fn entity(&self, kind: EntityKind, id: &str) -> Result<Option<EntityDoc>, TxError> {
         crate::entities::get(self.conn, &kind, id)
     }

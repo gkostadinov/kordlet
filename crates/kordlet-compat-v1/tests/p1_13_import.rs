@@ -56,8 +56,17 @@ mod import {
         let v1 = V1Data::build(&[]);
         let dir = tempfile::tempdir().unwrap();
         let j = journal(dir.path());
+        let may_prune = |j: &kordlet_journal::Journal| {
+            j.readers()
+                .with(|c| Ok(kordlet_journal::retention::may_prune(c)?))
+                .unwrap()
+        };
+        assert!(may_prune(&j), "a journal without v1's data may prune");
         let first = manifest::import(&v1.db(), &j, &import_opts()).unwrap();
         assert!(first.manifest_journaled);
+        // A v1 import opens the compat window by itself: retention prunes nothing the handback needs.
+        assert_eq!(kordlet_journal::settings::V1_IMPORTED, manifest::MANIFEST_KEY);
+        assert!(!may_prune(&j), "an imported journal prunes nothing");
         let events = manifest_events(&j);
         assert_eq!(events.len(), 1);
         let Ok(Event::System(SystemEvent::ImportManifest(m))) = events[0].event() else {
