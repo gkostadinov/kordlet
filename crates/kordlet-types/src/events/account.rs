@@ -6,6 +6,8 @@
 //! attempt's reservation on a window), `account.trued_up` (the attempt ended: its reservation is replaced by what it
 //! used). None is v1-visible.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -13,6 +15,19 @@ use crate::event::{DecodeError, EventFamily};
 
 /// The version of every `account` payload.
 pub const ACCOUNT_VER: u32 = 1;
+
+/// The share of every window of a subscription that Kordlet never spends, unless the owner sets another.
+pub const SUBSCRIPTION_OWNER_RESERVE_PCT: f64 = 15.0;
+
+/// The owner reserve an account gets when its definition names none: 15% on a subscription, nothing on a metered or
+/// local account (the dollar caps bound those).
+pub fn default_owner_reserve(cost_basis: &str) -> f64 {
+    if cost_basis == "subscription" {
+        SUBSCRIPTION_OWNER_RESERVE_PCT
+    } else {
+        0.0
+    }
+}
 
 /// An account as the owner defined it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -32,6 +47,17 @@ pub struct AccountDefined {
     /// The worker ids it is bound to (a subscription login lives on a machine).
     #[serde(default)]
     pub bindings: Vec<String>,
+    /// The CLI versions whose concurrent-refresh check has passed; a binding on any other version runs at most 2
+    /// sessions at once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refresh_checked: Vec<String>,
+    /// Dollar caps of a metered account (`card`, `day`, `month`); a subscription has none and counts $0.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub spend_caps: BTreeMap<String, f64>,
+    /// The pseudonym (`acct-...`) the worker's observations carry for this account, which tells two accounts of one
+    /// CLI on one machine apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_ref: Option<String>,
 }
 
 /// A reading of one window.
@@ -45,8 +71,11 @@ pub struct WindowRead {
     /// Unix seconds, when known.
     #[serde(default)]
     pub reset_at: Option<i64>,
-    /// `provider`, `local`, `rejection`, `command`.
+    /// `provider`, `headers`, `command`, `rejection`.
     pub source: String,
+    /// When the source observed it, Unix seconds; a reading is applied once, and never over a newer one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<i64>,
 }
 
 /// An attempt's reservation on a window, in percent of it.
@@ -141,6 +170,9 @@ mod tests {
                 owner_reserve_pct: 15.0,
                 windows: vec!["five_hour".into(), "seven_day".into()],
                 bindings: vec!["worker-1".into()],
+                refresh_checked: vec!["2.1.0".into()],
+                spend_caps: BTreeMap::new(),
+                account_ref: None,
             })),
             AccountEvent::WindowRead(WindowRead {
                 account_id: "personal-max".into(),
@@ -148,6 +180,7 @@ mod tests {
                 utilization_pct: Some(42.0),
                 reset_at: Some(1_800_000_000),
                 source: "provider".into(),
+                observed_at: Some(1_799_990_000),
             }),
             AccountEvent::Reserved(Reserved {
                 account_id: "personal-max".into(),
@@ -169,5 +202,14 @@ mod tests {
             );
             assert!(!event.v1_visible());
         }
+        // A payload written before the optional fields existed still reads, with them empty.
+        let old = serde_json::json!({"account_id": "a", "provider": "codex", "cost_basis": "subscription",
+            "owner_reserve_pct": 15.0, "windows": ["five_hour"]});
+        let AccountEvent::Defined(a) = AccountEvent::decode("account.defined", 1, &old).unwrap() else {
+            panic!("defined")
+        };
+        assert!(a.refresh_checked.is_empty() && a.spend_caps.is_empty() && a.account_ref.is_none());
+        assert_eq!(default_owner_reserve("subscription"), 15.0);
+        assert_eq!(default_owner_reserve("metered"), 0.0);
     }
 }

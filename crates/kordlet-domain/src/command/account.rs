@@ -4,7 +4,9 @@
 //! `Define` adds or replaces an account. `Read` records a window reading (from the provider's stream, an RPC, headers,
 //! a usage command, or a rejection, which is authoritative). `Reserve` holds a share of a window for an attempt before
 //! it is dispatched, after the ledger admitted it; `TrueUp` replaces the reservation with what the attempt used when
-//! it ends.
+//! it ends. `Park` holds a queued step whose pinned provider has no headroom anywhere until the earliest reset (the
+//! step's `recovery_not_before`, which every claim already honours, plus `quota_wait`); `Unpark` gives it back early
+//! when headroom returns before the reset. Neither touches the step's attempts, results or retry counts.
 
 use kordlet_types::events::account::{AccountDefined, AccountEvent, Reserved, TruedUp, WindowRead};
 use kordlet_types::{EntityDoc, Envelope, Event, Flag, Flags, NewEvent, TsUs};
@@ -13,7 +15,8 @@ use serde_json::{Map, Value, json};
 use crate::config::Config;
 use crate::engine::{Ctx, Decision, Rejection, Submission};
 use crate::entities::account::KIND;
-use crate::view::View;
+use crate::entities::step;
+use crate::view::{View, fields_set};
 
 /// Commands of the `account` family.
 #[derive(Debug, Clone, PartialEq)]
@@ -22,12 +25,23 @@ pub enum Cmd {
     Read(WindowRead),
     Reserve(Reserved),
     TrueUp(TruedUp),
+    /// Hold a queued step until `until` (Unix seconds) for lack of quota.
+    Park {
+        step_id: String,
+        until: i64,
+        reason: String,
+    },
+    /// Release a parked step: headroom came back before the reset.
+    Unpark {
+        step_id: String,
+    },
 }
 
 /// Replies of the `account` family.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
     Account { account_id: String },
+    Step { step_id: String },
 }
 
 fn event(account_id: &str, e: AccountEvent) -> NewEvent {
@@ -77,11 +91,30 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
                     "cost_basis is subscription, metered or local".into(),
                 ));
             }
+            // Subscriptions count $0 toward the caps and are shown as quota windows: only a metered account has caps.
+            if !a.spend_caps.is_empty() && a.cost_basis != "metered" {
+                return Err(Rejection::BadRequest("only a metered account has dollar caps".into()));
+            }
+            if a.spend_caps
+                .iter()
+                .any(|(k, v)| !matches!(k.as_str(), "card" | "day" | "month") || !v.is_finite() || *v < 0.0)
+            {
+                return Err(Rejection::BadRequest("a cap is card, day or month, in dollars".into()));
+            }
             let id = a.account_id.clone();
             Ok(answer(&id, AccountEvent::Defined(a)))
         }
         Cmd::Read(mut r) => {
             window_known(ctx.view, &r.account_id, &r.window)?;
+            let seen = ctx
+                .view
+                .entity(KIND, &r.account_id)
+                .and_then(|d| d["windows"][r.window.as_str()]["observed_at"].as_i64());
+            if let (Some(seen), Some(at)) = (seen, r.observed_at)
+                && at <= seen
+            {
+                return Err(Rejection::Conflict("a newer reading is already applied".into()));
+            }
             if r.utilization_pct.is_some_and(|p| !p.is_finite() || p < 0.0) {
                 return Err(Rejection::BadRequest("utilization is a percentage".into()));
             }
@@ -106,7 +139,58 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             let id = t.account_id.clone();
             Ok(answer(&id, AccountEvent::TruedUp(t)))
         }
+        Cmd::Park { step_id, until, reason } => {
+            let doc = queued_step(ctx.view, &step_id)?;
+            let own = doc.get("recovery_not_before").and_then(Value::as_f64);
+            if own.is_some_and(|o| o >= until as f64) || until <= ctx.now.0.div_euclid(TsUs::SECOND) {
+                return Err(Rejection::Conflict("the step already waits as long".into()));
+            }
+            // The first park remembers the step's own not-before time, so an early release restores it.
+            let prior = match doc.get("quota_wait") {
+                Some(w) if w.is_object() => w.get("prior_not_before").cloned().unwrap_or(Value::Null),
+                _ => own.map_or(Value::Null, |o| json!(o)),
+            };
+            let mut set = Map::new();
+            set.insert("recovery_not_before".into(), json!(until as f64));
+            set.insert(
+                "quota_wait".into(),
+                json!({"until": until, "reason": reason, "prior_not_before": prior}),
+            );
+            Ok(step_answer(&step_id, fields_set(step::KIND, &step_id, set, Vec::new())))
+        }
+        Cmd::Unpark { step_id } => {
+            let doc = queued_step(ctx.view, &step_id)?;
+            let Some(wait) = doc.get("quota_wait").filter(|w| w.is_object()) else {
+                return Err(Rejection::Conflict("the step is not parked for quota".into()));
+            };
+            let mut set = Map::new();
+            let mut unset = vec!["quota_wait".to_string()];
+            match wait.get("prior_not_before").and_then(Value::as_f64) {
+                Some(prior) => {
+                    set.insert("recovery_not_before".into(), json!(prior));
+                }
+                None => unset.push("recovery_not_before".into()),
+            }
+            Ok(step_answer(&step_id, fields_set(step::KIND, &step_id, set, unset)))
+        }
     }
+}
+
+fn queued_step(view: &dyn View, step_id: &str) -> Result<Value, Rejection> {
+    let doc = view.step(step_id).ok_or(Rejection::NotFound)?.to_v1();
+    if doc.get("status").and_then(Value::as_str) != Some("queued") {
+        return Err(Rejection::Conflict("only a queued step waits for quota".into()));
+    }
+    Ok(doc)
+}
+
+fn step_answer(step_id: &str, mut e: NewEvent) -> Decision {
+    e.actor = "system".into();
+    let mut d = Decision::events(vec![e]);
+    d.reply = crate::Reply::Account(Reply::Step {
+        step_id: step_id.to_string(),
+    });
+    d
 }
 
 /// Registration point: folds one event of the `AccountEvent` family into an entity document.
@@ -133,6 +217,9 @@ pub(crate) fn apply(doc: &mut EntityDoc, event: &AccountEvent) {
             map.insert("cost_basis".into(), json!(a.cost_basis));
             map.insert("owner_reserve_pct".into(), json!(a.owner_reserve_pct));
             map.insert("bindings".into(), json!(a.bindings));
+            map.insert("refresh_checked".into(), json!(a.refresh_checked));
+            map.insert("spend_caps".into(), json!(a.spend_caps));
+            map.insert("account_ref".into(), json!(a.account_ref));
             for name in &a.windows {
                 let mut w = window(&mut map, name);
                 w.entry("utilization_pct").or_insert(Value::Null);
@@ -149,6 +236,7 @@ pub(crate) fn apply(doc: &mut EntityDoc, event: &AccountEvent) {
             w.insert("burn_pct".into(), json!(0.0));
             w.insert("reset_at".into(), json!(r.reset_at));
             w.insert("source".into(), json!(r.source));
+            w.insert("observed_at".into(), json!(r.observed_at));
             put(&mut map, &r.window, w);
         }
         AccountEvent::Reserved(r) => {
@@ -261,6 +349,9 @@ mod tests {
             owner_reserve_pct: 15.0,
             windows: vec!["five_hour".into()],
             bindings: vec!["w1".into()],
+            refresh_checked: Vec::new(),
+            spend_caps: Default::default(),
+            account_ref: None,
         }));
         assert_eq!(
             run(&mut view, &Flags::none(), define.clone()).unwrap_err(),
@@ -281,6 +372,7 @@ mod tests {
                 utilization_pct: Some(u),
                 reset_at: Some(1_800_001_000),
                 source: "provider".into(),
+                observed_at: None,
             })
         };
         run(&mut view, &flags, read(140.0)).unwrap();
@@ -344,5 +436,83 @@ mod tests {
             ),
             Err(Rejection::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn a_reading_is_applied_once_and_caps_belong_to_metered_accounts() {
+        let flags = Flags::from_iter([Flag::QuotaDispatch]);
+        let mut view = MemView::new();
+        let mut a = AccountDefined {
+            account_id: "max".into(),
+            provider: "claude-code".into(),
+            harness: Some("claude".into()),
+            cost_basis: "subscription".into(),
+            owner_reserve_pct: 15.0,
+            windows: vec!["five_hour".into()],
+            bindings: vec!["w1".into()],
+            refresh_checked: Vec::new(),
+            spend_caps: [("card".to_string(), 25.0)].into_iter().collect(),
+            account_ref: None,
+        };
+        assert!(run(&mut view, &flags, Cmd::Define(Box::new(a.clone()))).is_err());
+        a.cost_basis = "metered".into();
+        run(&mut view, &flags, Cmd::Define(Box::new(a))).unwrap();
+        let read = |at: i64| {
+            Cmd::Read(WindowRead {
+                account_id: "max".into(),
+                window: "five_hour".into(),
+                utilization_pct: Some(30.0),
+                reset_at: None,
+                source: "provider".into(),
+                observed_at: Some(at),
+            })
+        };
+        run(&mut view, &flags, read(100)).unwrap();
+        assert!(matches!(run(&mut view, &flags, read(100)), Err(Rejection::Conflict(_))));
+        assert!(matches!(run(&mut view, &flags, read(99)), Err(Rejection::Conflict(_))));
+        run(&mut view, &flags, read(101)).unwrap();
+    }
+
+    #[test]
+    fn a_parked_step_keeps_its_work_and_an_early_release_restores_its_own_wait() {
+        use crate::entities::step::Step;
+        let flags = Flags::from_iter([Flag::QuotaDispatch]);
+        let mut view = MemView::new();
+        let job = json!({"id": "s1", "run_id": "run-1", "project": "demo", "stage": "implement", "status": "queued",
+            "harness": "claude", "depends_on": [], "requirements": {}, "attempt": 2, "cycle": 0,
+            "recovery_not_before": 1_700_000_000.0, "result": {"ok": false, "error": "window_exhausted"},
+            "checkpoint": "c1"});
+        view.put(&Step::from_v1(&job).unwrap());
+        let until = 1_800_003_600;
+        let park = |until| Cmd::Park {
+            step_id: "s1".into(),
+            until,
+            reason: "max: five_hour is at 100%".into(),
+        };
+        run(&mut view, &flags, park(until)).unwrap();
+        let doc = view.step("s1").unwrap().to_v1();
+        assert_eq!(doc["recovery_not_before"], json!(until as f64));
+        assert_eq!(doc["quota_wait"]["until"], json!(until));
+        for (k, v) in [
+            ("attempt", json!(2)),
+            ("checkpoint", json!("c1")),
+            ("result", job["result"].clone()),
+        ] {
+            assert_eq!(doc[k], v, "{k} is untouched");
+        }
+        assert!(
+            matches!(run(&mut view, &flags, park(until)), Err(Rejection::Conflict(_))),
+            "no repeat"
+        );
+        run(&mut view, &flags, park(until + 60)).unwrap();
+        run(&mut view, &flags, Cmd::Unpark { step_id: "s1".into() }).unwrap();
+        let doc = view.step("s1").unwrap().to_v1();
+        assert_eq!(
+            doc["recovery_not_before"],
+            json!(1_700_000_000.0),
+            "its own wait is back"
+        );
+        assert!(doc.get("quota_wait").is_none_or(Value::is_null));
+        assert!(run(&mut view, &flags, Cmd::Unpark { step_id: "s1".into() }).is_err());
     }
 }
