@@ -97,8 +97,12 @@ pub fn record(mem: &Memory, scope: &Scope, source: &str, bytes: &[u8], now_us: i
         let n = mem
             .conn()
             .execute(
-                "INSERT OR IGNORE INTO preferences(id, scope, quote, source, source_sha256, at_us)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                // A preference that expired unconfirmed is offered again when the owner says it again; a pending
+                // or confirmed one is left as it is.
+                "INSERT INTO preferences(id, scope, quote, source, source_sha256, at_us) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET source = excluded.source, source_sha256 = excluded.source_sha256,
+                   at_us = excluded.at_us, status = 'unconfirmed', decided_us = NULL
+                 WHERE preferences.status = 'expired'",
                 params![id, scope.key(), p.quote, source, sha, now_us],
             )
             .map_err(store)?;
@@ -320,6 +324,10 @@ mod tests {
             confirm(&mem, &Principal::Owner, &late[0], 40),
             Err(Rejected::NotCurrent)
         );
+        // Said again later, it is offered again and can be confirmed.
+        let again = record(&mem, &demo, "message:m3", b"Never deploy on Fridays", 50).unwrap();
+        assert_eq!(again, late, "the same preference, offered again");
+        assert!(confirm(&mem, &Principal::Owner, &again[0], 60).is_ok());
     }
 
     #[test]

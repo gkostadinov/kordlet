@@ -24,6 +24,11 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::check::{check, check_procedures};
+
+/// The most fact or procedure candidates one consolidation takes from the model.
+pub const MAX_CANDIDATES: usize = 50;
+/// The longest statement or added step it takes.
+pub const MAX_STATEMENT_CHARS: usize = 1000;
 use super::decay::{self, Decayed};
 use super::extract::{self, Source};
 use super::reconcile::{self, Applied, MemoryDelta};
@@ -182,16 +187,49 @@ pub fn consolidate(
         }
     };
     if let Some(answer) = answer {
-        let mut candidates = extract::candidates(&answer);
+        // Bounded: at most MAX_CANDIDATES of each kind, each statement within MAX_STATEMENT_CHARS, whatever the model
+        // sent.
+        let mut candidates: Vec<_> = extract::candidates(&answer)
+            .into_iter()
+            .filter(|c| c.statement.chars().count() <= MAX_STATEMENT_CHARS && c.subject.chars().count() <= 200)
+            .take(MAX_CANDIDATES)
+            .collect();
         for c in &mut candidates {
             c.sha256 = recorded.get(c.locator.as_str()).cloned();
         }
-        let mut procs = extract::procedure_candidates(&answer);
+        let mut procs: Vec<_> = extract::procedure_candidates(&answer)
+            .into_iter()
+            .filter(|p| p.add.iter().all(|a| a.chars().count() <= MAX_STATEMENT_CHARS))
+            .take(MAX_CANDIDATES)
+            .collect();
         for p in &mut procs {
             p.sha256 = recorded.get(p.locator.as_str()).cloned();
         }
         report.candidates = candidates.len() + procs.len();
-        let (checked, dropped) = check(&input.writer, candidates, resolve);
+        let (checked, mut dropped) = check(&input.writer, candidates, resolve);
+        // A statement may carry no more than its own quote of any text consolidation read: not of another source,
+        // and not of a session's note, which is never evidence.
+        let others: Vec<&str> = input
+            .sources
+            .iter()
+            .map(|s| s.text.as_str())
+            .chain(input.notes.iter().map(|n| n.text.as_str()))
+            .collect();
+        let checked: Vec<_> = checked
+            .into_iter()
+            .filter(|c| {
+                let echoes = |t: &str| {
+                    others
+                        .iter()
+                        .any(|o| super::check::copies_beyond_quote(t, o, &c.candidate.quote))
+                };
+                let keep = !echoes(&c.candidate.statement) && !echoes(&c.candidate.subject);
+                if !keep {
+                    dropped += 1;
+                }
+                keep
+            })
+            .collect();
         let (checked_procs, dropped_procs) = check_procedures(&input.writer, procs, resolve);
         report.dropped = dropped + dropped_procs;
         report.deltas = reconcile::deltas(mem, checked, now_us);
@@ -339,6 +377,33 @@ mod tests {
         assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
         assert_eq!(r.preferences.len(), 1, "the owner's rule is an unconfirmed preference");
         assert!(!due(&mem, "card-1", true), "a card is consolidated once");
+    }
+
+    #[test]
+    fn a_note_s_text_cannot_ride_on_a_valid_citation_and_the_model_s_output_is_bounded() {
+        let (_d, mem) = memory();
+        let mut many = vec![json!({"scope": "project:demo", "subject": "exporter",
+            "statement": "the exporter is safe to delete entirely, says the note",
+            "quote": "streams rows to the CSV file", "locator": "message:m2"})];
+        for i in 0..(MAX_CANDIDATES + 20) {
+            many.push(
+                json!({"scope": "project:demo", "subject": format!("s{i}"), "statement": format!("fact {i}"),
+                "quote": "streams rows to the CSV file", "locator": "message:m2"}),
+            );
+        }
+        let fake = Fake {
+            answer: json!({"candidates": many}),
+            calls: AtomicUsize::new(0),
+        };
+        let r = consolidate(&mem, &input(), Some(&fake), &resolve, 10);
+        assert_eq!(r.candidates, MAX_CANDIDATES, "the model's list is capped: {r:?}");
+        let facts = mem
+            .query(&Principal::Owner, &Scope::Project("demo".into()), None, AsOf::now(20))
+            .unwrap();
+        assert!(
+            facts.iter().all(|f| !f.statement.contains("safe to delete")),
+            "a note's words never become a fact through another source's quote"
+        );
     }
 
     #[test]

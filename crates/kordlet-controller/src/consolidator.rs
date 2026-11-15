@@ -19,7 +19,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kordlet_domain::entities::{card, message, run};
+use kordlet_domain::entities::{card, message};
 use kordlet_exec::apiloop::engine::{Loop, Message, ModelTurn, Next};
 use kordlet_exec::apiloop::finish::FinishCheck;
 use kordlet_exec::apiloop::tools::ToolName;
@@ -170,12 +170,14 @@ impl CardSource for LiveSource {
         if project.is_empty() {
             return None;
         }
+        // The card's own runs and messages, through the run-card index and each run's messages: never a clone of
+        // every run or message under the live state's lock.
+        use kordlet_domain::View as _;
         let runs: Vec<Value> = self
             .0
-            .docs_of(&run::KIND)
+            .query("run_card", &[kordlet_types::IndexArg::from(card_id)])
             .into_iter()
             .map(|d| d.doc)
-            .filter(|r| text(r, "card_id") == card_id)
             .collect();
         let machine = runs
             .iter()
@@ -184,16 +186,15 @@ impl CardSource for LiveSource {
             .find(|m| !m.is_empty())
             .unwrap_or_default();
         let run_ids: Vec<&str> = runs.iter().map(|r| text(r, "id")).collect();
-        let mut sources: Vec<Source> = self
-            .0
-            .docs_of(&message::KIND)
-            .into_iter()
-            .filter(|m| run_ids.contains(&text(&m.doc, "run_id")))
-            .filter(|m| !text(&m.doc, "text").trim().is_empty())
+        let mut sources: Vec<Source> = run_ids
+            .iter()
+            .flat_map(|run_id| self.0.messages_of_run(run_id))
+            .map(|m| kordlet_domain::entities::run::V1Entity::to_v1(&m))
+            .filter(|m| !text(m, "text").trim().is_empty())
             .map(|m| Source {
-                locator: format!("message:{}", m.id),
-                role: role_of(&m.doc).to_string(),
-                text: text(&m.doc, "text").to_string(),
+                locator: format!("message:{}", text(&m, "id")),
+                role: role_of(&m).to_string(),
+                text: text(&m, "text").to_string(),
             })
             .collect();
         let skip = sources.len().saturating_sub(MESSAGES);
