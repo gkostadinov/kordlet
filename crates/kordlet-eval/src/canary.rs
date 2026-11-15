@@ -28,21 +28,33 @@
 //! restored.
 //!
 //! A rollout is persisted in `eval.db` as the loop fact `loop:rollout:<scope>`, so a restart resumes it.
+//!
+//! The controller serves the cards, so the rollout it needs is journaled: [`Rollout::start`] answers one
+//! `StartCanary` (the promotion and the opened canary in one decision), a graduation and a settling one `SetCanary`
+//! each, and a rollback one pointer move that ends the journaled rollout in its fold. The controller picks each
+//! card's kit as of the card's start with `kordlet_domain::command::kit::choose`, which [`Rollout::kit_for`] and
+//! [`in_slice`] use too. [`drive`] is one pass of the eval role over a scope: it starts a canary after a gate pass,
+//! feeds the monitors from finished cards (each card's kit read back from the journal), ticks graduation, rolls
+//! back on a trip or on leaving `auto`, runs the sealed audit when due and journals what it decided through a
+//! [`KitJournal`]; [`Rollout::catch_up`] repeats a command the journal missed.
 
 use std::collections::BTreeMap;
 
-use kordlet_domain::command::kit::Cmd;
-use kordlet_types::TsUs;
+use kordlet_domain::command::kit::{self as journal, Canary as Journaled, CanaryPhase, Cmd};
+use kordlet_types::events::eval::EvalEvent;
+use kordlet_types::{Event, TsUs};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+use crate::audit::{Ancestor, AuditError, AuditRun};
 use crate::gate::GateDecision;
 use crate::modes::{Inert, Mode, serving};
 use crate::monitor::{Baseline, CardOutcome, Monitors, Trip, promote};
 use crate::rollback::{ACTOR, Pointer, Refused, rollback, short};
 use crate::store::{EvalStore, StoreError};
 
-/// The canary's share, in percent.
-pub const CANARY_PCT: u32 = 20;
+/// The canary's share, in percent: the domain's, so the controller's per-card choice is this one.
+pub use kordlet_domain::command::kit::CANARY_PCT;
 /// Candidate cards without a trip after which the canary graduates.
 pub const CANARY_CARDS: u32 = 15;
 /// Days without a trip after which the canary graduates, given [`CANARY_MIN_CARDS`].
@@ -59,10 +71,10 @@ pub const EXPOSURE_LIMIT: u32 = 20;
 
 const DAY_US: f64 = 86_400_000_000.0;
 
-/// Whether a card of `scope` falls in the canary slice: [`CANARY_PCT`] of cards, by hash of the card id.
+/// Whether a card of `scope` falls in the canary slice: [`CANARY_PCT`] of cards, by hash of the card id
+/// (`kordlet_domain::command::kit::in_slice`, which the controller's kit resolution uses too).
 pub fn in_slice(card_id: &str, scope: &str) -> bool {
-    let h = kordlet_types::sha256(format!("{scope}:{card_id}").as_bytes());
-    u32::from(u16::from_be_bytes([h[0], h[1]])) % 100 < CANARY_PCT
+    journal::in_slice(card_id, scope, CANARY_PCT)
 }
 
 /// Which kit a new card of `scope` gets: the candidate for 20% of cards by hash, the champion otherwise.
@@ -157,8 +169,9 @@ pub struct Rollout {
 }
 
 impl Rollout {
-    /// Starts the canary of `candidate`, which the gate passed: answers the promotion to journal (one pointer move,
-    /// guarded by the time of the scope's latest move) and the rollout to keep. `history` is the champion's recent
+    /// Starts the canary of `candidate`, which the gate passed: answers the promotion to journal (one
+    /// `StartCanary`, which moves the pointer and opens the journaled canary in one decision, guarded by the time of
+    /// the scope's latest move) and the rollout to keep. `history` is the champion's recent
     /// cards, the baseline its monitors test against. `current` is the scope's kept rollout ([`Rollout::load`]):
     /// while it is open and its candidate is still the champion, no second canary starts, so a baseline is never an
     /// unproven candidate and a kept rollout is never overwritten.
@@ -186,10 +199,9 @@ impl Rollout {
         if pointer.champion.as_deref() == Some(candidate) {
             return Err(NotStarted::AlreadyChampion);
         }
-        let cmd = Cmd::SetChampion {
+        let cmd = Cmd::StartCanary {
             scope: pointer.scope.clone(),
-            variant: Some(candidate.to_string()),
-            reason: "promoted".into(),
+            candidate: candidate.to_string(),
             cause: Some(format!(
                 "passed the gate; serves {CANARY_PCT}% of new cards until {CANARY_CARDS} of them, or {CANARY_DAYS:.0} days with at least {CANARY_MIN_CARDS}, pass without a monitor trip"
             )),
@@ -243,7 +255,13 @@ impl Rollout {
         }
         self.supersede_if_moved(pointer);
         let kit = match self.phase {
-            Phase::Canary if mode.serves() && in_slice(card_id, &self.scope) => Some(self.candidate.clone()),
+            // The controller's choice (`kordlet_domain::command::kit::choose`) for the journaled canary.
+            Phase::Canary if mode.serves() => journal::choose(
+                &self.scope,
+                card_id,
+                Some(self.candidate.as_str()),
+                Some(&self.journaled(CanaryPhase::Canary)),
+            ),
             Phase::Canary => self.baseline_kit.clone(),
             Phase::Probation => Some(self.candidate.clone()),
             Phase::RolledBack if self.is_champion(pointer) => self.baseline_kit.clone(),
@@ -258,6 +276,47 @@ impl Rollout {
     /// Cards that started under this rollout and have not finished.
     pub fn in_flight(&self) -> usize {
         self.started.len()
+    }
+
+    /// The rollout as the journal holds it (`kit.canary_set`).
+    fn journaled(&self, phase: CanaryPhase) -> Journaled {
+        Journaled {
+            candidate: self.candidate.clone(),
+            baseline: self.baseline_kit.clone(),
+            phase,
+            pct: CANARY_PCT,
+        }
+    }
+
+    /// Records that card `card_id` started on `kit`, the controller's choice read back from the journal
+    /// (`kordlet_domain::command::kit::kit_for_card`); a card already recorded keeps its first record.
+    pub fn record_start(&mut self, card_id: &str, kit: Option<String>) {
+        if self.open() {
+            self.started.entry(card_id.to_string()).or_insert(kit);
+        }
+    }
+
+    /// The one kit command that brings the journal up to this rollout, if it is behind: a graduation or a settling
+    /// not journaled yet, or a rollback whose pointer move is still to be made (allowed in every mode, refused when
+    /// the pointer moved since). `journaled` is the scope's journaled rollout. Repeating it is harmless: once the
+    /// journal caught up this answers `None`.
+    pub fn catch_up(&self, pointer: &Pointer, journaled: Option<&Journaled>) -> Option<Cmd> {
+        let live = journaled
+            .filter(|c| c.candidate == self.candidate && self.is_champion(pointer))
+            .map(|c| c.phase);
+        let set = |phase: CanaryPhase| Cmd::SetCanary {
+            scope: self.scope.clone(),
+            candidate: self.candidate.clone(),
+            phase: phase.as_str().into(),
+            cause: None,
+            by: ACTOR.into(),
+        };
+        match (self.phase, live) {
+            (Phase::Probation | Phase::Settled, Some(CanaryPhase::Canary)) => Some(set(CanaryPhase::Probation)),
+            (Phase::Settled, Some(CanaryPhase::Probation)) => Some(set(CanaryPhase::Settled)),
+            (Phase::RolledBack, _) if self.is_champion(pointer) => self.rollback(pointer).ok(),
+            _ => None,
+        }
     }
 
     /// A card finished with `outcome`. Only a card that ran on the candidate, while the candidate is the live
@@ -382,6 +441,218 @@ impl Rollout {
             .into_iter()
             .find(|(k, _)| *k == key)
             .and_then(|(_, v)| serde_json::from_str(&v).ok())
+    }
+}
+
+/// The journal the loop writes through: the scope's `kit` document as the controller folded it, and one kit
+/// command at a time, which the controller decides (and may refuse).
+pub trait KitJournal {
+    fn doc(&self, scope: &str) -> Option<Value>;
+    fn submit(&mut self, cmd: Cmd) -> Result<(), String>;
+}
+
+/// A card of the scope that finished, with when it started: its kit is the one the controller gave it then.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Finished {
+    pub card_id: String,
+    pub started_us: i64,
+    pub outcome: CardOutcome,
+}
+
+/// A variant the gate decided for the scope, with the champion's recent cards (the monitors' baseline).
+#[derive(Debug, Clone, Copy)]
+pub struct Gated<'a> {
+    pub candidate: &'a str,
+    pub decision: &'a GateDecision,
+    pub history: &'a [CardOutcome],
+}
+
+/// What one pass of [`drive`] did for a scope, in plain words, in order.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Drove {
+    pub actions: Vec<String>,
+    /// Commands the journal accepted.
+    pub journaled: usize,
+}
+
+/// Why a pass stopped short; the next pass picks up where it stopped (the rollout is saved before its commands are
+/// journaled, and [`Rollout::catch_up`] repeats what the journal missed).
+#[derive(Debug, thiserror::Error)]
+pub enum DriveError {
+    #[error("the journal did not take a kit command: {0}")]
+    Journal(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+fn submit(journal: &mut dyn KitJournal, cmd: Cmd, out: &mut Drove) -> Result<(), DriveError> {
+    journal.submit(cmd).map_err(DriveError::Journal)?;
+    out.journaled += 1;
+    Ok(())
+}
+
+fn journal_paused(doc: Option<&Value>) -> Option<bool> {
+    doc?.get("promotions")?.get("paused").and_then(Value::as_bool)
+}
+
+/// One pass of the loop over `scope` in `mode`, journaling through `journal`:
+///
+/// 1. a pause the owner lifted in the journal is lifted in `store`;
+/// 2. the scope's rollout follows the live champion, counts the `finished` cards that ran on its candidate (each
+///    card's kit read back from the journal as of its start, the controller's own choice), graduates, settles or
+///    rolls back on a trip or too few cards, and rolls back when the scope left `auto`;
+/// 3. the journal catches up with the saved rollout ([`Rollout::catch_up`]);
+/// 4. a variant the gate passed starts a canary (one `StartCanary`), unless a rollout is open or promotions are
+///    paused;
+/// 5. the sealed audit runs when due; a failure journals its revert and its needs-you item (`SetPromotions`, with
+///    the `eval.audit_failed` record) before it is recorded and the scope paused in `store`.
+///
+/// Only the rollback of an open rollout acts outside `auto`; nothing else is started, counted, journaled or
+/// recorded there.
+#[allow(clippy::too_many_arguments)]
+pub fn drive(
+    store: &EvalStore,
+    journal: &mut dyn KitJournal,
+    scope: &str,
+    mode: Mode,
+    gated: Option<Gated<'_>>,
+    finished: &[Finished],
+    lineage: &[Ancestor],
+    now: TsUs,
+) -> Result<Drove, DriveError> {
+    let mut out = Drove::default();
+    let doc = journal.doc(scope);
+    let in_journal = journal_paused(doc.as_ref());
+    if in_journal == Some(false) && paused(store, scope) {
+        set_paused(store, scope, false)?;
+        out.actions.push(format!("the owner resumed promotions in {scope}"));
+    }
+    if let Some(mut r) = Rollout::load(store, scope) {
+        let pointer = Pointer::from_doc(scope, doc.as_ref());
+        if r.supersede_if_moved(&pointer) {
+            out.actions.push(format!(
+                "the canary of kit {} is over: it is no longer the champion",
+                short(&r.candidate)
+            ));
+        } else if r.open() && !mode.serves() {
+            // The pointer move back is journaled below, by the catch-up, like every other rollback.
+            r.left_auto(&pointer, mode);
+            out.actions.push(format!(
+                "kit {} rolls back {}",
+                short(&r.candidate),
+                r.tripped.as_deref().unwrap_or_default()
+            ));
+        } else if r.open() {
+            for f in finished {
+                if !r.open() {
+                    break;
+                }
+                let kit = doc.as_ref().and_then(|d| {
+                    journal::choose(
+                        scope,
+                        &f.card_id,
+                        journal::champion_at(d, f.started_us).as_deref(),
+                        journal::canary_at(d, f.started_us).as_ref(),
+                    )
+                });
+                r.record_start(&f.card_id, kit);
+                let step = r.observe(&f.card_id, &f.outcome, &pointer, mode, now);
+                note(&r, &step, &mut out);
+            }
+            if r.open() {
+                let step = r.tick(&pointer, mode, now);
+                note(&r, &step, &mut out);
+            }
+        }
+        r.save(store)?;
+        for _ in 0..3 {
+            let doc = journal.doc(scope);
+            let pointer = Pointer::from_doc(scope, doc.as_ref());
+            let canary = doc
+                .as_ref()
+                .and_then(|d| d.get("canary"))
+                .and_then(Journaled::from_value);
+            let Some(cmd) = r.catch_up(&pointer, canary.as_ref()) else {
+                break;
+            };
+            submit(journal, cmd, &mut out)?;
+        }
+    }
+    if !mode.serves() {
+        return Ok(out);
+    }
+    if let Some(g) = gated {
+        let doc = journal.doc(scope);
+        let pointer = Pointer::from_doc(scope, doc.as_ref());
+        let is_paused = journal_paused(doc.as_ref()) == Some(true) || paused(store, scope);
+        let current = Rollout::load(store, scope);
+        match Rollout::start(
+            &pointer,
+            current.as_ref(),
+            g.candidate,
+            g.decision,
+            g.history,
+            mode,
+            is_paused,
+            now,
+        ) {
+            Ok((cmd, rollout)) => {
+                rollout.save(store)?;
+                submit(journal, cmd, &mut out)?;
+                out.actions.push(format!(
+                    "promoted kit {} in {scope}: it serves {CANARY_PCT}% of new cards",
+                    short(g.candidate)
+                ));
+            }
+            Err(why) => out
+                .actions
+                .push(format!("kit {} not promoted: {why}", short(g.candidate))),
+        }
+    }
+    let pointer = Pointer::from_doc(scope, journal.doc(scope).as_ref());
+    match crate::audit::run(store, &pointer, lineage, mode, now) {
+        Ok(AuditRun::NotDue) | Err(AuditError::Inert(_)) => {}
+        Err(AuditError::Store(e)) => return Err(e.into()),
+        Ok(AuditRun::Done(done)) => {
+            if let Some(cmd) = done.revert.clone() {
+                submit(journal, cmd, &mut out)?;
+            }
+            if let Some(Event::Eval(EvalEvent::AuditFailed(a))) = done.needs_you.as_ref().map(|e| e.event.clone()) {
+                let text = a.needs_you.clone();
+                submit(
+                    journal,
+                    Cmd::SetPromotions {
+                        scope: scope.to_string(),
+                        paused: true,
+                        needs_you: Some(text.clone()),
+                        audit: Some(Box::new(a)),
+                        by: ACTOR.into(),
+                    },
+                    &mut out,
+                )?;
+                done.record(store)?;
+                out.actions.push(text);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn note(r: &Rollout, step: &Step, out: &mut Drove) {
+    let kit = short(&r.candidate);
+    match step {
+        Step::Graduated => out
+            .actions
+            .push(format!("kit {kit} graduated: it serves every new card on probation")),
+        Step::Settled => out.actions.push(format!("kit {kit} settled as the champion")),
+        Step::Tripped(_) | Step::TooFewCards => out.actions.push(format!(
+            "kit {kit} rolls back {}",
+            r.tripped.as_deref().unwrap_or_default()
+        )),
+        Step::Superseded => out
+            .actions
+            .push(format!("the canary of kit {kit} is over: it is no longer the champion")),
+        Step::Inert | Step::Nothing => {}
     }
 }
 
@@ -1078,5 +1349,289 @@ mod tests {
         assert!(paused(&store, "project:demo") && !paused(&store, "project:demo2"));
         set_paused(&store, "project:demo", false).unwrap();
         assert!(!paused(&store, "project:demo"));
+    }
+
+    /// The controller as the loop sees it: the folded `kit` documents and the domain deciding each command.
+    struct Live {
+        kits: Kits,
+        now: i64,
+    }
+
+    impl KitJournal for Live {
+        fn doc(&self, scope: &str) -> Option<Value> {
+            self.kits.view.entity(kordlet_types::EntityKind::new("kit"), scope)
+        }
+        fn submit(&mut self, cmd: Cmd) -> Result<(), String> {
+            self.kits.submit(cmd, self.now).map_err(|e| format!("{e:?}"))
+        }
+    }
+
+    const S: &str = "project:demo";
+
+    fn eval_store(dir: &std::path::Path) -> EvalStore {
+        EvalStore::open(
+            dir,
+            crate::modes::Custody::SharedUser,
+            crate::isolation::IsolationLevel::SandboxOnly,
+        )
+        .unwrap()
+    }
+
+    /// A scope whose champion the owner set to `a` on day one.
+    fn live_with(a: &str) -> Live {
+        let mut live = Live {
+            kits: Kits::new(),
+            now: DAY,
+        };
+        owner_sets(&mut live.kits, Some(a.to_string()), DAY);
+        live
+    }
+
+    fn good() -> CardOutcome {
+        CardOutcome {
+            first_pass_ok: true,
+            time_to_done_s: 900.0,
+            ..CardOutcome::default()
+        }
+    }
+
+    fn ids(prefix: &str, inside: bool, n: usize) -> Vec<String> {
+        (0..)
+            .map(|i| format!("{prefix}-{i}"))
+            .filter(|id| in_slice(id, S) == inside)
+            .take(n)
+            .collect()
+    }
+
+    fn finished(cards: &[String], started_us: i64, outcome: CardOutcome) -> Vec<Finished> {
+        cards
+            .iter()
+            .map(|id| Finished {
+                card_id: id.clone(),
+                started_us,
+                outcome,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_role_promotes_on_a_pass_and_the_controller_follows_the_canary_through_graduation_and_rollback() {
+        use kordlet_domain::command::kit::{canary, kit_for_card};
+        let dir = tempfile::tempdir().unwrap();
+        let store = eval_store(dir.path());
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let mut live = live_with(&a);
+        let (decision, hist) = (pass(), history(11));
+        let gated = Gated {
+            candidate: &b,
+            decision: &decision,
+            history: &hist,
+        };
+        live.now = 2 * DAY;
+        let drove = drive(&store, &mut live, S, Mode::Auto, Some(gated), &[], &[], TsUs(2 * DAY)).unwrap();
+        assert_eq!(drove.journaled, 1, "one StartCanary: {:?}", drove.actions);
+        let view = |live: &Live| live.kits.view.clone();
+        let (inside, outside) = (ids("in", true, 16), ids("out", false, 1));
+        let t0 = 2 * DAY + 1;
+        assert_eq!(kit_for_card(&view(&live), S, &inside[0], TsUs(t0)), Some(b.clone()));
+        assert_eq!(kit_for_card(&view(&live), S, &outside[0], TsUs(t0)), Some(a.clone()));
+        let again = drive(&store, &mut live, S, Mode::Auto, Some(gated), &[], &[], TsUs(t0)).unwrap();
+        assert_eq!(again.journaled, 0, "one rollout per scope");
+        // Fifteen healthy candidate cards (and one baseline card, not counted) finish: the canary graduates.
+        let mut done = finished(&inside[..15], t0, good());
+        done.extend(finished(&outside, t0, good()));
+        live.now = 3 * DAY;
+        let drove = drive(&store, &mut live, S, Mode::Auto, None, &done, &[], TsUs(3 * DAY)).unwrap();
+        assert_eq!(drove.journaled, 1, "{:?}", drove.actions);
+        assert_eq!(canary(&view(&live), S).unwrap().phase, CanaryPhase::Probation);
+        let t1 = 3 * DAY + 1;
+        assert_eq!(kit_for_card(&view(&live), S, &outside[0], TsUs(t1)), Some(b.clone()));
+        assert_eq!(
+            kit_for_card(&view(&live), S, &outside[0], TsUs(t0)),
+            Some(a.clone()),
+            "a card keeps the kit it started with through the graduation"
+        );
+        // On probation a critical violation trips the monitors: one pointer move back to a.
+        let bad = CardOutcome {
+            critical_violation: true,
+            ..good()
+        };
+        live.now = 4 * DAY;
+        let before = live.kits.journaled.len();
+        let drove = drive(
+            &store,
+            &mut live,
+            S,
+            Mode::Auto,
+            None,
+            &finished(&ids("late", false, 1), t1, bad),
+            &[],
+            TsUs(4 * DAY),
+        )
+        .unwrap();
+        assert_eq!(drove.journaled, 1, "{:?}", drove.actions);
+        assert_eq!(live.kits.journaled.len(), before + 1, "one journaled pointer move");
+        assert_eq!(live.kits.pointer(S).champion, Some(a.clone()));
+        assert_eq!(Rollout::load(&store, S).unwrap().phase, Phase::RolledBack);
+        let t2 = 4 * DAY + 1;
+        assert_eq!(kit_for_card(&view(&live), S, &inside[15], TsUs(t2)), Some(a.clone()));
+        assert_eq!(
+            kit_for_card(&view(&live), S, &inside[15], TsUs(t0)),
+            Some(b.clone()),
+            "a slice card that started in the canary keeps the candidate after the rollback"
+        );
+        // The next pass has nothing left to journal.
+        let quiet = drive(&store, &mut live, S, Mode::Auto, None, &[], &[], TsUs(t2)).unwrap();
+        assert_eq!(quiet.journaled, 0, "{:?}", quiet.actions);
+    }
+
+    /// A lineage whose champion (kit 4, since day 60) does worse on the sealed set than kit 3, in force on day 40.
+    fn failing_lineage(live: &mut Live) -> Vec<crate::audit::Ancestor> {
+        let sealed = [0.62, 0.66, 0.61, 0.57];
+        let lineage: Vec<_> = ['1', '2', '3', '4']
+            .iter()
+            .enumerate()
+            .map(|(i, c)| crate::audit::Ancestor {
+                kit: c.to_string().repeat(64),
+                since_us: (i as i64) * 20 * DAY,
+                sealed: Some(sealed[i]),
+            })
+            .collect();
+        for a in &lineage {
+            owner_sets(&mut live.kits, Some(a.kit.clone()), a.since_us + 1);
+        }
+        lineage
+    }
+
+    #[test]
+    fn outside_auto_the_role_starts_counts_audits_and_journals_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = eval_store(dir.path());
+        let mut live = Live {
+            kits: Kits::new(),
+            now: 70 * DAY,
+        };
+        let lineage = failing_lineage(&mut live);
+        let (decision, hist) = (pass(), history(11));
+        let candidate = "b".repeat(64);
+        let before = live.kits.journaled.len();
+        for mode in [Mode::Off, Mode::Observe, Mode::Shadow] {
+            let drove = drive(
+                &store,
+                &mut live,
+                S,
+                mode,
+                Some(Gated {
+                    candidate: &candidate,
+                    decision: &decision,
+                    history: &hist,
+                }),
+                &finished(&ids("c", true, 20), 69 * DAY, good()),
+                &lineage,
+                TsUs(70 * DAY),
+            )
+            .unwrap();
+            assert_eq!(drove, Drove::default(), "{mode:?}");
+        }
+        assert_eq!(live.kits.journaled.len(), before, "nothing journaled");
+        assert!(store.facts("loop:").is_empty(), "nothing recorded");
+        assert!(Rollout::load(&store, S).is_none());
+    }
+
+    #[test]
+    fn a_scope_that_leaves_auto_mid_canary_is_rolled_back_by_the_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = eval_store(dir.path());
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let mut live = live_with(&a);
+        let (decision, hist) = (pass(), history(11));
+        live.now = 2 * DAY;
+        let gated = Gated {
+            candidate: &b,
+            decision: &decision,
+            history: &hist,
+        };
+        drive(&store, &mut live, S, Mode::Auto, Some(gated), &[], &[], TsUs(2 * DAY)).unwrap();
+        live.now = 3 * DAY;
+        let drove = drive(&store, &mut live, S, Mode::Observe, None, &[], &[], TsUs(3 * DAY)).unwrap();
+        assert_eq!(drove.journaled, 1, "{:?}", drove.actions);
+        assert!(drove.actions[0].contains("left auto"), "{:?}", drove.actions);
+        assert_eq!(live.kits.pointer(S).champion, Some(a));
+        let quiet = drive(&store, &mut live, S, Mode::Observe, None, &[], &[], TsUs(3 * DAY)).unwrap();
+        assert_eq!(quiet.journaled, 0);
+    }
+
+    #[test]
+    fn a_failed_audit_journals_its_revert_and_needs_you_item_and_the_owners_resume_reopens_promotions() {
+        use kordlet_domain::command::kit::promotions_paused;
+        let dir = tempfile::tempdir().unwrap();
+        let store = eval_store(dir.path());
+        let mut live = Live {
+            kits: Kits::new(),
+            now: 70 * DAY,
+        };
+        let lineage = failing_lineage(&mut live);
+        let drove = drive(&store, &mut live, S, Mode::Auto, None, &[], &lineage, TsUs(70 * DAY)).unwrap();
+        assert_eq!(
+            drove.journaled, 2,
+            "the revert and the needs-you item: {:?}",
+            drove.actions
+        );
+        assert_eq!(live.kits.pointer(S).champion, Some("2".repeat(64)));
+        let text = promotions_paused(&live.kits.view, S).expect("paused in the journal");
+        assert!(text.contains("paused its promotions until you look"), "{text}");
+        assert!(live.kits.journaled.iter().any(|e| matches!(
+            &e.event,
+            Event::Eval(EvalEvent::AuditFailed(a)) if a.scope == S
+        )));
+        assert!(paused(&store, S));
+        // A passing candidate is not promoted while paused.
+        let (decision, hist) = (pass(), history(11));
+        let candidate = "b".repeat(64);
+        let gated = Gated {
+            candidate: &candidate,
+            decision: &decision,
+            history: &hist,
+        };
+        let held = drive(
+            &store,
+            &mut live,
+            S,
+            Mode::Auto,
+            Some(gated),
+            &[],
+            &lineage,
+            TsUs(71 * DAY),
+        )
+        .unwrap();
+        assert_eq!(held.journaled, 0, "{:?}", held.actions);
+        // The owner resumes in the journal; the role follows and the next pass promotes.
+        live.now = 72 * DAY;
+        live.kits
+            .submit(
+                Cmd::SetPromotions {
+                    scope: S.into(),
+                    paused: false,
+                    needs_you: None,
+                    audit: None,
+                    by: "owner".into(),
+                },
+                72 * DAY,
+            )
+            .unwrap();
+        let resumed = drive(
+            &store,
+            &mut live,
+            S,
+            Mode::Auto,
+            Some(gated),
+            &[],
+            &lineage,
+            TsUs(72 * DAY),
+        )
+        .unwrap();
+        assert!(!paused(&store, S));
+        assert_eq!(resumed.journaled, 1, "{:?}", resumed.actions);
+        assert_eq!(live.kits.pointer(S).champion, Some(candidate));
     }
 }

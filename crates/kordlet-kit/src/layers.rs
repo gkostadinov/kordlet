@@ -14,7 +14,10 @@
 //! - `scripts/` and every executable file come from L0 only; `kit.toml` is rewritten for the resolved tree.
 //!
 //! [`resolve`] reads the champion of each scope at a point in time from the [`KitStore`] and merges them with the
-//! builtin kit. The resolved hash and the layer hashes are recorded on every session.
+//! builtin kit. [`resolve_card`] resolves a card's kit as of its start: during a canary (P7-07) the cards in the
+//! slice get the candidate and the others the baseline, through the one choice the eval plane makes too
+//! (`kordlet_domain::command::kit::choose`); without a rollout it is [`resolve`]. The resolved hash and the layer
+//! hashes are recorded on every session.
 
 use std::collections::BTreeMap;
 
@@ -184,11 +187,31 @@ pub enum ResolveError {
 
 /// Resolves the kit of `scope` as it stood at `as_of`: the builtin kit and the champion of each layer's scope.
 pub fn resolve(scope: &KitScope, as_of: TsUs, store: &KitStore) -> Result<ResolvedKit, ResolveError> {
+    resolve_with(scope, store, |key| store.champion(key, as_of))
+}
+
+/// Resolves the kit card `card_id` runs on, the card having started at `started`: each layer's variant is
+/// [`KitStore::kit_for_card`] (during a canary, the candidate for the cards in its slice and the baseline for the
+/// others). Without a rollout in any layer this is exactly [`resolve`] as of `started`.
+pub fn resolve_card(
+    scope: &KitScope,
+    card_id: &str,
+    started: TsUs,
+    store: &KitStore,
+) -> Result<ResolvedKit, ResolveError> {
+    resolve_with(scope, store, |key| store.kit_for_card(key, card_id, started))
+}
+
+fn resolve_with(
+    scope: &KitScope,
+    store: &KitStore,
+    variant_of: impl Fn(&str) -> Option<String>,
+) -> Result<ResolvedKit, ResolveError> {
     let builtin = crate::load::embedded_tree();
     let builtin_hash = crate::hash::tree_hash(&builtin);
     let mut trees: Vec<(Layer, String, KitTree)> = vec![(Layer::L0, builtin_hash, builtin)];
     for (layer, key) in scope.keys() {
-        let Some(variant) = store.champion(&key, as_of) else {
+        let Some(variant) = variant_of(&key) else {
             continue;
         };
         let tree = store
@@ -624,6 +647,64 @@ mod tests {
             resolve(&scope, TsUs(250), &store),
             Err(ResolveError::WrongLayer(_))
         ));
+    }
+
+    fn l3_variant(store: &KitStore, rubric: &str) -> String {
+        let mut t = KitTree::new();
+        t.insert(
+            MANIFEST,
+            KitFile::text(format!(
+                "id = \"demo\"\nlayer = \"L3\"\nparent = \"{}\"\ncontext_cost = 0\n",
+                "a".repeat(64)
+            )),
+        );
+        t.insert("review/rubric.md", KitFile::text(rubric.to_string()));
+        store.put(&t, &crate::validate::Policy::default()).unwrap()
+    }
+
+    #[test]
+    fn a_card_resolves_like_the_champion_without_a_canary_and_by_its_slice_during_one() {
+        use kordlet_domain::command::kit::{CANARY_PCT, Canary, CanaryPhase, in_slice};
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = KitStore::new(kordlet_journal::Cas::open(&dir.path().join("cas")).unwrap());
+        let a = l3_variant(&store, "Check the tests.");
+        let b = l3_variant(&store, "Check the tests and the docs.");
+        store.set_champion("project:demo", Some(a.clone()), TsUs(100));
+        let scope = KitScope {
+            executor: "codex".into(),
+            project: "demo".into(),
+        };
+        // Parity: with no rollout, every card resolves exactly as the champion did.
+        for n in 0..50 {
+            let card = format!("card-{n}");
+            for t in [50, 150] {
+                assert_eq!(
+                    resolve_card(&scope, &card, TsUs(t), &store).unwrap(),
+                    resolve(&scope, TsUs(t), &store).unwrap()
+                );
+            }
+        }
+        // A canary of b from 200: the slice gets b, the others keep a; b once graduated.
+        store.set_champion("project:demo", Some(b.clone()), TsUs(200));
+        let canary = |phase| Canary {
+            candidate: b.clone(),
+            baseline: Some(a.clone()),
+            phase,
+            pct: CANARY_PCT,
+        };
+        store.set_canary("project:demo", canary(CanaryPhase::Canary), TsUs(200));
+        store.set_canary("project:demo", canary(CanaryPhase::Probation), TsUs(300));
+        let id = |inside: bool| {
+            (0..)
+                .map(|n| format!("card-{n}"))
+                .find(|c| in_slice(c, "project:demo", CANARY_PCT) == inside)
+                .unwrap()
+        };
+        let layer3 = |card: &str, t: i64| resolve_card(&scope, card, TsUs(t), &store).unwrap().layers[1].1.clone();
+        assert_eq!(layer3(&id(true), 250), b);
+        assert_eq!(layer3(&id(false), 250), a);
+        assert_eq!(layer3(&id(false), 350), b, "graduated");
+        assert_eq!(layer3(&id(false), 250), a, "a card started in the canary keeps its kit");
     }
 
     #[test]

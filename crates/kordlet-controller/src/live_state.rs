@@ -271,6 +271,19 @@ impl LiveState {
         inner.of_kind(kind.as_str()).map(|s| s.doc.clone()).collect()
     }
 
+    /// The kit a step of card `card_id` runs on in `scope`: the variant of each layer above L0, least specific
+    /// first, as of the card's start `started` (`kordlet_kit::store::card_variants`). During a canary (P7-07) a card
+    /// in the slice gets the candidate and the others the baseline; a card keeps what it started with through a
+    /// graduation, a rollback or a later promotion; without a rollout it is each layer's champion, as before.
+    pub fn card_kit(
+        &self,
+        scope: &kordlet_kit::layers::KitScope,
+        card_id: &str,
+        started: TsUs,
+    ) -> Vec<(kordlet_kit::format::Layer, String)> {
+        kordlet_kit::store::card_variants(self, scope, card_id, started)
+    }
+
     fn one<T: V1Entity>(&self, id: &str) -> Option<T> {
         self.read()
             .docs
@@ -606,5 +619,74 @@ mod tests {
         assert!(live.lease("job-1").is_none());
         assert!(live.leases().is_empty());
         assert_eq!(live.volatile(step::KIND, "job-1", "poll"), None);
+    }
+
+    #[test]
+    fn a_cards_kit_is_the_champion_without_a_canary_and_its_slice_kit_during_one() {
+        use kordlet_domain::command::kit::{CANARY_PCT, in_slice};
+        use kordlet_kit::format::Layer;
+        use kordlet_kit::layers::KitScope;
+        use kordlet_types::events::kit::{CanarySet, ChampionSet, KitEvent};
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let kit = |e: KitEvent| NewEvent {
+            stream: "kit:project:demo".into(),
+            event: Event::Kit(e),
+            actor: "eval".into(),
+            cause: None,
+            corr: None,
+        };
+        let moved = |variant: &str, reason: &str, at_us| {
+            kit(KitEvent::ChampionSet(ChampionSet {
+                scope: "project:demo".into(),
+                variant: Some(variant.to_string()),
+                previous: None,
+                reason: reason.into(),
+                at_us,
+                cause: Some("why".into()),
+            }))
+        };
+        let scope = KitScope {
+            executor: "codex".into(),
+            project: "demo".into(),
+        };
+        let inside = (0..)
+            .map(|n| format!("card-{n}"))
+            .find(|c| in_slice(c, "project:demo", CANARY_PCT))
+            .unwrap();
+        let outside = (0..)
+            .map(|n| format!("card-{n}"))
+            .find(|c| !in_slice(c, "project:demo", CANARY_PCT))
+            .unwrap();
+        let live = LiveState::empty(declared_indexes(), None);
+        assert!(
+            live.card_kit(&scope, &inside, TsUs(10)).is_empty(),
+            "the builtin kit alone"
+        );
+        live.apply_envelopes(&[envelope(1, moved(&a, "owner", 100))]);
+        // Parity: no rollout, every card gets the champion.
+        for card in [&inside, &outside] {
+            assert_eq!(live.card_kit(&scope, card, TsUs(150)), vec![(Layer::L3, a.clone())]);
+        }
+        live.apply_envelopes(&[
+            envelope(2, moved(&b, "promoted", 200)),
+            envelope(
+                3,
+                kit(KitEvent::CanarySet(CanarySet {
+                    scope: "project:demo".into(),
+                    candidate: b.clone(),
+                    baseline: Some(a.clone()),
+                    phase: "canary".into(),
+                    pct: CANARY_PCT,
+                    at_us: 200,
+                    cause: None,
+                })),
+            ),
+        ]);
+        assert_eq!(live.card_kit(&scope, &inside, TsUs(250)), vec![(Layer::L3, b.clone())]);
+        assert_eq!(live.card_kit(&scope, &outside, TsUs(250)), vec![(Layer::L3, a.clone())]);
+        // Rolled back: new cards get a; the slice card that started in the canary keeps b.
+        live.apply_envelopes(&[envelope(4, moved(&a, "rolled_back", 300))]);
+        assert_eq!(live.card_kit(&scope, &inside, TsUs(350)), vec![(Layer::L3, a.clone())]);
+        assert_eq!(live.card_kit(&scope, &inside, TsUs(250)), vec![(Layer::L3, b)]);
     }
 }

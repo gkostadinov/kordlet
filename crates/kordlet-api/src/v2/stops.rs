@@ -8,6 +8,11 @@
 //! hidden, so the share of unclassified stops stays a number the owner can watch.
 //!
 //! The route answers 503 when no classifier was passed in.
+//!
+//! `owner_stops` also carries the learning loop's one needs-you item: a kit scope whose promotions the monthly
+//! sealed audit paused (`eval.audit_failed`, journaled as `kit.promotions_set`), with the audit's own plain words and
+//! one action, `resume_promotions`, answered at `POST /api/v2/stops/audit:<scope>/act`; the item clears once the
+//! owner resumed.
 
 use axum::Router;
 use axum::extract::State;
@@ -137,10 +142,11 @@ pub fn build(view: &dyn View, classify: V1Classify, now: TsUs) -> Value {
         "owner_stops": owner_stops(view)})
 }
 
-/// The open owner stops of parked runs (flag `WaitsStops`): each with its one primary action, answered at
-/// `POST /api/v2/stops/<id>/act`.
+/// The open owner stops of parked runs (flag `WaitsStops`), then the learning loop's paused scopes
+/// ([`audit_stops`]): each with its one primary action, answered at `POST /api/v2/stops/<id>/act`.
 pub fn owner_stops(view: &dyn View) -> Vec<Value> {
-    view.query(kordlet_domain::entities::wait::OPEN_INDEX, &[IndexArg::from("open")])
+    let mut out: Vec<Value> = view
+        .query(kordlet_domain::entities::wait::OPEN_INDEX, &[IndexArg::from("open")])
         .into_iter()
         .filter(|w| w.doc.get("stop").is_some_and(|s| !s.is_null()))
         .map(|w| {
@@ -149,6 +155,33 @@ pub fn owner_stops(view: &dyn View) -> Vec<Value> {
                 "headline": stop.get("headline"), "because": stop.get("because"), "kept": stop.get("kept"),
                 "primary": stop.get("primary"), "secondary": stop.get("secondary"), "blocks": stop.get("blocks"),
                 "escalations": w.doc.get("escalations")})
+        })
+        .collect();
+    out.extend(audit_stops(view));
+    out
+}
+
+/// The id prefix of a learning stop: `audit:<kit scope>`.
+pub const AUDIT_STOP: &str = "audit:";
+/// The one action of a learning stop.
+pub const RESUME_PROMOTIONS: &str = "resume_promotions";
+
+/// The learning loop's one needs-you item (`eval.audit_failed`): every kit scope whose promotions the sealed audit
+/// paused, with the audit's plain-words text, until the owner resumes promotions (`resume_promotions`).
+pub fn audit_stops(view: &dyn View) -> Vec<Value> {
+    use kordlet_domain::command::kit::{PAUSED_INDEX, promotions_paused};
+    view.query(PAUSED_INDEX, &[IndexArg::from("paused")])
+        .into_iter()
+        .filter_map(|d| {
+            let because = promotions_paused(view, &d.id)?;
+            Some(
+                json!({"id": format!("{AUDIT_STOP}{}", d.id), "run_id": Value::Null, "scope": d.id,
+                "class": "learning", "code": "eval.audit_failed",
+                "headline": format!("Learning paused promotions in {}", d.id), "because": because,
+                "kept": "The kit the audit reverted to keeps serving every card.",
+                "primary": {"id": RESUME_PROMOTIONS, "label": "Resume promotions", "tier": 0},
+                "secondary": [], "blocks": "New kit promotions in this scope", "escalations": 0}),
+            )
         })
         .collect()
 }
@@ -166,6 +199,9 @@ async fn post_act(
     axum::Json(body): axum::Json<ActBody>,
 ) -> Result<Response, ApiError> {
     require_owner(&caller)?;
+    if let Some(scope) = id.strip_prefix(AUDIT_STOP) {
+        return resume_promotions(&state, scope, &body.action).await;
+    }
     let cmd = kordlet_domain::wait::Cmd::Act {
         wait_id: id,
         action: body.action,
@@ -182,6 +218,40 @@ async fn post_act(
         kordlet_domain::Reply::Wait(kordlet_domain::wait::Reply::Acted { run_id, action }) => Ok(json_reply(
             StatusCode::OK,
             &json!({"ok": true, "run_id": run_id, "action": action}),
+        )),
+        _ => Err(ApiError::Internal),
+    }
+}
+
+/// The command that resumes a scope's paused promotions, which clears its learning stop.
+pub fn resume_command(scope: &str, action: &str) -> Result<kordlet_domain::command::kit::Cmd, ApiError> {
+    if action != RESUME_PROMOTIONS {
+        return Err(ApiError::Conflict(format!(
+            "A learning stop's action is {RESUME_PROMOTIONS}"
+        )));
+    }
+    Ok(kordlet_domain::command::kit::Cmd::SetPromotions {
+        scope: scope.to_string(),
+        paused: false,
+        needs_you: None,
+        audit: None,
+        by: "owner".into(),
+    })
+}
+
+async fn resume_promotions(state: &AppState, scope: &str, action: &str) -> Result<Response, ApiError> {
+    let cmd = resume_command(scope, action)?;
+    let reply = state
+        .controller
+        .submit(kordlet_domain::Submission::new(
+            kordlet_domain::Command::Kit(cmd),
+            kordlet_domain::Actor::new("owner"),
+        ))
+        .await?;
+    match reply {
+        kordlet_domain::Reply::Kit(kordlet_domain::command::kit::Reply::PromotionsSet { scope, .. }) => Ok(json_reply(
+            StatusCode::OK,
+            &json!({"ok": true, "scope": scope, "action": RESUME_PROMOTIONS}),
         )),
         _ => Err(ApiError::Internal),
     }
@@ -251,6 +321,50 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0]["id"], "wait-1");
         assert_eq!(listed[0]["primary"]["id"], "check_again");
+    }
+
+    #[test]
+    fn a_failed_sealed_audit_is_a_needs_you_item_until_the_owner_resumes_promotions() {
+        use kordlet_types::events::kit::{KitEvent, PromotionsSet};
+        let text = "The monthly sealed audit found kit 444444444444 in project:demo doing worse on cases it never saw \
+                    than kit 333333333333, which was in force 30 days ago. Kordlet reverted project:demo to kit \
+                    222222222222 and paused its promotions until you look.";
+        let set = |paused: bool, needs_you: Option<&str>, at_us| kordlet_types::NewEvent {
+            stream: "kit:project:demo".into(),
+            event: kordlet_types::Event::Kit(KitEvent::PromotionsSet(PromotionsSet {
+                scope: "project:demo".into(),
+                paused,
+                needs_you: needs_you.map(str::to_string),
+                by: "eval".into(),
+                at_us,
+            })),
+            actor: "eval".into(),
+            cause: None,
+            corr: None,
+        };
+        let mut view = MemView::new();
+        assert!(owner_stops(&view).is_empty());
+        view.apply_events(&[set(true, Some(text), 1)]);
+        let listed = owner_stops(&view);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["id"], "audit:project:demo");
+        assert_eq!(listed[0]["code"], "eval.audit_failed");
+        assert_eq!(listed[0]["because"], text, "the audit's own plain words");
+        assert_eq!(listed[0]["primary"]["id"], RESUME_PROMOTIONS);
+        let scope = listed[0]["id"].as_str().unwrap().strip_prefix(AUDIT_STOP).unwrap();
+        assert_eq!(
+            resume_command(scope, RESUME_PROMOTIONS).unwrap(),
+            kordlet_domain::command::kit::Cmd::SetPromotions {
+                scope: "project:demo".into(),
+                paused: false,
+                needs_you: None,
+                audit: None,
+                by: "owner".into(),
+            }
+        );
+        assert!(resume_command(scope, "check_again").is_err());
+        view.apply_events(&[set(false, None, 2)]);
+        assert!(owner_stops(&view).is_empty(), "resumed: the item clears");
     }
 
     /// A stand-in for the v1 classifier: the result's `error` names the code.
