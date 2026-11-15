@@ -8,22 +8,93 @@
 //! is appended to `claude.log.jsonl`; a violated assertion is recorded there and fails the scenario.
 //!
 //! `--help` prints a help text without the flags of Claude's stream-json input mode, so v1 drives the fake in its
-//! one-process-per-turn mode (`-p --output-format stream-json`).
+//! one-process-per-turn mode (`-p --output-format stream-json`), unless the scenario adds help lines
+//! (`[provider_help.claude]`, D-1 of `conformance/inventory/FOLLOW_UPS.md`). A run with `--input-format stream-json`
+//! is a whole session ([`stream`], D-2): each user message read from standard input picks and replays a turn, and a
+//! control request is answered from the scripted `on_request` entries. A turn may pad its last line (`pad_bytes`, D-3)
+//! and record the variables it was started with (`report_env`, D-4).
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::scenario::ProviderScript;
+use crate::scenario::{OnRequest, ProviderHelp, ProviderScript};
 
 /// What the runner writes beside a fake CLI copy.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Script {
     pub cli: String,
     pub turns: Vec<ProviderScript>,
+    /// Lines appended to the help text (D-1).
+    #[serde(default)]
+    pub help_lines: Vec<String>,
+    /// Codex: the names `features list` prints (D-1).
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+impl Script {
+    /// The script beside an executable, if it can be read.
+    pub fn beside(exe: &Path) -> Option<Script> {
+        std::fs::read_to_string(Paths::of(exe).script)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+    }
+
+    /// The `on_request` answers of the turns a run with these arguments may take, in script order.
+    pub fn answers(&self, argv: &[String]) -> Vec<OnRequest> {
+        self.turns
+            .iter()
+            .filter(|t| t.when_argv.iter().all(|a| argv.iter().any(|x| x.contains(a.as_str()))))
+            .flat_map(|t| t.on_request.iter().cloned())
+            .collect()
+    }
+}
+
+/// Takes the first unused scripted answer to `method`.
+pub fn take_answer(answers: &mut Vec<OnRequest>, method: &str) -> Option<OnRequest> {
+    let i = answers.iter().position(|a| a.method == method)?;
+    Some(answers.remove(i))
+}
+
+/// The variables of `names` that are set in this process, with their values (D-4).
+pub fn reported_env(names: &[String]) -> BTreeMap<String, String> {
+    names
+        .iter()
+        .filter_map(|n| std::env::var(n).ok().map(|v| (n.clone(), v)))
+        .collect()
+}
+
+/// A recorded line with `pad` filler characters inserted after the first `"text":"` (D-3).
+pub fn padded(line: &str, pad: usize) -> String {
+    const KEY: &str = "\"text\":\"";
+    match (pad, line.find(KEY)) {
+        (0, _) | (_, None) => line.to_string(),
+        (n, Some(at)) => {
+            let cut = at + KEY.len();
+            let mut out = String::with_capacity(line.len() + n);
+            out.push_str(&line[..cut]);
+            out.extend(std::iter::repeat_n('x', n));
+            out.push_str(&line[cut..]);
+            out
+        }
+    }
+}
+
+/// The lines of a turn as written: rendered, the last one padded.
+pub fn turn_lines(turn: &ProviderScript, session: &str, cwd: &Path) -> Vec<String> {
+    let last = turn.lines.len().saturating_sub(1);
+    turn.lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let line = render(l, session, cwd);
+            if i == last { padded(&line, turn.pad_bytes) } else { line }
+        })
+        .collect()
 }
 
 /// One logged run of a fake CLI.
@@ -36,6 +107,9 @@ pub struct Invocation {
     pub stdin_bytes: usize,
     /// Assertions the run violated.
     pub violations: Vec<String>,
+    /// The variables of the turn's `report_env` that were set, with their values (D-4).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 /// The files of one installed fake CLI.
@@ -64,6 +138,17 @@ impl Paths {
 
 /// Copies a fake CLI executable to `<dir>/<cli>` and writes its turns beside it. Returns the copy's path.
 pub fn install(source: &Path, dir: &Path, cli: &str, turns: &[&ProviderScript]) -> std::io::Result<PathBuf> {
+    install_with(source, dir, cli, turns, &ProviderHelp::default())
+}
+
+/// [`install`] with the scenario's help lines and features for this CLI.
+pub fn install_with(
+    source: &Path,
+    dir: &Path,
+    cli: &str,
+    turns: &[&ProviderScript],
+    help: &ProviderHelp,
+) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let name = if cfg!(windows) {
         format!("{cli}.exe")
@@ -81,6 +166,8 @@ pub fn install(source: &Path, dir: &Path, cli: &str, turns: &[&ProviderScript]) 
     let script = Script {
         cli: cli.to_string(),
         turns: turns.iter().map(|t| (*t).clone()).collect(),
+        help_lines: help.lines.clone(),
+        features: help.features.clone(),
     };
     std::fs::write(&paths.script, serde_json::to_vec_pretty(&script).unwrap_or_default())?;
     std::fs::write(&paths.state, "{}")?;
@@ -269,6 +356,7 @@ pub fn replay_turn(exe: &Path, argv: &[String], stdin: &str, session: &str, out:
         turn: index,
         stdin_bytes: stdin.len(),
         violations: Vec::new(),
+        env: BTreeMap::new(),
     };
     let Some(index) = index else {
         inv.violations.push("no scripted turn matches this run".to_string());
@@ -278,6 +366,7 @@ pub fn replay_turn(exe: &Path, argv: &[String], stdin: &str, session: &str, out:
     };
     let turn = &script.turns[index];
     inv.violations = violations(turn, argv, stdin);
+    inv.env = reported_env(&turn.report_env);
     append_log(&paths, &inv);
     if !inv.violations.is_empty() {
         eprintln!("fake CLI: the run violates its scripted assertions");
@@ -296,15 +385,124 @@ pub fn replay_turn(exe: &Path, argv: &[String], stdin: &str, session: &str, out:
     for line in &turn.stderr {
         eprintln!("{line}");
     }
-    let last = turn.lines.len().saturating_sub(1);
-    for (i, line) in turn.lines.iter().enumerate() {
+    let lines = turn_lines(turn, session, &cwd);
+    let last = lines.len().saturating_sub(1);
+    for (i, line) in lines.iter().enumerate() {
         if i == last && turn.delay_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(turn.delay_ms));
         }
-        let _ = writeln!(out, "{}", render(line, session, &cwd));
+        let _ = writeln!(out, "{line}");
         let _ = out.flush();
     }
     turn.exit_code
+}
+
+/// The text of a stream-json user message.
+fn user_text(msg: &Value) -> String {
+    match &msg["message"]["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|i| i["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// A `claude -p --input-format stream-json` session (D-2): reads one JSON message per line until standard input
+/// closes. A user message is echoed back with `isReplay` when the run asked for `--replay-user-messages`, then picks
+/// and replays a turn like a one-shot run (a turn with a non-zero exit code ends the process there). A
+/// `control_request` takes the first unused `on_request` answer to its subtype (else a plain success) and writes the
+/// answer's `notify` lines. Returns the exit code of the last turn.
+pub fn stream(exe: &Path, argv: &[String], session: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> i32 {
+    let paths = Paths::of(exe);
+    let Some(script) = Script::beside(exe) else {
+        return 96;
+    };
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let replay = argv.iter().any(|a| a == "--replay-user-messages");
+    let mut answers = script.answers(argv);
+    let mut code = 0;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match input.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        match msg["type"].as_str() {
+            Some("user") => {
+                if replay {
+                    let echo = json!({"type": "user", "uuid": msg["uuid"], "session_id": session,
+                        "isReplay": true, "message": msg["message"]});
+                    let _ = writeln!(out, "{echo}");
+                }
+                let text = user_text(&msg);
+                let index = pick(&script, &paths.state, argv, &text);
+                let mut inv = Invocation {
+                    argv: argv.to_vec(),
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    turn: index,
+                    stdin_bytes: text.len(),
+                    violations: Vec::new(),
+                    env: BTreeMap::new(),
+                };
+                let Some(i) = index else {
+                    inv.violations.push("no scripted turn matches this run".to_string());
+                    append_log(&paths, &inv);
+                    return 98;
+                };
+                let turn = &script.turns[i];
+                inv.violations = violations(turn, argv, &text);
+                inv.env = reported_env(&turn.report_env);
+                append_log(&paths, &inv);
+                if !inv.violations.is_empty() {
+                    return 97;
+                }
+                for l in &turn.stderr {
+                    eprintln!("{l}");
+                }
+                let lines = turn_lines(turn, session, &cwd);
+                let last = lines.len().saturating_sub(1);
+                for (n, l) in lines.iter().enumerate() {
+                    if n == last && turn.delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(turn.delay_ms));
+                    }
+                    let _ = writeln!(out, "{l}");
+                    let _ = out.flush();
+                }
+                code = turn.exit_code;
+                if code != 0 {
+                    return code;
+                }
+            }
+            Some("control_request") => {
+                let id = msg["request_id"].clone();
+                let subtype = msg["request"]["subtype"].as_str().unwrap_or_default();
+                let answer = take_answer(&mut answers, subtype);
+                let response = match &answer {
+                    Some(OnRequest { error: Some(e), .. }) => {
+                        let text = e.as_str().map(str::to_string).unwrap_or_else(|| e.to_string());
+                        json!({"subtype": "error", "request_id": id, "error": text})
+                    }
+                    Some(a) => json!({"subtype": "success", "request_id": id,
+                        "response": a.result.clone().unwrap_or_else(|| json!({}))}),
+                    None => json!({"subtype": "success", "request_id": id, "response": {}}),
+                };
+                let _ = writeln!(out, "{}", json!({"type": "control_response", "response": response}));
+                for l in answer.iter().flat_map(|a| a.notify.iter()) {
+                    let _ = writeln!(out, "{}", render(l, session, &cwd));
+                }
+                let _ = out.flush();
+            }
+            _ => {}
+        }
+    }
+    code
 }
 
 const HELP: &str = "Usage: claude [options] [command] [prompt]\n\nOptions:\n  -p, --print                 Print response and exit\n  --output-format <format>    Output format: text, json or stream-json\n  --verbose                   Verbose output\n  --resume <id>               Resume a session\n  --permission-mode <mode>    Permission mode\n  --tools <tools>             Available tools\n  --allowedTools <tools>      Allowed tools\n  --json-schema <schema>      Structured output schema\n  -h, --help                  Display help\n";
@@ -314,6 +512,10 @@ pub fn main() -> i32 {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.iter().any(|a| a == "--help" || a == "-h") {
         print!("{HELP}");
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("claude"));
+        for line in Script::beside(&exe).map(|s| s.help_lines).unwrap_or_default() {
+            println!("{line}");
+        }
         return 0;
     }
     if argv.iter().any(|a| a == "--version") {
@@ -321,6 +523,22 @@ pub fn main() -> i32 {
         return 0;
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("claude"));
+    let streaming = argv
+        .windows(2)
+        .any(|w| w[0] == "--input-format" && w[1] == "stream-json");
+    if streaming {
+        let named = |flag: &str| {
+            argv.iter()
+                .position(|a| a == flag)
+                .and_then(|i| argv.get(i + 1).cloned())
+        };
+        let session = named("--session-id")
+            .or_else(|| named("--resume"))
+            .unwrap_or_else(|| session_id(&format!("{}:{}", exe.display(), invocations(&exe).len())));
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        return stream(&exe, &argv, &session, &mut stdin.lock(), &mut stdout.lock());
+    }
     let mut stdin = String::new();
     let _ = std::io::stdin().read_to_string(&mut stdin);
     let session = argv
@@ -366,6 +584,7 @@ mod tests {
             exit_code: 0,
             times: 1,
             delay_ms: 0,
+            ..Default::default()
         }
     }
 
@@ -394,6 +613,8 @@ mod tests {
             "repos/owner/repo/pulls",
         );
         let script = Script {
+            help_lines: vec![],
+            features: vec![],
             cli: "codex".into(),
             turns: vec![
                 gh(list, true),
@@ -448,6 +669,8 @@ mod tests {
         let script = Script {
             cli: "claude".into(),
             turns: vec![turn("Plan"), turn("Plan")],
+            help_lines: vec![],
+            features: vec![],
         };
         let argv = vec!["-p".to_string()];
         assert_eq!(pick(&script, &state, &argv, "Plan this"), Some(0));
@@ -485,5 +708,116 @@ mod tests {
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].turn, Some(0));
         assert_eq!(session_id("a").len(), 36);
+    }
+
+    // D-3 and D-4: a turn pads its last line inside its text field and records the variables it names that are set.
+    #[test]
+    fn a_turn_pads_its_last_line_and_reports_the_variables_it_names() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let exe = dir.path().join("claude");
+        std::fs::write(&exe, b"").expect("exe");
+        let mut t = turn("Implement");
+        t.write_files.clear();
+        t.lines = vec![
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"big"}]}}"#.into(),
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"tail"}]}}"#.into(),
+        ];
+        t.pad_bytes = 4096;
+        t.report_env = vec!["PATH".into(), "KORDLET_FAKE_UNSET_VARIABLE".into()];
+        let copy = install(&exe, &dir.path().join("bin"), "claude", &[&t]).expect("install");
+        let mut out = Vec::new();
+        assert_eq!(
+            replay_turn(&copy, &["-p".to_string()], "Implement it", "s", &mut out),
+            0
+        );
+        let text = String::from_utf8(out).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0].len(), t.lines[0].len(), "only the last line is padded");
+        assert_eq!(lines[1].len(), t.lines[1].len() + 4096);
+        let last: Value = serde_json::from_str(lines[1]).expect("still JSON");
+        assert!(
+            last["message"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("xtail")
+        );
+        let log = invocations(&copy);
+        assert_eq!(log[0].env.keys().collect::<Vec<_>>(), ["PATH"], "only the set ones");
+        // An empty report adds nothing to the log line.
+        assert!(
+            !serde_json::to_string(&Invocation {
+                env: BTreeMap::new(),
+                ..log[0].clone()
+            })
+            .unwrap()
+            .contains("env")
+        );
+    }
+
+    // D-1 and D-2: help lines reach the script, and a stream-json session echoes user messages, replays a turn per
+    // message and answers a control request from its scripted answers.
+    #[test]
+    fn a_stream_json_session_replays_per_message_and_answers_control_requests() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let exe = dir.path().join("claude");
+        std::fs::write(&exe, b"").expect("exe");
+        let mut first = turn("Implement");
+        first.write_files.clear();
+        first.expect_argv = vec!["--input-format".into()];
+        first.when_argv = vec!["--input-format".into()];
+        first.on_request = vec![crate::scenario::OnRequest {
+            method: "interrupt".into(),
+            result: None,
+            error: None,
+            notify: vec![r#"{"type":"result","subtype":"error_during_execution","session_id":"${session_id}"}"#.into()],
+        }];
+        first.lines = vec![r#"{"type":"system","subtype":"init","session_id":"${session_id}"}"#.into()];
+        let mut second = turn("Guidance");
+        second.write_files.clear();
+        second.expect_argv = vec![];
+        let help = ProviderHelp {
+            lines: vec!["  --input-format <format>".into()],
+            features: vec![],
+        };
+        let copy = install_with(&exe, &dir.path().join("bin"), "claude", &[&first, &second], &help).expect("install");
+        assert_eq!(Script::beside(&copy).unwrap().help_lines, help.lines);
+        let argv: Vec<String> = ["-p", "--input-format", "stream-json", "--replay-user-messages"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let user = |text: &str| {
+            json!({"type": "user", "uuid": text, "message": {"role": "user",
+            "content": [{"type": "text", "text": text}]}})
+        };
+        let input = [
+            user("Implement it"),
+            json!({"type": "control_request", "request_id": "r-1", "request": {"subtype": "interrupt"}}),
+            json!({"type": "control_request", "request_id": "r-2", "request": {"subtype": "remote_control"}}),
+            user("Guidance here"),
+        ]
+        .iter()
+        .map(|v| format!("{v}\n"))
+        .collect::<String>();
+        let mut out = Vec::new();
+        assert_eq!(stream(&copy, &argv, "sess-9", &mut input.as_bytes(), &mut out), 0);
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["isReplay"], true);
+        assert_eq!(lines[1]["subtype"], "init");
+        assert_eq!(lines[1]["session_id"], "sess-9");
+        assert_eq!(lines[2]["response"]["request_id"], "r-1");
+        assert_eq!(
+            lines[3]["subtype"], "error_during_execution",
+            "the interrupt's notify line"
+        );
+        assert_eq!(
+            lines[4]["response"]["subtype"], "success",
+            "an unscripted request succeeds plainly"
+        );
+        assert_eq!(lines[5]["uuid"], "Guidance here");
+        assert_eq!(invocations(&copy).len(), 2, "one logged run per message");
     }
 }

@@ -47,6 +47,9 @@ pub struct Scenario {
     pub fixture: Fixture,
     #[serde(default)]
     pub provider_script: Vec<ProviderScript>,
+    /// Per fake CLI (`claude`, `codex`): extra help lines and, for Codex, the features `codex features list` names.
+    #[serde(default)]
+    pub provider_help: BTreeMap<String, ProviderHelp>,
     #[serde(default)]
     pub router_script: Vec<RouterScript>,
     #[serde(default, rename = "step")]
@@ -136,8 +139,38 @@ pub struct BrainFixture {
     pub projects: Vec<String>,
 }
 
+/// What a fake CLI's help offers beyond its fixed text (D-1 of `conformance/inventory/FOLLOW_UPS.md`).
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderHelp {
+    /// Lines appended to the fake's `--help` (for Codex, `exec --help`).
+    #[serde(default)]
+    pub lines: Vec<String>,
+    /// Codex only: the names `codex features list` prints, one per row as `name stage true`.
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+/// A scripted answer to one request of a stateful provider session (D-2): a Codex app-server JSON-RPC method, or a
+/// Claude stream-json control request subtype. Each entry answers once, in order, for the process that reads it.
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct OnRequest {
+    /// The JSON-RPC method (`turn/interrupt`, `thread/start`, ...) or the control request subtype (`interrupt`).
+    pub method: String,
+    /// The answer's result (Claude: the control response's `response`).
+    #[serde(default)]
+    pub result: Option<Value>,
+    /// An error answer instead (Claude: the control response's `error` text).
+    #[serde(default)]
+    pub error: Option<Value>,
+    /// Lines written after the answer (`${session_id}` and `${cwd}` are replaced).
+    #[serde(default)]
+    pub notify: Vec<String>,
+}
+
 /// One recorded provider turn the fake CLI replays.
-#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderScript {
     /// `claude` or `codex`.
@@ -177,6 +210,20 @@ pub struct ProviderScript {
     /// Milliseconds to wait before the last line.
     #[serde(default)]
     pub delay_ms: u64,
+    /// Scripted answers of a stateful session (D-2), taken by a Codex app server or a Claude stream-json process
+    /// whose run matches this turn's `when_argv`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_request: Vec<OnRequest>,
+    /// Filler characters added inside the first `"text":"` of the last line (D-3), for a line too long to write inline.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pad_bytes: usize,
+    /// Variables whose presence and value the run records in the fake's log (D-4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub report_env: Vec<String>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Values the runner fills in before the system under test starts.
@@ -586,6 +633,14 @@ pub fn validate(s: &Scenario) -> Vec<String> {
             problem(format!("provider_script {}: cli must be `claude` or `codex`", i + 1));
         }
     }
+    for (cli, help) in &s.provider_help {
+        if !cli_ok(cli) {
+            problem(format!("provider_help.{cli}: the CLI must be `claude` or `codex`"));
+        }
+        if cli == "claude" && !help.features.is_empty() {
+            problem("provider_help.claude: only Codex lists features".to_string());
+        }
+    }
     if !s.provider_script.is_empty() && !s.fixture.workers.iter().any(|w| w.kind == "process") {
         problem("provider_script needs a process worker to run the fake CLIs".to_string());
     }
@@ -945,6 +1000,8 @@ pub struct LiveLease {
 struct Runner<'a> {
     sut: &'a mut dyn Sut,
     scenario: &'a Scenario,
+    /// The fake CLI copies, for `fake:<cli>` reads.
+    fake_clis: BTreeMap<String, PathBuf>,
     vars: BTreeMap<String, Value>,
     tokens: BTreeMap<String, String>,
     responses: BTreeMap<String, Value>,
@@ -1046,7 +1103,8 @@ fn run_in(sut: &mut dyn Sut, scenario: &Scenario, env: &RunEnv, workdir: &Path) 
         for (cli, source) in [("claude", &env.fake_claude), ("codex", &env.fake_codex)] {
             let turns: Vec<&ProviderScript> = scenario.provider_script.iter().filter(|p| p.cli == cli).collect();
             let Some(source) = source else { continue };
-            let path = crate::fake_cli::claude::install(source, &workdir.join("bin"), cli, &turns)
+            let help = scenario.provider_help.get(cli).cloned().unwrap_or_default();
+            let path = crate::fake_cli::claude::install_with(source, &workdir.join("bin"), cli, &turns, &help)
                 .map_err(|e| one(format!("fake {cli}: {e}")))?;
             fake_clis.insert(cli.to_string(), path);
         }
@@ -1090,6 +1148,7 @@ fn run_in(sut: &mut dyn Sut, scenario: &Scenario, env: &RunEnv, workdir: &Path) 
     let mut runner = Runner {
         sut,
         scenario,
+        fake_clis: fixture.runtime.fake_clis.clone(),
         vars,
         tokens,
         responses: BTreeMap::new(),
@@ -1391,6 +1450,15 @@ impl Runner<'_> {
     }
 
     fn get_doc(&mut self, role: &str, path: &str) -> Result<(u16, Value), String> {
+        // `fake:<cli>`: the runs a fake CLI logged so far (D-4), as an array, read from disk rather than the API.
+        if let Some(cli) = path.strip_prefix("fake:") {
+            let exe = self
+                .fake_clis
+                .get(cli)
+                .ok_or_else(|| format!("`{path}`: no fake `{cli}` runs in this scenario"))?;
+            let runs = crate::fake_cli::claude::invocations(exe);
+            return Ok((200, serde_json::to_value(runs).unwrap_or(Value::Null)));
+        }
         let mut req = HttpRequest::new("GET", &substitute_text(path, &self.vars)?);
         self.authorize(&mut req, role)?;
         let resp = self.send(&req)?;

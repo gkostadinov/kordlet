@@ -90,10 +90,22 @@ A `[[provider_script]]` entry is one recorded provider turn that the fake CLI of
 | `lines` | The recorded wire transcript (Claude stream-json, Codex `exec --json`, or Codex app-server notifications), written to standard output. `${session_id}` and `${cwd}` are replaced |
 | `write_files` | Files written into the working directory before the transcript |
 | `stderr`, `exit_code`, `delay_ms` (a wait before the last line), `times` (uses, 0 for unlimited) | |
+| `pad_bytes` | Filler characters inserted after the first `"text":"` of the last line, for a line too long to write inline |
+| `report_env` | Variable names; the run records in the fake's log which of them were set, with their values |
+| `on_request` | `[[provider_script.on_request]]` entries of a stateful session: `method` (a Codex app-server method such as `turn/interrupt`, `turn/steer`, `thread/start` or a rate-limit read; or a Claude control request subtype such as `interrupt` or `remote_control`), `result` or `error`, and `notify` lines written after the answer. A run whose arguments match the turn's `when_argv` takes them, each once, in order, before the default answer |
 
 The fake Claude CLI's `--help` lacks the stream-json input flags, and process workers enroll their harnesses with
 `transport = "exec"`, so v1 drives one process per turn. The fake Codex CLI offers `app-server` only when a turn names
 `app-server` in `when_argv`.
+
+`[provider_help.<cli>]` adds `lines` to a fake's help (Claude's `--help`, Codex's `exec --help`) and, for Codex,
+`features` that `codex features list` prints as `name stable true`. With the stream-json input flags in its help
+(`--input-format`, `--replay-user-messages`, `--session-id`) and a harness enrolled with `transport = "auto"`, the
+fake Claude CLI runs a whole session per process: each user message on standard input picks and replays a turn
+(echoed back with `isReplay` under `--replay-user-messages`), and each control request takes its `on_request` answer.
+
+A fake's runs are readable as a JSON array with `get = "fake:<cli>"` in an `[[expect]]` or a `wait`: each run has
+`argv`, `cwd`, `turn`, `stdin_bytes`, `violations` and, for `report_env`, `env`. `len = 0` asserts the CLI never ran.
 
 ## Router scripts
 

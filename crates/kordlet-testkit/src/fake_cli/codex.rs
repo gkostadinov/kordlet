@@ -5,13 +5,20 @@
 //! uses: it answers `initialize`, `thread/start` (a thread id shaped like a session id) and `turn/start`, picks the
 //! turn whose `when_stdin` matches the turn input text, and replays that turn's recorded notifications; other
 //! requests get an empty result. It exits when its standard input closes.
+//!
+//! A scenario may add lines to `exec --help` and name the features `codex features list` prints
+//! (`[provider_help.codex]`, D-1 of `conformance/inventory/FOLLOW_UPS.md`), and script the app server's answers per
+//! method (`on_request`, D-2): `turn/steer`, `turn/interrupt`, a refused `thread/start`, a rate-limit read. A scripted
+//! answer takes precedence over the default one and is used once.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::claude::{Invocation, Paths, Script, pick, render, replay_turn, session_id, violations};
+use super::claude::{
+    Invocation, Paths, Script, pick, render, replay_turn, reported_env, session_id, take_answer, turn_lines, violations,
+};
 
 const HELP: &str = "Codex CLI (fake)\n\nUsage: codex [OPTIONS] [PROMPT]\n       codex exec [OPTIONS] [PROMPT]\n\nCommands:\n  exec        Run Codex non-interactively\n";
 
@@ -34,6 +41,15 @@ pub fn main() -> i32 {
             return 2;
         }
         print!("{HELP}");
+        for line in Script::beside(&exe).map(|s| s.help_lines).unwrap_or_default() {
+            println!("{line}");
+        }
+        return 0;
+    }
+    if argv.first().map(String::as_str) == Some("features") && argv.get(1).map(String::as_str) == Some("list") {
+        for name in Script::beside(&exe).map(|s| s.features).unwrap_or_default() {
+            println!("{name} stable true");
+        }
         return 0;
     }
     if argv.first().map(String::as_str) == Some("app-server") {
@@ -68,6 +84,7 @@ pub fn app_server(exe: &Path, argv: &[String], input: &mut dyn BufRead, out: &mu
         exe.display(),
         super::claude::invocations(exe).len()
     ));
+    let mut answers = script.answers(argv);
     let mut code = 0;
     let mut line = String::new();
     loop {
@@ -82,6 +99,18 @@ pub fn app_server(exe: &Path, argv: &[String], input: &mut dyn BufRead, out: &mu
         let (Some(id), Some(method)) = (msg.get("id").cloned(), msg["method"].as_str()) else {
             continue;
         };
+        if let Some(answer) = take_answer(&mut answers, method) {
+            let reply = match &answer.error {
+                Some(e) => json!({"id": id, "error": e}),
+                None => json!({"id": id, "result": answer.result.clone().unwrap_or_else(|| json!({}))}),
+            };
+            let _ = writeln!(out, "{reply}");
+            for l in &answer.notify {
+                let _ = writeln!(out, "{}", render(l, &thread, &cwd));
+            }
+            let _ = out.flush();
+            continue;
+        }
         let result = match method {
             "initialize" => json!({"userAgent": "codex-fake/0.0.0"}),
             "thread/start" => json!({"thread": {"id": thread}}),
@@ -103,10 +132,14 @@ pub fn app_server(exe: &Path, argv: &[String], input: &mut dyn BufRead, out: &mu
                     turn: index,
                     stdin_bytes: text.len(),
                     violations: Vec::new(),
+                    env: Default::default(),
                 };
                 match index {
                     None => inv.violations.push("no scripted turn matches this run".to_string()),
-                    Some(i) => inv.violations = violations(&script.turns[i], argv, &text),
+                    Some(i) => {
+                        inv.violations = violations(&script.turns[i], argv, &text);
+                        inv.env = reported_env(&script.turns[i].report_env);
+                    }
                 }
                 if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(&paths.log) {
                     let _ = writeln!(f, "{}", serde_json::to_string(&inv).unwrap_or_default());
@@ -121,8 +154,8 @@ pub fn app_server(exe: &Path, argv: &[String], input: &mut dyn BufRead, out: &mu
                             let _ = std::fs::write(cwd.join(name), content);
                         }
                     }
-                    for l in &turn.lines {
-                        let _ = writeln!(out, "{}", render(l, &thread, &cwd));
+                    for l in turn_lines(turn, &thread, &cwd) {
+                        let _ = writeln!(out, "{l}");
                     }
                     code = turn.exit_code;
                 } else {
@@ -164,6 +197,7 @@ mod tests {
             exit_code: 0,
             times: 0,
             delay_ms: 0,
+            ..Default::default()
         };
         let exe = super::super::claude::install(&source, &dir.path().join("bin"), "codex", &[&turn]).expect("install");
         let requests = [
@@ -185,5 +219,53 @@ mod tests {
         let thread = lines[1]["result"]["thread"]["id"].as_str().expect("thread").to_string();
         assert_eq!(lines[2]["result"]["turn"]["id"], "turn-1");
         assert_eq!(lines[3]["params"]["threadId"], thread.as_str());
+    }
+
+    // D-2: scripted answers take precedence once each: a refused `thread/start`, then the default; an interrupt with
+    // its notification.
+    #[test]
+    fn app_server_takes_scripted_answers_once_in_order() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = dir.path().join("src-codex");
+        std::fs::write(&source, b"").expect("exe");
+        let turn = ProviderScript {
+            cli: "codex".into(),
+            when_argv: vec!["app-server".into()],
+            on_request: vec![
+                crate::scenario::OnRequest {
+                    method: "thread/start".into(),
+                    error: Some(json!({"code": -32000, "message": "refused"})),
+                    ..Default::default()
+                },
+                crate::scenario::OnRequest {
+                    method: "turn/interrupt".into(),
+                    result: Some(json!({})),
+                    notify: vec![r#"{"method":"turn/completed","params":{"threadId":"${session_id}","turn":{"status":"interrupted"}}}"#.into()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let exe = super::super::claude::install(&source, &dir.path().join("bin"), "codex", &[&turn]).expect("install");
+        let requests = [
+            json!({"id": 1, "method": "thread/start", "params": {}}),
+            json!({"id": 2, "method": "thread/start", "params": {}}),
+            json!({"id": 3, "method": "turn/interrupt", "params": {}}),
+            json!({"id": 4, "method": "turn/interrupt", "params": {}}),
+        ];
+        let text: String = requests.iter().map(|r| format!("{r}\n")).collect();
+        let mut out = Vec::new();
+        app_server(&exe, &["app-server".to_string()], &mut text.as_bytes(), &mut out);
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["error"]["message"], "refused");
+        assert!(lines[1]["result"]["thread"]["id"].is_string(), "then the default");
+        assert_eq!(lines[2]["id"], 3);
+        assert_eq!(lines[3]["params"]["turn"]["status"], "interrupted");
+        assert_eq!(lines[4]["result"], json!({}), "used once");
+        assert_eq!(lines.len(), 5);
     }
 }
