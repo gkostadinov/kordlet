@@ -91,6 +91,127 @@ async fn eval_call(dir: PathBuf, req: Value) -> Value {
         .expect("the eval channel answers")
 }
 
+/// A variant kit of `layer` with one review rubric: its hash and its files as `kit-put` sends them.
+fn variant(layer: &str, rubric: &str) -> (String, Value) {
+    variant_with(layer, rubric, &[])
+}
+
+fn variant_with(layer: &str, rubric: &str, extra: &[(&str, &str)]) -> (String, Value) {
+    use kordlet_kit::format::{KitFile, KitTree};
+    let mut files = serde_json::Map::new();
+    files.insert(
+        "kit.toml".into(),
+        json!(format!(
+            "id = \"demo\"\nlayer = \"{layer}\"\nparent = \"{}\"\ncontext_cost = 0\n",
+            "a".repeat(64)
+        )),
+    );
+    files.insert("review/rubric.md".into(), json!(rubric));
+    for (path, text) in extra {
+        files.insert((*path).into(), json!(text));
+    }
+    let mut tree = KitTree::new();
+    for (path, text) in &files {
+        tree.insert(path.clone(), KitFile::text(text.as_str().unwrap()));
+    }
+    (kordlet_kit::hash::tree_hash(&tree), Value::Object(files))
+}
+
+/// The eval channel's kit-put: a variant's content reaches the controller's content store, admitted under the same
+/// validator and the builtin's bounds, idempotent by hash and journaled as `eval`; a promotion names only a kit whose
+/// content the controller holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_eval_channel_puts_a_variants_content_before_it_promotes_it() {
+    let data = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let clock = ManualClock::at(T0);
+    let journal = open_journal(data.path(), clock.clone());
+    let readers = journal.readers();
+    let mut cfg = config();
+    cfg.run_dir = Some(run.path().to_path_buf());
+    let h = start(journal, clock, cfg, Extensions::default());
+    let dir = run.path().to_path_buf();
+    let scope = "project:demo";
+    let (variant_hash, files) = variant("L3", "Check the tests.");
+    let promote = |candidate: &str| {
+        json!({"op": "kit-command", "command": {"op": "start_canary", "scope": scope, "candidate": candidate,
+            "cause": null, "by": "eval", "expect_latest_us": null}})
+    };
+
+    // Before its content is put, a promotion is refused.
+    let before = h.live().last_seq();
+    let early = eval_call(dir.clone(), promote(&variant_hash)).await;
+    assert_eq!(early["ok"], false, "{early}");
+    assert!(early["error"].as_str().unwrap().contains("kit-put"), "{early}");
+    assert_eq!(h.live().last_seq(), before);
+
+    let put = json!({"op": "kit-put", "scope": scope, "variant": variant_hash, "files": files});
+    let stored = eval_call(dir.clone(), put.clone()).await;
+    assert_eq!(
+        stored,
+        json!({"ok": true, "variant": variant_hash, "new": true}),
+        "{stored}"
+    );
+    let last = readers.event(h.live().last_seq()).unwrap().unwrap();
+    assert_eq!(last.actor, "eval");
+    assert_eq!(last.stream, format!("kit_variant:{variant_hash}"));
+    let store = kordlet_kit::store::KitStore::new(h.journal().cas());
+    assert!(
+        store.get(&variant_hash).unwrap().is_some(),
+        "in the controller's content store"
+    );
+    // Putting it again stores and journals nothing new.
+    let seq = h.live().last_seq();
+    let again = eval_call(dir.clone(), put).await;
+    assert_eq!(again, json!({"ok": true, "variant": variant_hash, "new": false}));
+    assert_eq!(h.live().last_seq(), seq);
+
+    let put_of =
+        |(hash, files): (String, Value)| json!({"op": "kit-put", "scope": scope, "variant": hash, "files": files});
+    let big = "x".repeat(kordlet_kit::store::ADMIT_MAX_BYTES + 1);
+    let refused = [
+        // Too large.
+        put_of(variant_with("L3", "Check the tests.", &[("review/big.md", &big)])),
+        // Not a valid kit, or not of the scope's layer.
+        put_of(variant_with(
+            "L3",
+            "Check the tests.",
+            &[("kit.toml", "not a manifest")],
+        )),
+        put_of(variant("L2", "Check the tests.")),
+        // A ladder past the builtin's bounds: a looser budget class.
+        put_of(variant_with(
+            "L3",
+            "Check the tests.",
+            &[(
+                "recovery.toml",
+                "[[ladder]]\ncode = \"code.tests_failed\"\nremedies = [\"repair_turn\"]\nbudget = \"quick\"\n",
+            )],
+        )),
+        // Files that do not hash to the variant named, an unknown scope, a key the op does not take.
+        json!({"op": "kit-put", "scope": scope, "variant": "c".repeat(64), "files": files}),
+        json!({"op": "kit-put", "scope": "nowhere", "variant": variant_hash, "files": files}),
+        json!({"op": "kit-put", "scope": scope, "variant": variant_hash, "files": files, "by": "owner"}),
+        json!({"op": "kit-put", "scope": scope, "variant": variant_hash}),
+        // A variant is recorded only with its content.
+        json!({"op": "kit-command", "command": {"op": "record_variant", "scope": scope,
+            "variant": "d".repeat(64), "files": 1, "bytes": 1, "by": "eval"}}),
+    ];
+    let seq = h.live().last_seq();
+    for bad in refused {
+        let answer = eval_call(dir.clone(), bad.clone()).await;
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert!(answer["error"].as_str().is_some_and(|e| !e.is_empty()));
+    }
+    assert_eq!(h.live().last_seq(), seq, "nothing refused was journaled");
+
+    let promoted = eval_call(dir.clone(), promote(&variant_hash)).await;
+    assert_eq!(promoted, json!({"ok": true}), "{promoted}");
+    let doc = eval_call(dir.clone(), json!({"op": "kit-doc", "scope": scope})).await;
+    assert_eq!(doc["doc"]["champion"], json!(variant_hash));
+    h.shutdown().await;
+}
+
 /// P7-07: the eval channel reads a scope's kit document and journals only the loop's own kit commands, as `eval`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_eval_channel_journals_only_the_loops_kit_commands_as_eval() {
@@ -104,10 +225,12 @@ async fn the_eval_channel_journals_only_the_loops_kit_commands_as_eval() {
     let h = start(journal, clock, cfg, Extensions::default());
     let dir = run.path().to_path_buf();
     let scope = "project:demo";
-    let candidate = "b".repeat(64);
+    let (candidate, files) = variant("L3", "Check the tests.");
 
     let empty = eval_call(dir.clone(), json!({"op": "kit-doc", "scope": scope})).await;
     assert_eq!(empty, json!({"ok": true, "doc": null}));
+    let put = json!({"op": "kit-put", "scope": scope, "variant": candidate, "files": files});
+    assert_eq!(eval_call(dir.clone(), put).await["ok"], true);
 
     // A promotion that claims to be the owner's is journaled as the eval plane's.
     let start_canary = json!({"op": "start_canary", "scope": scope, "candidate": candidate, "cause": null,

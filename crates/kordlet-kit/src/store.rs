@@ -33,7 +33,16 @@ pub enum StoreError {
     Cas(String),
     #[error("the stored variant is damaged: {0}")]
     Damaged(&'static str),
+    #[error("the variant is too large: {0}")]
+    TooLarge(String),
+    #[error("the variant is not admissible: {0}")]
+    Inadmissible(String),
 }
+
+/// The most files a variant admitted from outside the controller may hold ([`KitStore::admit`]).
+pub const ADMIT_MAX_FILES: usize = 200;
+/// The most bytes, all files together, a variant admitted from outside the controller may hold.
+pub const ADMIT_MAX_BYTES: usize = 512 * 1024;
 
 /// The variants and the champion pointers.
 #[derive(Debug, Clone)]
@@ -66,6 +75,71 @@ impl KitStore {
         let manifest = crate::hash::canonical_manifest(tree);
         let digest = self.cas.put(&manifest).map_err(|e| StoreError::Cas(e.to_string()))?;
         Ok(digest.hex())
+    }
+
+    /// Admits a variant that arrives from outside the controller (the eval channel's `kit-put`) for a scope of
+    /// `layer`, and stores it; answers its hash. Besides [`KitStore::put`]'s checks, the variant must be within
+    /// [`ADMIT_MAX_FILES`] and [`ADMIT_MAX_BYTES`] and belong to `layer`, and, merged over the builtin kit as a card
+    /// would resolve it (the frozen bounds clamp what they bound), its recovery ladders must parse and be admissible
+    /// against the builtin's (`kordlet_domain::recovery::ladders::parse_variant`) and its routing table must parse,
+    /// name only providers the builtin ranks and keep every subagent model the builtin's. Nothing is stored for a
+    /// refused variant.
+    pub fn admit(&self, tree: &KitTree, layer: Layer, policy: &Policy) -> Result<String, StoreError> {
+        use kordlet_domain::recovery::ladders;
+        use kordlet_domain::routing_policy;
+        if tree.len() > ADMIT_MAX_FILES {
+            return Err(StoreError::TooLarge(format!(
+                "{} files, at most {ADMIT_MAX_FILES}",
+                tree.len()
+            )));
+        }
+        let bytes: usize = tree.iter().map(|(_, f)| f.bytes().len()).sum();
+        if bytes > ADMIT_MAX_BYTES {
+            return Err(StoreError::TooLarge(format!(
+                "{bytes} bytes, at most {ADMIT_MAX_BYTES}"
+            )));
+        }
+        validate_with(tree, policy).map_err(StoreError::Invalid)?;
+        let own = Manifest::of(tree).map(|m| m.layer).ok();
+        if own == Some(Layer::L0) {
+            return Err(StoreError::Builtin);
+        }
+        if own != Some(layer) {
+            return Err(StoreError::Inadmissible(format!(
+                "the kit is not of the scope's layer {}",
+                layer.as_str()
+            )));
+        }
+        let builtin = crate::load::embedded_tree();
+        let builtin_hash = crate::hash::tree_hash(&builtin);
+        let resolved = crate::layers::merge(&[
+            (Layer::L0, builtin_hash, &builtin),
+            (layer, crate::hash::tree_hash(tree), tree),
+        ]);
+        let text = |path: &str| resolved.tree.get(path).and_then(KitFile::as_str).unwrap_or_default();
+        ladders::parse_variant(text(ladders::KIT_FILE))
+            .map_err(|e| StoreError::Inadmissible(format!("{}: {e}", ladders::KIT_FILE)))?;
+        let routing = routing_policy::parse_variant(text(routing_policy::KIT_FILE))
+            .map_err(|e| StoreError::Inadmissible(format!("{}: {e}", routing_policy::KIT_FILE)))?;
+        let base = routing_policy::builtin();
+        let known: Vec<&String> = base.order.values().flatten().collect();
+        if let Some((role, _)) = routing
+            .order
+            .iter()
+            .find(|(_, providers)| providers.iter().any(|p| !known.contains(&p)))
+        {
+            return Err(StoreError::Inadmissible(format!(
+                "{}: role {role} names a provider the builtin table does not rank",
+                routing_policy::KIT_FILE
+            )));
+        }
+        if let Some((role, _)) = routing.models.iter().find(|(r, m)| base.models.get(*r) != Some(*m)) {
+            return Err(StoreError::Inadmissible(format!(
+                "{}: the model of subagent role {role} is the builtin's",
+                routing_policy::KIT_FILE
+            )));
+        }
+        self.put(tree, policy)
     }
 
     /// Reads a variant back; `None` when it is not stored.
@@ -579,5 +653,79 @@ mod tests {
             .map(|(n, k)| (Layer::ALL[usize::from(n)], k))
             .collect();
         assert_eq!(domain, scope.keys().to_vec());
+    }
+
+    // The eval channel's kit-put: a variant from outside the controller is stored only within the size bounds, valid,
+    // of the scope's layer, with ladders admissible against the builtin's and a routing table within the builtin's;
+    // a budget past a frozen ceiling is clamped, not refused; admitting the same variant again answers the same hash.
+    #[test]
+    fn a_variant_from_outside_is_admitted_only_within_the_builtins_bounds() {
+        use kordlet_domain::recovery::ladders;
+        use kordlet_domain::routing_policy;
+        let dir = tempfile::tempdir().unwrap();
+        let cas = Cas::open(&dir.path().join("cas")).unwrap();
+        let store = KitStore::new(cas.clone());
+        let policy = Policy::default();
+        let blobs = || cas.list().unwrap().len();
+
+        let mut good = variant("L3", "Check the tests.");
+        good.insert(
+            ladders::KIT_FILE,
+            KitFile::text("[budgets]\ncode = 4\ninfrastructure = 99\n"),
+        );
+        good.insert(
+            routing_policy::KIT_FILE,
+            KitFile::text("exploration_pct = 50.0\n[[role]]\nrole = \"lead\"\nproviders = [\"codex\"]\n"),
+        );
+        let h = store.admit(&good, Layer::L3, &policy).unwrap();
+        assert_eq!(h, crate::hash::tree_hash(&good));
+        assert_eq!(store.get(&h).unwrap().as_ref().map(KitTree::len), Some(good.len()));
+        let stored = blobs();
+        assert_eq!(store.admit(&good, Layer::L3, &policy).unwrap(), h, "idempotent by hash");
+        assert_eq!(blobs(), stored);
+
+        let with = |path: &str, text: &str| {
+            let mut t = variant("L3", "Check the tests.");
+            t.insert(path, KitFile::text(text));
+            t
+        };
+        let mut too_many = variant("L3", "Check the tests.");
+        for i in 0..ADMIT_MAX_FILES {
+            too_many.insert(format!("review/extra-{i}.md"), KitFile::text("x"));
+        }
+        let refused = [
+            (too_many, "too large"),
+            (with("review/big.md", &"x".repeat(ADMIT_MAX_BYTES + 1)), "too large"),
+            (with("kit.toml", "not a manifest"), "validate"),
+            (variant("L2", "Check the tests."), "layer"),
+            // A looser budget class for a failure code is past the builtin's bounds.
+            (
+                with(
+                    ladders::KIT_FILE,
+                    "[[ladder]]\ncode = \"code.tests_failed\"\nremedies = [\"repair_turn\"]\nbudget = \"quick\"\n",
+                ),
+                "recovery.toml",
+            ),
+            (
+                with(
+                    routing_policy::KIT_FILE,
+                    "[[role]]\nrole = \"lead\"\nproviders = [\"elsewhere\"]\n",
+                ),
+                "provider",
+            ),
+            (
+                with(
+                    routing_policy::KIT_FILE,
+                    "[[model]]\nrole = \"implementer\"\nmodel = \"opus\"\n",
+                ),
+                "subagent",
+            ),
+        ];
+        for (tree, why) in refused {
+            let e = store.admit(&tree, Layer::L3, &policy).unwrap_err();
+            assert!(e.to_string().contains(why), "{why}: {e}");
+            assert_eq!(store.get(&crate::hash::tree_hash(&tree)).unwrap(), None);
+        }
+        assert_eq!(blobs(), stored, "nothing refused was stored");
     }
 }

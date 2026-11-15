@@ -18,17 +18,26 @@
 //! A failure answers `{"ok": false, "error": "<cause>"}`.
 //!
 //! **The eval channel.** A second endpoint ([`EVAL_ENDPOINT_NAME`]) serves the eval role (`ARCHITECTURE.md` 7.4,
-//! 7.8), which writes back only the journaled pointer moves of its loop. It answers two ops and nothing else:
+//! 7.8), which writes back only the journaled pointer moves of its loop and the variants they name. It answers three
+//! ops and nothing else:
 //!
 //! | Request | Response |
 //! |---|---|
 //! | `{"op": "kit-doc", "scope"}` | `{"ok": true, "doc": <the kit:<scope> document or null>}` |
+//! | `{"op": "kit-put", "scope", "variant", "files": {<path>: <text>}}` | `{"ok": true, "variant", "new"}` |
 //! | `{"op": "kit-command", "command": <kordlet_domain kit command, wire form>}` | `{"ok": true}` |
+//!
+//! `kit-put` stores a variant's content in the controller's content store: at most
+//! `kordlet_kit::store::ADMIT_MAX_FILES` text files and `ADMIT_MAX_BYTES` in all, hashing to `variant`, admitted for
+//! the scope's layer by `KitStore::admit` (the kit validator; the frozen bounds clamp; recovery ladders and the
+//! routing table only within the builtin's), then journaled as held (`kit_variant:<variant>`, actor `eval`). It is
+//! idempotent by hash: `new` is false when the variant was held before.
 //!
 //! A command is read strictly (`kit::Cmd::from_json`), must be one the eval plane may issue
 //! (`kit::Cmd::eval_may_issue`: a promotion with its canary, a canary phase move, a rollback to no champion or to a
 //! kit the scope ran before, a pause that is not in force yet), is
-//! journaled as the actor `eval` whatever `by` it claims, and is decided by the domain like any other. Its peer
+//! journaled as the actor `eval` whatever `by` it claims, and is decided by the domain like any other. A promotion
+//! names a kit whose content the controller holds. Its peer
 //! must run as the controller's user, as for the admin socket; an eval role under its own OS user needs a peer rule
 //! and a reachable directory that are not built yet.
 
@@ -132,6 +141,13 @@ pub fn handle_eval_request(handle: &Handle, rt: &tokio::runtime::Handle, req: &V
             if let Err(why) = eval_fits_scope(&cmd, doc.as_ref()) {
                 return error(why);
             }
+            // A promotion names a kit whose content the controller holds (`kit-put`), so the cards it serves render.
+            if let kordlet_domain::command::kit::Cmd::StartCanary { candidate, .. } = &cmd {
+                let store = kordlet_kit::store::KitStore::new(handle.journal().cas());
+                if !matches!(store.get(candidate), Ok(Some(_))) {
+                    return error("the controller does not hold that kit's content; put it with kit-put first");
+                }
+            }
             cmd.set_by(EVAL_ACTOR);
             let sub = Submission::new(Command::Kit(cmd), Actor::new(EVAL_ACTOR));
             let submitted =
@@ -143,8 +159,77 @@ pub fn handle_eval_request(handle: &Handle, rt: &tokio::runtime::Handle, req: &V
                 Err(_) => error("the writer did not answer in time"),
             }
         }
+        "kit-put" => kit_put(handle, rt, req),
         "" => error("the request has no op"),
         other => error(format!("the eval channel does not serve {other:?}")),
+    }
+}
+
+/// `kit-put`: stores a variant's files in the controller's content store, admitted as `KitStore::admit` admits them
+/// for the scope's layer, and journals that the controller holds it (`kit::Cmd::RecordVariant`) as `eval`. The
+/// files must hash to the `variant` named. Putting a variant again stores and journals nothing new.
+fn kit_put(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Value {
+    use kordlet_domain::command::kit::{Cmd, Reply as KitReply, scope_layer};
+    use kordlet_kit::format::{KitFile, KitTree, Layer};
+    use kordlet_kit::store::{ADMIT_MAX_BYTES, ADMIT_MAX_FILES, KitStore};
+    let allowed = ["op", "scope", "variant", "files"];
+    if let Some(k) = req
+        .as_object()
+        .and_then(|o| o.keys().find(|k| !allowed.contains(&k.as_str())))
+    {
+        return error(format!("kit-put does not take {k:?}"));
+    }
+    let (Some(scope), Some(variant), Some(files)) = (
+        req.get("scope").and_then(Value::as_str),
+        req.get("variant").and_then(Value::as_str),
+        req.get("files").and_then(Value::as_object),
+    ) else {
+        return error("kit-put needs a scope, a variant and its files");
+    };
+    let Some(layer) = scope_layer(scope).and_then(|n| Layer::ALL.get(usize::from(n)).copied()) else {
+        return error("unknown kit scope");
+    };
+    if files.len() > ADMIT_MAX_FILES {
+        return error(format!("the variant has more than {ADMIT_MAX_FILES} files"));
+    }
+    let mut tree = KitTree::new();
+    let mut bytes = 0usize;
+    for (path, text) in files {
+        let Some(text) = text.as_str() else {
+            return error("each file of kit-put is text");
+        };
+        bytes += text.len();
+        if bytes > ADMIT_MAX_BYTES {
+            return error(format!("the variant is larger than {ADMIT_MAX_BYTES} bytes"));
+        }
+        tree.insert(path.clone(), KitFile::text(text));
+    }
+    if kordlet_kit::hash::tree_hash(&tree) != variant {
+        return error("the files do not hash to the variant named");
+    }
+    let policy = match kordlet_kit::validate::Policy::from_env() {
+        Ok(p) => p,
+        Err(e) => return error(e),
+    };
+    if let Err(e) = KitStore::new(handle.journal().cas()).admit(&tree, layer, &policy) {
+        return error(e);
+    }
+    let cmd = Cmd::RecordVariant {
+        scope: scope.to_string(),
+        variant: variant.to_string(),
+        files: tree.len() as u64,
+        bytes: bytes as u64,
+        by: EVAL_ACTOR.into(),
+    };
+    let sub = Submission::new(Command::Kit(cmd), Actor::new(EVAL_ACTOR));
+    match rt.block_on(async { tokio::time::timeout(COMMAND_TIMEOUT, handle.submit_detailed(sub)).await }) {
+        Ok(Ok(Reply::Kit(KitReply::VariantRecorded { variant, new }))) => {
+            json!({"ok": true, "variant": variant, "new": new})
+        }
+        Ok(Ok(Reply::RejectedAfterCommit(r))) => error(format!("rejected: {}", r.status())),
+        Ok(Ok(_)) => error("the writer answered kit-put with something else"),
+        Ok(Err(e)) => error(e),
+        Err(_) => error("the writer did not answer in time"),
     }
 }
 

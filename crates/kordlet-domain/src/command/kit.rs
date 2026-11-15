@@ -83,14 +83,47 @@ pub enum Cmd {
         audit: Option<Box<AuditFailed>>,
         by: String,
     },
+    /// Records that the controller's content store holds `variant` (its files validated and stored by the caller,
+    /// the eval channel's `kit-put`), proposed for `scope`: the `kit_variant:<variant>` document. Recording a variant
+    /// already recorded changes nothing.
+    RecordVariant {
+        scope: String,
+        variant: String,
+        files: u64,
+        bytes: u64,
+        by: String,
+    },
 }
 
 /// Replies of the `kit` family.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
-    ChampionSet { scope: String, previous: Option<String> },
-    CanarySet { scope: String, phase: String },
-    PromotionsSet { scope: String, paused: bool },
+    ChampionSet {
+        scope: String,
+        previous: Option<String>,
+    },
+    CanarySet {
+        scope: String,
+        phase: String,
+    },
+    PromotionsSet {
+        scope: String,
+        paused: bool,
+    },
+    /// `new` is false when the variant was recorded before.
+    VariantRecorded {
+        variant: String,
+        new: bool,
+    },
+}
+
+/// The entity kind of a variant whose content the controller's content store holds ([`Cmd::RecordVariant`]).
+pub const VARIANT_KIND: &str = "kit_variant";
+
+/// Whether the controller recorded that its content store holds `variant`.
+pub fn variant_recorded(view: &dyn View, variant: &str) -> bool {
+    view.entity(kordlet_types::EntityKind::new(VARIANT_KIND), variant)
+        .is_some_and(|d| d.as_object().is_some_and(|m| !m.is_empty()))
 }
 
 /// Where a rollout is.
@@ -476,7 +509,49 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             audit,
             by,
         } => set_promotions(ctx, scope, paused, needs_you, audit, by),
+        Cmd::RecordVariant {
+            scope,
+            variant,
+            files,
+            bytes,
+            by,
+        } => record_variant(ctx, scope, variant, files, bytes, by),
     }
+}
+
+fn record_variant(
+    ctx: &mut Ctx<'_>,
+    scope: String,
+    variant: String,
+    files: u64,
+    bytes: u64,
+    by: String,
+) -> Result<Decision, Rejection> {
+    check_scope(&scope)?;
+    if !hash_ok(&variant) {
+        return Err(Rejection::BadRequest("a variant is a 64 hex hash".into()));
+    }
+    let reply = |new| {
+        crate::reply::Reply::Kit(Reply::VariantRecorded {
+            variant: variant.clone(),
+            new,
+        })
+    };
+    if variant_recorded(ctx.view, &variant) {
+        return Ok(Decision::reply(reply(false)));
+    }
+    let mut set = Map::new();
+    set.insert("variant".into(), json!(variant));
+    set.insert("scope".into(), json!(scope));
+    set.insert("files".into(), json!(files));
+    set.insert("bytes".into(), json!(bytes));
+    set.insert("by".into(), json!(by));
+    set.insert("at_us".into(), json!(ctx.now.0));
+    let mut event = crate::view::fields_set(kordlet_types::EntityKind::new(VARIANT_KIND), &variant, set, Vec::new());
+    event.actor = by;
+    let mut decision = Decision::events(vec![event]);
+    decision.reply = reply(true);
+    Ok(decision)
 }
 
 fn set_champion(
@@ -828,6 +903,14 @@ impl Cmd {
                 by,
             } => json!({"op": "set_promotions", "scope": scope, "paused": paused, "needs_you": needs_you,
                 "audit": audit.as_deref().map(|a| serde_json::to_value(a).unwrap_or(Value::Null)), "by": by}),
+            Cmd::RecordVariant {
+                scope,
+                variant,
+                files,
+                bytes,
+                by,
+            } => json!({"op": "record_variant", "scope": scope, "variant": variant, "files": files, "bytes": bytes,
+                "by": by}),
         }
     }
 
@@ -842,6 +925,7 @@ impl Cmd {
             "start_canary" => &["op", "scope", "candidate", "cause", "by", "expect_latest_us"],
             "set_canary" => &["op", "scope", "candidate", "phase", "cause", "by"],
             "set_promotions" => &["op", "scope", "paused", "needs_you", "audit", "by"],
+            "record_variant" => &["op", "scope", "variant", "files", "bytes", "by"],
             other => return Err(format!("unknown kit command {other:?}")),
         };
         if let Some(k) = o.keys().find(|k| !allowed.contains(&k.as_str())) {
@@ -870,6 +954,13 @@ impl Cmd {
                 cause: wire_opt_str(o, "cause")?,
                 by: wire_str(o, "by")?,
             },
+            "record_variant" => Cmd::RecordVariant {
+                scope: wire_str(o, "scope")?,
+                variant: wire_str(o, "variant")?,
+                files: o.get("files").and_then(Value::as_u64).ok_or("files must be a count")?,
+                bytes: o.get("bytes").and_then(Value::as_u64).ok_or("bytes must be a count")?,
+                by: wire_str(o, "by")?,
+            },
             _ => Cmd::SetPromotions {
                 scope: wire_str(o, "scope")?,
                 paused: o
@@ -894,7 +985,8 @@ impl Cmd {
             Cmd::SetChampion { scope, .. }
             | Cmd::StartCanary { scope, .. }
             | Cmd::SetCanary { scope, .. }
-            | Cmd::SetPromotions { scope, .. } => scope,
+            | Cmd::SetPromotions { scope, .. }
+            | Cmd::RecordVariant { scope, .. } => scope,
         }
     }
 
@@ -904,7 +996,8 @@ impl Cmd {
             Cmd::SetChampion { by, .. }
             | Cmd::StartCanary { by, .. }
             | Cmd::SetCanary { by, .. }
-            | Cmd::SetPromotions { by, .. } => *by = who.to_string(),
+            | Cmd::SetPromotions { by, .. }
+            | Cmd::RecordVariant { by, .. } => *by = who.to_string(),
         }
     }
 
@@ -918,6 +1011,8 @@ impl Cmd {
             Cmd::SetChampion { .. } => Err("the eval plane moves a pointer only to roll back"),
             Cmd::SetPromotions { paused: true, .. } => Ok(()),
             Cmd::SetPromotions { .. } => Err("only the owner resumes promotions"),
+            // Only with its content, through the channel's `kit-put`, which stores and validates it first.
+            Cmd::RecordVariant { .. } => Err("a variant is recorded only with its content, by kit-put"),
         }
     }
 }
@@ -1081,6 +1176,47 @@ mod tests {
             expect_latest_us: None,
         };
         submit(view, cmd, 1_800_000_000_000_000).map(|_| ())
+    }
+
+    // A variant whose content the controller stored is recorded once, under the actor that stored it; recording it
+    // again writes nothing; a bad hash or scope is refused; the eval plane cannot record one without its content.
+    #[test]
+    fn a_stored_variant_is_recorded_once_by_its_actor() {
+        let mut view = MemView::new();
+        let variant = "a".repeat(64);
+        let record = |scope: &str, variant: &str| Cmd::RecordVariant {
+            scope: scope.into(),
+            variant: variant.into(),
+            files: 2,
+            bytes: 120,
+            by: "eval".into(),
+        };
+        assert!(!variant_recorded(&view, &variant));
+        let events = submit(&mut view, record("project:demo", &variant), 5).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].actor, "eval");
+        assert_eq!(events[0].stream, format!("{VARIANT_KIND}:{variant}"));
+        assert!(variant_recorded(&view, &variant));
+        let doc = view
+            .entity(kordlet_types::EntityKind::new(VARIANT_KIND), &variant)
+            .unwrap();
+        assert_eq!(
+            (doc["scope"].as_str(), doc["files"].as_u64(), doc["at_us"].as_i64()),
+            (Some("project:demo"), Some(2), Some(5))
+        );
+        assert!(
+            submit(&mut view, record("project:demo", &variant), 6)
+                .unwrap()
+                .is_empty(),
+            "idempotent"
+        );
+        assert!(submit(&mut view, record("project:demo", "not-a-hash"), 7).is_err());
+        assert!(submit(&mut view, record("nowhere", &"b".repeat(64)), 7).is_err());
+        assert!(record("project:demo", &variant).eval_may_issue().is_err());
+        assert_eq!(
+            Cmd::from_json(&record("project:demo", &variant).to_json()).unwrap(),
+            record("project:demo", &variant)
+        );
     }
 
     #[test]

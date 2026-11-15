@@ -6,6 +6,10 @@
 //! controller journals each command as `eval` and decides it like any other: it refuses what the eval plane may not
 //! issue (moving a pointer except to roll back, lifting a pause).
 //!
+//! A promotion names a kit whose content the controller holds: the role first puts the candidate's files into the
+//! controller's content store ([`KitChannel::put_kit`], `kit-put`), which admits them under the kit validator and
+//! the builtin's bounds and journals that it holds them.
+//!
 //! [`canary::KitJournal::doc`] answers `Option`, and a missing document reads as "no champion": a channel that
 //! failed to read would look like a pointer that moved. So the role reads each scope's document first
 //! ([`KitChannel::refresh`]) and drives the scope only when that read worked; [`canary::drive`] then sees that
@@ -19,6 +23,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use kordlet_domain::command::kit::Cmd;
+use kordlet_kit::format::KitTree;
 use serde_json::{Value, json};
 
 use crate::audit::Ancestor;
@@ -33,6 +38,10 @@ pub const ENDPOINT_NAME: &str = "eval";
 pub trait KitChannel: KitJournal + Send {
     /// Reads `scope`'s document now. An error means the scope must not be driven this pass.
     fn refresh(&mut self, scope: &str) -> Result<(), String>;
+
+    /// Puts `variant`'s files into the controller's content store for `scope` (`kit-put`), so a promotion can name
+    /// it. Idempotent by hash; an error means the controller does not hold the variant.
+    fn put_kit(&mut self, scope: &str, variant: &str, tree: &KitTree) -> Result<(), String>;
 }
 
 /// The controller's eval endpoint.
@@ -99,6 +108,16 @@ impl KitChannel for ControllerKits {
         self.docs.insert(scope.to_string(), doc);
         self.broken = None;
         Ok(())
+    }
+
+    fn put_kit(&mut self, scope: &str, variant: &str, tree: &KitTree) -> Result<(), String> {
+        let mut files = serde_json::Map::new();
+        for (path, file) in tree.iter() {
+            let text = file.as_str().ok_or_else(|| format!("{path} is not text"))?;
+            files.insert(path.to_string(), Value::String(text.to_string()));
+        }
+        self.call(&json!({"op": "kit-put", "scope": scope, "variant": variant, "files": files}))
+            .map(|_| ())
     }
 }
 

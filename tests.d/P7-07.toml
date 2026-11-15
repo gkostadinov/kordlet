@@ -2,10 +2,10 @@
 package = "P7-07"
 
 [added]
-kordlet-eval = 31
+kordlet-eval = 32
 kordlet-types = 1
-kordlet-domain = 20
-kordlet-kit = 5
-kordlet-controller = 3
+kordlet-domain = 21
+kordlet-kit = 6
+kordlet-controller = 4
 kordlet-api = 1
 kordlet-worker = 1
