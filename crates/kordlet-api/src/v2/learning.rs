@@ -54,6 +54,7 @@ pub fn changes(docs: &[Value]) -> Vec<LearningChange> {
                 reason: s("reason").unwrap_or_default(),
                 at: rfc3339(TsUs(at)),
                 current: i == last,
+                cause: s("cause"),
             });
         }
     }
@@ -101,6 +102,7 @@ pub fn undo_command(docs: &[Value], id: &str) -> Result<Cmd, ApiError> {
         scope: change.scope,
         variant: change.previous,
         reason: "owner".into(),
+        cause: Some("undone by the owner".into()),
         by: "owner".into(),
         expect_latest_us: Some(at),
     })
@@ -246,7 +248,8 @@ mod tests {
                 {"variant": b, "previous": a, "reason": "promoted", "at_us": 20 * DAY}]}),
             json!({"scope": "global", "champion": null, "history": [
                 {"variant": a, "previous": null, "reason": "promoted", "at_us": DAY},
-                {"variant": null, "previous": a, "reason": "rolled_back", "at_us": 2 * DAY}]}),
+                {"variant": null, "previous": a, "reason": "rolled_back", "at_us": 2 * DAY,
+                 "cause": "first-pass test failures rose after 9 cards"}]}),
             json!({"scope": "executor:codex", "champion": a, "history": [
                 {"variant": a, "previous": null, "reason": "promoted", "at_us": 2 * DAY}]}),
         ]
@@ -269,6 +272,11 @@ mod tests {
             [format!("global@{}", 2 * DAY)]
         );
         assert_eq!(list("changed", &docs(), now).unwrap().len(), 5);
+        assert_eq!(
+            list("reverted", &docs(), now).unwrap()[0].cause.as_deref(),
+            Some("first-pass test failures rose after 9 cards"),
+            "the Learning view says why in plain words"
+        );
         assert!(list("everything", &docs(), now).is_none());
     }
 
@@ -281,6 +289,7 @@ mod tests {
                 scope: "project:demo".into(),
                 variant: Some("a".repeat(64)),
                 reason: "owner".into(),
+                cause: Some("undone by the owner".into()),
                 by: "owner".into(),
                 expect_latest_us: Some(20 * DAY),
             }

@@ -26,8 +26,10 @@
 //!
 //! Every scope runs in `observe` here: the role never proposes, never gates, never touches a kit and never writes
 //! to the journal. A scope set to `off` is skipped. A scope the journal set to `shadow` or `auto` is refused on a
-//! host without custody isolation (and stays `observe`, recorded as refused); on an isolated host it is recorded as
-//! not served yet, since candidate replays and the gate (P7-04, P7-05) are not wired into this loop. With a verifier
+//! host without custody isolation (and stays `observe`, recorded as refused); `auto` is refused too while the
+//! scope's stored power curve does not reach the target at its observed volume (`crate::modes::PowerEvidence`); on
+//! an isolated host it is otherwise recorded as not served yet, since candidate replays, the gate and the canary
+//! (P7-04, P7-05, P7-07) are not wired into this loop. With a verifier
 //! lane ([`Observer::with_oracle_lane`], built by the binary from the `[[oracle]]` sources of the configuration) the
 //! loop measures each pending replay case's oracle against its accepted commit, with no candidate session, and moves
 //! the case to admitted, regression-only, `flaky` or refused by the corpus rules; a failed oracle run leaves it
@@ -571,6 +573,14 @@ impl Observer {
                     self.custody.as_str()
                 )),
             ),
+            Some(Mode::Auto)
+                if !crate::modes::PowerEvidence::from_store(&self.store, scope).is_some_and(|p| p.passes()) =>
+            {
+                (
+                    Mode::Observe,
+                    Some("auto: refused, the power test does not pass at this scope's volume".into()),
+                )
+            }
             Some(m) => (
                 Mode::Observe,
                 Some(format!("{}: not served by this release", m.as_str())),

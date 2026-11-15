@@ -312,25 +312,48 @@ fn the_loop_runs_on_the_seed_pack_with_fake_providers() {
     assert!(matches!(decision, GateDecision::Pass { .. }), "{decision:?}");
     assert_eq!(deps.sessions, 2 * cases.len(), "every planned session ran exactly once");
 
-    // 6. Promote, in auto mode on an isolated host.
+    // 6. Promote, in auto mode on an isolated host whose power test passes at the scope's volume.
     let mut modes = kordlet_eval::modes::ModeTable::new();
+    let curve = kordlet_eval::gate::power_test(&kordlet_eval::gate::ScopeVolume {
+        min_cases: 20,
+        per_window: 60.0,
+    });
+    let power = kordlet_eval::modes::PowerEvidence {
+        points: curve.points,
+        volume: 60.0,
+    };
     assert!(
         modes
             .set(
                 "global",
                 kordlet_eval::modes::Mode::Auto,
                 kordlet_eval::modes::Custody::SharedUser,
+                Some(&power),
                 "owner",
                 TsUs(1)
             )
             .is_err(),
         "never on a shared_user host"
     );
+    assert!(
+        modes
+            .set(
+                "global",
+                kordlet_eval::modes::Mode::Auto,
+                kordlet_eval::modes::Custody::Isolated,
+                None,
+                "owner",
+                TsUs(1)
+            )
+            .is_err(),
+        "never without a passing power test"
+    );
     let auto = modes
         .set(
             "global",
             kordlet_eval::modes::Mode::Auto,
             kordlet_eval::modes::Custody::Isolated,
+            Some(&power),
             "owner",
             TsUs(1),
         )

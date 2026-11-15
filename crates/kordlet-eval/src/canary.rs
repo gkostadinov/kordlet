@@ -1,24 +1,60 @@
-//! Canary assignment (`ARCHITECTURE.md` 7.8, P7-07). This file is a frozen safety surface.
+//! The canary (`ARCHITECTURE.md` 7.8, P7-07). This file is a frozen safety surface.
 //!
-//! A variant serves 20% of live cards in its scope, chosen by hash of the card id, and a card keeps the kit it started
-//! with: the assignment is made once, at the card's first step, and recorded.
+//! A variant that passed the gate is promoted (the scope's pointer moves to it, `reason: promoted`, journaled) and
+//! then serves only a slice of new cards for its canary window: [`CANARY_PCT`] of the cards in its scope, chosen by
+//! hash of the card id, while the rest keep the champion before it. A card keeps the kit it started with: the
+//! assignment is made once, at the card's first step, and recorded, so a promotion, a graduation or a rollback never
+//! switches a card mid-flight.
+//!
+//! The canary graduates to every new card after [`CANARY_CARDS`] candidate cards or [`CANARY_DAYS`] days without a
+//! monitor trip, and then stays on probation for [`PROBATION_CARDS`] more candidate cards with the monitors still
+//! armed against the pre-promotion baseline (`crate::monitor`). A trip at any point before it settles rolls the
+//! pointer back in one journaled move (`crate::rollback`). A scope whose promotions are paused (the sealed audit
+//! failed) starts no canary.
+//!
+//! Everything here acts only in `auto` (`crate::modes::serving`): in `off`, `observe` and `shadow` no canary starts,
+//! no card is assigned to a candidate, no outcome is counted and nothing graduates or rolls back. A scope that leaves
+//! `auto` mid-canary stops exposing new cards to the candidate; its in-flight cards keep their kits.
+//!
+//! A rollout is persisted in `eval.db` as the loop fact `loop:rollout:<scope>`, so a restart resumes it.
 
 use std::collections::BTreeMap;
 
+use kordlet_domain::command::kit::Cmd;
+use kordlet_types::TsUs;
+use serde::{Deserialize, Serialize};
+
+use crate::gate::GateDecision;
+use crate::modes::{Inert, Mode, serving};
+use crate::monitor::{Baseline, CardOutcome, Monitors, Trip, promote};
+use crate::rollback::{ACTOR, Pointer, Refused, rollback, short};
+use crate::store::{EvalStore, StoreError};
+
 /// The canary's share, in percent.
 pub const CANARY_PCT: u32 = 20;
+/// Candidate cards without a trip after which the canary graduates.
+pub const CANARY_CARDS: u32 = 15;
+/// Days without a trip after which the canary graduates.
+pub const CANARY_DAYS: f64 = 7.0;
+/// Candidate cards on probation after graduation.
+pub const PROBATION_CARDS: u32 = 20;
+/// The most candidate cards a planted regression (first-pass failures up by half the cards) may reach before its
+/// rollback: the tests hold the monitors to it.
+pub const EXPOSURE_LIMIT: u32 = 20;
+
+const DAY_US: f64 = 86_400_000_000.0;
+
+/// Whether a card of `scope` falls in the canary slice: [`CANARY_PCT`] of cards, by hash of the card id.
+pub fn in_slice(card_id: &str, scope: &str) -> bool {
+    let h = kordlet_types::sha256(format!("{scope}:{card_id}").as_bytes());
+    u32::from(u16::from_be_bytes([h[0], h[1]])) % 100 < CANARY_PCT
+}
 
 /// Which kit a new card of `scope` gets: the candidate for 20% of cards by hash, the champion otherwise.
 pub fn assign(card_id: &str, scope: &str, champion: &str, candidate: Option<&str>) -> String {
-    let Some(candidate) = candidate else {
-        return champion.to_string();
-    };
-    let h = kordlet_types::sha256(format!("{scope}:{card_id}").as_bytes());
-    let bucket = u32::from(u16::from_be_bytes([h[0], h[1]])) % 100;
-    if bucket < CANARY_PCT {
-        candidate.to_string()
-    } else {
-        champion.to_string()
+    match candidate {
+        Some(candidate) if in_slice(card_id, scope) => candidate.to_string(),
+        _ => champion.to_string(),
     }
 }
 
@@ -36,6 +72,248 @@ impl Assignments {
     }
 }
 
+/// Where a rollout is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Phase {
+    /// Serving [`CANARY_PCT`] of new cards.
+    Canary,
+    /// Serving every new card, monitors still armed.
+    Probation,
+    /// Done: the candidate is the champion.
+    Settled,
+    /// A monitor tripped; the pointer moves back.
+    RolledBack,
+}
+
+/// What one step of a rollout did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// The scope is not in `auto`: nothing was counted and nothing moved.
+    Inert,
+    /// Counted, or not a candidate card; nothing changed phase.
+    Nothing,
+    /// The canary graduated: every new card gets the candidate, on probation.
+    Graduated,
+    /// Probation ended without a trip.
+    Settled,
+    /// A monitor tripped: roll back ([`Rollout::rollback`]).
+    Tripped(Trip),
+}
+
+/// Why a canary did not start.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum NotStarted {
+    #[error(transparent)]
+    Inert(#[from] Inert),
+    #[error("the gate did not pass this variant")]
+    NotPassed,
+    #[error("promotions are paused in this scope until the owner looks at the sealed audit")]
+    Paused,
+    #[error("the variant already is the champion")]
+    AlreadyChampion,
+    #[error("a canary is already running in this scope")]
+    Running,
+}
+
+/// One promoted variant on its way from canary to champion.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rollout {
+    pub scope: String,
+    pub candidate: String,
+    /// The champion before the promotion, which the other cards keep during the canary (`None`: the less specific
+    /// layers).
+    pub baseline_kit: Option<String>,
+    pub started_us: i64,
+    pub phase: Phase,
+    pub canary_cards: u32,
+    pub probation_cards: u32,
+    /// The trip that rolled it back, in plain words.
+    pub tripped: Option<String>,
+    monitors: Monitors,
+    /// Cards that started while the rollout was open, with the kit they got (`None`: the less specific layers).
+    started: BTreeMap<String, Option<String>>,
+}
+
+impl Rollout {
+    /// Starts the canary of `candidate`, which the gate passed: answers the promotion to journal (one pointer move,
+    /// guarded by the time of the scope's latest move) and the rollout to keep. `history` is the champion's recent
+    /// cards, the baseline its monitors test against.
+    pub fn start(
+        pointer: &Pointer,
+        candidate: &str,
+        decision: &GateDecision,
+        history: &[CardOutcome],
+        mode: Mode,
+        paused: bool,
+        now: TsUs,
+    ) -> Result<(Cmd, Rollout), NotStarted> {
+        serving(mode)?;
+        if !matches!(decision, GateDecision::Pass { .. }) {
+            return Err(NotStarted::NotPassed);
+        }
+        if paused {
+            return Err(NotStarted::Paused);
+        }
+        if pointer.champion.as_deref() == Some(candidate) {
+            return Err(NotStarted::AlreadyChampion);
+        }
+        let cmd = Cmd::SetChampion {
+            scope: pointer.scope.clone(),
+            variant: Some(candidate.to_string()),
+            reason: "promoted".into(),
+            cause: Some(format!(
+                "passed the gate; serves {CANARY_PCT}% of new cards until {CANARY_CARDS} of them or {CANARY_DAYS:.0} days pass without a monitor trip"
+            )),
+            by: ACTOR.into(),
+            expect_latest_us: pointer.latest().map(|m| m.at_us),
+        };
+        let rollout = Rollout {
+            scope: pointer.scope.clone(),
+            candidate: candidate.to_string(),
+            baseline_kit: pointer.champion.clone(),
+            started_us: now.0,
+            phase: Phase::Canary,
+            canary_cards: 0,
+            probation_cards: 0,
+            tripped: None,
+            monitors: Monitors::new(Baseline::from_outcomes(history)),
+            started: BTreeMap::new(),
+        };
+        Ok((cmd, rollout))
+    }
+
+    /// Whether the rollout still needs watching.
+    pub fn open(&self) -> bool {
+        matches!(self.phase, Phase::Canary | Phase::Probation)
+    }
+
+    /// The kit card `card_id` runs on (`None`: the less specific layers). A card that started under this rollout
+    /// keeps what it got. A new card gets the candidate in the canary slice, the baseline outside it, and the
+    /// candidate once graduated; after a rollback, the baseline. Outside `auto` a new card is never put on the
+    /// candidate during the canary.
+    pub fn kit_for(&mut self, card_id: &str, mode: Mode) -> Option<String> {
+        if let Some(kit) = self.started.get(card_id) {
+            return kit.clone();
+        }
+        let kit = match self.phase {
+            Phase::Canary if mode.serves() && in_slice(card_id, &self.scope) => Some(self.candidate.clone()),
+            Phase::Canary | Phase::RolledBack => self.baseline_kit.clone(),
+            Phase::Probation | Phase::Settled => Some(self.candidate.clone()),
+        };
+        if self.open() {
+            self.started.insert(card_id.to_string(), kit.clone());
+        }
+        kit
+    }
+
+    /// Cards that started under this rollout and have not finished.
+    pub fn in_flight(&self) -> usize {
+        self.started.len()
+    }
+
+    /// A card finished with `outcome`. Only a card that ran on the candidate feeds the monitors.
+    pub fn observe(&mut self, card_id: &str, outcome: &CardOutcome, mode: Mode, now: TsUs) -> Step {
+        if !mode.serves() {
+            return Step::Inert;
+        }
+        let Some(kit) = self.started.remove(card_id) else {
+            return Step::Nothing;
+        };
+        if !self.open() || kit.as_deref() != Some(self.candidate.as_str()) {
+            return Step::Nothing;
+        }
+        if let Some(trip) = self.monitors.observe(outcome) {
+            let when = if self.phase == Phase::Canary {
+                "in its canary"
+            } else {
+                "on probation"
+            };
+            self.phase = Phase::RolledBack;
+            self.tripped = Some(format!("{when}: {}", trip.cause));
+            return Step::Tripped(trip);
+        }
+        if outcome.infrastructure {
+            return Step::Nothing;
+        }
+        match self.phase {
+            Phase::Canary => {
+                self.canary_cards += 1;
+                self.graduate_if_due(now)
+            }
+            _ => {
+                self.probation_cards += 1;
+                if self.probation_cards >= PROBATION_CARDS {
+                    self.phase = Phase::Settled;
+                    Step::Settled
+                } else {
+                    Step::Nothing
+                }
+            }
+        }
+    }
+
+    /// The clock moved: a canary that ran [`CANARY_DAYS`] without a trip graduates.
+    pub fn tick(&mut self, mode: Mode, now: TsUs) -> Step {
+        if !mode.serves() {
+            return Step::Inert;
+        }
+        self.graduate_if_due(now)
+    }
+
+    fn graduate_if_due(&mut self, now: TsUs) -> Step {
+        let days = (now.0 - self.started_us) as f64 / DAY_US;
+        if self.phase == Phase::Canary && promote(self.canary_cards, days, false) {
+            self.phase = Phase::Probation;
+            Step::Graduated
+        } else {
+            Step::Nothing
+        }
+    }
+
+    /// The pointer move that rolls the tripped rollout back, with its cause in plain words.
+    pub fn rollback(&self, pointer: &Pointer, mode: Mode) -> Result<Cmd, Refused> {
+        let trip = self.tripped.as_deref().ok_or(Refused::NoCause)?;
+        rollback(
+            pointer,
+            &self.candidate,
+            &format!("Rolled back kit {} {trip}.", short(&self.candidate)),
+            mode,
+        )
+    }
+
+    /// Keeps the rollout in `store` (`loop:rollout:<scope>`).
+    pub fn save(&self, store: &EvalStore) -> Result<(), StoreError> {
+        store.record_fact(
+            &format!("{ROLLOUT}{}", self.scope),
+            &serde_json::to_string(self).map_err(|e| StoreError::Db(e.to_string()))?,
+        )
+    }
+
+    /// The rollout of `scope` kept in `store`.
+    pub fn load(store: &EvalStore, scope: &str) -> Option<Rollout> {
+        let key = format!("{ROLLOUT}{scope}");
+        store
+            .facts(&key)
+            .into_iter()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| serde_json::from_str(&v).ok())
+    }
+}
+
+const ROLLOUT: &str = "loop:rollout:";
+const PAUSED: &str = "loop:promotions_paused:";
+
+/// Whether promotions are paused in `scope` (the sealed audit failed and the owner has not looked yet).
+pub fn paused(store: &EvalStore, scope: &str) -> bool {
+    let key = format!("{PAUSED}{scope}");
+    store.facts(&key).into_iter().any(|(k, v)| k == key && v == "paused")
+}
+
+/// Pauses or resumes promotions in `scope`.
+pub fn set_paused(store: &EvalStore, scope: &str, on: bool) -> Result<(), StoreError> {
+    store.record_fact(&format!("{PAUSED}{scope}"), if on { "paused" } else { "resumed" })
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -48,7 +326,14 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 
 #[cfg(test)]
 mod tests {
+    use kordlet_domain::View;
+
     use super::*;
+    use crate::monitor::fixture::{card, history};
+    use crate::rollback::journal::Kits;
+    use crate::stats::Rng;
+
+    const DAY: i64 = 86_400_000_000;
 
     #[test]
     fn about_a_fifth_of_cards_take_the_canary_and_a_card_never_switches() {
@@ -61,5 +346,265 @@ mod tests {
         // The candidate is promoted mid-flight; the card keeps what it started with.
         assert_eq!(a.kit_for("card-7", "demo", "cand", None), first);
         assert_eq!(assign("x", "demo", "champ", None), "champ");
+    }
+
+    fn pass() -> GateDecision {
+        GateDecision::Pass {
+            reasons: vec!["G2a".into()],
+        }
+    }
+
+    /// A scope with champion `a`, and the loop's canary of `b` started and journaled.
+    fn started(kits: &mut Kits) -> Rollout {
+        let a = "a".repeat(64);
+        kits.submit(
+            Cmd::SetChampion {
+                scope: "project:demo".into(),
+                variant: Some(a),
+                reason: "owner".into(),
+                cause: None,
+                by: "owner".into(),
+                expect_latest_us: None,
+            },
+            DAY,
+        )
+        .unwrap();
+        let (cmd, rollout) = Rollout::start(
+            &kits.pointer("project:demo"),
+            &"b".repeat(64),
+            &pass(),
+            &history(11),
+            Mode::Auto,
+            false,
+            TsUs(2 * DAY),
+        )
+        .unwrap();
+        kits.submit(cmd, 2 * DAY).unwrap();
+        rollout
+    }
+
+    #[test]
+    fn a_planted_regressing_variant_is_rolled_back_within_the_exposure_limit_on_a_fixture_stream() {
+        let mut kits = Kits::new();
+        let mut r = started(&mut kits);
+        let (a, b) = (Some("a".repeat(64)), "b".repeat(64));
+        assert_eq!(kits.pointer("project:demo").champion.as_deref(), Some(b.as_str()));
+        let mut rng = Rng::new(42);
+        let mut exposed = 0;
+        let mut step = Step::Nothing;
+        for n in 0..400 {
+            let id = format!("card-{n}");
+            let kit = r.kit_for(&id, Mode::Auto);
+            // The regressing kit fails its first pass 70% of the time; the champion 20%.
+            let fail = if kit.as_deref() == Some(b.as_str()) {
+                exposed += 1;
+                0.7
+            } else {
+                0.2
+            };
+            step = r.observe(&id, &card(&mut rng, fail), Mode::Auto, TsUs(2 * DAY + n * 600_000_000));
+            if matches!(step, Step::Tripped(_)) {
+                break;
+            }
+        }
+        let Step::Tripped(trip) = step else {
+            panic!("never tripped: {step:?}");
+        };
+        assert!(exposed <= EXPOSURE_LIMIT, "exposed {exposed} cards");
+        assert_eq!(r.phase, Phase::RolledBack);
+        assert!(r.tripped.as_deref().is_some_and(|t| t.starts_with("in its canary")));
+        let cmd = r.rollback(&kits.pointer("project:demo"), Mode::Auto).unwrap();
+        let journaled = kits.journaled.len();
+        kits.submit(cmd, 3 * DAY).unwrap();
+        assert_eq!(kits.journaled.len(), journaled + 1, "one journaled pointer move");
+        let pointer = kits.pointer("project:demo");
+        assert_eq!(pointer.champion, a);
+        assert_eq!(pointer.latest().unwrap().reason, "rolled_back");
+        let doc = kits
+            .view
+            .entity(kordlet_types::EntityKind::new("kit"), "project:demo")
+            .unwrap();
+        let cause = doc["history"][2]["cause"].as_str().unwrap();
+        assert!(
+            cause.contains(&trip.cause) && cause.contains("in its canary"),
+            "{cause}"
+        );
+        // New cards get the champion back.
+        assert_eq!(r.kit_for("after-rollback", Mode::Auto), a);
+    }
+
+    #[test]
+    fn a_mid_flight_card_never_switches_kit_through_graduation_or_rollback() {
+        let mut kits = Kits::new();
+        let mut r = started(&mut kits);
+        let (a, b) = (Some("a".repeat(64)), Some("b".repeat(64)));
+        let on_candidate: Vec<String> = (0..200)
+            .map(|n| format!("c-{n}"))
+            .filter(|id| in_slice(id, "project:demo"))
+            .take(3)
+            .collect();
+        let on_champion = (0..200)
+            .map(|n| format!("c-{n}"))
+            .find(|id| !in_slice(id, "project:demo"))
+            .unwrap();
+        for id in &on_candidate {
+            assert_eq!(r.kit_for(id, Mode::Auto), b);
+        }
+        assert_eq!(r.kit_for(&on_champion, Mode::Auto), a);
+        // Seven days pass: the canary graduates; in-flight cards keep their kits, new cards get the candidate.
+        assert_eq!(r.tick(Mode::Auto, TsUs(9 * DAY + 1)), Step::Graduated);
+        assert_eq!(
+            r.kit_for(&on_champion, Mode::Auto),
+            a,
+            "started on the champion, stays there"
+        );
+        assert_eq!(r.kit_for("brand-new", Mode::Auto), b);
+        // A critical violation on probation: the rollout trips; the in-flight candidate cards keep the candidate.
+        let critical = CardOutcome {
+            critical_violation: true,
+            ..CardOutcome::default()
+        };
+        assert!(matches!(
+            r.observe(&on_candidate[0], &critical, Mode::Auto, TsUs(10 * DAY)),
+            Step::Tripped(_)
+        ));
+        assert_eq!(r.phase, Phase::RolledBack);
+        assert_eq!(
+            r.kit_for(&on_candidate[1], Mode::Auto),
+            b,
+            "mid-flight, it keeps the candidate"
+        );
+        assert_eq!(r.kit_for("after", Mode::Auto), a);
+        assert!(
+            r.rollback(&kits.pointer("project:demo"), Mode::Auto)
+                .is_ok_and(|c| matches!(c, Cmd::SetChampion { ref variant, .. } if *variant == a))
+        );
+        // A healthy rollout settles: graduation, then twenty probation cards.
+        let mut kits = Kits::new();
+        let mut r = started(&mut kits);
+        let mut rng = Rng::new(9);
+        let mut steps = Vec::new();
+        for n in 0..2000 {
+            let id = format!("h-{n}");
+            r.kit_for(&id, Mode::Auto);
+            match r.observe(&id, &card(&mut rng, 0.1), Mode::Auto, TsUs(2 * DAY + n)) {
+                Step::Nothing => {}
+                s => steps.push(s),
+            }
+            if r.phase == Phase::Settled {
+                break;
+            }
+        }
+        assert_eq!(steps, vec![Step::Graduated, Step::Settled]);
+        assert_eq!((r.canary_cards, r.probation_cards), (CANARY_CARDS, PROBATION_CARDS));
+        assert_eq!(r.in_flight(), 0, "finished cards are forgotten");
+    }
+
+    #[test]
+    fn in_observe_nothing_is_promoted_canaried_or_rolled_back() {
+        let mut kits = Kits::new();
+        kits.submit(
+            Cmd::SetChampion {
+                scope: "project:demo".into(),
+                variant: Some("a".repeat(64)),
+                reason: "owner".into(),
+                cause: None,
+                by: "owner".into(),
+                expect_latest_us: None,
+            },
+            DAY,
+        )
+        .unwrap();
+        let before = kits.journaled.len();
+        let pointer = kits.pointer("project:demo");
+        let b = "b".repeat(64);
+        for mode in [Mode::Off, Mode::Observe, Mode::Shadow] {
+            assert!(matches!(
+                Rollout::start(&pointer, &b, &pass(), &[], mode, false, TsUs(DAY)),
+                Err(NotStarted::Inert(_))
+            ));
+        }
+        assert_eq!(kits.journaled.len(), before, "no promotion");
+        assert_eq!(
+            Rollout::start(
+                &pointer,
+                &b,
+                &GateDecision::Inconclusive { reasons: vec![] },
+                &[],
+                Mode::Auto,
+                false,
+                TsUs(DAY)
+            ),
+            Err(NotStarted::NotPassed)
+        );
+        assert_eq!(
+            Rollout::start(&pointer, &b, &pass(), &[], Mode::Auto, true, TsUs(DAY)),
+            Err(NotStarted::Paused)
+        );
+        // A canary started in auto, then the scope falls back to observe (the host lost isolation).
+        let mut kits = Kits::new();
+        let mut r = started(&mut kits);
+        let frozen = r.clone();
+        let a = Some("a".repeat(64));
+        assert!(
+            (0..200).all(|n| r.kit_for(&format!("o-{n}"), Mode::Observe) == a),
+            "no new card is canaried"
+        );
+        let critical = CardOutcome {
+            critical_violation: true,
+            ..CardOutcome::default()
+        };
+        let in_slice_card = (0..200)
+            .map(|n| format!("s-{n}"))
+            .find(|id| in_slice(id, "project:demo"))
+            .unwrap();
+        let mut r = frozen.clone();
+        r.kit_for(&in_slice_card, Mode::Auto);
+        let held = r.clone();
+        assert_eq!(
+            r.observe(&in_slice_card, &critical, Mode::Observe, TsUs(3 * DAY)),
+            Step::Inert
+        );
+        assert_eq!(r.tick(Mode::Observe, TsUs(30 * DAY)), Step::Inert);
+        assert_eq!(r, held, "nothing counted, nothing graduated");
+        assert!(matches!(
+            r.rollback(&kits.pointer("project:demo"), Mode::Observe),
+            Err(Refused::NoCause) | Err(Refused::Inert(_))
+        ));
+        let mut tripped = held.clone();
+        assert!(matches!(
+            tripped.observe(&in_slice_card, &critical, Mode::Auto, TsUs(3 * DAY)),
+            Step::Tripped(_)
+        ));
+        assert!(matches!(
+            tripped.rollback(&kits.pointer("project:demo"), Mode::Observe),
+            Err(Refused::Inert(_))
+        ));
+    }
+
+    #[test]
+    fn a_rollout_and_a_pause_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(
+            dir.path(),
+            crate::modes::Custody::SharedUser,
+            crate::isolation::IsolationLevel::SandboxOnly,
+        )
+        .unwrap();
+        let mut kits = Kits::new();
+        let mut r = started(&mut kits);
+        let card = (0..200)
+            .map(|n| format!("p-{n}"))
+            .find(|id| in_slice(id, "project:demo"))
+            .unwrap();
+        r.kit_for(&card, Mode::Auto);
+        r.save(&store).unwrap();
+        assert_eq!(Rollout::load(&store, "project:demo"), Some(r.clone()));
+        assert_eq!(Rollout::load(&store, "project:demo/executor:x"), None);
+        assert!(!paused(&store, "project:demo"));
+        set_paused(&store, "project:demo", true).unwrap();
+        assert!(paused(&store, "project:demo") && !paused(&store, "project:demo2"));
+        set_paused(&store, "project:demo", false).unwrap();
+        assert!(!paused(&store, "project:demo"));
     }
 }

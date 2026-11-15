@@ -1,7 +1,9 @@
 //! Events of the `eval` family (`ARCHITECTURE.md` 7.4, 7.8, P7-02).
 //!
-//! One kind so far, version 1, on the stream `eval:mode:<scope>`: `eval.mode_set` (a scope's learning mode moved:
-//! `off`, `observe`, `shadow`, `auto`). Not v1-visible.
+//! Version 1 kinds: `eval.mode_set` on the stream `eval:mode:<scope>` (a scope's learning mode moved: `off`,
+//! `observe`, `shadow`, `auto`) and `eval.audit_failed` on `eval:audit:<scope>` (the monthly sealed audit found the
+//! champion lineage worse than its ancestor of 30 days earlier, reverted it and paused the scope's promotions: the
+//! one needs-you item of the learning loop). Not v1-visible.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,13 +25,31 @@ pub struct ModeSet {
     pub at_us: i64,
 }
 
+/// The sealed audit failed: the scope was reverted and its promotions paused until the owner looks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditFailed {
+    pub scope: String,
+    /// The champion the audit found worse.
+    pub champion: String,
+    /// The ancestor of 30 days earlier it was compared with.
+    pub ancestor: String,
+    /// The best sealed-scored ancestor the scope reverted to.
+    pub reverted_to: String,
+    pub champion_score: f64,
+    pub ancestor_score: f64,
+    /// The needs-you item, in plain words.
+    pub needs_you: String,
+    pub at_us: i64,
+}
+
 /// Events of the `eval` family.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EvalEvent {
     ModeSet(ModeSet),
+    AuditFailed(AuditFailed),
 }
 
-const KINDS: &[(&str, u32)] = &[("eval.mode_set", EVAL_VER)];
+const KINDS: &[(&str, u32)] = &[("eval.mode_set", EVAL_VER), ("eval.audit_failed", EVAL_VER)];
 
 impl EventFamily for EvalEvent {
     const KINDS: &'static [(&'static str, u32)] = KINDS;
@@ -37,6 +57,7 @@ impl EventFamily for EvalEvent {
     fn kind(&self) -> &'static str {
         match self {
             EvalEvent::ModeSet(_) => KINDS[0].0,
+            EvalEvent::AuditFailed(_) => KINDS[1].0,
         }
     }
 
@@ -47,6 +68,7 @@ impl EventFamily for EvalEvent {
     fn payload(&self) -> Value {
         match self {
             EvalEvent::ModeSet(p) => serde_json::to_value(p).unwrap_or(Value::Null),
+            EvalEvent::AuditFailed(p) => serde_json::to_value(p).unwrap_or(Value::Null),
         }
     }
 
@@ -60,6 +82,12 @@ impl EventFamily for EvalEvent {
                         reason: e.to_string(),
                     })
             }
+            "eval.audit_failed" => AuditFailed::deserialize(payload)
+                .map(EvalEvent::AuditFailed)
+                .map_err(|e| DecodeError::BadPayload {
+                    kind: kind.to_string(),
+                    reason: e.to_string(),
+                }),
             _ => Err(DecodeError::UnknownKind(kind.to_string())),
         }
     }
@@ -81,5 +109,18 @@ mod tests {
         });
         assert_eq!(EvalEvent::decode(e.kind(), e.ver(), &e.payload()).unwrap(), e);
         assert!(!e.v1_visible());
+        let a = EvalEvent::AuditFailed(AuditFailed {
+            scope: "project:demo".into(),
+            champion: "c".repeat(64),
+            ancestor: "a".repeat(64),
+            reverted_to: "b".repeat(64),
+            champion_score: 0.5,
+            ancestor_score: 0.6,
+            needs_you: "reverted".into(),
+            at_us: 2,
+        });
+        assert_eq!(a.kind(), "eval.audit_failed");
+        assert_eq!(EvalEvent::decode(a.kind(), a.ver(), &a.payload()).unwrap(), a);
+        assert!(!a.v1_visible());
     }
 }

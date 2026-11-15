@@ -18,6 +18,9 @@ pub struct LearningChange {
     pub at: String,
     /// Whether this move is the scope's current state (only that one can be undone).
     pub current: bool,
+    /// Why, in plain words, when the move said ("rolled back because first-pass test failures rose after 9 cards").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
 }
 
 /// A list of changes.

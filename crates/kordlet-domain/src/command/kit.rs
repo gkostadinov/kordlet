@@ -2,8 +2,9 @@
 //!
 //! `SetChampion` moves a scope's pointer to a variant (or back to none). The caller (the gate, a monitor's rollback,
 //! the owner) has already stored and validated the variant in the content store; the domain checks the scope key and
-//! the hash's shape and keeps the history. The document on `kit:<scope>`: `scope`, `champion` and `history`, a list
-//! of `{variant, previous, reason, at_us}`.
+//! the hash's shape and keeps the history. A move may say why in plain words (`cause`, at most [`CAUSE_MAX`]
+//! characters, one line); a rollback must. The document on `kit:<scope>`: `scope`, `champion` and `history`, a list
+//! of `{variant, previous, reason, at_us, cause?}`.
 
 use kordlet_types::events::kit::{ChampionSet, KitEvent};
 use kordlet_types::{EntityDoc, Envelope, Event, Flags, IndexSpec, NewEvent, TsUs};
@@ -17,6 +18,8 @@ use crate::view::View;
 pub const KIND: &str = "kit";
 /// The most history entries a scope keeps.
 pub const HISTORY: usize = 50;
+/// The longest cause a move may carry.
+pub const CAUSE_MAX: usize = 500;
 
 /// Commands of the `kit` family.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +28,8 @@ pub enum Cmd {
         scope: String,
         variant: Option<String>,
         reason: String,
+        /// Why, in plain words; required for `rolled_back`.
+        cause: Option<String>,
         by: String,
         /// When set, the move applies only if the scope's latest move happened at this time (an undo of a change that
         /// is no longer the latest is refused instead of overwriting the newer one).
@@ -76,6 +81,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         scope,
         variant,
         reason,
+        cause,
         by,
         expect_latest_us,
     } = cmd;
@@ -87,6 +93,18 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
     }
     if !matches!(reason.as_str(), "promoted" | "rolled_back" | "owner") {
         return Err(Rejection::BadRequest("reason is promoted, rolled_back or owner".into()));
+    }
+    let cause = cause.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+    if cause
+        .as_deref()
+        .is_some_and(|c| c.chars().count() > CAUSE_MAX || c.chars().any(char::is_control))
+    {
+        return Err(Rejection::BadRequest(format!(
+            "a cause is one line of at most {CAUSE_MAX} characters"
+        )));
+    }
+    if reason == "rolled_back" && cause.is_none() {
+        return Err(Rejection::BadRequest("a rollback says why in plain words".into()));
     }
     if let Some(expected) = expect_latest_us {
         let latest = ctx
@@ -112,6 +130,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         previous: previous.clone(),
         reason,
         at_us: ctx.now.0,
+        cause,
     });
     let mut d = Decision::events(vec![NewEvent {
         stream: format!("{KIND}:{scope}"),
@@ -135,7 +154,11 @@ pub(crate) fn apply(doc: &mut EntityDoc, event: &KitEvent) {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    history.push(json!({"variant": e.variant, "previous": e.previous, "reason": e.reason, "at_us": e.at_us}));
+    let mut entry = json!({"variant": e.variant, "previous": e.previous, "reason": e.reason, "at_us": e.at_us});
+    if let Some(cause) = &e.cause {
+        entry["cause"] = json!(cause);
+    }
+    history.push(entry);
     if history.len() > HISTORY {
         history.drain(..history.len() - HISTORY);
     }
@@ -210,6 +233,7 @@ mod tests {
             scope: scope.into(),
             variant: variant.map(str::to_string),
             reason: reason.into(),
+            cause: (reason == "rolled_back").then(|| "first-pass test failures rose after 9 cards".to_string()),
             by: "gate".into(),
             expect_latest_us: None,
         };
@@ -232,6 +256,11 @@ mod tests {
             .unwrap();
         assert_eq!(doc["history"].as_array().unwrap().len(), 3);
         assert_eq!(doc["history"][2]["previous"], json!(b));
+        assert_eq!(
+            doc["history"][2]["cause"],
+            json!("first-pass test failures rose after 9 cards")
+        );
+        assert!(doc["history"][0].get("cause").is_none());
         assert!(run(&mut view, "project:../x", Some(&a), "promoted").is_err());
         assert!(run(&mut view, "project:demo", Some("nothex"), "promoted").is_err());
         assert!(run(&mut view, "project:demo", Some(&b), "because").is_err());

@@ -1,8 +1,10 @@
 //! Events of the `kit` family: champion pointers of kit scopes (`ARCHITECTURE.md` 7.2, 7.8, P7-01).
 //!
 //! One kind, version 1, on the stream `kit:<scope key>`: `kit.champion_set` (the scope's champion variant moved:
-//! promoted by the gate, rolled back by a monitor or the owner). The variants themselves live in the content store,
-//! addressed by their hash; only the pointer is journaled. Not v1-visible.
+//! promoted by the gate, rolled back by a monitor, the sealed audit or the owner). A move may carry its `cause` in
+//! plain words ("first-pass test failures rose above the champion's 20% after 9 cards"), which the Learning view
+//! shows; a payload without one decodes as `None`. The variants themselves live in the content store, addressed by
+//! their hash; only the pointer is journaled. Not v1-visible.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,6 +27,9 @@ pub struct ChampionSet {
     pub reason: String,
     /// When it took effect, microseconds.
     pub at_us: i64,
+    /// Why, in plain words, when the mover said (a rollback always does).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
 }
 
 /// Events of the `kit` family.
@@ -79,8 +84,22 @@ mod tests {
             previous: None,
             reason: "promoted".into(),
             at_us: 1,
+            cause: None,
         });
         assert_eq!(KitEvent::decode(e.kind(), e.ver(), &e.payload()).unwrap(), e);
         assert!(!e.v1_visible());
+        assert!(e.payload().get("cause").is_none(), "an absent cause is not written");
+        let back = KitEvent::ChampionSet(ChampionSet {
+            scope: "project:demo".into(),
+            variant: None,
+            previous: Some("a".repeat(64)),
+            reason: "rolled_back".into(),
+            at_us: 2,
+            cause: Some("first-pass test failures rose after 9 cards".into()),
+        });
+        assert_eq!(
+            KitEvent::decode(back.kind(), back.ver(), &back.payload()).unwrap(),
+            back
+        );
     }
 }
