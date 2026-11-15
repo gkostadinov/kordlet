@@ -1,6 +1,8 @@
 //! The owner's memory API (`BUILD_PLAN` P6-05): `GET /api/v2/memory/search`, `/memory/facts/<id>`,
 //! `/memory/disputes` and `/memory/notes`, `POST /api/v2/memory/import/knowledge` (notes the owner's machine read
-//! from a directory) and `GET /api/v2/memory/export/knowledge` (the notes memory generates), and the owner's
+//! from a directory), `POST /api/v2/memory/import/history` (v1 session-history rows the owner's machine read from v1's
+//! state, which become episodes of their projects) and `GET /api/v2/memory/export/knowledge` (the notes memory
+//! generates), and the owner's
 //! preferences (P6-03: `GET /api/v2/memory/preferences`, `POST /api/v2/memory/preferences/<id>/confirm`), over the
 //! controller's `memory.db`. Owner only; a session reads memory
 //! through the MCP tools of its participant token, under its own scope (`crate::mcp::tools_v2`).
@@ -15,7 +17,7 @@ use http::HeaderMap;
 use http::StatusCode;
 use kordlet_memory::acl::{Principal, Scope};
 use kordlet_memory::asof::AsOf;
-use kordlet_memory::facts::{Fact, Note};
+use kordlet_memory::facts::{Fact, Memory, Note};
 use kordlet_memory::import::knowledge::{NoteFile, note_name_ok};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -235,6 +237,35 @@ async fn post_import_knowledge(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct HistoryBody {
+    rows: Vec<Value>,
+}
+
+/// Imports v1 session-history rows into `m`: 1 to [`kordlet_memory::import::history::MAX_ROWS`] rows, each validated
+/// whole (a row with any field beyond the history fields is refused and counted, never stored in part).
+pub fn import_history(m: &Memory, rows: &[Value]) -> Result<Value, ApiError> {
+    use kordlet_memory::import::history::{MAX_ROWS, import_rows};
+    if rows.is_empty() || rows.len() > MAX_ROWS {
+        return Err(ApiError::BadRequest(format!("an import carries 1–{MAX_ROWS} rows")));
+    }
+    let got = import_rows(m.conn(), rows).map_err(|_| ApiError::Internal)?;
+    Ok(json!({"added": got.added, "updated": got.updated, "unchanged": got.unchanged, "refused": got.refused}))
+}
+
+async fn post_import_history(
+    State(state): State<AppState>,
+    caller: Identity,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<HistoryBody>,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    super::approvals::require_mutation_headers(&state, &headers)?;
+    let answer = store(&state)?.with(move |m| import_history(m, &body.rows)).await??;
+    Ok(json_reply(StatusCode::OK, &answer))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ExportQuery {
     scope: Option<String>,
 }
@@ -329,7 +360,35 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
         .route("/api/v2/memory/disputes", get(get_disputes))
         .route("/api/v2/memory/notes", get(get_notes))
         .route("/api/v2/memory/import/knowledge", post(post_import_knowledge))
+        .route("/api/v2/memory/import/history", post(post_import_history))
         .route("/api/v2/memory/export/knowledge", get(get_export_knowledge))
         .route("/api/v2/memory/preferences", get(get_preferences))
         .route("/api/v2/memory/preferences/{id}/confirm", post(post_confirm_preference))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(n: u8) -> Value {
+        json!({"session_key": format!("{n:02x}").repeat(32), "project": "demo", "provider": "codex",
+            "machine": "studio", "source_session_id": format!("thread-{n}"), "project_path": "/Users/example/demo",
+            "title": "Fix the login", "message_count": 3, "last_message_at": "2026-10-05T08:00:00Z",
+            "updated_at": "2026-10-05T08:00:00Z"})
+    }
+
+    #[test]
+    fn history_rows_import_once_and_a_row_with_body_text_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Memory::new(kordlet_memory::schema::open(&dir.path().join("memory.db")).unwrap());
+        let mut leaky = row(2);
+        leaky["text"] = json!("CANARY-api-history");
+        let got = import_history(&mem, &[row(1), leaky]).unwrap();
+        assert_eq!(got, json!({"added": 1, "updated": 0, "unchanged": 0, "refused": 1}));
+        let again = import_history(&mem, &[row(1)]).unwrap();
+        assert_eq!(again["unchanged"], 1);
+        assert!(matches!(import_history(&mem, &[]), Err(ApiError::BadRequest(_))));
+        let too_many = vec![row(1); kordlet_memory::import::history::MAX_ROWS + 1];
+        assert!(matches!(import_history(&mem, &too_many), Err(ApiError::BadRequest(_))));
+    }
 }

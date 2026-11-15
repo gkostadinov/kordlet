@@ -4,12 +4,16 @@
 //! - `kordlet import knowledge <dir>`: reads the `*.md` notes of a directory on this machine and sends them to the
 //!   controller, which records each line as an owner-stated fact (stale until re-verified); a line of an exported
 //!   note that was edited by hand comes back as a candidate, never a fact.
+//! - `kordlet import history <path-or-source>`: reads v1's session-history rows from v1's state on this machine (its
+//!   `controller.sqlite3`, or the state directory that holds it, as v1's store opens it) and sends their metadata
+//!   (title, counts, follow-up locator) to the controller, which records each as an episode of its project. No
+//!   conversation text is read or sent.
 //! - `kordlet export knowledge <dir>`: writes the notes memory generates into a directory on this machine.
 //! - `kordlet import archive [--machine] [--project] [--since] [--budget]`: queues the archive import on the machine
 //!   that hosts the private transcript reader (P6-06); the worker there reads, summarises and sends back summaries,
 //!   entities and locators only.
 //!
-//! The directory is always an argument.
+//! The directory or source is always an argument.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -200,6 +204,17 @@ pub fn import_command() -> Command {
                 .arg(json_flag()),
         ))
         .subcommand(with_endpoint_args(
+            Command::new("history")
+                .about("Import v1 session history as episodes of their projects (metadata only)")
+                .arg(
+                    Arg::new("source")
+                        .value_name("PATH-OR-SOURCE")
+                        .required(true)
+                        .help("v1's controller.sqlite3, or the v1 state directory that holds it"),
+                )
+                .arg(json_flag()),
+        ))
+        .subcommand(with_endpoint_args(
             Command::new("archive")
                 .about("Import archived conversations: summaries, entities and locators, read on the reader's machine")
                 .arg(
@@ -322,6 +337,42 @@ pub fn render_imported(body: &Value) -> String {
     out
 }
 
+/// The most rows `kordlet import history` sends in one request.
+pub const HISTORY_BATCH: usize = 200;
+
+/// One request's answer: the status and the JSON body, or why it was not sent.
+pub type Answer = Result<(u16, Value), String>;
+
+/// Sends the history rows in batches through `post` and adds up what each batch did; the first failure stops it.
+pub fn send_history(rows: &[Value], skipped: usize, post: &mut dyn FnMut(&Value) -> Answer) -> Result<Value, String> {
+    let mut total = json!({"added": 0, "updated": 0, "unchanged": 0, "refused": 0, "skipped": skipped});
+    for batch in rows.chunks(HISTORY_BATCH) {
+        match post(&json!({"rows": batch}))? {
+            (200, body) => {
+                for k in ["added", "updated", "unchanged", "refused"] {
+                    let sum = total[k].as_u64().unwrap_or(0) + body.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    total[k] = json!(sum);
+                }
+            }
+            (status, body) => return Err(super::ask::failure(status, &body)),
+        }
+    }
+    Ok(total)
+}
+
+/// What a history import did, in one line.
+pub fn render_history(body: &Value) -> String {
+    let n = |k: &str| body.get(k).and_then(Value::as_u64).unwrap_or(0);
+    format!(
+        "{} added, {} updated, {} unchanged, {} refused, {} skipped (no run or locator in v1).\n",
+        n("added"),
+        n("updated"),
+        n("unchanged"),
+        n("refused"),
+        n("skipped")
+    )
+}
+
 /// Runs the `import` command.
 pub fn import_run(matches: &ArgMatches) -> ExitCode {
     match matches.subcommand() {
@@ -343,6 +394,31 @@ pub fn import_run(matches: &ArgMatches) -> ExitCode {
                 &[200],
                 m.get_flag("json"),
                 render_imported,
+            )
+        }
+        Some(("history", m)) => {
+            let ep = match resolve(m) {
+                Ok(ep) => ep,
+                Err(code) => return code,
+            };
+            let source = Path::new(m.get_one::<String>("source").map(String::as_str).unwrap_or_default());
+            let read = match kordlet_memory::import::history::read_v1(source) {
+                Ok(read) if !read.rows.is_empty() => read,
+                Ok(_) => {
+                    eprintln!("kordlet: {} holds no v1 session history", source.display());
+                    return ExitCode::from(2);
+                }
+                Err(e) => {
+                    eprintln!("kordlet: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let mut post = |body: &Value| send(&ep, "/api/v2/memory/import/history", body, &new_key());
+            print(
+                send_history(&read.rows, read.skipped, &mut post).map(|total| (200, total)),
+                &[200],
+                m.get_flag("json"),
+                render_history,
             )
         }
         Some(("archive", m)) => {
@@ -472,6 +548,46 @@ mod tests {
         );
         assert!(text.contains("Queued the archive import of demo on macbook (run run-1)."));
         assert!(text.contains("web already has an archive import queued on macbook."));
+    }
+
+    #[test]
+    fn import_history_takes_its_source_as_an_argument_and_sends_rows_in_batches() {
+        assert!(import_command().try_get_matches_from(["import", "history"]).is_err());
+        let m = import_command()
+            .try_get_matches_from(["import", "history", "/Users/example/v1-state"])
+            .unwrap();
+        let (_, sub) = m.subcommand().unwrap();
+        assert_eq!(sub.get_one::<String>("source").unwrap(), "/Users/example/v1-state");
+        let rows: Vec<Value> = (0..HISTORY_BATCH + 5).map(|n| json!({"n": n})).collect();
+        let mut sizes = Vec::new();
+        let mut post = |body: &Value| {
+            let n = body["rows"].as_array().unwrap().len();
+            sizes.push(n);
+            Ok((200, json!({"added": n, "updated": 0, "unchanged": 0, "refused": 0})))
+        };
+        let total = send_history(&rows, 2, &mut post).unwrap();
+        assert_eq!(sizes, vec![HISTORY_BATCH, 5]);
+        assert_eq!(total["added"], HISTORY_BATCH + 5);
+        assert_eq!(
+            render_history(&total),
+            format!(
+                "{} added, 0 updated, 0 unchanged, 0 refused, 2 skipped (no run or locator in v1).\n",
+                HISTORY_BATCH + 5
+            )
+        );
+    }
+
+    #[test]
+    fn import_history_stops_at_the_first_refused_batch() {
+        let rows: Vec<Value> = (0..HISTORY_BATCH * 2).map(|n| json!({"n": n})).collect();
+        let mut calls = 0;
+        let mut post = |_: &Value| {
+            calls += 1;
+            Ok((403, json!({"error": {"code": "forbidden", "message": "owner only"}})))
+        };
+        let err = send_history(&rows, 0, &mut post).unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(err.contains("403"), "{err}");
     }
 
     #[test]

@@ -160,3 +160,52 @@ async fn only_the_owner_imports_and_only_plain_note_names_are_taken() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "an export is global or one project's");
 }
+
+#[tokio::test]
+async fn history_rows_become_episodes_once_and_only_the_owner_imports_them() {
+    let (_dir, router) = started();
+    let row = json!({"session_key": "ab".repeat(32), "project": "demo", "provider": "claude", "machine": "macbook",
+        "source_session_id": "sess-1", "project_path": "/Users/example/src/demo", "title": "Add a CSV export",
+        "message_count": 12, "last_message_at": "2026-10-02T10:00:00Z", "updated_at": "2026-10-02T10:00:00Z",
+        "run_id": "run-1", "card_id": "card-1"});
+    let body = json!({"rows": [row.clone()]});
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/api/v2/memory/import/history",
+        BRAIN,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, got) = call(
+        &router,
+        "POST",
+        "/api/v2/memory/import/history",
+        ADMIN,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got, json!({"added": 1, "updated": 0, "unchanged": 0, "refused": 0}));
+    let (_, again) = call(&router, "POST", "/api/v2/memory/import/history", ADMIN, Some(body)).await;
+    assert_eq!(
+        (again["added"].as_u64(), again["unchanged"].as_u64()),
+        (Some(0), Some(1))
+    );
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/api/v2/memory/import/history",
+        ADMIN,
+        Some(json!({"rows": []})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let extra = json!({"rows": [row], "body": "CANARY"});
+    let (status, _) = call(&router, "POST", "/api/v2/memory/import/history", ADMIN, Some(extra)).await;
+    assert!(
+        status.is_client_error(),
+        "a request with fields beyond rows is refused: {status}"
+    );
+}
