@@ -16,6 +16,20 @@
 //! | `{"op": "sign-release", "request"}` | `{"ok": true, "signed"}` (`crate::release::sign_fleet`) |
 //!
 //! A failure answers `{"ok": false, "error": "<cause>"}`.
+//!
+//! **The eval channel.** A second endpoint ([`EVAL_ENDPOINT_NAME`]) serves the eval role (`ARCHITECTURE.md` 7.4,
+//! 7.8), which writes back only the journaled pointer moves of its loop. It answers two ops and nothing else:
+//!
+//! | Request | Response |
+//! |---|---|
+//! | `{"op": "kit-doc", "scope"}` | `{"ok": true, "doc": <the kit:<scope> document or null>}` |
+//! | `{"op": "kit-command", "command": <kordlet_domain kit command, wire form>}` | `{"ok": true}` |
+//!
+//! A command is read strictly (`kit::Cmd::from_json`), must be one the eval plane may issue
+//! (`kit::Cmd::eval_may_issue`: a promotion with its canary, a canary phase move, a rollback, a pause), is
+//! journaled as the actor `eval` whatever `by` it claims, and is decided by the domain like any other. Its peer
+//! must run as the controller's user, as for the admin socket; an eval role under its own OS user needs a peer rule
+//! and a reachable directory that are not built yet.
 
 use std::path::Path;
 use std::time::Duration;
@@ -34,9 +48,61 @@ pub const ENDPOINT_NAME: &str = "admin";
 /// How long an admin command waits for the writer.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The eval channel's name inside the run directory.
+pub const EVAL_ENDPOINT_NAME: &str = "eval";
+/// The actor every command of the eval channel is journaled under.
+pub const EVAL_ACTOR: &str = "eval";
+
 /// The endpoint of the admin socket in a run directory.
 pub fn endpoint(dir: &Path) -> Endpoint {
     Endpoint::in_dir(dir, ENDPOINT_NAME)
+}
+
+/// The endpoint of the eval channel in a run directory.
+pub fn eval_endpoint(dir: &Path) -> Endpoint {
+    Endpoint::in_dir(dir, EVAL_ENDPOINT_NAME)
+}
+
+/// Answers one request of the eval channel: `kit-doc` and `kit-command` only. Blocking, like [`handle_request`].
+pub fn handle_eval_request(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Value {
+    let op = req.get("op").and_then(Value::as_str).unwrap_or_default();
+    match op {
+        "kit-doc" => {
+            let Some(scope) = req.get("scope").and_then(Value::as_str) else {
+                return error("kit-doc needs a scope");
+            };
+            let kind = kordlet_types::EntityKind::new(kordlet_domain::command::kit::KIND);
+            let doc = handle.live().doc(&kind, scope).map(|d| d.doc);
+            json!({"ok": true, "doc": doc.unwrap_or(Value::Null)})
+        }
+        "kit-command" => {
+            let Some(wire) = req.get("command") else {
+                return error("kit-command needs a command");
+            };
+            if wire.to_string().len() > kordlet_domain::command::kit::WIRE_MAX {
+                return error("the kit command is too large");
+            }
+            let mut cmd = match kordlet_domain::command::kit::Cmd::from_json(wire) {
+                Ok(c) => c,
+                Err(e) => return error(e),
+            };
+            if let Err(why) = cmd.eval_may_issue() {
+                return error(why);
+            }
+            cmd.set_by(EVAL_ACTOR);
+            let sub = Submission::new(Command::Kit(cmd), Actor::new(EVAL_ACTOR));
+            let submitted =
+                rt.block_on(async { tokio::time::timeout(COMMAND_TIMEOUT, handle.submit_detailed(sub)).await });
+            match submitted {
+                Ok(Ok(Reply::RejectedAfterCommit(r))) => error(format!("rejected: {}", r.status())),
+                Ok(Ok(_)) => json!({"ok": true}),
+                Ok(Err(e)) => error(e),
+                Err(_) => error("the writer did not answer in time"),
+            }
+        }
+        "" => error("the request has no op"),
+        other => error(format!("the eval channel does not serve {other:?}")),
+    }
 }
 
 /// Sends one admin request to a running controller (the client side of `kordlet admin`).
@@ -137,11 +203,35 @@ fn status(handle: &Handle) -> Value {
 /// It runs when the configuration names a run directory (`Config::run_dir`).
 pub fn service(deps: &ServiceDeps) -> Option<ServiceHandle> {
     let dir = deps.config.run_dir.clone()?;
-    let ep = endpoint(&dir);
+    let admin = serve_endpoint(deps, endpoint(&dir), "kordlet-admin-sock", handle_request)?;
+    // The eval channel is optional: without it the admin socket still serves.
+    let eval = serve_endpoint(deps, eval_endpoint(&dir), "kordlet-eval-sock", handle_eval_request);
+    let task = tokio::spawn(async move {
+        let _ = admin.await;
+        if let Some(e) = eval {
+            let _ = e.await;
+        }
+    });
+    Some(ServiceHandle {
+        name: SERVICE,
+        state: None,
+        task,
+    })
+}
+
+type Answer = fn(&Handle, &tokio::runtime::Handle, &Value) -> Value;
+
+/// Binds `ep` and serves it on its own thread until shutdown; the receiver resolves when the thread ends.
+fn serve_endpoint(
+    deps: &ServiceDeps,
+    ep: Endpoint,
+    thread_name: &str,
+    answer: Answer,
+) -> Option<tokio::sync::oneshot::Receiver<()>> {
     let listener = match ipc::bind(&ep) {
         Ok(l) => l,
         Err(e) => {
-            tracing::error!(error = %e, "could not bind the admin socket; admin commands are unavailable");
+            tracing::error!(error = %e, endpoint = thread_name, "could not bind a controller socket; it is unavailable");
             return None;
         }
     };
@@ -150,21 +240,19 @@ pub fn service(deps: &ServiceDeps) -> Option<ServiceHandle> {
     let rt = tokio::runtime::Handle::current();
     // Its own thread, not `spawn_blocking`: a runtime that is dropped without a shutdown never waits for it.
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-    let spawned = std::thread::Builder::new()
-        .name("kordlet-admin-sock".into())
-        .spawn(move || {
-            let served = handle.clone();
-            ipc::serve(
-                listener,
-                PeerRule::same_user(),
-                move |_peer: &kordlet_proc::PeerCred, req: Value| handle_request(&served, &rt, &req),
-            );
-            let _ = done_tx.send(());
-        });
+    let spawned = std::thread::Builder::new().name(thread_name.into()).spawn(move || {
+        let served = handle.clone();
+        ipc::serve(
+            listener,
+            PeerRule::same_user(),
+            move |_peer: &kordlet_proc::PeerCred, req: Value| answer(&served, &rt, &req),
+        );
+        let _ = done_tx.send(());
+    });
     let thread = match spawned {
         Ok(t) => std::sync::Mutex::new(Some(t)),
         Err(e) => {
-            tracing::error!(error = %e, "could not start the admin socket thread");
+            tracing::error!(error = %e, endpoint = thread_name, "could not start a controller socket thread");
             return None;
         }
     };
@@ -175,14 +263,7 @@ pub fn service(deps: &ServiceDeps) -> Option<ServiceHandle> {
             let _ = t.join();
         }
     }));
-    let task = tokio::spawn(async move {
-        let _ = done_rx.await;
-    });
-    Some(ServiceHandle {
-        name: SERVICE,
-        state: None,
-        task,
-    })
+    Some(done_rx)
 }
 
 /// Registration point: the projections this module contributes.

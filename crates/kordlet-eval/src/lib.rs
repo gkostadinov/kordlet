@@ -12,6 +12,7 @@ pub mod decision;
 pub mod gate;
 pub mod improver;
 pub mod isolation;
+pub mod kit_channel;
 pub mod ledger;
 pub mod mine;
 pub mod modes;
@@ -34,6 +35,7 @@ pub fn projections() -> Vec<Box<dyn kordlet_journal::Projection>> {
     all.extend(views::projection());
     all.extend(tracefs::projection());
     all.extend(isolation::projection());
+    all.extend(kit_channel::projection());
     all.extend(score::projection());
     all.extend(stats::projection());
     all.extend(gate::projection());
@@ -63,6 +65,7 @@ pub fn async_projections() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     all.extend(views::async_projection());
     all.extend(tracefs::async_projection());
     all.extend(isolation::async_projection());
+    all.extend(kit_channel::async_projection());
     all.extend(score::async_projection());
     all.extend(stats::async_projection());
     all.extend(gate::async_projection());

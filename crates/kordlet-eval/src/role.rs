@@ -24,8 +24,12 @@
 //! The role persists where a restart resumes (just before the first event of any card it still holds) and the modes
 //! the journal set, and observes again only the scopes whose cases changed, plus every scope once an hour.
 //!
-//! Every scope is observed here: the role never gates, never touches a kit and never writes to the journal. A scope
-//! set to `off` is skipped. In a scope the journal set to `shadow` or `auto`, on a custody-isolated host, the role
+//! Every scope is observed here. The role never gates and never writes to the journal itself: with the
+//! controller's run directory (`controller_run_dir`) it sends the loop's kit commands to the controller's eval
+//! endpoint (`crate::kit_channel`), which journals them as `eval` and refuses any other kind. Through it the role
+//! drives each scope in `auto`, and each scope with an open rollout, once per pass ([`crate::canary::drive`]): the
+//! rollout counts the live cards that finished on its candidate, graduates, settles or rolls back, a scope that left
+//! `auto` rolls back, and the sealed audit runs when due. A scope set to `off` is skipped. In a scope the journal set to `shadow` or `auto`, on a custody-isolated host, the role
 //! also runs the improver (`crate::improver`) at most every six hours ([`Observer::learning_mode`]): with a model
 //! ([`Observer::with_improver_model`]) its accepted proposals go to `eval.db`'s proposal store for the gate, and
 //! without one the step is skipped and counted (`skipped_model_steps`, and the loop fact `loop:improver:<scope>`).
@@ -35,8 +39,9 @@
 //! step waits for it. A scope the journal set to `shadow` or `auto` is refused on a
 //! host without custody isolation (and stays `observe`, recorded as refused); `auto` is refused too while the
 //! scope's stored power curve does not reach the target at its observed volume (`crate::modes::PowerEvidence`); on
-//! an isolated host it is otherwise recorded as not served yet, since candidate replays, the gate and the canary
-//! (P7-04, P7-05, P7-07) are not wired into this loop. With a verifier
+//! an isolated host its observations are otherwise recorded as not served yet, since candidate replays and the gate
+//! (P7-04, P7-05) are not wired into this loop: no gate decision reaches the canary, so no new canary starts. With a
+//! verifier
 //! lane ([`Observer::with_oracle_lane`], built by the binary from the `[[oracle]]` sources of the configuration) the
 //! loop measures each pending replay case's oracle against its accepted commit, with no candidate session, and moves
 //! the case to admitted, regression-only, `flaky` or refused by the corpus rules; a failed oracle run leaves it
@@ -55,7 +60,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use kordlet_net::LiveGrant;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::corpus::oracle::{CardRecord, CaseKind, CaseState, assess, build_cases, bundle, min_cases, scope_of};
 use crate::corpus::split::{GATE_DAYS, Split, assign_split};
@@ -81,6 +86,9 @@ pub struct EvalConfig {
     /// Dollars an improver session may spend on a metered account (`metered_eval_usd`): zero unless the owner
     /// raises it. Subscriptions are spent from their surplus only (`crate::budget`).
     pub metered_eval_usd: f64,
+    /// The controller's run directory, where its eval endpoint takes the loop's kit commands
+    /// (`crate::kit_channel`). Without it the role journals nothing and drives no canary.
+    pub controller_run_dir: Option<PathBuf>,
 }
 
 /// A project's oracle source: its mirror and the project's trusted checks (`{test_file}` in an argument runs the
@@ -122,6 +130,8 @@ struct RawConfig {
     lane_dir: Option<PathBuf>,
     #[serde(default)]
     metered_eval_usd: Option<f64>,
+    #[serde(default)]
+    controller_run_dir: Option<PathBuf>,
 }
 
 /// Parses the role's configuration file.
@@ -132,6 +142,9 @@ pub fn parse_config(text: &str) -> Result<EvalConfig, String> {
     }
     if raw.journal_dir.as_deref().is_some_and(|p| !p.is_absolute()) {
         return Err("journal_dir must be an absolute path".into());
+    }
+    if raw.controller_run_dir.as_deref().is_some_and(|p| !p.is_absolute()) {
+        return Err("controller_run_dir must be an absolute path".into());
     }
     if raw
         .lane_dir
@@ -168,6 +181,7 @@ pub fn parse_config(text: &str) -> Result<EvalConfig, String> {
         oracles: raw.oracle,
         lane_dir: raw.lane_dir,
         metered_eval_usd,
+        controller_run_dir: raw.controller_run_dir,
     })
 }
 
@@ -533,7 +547,17 @@ pub struct Observer {
     metered_eval_usd: f64,
     /// Per account, what improver sessions spent in its current window (`crate::budget::WindowSpend`).
     eval_spent: std::sync::Mutex<BTreeMap<String, crate::budget::WindowSpend>>,
+    /// The controller's eval endpoint; without it no kit command is journaled and no canary is driven.
+    kits: Option<Box<dyn crate::kit_channel::KitChannel>>,
+    /// Per scope, the live cards that finished since the canary last counted them (at most [`FINISHED_QUEUE`]).
+    finished: BTreeMap<String, Vec<crate::canary::Finished>>,
 }
+
+/// Where a scope's rollout is kept in `eval.db` (`crate::canary`).
+const ROLLOUT_FACT: &str = "loop:rollout:";
+
+/// The most finished cards held per scope for the canary while its channel is down; the oldest go first.
+pub const FINISHED_QUEUE: usize = 1_000;
 
 /// Oracle runs of one card that may fail before the role stops retrying it (it stays pending, unscored, and held:
 /// a restart measures it again). A lane that could not measure at all does not count.
@@ -571,7 +595,17 @@ impl Observer {
             improver: None,
             metered_eval_usd: 0.0,
             eval_spent: Default::default(),
+            kits: None,
+            finished: BTreeMap::new(),
         }
+    }
+
+    /// The observer with the controller's eval endpoint: in a scope in `auto` it drives the canary, the monitors
+    /// and the sealed audit (`crate::canary::drive`), and in any mode it rolls back an open rollout once the scope
+    /// leaves `auto`.
+    pub fn with_kit_channel(mut self, kits: Box<dyn crate::kit_channel::KitChannel>) -> Observer {
+        self.kits = Some(kits);
+        self
     }
 
     /// The observer with the owner's allowance for metered improver spend (`metered_eval_usd`; zero by default).
@@ -970,6 +1004,7 @@ impl Observer {
                 self.store
                     .retire_with_signals(&run, &scope, &signals, now_us)
                     .map_err(|e| e.to_string())?;
+                self.queue_finished(&scope, &card);
                 self.folded.drop_run(&run);
                 self.unscored.remove(&run);
                 self.waiting.remove(&run);
@@ -988,6 +1023,7 @@ impl Observer {
         for scope in scopes {
             self.observe_scope(&scope, now_us, source)?;
         }
+        self.drive_kits(now_us)?;
         for scope in std::mem::take(&mut self.folded.modes_dirty) {
             if let Some(mode) = self.folded.modes.get(&scope) {
                 self.store
@@ -1002,6 +1038,88 @@ impl Observer {
             .record_fact("loop:resume_seq", &self.folded.resume_after(self.cursor).to_string())
             .map_err(|e| e.to_string())?;
         Ok(report)
+    }
+
+    /// Holds a retired live card for the canary of its scope, when a channel can count it there.
+    fn queue_finished(&mut self, scope: &str, card: &CardRecord) {
+        let Some(started_us) = card.created_us.known().copied() else {
+            return;
+        };
+        if self.kits.is_none() || card.imported {
+            return;
+        }
+        let queue = self.finished.entry(scope.to_string()).or_default();
+        queue.push(crate::canary::Finished {
+            card_id: card.card_id.clone(),
+            started_us,
+            outcome: crate::kit_channel::outcome_of(card),
+        });
+        if queue.len() > FINISHED_QUEUE {
+            queue.drain(..queue.len() - FINISHED_QUEUE);
+        }
+    }
+
+    /// One canary pass ([`crate::canary::drive`]) for every scope that needs one: in `auto`, with a saved rollout
+    /// (to follow it, or roll it back once the scope left `auto`), or with finished cards waiting. A scope whose kit
+    /// document cannot be read is not driven this pass; its cards wait. No gate decision reaches the loop yet
+    /// (candidate replays are not wired), so no new canary starts here. What each pass did is the loop fact
+    /// `loop:kits:<scope>`.
+    fn drive_kits(&mut self, now_us: i64) -> Result<(), String> {
+        let Some(mut kits) = self.kits.take() else {
+            return Ok(());
+        };
+        let mut scopes: BTreeSet<String> = self
+            .folded
+            .modes
+            .keys()
+            .filter(|s| self.learning_mode(s) == Mode::Auto)
+            .cloned()
+            .collect();
+        scopes.extend(
+            self.store
+                .facts(ROLLOUT_FACT)
+                .into_iter()
+                .filter_map(|(k, _)| k.strip_prefix(ROLLOUT_FACT).map(str::to_string)),
+        );
+        scopes.extend(self.finished.keys().cloned());
+        let mut outcome = Ok(());
+        for scope in scopes {
+            let mode = self.learning_mode(&scope);
+            let fact = format!("loop:kits:{scope}");
+            if let Err(e) = kits.refresh(&scope) {
+                let note = json!({"at_us": now_us, "error": format!("the kit document cannot be read: {e}")});
+                if let Err(e) = self.store.record_fact(&fact, &note.to_string()) {
+                    outcome = Err(e.to_string());
+                }
+                continue;
+            }
+            let lineage = crate::kit_channel::lineage_of(kits.doc(&scope).as_ref());
+            let finished = self.finished.get(&scope).cloned().unwrap_or_default();
+            let note = match crate::canary::drive(
+                &self.store,
+                kits.as_mut(),
+                &scope,
+                mode,
+                None,
+                &finished,
+                &lineage,
+                kordlet_types::TsUs(now_us),
+            ) {
+                Ok(drove) => {
+                    self.finished.remove(&scope);
+                    json!({"at_us": now_us, "mode": mode.as_str(), "actions": drove.actions,
+                        "journaled": drove.journaled, "counted": finished.len()})
+                }
+                // The rollout was saved before its commands; the next pass repeats what the journal missed. The
+                // finished cards wait for it (a card is counted once: the rollout keeps which it saw).
+                Err(e) => json!({"at_us": now_us, "mode": mode.as_str(), "error": e.to_string()}),
+            };
+            if let Err(e) = self.store.record_fact(&fact, &note.to_string()) {
+                outcome = Err(e.to_string());
+            }
+        }
+        self.kits = Some(kits);
+        outcome
     }
 
     fn record_card(
@@ -1322,6 +1440,9 @@ pub fn run_with_lane(grant: LiveGrant, config: &Path, lane: LaneFactory<'_>) -> 
     let stop = Arc::new(AtomicBool::new(false));
     stop_on_signal(stop.clone());
     let mut observer = Observer::new(store, parsed.custody).with_metered_eval_usd(parsed.metered_eval_usd);
+    if let Some(run_dir) = parsed.controller_run_dir.as_deref() {
+        observer = observer.with_kit_channel(Box::new(crate::kit_channel::ControllerKits::new(run_dir)));
+    }
     match lane(&parsed) {
         Ok(Some(l)) => observer = observer.with_oracle_lane(l),
         Ok(None) => {}
@@ -1410,6 +1531,149 @@ mod tests {
             IsolationLevel::OsUser,
             "0700 keeps another user out"
         );
+    }
+
+    /// The controller's eval endpoint as the role sees it: the real domain deciding each command, shared so the
+    /// test can look; `down` makes every read fail.
+    struct FakeKits {
+        kits: Arc<std::sync::Mutex<crate::rollback::journal::Kits>>,
+        now: i64,
+        down: bool,
+    }
+
+    impl crate::canary::KitJournal for FakeKits {
+        fn doc(&self, scope: &str) -> Option<Value> {
+            use kordlet_domain::View;
+            let kits = self.kits.lock().unwrap();
+            kits.view.entity(kordlet_types::EntityKind::new("kit"), scope)
+        }
+        fn submit(&mut self, cmd: kordlet_domain::command::kit::Cmd) -> Result<(), String> {
+            cmd.eval_may_issue().map_err(str::to_string)?;
+            self.kits
+                .lock()
+                .unwrap()
+                .submit(cmd, self.now)
+                .map_err(|e| format!("{e:?}"))
+        }
+    }
+
+    impl crate::kit_channel::KitChannel for FakeKits {
+        fn refresh(&mut self, _scope: &str) -> Result<(), String> {
+            if self.down { Err("no controller".into()) } else { Ok(()) }
+        }
+    }
+
+    #[test]
+    fn the_role_rolls_back_an_open_canary_through_the_channel_once_the_scope_left_auto() {
+        use kordlet_domain::command::kit::Cmd;
+        const DAY: i64 = 86_400 * 1_000_000;
+        let scope = "project:demo";
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let kits = Arc::new(std::sync::Mutex::new(crate::rollback::journal::Kits::new()));
+        kits.lock()
+            .unwrap()
+            .submit(
+                Cmd::SetChampion {
+                    scope: scope.into(),
+                    variant: Some(a.clone()),
+                    reason: "owner".into(),
+                    cause: None,
+                    by: "owner".into(),
+                    expect_latest_us: None,
+                },
+                DAY,
+            )
+            .unwrap();
+        // An earlier pass in `auto` promoted `b` and opened its canary.
+        let decision = crate::gate::GateDecision::Pass {
+            reasons: vec!["G2a".into()],
+        };
+        let hist = crate::monitor::fixture::history(11);
+        let mut fake = FakeKits {
+            kits: kits.clone(),
+            now: 2 * DAY,
+            down: false,
+        };
+        crate::canary::drive(
+            &store,
+            &mut fake,
+            scope,
+            Mode::Auto,
+            Some(crate::canary::Gated {
+                candidate: &b,
+                decision: &decision,
+                history: &hist,
+            }),
+            &[],
+            &[],
+            kordlet_types::TsUs(2 * DAY),
+        )
+        .unwrap();
+        assert_eq!(
+            kits.lock().unwrap().pointer(scope).champion.as_deref(),
+            Some(b.as_str())
+        );
+
+        // The channel is down: the scope is not driven, and the pass still succeeds.
+        let mut o = Observer::new(store, Custody::SharedUser).with_kit_channel(Box::new(FakeKits {
+            kits: kits.clone(),
+            now: 3 * DAY,
+            down: true,
+        }));
+        o.pass(&mut Rows(Vec::new()), 3 * DAY).unwrap();
+        assert_eq!(
+            kits.lock().unwrap().pointer(scope).champion.as_deref(),
+            Some(b.as_str())
+        );
+        let fact = |o: &Observer| -> Value {
+            let key = format!("loop:kits:{scope}");
+            let v = o.store().facts(&key).into_iter().find(|(k, _)| *k == key).unwrap().1;
+            serde_json::from_str(&v).unwrap()
+        };
+        assert!(fact(&o)["error"].as_str().unwrap().contains("cannot be read"));
+
+        // With the channel up, the scope (never set to `auto` in this role's journal) rolls back to `a`.
+        o.kits = Some(Box::new(FakeKits {
+            kits: kits.clone(),
+            now: 3 * DAY + 1,
+            down: false,
+        }));
+        o.pass(&mut Rows(Vec::new()), 3 * DAY + 1).unwrap();
+        assert_eq!(
+            kits.lock().unwrap().pointer(scope).champion.as_deref(),
+            Some(a.as_str())
+        );
+        let note = fact(&o);
+        assert_eq!(note["mode"], "observe");
+        assert!(note["journaled"].as_u64().unwrap() >= 1, "{note}");
+        let last = kits.lock().unwrap().journaled.last().cloned().unwrap();
+        assert_eq!(
+            last.event.kind(),
+            "kit.champion_set",
+            "one pointer move, no second event to lose"
+        );
+        let doc = {
+            use kordlet_domain::View;
+            kits.lock()
+                .unwrap()
+                .view
+                .entity(kordlet_types::EntityKind::new("kit"), scope)
+                .unwrap()
+        };
+        assert_eq!(
+            doc["history"].as_array().unwrap().last().unwrap()["reason"],
+            "rolled_back"
+        );
+        assert_eq!(
+            doc["canary"]["phase"], "rolled_back",
+            "and it ends the rollout in the same fold"
+        );
+
+        // Nothing is left to do on the next pass.
+        o.pass(&mut Rows(Vec::new()), 3 * DAY + 2).unwrap();
+        assert_eq!(fact(&o)["journaled"], 0);
     }
 
     /// A source over fixed rows, for the pure tests.

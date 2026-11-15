@@ -1,0 +1,275 @@
+//! The eval role's channel to the controller for kit commands (`ARCHITECTURE.md` 7.4, 7.8, P7-07).
+//!
+//! The role writes back only the journaled pointer moves of its loop. It does so through the controller's eval
+//! endpoint (`kordlet_controller::admin_sock`, `eval` in the controller's run directory), which reads a scope's
+//! `kit` document (`kit-doc`) and takes one kit command at a time (`kit-command`, the domain's wire form). The
+//! controller journals each command as `eval` and decides it like any other: it refuses what the eval plane may not
+//! issue (moving a pointer except to roll back, lifting a pause).
+//!
+//! [`canary::KitJournal::doc`] answers `Option`, and a missing document reads as "no champion": a channel that
+//! failed to read would look like a pointer that moved. So the role reads each scope's document first
+//! ([`KitChannel::refresh`]) and drives the scope only when that read worked; [`canary::drive`] then sees that
+//! document, refreshed after every command the controller took. Once a refresh fails, the channel takes no more
+//! commands until the next refresh works, so the pass stops short and the next one picks up where it stopped.
+//!
+//! [`outcome_of`] turns a finished card's record into what the monitors count, and [`lineage_of`] reads a scope's
+//! champion lineage from its document for the sealed audit.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use kordlet_domain::command::kit::Cmd;
+use serde_json::{Value, json};
+
+use crate::audit::Ancestor;
+use crate::canary::KitJournal;
+use crate::corpus::oracle::CardRecord;
+use crate::monitor::CardOutcome;
+
+/// The controller endpoint's name inside its run directory (`kordlet_controller::admin_sock::EVAL_ENDPOINT_NAME`).
+pub const ENDPOINT_NAME: &str = "eval";
+
+/// A [`KitJournal`] whose documents are read ahead, so a failed read is never mistaken for an empty scope.
+pub trait KitChannel: KitJournal + Send {
+    /// Reads `scope`'s document now. An error means the scope must not be driven this pass.
+    fn refresh(&mut self, scope: &str) -> Result<(), String>;
+}
+
+/// The controller's eval endpoint.
+pub struct ControllerKits {
+    endpoint: kordlet_net::ipc::Endpoint,
+    docs: BTreeMap<String, Option<Value>>,
+    /// Set when a read failed after a command: no more commands until a refresh works.
+    broken: Option<String>,
+}
+
+impl ControllerKits {
+    /// The eval endpoint in the controller's run directory `run_dir`.
+    pub fn new(run_dir: &Path) -> ControllerKits {
+        ControllerKits {
+            endpoint: kordlet_net::ipc::Endpoint::in_dir(run_dir, ENDPOINT_NAME),
+            docs: BTreeMap::new(),
+            broken: None,
+        }
+    }
+
+    fn call(&self, req: &Value) -> Result<Value, String> {
+        let answer = kordlet_net::ipc::call(&self.endpoint, req).map_err(|e| format!("the controller: {e}"))?;
+        if answer.get("ok").and_then(Value::as_bool) == Some(true) {
+            Ok(answer)
+        } else {
+            Err(answer
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("the controller refused")
+                .to_string())
+        }
+    }
+
+    fn fetch(&self, scope: &str) -> Result<Option<Value>, String> {
+        let answer = self.call(&json!({"op": "kit-doc", "scope": scope}))?;
+        Ok(answer.get("doc").filter(|d| !d.is_null()).cloned())
+    }
+}
+
+impl KitJournal for ControllerKits {
+    fn doc(&self, scope: &str) -> Option<Value> {
+        self.docs.get(scope).cloned().flatten()
+    }
+
+    fn submit(&mut self, cmd: Cmd) -> Result<(), String> {
+        if let Some(why) = &self.broken {
+            return Err(format!("the channel could not read back the last command: {why}"));
+        }
+        let scope = cmd.scope().to_string();
+        self.call(&json!({"op": "kit-command", "command": cmd.to_json()}))?;
+        match self.fetch(&scope) {
+            Ok(doc) => {
+                self.docs.insert(scope, doc);
+            }
+            Err(e) => self.broken = Some(e),
+        }
+        Ok(())
+    }
+}
+
+impl KitChannel for ControllerKits {
+    fn refresh(&mut self, scope: &str) -> Result<(), String> {
+        let doc = self.fetch(scope)?;
+        self.docs.insert(scope.to_string(), doc);
+        self.broken = None;
+        Ok(())
+    }
+}
+
+/// Where the role finds the controller's eval endpoint: its run directory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChannelConfig {
+    pub run_dir: PathBuf,
+}
+
+/// What the monitors count for a finished card. A failure for infrastructure (a lost worker, a full disk, a
+/// provider outage) marks the card `infrastructure`, which the monitors leave out. The record carries no safety
+/// signal, so `critical_violation` is never set from it: a critical violation reaches the loop through the
+/// controller's own stop, not through this record.
+pub fn outcome_of(card: &CardRecord) -> CardOutcome {
+    let implement: Vec<_> = card.steps.iter().filter(|s| s.stage == "implement").collect();
+    let first = implement.iter().min_by_key(|s| s.cycle);
+    let failed_codes: Vec<&str> = card.steps.iter().filter_map(|s| s.failure.as_deref()).collect();
+    let infrastructure = !failed_codes.is_empty() && failed_codes.iter().all(|c| crate::mine::is_infrastructure(c));
+    let failed = matches!(card.status.as_str(), "failed" | "blocked") && !infrastructure;
+    let time_to_done_s = card
+        .created_us
+        .known()
+        .map(|c| (card.closed_us.saturating_sub(*c)).max(0) as f64 / 1e6)
+        .unwrap_or(0.0);
+    CardOutcome {
+        first_pass_ok: first.is_some_and(|s| s.status == "completed" && s.failure.is_none()),
+        findings: card.steps.iter().any(|s| s.findings),
+        repair_rounds: implement.iter().filter(|s| s.cycle > 0).count() as u32,
+        failed,
+        infrastructure: infrastructure && card.status != "completed",
+        owner_touches: card.owner_touches.len() as u32,
+        time_to_done_s,
+        critical_violation: false,
+    }
+}
+
+/// A scope's champion lineage from its `kit` document, oldest first and the champion last: each pointer move to a
+/// variant, with when it moved. Sealed scores are not in the document; they stay with the sealed material, so each
+/// [`Ancestor::sealed`] is none here and the audit compares nothing until they are scored.
+pub fn lineage_of(doc: Option<&Value>) -> Vec<Ancestor> {
+    let Some(history) = doc.and_then(|d| d.get("history")).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    history
+        .iter()
+        .filter_map(|h| {
+            Some(Ancestor {
+                kit: h.get("variant")?.as_str()?.to_string(),
+                since_us: h.get("at_us")?.as_i64()?,
+                sealed: None,
+            })
+        })
+        .collect()
+}
+
+/// Registration point: the projections this module contributes.
+pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
+    Vec::new()
+}
+
+/// Registration point: the projections with their own database this module contributes.
+pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::corpus::oracle::{Field, StepRecord};
+
+    fn step(stage: &str, status: &str, failure: Option<&str>, cycle: u64, findings: bool) -> StepRecord {
+        StepRecord {
+            id: format!("{stage}-{cycle}"),
+            stage: stage.into(),
+            status: status.into(),
+            findings,
+            approved: false,
+            failure: failure.map(str::to_string),
+            cycle,
+            started_us: None,
+            minutes: None,
+        }
+    }
+
+    fn card(status: &str, steps: Vec<StepRecord>) -> CardRecord {
+        CardRecord {
+            card_id: "card-1".into(),
+            run_id: "run-1".into(),
+            project: Field::Known("demo".into()),
+            executor: Field::Known("claude".into()),
+            status: status.into(),
+            task: "t".into(),
+            created_us: Field::Known(1_000_000),
+            closed_us: 61_000_000,
+            base: Field::Unknown,
+            accepted: Field::Unknown,
+            changed_files: Vec::new(),
+            accepted_diff: Vec::new(),
+            checks: Vec::new(),
+            steps,
+            kit: "k".into(),
+            imported: false,
+            owner_touches: vec!["retry".into()],
+        }
+    }
+
+    #[test]
+    fn a_finished_card_becomes_what_the_monitors_count() {
+        let clean = outcome_of(&card(
+            "completed",
+            vec![
+                step("implement", "completed", None, 0, false),
+                step("review", "completed", None, 0, false),
+            ],
+        ));
+        assert!(clean.first_pass_ok && !clean.failed && !clean.infrastructure && !clean.findings);
+        assert_eq!(clean.repair_rounds, 0);
+        assert_eq!(clean.owner_touches, 1);
+        assert_eq!(clean.time_to_done_s, 60.0);
+        assert!(!clean.critical_violation);
+
+        let repaired = outcome_of(&card(
+            "completed",
+            vec![
+                step("implement", "failed", Some("tests_failed"), 0, false),
+                step("review", "completed", None, 0, true),
+                step("implement", "completed", None, 1, false),
+            ],
+        ));
+        assert!(!repaired.first_pass_ok && repaired.findings && !repaired.failed);
+        assert_eq!(repaired.repair_rounds, 1);
+
+        let lost = outcome_of(&card(
+            "failed",
+            vec![step("implement", "failed", Some("worker_lost"), 0, false)],
+        ));
+        assert!(
+            lost.infrastructure && !lost.failed,
+            "a lost worker is not the kit's failure"
+        );
+        let broken = outcome_of(&card(
+            "failed",
+            vec![
+                step("implement", "failed", Some("worker_lost"), 0, false),
+                step("implement", "failed", Some("tests_failed"), 1, false),
+            ],
+        ));
+        assert!(broken.failed && !broken.infrastructure);
+    }
+
+    #[test]
+    fn the_lineage_is_the_pointer_history_oldest_first_without_sealed_scores() {
+        let doc = json!({"history": [
+            {"variant": "a", "previous": null, "reason": "promoted", "at_us": 1},
+            {"variant": null, "previous": "a", "reason": "rolled_back", "at_us": 2, "cause": "x"},
+            {"variant": "b", "previous": null, "reason": "promoted", "at_us": 3},
+        ]});
+        let lineage = lineage_of(Some(&doc));
+        assert_eq!(
+            lineage.iter().map(|a| a.kit.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert!(lineage.iter().all(|a| a.sealed.is_none()));
+        assert!(lineage_of(None).is_empty());
+    }
+
+    #[test]
+    fn a_channel_with_no_controller_refuses_to_refresh_and_reads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut kits = ControllerKits::new(dir.path());
+        assert!(kits.refresh("project:demo").is_err());
+        assert_eq!(kits.doc("project:demo"), None);
+    }
+}

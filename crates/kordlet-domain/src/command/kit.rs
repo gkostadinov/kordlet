@@ -26,6 +26,7 @@
 use kordlet_types::events::eval::{AuditFailed, EvalEvent};
 use kordlet_types::events::kit::{CanarySet, ChampionSet, KitEvent, PromotionsSet};
 use kordlet_types::{EntityDoc, Envelope, Event, Flags, IndexSpec, NewEvent, TsUs};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::config::Config;
@@ -693,6 +694,266 @@ pub fn indexes() -> Vec<IndexSpec> {
         columns: &["paused"],
         extract: by_pause,
     }]
+}
+
+// ---- The wire form, for the eval role's channel. ----
+
+/// The longest JSON a kit command may arrive as.
+pub const WIRE_MAX: usize = 16 * 1024;
+
+fn wire_str(o: &Map<String, Value>, key: &str) -> Result<String, String> {
+    o.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("{key} must be a string"))
+}
+
+fn wire_opt_str(o: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match o.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("{key} must be a string or null")),
+    }
+}
+
+fn wire_opt_i64(o: &Map<String, Value>, key: &str) -> Result<Option<i64>, String> {
+    match o.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be an integer or null")),
+    }
+}
+
+impl Cmd {
+    /// The command as one JSON object (`{"op": "set_champion" | "start_canary" | "set_canary" | "set_promotions",
+    /// ...the fields}`), for a client outside the controller process. [`Cmd::from_json`] reads it back.
+    pub fn to_json(&self) -> Value {
+        match self {
+            Cmd::SetChampion {
+                scope,
+                variant,
+                reason,
+                cause,
+                by,
+                expect_latest_us,
+            } => json!({"op": "set_champion", "scope": scope, "variant": variant, "reason": reason,
+                "cause": cause, "by": by, "expect_latest_us": expect_latest_us}),
+            Cmd::StartCanary {
+                scope,
+                candidate,
+                cause,
+                by,
+                expect_latest_us,
+            } => json!({"op": "start_canary", "scope": scope, "candidate": candidate, "cause": cause, "by": by,
+                "expect_latest_us": expect_latest_us}),
+            Cmd::SetCanary {
+                scope,
+                candidate,
+                phase,
+                cause,
+                by,
+            } => json!({"op": "set_canary", "scope": scope, "candidate": candidate, "phase": phase,
+                "cause": cause, "by": by}),
+            Cmd::SetPromotions {
+                scope,
+                paused,
+                needs_you,
+                audit,
+                by,
+            } => json!({"op": "set_promotions", "scope": scope, "paused": paused, "needs_you": needs_you,
+                "audit": audit.as_deref().map(|a| serde_json::to_value(a).unwrap_or(Value::Null)), "by": by}),
+        }
+    }
+
+    /// Reads a command written by [`Cmd::to_json`]. Strict: an unknown op, an unknown key or a field of the wrong
+    /// type is refused, so a client cannot smuggle a field the domain would silently ignore. The domain still decides
+    /// the command as it decides every other.
+    pub fn from_json(v: &Value) -> Result<Cmd, String> {
+        let o = v.as_object().ok_or("a kit command must be a JSON object")?;
+        let op = o.get("op").and_then(Value::as_str).ok_or("a kit command needs an op")?;
+        let allowed: &[&str] = match op {
+            "set_champion" => &["op", "scope", "variant", "reason", "cause", "by", "expect_latest_us"],
+            "start_canary" => &["op", "scope", "candidate", "cause", "by", "expect_latest_us"],
+            "set_canary" => &["op", "scope", "candidate", "phase", "cause", "by"],
+            "set_promotions" => &["op", "scope", "paused", "needs_you", "audit", "by"],
+            other => return Err(format!("unknown kit command {other:?}")),
+        };
+        if let Some(k) = o.keys().find(|k| !allowed.contains(&k.as_str())) {
+            return Err(format!("unknown key {k:?} in {op}"));
+        }
+        Ok(match op {
+            "set_champion" => Cmd::SetChampion {
+                scope: wire_str(o, "scope")?,
+                variant: wire_opt_str(o, "variant")?,
+                reason: wire_str(o, "reason")?,
+                cause: wire_opt_str(o, "cause")?,
+                by: wire_str(o, "by")?,
+                expect_latest_us: wire_opt_i64(o, "expect_latest_us")?,
+            },
+            "start_canary" => Cmd::StartCanary {
+                scope: wire_str(o, "scope")?,
+                candidate: wire_str(o, "candidate")?,
+                cause: wire_opt_str(o, "cause")?,
+                by: wire_str(o, "by")?,
+                expect_latest_us: wire_opt_i64(o, "expect_latest_us")?,
+            },
+            "set_canary" => Cmd::SetCanary {
+                scope: wire_str(o, "scope")?,
+                candidate: wire_str(o, "candidate")?,
+                phase: wire_str(o, "phase")?,
+                cause: wire_opt_str(o, "cause")?,
+                by: wire_str(o, "by")?,
+            },
+            _ => Cmd::SetPromotions {
+                scope: wire_str(o, "scope")?,
+                paused: o
+                    .get("paused")
+                    .and_then(Value::as_bool)
+                    .ok_or("paused must be a boolean")?,
+                needs_you: wire_opt_str(o, "needs_you")?,
+                audit: match o.get("audit") {
+                    None | Some(Value::Null) => None,
+                    Some(a) => Some(Box::new(
+                        AuditFailed::deserialize(a).map_err(|e| format!("audit is not an audit record: {e}"))?,
+                    )),
+                },
+                by: wire_str(o, "by")?,
+            },
+        })
+    }
+
+    /// The scope the command acts on.
+    pub fn scope(&self) -> &str {
+        match self {
+            Cmd::SetChampion { scope, .. }
+            | Cmd::StartCanary { scope, .. }
+            | Cmd::SetCanary { scope, .. }
+            | Cmd::SetPromotions { scope, .. } => scope,
+        }
+    }
+
+    /// Sets who issued the command (`by`), for a channel that knows its peer better than the peer's own claim.
+    pub fn set_by(&mut self, who: &str) {
+        match self {
+            Cmd::SetChampion { by, .. }
+            | Cmd::StartCanary { by, .. }
+            | Cmd::SetCanary { by, .. }
+            | Cmd::SetPromotions { by, .. } => *by = who.to_string(),
+        }
+    }
+
+    /// Whether the eval plane may issue this command through its channel: a promotion with its canary, a canary
+    /// phase move, a rollback (`SetChampion` with `rolled_back` and its cause) and a pause. Moving a pointer for
+    /// another reason and lifting a pause stay the owner's.
+    pub fn eval_may_issue(&self) -> Result<(), &'static str> {
+        match self {
+            Cmd::StartCanary { .. } | Cmd::SetCanary { .. } => Ok(()),
+            Cmd::SetChampion { reason, .. } if reason == "rolled_back" => Ok(()),
+            Cmd::SetChampion { .. } => Err("the eval plane moves a pointer only to roll back"),
+            Cmd::SetPromotions { paused: true, .. } => Ok(()),
+            Cmd::SetPromotions { .. } => Err("only the owner resumes promotions"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    fn audit() -> AuditFailed {
+        AuditFailed {
+            scope: "project:demo".into(),
+            champion: "c".repeat(64),
+            ancestor: "a".repeat(64),
+            reverted_to: Some("b".repeat(64)),
+            needs_you: "reverted".into(),
+            at_us: 5,
+        }
+    }
+
+    fn all() -> Vec<Cmd> {
+        vec![
+            Cmd::SetChampion {
+                scope: "project:demo".into(),
+                variant: Some("a".repeat(64)),
+                reason: "rolled_back".into(),
+                cause: Some("first-pass failures rose".into()),
+                by: "eval".into(),
+                expect_latest_us: Some(7),
+            },
+            Cmd::SetChampion {
+                scope: "project:demo".into(),
+                variant: None,
+                reason: "owner".into(),
+                cause: None,
+                by: "owner".into(),
+                expect_latest_us: None,
+            },
+            Cmd::StartCanary {
+                scope: "project:demo".into(),
+                candidate: "b".repeat(64),
+                cause: None,
+                by: "eval".into(),
+                expect_latest_us: Some(3),
+            },
+            Cmd::SetCanary {
+                scope: "project:demo".into(),
+                candidate: "b".repeat(64),
+                phase: "probation".into(),
+                cause: Some("15 cards".into()),
+                by: "eval".into(),
+            },
+            Cmd::SetPromotions {
+                scope: "project:demo".into(),
+                paused: true,
+                needs_you: Some("look".into()),
+                audit: Some(Box::new(audit())),
+                by: "eval".into(),
+            },
+            Cmd::SetPromotions {
+                scope: "project:demo".into(),
+                paused: false,
+                needs_you: None,
+                audit: None,
+                by: "owner".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn every_kit_command_round_trips_through_its_wire_form() {
+        for c in all() {
+            assert_eq!(Cmd::from_json(&c.to_json()).unwrap(), c);
+            assert_eq!(c.scope(), "project:demo");
+        }
+    }
+
+    #[test]
+    fn the_wire_form_refuses_unknown_ops_keys_and_wrong_types() {
+        let mut v = all()[2].to_json();
+        v["extra"] = json!(1);
+        assert!(Cmd::from_json(&v).unwrap_err().contains("unknown key"));
+        assert!(Cmd::from_json(&json!({"op": "delete_everything"})).is_err());
+        assert!(Cmd::from_json(&json!({"op": "start_canary", "scope": 1, "candidate": "x", "by": "e"})).is_err());
+        assert!(Cmd::from_json(&json!({"op": "set_promotions", "scope": "s", "paused": "yes", "by": "e"})).is_err());
+        assert!(
+            Cmd::from_json(&json!({"op": "set_promotions", "scope": "s", "paused": true, "by": "e",
+            "audit": {"scope": "s"}}))
+            .is_err()
+        );
+        assert!(Cmd::from_json(&json!(["op"])).is_err());
+    }
+
+    #[test]
+    fn the_eval_plane_may_roll_back_promote_and_pause_but_not_move_or_resume() {
+        let allowed: Vec<bool> = all().iter().map(|c| c.eval_may_issue().is_ok()).collect();
+        assert_eq!(allowed, vec![true, false, true, true, true, false]);
+        let mut c = all()[1].clone();
+        c.set_by("eval");
+        assert!(matches!(c, Cmd::SetChampion { ref by, .. } if by == "eval"));
+    }
 }
 
 #[cfg(test)]

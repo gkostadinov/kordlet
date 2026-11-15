@@ -104,6 +104,11 @@ fn matches_any(code: &str, list: &[&str]) -> bool {
         .any(|w| code == *w || leaf == *w || code.starts_with(&format!("{w}.")))
 }
 
+/// Whether a failure code is infrastructure (a lost worker, a full disk, a provider outage), by [`INFRASTRUCTURE`].
+pub fn is_infrastructure(code: &str) -> bool {
+    matches_any(code, INFRASTRUCTURE)
+}
+
 /// The signals of one finished card: failed steps by failure code, review findings, repair rounds and owner
 /// touches, each costed in minutes (one when the record has no duration). Infrastructure failures are left out.
 /// Every part of a key is code-like or [`UNCLASSIFIED`], and so is the key.
