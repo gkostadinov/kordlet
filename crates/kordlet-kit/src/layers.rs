@@ -11,6 +11,8 @@
 //! - `hooks/hooks.toml` unions by id with deny winning (`crate::hooks::union`);
 //! - every other TOML file merges key-wise (tables recursively, anything else replaced) and is then clamped by the
 //!   frozen bounds ([`frozen_bounds`]); each clamp is recorded in [`ResolvedKit::clamps`] so it can be logged;
+//!   `recovery.toml` merges its ladder lists by name ([`merge_recovery`]), so a layer's ladder replaces only the
+//!   ladder for its own failure code (or class default) and never drops the others;
 //! - `scripts/` and every executable file come from L0 only; `kit.toml` is rewritten for the resolved tree.
 //!
 //! [`resolve`] reads the champion of each scope at a point in time from the [`KitStore`] and merges them with the
@@ -319,6 +321,40 @@ fn merge_toml(base: &mut toml::Table, over: &toml::Table) {
     }
 }
 
+/// The ladder lists of `recovery.toml` and the key that names each entry.
+const RECOVERY_LISTS: [(&str, &str); 2] = [("ladder", "code"), ("class", "class")];
+
+/// [`merge_toml`] for `recovery.toml`: an entry of `[[ladder]]` (or `[[class]]`) replaces the less specific entry with
+/// the same `code` (or `class`) in place, or is added after them; every other key merges as in any TOML file.
+fn merge_recovery(base: &mut toml::Table, over: &toml::Table) {
+    let mut rest = over.clone();
+    for (list, name) in RECOVERY_LISTS {
+        let Some(toml::Value::Array(entries)) = over.get(list) else {
+            continue;
+        };
+        rest.remove(list);
+        if !matches!(base.get(list), Some(toml::Value::Array(_))) {
+            base.insert(list.to_string(), toml::Value::Array(Vec::new()));
+        }
+        let Some(toml::Value::Array(target)) = base.get_mut(list) else {
+            continue;
+        };
+        for entry in entries {
+            let id = entry.get(name).and_then(toml::Value::as_str);
+            let slot = id.and_then(|id| {
+                target
+                    .iter()
+                    .position(|t| t.get(name).and_then(toml::Value::as_str) == Some(id))
+            });
+            match slot {
+                Some(i) => target[i] = entry.clone(),
+                None => target.push(entry.clone()),
+            }
+        }
+    }
+    merge_toml(base, &rest);
+}
+
 fn table_at<'a>(t: &'a mut toml::Table, parts: &[&str]) -> Option<&'a mut toml::Table> {
     match parts.split_first() {
         None => Some(t),
@@ -427,7 +463,11 @@ pub fn merge(layers: &[(Layer, String, &KitTree)]) -> ResolvedKit {
     for (path, versions) in toml_versions {
         let mut merged = toml::Table::new();
         for v in &versions {
-            merge_toml(&mut merged, v);
+            if path == "recovery.toml" {
+                merge_recovery(&mut merged, v);
+            } else {
+                merge_toml(&mut merged, v);
+            }
         }
         clamp(&path, &mut merged, &mut clamps);
         // A table that cannot be written back keeps the least specific layer's file rather than becoming empty.
@@ -599,6 +639,58 @@ mod tests {
         );
         let routing: toml::Table = toml::from_str(r.tree.get("routing.toml").unwrap().as_str().unwrap()).unwrap();
         assert_eq!(routing["exploration_pct"].as_float(), Some(2.0), "tuning down is kept");
+    }
+
+    // P7-01: one layer's ladder replaces only its own code's ladder; the builtin's other ladders and class defaults,
+    // and a less specific layer's ladder for another code, stay.
+    #[test]
+    fn recovery_ladders_merge_by_code_across_layers() {
+        let ladder = |code: &str, remedy: &str| {
+            format!("[[ladder]]\ncode = \"{code}\"\nremedies = [\"{remedy}\"]\nbudget = \"code\"\n")
+        };
+        let l0_text = format!(
+            "[budgets]\ncode = 6\n{}{}[[class]]\nclass = \"code\"\nremedies = [\"repair_turn\"]\nbudget = \"code\"\n",
+            ladder("code.tests_failed", "repair_turn"),
+            ladder("code.build_failed", "repair_turn")
+        );
+        let l1_text = ladder("code.build_failed", "escalate_role");
+        let l3_text = format!(
+            "[budgets]\ncode = 4\n{}",
+            ladder("code.tests_failed", "owner_item:owner.budget")
+        );
+        let l0 = tree(Layer::L0, &[("recovery.toml", l0_text.as_str())]);
+        let l1 = tree(Layer::L1, &[("recovery.toml", l1_text.as_str())]);
+        let l3 = tree(Layer::L3, &[("recovery.toml", l3_text.as_str())]);
+        let r = resolved(&[(Layer::L0, l0), (Layer::L1, l1), (Layer::L3, l3)]);
+        let rec: toml::Table = toml::from_str(r.tree.get("recovery.toml").unwrap().as_str().unwrap()).unwrap();
+        let remedies: Vec<(String, String)> = rec["ladder"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| {
+                (
+                    l["code"].as_str().unwrap().to_string(),
+                    l["remedies"][0].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            remedies,
+            [
+                ("code.tests_failed".to_string(), "owner_item:owner.budget".to_string()),
+                ("code.build_failed".to_string(), "escalate_role".to_string()),
+            ]
+        );
+        assert_eq!(rec["class"].as_array().unwrap().len(), 1, "the class default stays");
+        assert_eq!(rec["budgets"]["code"].as_integer(), Some(4));
+        // Any other TOML file still replaces a list whole.
+        let other = |t: &str| tree(Layer::L0, &[("scheduler.toml", t)]);
+        let r = resolved(&[
+            (Layer::L0, other("[[w]]\nid = \"a\"\n[[w]]\nid = \"b\"\n")),
+            (Layer::L1, tree(Layer::L1, &[("scheduler.toml", "[[w]]\nid = \"a\"\n")])),
+        ]);
+        let t: toml::Table = toml::from_str(r.tree.get("scheduler.toml").unwrap().as_str().unwrap()).unwrap();
+        assert_eq!(t["w"].as_array().unwrap().len(), 1);
     }
 
     #[test]

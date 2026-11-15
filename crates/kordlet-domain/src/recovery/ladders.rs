@@ -2,15 +2,23 @@
 //!
 //! For each failure code the policy holds an ordered ladder of remedies with a budget class: code-specific ladders
 //! first, then one default per failure class, so every code in `kordlet_types::failure::CODES` has one. The table is
-//! the card's kit's [`KIT_FILE`] when a champion layer resolves for it and the file parses ([`apply_on`]), else
-//! `kits/builtin/recovery.toml`, compiled in ([`apply`]); either way its budgets are clamped by the frozen ceilings
-//! here, when parsed and again when applied, so a kit narrows below them and never above. A ladder ends in
+//! the card's kit's [`KIT_FILE`] when a champion layer resolves for it and the file passes [`parse_variant`]
+//! ([`apply_on`]), else `kits/builtin/recovery.toml`, compiled in ([`apply`]); either way its budgets are clamped by
+//! the frozen ceilings here, when parsed and again when applied. A ladder ends in
 //! success (a remedy that works), a wait (`park_until`), or one of the six owner stops (`owner_item:<class>`); a ladder
 //! that ends in an owner decision names the default taken after a bounded wait.
 //!
 //! [`step`] walks a ladder from the first remedy not yet used for the failure's lineage and maps it to the v1 recovery
 //! action the wrapper already performs. Waits consume no budget. [`renew`] is the one policy renewal of a budget
 //! while progress is being made.
+//!
+//! A kit never makes recovery longer or less bounded than the builtin. A variant's table is the builtin's with the
+//! variant's entries laid over it (budgets by class, ladders by code, class defaults by class), and every ladder it
+//! changes ([`admissible`]) keeps the builtin's budget class for that code, uses a wait remedy only where the builtin
+//! ladder for that code already waits, and ends in a wait or a stop when its budget is zero. Applied, a changed ladder
+//! is strict: a limit of zero is zero attempts (the builtin's `none` ladders keep their meaning only as the builtin
+//! wrote them), the decision keeps v1's budget label so v1's own totals (infrastructure 8, code repairs, replans)
+//! still count it, and a replan counts as one against the replan ceiling whatever ladder produced it.
 //!
 //! This file is a frozen safety surface (`frozen.d/`): the ceilings and the stop rule live here.
 
@@ -146,6 +154,19 @@ pub struct Table {
     pub by_class: BTreeMap<String, Ladder>,
 }
 
+/// A kit variant's ladder table, as written: every part may be left out.
+#[derive(Debug, Deserialize)]
+struct RawOverlay {
+    #[serde(default)]
+    budgets: BTreeMap<String, i64>,
+    #[serde(default)]
+    ladder: Vec<RawLadder>,
+    #[serde(default)]
+    class: Vec<RawLadder>,
+}
+
+const BUILTIN_TEXT: &str = include_str!("../../../../kits/builtin/recovery.toml");
+
 fn ceiling(budget: &str) -> Option<i64> {
     CEILINGS.iter().find(|(name, _)| *name == budget).map(|(_, c)| *c)
 }
@@ -183,6 +204,10 @@ fn ladder(raw: &RawLadder, budgets: &BTreeMap<String, i64>) -> Result<Ladder, St
 /// Parses a ladder table.
 pub fn parse(text: &str) -> Result<Table, String> {
     let raw: RawTable = toml::from_str(text).map_err(|e| e.to_string())?;
+    table_of(&raw)
+}
+
+fn table_of(raw: &RawTable) -> Result<Table, String> {
     let mut table = Table {
         by_code: BTreeMap::new(),
         by_class: BTreeMap::new(),
@@ -198,11 +223,86 @@ pub fn parse(text: &str) -> Result<Table, String> {
     Ok(table)
 }
 
+/// Lays `overlay` over `entries` by the name `name_of` gives each: an entry replaces the one with its name, or is added.
+fn overlay(
+    entries: &mut Vec<RawLadder>,
+    overlay: Vec<RawLadder>,
+    name_of: fn(&RawLadder) -> Option<&String>,
+    what: &str,
+) -> Result<(), String> {
+    for entry in overlay {
+        let name = name_of(&entry)
+            .cloned()
+            .ok_or_else(|| format!("a ladder names no {what}"))?;
+        match entries.iter_mut().find(|e| name_of(e) == Some(&name)) {
+            Some(slot) => *slot = entry,
+            None => entries.push(entry),
+        }
+    }
+    Ok(())
+}
+
+/// Parses a kit variant's ladder table, narrowed to the builtin: the builtin table with the variant's budgets laid over
+/// by class, its ladders by code and its class defaults by class (so one variant ladder replaces only its own code's),
+/// then refused unless the ladder of every failure code is the builtin's or [`admissible`] against it. A refusal
+/// leaves the card on the builtin table.
+pub fn parse_variant(text: &str) -> Result<Table, String> {
+    let over: RawOverlay = toml::from_str(text).map_err(|e| e.to_string())?;
+    let mut raw: RawTable = toml::from_str(BUILTIN_TEXT).map_err(|e| e.to_string())?;
+    raw.budgets.extend(over.budgets);
+    overlay(&mut raw.ladder, over.ladder, |e| e.code.as_ref(), "code")?;
+    overlay(&mut raw.class, over.class, |e| e.class.as_ref(), "class")?;
+    let table = table_of(&raw)?;
+    for (class, code) in kordlet_types::failure::CODES {
+        let (variant, base) = (table.ladder_for(*class, code), builtin().ladder_for(*class, code));
+        if variant != base {
+            match (variant, base) {
+                (Some(v), Some(b)) => admissible(v, b).map_err(|e| format!("{}.{code}: {e}", class.as_str()))?,
+                _ => {
+                    return Err(format!(
+                        "{}.{code}: the ladder differs from the builtin's",
+                        class.as_str()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(table)
+}
+
+/// Whether a kit's ladder `variant` for a failure code may replace the builtin's ladder `base` for it: it keeps the
+/// budget class (so it cannot move to a looser or uncounted one), uses a wait remedy only where `base` already does
+/// (a wait is never counted and is not bounded by v1's wait limit), and, with a budget of zero (the class `none`, or
+/// a budget tuned to zero), ends in a wait or a stop rather than an applied remedy that would repeat.
+pub fn admissible(variant: &Ladder, base: &Ladder) -> Result<(), String> {
+    if variant.budget != base.budget {
+        return Err(format!(
+            "budget class {:?} instead of the builtin's {:?}",
+            variant.budget, base.budget
+        ));
+    }
+    let waits = variant
+        .remedies
+        .iter()
+        .chain(variant.default.as_ref().map(|(r, _)| r))
+        .filter(|r| r.action() == RecoveryAction::Wait);
+    for r in waits {
+        if !base.remedies.contains(r) {
+            return Err(format!("a wait remedy {r:?} the builtin ladder does not use"));
+        }
+    }
+    let zero = variant.budget == "none" || variant.limit <= 0;
+    if zero && variant.remedies.last().is_some_and(|r| r.action().is_applied()) {
+        return Err("a ladder without a budget ends in an applied remedy".into());
+    }
+    Ok(())
+}
+
 /// The builtin table.
 pub fn builtin() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
     TABLE.get_or_init(|| {
-        parse(include_str!("../../../../kits/builtin/recovery.toml")).unwrap_or(Table {
+        parse(BUILTIN_TEXT).unwrap_or(Table {
             by_code: BTreeMap::new(),
             by_class: BTreeMap::new(),
         })
@@ -293,9 +393,12 @@ pub fn apply(
     apply_on(builtin(), decision, history, failure_code);
 }
 
-/// [`apply`] by the ladder table `table` (a card's kit's, from [`parse`]): whether a ladder decided, so the caller
-/// records the kit only when its table was used. The ceilings hold here too: a ladder's limit is clamped by its budget
-/// class's ceiling, and a ladder whose budget class has none leaves v1's decision standing.
+/// [`apply`] by the ladder table `table` (a card's kit's, from [`parse_variant`]): whether a ladder decided, so the
+/// caller records the kit only when its table was used. The ceilings hold here too: a ladder's limit is clamped by its
+/// budget class's ceiling, and a ladder whose budget class has none leaves v1's decision standing. A ladder that is
+/// not the builtin's for the failure code is checked again ([`admissible`]; one that fails leaves v1's decision
+/// standing) and applied strictly: zero is zero attempts, the decision keeps v1's budget label (a replan's is
+/// `replan`), and a replan past the replan ceiling is a stop.
 pub fn apply_on(
     table: &Table,
     decision: &mut super::decide::RecoveryDecision,
@@ -319,6 +422,11 @@ pub fn apply_on(
         return false;
     };
     let limit = ladder.limit.clamp(0, cap);
+    let base = builtin().ladder_for(class, &code);
+    let strict = base != Some(ladder);
+    if strict && !base.is_some_and(|b| admissible(ladder, b).is_ok()) {
+        return false;
+    }
     let used = history
         .iter()
         .filter(|e| e.get("fingerprint").and_then(serde_json::Value::as_str) == Some(decision.fingerprint.as_str()))
@@ -331,7 +439,13 @@ pub fn apply_on(
         .count();
     let next = step(ladder, used);
     let mut action = next.action;
-    if action.is_applied() && limit > 0 && used as i64 >= limit {
+    // The builtin's own ladders read a zero limit as "no ladder limit" (v1's totals still bound them); a kit's is zero.
+    let spent = used as i64 >= limit && (strict || limit > 0);
+    if action.is_applied() && spent {
+        action = RecoveryAction::Stop;
+    }
+    let replan_cap = ceiling("replan").unwrap_or(0);
+    if strict && action == RecoveryAction::Replan && decision.counts.replan >= replan_cap {
         action = RecoveryAction::Stop;
     }
     action = match action {
@@ -340,7 +454,13 @@ pub fn apply_on(
         other => other,
     };
     decision.action = action;
-    decision.budget = Some(ladder.budget.clone());
+    decision.budget = if !strict {
+        Some(ladder.budget.clone())
+    } else if action == RecoveryAction::Replan {
+        Some("replan".to_string())
+    } else {
+        decision.budget.clone()
+    };
     decision.reason = format!("ladder:{}.{code}:{}", class.as_str(), next.rung);
     true
 }
@@ -535,6 +655,131 @@ mod tests {
         apply(&mut a, &repairs(3), Some("code.tests_failed"));
         assert!(apply_on(builtin(), &mut b, &repairs(3), Some("code.tests_failed")));
         assert_eq!(a, b);
+    }
+
+    /// A v1 decision to apply `action`, labelled with the v1 budget `budget`, having seen `replans` replans.
+    fn v1(action: RecoveryAction, budget: &str, replans: i64) -> super::super::decide::RecoveryDecision {
+        let mut d = decision("unknown", action);
+        d.budget = Some(budget.into());
+        d.counts.replan = replans;
+        d
+    }
+
+    fn applied(n: usize, action: &str) -> Vec<serde_json::Value> {
+        (0..n)
+            .map(|_| serde_json::json!({"fingerprint": "fp", "action": action}))
+            .collect()
+    }
+
+    // A variant overlays the builtin by code: one ladder replaces only its own code's, the budgets it leaves out are
+    // the builtin's, and with nothing laid over (or the builtin's own text) the table is the builtin's.
+    #[test]
+    fn a_variant_table_is_the_builtin_with_its_entries_laid_over_by_code() {
+        assert_eq!(parse_variant("").unwrap(), *builtin());
+        assert_eq!(parse_variant(BUILTIN_TEXT).unwrap(), *builtin());
+        let one = "[[ladder]]\ncode = \"code.command_failed\"\nremedies = [\"owner_item:owner.human_action\"]\n\
+            budget = \"unclassified\"\n";
+        let table = parse_variant(one).unwrap();
+        let ladder = table.ladder_for(FailureClass::Code, "command_failed").unwrap();
+        assert_eq!(ladder.remedies, vec![Remedy::OwnerItem(StopClass::HumanAction)]);
+        assert_eq!(ladder.limit, 2, "the builtin's budget");
+        for (class, code) in CODES.iter().filter(|(_, c)| *c != "command_failed") {
+            assert_eq!(
+                table.ladder_for(*class, code),
+                builtin().ladder_for(*class, code),
+                "{code}"
+            );
+        }
+        assert!(parse_variant("[[ladder]]\nremedies = [\"repair_turn\"]\nbudget = \"code\"\n").is_err());
+    }
+
+    // The attacks a variant could make on the bounds, each refused at parse (so the card stays on the builtin table)
+    // or clamped when applied: a zero budget, the class `none`, a swap to a looser or uncounted class, a park on a
+    // failure the builtin never parks, and repeated escalations.
+    #[test]
+    fn a_variant_cannot_make_recovery_longer_or_less_bounded_than_the_builtin() {
+        let ladder = |code: &str, remedies: &str, budget: &str| {
+            format!("[[ladder]]\ncode = \"{code}\"\nremedies = [{remedies}]\nbudget = \"{budget}\"\n")
+        };
+        // A zero budget is zero attempts: a ladder that would repeat an applied remedy is refused, one that ends in a
+        // stop stops at once and keeps v1's label, so v1's own total still counts it.
+        assert!(parse_variant("[budgets]\ninfrastructure = 0\n").is_err());
+        let zero = parse_variant("[budgets]\nunclassified = 0\n").unwrap();
+        let mut d = v1(RecoveryAction::Retry, "infrastructure", 0);
+        assert!(apply_on(&zero, &mut d, &[], Some("code.command_failed")));
+        assert_eq!(d.action, RecoveryAction::Stop);
+        assert_eq!(d.budget.as_deref(), Some("infrastructure"));
+        // The class `none`, a swap to `quick` or to `none`, and an applied ending without a budget are refused.
+        for bad in [
+            ladder("code.tests_failed", "\"repair_turn\"", "none"),
+            ladder(
+                "code.command_failed",
+                "\"new_session_from_checkpoint\", \"other_node\"",
+                "quick",
+            ),
+            ladder("transient.provider_stream_stalled", "\"nudge_session\"", "integrations"),
+            ladder(
+                "capacity.workspace_busy",
+                "\"park_until\", \"other_node\", \"other_node\"",
+                "none",
+            ),
+            ladder("code.tests_failed", "\"park_until\"", "code"),
+            ladder("code.tests_failed", "\"repair_turn\", \"reconcile\"", "code"),
+        ] {
+            assert!(parse_variant(&bad).is_err(), "{bad}");
+            // A table that skipped the check is refused again when applied: v1's decision stands.
+            let mut by_hand = builtin().clone();
+            by_hand
+                .by_code
+                .extend(parse(&format!("[budgets]\n{bad}")).unwrap().by_code);
+            let mut d = v1(RecoveryAction::Retry, "infrastructure", 0);
+            let code = if bad.contains("tests_failed") {
+                "code.tests_failed"
+            } else if bad.contains("command_failed") {
+                "code.command_failed"
+            } else if bad.contains("workspace_busy") {
+                "capacity.workspace_busy"
+            } else {
+                "transient.provider_stream_stalled"
+            };
+            assert!(!apply_on(&by_hand, &mut d, &applied(30, "retry"), Some(code)), "{bad}");
+            assert_eq!(d, v1(RecoveryAction::Retry, "infrastructure", 0));
+        }
+        // A park where the builtin parks is allowed, in its class.
+        assert!(parse_variant(&ladder("quota.window_exhausted", "\"park_until\"", "none")).is_ok());
+        // Escalations: each counts as a replan, and one past the replan ceiling is a stop, whatever the ladder.
+        let escalate = parse_variant(&ladder(
+            "code.tests_failed",
+            "\"escalate_role\", \"escalate_role\", \"escalate_role\", \"escalate_role\", \"escalate_role\", \
+             \"escalate_role\", \"owner_item:owner.budget\"",
+            "code",
+        ))
+        .unwrap();
+        let mut d = v1(RecoveryAction::Repair, "code", 0);
+        assert!(apply_on(&escalate, &mut d, &[], Some("code.tests_failed")));
+        assert_eq!(
+            (d.action, d.budget.as_deref()),
+            (RecoveryAction::Replan, Some("replan"))
+        );
+        for used in 1..6 {
+            let mut d = v1(RecoveryAction::Repair, "code", 1);
+            assert!(apply_on(
+                &escalate,
+                &mut d,
+                &applied(used, "replan"),
+                Some("code.tests_failed")
+            ));
+            assert_eq!(d.action, RecoveryAction::Stop, "escalation {}", used + 1);
+        }
+        // The builtin's own ladders are unchanged: a zero limit there is still no ladder limit.
+        let mut d = v1(RecoveryAction::Failover, "infrastructure", 0);
+        assert!(apply_on(
+            builtin(),
+            &mut d,
+            &applied(5, "failover"),
+            Some("capacity.workspace_busy")
+        ));
+        assert_eq!((d.action, d.budget.as_deref()), (RecoveryAction::Retry, Some("none")));
     }
 
     #[test]

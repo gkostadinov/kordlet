@@ -1191,7 +1191,13 @@ fn gather(
             .and_then(|d| d.get("failure_code"))
             .and_then(Value::as_str);
         let on_kit = run_doc.as_object().and_then(|run| {
-            crate::prompts::step_table(ctx, run, ladder_executor(job), ladders::KIT_FILE, ladders::parse)
+            crate::prompts::step_table(
+                ctx,
+                run,
+                ladder_executor(job),
+                ladders::KIT_FILE,
+                ladders::parse_variant,
+            )
         });
         let (table, kit) = match &on_kit {
             Some((table, kit)) => (table, Some(kit)),
@@ -2359,7 +2365,13 @@ mod tests {
         let first = last_decision(&world, "run-1");
         assert_eq!(first["action"], json!("stop"), "{first}");
         assert_eq!(first["reason"], json!("ladder:code.command_failed:0"));
+        assert_eq!(first["budget"], json!("code"), "v1's label, so v1's total counts it");
         assert_eq!(first["kit_hash"], json!("kit-n"));
+        // The variant's one ladder replaces only its own code's: every other code keeps the builtin ladder.
+        let table = ladders::parse_variant(NARROW).unwrap();
+        let tests_failed =
+            |t: &ladders::Table| t.ladder_for(kordlet_types::FailureClass::Code, "tests_failed").cloned();
+        assert_eq!(tests_failed(&table), tests_failed(ladders::builtin()));
         assert_eq!(first["kit_layers"], json!(["L0", format!("L3:{narrow}")]));
         assert_eq!(world.run()["recovery"]["status"], json!("needs_owner"));
         world

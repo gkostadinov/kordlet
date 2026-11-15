@@ -520,7 +520,7 @@ mod tests {
         let prompts = LayeredPrompts::new(builtin.clone(), cas.clone());
         let store = KitStore::new(cas);
         let ladders_of = |layers: &[(u8, String)]| {
-            ladders::parse(&prompts.data_layered(layers, ladders::KIT_FILE).unwrap()).unwrap()
+            ladders::parse_variant(&prompts.data_layered(layers, ladders::KIT_FILE).unwrap()).unwrap()
         };
         let routing_of = |layers: &[(u8, String)]| {
             routing_policy::parse_variant(&prompts.data_layered(layers, routing_policy::KIT_FILE).unwrap()).unwrap()
