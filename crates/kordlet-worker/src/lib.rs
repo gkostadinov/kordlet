@@ -12,6 +12,7 @@ pub mod governor;
 pub mod hub_bridge;
 pub mod import_v1;
 pub mod interactive;
+pub mod kit_surface;
 pub mod lease;
 pub mod link;
 pub mod preflight;
