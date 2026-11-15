@@ -250,7 +250,10 @@ mod tests {
             let err = StateLock::acquire_wait(dir.path(), wait, &|| false).unwrap_err();
             assert_eq!(err, LockBusy::Held);
             let elapsed = crate::clock::continuous_us() - started;
-            assert!(elapsed >= FORK_SETTLE.as_micros() as u64, "settled only {elapsed} us for {wait:?}");
+            assert!(
+                elapsed >= FORK_SETTLE.as_micros() as u64,
+                "settled only {elapsed} us for {wait:?}"
+            );
             assert!(elapsed < 1_000_000, "waited {elapsed} us for {wait:?}");
         }
     }

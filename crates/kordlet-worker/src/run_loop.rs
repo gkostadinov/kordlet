@@ -570,14 +570,21 @@ pub fn advertise(
     } else {
         Vec::new()
     };
+    let private_history = cfg.private_history.get("enabled") == Some(&Value::Bool(true));
     json!({
         "id": cfg.id, "machine": cfg.machine, "harnesses": available,
         "local_harness_profiles": {},
         "evidence_answers": cfg.evidence_answers(),
         "interactive_lane": cfg.interactive_lane(),
         "version": version,
-        "private_history": cfg.private_history.get("enabled") == Some(&Value::Bool(true)),
-        "private_history_node": Value::Null,
+        "private_history": private_history,
+        // The owner's enrollment names the machine whose archive this worker reads; v1 sends it whenever private
+        // history is on, and the controller refuses a registration whose node differs from the enrollment.
+        "private_history_node": if private_history {
+            cfg.private_history.get("node").filter(|n| n.is_string()).cloned().unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
         "evidence_harnesses": evidence,
         "project_enrollment": {},
         "publication_scopes": [],
@@ -1338,6 +1345,26 @@ pub(crate) mod tests {
     use super::*;
     use crate::lease::tests::ManualClock;
     use crate::v1_client::fake::FakeController;
+
+    // v1 registers with the owner-enrolled node of its private history whenever that is on; the controller refuses
+    // a registration whose node differs (tests/test_private_history.py), so a node of null was refused.
+    #[test]
+    fn registration_names_the_private_history_node_only_when_it_is_on() {
+        let toml = |on: bool| {
+            format!(
+                "id = \"w\"\nmachine = \"m\"\ncontroller = \"http://127.0.0.1:8080\"\ntoken_file = \"/t\"\n\
+                 state_dir = \"/s\"\nevidence_answers = true\n[private_history]\nenabled = {on}\nnode = \"ubuntu-vm\"\n"
+            )
+        };
+        let on = WorkerConfig::from_toml(&toml(true)).unwrap();
+        let body = advertise(&on, &[], &[], "v", false);
+        assert_eq!(body["private_history"], json!(true));
+        assert_eq!(body["private_history_node"], json!("ubuntu-vm"));
+        let off = WorkerConfig::from_toml(&toml(false)).unwrap();
+        let body = advertise(&off, &[], &[], "v", false);
+        assert_eq!(body["private_history"], json!(false));
+        assert_eq!(body["private_history_node"], Value::Null);
+    }
 
     /// Advances the manual clock instead of sleeping.
     pub struct ManualWaiter(pub Arc<ManualClock>);
