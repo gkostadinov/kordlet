@@ -461,6 +461,9 @@ async fn run_controller(boot: Boot) -> Result<(), Failure> {
         }
     };
     kordlet_controller::push::install(Arc::new(kordlet_api::v2::push_native::Routed { web, expo }));
+    // The flip kept v1's passkeys and sessions verbatim; move the ones not yet in the identity store into it, so the
+    // owner's v1 passkey and signed-in browsers keep working on this controller.
+    carry_v1_sign_in(&journal, clock.now());
     // The owner's declaration of the users agents run as here, before the first custody check at start.
     if let Some(uids) = config.custody.host_agent_uids.clone() {
         kordlet_controller::release::set_host_agent_uids(uids);
@@ -684,5 +687,35 @@ mod tests {
         assert_eq!(run(&matches), ExitCode::from(2));
         let matches = command().get_matches_from(["controller", "--config", "/nonexistent/kordlet.toml"]);
         assert_eq!(run(&matches), ExitCode::FAILURE);
+    }
+}
+
+/// Moves v1's sign-in rows (passkeys, the owner's user handle, live sessions) from the import's passthrough table
+/// into the identity store, adding only what is not there yet. A failure is logged, never fatal: the owner can still
+/// enrol a passkey with the operator key.
+fn carry_v1_sign_in(journal: &kordlet_journal::Journal, now: kordlet_types::TsUs) {
+    let rows: Vec<(String, serde_json::Value)> =
+        match kordlet_compat_v1::import::settings::passthrough_rows(&journal.readers()) {
+            Ok(all) => all
+                .into_iter()
+                .filter(|(t, _, _)| t.starts_with("auth_"))
+                .map(|(t, _, row)| (t, row))
+                .collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, "v1 sign-in rows could not be read");
+                return;
+            }
+        };
+    if rows.is_empty() {
+        return;
+    }
+    match journal
+        .writer()
+        .submit(move |tx| kordlet_api::auth::passkey::import_v1_passthrough(tx, &rows, now))
+        .wait()
+    {
+        Ok(c) if c.value == 0 => {}
+        Ok(c) => tracing::info!(passkeys = c.value, "carried v1 passkeys into the identity store"),
+        Err(e) => tracing::warn!(error = %e, "v1 passkeys were not carried over"),
     }
 }

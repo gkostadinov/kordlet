@@ -453,6 +453,94 @@ async fn revoking_a_passkey_revokes_only_its_sessions() {
     assert_eq!(devices["sessions"].as_array().unwrap().len(), 1);
 }
 
+// The flip keeps v1's sign-in rows verbatim in the passthrough table; the controller's start moves them into the
+// identity store once: the passkey signs in, the live cookie works, an expired or revoked session does not, and a
+// second run adds nothing.
+#[tokio::test]
+async fn v1_passthrough_sign_in_rows_are_carried_once() {
+    use base64::Engine as _;
+    let rig = rig();
+    let mut key = SoftPasskey::new(Alg::Es256, "imported");
+    let token = "v1SessionTokenAbcdefghijklmnopqrstuvwxyz0123456789_-ABCDEFGHIJKL";
+    let now = kordlet_types::Clock::now(rig.clock.as_ref());
+    let now_s = now.0 as f64 / 1e6;
+    let b64 = |b: &[u8]| serde_json::json!({"$base64": base64::engine::general_purpose::STANDARD.encode(b)});
+    let handle = b"v1-admin-user-handle-32-bytes-xx".to_vec();
+    let session = |id: &str, tok: &str, expires: f64, revoked: i64| {
+        (
+            "auth_sessions".to_string(),
+            serde_json::json!({"id": id, "token_hash": token_hash(tok),
+            "credential_id": key.credential_id_b64(), "created": now_s - 60.0, "last_seen": now_s - 30.0,
+            "expires": expires, "revoked": revoked}),
+        )
+    };
+    let rows = vec![
+        (
+            "auth_meta".to_string(),
+            serde_json::json!({"id": "admin_user", "value": b64(&handle)}),
+        ),
+        (
+            "auth_credentials".to_string(),
+            serde_json::json!({"id": key.credential_id_b64(), "name": "My Mac",
+            "public_key": b64(&key.cose_public_key()), "sign_count": 0,
+            "created_at": "2026-01-01T00:00:00+00:00", "last_used_at": null}),
+        ),
+        session("live", token, now_s + 86_400.0, 0),
+        session(
+            "old",
+            "anotherTokenAbcdefghijklmnopqrstuvwxyz0123456789_-ABCDEFGHIJKLM",
+            now_s - 1.0,
+            0,
+        ),
+        session(
+            "gone",
+            "thirdTokenAbcdefghijklmnopqrstuvwxyz0123456789_-ABCDEFGHIJKLMNOP",
+            now_s + 86_400.0,
+            1,
+        ),
+    ];
+    let first = rows.clone();
+    let added = rig
+        .journal
+        .writer()
+        .submit(move |tx| kordlet_api::auth::passkey::import_v1_passthrough(tx, &first, now))
+        .wait()
+        .unwrap()
+        .value;
+    assert_eq!(added, 1);
+    assert!(
+        rig.auth.session_identity(&cookie(token)).await.unwrap(),
+        "the live v1 cookie works"
+    );
+    assert!(
+        !rig.auth
+            .session_identity(&cookie(
+                "anotherTokenAbcdefghijklmnopqrstuvwxyz0123456789_-ABCDEFGHIJKLM"
+            ))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !rig.auth
+            .session_identity(&cookie(
+                "thirdTokenAbcdefghijklmnopqrstuvwxyz0123456789_-ABCDEFGHIJKLMNOP"
+            ))
+            .await
+            .unwrap()
+    );
+    let again = rig
+        .journal
+        .writer()
+        .submit(move |tx| kordlet_api::auth::passkey::import_v1_passthrough(tx, &rows, now))
+        .wait()
+        .unwrap()
+        .value;
+    assert_eq!(again, 0, "a second run adds nothing");
+    login(&rig, &mut key, &ceremony().user_handle(&handle))
+        .await
+        .expect("the carried passkey signs in");
+}
+
 #[tokio::test]
 async fn imported_v1_sessions_and_passkeys_keep_working() {
     let rig = rig();

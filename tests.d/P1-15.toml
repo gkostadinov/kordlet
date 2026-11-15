@@ -2,5 +2,5 @@
 package = "P1-15"
 
 [added]
-kordlet-api = 66
+kordlet-api = 67
 kordlet-compat-v1 = 3

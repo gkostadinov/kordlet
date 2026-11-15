@@ -166,6 +166,78 @@ pub fn import_v1_credentials(
     Ok(rows.len())
 }
 
+/// The flip's sign-in carry-over: v1's `auth_credentials`, `auth_meta` and `auth_sessions` rows, as the importer kept
+/// them verbatim (`kordlet_compat_v1::import::auth`, blobs as `{"$base64": ...}`), moved into the identity store. Only
+/// passkeys whose id is not stored yet are added (a passkey already here keeps its own sign count), the owner's user
+/// handle only when none is stored, and only the live sessions (not revoked, not expired at `now`) of the passkeys
+/// added. Answers how many passkeys were added; a second run adds none.
+pub fn import_v1_passthrough(tx: &mut Tx<'_>, rows: &[(String, Value)], now: TsUs) -> Result<usize, TxError> {
+    use base64::Engine as _;
+    let blob = |v: Option<&Value>| -> Option<Vec<u8>> {
+        let text = v?.get("$base64")?.as_str()?;
+        base64::engine::general_purpose::STANDARD.decode(text).ok()
+    };
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_string);
+    let stored: Vec<CredentialRow> = tx_read(tx, CREDENTIALS)?.unwrap_or_default();
+    let mut credentials = Vec::new();
+    for (table, row) in rows {
+        if table != "auth_credentials" {
+            continue;
+        }
+        let (Some(id), Some(public_key)) = (text(row.get("id")), blob(row.get("public_key"))) else {
+            continue;
+        };
+        if stored.iter().any(|c| c.id == id) {
+            continue;
+        }
+        credentials.push(V1Credential {
+            id,
+            name: text(row.get("name")).unwrap_or_else(|| "Imported passkey".into()),
+            public_key,
+            sign_count: row.get("sign_count").and_then(Value::as_i64).unwrap_or(0),
+            created_at: text(row.get("created_at")).unwrap_or_default(),
+            last_used_at: text(row.get("last_used_at")),
+        });
+    }
+    if credentials.is_empty() {
+        return Ok(0);
+    }
+    let handle = match tx_read::<String>(tx, ADMIN_USER)? {
+        Some(t) => b64_decode(&t).ok_or_else(|| TxError::Corrupt("admin user handle".into()))?,
+        None => rows
+            .iter()
+            .find(|(t, r)| t == "auth_meta" && r.get("id").and_then(Value::as_str) == Some("admin_user"))
+            .and_then(|(_, r)| blob(r.get("value")))
+            .ok_or_else(|| TxError::Invalid("v1 passkeys without v1's owner user handle".into()))?,
+    };
+    let added = import_v1_credentials(tx, &handle, &credentials)?;
+    let now_s = now.0 as f64 / 1_000_000.0;
+    let sessions: Vec<super::session::V1Session> = rows
+        .iter()
+        .filter(|(t, _)| t == "auth_sessions")
+        .filter_map(|(_, r)| {
+            let f = |k: &str| r.get(k).and_then(Value::as_f64);
+            let session = super::session::V1Session {
+                id: text(r.get("id"))?,
+                token_hash: text(r.get("token_hash"))?,
+                credential_id: text(r.get("credential_id"))?,
+                created: f("created")?,
+                last_seen: f("last_seen").or_else(|| f("created"))?,
+                expires: f("expires")?,
+                revoked: r
+                    .get("revoked")
+                    .is_some_and(|v| v.as_i64().unwrap_or(0) != 0 || v.as_bool() == Some(true)),
+            };
+            (!session.revoked && session.expires > now_s && credentials.iter().any(|c| c.id == session.credential_id))
+                .then_some(session)
+        })
+        .collect();
+    if !sessions.is_empty() {
+        super::session::import_v1_sessions(tx, &sessions)?;
+    }
+    Ok(added)
+}
+
 impl Auth {
     fn require_enabled(&self) -> Result<(), AuthError> {
         if self.enabled() {
