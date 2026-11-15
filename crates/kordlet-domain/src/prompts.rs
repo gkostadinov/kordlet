@@ -261,12 +261,50 @@ pub fn step_kit(
     if !KIT_STAGES.contains(&stage) {
         return None;
     }
+    let executor = step
+        .get(KIT_EXECUTOR)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(executor);
     let at = created(step).unwrap_or(kordlet_types::TsUs(0));
     let layers = crate::command::kit::step_layers(view, run, executor, at);
     if layers.is_empty() {
         return None;
     }
     prompts.resolved(&layers)
+}
+
+/// The step field naming the executor whose kit rendered the step's prompt, when that is no longer the step's
+/// harness: an infrastructure retry or a failover moves a step to another executor without re-rendering its prompt
+/// ([`keep_rendering_executor`]). [`step_kit`] then records the kit that rendered the prompt.
+pub const KIT_EXECUTOR: &str = "kit_executor";
+
+/// Before `step` of `run` moves from its harness to `harness` with its prompt unchanged: when the two executors'
+/// layers differ ([`crate::command::kit::step_layers`]), remembers the executor that rendered the prompt as
+/// [`KIT_EXECUTOR`] (kept from an earlier move, which rendered nothing either). With the same layers, which is every
+/// installation without a champion, the step is left exactly as it is.
+pub fn keep_rendering_executor(
+    view: &dyn crate::view::View,
+    run: &serde_json::Map<String, serde_json::Value>,
+    step: &mut serde_json::Map<String, serde_json::Value>,
+    harness: &serde_json::Value,
+) {
+    if step.contains_key(KIT_EXECUTOR) {
+        return;
+    }
+    let from = step
+        .get("harness")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let to = harness.as_str().unwrap_or_default();
+    if from == to {
+        return;
+    }
+    let at = created(step).unwrap_or(kordlet_types::TsUs(0));
+    let layers = |executor: &str| crate::command::kit::step_layers(view, run, executor, at);
+    if layers(&from) != layers(to) {
+        step.insert(KIT_EXECUTOR.into(), serde_json::Value::from(from));
+    }
 }
 
 #[cfg(test)]
