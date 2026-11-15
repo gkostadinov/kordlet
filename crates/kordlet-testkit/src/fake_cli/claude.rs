@@ -140,13 +140,15 @@ pub fn violations(turn: &ProviderScript, argv: &[String], stdin: &str) -> Vec<St
 /// (`GitHubService::branches`). Every other read (a branch's head, a compare, the pull requests) is made afresh each
 /// time, so its turns stay in their scripted order.
 pub fn cached_observation(turn: &ProviderScript) -> bool {
-    let repo_or_list = |a: &String| {
-        a.contains("/branches?per_page=")
-            || (a.starts_with("repos/") && a.matches('/').count() == 2 && !a.contains('?'))
-    };
+    let repo_or_list = |a: &String| a.contains("/branches?per_page=") || bare_repo(a);
     turn.stage.as_deref() == Some("gh")
         && turn.forbid_argv.iter().any(|a| a == "--method")
         && turn.when_argv.iter().any(repo_or_list)
+}
+
+/// `repos/<owner>/<repo>`, the read of the repository itself.
+fn bare_repo(a: &str) -> bool {
+    a.starts_with("repos/") && a.matches('/').count() == 2 && !a.contains('?')
 }
 
 /// Gives the fake CLIs in `dir` one more use of every cached GitHub observation ([`cached_observation`]) already
@@ -181,9 +183,17 @@ pub fn rearm_cached_observations(dir: &Path) -> usize {
             .iter()
             .enumerate()
             .filter(|(i, turn)| cached_observation(turn) && used.get(&i.to_string()).is_some_and(|n| *n > 0))
-            .map(|(_, turn)| ProviderScript {
-                times: 1,
-                ..turn.clone()
+            .map(|(_, turn)| {
+                // The replay matches by substring, so a copy of the bare repository read would also answer a later
+                // `repos/<owner>/<repo>/...` read nothing else answers; requiring the exact argument makes such a read
+                // fail as a violation instead of passing on the repository's answer.
+                let mut expect_argv = turn.expect_argv.clone();
+                expect_argv.extend(turn.when_argv.iter().filter(|a| bare_repo(a)).cloned());
+                ProviderScript {
+                    times: 1,
+                    expect_argv,
+                    ..turn.clone()
+                }
             })
             .collect();
         if copies.is_empty() {
@@ -191,7 +201,11 @@ pub fn rearm_cached_observations(dir: &Path) -> usize {
         }
         rearmed += copies.len();
         script.turns.extend(copies);
-        let _ = std::fs::write(entry.path(), serde_json::to_vec(&script).unwrap_or_default());
+        // Process workers' fakes may read the script at any time: replace it whole, never leave it half written.
+        let fresh = dir.join(format!("{stem}.script.json.new"));
+        if std::fs::write(&fresh, serde_json::to_vec(&script).unwrap_or_default()).is_ok() {
+            let _ = std::fs::rename(&fresh, entry.path());
+        }
     }
     rearmed
 }
@@ -413,6 +427,14 @@ mod tests {
             "a head read takes its next scripted state, never a copy whose arguments it contains"
         );
         assert_eq!(read(list), Some(6), "the new controller reads the list once");
+        assert!(
+            violations(&script.turns[7], &["-p".to_string(), repo.to_string()], "").is_empty(),
+            "the repository read itself satisfies its copy"
+        );
+        assert!(
+            !violations(&script.turns[7], &["-p".to_string(), head.to_string()], "").is_empty(),
+            "an unscripted head read that reaches the repository's copy fails instead of passing on its answer"
+        );
         assert_eq!(read(repo), Some(7));
         assert_eq!(read(list), None, "and only once");
         assert_eq!(read(write), None, "a write is never given back");

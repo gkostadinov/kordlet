@@ -712,6 +712,8 @@ pub struct Drill {
     area: String,
     planned: usize,
     steps: usize,
+    /// The scenario's `memory_steps`: no move happens before any step from `first + 1` to `last`.
+    memory_steps: Option<[usize; 2]>,
     moved_at: Option<usize>,
     notes: Vec<String>,
     repo_root: PathBuf,
@@ -793,6 +795,7 @@ impl Drill {
             area: scenario.area.clone(),
             planned,
             steps,
+            memory_steps: scenario.memory_steps,
             moved_at: None,
             notes: Vec::new(),
             repo_root: repo_root.to_path_buf(),
@@ -967,6 +970,18 @@ impl Drill {
         Ok((cmd, out, err))
     }
 
+    /// Gives the controller about to take authority, which starts with an empty branch-list cache, one more read of
+    /// each cached GitHub observation already used. Called just before that controller starts, so none of its reads
+    /// can run ahead of the copies.
+    fn rearm_cached_reads(&mut self) {
+        let rearmed = crate::fake_cli::claude::rearm_cached_observations(&self.bin_dir);
+        if rearmed > 0 {
+            self.notes.push(format!(
+                "{rearmed} cached GitHub reads were given back to the new controller"
+            ));
+        }
+    }
+
     /// Waits for an admin command, answering the flip's hook requests while it runs.
     fn supervise(&mut self, verb: &str, mut child: Child, dir: &Path) -> Result<std::process::ExitStatus, SutError> {
         let deadline = Instant::now() + ADMIN_TIMEOUT;
@@ -989,7 +1004,10 @@ impl Drill {
                         self.notes.push("the flip aborted and started v1 again".into());
                         self.python.start_controller()
                     }
-                    _ => self.rust.start_controller(),
+                    _ => {
+                        self.rearm_cached_reads();
+                        self.rust.start_controller()
+                    }
                 };
                 match done {
                     Ok(()) => std::fs::write(dir.join(format!("{hook}.done")), "")?,
@@ -1118,6 +1136,7 @@ impl Drill {
             report["released_epoch"], report["mirror"]["watermark"]
         ));
         self.python.set_port(port);
+        self.rearm_cached_reads();
         self.python.start_controller()?;
         self.moved_at = Some(index);
         if !paused {
@@ -1323,23 +1342,14 @@ impl Sut for Drill {
 
     fn at_boundary(&mut self, index: usize, steps: usize) -> Result<(), SutError> {
         self.steps = steps;
-        if self.moved_at.is_some() || index < self.planned {
+        // A boundary passed over (a critical section) must not move the authority inside `memory_steps` either.
+        if self.moved_at.is_some() || index < self.planned || memory_safe_boundary(index, self.memory_steps) != index {
             return Ok(());
         }
         let moved = self.await_registration().and_then(|()| match self.kind {
             DrillKind::Flip => self.flip(index),
             DrillKind::Handback => self.handback(index),
         });
-        if moved.is_ok() && self.moved_at.is_some() {
-            // The controller that now holds authority starts with an empty branch-list cache, so it may read the
-            // cached GitHub observations once more.
-            let rearmed = crate::fake_cli::claude::rearm_cached_observations(&self.bin_dir);
-            if rearmed > 0 {
-                self.notes.push(format!(
-                    "{rearmed} cached GitHub reads were given back to the new controller"
-                ));
-            }
-        }
         moved.map_err(|e| {
             SutError::Protocol(format!(
                 "the {} drill {}: {e}",
@@ -1604,6 +1614,13 @@ mod tests {
         for seed in 0..40 {
             let drill = Drill::new(DrillKind::Flip, seed, &root, &scenario);
             assert!(!(1..3).contains(&drill.planned()), "seed {seed}: {}", drill.planned());
+        }
+        // A boundary passed over (a critical section at boundary 0) is not retried inside the range either.
+        let mut drill = Drill::new(DrillKind::Flip, 0, &root, &scenario);
+        drill.planned = 0;
+        for index in 1..3 {
+            drill.at_boundary(index, 3).expect("passes over");
+            assert_eq!(drill.moved_at(), None, "boundary {index}");
         }
     }
 
