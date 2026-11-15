@@ -443,3 +443,43 @@ async fn the_eval_channel_journals_only_the_loops_kit_commands_as_eval() {
     assert_eq!(doc["doc"]["champion"], Value::Null);
     h.shutdown().await;
 }
+
+/// P7-03: the eval channel queues a candidate replay as `eval` and reads it back: the step's status and result, and
+/// its custody session's settled usage once there is one. A malformed request is refused and journals nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_eval_channel_queues_a_replay_and_reads_it_back() {
+    let data = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let clock = ManualClock::at(T0);
+    let journal = open_journal(data.path(), clock.clone());
+    let mut cfg = config();
+    cfg.run_dir = Some(run.path().to_path_buf());
+    cfg.domain = kordlet_domain::config::Config::from_v1(
+        &json!({"projects": {"demo": {"allowed_harnesses": ["codex"], "max_attempts": 2}}}),
+    );
+    let h = start(journal, clock, cfg, Extensions::default());
+    let dir = run.path().to_path_buf();
+    let replay = json!({"project": "demo", "kit_hash": "k1", "replicates": 1,
+        "case": {"case_id": "case-1", "card_id": "card-1", "base_commit": "a".repeat(40),
+            "accepted_commit": "b".repeat(40), "brief": "Fix the parser", "base_time_us": 5},
+        "model": {"wire": "openai", "model": "small", "max_tokens": 4096, "turn_timeout_s": 300},
+        "terms": {"provider": "p", "models": ["small"], "spend_cap_usd": 1.0}});
+    let seq = h.live().last_seq();
+    let mut bad = replay.clone();
+    bad["replicates"] = json!(0);
+    let refused = eval_call(dir.clone(), json!({"op": "queue-replay", "replay": bad})).await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(h.live().last_seq(), seq, "nothing journaled");
+    let queued = eval_call(dir.clone(), json!({"op": "queue-replay", "replay": replay})).await;
+    assert_eq!(queued["ok"], true, "{queued}");
+    let job_id = queued["job_id"].as_str().unwrap().to_string();
+    let read = eval_call(dir.clone(), json!({"op": "replay-result", "job_id": job_id})).await;
+    assert_eq!(read["ok"], true, "{read}");
+    assert_eq!(
+        (read["status"].clone(), read["settled"].clone()),
+        (json!("queued"), Value::Null)
+    );
+    let other = eval_call(dir.clone(), json!({"op": "replay-result", "job_id": "job-none"})).await;
+    assert_eq!(other["ok"], false);
+    h.shutdown().await;
+}

@@ -43,6 +43,9 @@ pub enum Cmd {
     /// `kordlet import archive` (P6-06): queues one `archive` step per project on the machine that hosts the private
     /// transcript reader, decided by [`queue_archive`]. `body` is `{machine?, project?, since?, budget?}`.
     QueueArchive { body: Map<String, Value> },
+    /// The eval role queues a candidate replay as a `replay` step (P7-03), decided by [`queue_replay`]; it reaches the
+    /// controller over the eval channel (`kordlet_controller::admin_sock`).
+    QueueReplay { body: Map<String, Value> },
 }
 
 /// The run kind of an archive import; its one step has stage `archive`.
@@ -123,6 +126,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             Ok(Decision::events(events))
         }
         Cmd::QueueArchive { body } => queue_archive(ctx, &body),
+        Cmd::QueueReplay { body } => queue_replay(ctx, &body),
     }
 }
 
@@ -324,6 +328,146 @@ pub fn queue_archive(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Dec
     let mut decision = Decision::events(events);
     decision.reply = AnyReply::V1(serde_json::json!({"ok": true, "machine": machine, "queued": queued,
         "already_queued": skipped}));
+    Ok(decision)
+}
+
+/// The run kind of a candidate replay (P7-03, P7-04); its one step has stage
+/// [`crate::entities::step::REPLAY_STAGE`].
+pub const REPLAY_RUN_KIND: &str = "candidate_replay";
+/// The most replicates one replay step runs.
+pub const REPLAY_MAX_REPLICATES: u64 = 5;
+/// The longest a replay step may take, in seconds: its replicates' sessions and the verifier lane's checks.
+pub const REPLAY_TIMEOUT_S: u64 = 4 * 3_600;
+
+fn text_field(v: &Value, key: &str, max: usize) -> Result<String, Rejection> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control))
+        .map(str::to_string)
+        .ok_or_else(|| Rejection::BadRequest(format!("The replay's {key} is missing or not text")))
+}
+
+/// [`Cmd::QueueReplay`]: the eval role queues one candidate replay (`kordlet_eval::replay::runner::replay` run on a
+/// worker) as a run of kind [`REPLAY_RUN_KIND`] with one queued step of stage `replay` in the `background` lane, one
+/// attempt, on `project`. `body` is:
+///
+/// - `case`: `{case_id, card_id, base_commit, accepted_commit, brief, base_time_us}` (the runner's `ReplayCase`);
+/// - `kit_hash`, `replicates` (1 to [`REPLAY_MAX_REPLICATES`]);
+/// - `model`: `{wire: "anthropic" | "openai", model, max_tokens, turn_timeout_s}`, what the session asks for;
+/// - `terms`: `{provider, models, spend_cap_usd}`, the lease the controller opens the attempt's custody session with
+///   (`replay_terms`, read by `kordlet_controller::fx_sessions`).
+///
+/// The step carries `replay_job` (the case, the kit, the replicates, the model) and `replay_terms`; it is offered only
+/// as `crate::sched::eligible::replay_allows` says. Nothing is run here: the step is only the schedule. Answers
+/// `{"ok": true, "run_id", "job_id"}`.
+pub fn queue_replay(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, Rejection> {
+    if body.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "project" | "case" | "kit_hash" | "replicates" | "model" | "terms"
+        )
+    }) {
+        return Err(bad(
+            "A replay takes project, case, kit_hash, replicates, model and terms only",
+        ));
+    }
+    let project = body
+        .get("project")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("A replay names its project"))?
+        .to_string();
+    crate::pipeline::project_policy(ctx.view, ctx.config, &project)?;
+    let case = body
+        .get("case")
+        .filter(|c| c.is_object())
+        .ok_or_else(|| bad("A replay carries its case"))?;
+    let case = serde_json::json!({
+        "case_id": text_field(case, "case_id", 200)?,
+        "card_id": text_field(case, "card_id", 200)?,
+        "base_commit": text_field(case, "base_commit", 64)?,
+        "accepted_commit": text_field(case, "accepted_commit", 64)?,
+        "brief": text_field(case, "brief", 64 * 1024)?,
+        "base_time_us": case.get("base_time_us").and_then(Value::as_i64).ok_or_else(|| bad("The case's base_time_us is missing"))?,
+    });
+    let kit_hash = text_field(&Value::Object(body.clone()), "kit_hash", 128)?;
+    let replicates = body
+        .get("replicates")
+        .and_then(Value::as_u64)
+        .filter(|r| (1..=REPLAY_MAX_REPLICATES).contains(r))
+        .ok_or_else(|| bad("replicates must be a number from 1 to 5"))?;
+    let model = body
+        .get("model")
+        .filter(|m| m.is_object())
+        .ok_or_else(|| bad("A replay names its model"))?;
+    let wire = text_field(model, "wire", 16)?;
+    if !matches!(wire.as_str(), "anthropic" | "openai") {
+        return Err(bad("The model's wire is anthropic or openai"));
+    }
+    let model = serde_json::json!({
+        "wire": wire,
+        "model": text_field(model, "model", 200)?,
+        "max_tokens": model.get("max_tokens").and_then(Value::as_u64).filter(|n| (1..=65_536).contains(n))
+            .ok_or_else(|| bad("The model's max_tokens is 1 to 65536"))?,
+        "turn_timeout_s": model.get("turn_timeout_s").and_then(Value::as_u64).filter(|n| (10..=3_600).contains(n))
+            .ok_or_else(|| bad("The model's turn_timeout_s is 10 to 3600"))?,
+    });
+    let terms = body
+        .get("terms")
+        .filter(|t| t.is_object())
+        .ok_or_else(|| bad("A replay carries its lease terms"))?;
+    let models: Vec<String> = terms
+        .get("models")
+        .and_then(Value::as_array)
+        .and_then(|m| {
+            m.iter()
+                .map(|x| x.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+        })
+        .filter(|m| !m.is_empty() && m.len() <= 16)
+        .ok_or_else(|| bad("The terms' models are a list of model names"))?;
+    let cap = terms
+        .get("spend_cap_usd")
+        .and_then(Value::as_f64)
+        .filter(|c| c.is_finite() && *c >= 0.0 && *c <= 1_000.0)
+        .ok_or_else(|| bad("The terms' spend_cap_usd is 0 to 1000 dollars"))?;
+    let terms = serde_json::json!({"provider": text_field(terms, "provider", 64)?, "models": models,
+        "spend_cap_usd": cap});
+    let now = crate::lease::v1_now(ctx.now);
+    let run_id = crate::pipeline::uid(ctx, "run");
+    let job_id = crate::pipeline::uid(ctx, "job");
+    let title = format!("Replay {}", case["case_id"].as_str().unwrap_or_default());
+    let run = serde_json::json!({"id": run_id, "project": project, "kind": REPLAY_RUN_KIND,
+        "execution_mode": REPLAY_RUN_KIND, "status": "running", "idea": title, "cycle": 0, "base_commit": null,
+        "terminal_permissions": {"merge": false, "deploy": false}, "completion_action": "verify",
+        "summary": "Replay queued", "created_at": now, "updated_at": now});
+    let step = serde_json::json!({"id": job_id, "run_id": run_id, "project": project,
+        "stage": crate::entities::step::REPLAY_STAGE, "title": title, "prompt": title, "harness": null,
+        "requested_harness": null, "status": "queued", "depends_on": [], "result": {}, "attempt": 0,
+        "max_attempts": 1, "worker_id": null, "lease_token": null, "lease_until": null, "created_at": now,
+        "cycle": 0, "limits": {"timeout_s": REPLAY_TIMEOUT_S}, "requirements": {"lane": "background"},
+        "replay_job": {"case": case, "kit_hash": kit_hash, "replicates": replicates, "model": model},
+        "replay_terms": terms});
+    let mut events = vec![
+        crate::view::fields_set(
+            crate::entities::run::KIND,
+            &run_id,
+            run.as_object().cloned().unwrap_or_default(),
+            vec![],
+        ),
+        crate::view::fields_set(
+            crate::entities::step::KIND,
+            &job_id,
+            step.as_object().cloned().unwrap_or_default(),
+            vec![],
+        ),
+    ];
+    let mut data = Map::new();
+    data.insert("job_id".into(), Value::String(job_id.clone()));
+    data.insert("stage".into(), Value::from(crate::entities::step::REPLAY_STAGE));
+    data.insert("title".into(), Value::from(title));
+    events.extend(v1_event("job.queued", data, Some(&run_id)));
+    let mut decision = Decision::events(events);
+    decision.reply = AnyReply::V1(serde_json::json!({"ok": true, "run_id": run_id, "job_id": job_id}));
     Ok(decision)
 }
 
@@ -558,5 +702,134 @@ mod tests {
         let run = w.view.run(&run_id).unwrap().to_v1();
         assert_eq!(run["status"], "completed", "{run}");
         assert_eq!(run["summary"], "Archive import on host-a: 3 summarised");
+    }
+
+    /// A replay request: the case, the kit, the model and the lease terms.
+    fn replay_body() -> Value {
+        json!({"project": "demo", "kit_hash": "k1", "replicates": 2,
+            "case": {"case_id": "case-1", "card_id": "card-1", "base_commit": "a".repeat(40),
+                "accepted_commit": "b".repeat(40), "brief": "Fix the parser", "base_time_us": 5},
+            "model": {"wire": "openai", "model": "small", "max_tokens": 4096, "turn_timeout_s": 300},
+            "terms": {"provider": "p", "models": ["small"], "spend_cap_usd": 2.5}})
+    }
+
+    // The eval role queues a candidate replay: one background `replay` step with its job and lease terms, offered only
+    // to a worker that attests a replay's needs on isolated custody; its completion ends the run with the records, and
+    // its failure fails the run without a retry. A malformed request is refused.
+    #[test]
+    fn a_replay_is_one_gated_step_that_ends_its_run_and_is_never_retried() {
+        use crate::entities::worker::Worker;
+        use crate::lease::testing::{World, body};
+        use crate::sched::eligible::{CUSTODY_FACT, CUSTODY_ID, CUSTODY_KIND};
+        let mut w = World::new();
+        w.put_worker("worker-1");
+        for bad in [
+            json!({"project": "demo"}),
+            {
+                let mut b = replay_body();
+                b["replicates"] = json!(9);
+                b
+            },
+            {
+                let mut b = replay_body();
+                b["model"]["wire"] = json!("grpc");
+                b
+            },
+            {
+                let mut b = replay_body();
+                b["terms"]["spend_cap_usd"] = json!(-1);
+                b
+            },
+            {
+                let mut b = replay_body();
+                b["extra"] = json!(1);
+                b
+            },
+        ] {
+            assert!(queue_replay(&mut w.ctx(), &body(bad.clone())).is_err(), "{bad}");
+        }
+        let d = queue_replay(&mut w.ctx(), &body(replay_body())).unwrap();
+        w.commit(&d);
+        let AnyReply::V1(reply) = &d.reply else {
+            panic!("{:?}", d.reply)
+        };
+        let job_id = reply["job_id"].as_str().unwrap().to_string();
+        let run_id = reply["run_id"].as_str().unwrap().to_string();
+        let step = w.view.step(&job_id).unwrap().to_v1();
+        assert_eq!(step["stage"], crate::entities::step::REPLAY_STAGE);
+        assert_eq!(step["requirements"], json!({"lane": "background"}));
+        assert_eq!(step["max_attempts"], 1);
+        assert_eq!(
+            step["replay_terms"],
+            json!({"provider": "p", "models": ["small"], "spend_cap_usd": 2.5})
+        );
+        assert_eq!(step["replay_job"]["case"]["case_id"], "case-1");
+        assert_eq!(step["replay_job"]["replicates"], 2);
+        // Nothing attested yet: no claim.
+        let none = crate::claim::claim(&mut w.ctx(), "worker-1", false, None).unwrap();
+        assert!(matches!(&none.reply, AnyReply::Claim { job: None }), "{:?}", none.reply);
+        // An attested worker on isolated custody takes it.
+        let mut doc = w.view.worker("worker-1").unwrap().to_v1();
+        doc["capabilities"] = json!(["os:linux"]);
+        w.view.put(&Worker::from_v1(&doc).unwrap());
+        w.view.volatile.insert(
+            (CUSTODY_KIND.as_str().into(), CUSTODY_ID.into(), CUSTODY_FACT.into()),
+            json!({"isolation": "isolated"}),
+        );
+        w.view.volatile.insert(
+            (
+                "link".into(),
+                "worker-1".into(),
+                crate::command::link::REPLAY_ATTESTED.into(),
+            ),
+            json!({"os": "linux", "egress_enforced": true, "canary_at_us": w.now.0 - 1, "dedicated_user": true,
+                "at": w.now.0}),
+        );
+        let claimed = crate::claim::claim(&mut w.ctx(), "worker-1", false, None).unwrap();
+        w.commit(&claimed);
+        let AnyReply::Claim { job: Some(job) } = &claimed.reply else {
+            panic!("{:?}", claimed.reply)
+        };
+        assert_eq!(job["id"], job_id.as_str());
+        let token = job["lease_token"].as_str().unwrap().to_string();
+        let done = crate::complete::complete(
+            &mut w.ctx(),
+            "worker-1",
+            &body(json!({"job_id": job_id, "lease_token": token,
+                "result": {"ok": true, "summary": "2 replicates", "data": {"records": []}}})),
+        )
+        .unwrap();
+        w.commit(&done);
+        let run = w.view.run(&run_id).unwrap().to_v1();
+        assert_eq!(
+            (run["status"].as_str(), run["summary"].as_str()),
+            (Some("completed"), Some("2 replicates"))
+        );
+        // A failed replay fails its run: no retry, no recovery.
+        let d = queue_replay(&mut w.ctx(), &body(replay_body())).unwrap();
+        w.commit(&d);
+        let AnyReply::V1(reply) = &d.reply else { panic!() };
+        let (job_id, run_id) = (
+            reply["job_id"].as_str().unwrap().to_string(),
+            reply["run_id"].as_str().unwrap().to_string(),
+        );
+        let claimed = crate::claim::claim(&mut w.ctx(), "worker-1", false, None).unwrap();
+        w.commit(&claimed);
+        let AnyReply::Claim { job: Some(job) } = &claimed.reply else {
+            panic!("{:?}", claimed.reply)
+        };
+        let token = job["lease_token"].as_str().unwrap().to_string();
+        let failed = crate::complete::complete(
+            &mut w.ctx(),
+            "worker-1",
+            &body(json!({"job_id": job_id, "lease_token": token,
+                "result": {"ok": false, "summary": "the session is not confined",
+                    "data": {"failure": {"category": "sandbox", "reason": "sandbox_unavailable"}}}})),
+        )
+        .unwrap();
+        w.commit(&failed);
+        let run = w.view.run(&run_id).unwrap().to_v1();
+        assert_eq!(run["status"], "failed", "{run}");
+        assert_eq!(w.view.step(&job_id).unwrap().to_v1()["attempt"], 1, "not retried");
     }
 }

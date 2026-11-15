@@ -1354,6 +1354,13 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
     if run_row.get("kind") == &json!("brainstorm") && stage == "brainstorm" {
         return Ok(crate::brainstorm::complete(ctx, run, step));
     }
+    if run_row.get("kind") == &json!(crate::command::system::REPLAY_RUN_KIND)
+        && stage == crate::entities::step::REPLAY_STAGE
+    {
+        // A candidate replay is one step: its records are in its result, for the eval role to read.
+        let summary = py::str(gv(job_row.get("result"), "summary"));
+        return Ok(finish_run(ctx, run, RunStatus::Completed, &summary, None));
+    }
     if run_row.get("kind") == &json!(crate::command::system::ARCHIVE_RUN_KIND) && stage == "archive" {
         // An archive import (P6-06) is one step: its counts are the run's summary.
         let summary = py::str(gv(job_row.get("result"), "summary"));
@@ -1899,6 +1906,14 @@ pub fn validate_git(view: &dyn View, config: &Config, step: &Step, result: &Map<
                 || gv(&answer, "context_sha256") != g(&job, "evidence_context_sha256"))
         {
             return Err("Context-only answer lacks the exact leased evidence receipt".into());
+        }
+        return Ok(());
+    }
+    if stage == crate::entities::step::REPLAY_STAGE {
+        // A candidate replay's patch is scored by the verifier lane on the worker and destroyed with its workspace; it
+        // publishes nothing and shows no source revision, commands or artifacts.
+        if py::truthy(g(result, "artifacts")) || py::truthy(g(&data, "git")) || py::truthy(g(&data, "commands")) {
+            return Err("A candidate replay cannot supply source, command, or artifact receipts".into());
         }
         return Ok(());
     }

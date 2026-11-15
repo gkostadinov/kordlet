@@ -18,14 +18,21 @@
 //! A failure answers `{"ok": false, "error": "<cause>"}`.
 //!
 //! **The eval channel.** A second endpoint ([`EVAL_ENDPOINT_NAME`]) serves the eval role (`ARCHITECTURE.md` 7.4,
-//! 7.8), which writes back only the journaled pointer moves of its loop and the variants they name. It answers three
-//! ops and nothing else:
+//! 7.8), which writes back only the journaled pointer moves of its loop and the variants they name, and queues and
+//! reads its candidate replays. It answers these ops and nothing else:
 //!
 //! | Request | Response |
 //! |---|---|
 //! | `{"op": "kit-doc", "scope"}` | `{"ok": true, "doc": <the kit:<scope> document or null>}` |
 //! | `{"op": "kit-put", "scope", "variant", "files": {<path>: <text>}}` | `{"ok": true, "variant", "new"}` |
 //! | `{"op": "kit-command", "command": <kordlet_domain kit command, wire form>}` | `{"ok": true}` |
+//! | `{"op": "queue-replay", "replay": {project, case, kit_hash, replicates, model, terms}}` | `{"ok": true, "run_id", "job_id"}` |
+//! | `{"op": "replay-result", "job_id"}` | `{"ok": true, "status", "attempt", "result", "settled"}` |
+//!
+//! `queue-replay` submits `system::Cmd::QueueReplay` as `eval` (a `replay` step the controller offers only to an
+//! attested worker on isolated custody). `replay-result` answers the step's status and result (the replicates' records
+//! the worker reported) and, once its custody session has ended, the usage the custody process settled
+//! (`crate::fx_sessions::FxSessions::settled`): a replay's cost is that, never what the worker reported.
 //!
 //! `kit-put` stores a variant's content in the controller's content store: at most
 //! `kordlet_kit::store::ADMIT_MAX_FILES` text files and `ADMIT_MAX_BYTES` in all, hashing to `variant`, admitted for
@@ -170,9 +177,58 @@ pub fn handle_eval_request(handle: &Handle, rt: &tokio::runtime::Handle, req: &V
             }
         }
         "kit-put" => kit_put(handle, rt, req),
+        "queue-replay" => queue_replay(handle, rt, req),
+        "replay-result" => replay_result(handle, req),
         "" => error("the request has no op"),
         other => error(format!("the eval channel does not serve {other:?}")),
     }
+}
+
+/// `queue-replay`: the eval role's candidate replay, queued as `system::Cmd::QueueReplay` by the actor `eval`.
+fn queue_replay(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Value {
+    let Some(body) = req.get("replay").and_then(Value::as_object).cloned() else {
+        return error("queue-replay needs a replay");
+    };
+    if req
+        .as_object()
+        .is_some_and(|o| o.keys().any(|k| k != "op" && k != "replay"))
+    {
+        return error("queue-replay takes a replay only");
+    }
+    let cmd = kordlet_domain::command::system::Cmd::QueueReplay { body };
+    let sub = Submission::new(Command::System(cmd), Actor::new(EVAL_ACTOR));
+    let submitted = rt.block_on(async { tokio::time::timeout(COMMAND_TIMEOUT, handle.submit_detailed(sub)).await });
+    match submitted {
+        Ok(Ok(Reply::V1(reply))) => reply,
+        Ok(Ok(other)) => error(format!("unexpected reply: {other:?}")),
+        Ok(Err(e)) => error(e),
+        Err(_) => error("the writer did not answer in time"),
+    }
+}
+
+/// `replay-result`: a replay step's status, attempt and result, and its custody session's settled usage once ended.
+fn replay_result(handle: &Handle, req: &Value) -> Value {
+    let Some(job_id) = req.get("job_id").and_then(Value::as_str) else {
+        return error("replay-result needs a job_id");
+    };
+    let live = handle.live();
+    let Some(step) = live
+        .step(job_id)
+        .filter(|s| s.stage() == kordlet_domain::entities::step::REPLAY_STAGE)
+    else {
+        return error("no replay step has that id");
+    };
+    let doc = step.to_v1();
+    let attempt = kordlet_types::link::AttemptRef {
+        step_id: job_id.to_string(),
+        attempt: step.attempt(),
+    };
+    let settled = handle
+        .service_state("fx_sessions")
+        .and_then(|s| s.downcast::<crate::fx_sessions::FxSessions>().ok())
+        .and_then(|s| s.settled(&attempt));
+    json!({"ok": true, "status": doc.get("status").cloned().unwrap_or(Value::Null), "attempt": step.attempt(),
+        "result": doc.get("result").cloned().unwrap_or(Value::Null), "settled": settled.unwrap_or(Value::Null)})
 }
 
 /// The most distinct variants the eval plane may put for one scope ([`kit_put`]).
