@@ -20,6 +20,7 @@ use kordlet_types::session::{RouteCandidate, RouteDecision};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::entities::step::StepStatus;
 use crate::prompts::KitRecord;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -567,13 +568,7 @@ pub fn append_outcome(
     step: &crate::entities::step::Step,
     events: &mut Vec<kordlet_types::NewEvent>,
 ) {
-    let recorded = events.iter().any(|e| match &e.event {
-        kordlet_types::Event::Fields(f) => {
-            f.kind == crate::entities::step::KIND && f.id == step.id() && f.set.contains_key(STEP_KEY)
-        }
-        _ => false,
-    });
-    if !recorded {
+    if !recorded_in(events, step.id()) {
         events.extend(outcome_event(ctx, step));
     }
 }
@@ -587,23 +582,40 @@ pub fn outcome_event_doc(ctx: &crate::engine::Ctx<'_>, id: &str, doc: &Value) ->
     outcome_of(id, doc)
 }
 
-/// `RoleRouting`, on every tick: the outcome of each routed attempt that ended without a completion (a lease that
-/// expired, a dispatch that was blocked) and was left failed or blocked rather than retried, so a lost attempt is
-/// recorded even when recovery stopped, waited or failed over (`expiry` and `claim` are frozen; this is the
-/// non-frozen point after them). Nothing with the flag off.
-pub fn lost_outcomes(ctx: &mut crate::engine::Ctx<'_>) -> Vec<kordlet_types::NewEvent> {
+/// `RoleRouting`, at a run's transition: the outcome of each routed attempt of `run_id` that ended failed or blocked
+/// without one (an expired lease, a blocked dispatch) and is not already recorded in `events`.
+///
+/// `expiry` and `claim`, where such an attempt is fenced, are frozen, and `recovery/` belongs to another package, so
+/// this runs at the non-frozen points every such attempt passes through next: the run finishing
+/// (`pipeline::finish`: recovery stopped, no attempt left, the dispatch blocked the run) and a new step queued on the
+/// run (`pipeline::job`: recovery failed over, repaired or replanned). A retried attempt is recorded by
+/// `operator::retry_rows`. It reads only that run's steps (the `step_run` index), and nothing at all with the flag off.
+pub fn run_outcomes(
+    ctx: &crate::engine::Ctx<'_>,
+    run_id: &str,
+    events: &[kordlet_types::NewEvent],
+) -> Vec<kordlet_types::NewEvent> {
     if !ctx.flags.on(kordlet_types::Flag::RoleRouting) {
         return Vec::new();
     }
-    let mut events = Vec::new();
-    for status in ["blocked", "failed"] {
-        for doc in ctx.view.query("step_status", &[kordlet_types::IndexArg::from(status)]) {
-            if doc.doc.get(STEP_KEY).is_some() {
-                events.extend(outcome_of(&doc.id, &doc.doc));
-            }
+    let mut out = Vec::new();
+    for step in ctx.view.steps_of_run(run_id) {
+        if !matches!(step.status(), Some(StepStatus::Failed | StepStatus::Blocked)) || recorded_in(events, step.id()) {
+            continue;
         }
+        out.extend(outcome_of(step.id(), &step.to_v1()));
     }
-    events
+    out
+}
+
+/// Whether `events` already set the routing record of step `id`.
+fn recorded_in(events: &[kordlet_types::NewEvent], id: &str) -> bool {
+    events.iter().any(|e| match &e.event {
+        kordlet_types::Event::Fields(f) => {
+            f.kind == crate::entities::step::KIND && f.id == id && f.set.contains_key(STEP_KEY)
+        }
+        _ => false,
+    })
 }
 
 /// The subagent definitions a session installs: one per role, with the model the table assigns.
@@ -1340,11 +1352,104 @@ mod tests {
         assert_eq!(outcome_event(&ctx, &step(rejected)), None);
     }
 
-    // A routed attempt that ended without a completion and was not retried (an expired lease that recovery stopped or
-    // failed over, a blocked dispatch) records its outcome on the next tick; one already recorded, or a step without
-    // a record, writes nothing. A retry records the outcome of the attempt it requeues.
+    /// A view that counts the step reads it serves: the runs whose steps were listed, and every index query and
+    /// whole-table step listing.
+    struct Counting<'a> {
+        inner: &'a crate::view::MemView,
+        runs_read: std::cell::RefCell<Vec<String>>,
+        scans: std::cell::RefCell<usize>,
+    }
+
+    impl Counting<'_> {
+        fn reset(&self) {
+            self.runs_read.borrow_mut().clear();
+            *self.scans.borrow_mut() = 0;
+        }
+    }
+
+    impl crate::view::View for Counting<'_> {
+        fn run(&self, id: &str) -> Option<crate::entities::run::Run> {
+            self.inner.run(id)
+        }
+        fn step(&self, id: &str) -> Option<crate::entities::step::Step> {
+            self.inner.step(id)
+        }
+        fn steps_of_run(&self, run_id: &str) -> Vec<crate::entities::step::Step> {
+            self.runs_read.borrow_mut().push(run_id.to_string());
+            self.inner.steps_of_run(run_id)
+        }
+        fn card(&self, id: &str) -> Option<crate::entities::card::Card> {
+            self.inner.card(id)
+        }
+        fn worker(&self, id: &str) -> Option<crate::entities::worker::Worker> {
+            self.inner.worker(id)
+        }
+        fn workers(&self) -> Vec<crate::entities::worker::Worker> {
+            self.inner.workers()
+        }
+        fn node(&self, id: &str) -> Option<crate::entities::node::Node> {
+            self.inner.node(id)
+        }
+        fn project(&self, id: &str) -> Option<crate::entities::project::Project> {
+            self.inner.project(id)
+        }
+        fn setting(&self, key: &str) -> Option<Value> {
+            self.inner.setting(key)
+        }
+        fn queued_steps(&self) -> Vec<crate::entities::step::Step> {
+            *self.scans.borrow_mut() += 1;
+            self.inner.queued_steps()
+        }
+        fn running_steps(&self) -> Vec<crate::entities::step::Step> {
+            self.inner.running_steps()
+        }
+        fn nonterminal_runs(&self) -> Vec<crate::entities::run::Run> {
+            self.inner.nonterminal_runs()
+        }
+        fn messages_of_run(&self, run_id: &str) -> Vec<crate::entities::message::Message> {
+            self.inner.messages_of_run(run_id)
+        }
+        fn idem(&self, scope: &str, key: &str) -> Option<kordlet_types::IdemReceipt> {
+            self.inner.idem(scope, key)
+        }
+        fn entity(&self, kind: kordlet_types::EntityKind, id: &str) -> Option<Value> {
+            self.inner.entity(kind, id)
+        }
+        fn query(&self, index: &str, args: &[kordlet_types::IndexArg]) -> Vec<kordlet_types::EntityDoc> {
+            if index.starts_with("step_") {
+                *self.scans.borrow_mut() += 1;
+            }
+            self.inner.query(index, args)
+        }
+        fn lease(&self, step_id: &str) -> Option<kordlet_types::LeaseState> {
+            self.inner.lease(step_id)
+        }
+        fn worker_seen(&self, worker_id: &str) -> Option<kordlet_types::TsUs> {
+            self.inner.worker_seen(worker_id)
+        }
+        fn volatile(&self, kind: kordlet_types::EntityKind, id: &str, key: &str) -> Option<Value> {
+            self.inner.volatile(kind, id, key)
+        }
+        fn ordinal(&self, kind: &kordlet_types::EntityKind, id: &str) -> Option<u64> {
+            self.inner.ordinal(kind, id)
+        }
+    }
+
+    fn sets_record(events: &[kordlet_types::NewEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter(|e| matches!(&e.event, kordlet_types::Event::Fields(f) if f.set.contains_key(STEP_KEY)))
+            .map(|e| e.stream.clone())
+            .collect()
+    }
+
+    // A routed attempt that ended without a completion (an expired lease, a blocked dispatch) records its outcome
+    // where its run moves on, never by a scan: when the run finishes (recovery stopped, no attempt left), when a new
+    // step is queued on it (recovery failed over, repaired or replanned) and when the attempt is retried. Each reads
+    // only that run's steps: fifty other runs' failed routed steps are never read or touched, and a tick touches none
+    // of them. With the flag off nothing is read at all.
     #[test]
-    fn a_lost_attempt_records_its_outcome_on_the_tick_and_on_retry() {
+    fn a_lost_attempt_records_its_outcome_where_its_run_moves_on_reading_only_that_run() {
         let record = Case::new().routed("implement", Some("codex")).record;
         let lease = json!({"ok": false, "summary": "Worker lease expired.",
             "data": {"failure": {"category": "lease", "reason": "lease_expired"}}});
@@ -1355,41 +1460,110 @@ mod tests {
         done["id"] = json!("job-done");
         done[STEP_KEY]["outcomes"] = json!([{"attempt": 1}]);
         let plain = json!({"id": "job-v1", "run_id": "run-1", "stage": "implement", "status": "failed", "attempt": 1});
-        let mut view = crate::view::MemView::new();
+        let mut mem = crate::view::MemView::new();
         for s in [&fenced, &done, &plain] {
-            view.put(&crate::entities::step::Step::from_v1(s).unwrap());
+            mem.put(&crate::entities::step::Step::from_v1(s).unwrap());
         }
+        let run_doc = json!({"id": "run-1", "project": "demo", "status": "running", "created_at": START,
+            "updated_at": START, "cycle": 0});
+        mem.put(&crate::entities::run::Run::from_v1(&run_doc).unwrap());
+        for i in 0..50 {
+            let other = format!("run-x{i}");
+            mem.put(
+                &crate::entities::run::Run::from_v1(&json!({"id": other, "project": "demo", "status": "running",
+                    "created_at": START, "updated_at": START}))
+                .unwrap(),
+            );
+            let mut lost = fenced.clone();
+            lost["id"] = json!(format!("job-x{i}"));
+            lost["run_id"] = json!(other);
+            mem.put(&crate::entities::step::Step::from_v1(&lost).unwrap());
+        }
+        let view = Counting {
+            inner: &mem,
+            runs_read: Default::default(),
+            scans: Default::default(),
+        };
         let config = crate::config::Config::from_v1(&json!({"projects": {"demo": {"authorization": "fixture"}}}));
         let (flags, kit) = (role_routing(), RoutingKit(Vec::new()));
         let mut entropy = Draw(0.5, 0);
-        let mut ctx = ctx_with(&view, &config, &flags, &kit, &mut entropy);
-        let events = lost_outcomes(&mut ctx);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].stream, "step:job-r");
+        let mut ctx = crate::engine::Ctx {
+            view: &view,
+            now: kordlet_types::TsUs(NOW_US),
+            config: &config,
+            flags: &flags,
+            prompts: &kit,
+            entropy: &mut entropy,
+        };
+        let run = crate::entities::run::Run::from_v1(&run_doc).unwrap();
+
+        // The run's own transition reads its steps only.
+        let events = run_outcomes(&ctx, "run-1", &[]);
+        assert_eq!(sets_record(&events), ["step:job-r"]);
         assert_eq!(outcomes_of(&events[0])[0]["outcome"], "lost");
-        // The tick runs the sweep.
+        assert_eq!(
+            (view.runs_read.borrow().clone(), *view.scans.borrow()),
+            (vec!["run-1".to_string()], 0)
+        );
+        assert!(
+            run_outcomes(&ctx, "run-1", &events).is_empty(),
+            "already in the decision"
+        );
+        // The run finishing records it.
+        let finished = crate::pipeline::finish_run(
+            &mut ctx,
+            &run,
+            crate::entities::run::RunStatus::Blocked,
+            "Worker disconnected",
+            None,
+        );
+        assert_eq!(sets_record(&finished), ["step:job-r"]);
+        // A retry of the fenced attempt records it before requeueing.
+        let step = crate::entities::step::Step::from_v1(&fenced).unwrap();
+        let retried = crate::operator::retry_step(&mut ctx, &run, &step, "lease_expired");
+        assert_eq!(sets_record(&retried), ["step:job-r"]);
+        assert_eq!(outcomes_of(&retried[0])[0]["outcome"], "lost");
+        // A new step on the run (a failover, repair or replan) records it first.
+        let opts = crate::pipeline::StepOptions::default();
+        let (_, queued) = crate::pipeline::queue_step(&mut ctx, &run, "implement", "Repair", opts).unwrap();
+        assert_eq!(sets_record(&queued), ["step:job-r"]);
+        // A tick touches none of the routed steps and lists no step table for them.
+        view.reset();
         let tick = crate::engine::Submission::new(
             crate::engine::Command::System(crate::command::system::Cmd::Tick),
             crate::engine::Actor::new("system"),
         );
         let decision = crate::engine::decide(&mut ctx, tick).unwrap();
-        assert!(decision.events.iter().any(|e| e.stream == "step:job-r"));
-        // A retry of the fenced attempt records it before requeueing.
-        let run = crate::entities::run::Run::from_v1(&json!({"id": "run-1", "project": "demo", "status": "running",
-            "created_at": START}))
-        .unwrap();
-        let step = crate::entities::step::Step::from_v1(&fenced).unwrap();
-        let retried = crate::operator::retry_step(&mut ctx, &run, &step, "lease_expired");
-        assert_eq!(outcomes_of(&retried[0])[0]["outcome"], "lost");
+        assert_eq!(sets_record(&decision.events), Vec::<String>::new());
+        assert!(
+            !view.runs_read.borrow().iter().any(|r| r.starts_with("run-x")),
+            "{:?}",
+            view.runs_read.borrow()
+        );
+
+        // Flag off: nothing is read, nothing recorded.
         let off = kordlet_types::Flags::none();
         let mut ctx = crate::engine::Ctx { flags: &off, ..ctx };
-        assert!(lost_outcomes(&mut ctx).is_empty());
-        let retried = crate::operator::retry_step(&mut ctx, &run, &step, "lease_expired");
-        assert!(
-            retried
-                .iter()
-                .all(|e| e.stream != "step:job-r" || !format!("{e:?}").contains(STEP_KEY))
+        view.reset();
+        assert!(run_outcomes(&ctx, "run-1", &[]).is_empty());
+        assert_eq!(
+            (view.runs_read.borrow().len(), *view.scans.borrow()),
+            (0, 0),
+            "no read with the flag off"
         );
+        let finished = crate::pipeline::finish_run(
+            &mut ctx,
+            &run,
+            crate::entities::run::RunStatus::Blocked,
+            "Worker disconnected",
+            None,
+        );
+        assert_eq!(sets_record(&finished), Vec::<String>::new());
+        let retried = crate::operator::retry_step(&mut ctx, &run, &step, "lease_expired");
+        assert_eq!(sets_record(&retried), Vec::<String>::new());
+        let opts = crate::pipeline::StepOptions::default();
+        let (_, queued) = crate::pipeline::queue_step(&mut ctx, &run, "implement", "Repair", opts).unwrap();
+        assert_eq!(sets_record(&queued), Vec::<String>::new());
     }
 
     proptest! {

@@ -753,6 +753,10 @@ pub fn job(
     prompt: &str,
     opts: StepOptions,
 ) -> Result<Row, Rejection> {
+    // `RoleRouting`: a new step after a routed attempt that ended without an outcome (recovery failed over, repaired
+    // or replanned a lost attempt) records that outcome first.
+    let recorded = crate::routing_policy::run_outcomes(ctx, run.id(), out);
+    out.extend(recorded);
     if opts.evidence_only && stage != "answer" {
         return Err(bad(
             "Only follow-up answers may use controller evidence without a checkout",
@@ -1619,6 +1623,9 @@ pub fn finish(
     summary: &str,
     cause: Option<BlockCause>,
 ) {
+    // `RoleRouting`: a routed attempt that ended without an outcome (a lost lease, a blocked dispatch) records it.
+    let recorded = crate::routing_policy::run_outcomes(ctx, run.id(), out);
+    out.extend(recorded);
     // Flag `WaitsStops`: a blocked finish parks the run with a typed wait or an owner stop instead (`crate::wait`).
     let parked = status == RunStatus::Blocked && cause.is_some() && ctx.flags.on(kordlet_types::Flag::WaitsStops);
     let status = if parked { RunStatus::Parked } else { status };

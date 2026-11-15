@@ -68,9 +68,6 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             let mut events = crate::expiry::recover(ctx);
             let rehomed = on_top(ctx, &events, crate::sched::fallback::rehome_unserved);
             events.extend(rehomed);
-            // `RoleRouting`: routed attempts that were lost or blocked and not retried record their outcome.
-            let lost = on_top(ctx, &events, crate::routing_policy::lost_outcomes);
-            events.extend(lost);
             let board = on_top(ctx, &events, crate::board::tick::tick);
             let mut decision = Decision::events(events);
             decision.merge(board);
