@@ -498,6 +498,20 @@ pub struct SessionCase {
     pub base_time_us: i64,
 }
 
+/// How often an end report is sent before it counts as unacknowledged ([`AttemptLink::report_end`]).
+pub const END_TRIES: u32 = 8;
+/// The longest wait between two sends of an end report.
+pub const END_WAIT_MAX: Duration = Duration::from_secs(30);
+
+/// Why an end report was not acknowledged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndReport {
+    /// The controller refused it: final.
+    Refused(String),
+    /// The controller never answered it, however often it was sent.
+    Unacknowledged,
+}
+
 /// The worker's side of one replay attempt's routes, bound to the attempt and its lease token.
 #[derive(Clone)]
 pub struct AttemptLink {
@@ -575,6 +589,43 @@ impl AttemptLink {
             json!({"replicate": replicate, "workspace_destroyed": destroyed}),
         )
         .map(|_| ())
+    }
+
+    /// [`AttemptLink::ended`] until the controller acknowledges it: a report the controller did not get (no answer,
+    /// a 5xx, a 429) is sent again after `first_wait`, doubling up to [`END_WAIT_MAX`], at most [`END_TRIES`] times
+    /// or until `cancel`. A refusal (another 4xx: the controller saw no turn of that replicate, the lease is gone) is
+    /// final and comes back as [`EndReport::Refused`].
+    pub fn report_end(
+        &self,
+        replicate: u32,
+        destroyed: bool,
+        cancel: &CancelToken,
+        first_wait: Duration,
+    ) -> Result<(), EndReport> {
+        let path = format!(
+            "/api/v2/workers/{}/attempts/{}/session-ended",
+            self.worker_id, self.step_id
+        );
+        let body = json!({"attempt": self.attempt, "lease_token": self.lease_token, "replicate": replicate,
+            "workspace_destroyed": destroyed});
+        let mut wait = first_wait;
+        for tried in 1..=END_TRIES {
+            match self.transport.post_within(&path, &body, ROUTE_TIMEOUT) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.status.is_some_and(|s| (400..500).contains(&s) && s != 429) => {
+                    return Err(EndReport::Refused(format!(
+                        "the controller refused the replay's end ({})",
+                        e.status.unwrap_or_default()
+                    )));
+                }
+                Err(_) if tried == END_TRIES || cancel.is_cancelled() => break,
+                Err(_) => {
+                    std::thread::sleep(wait);
+                    wait = (wait * 2).min(END_WAIT_MAX);
+                }
+            }
+        }
+        Err(EndReport::Unacknowledged)
     }
 
     /// `replicate`'s oracle: given once, after its workspace was reported destroyed.
@@ -1229,5 +1280,68 @@ mod tests {
         let posts = link.posts.lock().unwrap();
         assert_eq!(posts[0].0, "/api/v2/workers/worker-1/attempts/job-1/replay-case");
         assert_eq!(posts[0].1["lease_token"], "lease-token-0123456789abcdef");
+    }
+
+    /// A controller that answers each post with the next of `answers` (the last one again once they run out).
+    struct Flaky {
+        answers: std::sync::Mutex<Vec<Result<Value, crate::v1_client::ControllerError>>>,
+        posts: std::sync::Mutex<usize>,
+    }
+
+    impl LinkTransport for Flaky {
+        fn get(&self, _: &str, _: Duration) -> Result<Value, crate::v1_client::ControllerError> {
+            Err(crate::v1_client::ControllerError::transport())
+        }
+        fn post(&self, _: &str, _: &Value) -> Result<Value, crate::v1_client::ControllerError> {
+            *self.posts.lock().unwrap() += 1;
+            let mut answers = self.answers.lock().unwrap();
+            if answers.len() > 1 {
+                answers.remove(0)
+            } else {
+                answers[0].clone()
+            }
+        }
+    }
+
+    // A lost end report is sent again, with a growing wait, until the controller acknowledges it; a refusal is final;
+    // a controller that never answers leaves it unacknowledged after a bounded number of tries.
+    #[test]
+    fn an_end_report_is_sent_again_until_the_controller_acknowledges_it() {
+        use crate::v1_client::ControllerError;
+        let link = |answers: Vec<Result<Value, ControllerError>>| {
+            let flaky = Arc::new(Flaky {
+                answers: std::sync::Mutex::new(answers),
+                posts: Default::default(),
+            });
+            let attempt = AttemptLink {
+                transport: flaky.clone(),
+                worker_id: "worker-1".into(),
+                step_id: "job-1".into(),
+                attempt: 1,
+                lease_token: "lease-token-0123456789abcdef".into(),
+            };
+            (flaky, attempt)
+        };
+        let wait = Duration::from_millis(1);
+        let cancel = CancelToken::new();
+        let (flaky, attempt) = link(vec![
+            Err(ControllerError::transport()),
+            Err(ControllerError::rejected(503, "")),
+            Ok(json!({"ok": true})),
+        ]);
+        assert_eq!(attempt.report_end(0, false, &cancel, wait), Ok(()));
+        assert_eq!(*flaky.posts.lock().unwrap(), 3);
+        let (flaky, attempt) = link(vec![Err(ControllerError::rejected(409, ""))]);
+        assert!(matches!(
+            attempt.report_end(0, true, &cancel, wait),
+            Err(EndReport::Refused(_))
+        ));
+        assert_eq!(*flaky.posts.lock().unwrap(), 1, "a refusal is final");
+        let (flaky, attempt) = link(vec![Err(ControllerError::transport())]);
+        assert_eq!(
+            attempt.report_end(0, false, &cancel, wait),
+            Err(EndReport::Unacknowledged)
+        );
+        assert_eq!(*flaky.posts.lock().unwrap(), END_TRIES as usize);
     }
 }

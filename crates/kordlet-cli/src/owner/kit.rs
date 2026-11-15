@@ -6,6 +6,9 @@
 //!   a refusal says what is missing (custody isolation, a passing power test);
 //! - `kordlet kit modes`: every scope's learning mode and the power test the eval role reported
 //!   (`GET /api/v2/learning/modes`);
+//! - `kordlet kit replay-owner <worker> <uid|none>`: records the owner's login uid on an enrolled worker's host, which
+//!   no candidate replay there may run as (`POST /api/v2/machines/<worker>/replay-owner`); a worker without one runs
+//!   no replay;
 //! - `kordlet kit diff <a> <b> --store <dir>`: the files two stored variants differ in, read from the kit store's
 //!   content directory on this host.
 
@@ -55,6 +58,25 @@ pub fn command() -> Command {
         .subcommand(
             with_endpoint_args(Command::new("modes").about("Every scope's learning mode and its power test"))
                 .arg(json_arg()),
+        )
+        .subcommand(
+            with_endpoint_args(
+                Command::new("replay-owner")
+                    .about("Record your login uid on a worker's host: no candidate replay there runs as it"),
+            )
+            .arg(
+                Arg::new("worker")
+                    .required(true)
+                    .value_name("WORKER")
+                    .help("The enrolled worker's id"),
+            )
+            .arg(
+                Arg::new("uid")
+                    .required(true)
+                    .value_name("UID")
+                    .help("Your login uid on that host (`id -u`), or `none` to forget it"),
+            )
+            .arg(json_arg()),
         )
         .subcommand(
             Command::new("diff")
@@ -272,6 +294,44 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
                     |b| {
                         let s = |k: &str| b.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
                         format!("{} is in {} (was {})", s("scope"), s("mode"), s("previous"))
+                    },
+                ),
+                Err(e) => {
+                    eprintln!("kordlet: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Some(("replay-owner", m)) => {
+            let worker = m.get_one::<String>("worker").cloned().unwrap_or_default();
+            let uid = match m.get_one::<String>("uid").map(String::as_str) {
+                Some("none") => Value::Null,
+                Some(text) => match text.parse::<u32>() {
+                    Ok(uid) => Value::from(uid),
+                    Err(_) => {
+                        eprintln!("kordlet kit replay-owner: the uid is a number or `none`");
+                        return ExitCode::from(2);
+                    }
+                },
+                None => Value::Null,
+            };
+            match endpoint(m, &env) {
+                Ok(ep) => report(
+                    post(
+                        &ep,
+                        &format!("/api/v2/machines/{}/replay-owner", quote(&worker)),
+                        &serde_json::json!({"uid": uid}),
+                    ),
+                    m.get_flag("json"),
+                    |b| match b.get("uid").and_then(Value::as_u64) {
+                        Some(uid) => format!(
+                            "No replay on {} runs as uid {uid}",
+                            b.get("worker_id").and_then(Value::as_str).unwrap_or_default()
+                        ),
+                        None => format!(
+                            "{} has no owner uid recorded: it runs no replay",
+                            b.get("worker_id").and_then(Value::as_str).unwrap_or_default()
+                        ),
                     },
                 ),
                 Err(e) => {

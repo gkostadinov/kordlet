@@ -368,7 +368,16 @@ mod tests {
         let grant = test_grant();
         let sealed = |p: &SandboxProfile, _: &str| Some(p.is_bypass());
         let Some(pass) = replay_canary_using(&profile, &grant, PUBLIC_TARGET, &sealed) else {
-            // A machine that cannot apply the replay profile: no replay runs here.
+            // Only a machine that cannot apply the replay profile skips, and says so: no replay runs here.
+            let why = support(&profile).err();
+            assert!(
+                cfg!(windows) || why.is_some(),
+                "the canary did not run although this machine applies the replay profile"
+            );
+            eprintln!(
+                "SKIPPED the_replay_canary_passes_only_when_the_replay_profile_reaches_nothing: this machine cannot \
+                 apply the replay profile ({why:?})"
+            );
             assert!(!replay_canary(&profile, &grant));
             return;
         };

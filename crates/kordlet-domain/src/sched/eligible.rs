@@ -151,8 +151,10 @@ pub const REPLAY_ATTESTATION_MAX_AGE_US: i64 = 60 * 1_000_000;
 /// (`kordlet_eval::replay::runner::REPLAY_OS`).
 pub const REPLAY_OS: &[&str] = &["macos", "linux"];
 
-/// The setting the owner's login uid per host is kept in: `{"<machine>": uid}`, the controller's own record of each
-/// enrolled host, never taken from a worker. A replay worker must attest a uid other than its host's owner's.
+/// The setting the owner's login uid on each enrolled worker's host is kept in: `{"<worker id>": uid}`, the controller's
+/// own record, set by the owner (`command::system::Cmd::SetReplayOwnerUid`), never taken from a worker. It is keyed by
+/// the enrolled worker id, which the worker's credential binds, not by the machine name a worker states about itself.
+/// A replay worker must attest a uid other than the one recorded for it.
 pub const REPLAY_OWNER_UIDS: &str = "replay_owner_uids";
 
 /// Whether `worker_id` may take a candidate replay step at `now`: only while the controller's custody is isolated
@@ -193,15 +195,16 @@ pub fn replay_allows(view: &dyn View, worker_id: &str, now: TsUs) -> Result<(), 
         return Err("the worker does not run as a dedicated user".to_string());
     }
     // The owner's own login user is never a replay's, whatever the worker's configuration says: the controller keeps
-    // the owner's uid per host itself ([`REPLAY_OWNER_UIDS`]), and a host it has none for runs no replay.
+    // the owner's uid on each enrolled worker's host itself ([`REPLAY_OWNER_UIDS`], keyed by the enrolled worker id,
+    // which its credential binds, never by the machine name the worker states), and a worker it has none for runs no
+    // replay.
     let uid = attested
         .get("uid")
         .and_then(Value::as_u64)
         .ok_or("the worker attests no OS user")?;
-    let machine = registered.get("machine").and_then(Value::as_str).unwrap_or_default();
     let owner = view
         .setting(REPLAY_OWNER_UIDS)
-        .and_then(|s| s.get(machine).and_then(Value::as_u64))
+        .and_then(|s| s.get(worker_id).and_then(Value::as_u64))
         .ok_or("the controller has no record of the owner's user on the worker's host")?;
     if uid == owner {
         return Err("the worker runs as the owner's login user".to_string());
@@ -1459,7 +1462,7 @@ mod tests {
         let owners: serde_json::Map<String, Value> = workers
             .iter()
             .filter(|w| **w != "w-unrecorded")
-            .map(|w| (format!("{w}-host"), json!(if *w == "w-owner" { 501 } else { 502 })))
+            .map(|w| ((*w).to_string(), json!(if *w == "w-owner" { 501 } else { 502 })))
             .collect();
         s["settings"] = json!({REPLAY_OWNER_UIDS: owners});
         let mut view = fixture::view(&s);

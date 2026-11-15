@@ -524,7 +524,7 @@ async fn the_eval_channel_queues_a_replay_and_reads_it_back() {
     // The controller's record of the owner's login uid on the worker's host.
     let owners = kordlet_domain::entities::settings::Setting::new(
         kordlet_domain::sched::eligible::REPLAY_OWNER_UIDS,
-        json!({"host-a": 502}),
+        json!({"worker-1": 502}),
     )
     .to_doc(kordlet_domain::sched::eligible::REPLAY_OWNER_UIDS, 1);
     journal.writer().submit(move |tx| tx.put_entity(&owners)).await.unwrap();

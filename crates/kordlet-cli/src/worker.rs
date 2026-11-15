@@ -1365,7 +1365,12 @@ pub(crate) mod replay {
     use kordlet_proc::sandbox::profile::SandboxProfile;
     use kordlet_targets::worktree::checkout::Git;
     use kordlet_worker::config::ReplaySettings;
-    use kordlet_worker::replay_session::{AttemptLink, ReplayJob, ReplayOutcome, ReplaySpec, RunReplay, SessionCase};
+    use kordlet_worker::replay_session::{
+        AttemptLink, EndReport, ReplayJob, ReplayOutcome, ReplaySpec, RunReplay, SessionCase,
+    };
+
+    /// The first wait before an unacknowledged end report is sent again; it doubles after each try.
+    const END_FIRST_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
     use kordlet_worker::run_loop::ReplayAttester;
     use kordlet_worker::verifier_lane;
     use serde_json::{Value, json};
@@ -1452,12 +1457,14 @@ pub(crate) mod replay {
                 let Some(replicate) = self.ended.remove(&workspace) else {
                     continue;
                 };
-                match self.link.ended(replicate, true) {
+                // Sent until the controller acknowledges it; a destruction report also ends a session whose end
+                // report never got through.
+                match self.link.report_end(replicate, true, self.cancel, END_FIRST_WAIT) {
                     Ok(()) => {
                         self.destroyed.insert(workspace, replicate);
                     }
                     Err(why) => {
-                        tracing::warn!(target: "kordlet::replay", %why, replicate,
+                        tracing::warn!(target: "kordlet::replay", ?why, replicate,
                             "the destruction of a replay workspace could not be reported");
                     }
                 }
@@ -1488,13 +1495,16 @@ pub(crate) mod replay {
             let _ = std::fs::remove_dir_all(&temp);
             // Said at once: the controller ends the custody session and refuses any further turn of this replicate. A
             // session that never took a turn is refused here, and gets no oracle.
-            match self.link.ended(replicate, false) {
-                Ok(()) => {
+            // Sent until the controller acknowledges it. A session the controller saw no turn of is refused: it gets
+            // no oracle. One never acknowledged stays to be reported with its workspace's destruction, which ends it
+            // too.
+            match self.link.report_end(replicate, false, self.cancel, END_FIRST_WAIT) {
+                Ok(()) | Err(EndReport::Unacknowledged) => {
                     self.ended.insert(spec.workspace.clone(), replicate);
                 }
-                Err(why) => {
+                Err(EndReport::Refused(why)) => {
                     tracing::warn!(target: "kordlet::replay", %why, replicate,
-                        "the end of a replay session could not be reported");
+                        "the end of a replay session was refused");
                 }
             }
             Ok(SessionOutcome {
@@ -1772,7 +1782,7 @@ mod replay_e2e_tests {
         // The controller's record of the host owner's login uid: never the worker's.
         let owners = kordlet_domain::entities::settings::Setting::new(
             kordlet_domain::sched::eligible::REPLAY_OWNER_UIDS,
-            json!({"host-a": kordlet_proc::peer::current_uid() + 1}),
+            json!({"worker-1": kordlet_proc::peer::current_uid() + 1}),
         )
         .to_doc(kordlet_domain::sched::eligible::REPLAY_OWNER_UIDS, 1);
         rt.block_on(journal.writer().submit(move |tx| tx.put_entity(&owners)))

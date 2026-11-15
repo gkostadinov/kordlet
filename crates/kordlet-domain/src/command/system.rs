@@ -62,6 +62,38 @@ pub enum Cmd {
         replicate: u32,
         mark: GateMark,
     },
+    /// The owner records (or, with `None`, forgets) their login uid on an enrolled worker's host, which no replay
+    /// worker there may run as (`crate::sched::eligible::REPLAY_OWNER_UIDS`). Decided by [`set_replay_owner_uid`];
+    /// only the actor [`OWNER_ACTOR`] submits it.
+    SetReplayOwnerUid { worker_id: String, uid: Option<u32> },
+}
+
+/// The actor of the owner's own commands.
+pub const OWNER_ACTOR: &str = "owner";
+
+/// [`Cmd::SetReplayOwnerUid`]: keeps `uid` for the enrolled worker `worker_id` (a worker the controller registered:
+/// its id is what its credential binds), or forgets it.
+pub fn set_replay_owner_uid(ctx: &mut Ctx<'_>, worker_id: &str, uid: Option<u32>) -> Result<Decision, Rejection> {
+    if ctx.view.worker(worker_id).is_none() {
+        return Err(Rejection::NotFound);
+    }
+    let key = crate::sched::eligible::REPLAY_OWNER_UIDS;
+    let mut owners = ctx
+        .view
+        .setting(key)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    match uid {
+        Some(uid) => {
+            owners.insert(worker_id.to_string(), Value::from(uid));
+        }
+        None => {
+            owners.remove(worker_id);
+        }
+    }
+    let mut decision = Decision::events(vec![crate::entities::settings::put(key, Value::Object(owners))]);
+    decision.reply = AnyReply::V1(serde_json::json!({"ok": true, "worker_id": worker_id, "uid": uid}));
+    Ok(decision)
 }
 
 /// A mark on a replicate of a replay attempt ([`Cmd::RecordReplayGate`]).
@@ -168,6 +200,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             replicate,
             mark,
         } => record_replay_gate(ctx, &step_id, attempt, replicate, mark),
+        Cmd::SetReplayOwnerUid { worker_id, uid } => set_replay_owner_uid(ctx, &worker_id, uid),
     }
 }
 
@@ -684,6 +717,25 @@ impl GateMarks {
         Ok(())
     }
 
+    /// Whether `replicate`'s oracle may go out now: its workspace was reported destroyed, no session of the attempt
+    /// runs, and it was not given out before.
+    pub fn may_release(&self, replicate: u32) -> Result<(), Rejection> {
+        if !self.destroyed.contains(&replicate) {
+            return Err(Rejection::Conflict(
+                "The replicate's workspace has not been reported destroyed".into(),
+            ));
+        }
+        if self.started.iter().any(|s| !self.ended.contains(s)) {
+            return Err(Rejection::Conflict("A session of the attempt is still running".into()));
+        }
+        if self.released.contains(&replicate) {
+            return Err(Rejection::Conflict(
+                "The replicate's oracle was given out already".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn to_json(&self) -> Value {
         serde_json::json!({"started": self.started, "ended": self.ended, "destroyed": self.destroyed,
             "released": self.released})
@@ -752,19 +804,8 @@ pub fn record_replay_gate(
             marks.destroyed.insert(replicate);
         }
         GateMark::Released => {
-            if !marks.destroyed.contains(&replicate) {
-                return Err(Rejection::Conflict(
-                    "The replicate's workspace has not been reported destroyed".into(),
-                ));
-            }
-            if marks.started.iter().any(|s| !marks.ended.contains(s)) {
-                return Err(Rejection::Conflict("A session of the attempt is still running".into()));
-            }
-            if !marks.released.insert(replicate) {
-                return Err(Rejection::Conflict(
-                    "The replicate's oracle was given out already".into(),
-                ));
-            }
+            marks.may_release(replicate)?;
+            marks.released.insert(replicate);
         }
     }
     if marks == before {
@@ -1116,7 +1157,7 @@ mod tests {
                 "uid": 501, "at": w.now.0}),
         );
         w.view
-            .put_setting(crate::sched::eligible::REPLAY_OWNER_UIDS, json!({"host-a": 502}));
+            .put_setting(crate::sched::eligible::REPLAY_OWNER_UIDS, json!({"worker-1": 502}));
         let claimed = crate::claim::claim(&mut w.ctx(), "worker-1", false, None).unwrap();
         w.commit(&claimed);
         let AnyReply::Claim { job: Some(job) } = &claimed.reply else {
@@ -1320,5 +1361,39 @@ mod tests {
             ),
         );
         assert!(d.is_err(), "attempt 0 is not a spend attempt");
+    }
+
+    // Only the owner records their login uid for an enrolled worker, keyed by its id; a worker the controller never
+    // registered is refused, and the record can be forgotten.
+    #[test]
+    fn the_owner_records_their_login_uid_per_enrolled_worker() {
+        use crate::engine::{Actor, Command, Submission, decide};
+        use crate::lease::testing::World;
+        let mut w = World::new();
+        w.put_worker("worker-1");
+        let set = |w: &mut World, actor: &str, worker: &str, uid: Option<u32>| {
+            let cmd = Cmd::SetReplayOwnerUid {
+                worker_id: worker.into(),
+                uid,
+            };
+            decide(&mut w.ctx(), Submission::new(Command::System(cmd), Actor::new(actor)))
+        };
+        for actor in ["node:worker-1", "eval", CUSTODY_ACTOR, "brain:a"] {
+            assert!(
+                matches!(set(&mut w, actor, "worker-1", Some(501)), Err(Rejection::Forbidden(_))),
+                "{actor}"
+            );
+        }
+        assert_eq!(
+            set(&mut w, OWNER_ACTOR, "worker-9", Some(501)).unwrap_err(),
+            Rejection::NotFound
+        );
+        let d = set(&mut w, OWNER_ACTOR, "worker-1", Some(501)).unwrap();
+        w.commit(&d);
+        let key = crate::sched::eligible::REPLAY_OWNER_UIDS;
+        assert_eq!(w.view.setting(key), Some(json!({"worker-1": 501})));
+        let d = set(&mut w, OWNER_ACTOR, "worker-1", None).unwrap();
+        w.commit(&d);
+        assert_eq!(w.view.setting(key), Some(json!({})));
     }
 }

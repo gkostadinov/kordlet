@@ -1553,33 +1553,48 @@ pub(crate) struct SessionCall<'a> {
     pub app_root: Option<PathBuf>,
 }
 
-/// The API hosts a provider's CLI reaches by default, when its enrollment names none (`api_hosts`).
+/// The hosts a provider's CLI reaches by default, when its enrollment names none (`api_hosts`): its model API and the
+/// hosts its login refreshes its token at. Claude Code (2.1) refreshes at `platform.claude.com` and earlier versions
+/// at `console.anthropic.com`; its subscription login is `claude.ai`. Codex refreshes a ChatGPT login at
+/// `auth.openai.com` and talks to `chatgpt.com`'s backend.
 pub fn default_api_hosts(harness: &str) -> &'static [&'static str] {
     match harness {
-        "claude" => &["api.anthropic.com:443"],
-        "codex" => &["api.openai.com:443", "chatgpt.com:443"],
+        "claude" => &[
+            "api.anthropic.com:443",
+            "platform.claude.com:443",
+            "console.anthropic.com:443",
+            "claude.ai:443",
+        ],
+        "codex" => &["api.openai.com:443", "chatgpt.com:443", "auth.openai.com:443"],
         _ => &[],
     }
 }
 
+fn allow_entry(h: &str) -> Option<kordlet_net::proxy::AllowEntry> {
+    let (host, port) = match h.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse::<u16>().ok()?),
+        None => (h, 443),
+    };
+    (!host.is_empty() && !host.contains('/')).then(|| kordlet_net::proxy::AllowEntry::new(host, port))
+}
+
 /// A provider's egress: the enrollment's `api_hosts` (`"host"` or `"host:port"`, port 443 by default), else
-/// [`default_api_hosts`]. A malformed entry is left out.
+/// [`default_api_hosts`]. A malformed entry is left out; a list that is empty or holds nothing well-formed falls back
+/// to the defaults, so a session never gets a proxy that lets no provider host through.
 pub fn provider_egress(harness: &str, settings: &Value) -> crate::egress::ProviderEgress {
-    let named: Option<Vec<String>> = settings
+    let named: Vec<kordlet_net::proxy::AllowEntry> = settings
         .get("api_hosts")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
-    let hosts = named.unwrap_or_else(|| default_api_hosts(harness).iter().map(|h| (*h).to_string()).collect());
-    let api_hosts = hosts
-        .iter()
-        .filter_map(|h| {
-            let (host, port) = match h.rsplit_once(':') {
-                Some((host, port)) => (host, port.parse::<u16>().ok()?),
-                None => (h.as_str(), 443),
-            };
-            (!host.is_empty() && !host.contains('/')).then(|| kordlet_net::proxy::AllowEntry::new(host, port))
-        })
-        .collect();
+        .map(|a| a.iter().filter_map(Value::as_str).filter_map(allow_entry).collect())
+        .unwrap_or_default();
+    let api_hosts = if named.is_empty() {
+        default_api_hosts(harness)
+            .iter()
+            .filter_map(|h| allow_entry(h))
+            .collect()
+    } else {
+        named
+    };
     crate::egress::ProviderEgress {
         provider: harness.to_string(),
         api_hosts,
@@ -1635,7 +1650,12 @@ pub fn confine_egress(
         kordlet_net::NetPolicy::new(),
     )
     .map_err(|_| "The session's egress proxy could not start".to_string())?;
-    let handle = kordlet_net::proxy::serve(listener, list, grant)
+    // The proxy is this session's alone: on macOS every confined session may reach every loopback port, so the
+    // proxy asks for a credential only this session's environment carries (the proxy URL's userinfo).
+    let mut secret = [0u8; 24];
+    kordlet_types::Entropy::fill(&mut kordlet_secrets::sign::OsEntropy, &mut secret);
+    let token: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+    let handle = kordlet_net::proxy::serve_authenticated(listener, list, grant, &token)
         .map_err(|_| "The session's egress proxy could not start".to_string())?;
     sandbox.profile = Some(crate::egress::confine(profile, &handle));
     Ok(Some(handle))
@@ -3681,6 +3701,92 @@ pub(crate) mod tests {
         assert!(implementation_vars("implement", None, Some(&runtime), None).is_err());
     }
 
+    // P2-10 review: a session under Kordlet's own profile gets its own authenticated proxy in the child's environment,
+    // and a real session of another stage gets the proxy alone, none of the job's variables, even when the project
+    // collects evidence.
+    #[test]
+    fn a_confined_sessions_proxy_reaches_its_driver_and_another_stage_gets_no_job_variables() {
+        let confined = |stage: &str| {
+            let rig = rig(
+                Script {
+                    text: if stage == "implement" {
+                        "Implemented".into()
+                    } else {
+                        "{\"approved\": true, \"summary\": \"ok\"}".into()
+                    },
+                    write: if stage == "implement" {
+                        vec![("feature.txt".into(), "done\n".into())]
+                    } else {
+                        Vec::new()
+                    },
+                    session_id: Some(session_id()),
+                    ..Script::default()
+                },
+                |host| {
+                    host.imported = false;
+                    host.node.kordlet_os_supported = true;
+                    let mut projects = host.projects();
+                    projects.get_mut("demo").unwrap()["evidence_globs"] = json!(["*.png"]);
+                    host.set_projects(projects);
+                },
+            );
+            let result = rig.run(rig.job(stage, json!({})));
+            let start = rig.events("attempt.started").pop().expect("attempt.started");
+            assert!(
+                start["sandbox_profile"]
+                    .as_str()
+                    .is_some_and(|p| p.starts_with("kordlet_os:")),
+                "{start}"
+            );
+            let envs = rig.drivers.envs.lock().unwrap().clone();
+            (result, envs)
+        };
+        let proxy_of = |job: &kordlet_proc::env::JobVars| -> String {
+            let url = job
+                .proxy
+                .iter()
+                .find(|(n, _)| n == "HTTPS_PROXY")
+                .map(|(_, v)| v.clone())
+                .expect("HTTPS_PROXY");
+            assert!(job.proxy.iter().any(|(n, v)| n == "https_proxy" && *v == url));
+            url
+        };
+        let (result, envs) = confined("implement");
+        assert_eq!(result["ok"], true, "{result}");
+        let kordlet_proc::EnvSpec::WithJob { job, .. } = &envs[0] else {
+            panic!("{envs:?}")
+        };
+        assert_eq!(job.metadata.len(), 4, "{job:?}");
+        let url = proxy_of(job);
+        let (user, rest) = url
+            .strip_prefix("http://")
+            .and_then(|u| u.split_once(':'))
+            .expect("a proxy URL with a credential");
+        let (token, addr) = rest.split_once('@').expect("userinfo");
+        assert_eq!(user, kordlet_net::proxy::PROXY_USER);
+        assert!(
+            token.len() >= 32 && token.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{url}"
+        );
+        assert!(addr.starts_with("127.0.0.1:"), "{url}");
+
+        let (result, envs) = confined("review");
+        assert_eq!(result["ok"], true, "{result}");
+        let kordlet_proc::EnvSpec::WithJob { job, .. } = &envs[0] else {
+            panic!("{envs:?}")
+        };
+        assert!(
+            job.metadata.is_empty() && job.runtime_path.is_empty(),
+            "a review gets no job variables: {job:?}"
+        );
+        let other = proxy_of(job);
+        assert_ne!(
+            other.split_once('@').map(|p| p.0),
+            url.split_once('@').map(|p| p.0),
+            "every session has its own credential"
+        );
+    }
+
     /// An L3 kit variant of `files` above the builtin kit: the controller's answer for it and the kit's hash.
     fn kit_answer(files: &[(&str, &str)]) -> (Value, String) {
         use kordlet_kit::format::{KitFile, KitTree, Layer};
@@ -3831,11 +3937,23 @@ pub(crate) mod tests {
                 ("docs.example.com".to_string(), 443)
             ]
         );
-        let env = crate::egress::env(&handle);
-        assert!(
-            env.iter()
-                .any(|(n, v)| n == "HTTPS_PROXY" && v.ends_with(&port.to_string()))
+        // The running proxy serves exactly that list, and asks for the session's credential.
+        let served: Vec<(String, u16)> = handle
+            .allowlist()
+            .entries()
+            .iter()
+            .map(|e| (e.host().to_string(), e.port()))
+            .collect();
+        assert_eq!(served, hosts);
+        assert_eq!(
+            handle.probe_tunnel(&grant, "off-list.example.com", 443).unwrap(),
+            403,
+            "the credential-carrying probe reaches the list"
         );
+        let env = crate::egress::env(&handle);
+        assert!(env.iter().any(|(n, v)| n == "HTTPS_PROXY"
+            && v.starts_with("http://kordlet:")
+            && v.ends_with(&format!("@127.0.0.1:{port}"))));
         let mut tool = SessionSandbox {
             layer: SandboxLayer::ProviderTool,
             profile: None,
@@ -3846,12 +3964,19 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_none()
         );
-        let defaults = provider_egress("codex", &json!({}));
-        assert_eq!(defaults.api_hosts.len(), 2);
-        assert!(
-            provider_egress("claude", &json!({"api_hosts": ["bad/host"]}))
-                .api_hosts
-                .is_empty()
-        );
+        // The defaults carry each provider's login refresh hosts; an empty or all-malformed list falls back to them,
+        // never to no host at all.
+        let hosts = |e: crate::egress::ProviderEgress| -> Vec<String> {
+            e.api_hosts.iter().map(|a| a.host().to_string()).collect()
+        };
+        assert!(hosts(provider_egress("codex", &json!({}))).contains(&"auth.openai.com".to_string()));
+        let claude = hosts(provider_egress("claude", &json!({})));
+        assert!(claude.contains(&"platform.claude.com".to_string()) && claude.contains(&"claude.ai".to_string()));
+        for fallback in [
+            json!({"api_hosts": []}),
+            json!({"api_hosts": ["bad/host", "x:notaport"]}),
+        ] {
+            assert_eq!(hosts(provider_egress("claude", &fallback)), claude, "{fallback}");
+        }
     }
 }

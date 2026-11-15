@@ -207,6 +207,8 @@ pub enum Outcome {
     BadRequest,
     /// The request used another method than `CONNECT`.
     MethodNotAllowed,
+    /// The proxy is one session's ([`serve_authenticated`]) and the request did not carry its credential.
+    Unauthenticated,
 }
 
 /// What the proxy records about one client: host, port, outcome and byte counts, never content.
@@ -251,6 +253,9 @@ impl Records {
 /// A running proxy. Dropping it stops the proxy and closes open tunnels.
 pub struct ProxyHandle {
     addr: SocketAddr,
+    /// The session's credential, when the proxy serves one session only.
+    token: Option<String>,
+    allowlist: Allowlist,
     records: Arc<Records>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
@@ -268,9 +273,18 @@ impl ProxyHandle {
         self.addr
     }
 
-    /// The proxy URL for `HTTPS_PROXY` and `HTTP_PROXY`.
+    /// The proxy URL for `HTTPS_PROXY` and `HTTP_PROXY`: with the session's credential as its userinfo when the proxy
+    /// serves one session only, so a client sends it as `Proxy-Authorization: Basic`.
     pub fn url(&self) -> String {
-        format!("http://{}", self.addr)
+        match &self.token {
+            Some(token) => format!("http://{PROXY_USER}:{token}@{}", self.addr),
+            None => format!("http://{}", self.addr),
+        }
+    }
+
+    /// The hosts the proxy lets through.
+    pub fn allowlist(&self) -> &Allowlist {
+        &self.allowlist
     }
 
     /// The most recent records, oldest first.
@@ -301,7 +315,11 @@ impl ProxyHandle {
             Ok(_) => format!("[{host}]:{port}"),
             Err(_) => format!("{host}:{port}"),
         };
-        s.write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes())?;
+        let auth = match &self.token {
+            Some(token) => format!("Proxy-Authorization: {}\r\n", basic_credential(token)),
+            None => String::new(),
+        };
+        s.write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth}\r\n").as_bytes())?;
         let mut head = Vec::new();
         let mut byte = [0u8; 1];
         while head.len() < MAX_HEAD && !head.ends_with(b"\r\n\r\n") {
@@ -343,12 +361,69 @@ pub fn serve(listener: Listener, allowlist: Allowlist, grant: &LiveGrant) -> io:
     serve_with(listener, allowlist, grant, system_resolver())
 }
 
+/// The user name of a session proxy's credential ([`serve_authenticated`]).
+pub const PROXY_USER: &str = "kordlet";
+
+/// Serves the proxy for one session only: every request must carry `Proxy-Authorization: Basic` of
+/// [`PROXY_USER`]`:<token>` (what [`ProxyHandle::url`] names as its userinfo), else `407`. Another sandboxed session on
+/// the same host reaches the port (on macOS every loopback port is open to a confined session) but not the tunnels.
+/// `token` is 16 to 128 characters of `[A-Za-z0-9_-]`.
+pub fn serve_authenticated(
+    listener: Listener,
+    allowlist: Allowlist,
+    grant: &LiveGrant,
+    token: &str,
+) -> io::Result<ProxyHandle> {
+    if !(16..=128).contains(&token.len())
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the proxy credential is not a token",
+        ));
+    }
+    serve_inner(listener, allowlist, grant, system_resolver(), Some(token.to_string()))
+}
+
 /// Serves the proxy on a loopback TCP listener with the given resolver.
 pub fn serve_with(
     listener: Listener,
     allowlist: Allowlist,
     grant: &LiveGrant,
     resolver: Resolver,
+) -> io::Result<ProxyHandle> {
+    serve_inner(listener, allowlist, grant, resolver, None)
+}
+
+/// The `Proxy-Authorization` value a request must carry for `token`.
+fn basic_credential(token: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let raw = format!("{PROXY_USER}:{token}");
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    format!("Basic {out}")
+}
+
+fn serve_inner(
+    listener: Listener,
+    allowlist: Allowlist,
+    grant: &LiveGrant,
+    resolver: Resolver,
+    token: Option<String>,
 ) -> io::Result<ProxyHandle> {
     let std_listener = match listener.into_bound() {
         Bound::Tcp(l) => l,
@@ -371,10 +446,11 @@ pub fn serve_with(
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let dispatch = tracing::dispatcher::get_default(|d| d.clone());
     let shared = Arc::new(Shared {
-        allowlist,
+        allowlist: allowlist.clone(),
         resolver,
         records: records.clone(),
         _grant: grant.clone(),
+        credential: token.as_deref().map(basic_credential),
     });
     let thread = std::thread::Builder::new()
         .name("kordlet-egress-proxy".into())
@@ -385,6 +461,8 @@ pub fn serve_with(
     tracing::info!(target: "kordlet::egress", %addr, "egress proxy started");
     Ok(ProxyHandle {
         addr,
+        token,
+        allowlist,
         records,
         stop: Some(stop_tx),
         thread: Some(thread),
@@ -396,6 +474,8 @@ struct Shared {
     resolver: Resolver,
     records: Arc<Records>,
     _grant: LiveGrant,
+    /// The `Proxy-Authorization` value every request must carry, for a session's own proxy.
+    credential: Option<String>,
 }
 
 async fn accept_loop(listener: std::net::TcpListener, shared: Arc<Shared>, mut stop: oneshot::Receiver<()>) {
@@ -506,6 +586,23 @@ async fn handle(mut client: tokio::net::TcpStream, shared: &Shared) -> TunnelRec
     if method != Some("CONNECT") {
         reply(&mut client, "405 Method Not Allowed", "Allow: CONNECT\r\n").await;
         return record("", 0, Outcome::MethodNotAllowed);
+    }
+    if let Some(expected) = &shared.credential {
+        let text = String::from_utf8_lossy(&head);
+        let carried = text.split("\r\n").skip(1).any(|h| {
+            h.split_once(':').is_some_and(|(name, value)| {
+                name.trim().eq_ignore_ascii_case("proxy-authorization") && value.trim() == expected
+            })
+        });
+        if !carried {
+            reply(
+                &mut client,
+                "407 Proxy Authentication Required",
+                "Proxy-Authenticate: Basic realm=\"kordlet\"\r\n",
+            )
+            .await;
+            return record("", 0, Outcome::Unauthenticated);
+        }
     }
     let Some((host, port)) = target
         .filter(|_| version.is_some_and(|v| v.starts_with("HTTP/1.")) && parts.next().is_none())
@@ -710,6 +807,78 @@ mod tests {
         ] {
             assert!(!is_private_address(ip), "{ip}");
         }
+    }
+
+    #[test]
+    fn a_session_proxy_lets_through_only_the_holder_of_its_credential() {
+        assert_eq!(basic_credential("aGVsbG8"), "Basic a29yZGxldDphR1ZzYkc4");
+        assert_eq!(basic_credential("ab"), "Basic a29yZGxldDphYg==");
+        assert_eq!(basic_credential("abc"), "Basic a29yZGxldDphYmM=");
+        for bad in ["short", "has space in it 123", &"x".repeat(129), "abcdefghijklmnop@"] {
+            assert!(serve_authenticated(loopback_listener(), Allowlist::new(), &test_grant(), bad).is_err());
+        }
+
+        let upstream = echo_server();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver = fake_resolver(HashMap::from([("api.example.com", upstream)]), calls);
+        let list = Allowlist::new().with(AllowEntry::private("api.example.com", upstream.port()));
+        let token = "0123456789abcdef0123456789abcdef";
+        let proxy = serve_inner(
+            loopback_listener(),
+            list.clone(),
+            &test_grant(),
+            resolver,
+            Some(token.into()),
+        )
+        .unwrap();
+        assert_eq!(proxy.allowlist(), &list);
+        let url = proxy.url();
+        assert_eq!(url, format!("http://kordlet:{token}@{}", proxy.addr()));
+        assert!(
+            !format!("{proxy:?}").contains(token),
+            "the credential is not in the debug form"
+        );
+
+        let authority = format!("api.example.com:{}", upstream.port());
+        // No credential, a wrong one, and the right one under another user are refused before the list is read.
+        for auth in [
+            String::new(),
+            format!(
+                "Proxy-Authorization: {}\r\n",
+                basic_credential("ffffffffffffffffffffffffffffffff")
+            ),
+            "Proxy-Authorization: Basic b3RoZXI6MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=\r\n".to_string(),
+        ] {
+            let (_s, head) = connect(&proxy, &format!("CONNECT {authority} HTTP/1.1\r\n{auth}\r\n"));
+            assert!(head.starts_with("HTTP/1.1 407"), "{head}");
+            assert!(head.contains("Proxy-Authenticate: Basic"), "{head}");
+        }
+        // The session's own credential, in any header case, opens the tunnel.
+        let (mut s, head) = connect(
+            &proxy,
+            &format!(
+                "CONNECT {authority} HTTP/1.1\r\nproxy-authorization: {}\r\n\r\n",
+                basic_credential(token)
+            ),
+        );
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        s.write_all(b"ping").unwrap();
+        let mut back = [0u8; 4];
+        s.read_exact(&mut back).unwrap();
+        drop(s);
+        // The canary's probe carries the credential, so an off-list host is a 403, not a 407.
+        assert_eq!(
+            proxy.probe_tunnel(&test_grant(), "other.example.com", 443).unwrap(),
+            403
+        );
+        assert!(proxy.wait_records(5, Duration::from_secs(10)));
+        let records = proxy.records();
+        assert_eq!(
+            records.iter().filter(|r| r.outcome == Outcome::Unauthenticated).count(),
+            3,
+            "{records:?}"
+        );
+        assert!(records.iter().any(|r| r.outcome == Outcome::Tunnelled));
     }
 
     /// Collects every log message and field value.

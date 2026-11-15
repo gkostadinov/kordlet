@@ -29,7 +29,9 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
 - **Constructed environment.** Agent processes start from an empty environment plus an allowlist (`PATH`, locale,
   the project's declared variables, `KORDLET_*` metadata). Provider keys and other key-shaped variables are removed.
 - **Egress.** Each phase gets a host allowlist enforced by a loopback CONNECT proxy, because OS sandboxes cannot
-  filter by host name. Replays and gates run only on machines that passed the egress canary.
+  filter by host name. Each confined session gets its own proxy, which asks for a random credential that only that
+  session's environment carries (the proxy URL's userinfo), so another session on the same host, which on macOS can
+  reach every loopback port, cannot use it. Replays and gates run only on machines that passed the egress canary.
 - **Evidence-only work** runs in an empty ephemeral directory with no Git and no tools.
 - **Structural dry run.** Every side effect, including reading a credential, needs a `LiveGrant`; the test suites
   run with trap listeners that fail on any non-loopback socket.
@@ -101,8 +103,10 @@ and only while custody is `isolated`:
 - egress enforcement, checked under the replay profile itself, and a canary pass less than a day old;
 - that it runs as a dedicated OS user with no keychain items, SSH agent or other credentials: its configuration names
   its uid for it alone, and no SSH agent is in its environment, asked again for every beat;
-- its uid, which must not be the owner's login uid on its host as the controller itself records it (the
-  `replay_owner_uids` setting, never taken from a worker); a host without that record runs no replay.
+- its uid, which must not be the owner's login uid on its host as the controller itself records it. The owner sets
+  that record with `kordlet kit replay-owner <worker> <uid>` (`POST /api/v2/machines/<worker>/replay-owner`, owner
+  only); a worker without one runs no replay. The record is keyed by the enrolled worker id, which the worker's
+  credential binds: the machine name a worker registers with is the worker's own claim, never trusted for this.
 
 Every replicate's session runs before any replicate is verified, and from the first oracle given out no session of the
 attempt takes a turn.

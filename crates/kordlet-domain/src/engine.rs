@@ -536,6 +536,10 @@ fn refuse_wrong_actor(command: &Command, actor: &str) -> Result<(), Rejection> {
         Command::System(Cmd::RecordReplayGate { .. }) => {
             (CUSTODY_ACTOR, "Only the controller records a replicate's marks")
         }
+        Command::System(Cmd::SetReplayOwnerUid { .. }) => (
+            command::system::OWNER_ACTOR,
+            "Only the owner records their login user on a worker's host",
+        ),
         _ => return Ok(()),
     };
     if actor == only {

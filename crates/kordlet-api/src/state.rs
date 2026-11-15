@@ -166,6 +166,12 @@ impl ModelTurns {
             in_flight: self.in_flight.clone(),
         })
     }
+
+    /// Whether a turn of `step` at `attempt` is in flight now.
+    pub fn in_flight(&self, step: &str, attempt: i64) -> bool {
+        let f = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+        f.attempts.iter().any(|(_, s, a)| s == step && *a == attempt)
+    }
 }
 
 /// The memory store, one connection behind a lock, used off the async threads.

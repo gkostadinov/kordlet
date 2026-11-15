@@ -166,7 +166,7 @@ async fn server(setup: Setup, seen: &Seen, gate: &Gate) -> Server {
     let mut docs = vec![
         demo_project(),
         run,
-        setting("replay_owner_uids", json!({"host-a": 502})),
+        setting("replay_owner_uids", json!({"worker-1": 502})),
     ];
     let mut leases = Vec::new();
     for id in setup.steps {
@@ -416,6 +416,31 @@ async fn the_production_readiness_follows_the_journaled_custody_fact() {
         custody(&s, fact).await;
         assert_eq!(check(ready.clone()).await.unwrap(), want, "{fact:?}");
     }
+    s.stop().await;
+}
+
+// The owner records their login uid for an enrolled worker over the owner API (a worker's credential cannot, and an
+// unknown worker is refused); a worker attesting that uid runs no replay turn.
+#[tokio::test]
+async fn the_owner_records_their_uid_and_a_worker_running_as_it_gets_no_turn() {
+    let (seen, gate): (Seen, Gate) = Default::default();
+    let s = server(REPLAY, &seen, &gate).await;
+    assert_eq!(
+        s.post(PATH, turn(1, TOKEN, "small"), WORKER_1).await.status,
+        StatusCode::OK
+    );
+    let path = "/api/v2/machines/worker-1/replay-owner";
+    let worker = s.post(path, json!({"uid": 501}), WORKER_1).await;
+    assert_eq!(worker.status, StatusCode::FORBIDDEN, "{}", text(&worker));
+    let unknown = s
+        .post("/api/v2/machines/worker-9/replay-owner", json!({"uid": 501}), ADMIN)
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", text(&unknown));
+    let set = s.post(path, json!({"uid": 501}), ADMIN).await;
+    assert_eq!(set.status, StatusCode::OK, "{}", text(&set));
+    let refused = s.post(PATH, turn(1, TOKEN, "small"), WORKER_1).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", text(&refused));
+    assert!(error_of(&refused).contains("owner's login user"), "{}", text(&refused));
     s.stop().await;
 }
 

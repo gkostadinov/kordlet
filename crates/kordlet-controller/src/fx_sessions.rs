@@ -262,6 +262,10 @@ pub struct AttemptAccount {
     /// Each replicate's settled usage, as its session was ended at the worker's report ([`FxSessions::end_replicate`]):
     /// `null` when its usage is unknown.
     pub replicates: BTreeMap<u32, Value>,
+    /// An oracle of the attempt is about to go out or went out ([`FxSessions::close_attempt`]): no session of the
+    /// attempt is opened again and no turn of it is relayed. Not journaled: after a restart the journaled release
+    /// mark refuses the turn first.
+    pub closed: bool,
 }
 
 impl AttemptAccount {
@@ -348,6 +352,7 @@ impl AttemptAccount {
             sessions: u32::try_from(count("sessions")).unwrap_or(u32::MAX),
             ended_at_us: a.get("ended_at_us").and_then(Value::as_i64),
             replicates,
+            closed: false,
         })
     }
 }
@@ -564,7 +569,7 @@ impl FxSessions {
     /// replicate's session was ended ([`FxSessions::end_replicate`]), checked under the lock its end takes, so a turn
     /// racing the end never reopens a session for it.
     pub fn ensure_for(&self, attempt: &AttemptRef, replicate: Option<u32>) -> Result<(), String> {
-        let ended = |a: &AttemptAccount| replicate.is_some_and(|r| a.replicates.contains_key(&r));
+        let ended = |a: &AttemptAccount| a.closed || replicate.is_some_and(|r| a.replicates.contains_key(&r));
         let boot_id = self.check_boot().ok_or("the custody process could not be reached")?;
         self.load(attempt);
         let spent = {
@@ -694,6 +699,46 @@ impl FxSessions {
         };
         self.journal(attempt, &account);
         account.replicates[&replicate].clone()
+    }
+
+    /// Closes `attempt` before one of its oracles goes out: under the lock [`FxSessions::ensure_for`] checks, no
+    /// session of it is opened and no turn of it relayed any more, and a session still open is ended (settled as
+    /// [`FxSessions::end_replicate`] settles one). A turn that passed the route's checks before this is refused here.
+    pub fn close_attempt(&self, attempt: &AttemptRef) {
+        self.load(attempt);
+        let open = {
+            let mut accounts = self.accounts();
+            let account = accounts.attempts.entry(attempt.clone()).or_default();
+            account.closed = true;
+            account.open_cap_usd.is_some()
+        };
+        if !open {
+            return;
+        }
+        let ended = end(&self.config, attempt);
+        let now = self.now_us();
+        let settled = {
+            let mut accounts = self.accounts();
+            accounts.attempts.get_mut(attempt).and_then(|account| {
+                match ended {
+                    Ended::Usage(usage) if account.open_cap_usd.is_some() => {
+                        account.settle(Some(&usage), now);
+                    }
+                    Ended::NotOpen if account.open_cap_usd.is_some() => {
+                        account.settle(None, now);
+                    }
+                    Ended::Unreachable => {
+                        account.ending = true;
+                        return None;
+                    }
+                    _ => return None,
+                }
+                Some(account.clone())
+            })
+        };
+        if let Some(account) = settled {
+            self.journal(attempt, &account);
+        }
     }
 
     /// The settled usage of `attempt`'s sessions once every one has ended: what the custody process counted, added up
@@ -1427,5 +1472,15 @@ mod tests {
         let journaled = rig.source.journaled(&attempt()).unwrap();
         assert_eq!(journaled.replicates.len(), 2);
         assert!((journaled.spent_usd - 0.15).abs() < 1e-9);
+        // Before an oracle goes out the attempt is closed: an open session is ended, and no turn of any replicate
+        // opens one again.
+        rig.sessions.ensure_for(&attempt(), Some(2)).unwrap();
+        let opens = rig.fx.ops("open").len();
+        rig.sessions.close_attempt(&attempt());
+        assert_eq!(rig.fx.ops("end").len(), 3, "the open session was ended");
+        for replicate in [Some(2), Some(3), None] {
+            assert!(rig.sessions.ensure_for(&attempt(), replicate).is_err(), "{replicate:?}");
+        }
+        assert_eq!(rig.fx.ops("open").len(), opens, "nothing reopened");
     }
 }

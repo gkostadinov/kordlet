@@ -603,12 +603,37 @@ async fn post_oracle(
         let (id, step, token) = (id.clone(), step.clone(), token.clone());
         tokio::task::spawn_blocking(move || -> Result<kordlet_types::link::ReplayOracle, ApiError> {
             let (held, _) = held_replay(&live, &id, &step, &token, attempt, now)?;
-            let hidden = kordlet_controller::admin_sock::hidden_of(&cas, &held.to_v1())
+            let doc = held.to_v1();
+            // Checked before the attempt is closed to turns; the writer decides it again.
+            if replicate >= kordlet_domain::command::system::replicates_of(&doc) {
+                return Err(ApiError::BadRequest("The replicate is not one of the replay's".into()));
+            }
+            kordlet_domain::command::system::GateMarks::of(&doc, attempt).may_release(replicate)?;
+            let hidden = kordlet_controller::admin_sock::hidden_of(&cas, &doc)
                 .map_err(|_| ApiError::Conflict("The controller does not hold the replay's oracle".into()))?;
             Ok(hidden.oracle)
         })
     };
     let oracle = read.await.map_err(|_| ApiError::Internal)??;
+    // The attempt is closed to turns before its oracle goes out, under the lock the relay's session check takes, so a
+    // turn that passed the route's checks just before cannot run alongside it; one in flight now refuses the release.
+    if let Some(sessions) = fx_sessions(&state) {
+        let at = kordlet_types::link::AttemptRef {
+            step_id: step.clone(),
+            attempt,
+        };
+        tokio::task::spawn_blocking(move || sessions.close_attempt(&at))
+            .await
+            .map_err(|_| ApiError::Internal)?;
+    }
+    if state
+        .services
+        .model_turns
+        .as_ref()
+        .is_some_and(|t| t.in_flight(&step, attempt))
+    {
+        return Err(ApiError::Conflict("A model turn of the attempt is in flight".into()));
+    }
     // Released in the journal before it is answered: a second ask, also after a restart, is refused (409).
     record_gate(
         &state,

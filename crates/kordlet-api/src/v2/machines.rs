@@ -7,10 +7,10 @@
 //! show an empty list as if there were none.
 
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::response::Response;
 use axum::routing::get;
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use kordlet_domain::View;
 use kordlet_domain::sched::lanes::{SlotClass, slots_of};
 use serde_json::{Map, Value, json};
@@ -136,9 +136,50 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     Vec::new()
 }
 
+/// `POST /api/v2/machines/<worker id>/replay-owner` `{"uid": <number> | null}`: the owner records (or forgets) their
+/// login uid on that enrolled worker's host, which no replay worker there may run as
+/// (`kordlet_domain::sched::eligible::REPLAY_OWNER_UIDS`). Owner only, a mutation (exact `Origin` for a browser, an
+/// `Idempotency-Key`). The record is keyed by the enrolled worker id, which its credential binds: the machine name a
+/// worker registers with is its own claim.
+async fn post_replay_owner(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> Result<Response, crate::errors::V2Error> {
+    require_owner(&caller)?;
+    super::approvals::require_mutation_headers(&state, &headers)?;
+    let uid = match body.get("uid") {
+        Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|u| u32::try_from(u).ok())
+                .ok_or_else(|| ApiError::BadRequest("uid is a user id or null".into()))?,
+        ),
+        None => return Err(ApiError::BadRequest("uid is required".into()).into()),
+    };
+    use kordlet_domain::command::system::{Cmd, OWNER_ACTOR};
+    let cmd = Cmd::SetReplayOwnerUid { worker_id: id, uid };
+    let reply = state
+        .controller
+        .submit(kordlet_domain::Submission::new(
+            kordlet_domain::Command::System(cmd),
+            kordlet_domain::Actor::new(OWNER_ACTOR),
+        ))
+        .await?;
+    match reply {
+        kordlet_domain::Reply::V1(answer) => Ok(json_reply(StatusCode::OK, &answer)),
+        _ => Err(ApiError::Internal.into()),
+    }
+}
+
 /// Registration point: the routes this module serves.
 pub fn routes() -> axum::Router<crate::state::AppState> {
-    Router::new().route("/api/v2/machines", get(get_machines))
+    Router::new().route("/api/v2/machines", get(get_machines)).route(
+        "/api/v2/machines/{id}/replay-owner",
+        axum::routing::post(post_replay_owner),
+    )
 }
 
 #[cfg(test)]
