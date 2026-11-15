@@ -22,8 +22,17 @@
 //! The document on `kit:<scope>`: `scope`, `champion`, `history` (a list of `{variant, previous, reason, at_us,
 //! cause?}`), `canary` and `canary_history` (`{candidate, baseline, phase, pct, at_us, cause?}`), and `promotions`
 //! (`{paused, needs_you?, by, at_us}`).
+//!
+//! **Learning modes.** `SetMode` is the owner's switch of a scope's learning mode (`off`, `observe`, `shadow`,
+//! `auto`; the eval role serves what it journals, `eval.mode_set`), decided by the rules of the eval plane's mode
+//! table: `shadow` and `auto` only where custody is isolated (the controller's journaled custody fact, which the
+//! caller reads and passes; never the client), `auto` only with a passing power test, and never the mode the scope is
+//! in already. The power test's evidence is what the eval role measured and reported (`RecordPower`, the
+//! `learning_power:<scope>` document): the eval directory may belong to another OS user, so the controller decides on
+//! what the role journaled, not on files it may not read. A refusal names what is missing. The current mode is the
+//! `learning_mode:<scope>` document; a scope never set is in `observe`, as the role runs it.
 
-use kordlet_types::events::eval::{AuditFailed, EvalEvent};
+use kordlet_types::events::eval::{AuditFailed, EvalEvent, ModeSet};
 use kordlet_types::events::kit::{CanarySet, ChampionSet, KitEvent, PromotionsSet};
 use kordlet_types::{EntityDoc, Envelope, Event, Flags, IndexSpec, NewEvent, TsUs};
 use serde::Deserialize;
@@ -93,6 +102,22 @@ pub enum Cmd {
         bytes: u64,
         by: String,
     },
+    /// The owner sets `scope`'s learning mode. `custody` is the controller's journaled custody isolation fact
+    /// (`isolated`, `shared_user`; `None` when it was never checked), filled in by the controller, never by a client.
+    SetMode {
+        scope: String,
+        mode: String,
+        custody: Option<String>,
+        by: String,
+    },
+    /// The eval role reports `scope`'s power test: its power curve (`(cases, power)` points) and the replay cases it
+    /// observes per gate window. Reporting the same evidence again changes nothing.
+    RecordPower {
+        scope: String,
+        points: Vec<(u64, f64)>,
+        volume: f64,
+        by: String,
+    },
 }
 
 /// Replies of the `kit` family.
@@ -115,6 +140,57 @@ pub enum Reply {
         variant: String,
         new: bool,
     },
+    ModeSet {
+        scope: String,
+        mode: String,
+        previous: String,
+    },
+    /// `new` is false when the evidence was the same as recorded.
+    PowerRecorded {
+        scope: String,
+        new: bool,
+    },
+}
+
+/// The learning modes, least to most.
+pub const MODES: [&str; 4] = ["off", "observe", "shadow", "auto"];
+/// The entity kind of a scope's learning mode ([`Cmd::SetMode`]).
+pub const MODE_KIND: &str = "learning_mode";
+/// The entity kind of a scope's power-test evidence ([`Cmd::RecordPower`]).
+pub const POWER_KIND: &str = "learning_power";
+/// The power `auto` needs at the scope's observed volume (the eval plane's `gate::POWER_TARGET`).
+pub const POWER_TARGET: f64 = 0.8;
+/// The most points a reported power curve may hold.
+pub const POWER_POINTS_MAX: usize = 32;
+
+/// A scope's learning mode: `observe` until the owner sets one.
+pub fn learning_mode(view: &dyn View, scope: &str) -> String {
+    view.entity(kordlet_types::EntityKind::new(MODE_KIND), scope)
+        .and_then(|d| d.get("mode").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "observe".to_string())
+}
+
+/// A scope's reported power evidence: the curve and the volume.
+pub fn power_evidence(view: &dyn View, scope: &str) -> Option<(Vec<(u64, f64)>, f64)> {
+    let d = view.entity(kordlet_types::EntityKind::new(POWER_KIND), scope)?;
+    let points = serde_json::from_value(d.get("points")?.clone()).ok()?;
+    Some((points, d.get("volume")?.as_f64()?))
+}
+
+/// The power at `volume` replay cases per gate window, read from the curve: the stored point with the most cases not
+/// above the volume (the curve rises with the cases, so this never overstates it); zero when there is none. The same
+/// reading as the eval plane's `modes::PowerEvidence::at_volume`.
+pub fn power_at_volume(points: &[(u64, f64)], volume: f64) -> f64 {
+    let at = if volume.is_finite() {
+        volume.max(0.0).floor() as u64
+    } else {
+        0
+    };
+    points
+        .iter()
+        .filter(|(n, p)| *n <= at && p.is_finite())
+        .max_by_key(|(n, _)| *n)
+        .map_or(0.0, |(_, p)| *p)
 }
 
 /// The entity kind of a variant whose content the controller's content store holds ([`Cmd::RecordVariant`]).
@@ -522,7 +598,149 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             bytes,
             by,
         } => record_variant(ctx, scope, variant, files, bytes, by),
+        Cmd::SetMode {
+            scope,
+            mode,
+            custody,
+            by,
+        } => set_mode(ctx, scope, mode, custody, by),
+        Cmd::RecordPower {
+            scope,
+            points,
+            volume,
+            by,
+        } => record_power(ctx, scope, points, volume, by),
     }
+}
+
+fn set_mode(
+    ctx: &mut Ctx<'_>,
+    scope: String,
+    mode: String,
+    custody: Option<String>,
+    by: String,
+) -> Result<Decision, Rejection> {
+    check_scope(&scope)?;
+    if by != "owner" {
+        return Err(Rejection::BadRequest(
+            "only the owner sets a scope's learning mode".into(),
+        ));
+    }
+    if !MODES.contains(&mode.as_str()) {
+        return Err(Rejection::BadRequest(
+            "a learning mode is off, observe, shadow or auto".into(),
+        ));
+    }
+    if mode == "shadow" || mode == "auto" {
+        match custody.as_deref() {
+            Some("isolated") => {}
+            Some(other) => {
+                return Err(Rejection::BadRequest(format!(
+                    "{mode} needs custody isolation; this host is {other}: the cases held back for checking are not \
+                     kept apart from agent sessions"
+                )));
+            }
+            None => {
+                return Err(Rejection::BadRequest(format!(
+                    "{mode} needs custody isolation, and this controller has not checked custody yet"
+                )));
+            }
+        }
+    }
+    if mode == "auto" {
+        match power_evidence(ctx.view, &scope) {
+            None => {
+                return Err(Rejection::BadRequest(
+                    "auto needs a passing power test: no power curve and case volume are stored for this scope yet; \
+                     the eval role reports them once it has observed the scope"
+                        .into(),
+                ));
+            }
+            Some((points, volume)) if power_at_volume(&points, volume) < POWER_TARGET => {
+                return Err(Rejection::BadRequest(format!(
+                    "auto needs a passing power test: at {:.0} replay cases per gate window the gate detects a real \
+                     improvement {:.0}% of the time, below {:.0}%",
+                    volume.max(0.0),
+                    100.0 * power_at_volume(&points, volume),
+                    100.0 * POWER_TARGET
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    let previous = learning_mode(ctx.view, &scope);
+    if previous == mode {
+        return Err(Rejection::Conflict(format!("the scope already is in {mode}")));
+    }
+    let custody = custody.unwrap_or_else(|| "unchecked".to_string());
+    let mut set = Map::new();
+    set.insert("scope".into(), json!(scope));
+    set.insert("mode".into(), json!(mode));
+    set.insert("previous".into(), json!(previous));
+    set.insert("custody".into(), json!(custody));
+    set.insert("by".into(), json!(by));
+    set.insert("at_us".into(), json!(ctx.now.0));
+    let mut doc = crate::view::fields_set(kordlet_types::EntityKind::new(MODE_KIND), &scope, set, Vec::new());
+    doc.actor = by.clone();
+    let journaled = NewEvent {
+        stream: format!("eval:mode:{scope}"),
+        event: Event::Eval(EvalEvent::ModeSet(ModeSet {
+            scope: scope.clone(),
+            mode: mode.clone(),
+            previous: previous.clone(),
+            custody,
+            by: by.clone(),
+            at_us: ctx.now.0,
+        })),
+        actor: by,
+        cause: None,
+        corr: None,
+    };
+    let mut d = Decision::events(vec![journaled, doc]);
+    d.reply = crate::Reply::Kit(Reply::ModeSet { scope, mode, previous });
+    Ok(d)
+}
+
+fn record_power(
+    ctx: &mut Ctx<'_>,
+    scope: String,
+    points: Vec<(u64, f64)>,
+    volume: f64,
+    by: String,
+) -> Result<Decision, Rejection> {
+    check_scope(&scope)?;
+    if points.is_empty() || points.len() > POWER_POINTS_MAX {
+        return Err(Rejection::BadRequest(format!(
+            "a power curve has 1 to {POWER_POINTS_MAX} points"
+        )));
+    }
+    if points.iter().any(|(_, p)| !p.is_finite() || !(0.0..=1.0).contains(p)) {
+        return Err(Rejection::BadRequest("a power is between 0 and 1".into()));
+    }
+    if !volume.is_finite() || volume < 0.0 {
+        return Err(Rejection::BadRequest("a volume is a count of cases, 0 or more".into()));
+    }
+    let reply = |new| {
+        crate::Reply::Kit(Reply::PowerRecorded {
+            scope: scope.clone(),
+            new,
+        })
+    };
+    if power_evidence(ctx.view, &scope).is_some_and(|(p, v)| p == points && v == volume) {
+        return Ok(Decision::reply(reply(false)));
+    }
+    let mut set = Map::new();
+    set.insert("scope".into(), json!(scope));
+    set.insert("points".into(), json!(points));
+    set.insert("volume".into(), json!(volume));
+    set.insert("passes".into(), json!(power_at_volume(&points, volume) >= POWER_TARGET));
+    set.insert("by".into(), json!(by));
+    set.insert("at_us".into(), json!(ctx.now.0));
+    let mut event = crate::view::fields_set(kordlet_types::EntityKind::new(POWER_KIND), &scope, set, Vec::new());
+    event.actor = by;
+    let mut d = Decision::events(vec![event]);
+    d.reply = reply(true);
+    Ok(d)
 }
 
 fn record_variant(
@@ -925,6 +1143,18 @@ impl Cmd {
                 by,
             } => json!({"op": "record_variant", "scope": scope, "variant": variant, "files": files, "bytes": bytes,
                 "by": by}),
+            Cmd::SetMode {
+                scope,
+                mode,
+                custody,
+                by,
+            } => json!({"op": "set_mode", "scope": scope, "mode": mode, "custody": custody, "by": by}),
+            Cmd::RecordPower {
+                scope,
+                points,
+                volume,
+                by,
+            } => json!({"op": "record_power", "scope": scope, "points": points, "volume": volume, "by": by}),
         }
     }
 
@@ -940,6 +1170,8 @@ impl Cmd {
             "set_canary" => &["op", "scope", "candidate", "phase", "cause", "by"],
             "set_promotions" => &["op", "scope", "paused", "needs_you", "audit", "by"],
             "record_variant" => &["op", "scope", "variant", "files", "bytes", "by"],
+            "set_mode" => &["op", "scope", "mode", "custody", "by"],
+            "record_power" => &["op", "scope", "points", "volume", "by"],
             other => return Err(format!("unknown kit command {other:?}")),
         };
         if let Some(k) = o.keys().find(|k| !allowed.contains(&k.as_str())) {
@@ -975,6 +1207,25 @@ impl Cmd {
                 bytes: o.get("bytes").and_then(Value::as_u64).ok_or("bytes must be a count")?,
                 by: wire_str(o, "by")?,
             },
+            "set_mode" => Cmd::SetMode {
+                scope: wire_str(o, "scope")?,
+                mode: wire_str(o, "mode")?,
+                custody: wire_opt_str(o, "custody")?,
+                by: wire_str(o, "by")?,
+            },
+            "record_power" => Cmd::RecordPower {
+                scope: wire_str(o, "scope")?,
+                points: o
+                    .get("points")
+                    .cloned()
+                    .and_then(|p| serde_json::from_value(p).ok())
+                    .ok_or("points must be a list of [cases, power]")?,
+                volume: o
+                    .get("volume")
+                    .and_then(Value::as_f64)
+                    .ok_or("volume must be a number")?,
+                by: wire_str(o, "by")?,
+            },
             _ => Cmd::SetPromotions {
                 scope: wire_str(o, "scope")?,
                 paused: o
@@ -1000,7 +1251,9 @@ impl Cmd {
             | Cmd::StartCanary { scope, .. }
             | Cmd::SetCanary { scope, .. }
             | Cmd::SetPromotions { scope, .. }
-            | Cmd::RecordVariant { scope, .. } => scope,
+            | Cmd::RecordVariant { scope, .. }
+            | Cmd::SetMode { scope, .. }
+            | Cmd::RecordPower { scope, .. } => scope,
         }
     }
 
@@ -1011,7 +1264,9 @@ impl Cmd {
             | Cmd::StartCanary { by, .. }
             | Cmd::SetCanary { by, .. }
             | Cmd::SetPromotions { by, .. }
-            | Cmd::RecordVariant { by, .. } => *by = who.to_string(),
+            | Cmd::RecordVariant { by, .. }
+            | Cmd::SetMode { by, .. }
+            | Cmd::RecordPower { by, .. } => *by = who.to_string(),
         }
     }
 
@@ -1027,6 +1282,9 @@ impl Cmd {
             Cmd::SetPromotions { .. } => Err("only the owner resumes promotions"),
             // Only with its content, through the channel's `kit-put`, which stores and validates it first.
             Cmd::RecordVariant { .. } => Err("a variant is recorded only with its content, by kit-put"),
+            // What the role measured is the role's to report; which mode a scope runs in is the owner's alone.
+            Cmd::RecordPower { .. } => Ok(()),
+            Cmd::SetMode { .. } => Err("only the owner sets a scope's learning mode"),
         }
     }
 }
@@ -1092,6 +1350,18 @@ mod wire_tests {
                 audit: None,
                 by: "owner".into(),
             },
+            Cmd::SetMode {
+                scope: "project:demo".into(),
+                mode: "auto".into(),
+                custody: Some("isolated".into()),
+                by: "owner".into(),
+            },
+            Cmd::RecordPower {
+                scope: "project:demo".into(),
+                points: vec![(12, 0.4), (60, 0.85)],
+                volume: 62.5,
+                by: "eval".into(),
+            },
         ]
     }
 
@@ -1122,7 +1392,7 @@ mod wire_tests {
     #[test]
     fn the_eval_plane_may_roll_back_promote_and_pause_but_not_move_or_resume() {
         let allowed: Vec<bool> = all().iter().map(|c| c.eval_may_issue().is_ok()).collect();
-        assert_eq!(allowed, vec![true, false, true, true, true, false]);
+        assert_eq!(allowed, vec![true, false, true, true, true, false, false, true]);
         let mut c = all()[1].clone();
         c.set_by("eval");
         assert!(matches!(c, Cmd::SetChampion { ref by, .. } if by == "eval"));
@@ -1194,6 +1464,106 @@ mod tests {
 
     // A variant whose content the controller stored is recorded once, under the actor that stored it; recording it
     // again writes nothing; a bad hash or scope is refused; the eval plane cannot record one without its content.
+    // The owner's learning mode, by the eval plane's rules: shadow and auto only on an isolated host, auto only with a
+    // passing power test the role reported, never the mode the scope is in, and each refusal names what is missing.
+    #[test]
+    fn the_owner_sets_a_learning_mode_only_where_its_rules_allow() {
+        let mut view = MemView::new();
+        let scope = "project:demo";
+        let set = |mode: &str, custody: Option<&str>, by: &str| Cmd::SetMode {
+            scope: scope.into(),
+            mode: mode.into(),
+            custody: custody.map(str::to_string),
+            by: by.into(),
+        };
+        let power = |points: Vec<(u64, f64)>, volume: f64| Cmd::RecordPower {
+            scope: scope.into(),
+            points,
+            volume,
+            by: "eval".into(),
+        };
+        let refusal = |r: Result<Vec<NewEvent>, Rejection>| match r {
+            Err(Rejection::BadRequest(m) | Rejection::Conflict(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(learning_mode(&view, scope), "observe", "observe until set");
+        assert!(refusal(submit(&mut view, set("shadow", Some("isolated"), "eval"), 1)).contains("only the owner"));
+        assert!(refusal(submit(&mut view, set("fast", Some("isolated"), "owner"), 1)).contains("off, observe"));
+        assert!(
+            submit(
+                &mut view,
+                Cmd::SetMode {
+                    scope: "nowhere".into(),
+                    mode: "off".into(),
+                    custody: None,
+                    by: "owner".into(),
+                },
+                1
+            )
+            .is_err()
+        );
+        assert!(refusal(submit(&mut view, set("shadow", None, "owner"), 1)).contains("has not checked custody"));
+        assert!(refusal(submit(&mut view, set("auto", Some("shared_user"), "owner"), 1)).contains("shared_user"));
+
+        let events = submit(&mut view, set("shadow", Some("isolated"), "owner"), 2).unwrap();
+        assert_eq!(events[0].event.kind(), "eval.mode_set");
+        assert_eq!(events[0].stream, format!("eval:mode:{scope}"));
+        assert_eq!(events[0].actor, "owner");
+        let Event::Eval(EvalEvent::ModeSet(m)) = &events[0].event else {
+            panic!("{events:?}")
+        };
+        assert_eq!(
+            (m.mode.as_str(), m.previous.as_str(), m.custody.as_str(), m.at_us),
+            ("shadow", "observe", "isolated", 2)
+        );
+        assert_eq!(learning_mode(&view, scope), "shadow");
+        assert!(
+            refusal(submit(&mut view, set("shadow", Some("isolated"), "owner"), 3)).contains("already is in shadow")
+        );
+
+        assert!(refusal(submit(&mut view, set("auto", Some("isolated"), "owner"), 3)).contains("no power curve"));
+        assert_eq!(
+            submit(&mut view, power(vec![(12, 0.3), (60, 0.5)], 62.4), 4)
+                .unwrap()
+                .len(),
+            1
+        );
+        let why = refusal(submit(&mut view, set("auto", Some("isolated"), "owner"), 5));
+        assert!(
+            why.contains("at 62 replay cases") && why.contains("50%") && why.contains("below 80%"),
+            "{why}"
+        );
+        assert_eq!(
+            submit(&mut view, power(vec![(12, 0.3), (60, 0.85)], 62.4), 6)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            submit(&mut view, power(vec![(12, 0.3), (60, 0.85)], 62.4), 7)
+                .unwrap()
+                .is_empty(),
+            "the same evidence again changes nothing"
+        );
+        submit(&mut view, set("auto", Some("isolated"), "owner"), 8).unwrap();
+        assert_eq!(learning_mode(&view, scope), "auto");
+        // Turning learning down needs nothing.
+        submit(&mut view, set("off", None, "owner"), 9).unwrap();
+        assert_eq!(learning_mode(&view, scope), "off");
+
+        for bad in [
+            power(Vec::new(), 1.0),
+            power(vec![(12, 1.5)], 1.0),
+            power(vec![(12, 0.5)], -1.0),
+            power(vec![(12, f64::NAN)], 1.0),
+            power((0..=POWER_POINTS_MAX as u64).map(|n| (n, 0.5)).collect(), 1.0),
+        ] {
+            assert!(submit(&mut view, bad, 10).is_err());
+        }
+        assert_eq!(power_at_volume(&[(12, 0.3), (60, 0.85)], 59.9), 0.3);
+        assert_eq!(power_at_volume(&[(12, 0.3), (60, 0.85)], 11.0), 0.0);
+    }
+
     #[test]
     fn a_stored_variant_is_recorded_once_by_its_actor() {
         let mut view = MemView::new();

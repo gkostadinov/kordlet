@@ -2,6 +2,10 @@
 //!
 //! - `kordlet kit log`: every champion move, newest first (`GET /api/v2/learning/changed`);
 //! - `kordlet kit rollback <id>`: undoes a scope's latest move (`POST /api/v2/learning/<id>/undo`);
+//! - `kordlet kit mode <scope> <off|observe|shadow|auto>`: sets a scope's learning mode (`POST /api/v2/learning/mode`);
+//!   a refusal says what is missing (custody isolation, a passing power test);
+//! - `kordlet kit modes`: every scope's learning mode and the power test the eval role reported
+//!   (`GET /api/v2/learning/modes`);
 //! - `kordlet kit diff <a> <b> --store <dir>`: the files two stored variants differ in, read from the kit store's
 //!   content directory on this host.
 
@@ -29,6 +33,27 @@ pub fn command() -> Command {
                         .value_name("ID")
                         .help("The change, as kit log shows it"),
                 )
+                .arg(json_arg()),
+        )
+        .subcommand(
+            with_endpoint_args(Command::new("mode").about("Set a scope's learning mode"))
+                .arg(
+                    Arg::new("scope")
+                        .required(true)
+                        .value_name("SCOPE")
+                        .help("The kit scope: global, executor:<id>, project:<id> or project:<id>/executor:<id>"),
+                )
+                .arg(
+                    Arg::new("mode")
+                        .required(true)
+                        .value_name("MODE")
+                        .value_parser(["off", "observe", "shadow", "auto"])
+                        .help("off, observe, shadow or auto"),
+                )
+                .arg(json_arg()),
+        )
+        .subcommand(
+            with_endpoint_args(Command::new("modes").about("Every scope's learning mode and its power test"))
                 .arg(json_arg()),
         )
         .subcommand(
@@ -91,6 +116,44 @@ pub fn render_log(body: &Value) -> String {
         .join("\n")
 }
 
+/// The scopes' learning modes as text: each scope's mode, and the power test the eval role reported.
+pub fn render_modes(body: &Value) -> String {
+    let mut out = String::new();
+    out.push_str(&match body.get("custody").and_then(Value::as_str) {
+        Some("isolated") => "Custody is isolated: shadow and auto may be set.\n".to_string(),
+        Some(other) => format!("Custody is {other}: only off and observe may be set.\n"),
+        None => "Custody has not been checked yet: only off and observe may be set.\n".to_string(),
+    });
+    let rows = body
+        .get("scopes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if rows.is_empty() {
+        out.push_str("No scope has a mode set or a power test yet.");
+        return out;
+    }
+    let target = body.get("power_target").and_then(Value::as_f64).unwrap_or(0.8) * 100.0;
+    for r in rows {
+        let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default();
+        let power = match r.get("power").filter(|p| !p.is_null()) {
+            Some(p) => format!(
+                "power {:.0}% at {:.0} replay cases per window ({}; auto needs {target:.0}%)",
+                p.get("at_volume").and_then(Value::as_f64).unwrap_or(0.0) * 100.0,
+                p.get("volume").and_then(Value::as_f64).unwrap_or(0.0),
+                if p.get("passes").and_then(Value::as_bool) == Some(true) {
+                    "passes"
+                } else {
+                    "does not pass"
+                }
+            ),
+            None => "no power test reported yet".to_string(),
+        };
+        out.push_str(&format!("{}: {}; {power}\n", s("scope"), s("mode")));
+    }
+    out.trim_end().to_string()
+}
+
 /// The paths two trees differ in: `(path, how)` with `added`, `removed` or `changed`.
 pub fn diff_paths(a: &kordlet_kit::format::KitTree, b: &kordlet_kit::format::KitTree) -> Vec<(String, &'static str)> {
     let mut out = Vec::new();
@@ -110,7 +173,7 @@ pub fn diff_paths(a: &kordlet_kit::format::KitTree, b: &kordlet_kit::format::Kit
     out
 }
 
-fn post(endpoint: &Endpoint, path: &str) -> Result<(u16, Value), String> {
+fn post(endpoint: &Endpoint, path: &str, body: &Value) -> Result<(u16, Value), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -121,7 +184,7 @@ fn post(endpoint: &Endpoint, path: &str) -> Result<(u16, Value), String> {
         let request = Request::post(&format!("{}{}", endpoint.url, path))
             .and_then(|r| r.bearer(&endpoint.token))
             .map_err(|e| e.to_string())?
-            .json(&serde_json::json!({}))
+            .json(body)
             .timeout(Duration::from_secs(15));
         let response = client.send(&grant, request).await.map_err(|e| e.to_string())?;
         Ok((response.status.as_u16(), response.json().unwrap_or(Value::Null)))
@@ -173,7 +236,11 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
             let id = m.get_one::<String>("id").cloned().unwrap_or_default();
             match endpoint(m, &env) {
                 Ok(ep) => report(
-                    post(&ep, &format!("/api/v2/learning/{}/undo", quote(&id))),
+                    post(
+                        &ep,
+                        &format!("/api/v2/learning/{}/undo", quote(&id)),
+                        &serde_json::json!({}),
+                    ),
                     m.get_flag("json"),
                     |b| {
                         format!(
@@ -191,6 +258,35 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
                 }
             }
         }
+        Some(("mode", m)) => {
+            let scope = m.get_one::<String>("scope").cloned().unwrap_or_default();
+            let mode = m.get_one::<String>("mode").cloned().unwrap_or_default();
+            match endpoint(m, &env) {
+                Ok(ep) => report(
+                    post(
+                        &ep,
+                        "/api/v2/learning/mode",
+                        &serde_json::json!({"scope": scope, "mode": mode}),
+                    ),
+                    m.get_flag("json"),
+                    |b| {
+                        let s = |k: &str| b.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+                        format!("{} is in {} (was {})", s("scope"), s("mode"), s("previous"))
+                    },
+                ),
+                Err(e) => {
+                    eprintln!("kordlet: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Some(("modes", m)) => match endpoint(m, &env) {
+            Ok(ep) => report(fetch(&ep, "/api/v2/learning/modes"), m.get_flag("json"), render_modes),
+            Err(e) => {
+                eprintln!("kordlet: {e}");
+                ExitCode::from(2)
+            }
+        },
         Some(("diff", m)) => {
             let dir = m.get_one::<PathBuf>("store").cloned().unwrap_or_default();
             let cas = match kordlet_journal::Cas::open(&dir) {
@@ -254,9 +350,37 @@ mod tests {
         );
         assert_eq!(quote("project:demo@2"), "project%3Ademo%402");
         let root = command();
-        for sub in ["log", "rollback", "diff"] {
+        for sub in ["log", "rollback", "diff", "mode", "modes"] {
             assert!(root.find_subcommand(sub).is_some(), "{sub}");
         }
+    }
+
+    #[test]
+    fn the_modes_say_each_scopes_mode_and_its_power_test() {
+        let body = json!({"custody": "isolated", "power_target": 0.8, "scopes": [
+            {"scope": "project:demo", "mode": "auto", "power": {"at_volume": 0.85, "volume": 62.4, "passes": true}},
+            {"scope": "global", "mode": "observe", "power": null}]});
+        let text = render_modes(&body);
+        assert!(text.starts_with("Custody is isolated"), "{text}");
+        assert!(text.contains("project:demo: auto; power 85% at 62 replay cases per window (passes; auto needs 80%)"));
+        assert!(text.contains("global: observe; no power test reported yet"));
+        let shared = render_modes(&json!({"custody": "shared_user", "scopes": []}));
+        assert!(
+            shared.contains("only off and observe") && shared.contains("No scope"),
+            "{shared}"
+        );
+        assert!(render_modes(&json!({"custody": null, "scopes": []})).contains("not been checked"));
+        let root = command();
+        let parsed = root
+            .clone()
+            .try_get_matches_from(["kit", "mode", "project:demo", "auto"])
+            .unwrap();
+        assert_eq!(parsed.subcommand_name(), Some("mode"));
+        assert!(
+            root.try_get_matches_from(["kit", "mode", "project:demo", "fast"])
+                .is_err(),
+            "only the four modes"
+        );
     }
 
     #[test]

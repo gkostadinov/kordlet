@@ -1,7 +1,9 @@
 // Learning (BUILD_PLAN P10-04): what the self-improvement loop did, in four lists — learned (held past the canary
 // window), trying (still inside it), every change, and what was reverted — each change with an undo while it is
 // the scope's current state (`/api/v2/learning/*`). Above them, per scope, what the eval role observes (P7-08): its
-// cases, the volume the gate needs, the time to a first decision, and why it only observes.
+// cases, the volume the gate needs, the time to a first decision, and why it only observes. At the top, the owner sets
+// each scope's learning mode (`/api/v2/learning/mode`), with what custody allows and the power test the eval role
+// reported, and a refusal said under the switch.
 
 import { el, region, toast } from "../shell/index.js";
 
@@ -125,6 +127,30 @@ export function disarmedText(off) {
   return `The canary runs without these checks: ${off.join(", ")}.`;
 }
 
+/** The learning modes the owner may pick, least to most. */
+export const MODES = /** @type {const} */ (["off", "observe", "shadow", "auto"]);
+
+/** What custody allows, above the mode switch. @param {string | null | undefined} custody */
+export function custodyModeText(custody) {
+  if (custody === "isolated") return "Custody is isolated on this machine: every mode may be set.";
+  if (!custody) return "Custody has not been checked on this machine yet: only off and observe may be set.";
+  return "The cases held back for checking are not kept apart from sessions on this machine: only off and observe may be set.";
+}
+
+/**
+ * A scope's reported power test, against what auto needs.
+ * @param {any} power the scope's evidence from `/api/v2/learning/modes`
+ * @param {number} target the power auto needs
+ */
+export function powerReportText(power, target) {
+  if (!power) return "No power test reported yet: auto waits for one.";
+  const at = Math.round(Number(power.at_volume ?? 0) * 100);
+  const need = Math.round(Number(target ?? 0.8) * 100);
+  const volume = Math.round(Number(power.volume ?? 0));
+  const verdict = power.passes ? "enough for auto" : `auto needs ${need}%`;
+  return `At ${volume} replay cases every 4 weeks the gate would see a real improvement ${at}% of the time (${verdict}).`;
+}
+
 /** Every line said under a scope about what the eval role observed. @param {any} o */
 export function observedLines(o) {
   if (!o) return ["Nothing observed yet."];
@@ -146,7 +172,65 @@ export function register(app) {
   const tabs = el("div", { class: "tabs", role: "tablist" });
   const body = el("ul", { class: "changes", "aria-label": "Changes" });
   const scopes = el("section", { class: "learning-scopes", "aria-label": "What the gate can see" });
-  host.append(el("h2", { text: "Learning" }), scopes, tabs, body);
+  const modes = el("section", { class: "learning-modes", "aria-label": "Learning mode per scope" });
+  host.append(el("h2", { text: "Learning" }), modes, scopes, tabs, body);
+
+  /**
+   * One mode switch: a scope (fixed, or typed for a new one), the four modes, and the refusal said under it.
+   * @param {string} scope @param {string} mode
+   */
+  function modeSwitch(scope, mode) {
+    const scopeInput = scope
+      ? null
+      : /** @type {HTMLInputElement} */ (el("input", { type: "text", placeholder: "project:<id>", "aria-label": "Scope" }));
+    const select = /** @type {HTMLSelectElement} */ (el("select", { "aria-label": "Learning mode" }, MODES.map((m) => el("option", { value: m, text: m }))));
+    select.value = mode || "observe";
+    const said = el("p", { class: "error", role: "alert" });
+    const set = el("button", { type: "button", text: "Set" });
+    set.addEventListener("click", async () => {
+      const target = scope || scopeInput?.value.trim() || "";
+      set.setAttribute("disabled", "");
+      said.textContent = "";
+      try {
+        await app.api.call("POST", "/api/v2/learning/mode", { body: { scope: target, mode: select.value } });
+        toast(app, `${target} is in ${select.value}`);
+        void refreshModes();
+        void refreshScopes();
+      } catch (e) {
+        said.textContent = e instanceof Error ? e.message : String(e);
+      } finally {
+        set.removeAttribute("disabled");
+      }
+    });
+    return el("div", { class: "mode-switch" }, [...(scopeInput ? [scopeInput] : []), select, set, said]);
+  }
+
+  async function refreshModes() {
+    try {
+      const answer = /** @type {any} */ (await app.api.call("GET", "/api/v2/learning/modes"));
+      const rows = answer?.scopes ?? [];
+      modes.replaceChildren(
+        el("h3", { text: "Learning mode" }),
+        el("p", { class: "muted", text: custodyModeText(answer?.custody) }),
+        el(
+          "ul",
+          { class: "scope-modes" },
+          rows.map((/** @type {any} */ r) =>
+            el("li", { "data-scope": String(r.scope) }, [
+              el("strong", { text: String(r.scope) }),
+              el("span", { text: ` ${r.mode}` }),
+              el("p", { class: "muted", text: powerReportText(r.power, answer?.power_target) }),
+              modeSwitch(String(r.scope), String(r.mode)),
+            ]),
+          ),
+        ),
+        el("p", { class: "muted", text: "Another scope:" }),
+        modeSwitch("", "observe"),
+      );
+    } catch (e) {
+      modes.replaceChildren(el("p", { class: "error", text: e instanceof Error ? e.message : String(e) }));
+    }
+  }
 
   async function refreshScopes() {
     try {
@@ -234,6 +318,7 @@ export function register(app) {
   app.store.subscribe((what, id) => {
     if (what === "area" && id === "learning") {
       void refresh();
+      void refreshModes();
       void refreshScopes();
     }
   });

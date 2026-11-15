@@ -2,9 +2,11 @@
 //!
 //! A real controller (in process, the real decider, the kit overlaid from its own content store) holds a journal of
 //! finished cards in project `demo`. The eval role reads that journal from its file, on an isolated host (the store
-//! is opened at the `os_user` level, the seam every role test uses; no production gate is loosened) with the scope
-//! set to `auto`. In one pass it admits the cards, stores the scope's power curve at their volume, mines the
-//! weakness, and runs the improver over a scripted provider on a loopback fake server through the API-loop
+//! is opened at the `os_user` level, the seam every role test uses; no production gate is loosened). In `observe` it
+//! admits the cards, stores the scope's power curve at their volume, mines the weakness, and reports the power test
+//! to the controller. The owner then sets `auto` through the real command (`kordlet_api::v2::learning::set_mode`,
+//! what `POST /api/v2/learning/mode` runs), which the controller decides on its journaled custody fact and that
+//! report. The next pass runs the improver over a scripted provider on a loopback fake server through the API-loop
 //! transport, which proposes a variant of the plan prompt. A passing gate decision is recorded by hand (candidate
 //! replays are not wired); the next pass puts the variant into the controller's content store over the eval channel
 //! and starts its canary. A card submitted afterwards in the canary's slice is planned from the variant's prompt and
@@ -13,12 +15,12 @@
 //! from the builtin again.
 //!
 //! The observe-mode counterpart runs the same journal with no mode set: nothing is proposed, put or promoted, the
-//! provider is never asked, and only counts are recorded.
+//! provider is never asked, and only counts are recorded (and the power test reported to the controller).
 //!
-//! Two inputs are written straight into the journal: the owner's `eval.mode_set` (no controller command journals
-//! one yet) and the finished cards (driving workers through their completions is out of scope here; the candidate's
-//! are appended while the controller is stopped). The gate's decision is recorded with `record_gate_decision`, which
-//! is what the replay lane will call.
+//! The finished cards are written straight into the journal (driving workers through their completions is out of
+//! scope here; the candidate's are appended while the controller is stopped), and the controller's custody fact is
+//! journaled as isolated through its own `record_custody` (a single-user test host checks as shared_user). The
+//! gate's decision is recorded with `record_gate_decision`, which is what the replay lane will call.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,7 +30,7 @@ use kordlet_controller::Config;
 use kordlet_controller::startup::{Extensions, Handle, StartOptions, try_start_with};
 use kordlet_domain::{Actor, Command, Reply, Submission};
 use kordlet_eval::isolation::IsolationLevel;
-use kordlet_eval::modes::{Custody, Mode, ModeTable, PowerEvidence};
+use kordlet_eval::modes::{Custody, Mode};
 use kordlet_eval::role::{JournalFile, Observer, record_gate_decision};
 use kordlet_eval::store::EvalStore;
 use kordlet_journal::{Journal, OpenOpts};
@@ -231,22 +233,6 @@ fn managed_project() -> kordlet_types::EntityDoc {
     .to_doc("managed_projects", 1)
 }
 
-/// The owner's `auto` for the scope, as `ModeTable::set` decides it on an isolated host with the volume's power.
-fn auto_mode(at: i64) -> NewEvent {
-    let curve = kordlet_eval::gate::power_test(&kordlet_eval::gate::ScopeVolume {
-        min_cases: 12,
-        per_window: 100.0,
-        cases_per_card: 1.0,
-    });
-    let power = PowerEvidence {
-        points: curve.points,
-        volume: 100.0,
-    };
-    ModeTable::new()
-        .set(SCOPE, Mode::Auto, Custody::Isolated, Some(&power), "owner", TsUs(at))
-        .expect("auto on an isolated host whose power test passes")
-}
-
 /// The improver's provider: one scripted Messages answer that proposes the plan prompt with the marker added.
 fn provider(dir: &Path) -> kordlet_testkit::fake_endpoint::ForgeServer {
     let tree = kordlet_kit::load::embedded_tree();
@@ -341,7 +327,7 @@ struct World {
     _dirs: Vec<tempfile::TempDir>,
 }
 
-fn world(auto: bool, timed: bool) -> (World, Journal) {
+fn world(timed: bool) -> (World, Journal) {
     let dirs: Vec<tempfile::TempDir> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
     let clock = Arc::new(ManualClock(AtomicI64::new(T0)));
     let journal = open_journal(dirs[0].path(), clock.clone());
@@ -351,10 +337,7 @@ fn world(auto: bool, timed: bool) -> (World, Journal) {
         .submit(move |tx| tx.put_entity(&project))
         .wait()
         .expect("the project");
-    let mut seed = history(timed);
-    if auto {
-        seed.push(auto_mode(T0 - DAY));
-    }
+    let seed = history(timed);
     append(&journal, seed, T0 - DAY);
     let w = World {
         clock,
@@ -379,7 +362,7 @@ async fn a_baseline_without_finish_times_still_rolls_back_end_to_end() {
 }
 
 async fn learning_loop(timed: bool) {
-    let (w, journal) = world(true, timed);
+    let (w, journal) = world(timed);
     let forge_dir = tempfile::tempdir().unwrap();
     let forge = provider(forge_dir.path());
     let h = start(journal, w.clock.clone(), &w.run);
@@ -395,8 +378,43 @@ async fn learning_loop(timed: bool) {
         .with_improver_model(improver(&forge.url()))
         .with_kit_channel(channel());
 
-    // 1. The role admits the cards, serves `auto` at their volume and the improver proposes over the transport.
+    // 1. The role admits the cards in `observe` and reports the scope's power test to the controller. The owner
+    //    sets `auto` through the real command, which the controller decides on its custody fact and that report.
     o = pass(o, &w.data, T0);
+    assert_eq!(o.learning_mode(SCOPE), Mode::Observe);
+    assert!(forge.requests().is_empty(), "no improver in observe");
+    let refused = kordlet_api::v2::learning::set_mode(&h, SCOPE, "auto")
+        .await
+        .unwrap_err();
+    assert!(
+        refused.message().contains("has not checked custody"),
+        "{}",
+        refused.message()
+    );
+    // The controller's custody fact, as its release service journals it; a single-user test host checks as
+    // shared_user, so the test journals the isolated answer through the same function.
+    kordlet_controller::release::record_custody(
+        h.journal(),
+        kordlet_secrets::custody::CustodyCheck {
+            isolation: kordlet_secrets::custody::CustodyIsolation::Isolated,
+            reason: None,
+        },
+        TsUs(w.clock.us()),
+    )
+    .unwrap();
+    let modes = kordlet_api::v2::learning::modes_answer(&h);
+    assert_eq!(modes["scopes"][0]["power"]["passes"], true, "{modes}");
+    let set = kordlet_api::v2::learning::set_mode(&h, SCOPE, "auto").await.unwrap();
+    assert_eq!(set, json!({"scope": SCOPE, "mode": "auto", "previous": "observe"}));
+    let last = h.journal().readers().event(h.live().last_seq()).unwrap().unwrap();
+    assert_eq!(
+        (last.actor.as_str(), last.kind.as_str()),
+        ("owner", "learning_mode.fields_set")
+    );
+
+    // 2. The role reads the journaled mode, serves `auto` and the improver proposes over the transport.
+    w.clock.advance(MINUTE);
+    o = pass(o, &w.data, w.clock.us());
     assert_eq!(
         o.learning_mode(SCOPE),
         Mode::Auto,
@@ -429,7 +447,7 @@ async fn learning_loop(timed: bool) {
     );
     assert_eq!(kit_doc(&h), Value::Null, "nothing promoted without a gate decision");
 
-    // 2. The gate passes it (by hand: replays are not wired); the next pass puts it and starts its canary.
+    // 3. The gate passes it (by hand: replays are not wired); the next pass puts it and starts its canary.
     w.clock.advance(10 * MINUTE);
     let gated = kordlet_eval::gate::GateDecision::Pass {
         reasons: vec!["G2a: the candidate passed more replays".into()],
@@ -468,7 +486,7 @@ async fn learning_loop(timed: bool) {
         );
     }
 
-    // 3. Cards submitted now: those in the canary's slice are planned from the variant, the others from the builtin.
+    // 4. Cards submitted now: those in the canary's slice are planned from the variant, the others from the builtin.
     w.clock.advance(MINUTE);
     let mut slice = None;
     let mut outside = None;
@@ -530,7 +548,7 @@ async fn learning_loop(timed: bool) {
     assert_eq!(job["kit_layers"], json!(["L0", format!("L3:{candidate}")]), "{job}");
     assert!(job["kit_hash"].as_str().is_some_and(|k| k.len() == 64));
 
-    // 4. The candidate's cards regress: ten cards in the slice, each failing its first pass. They are journaled
+    // 5. The candidate's cards regress: ten cards in the slice, each failing its first pass. They are journaled
     //    while the controller is down (a worker's completions are out of scope), the role counts them as they go
     //    quiet, a monitor trips and the rollout rolls the pointer back through the channel, as `eval`.
     let promoted_at = doc["history"][0]["at_us"].as_i64().unwrap();
@@ -600,7 +618,7 @@ async fn learning_loop(timed: bool) {
         "nothing journaled again"
     );
 
-    // 5. After the rollback every new card, the old slice's too, is planned from the builtin again.
+    // 6. After the rollback every new card, the old slice's too, is planned from the builtin again.
     w.clock.advance(MINUTE);
     let mut in_old_slice = false;
     for n in 0..40 {
@@ -621,7 +639,7 @@ async fn learning_loop(timed: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_observe_the_loop_only_counts() {
-    let (w, journal) = world(false, true);
+    let (w, journal) = world(true);
     let forge_dir = tempfile::tempdir().unwrap();
     let forge = provider(forge_dir.path());
     let h = start(journal, w.clock.clone(), &w.run);
@@ -647,8 +665,21 @@ async fn in_observe_the_loop_only_counts() {
         "the finished cards are counted: {kits}"
     );
     assert!(o.store().facts(kordlet_eval::role::GATE_FACT).is_empty());
-    assert_eq!(h.live().last_seq(), before, "the controller journaled nothing");
+    // The controller journaled only the power report: no kit move, no variant, no mode.
+    let journaled: Vec<String> = h
+        .journal()
+        .readers()
+        .events_after(before, 100)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(journaled, ["learning_power.fields_set"], "{journaled:?}");
     assert_eq!(kit_doc(&h), Value::Null);
+    assert_eq!(
+        kordlet_api::v2::learning::modes_answer(&h)["scopes"][0]["mode"],
+        "observe"
+    );
     release(o);
     h.shutdown().await;
 }

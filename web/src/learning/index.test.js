@@ -1,7 +1,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { casesText, custodyNotice, disarmedText, durationText, isolationText, observedLines, powerText, refusalText, volumeText } from "./index.js";
+import {
+  MODES,
+  casesText,
+  custodyModeText,
+  custodyNotice,
+  disarmedText,
+  durationText,
+  isolationText,
+  observedLines,
+  powerReportText,
+  powerText,
+  refusalText,
+  volumeText,
+} from "./index.js";
 
 test("power curves and isolation are said in words", () => {
   assert.equal(powerText([[20, 0.4], [40, 0.8]]), "20 cases: 40% · 40 cases: 80%");
@@ -64,6 +77,19 @@ test("without custody isolation the page says learning only observes, and why", 
   assert.match(custodyNotice({ custody: "shared_user" }), /only observes[\s\S]*no custody isolation[\s\S]*shadow and auto are refused/);
   assert.equal(custodyNotice({ custody: "isolated" }), "");
   assert.equal(custodyNotice({}), "");
+});
+
+test("the mode switch says what custody allows and how far the power test is from auto", () => {
+  assert.match(custodyModeText("isolated"), /every mode may be set/);
+  assert.match(custodyModeText("shared_user"), /only off and observe/);
+  assert.match(custodyModeText(null), /not been checked[\s\S]*only off and observe/);
+  assert.equal(
+    powerReportText({ at_volume: 0.5, volume: 62.4, passes: false }, 0.8),
+    "At 62 replay cases every 4 weeks the gate would see a real improvement 50% of the time (auto needs 80%).",
+  );
+  assert.match(powerReportText({ at_volume: 0.85, volume: 62.4, passes: true }, 0.8), /85% of the time \(enough for auto\)/);
+  assert.match(powerReportText(null, 0.8), /No power test reported yet/);
+  assert.deepEqual([...MODES], ["off", "observe", "shadow", "auto"]);
 });
 
 test("a canary monitor that cannot compare is said to be off", () => {

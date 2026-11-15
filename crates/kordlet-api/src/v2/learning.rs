@@ -14,7 +14,13 @@
 //!   (`decisions`: time to a decision, the stored power curve, the cases that reach the power target and the cases
 //!   the gate needs), and per scope the routing table's decision-policy replay (`routing_replay`). Where the eval
 //!   directory belongs to its own OS user, the controller cannot read it and the answer says so: this view never
-//!   weakens that isolation.
+//!   weakens that isolation;
+//! - `GET /api/v2/learning/modes`: per scope, its learning mode and the power-test evidence the eval role reported,
+//!   with the controller's custody isolation fact, from the journal (so it answers on an isolated host too);
+//! - `POST /api/v2/learning/mode` (`{"scope", "mode"}`): the owner sets a scope's learning mode (`kit::Cmd::SetMode`)
+//!   under the eval plane's rules, the custody fact read from the controller's journal, never from the request. A
+//!   refusal answers 400 (or 409 when the scope is in that mode already) with what is missing. A mutation, like the
+//!   undo.
 
 use axum::Router;
 use axum::extract::{Path, State};
@@ -251,10 +257,107 @@ async fn get_scopes(State(state): State<AppState>, caller: Identity) -> Result<R
     Ok(json_reply(StatusCode::OK, &answer))
 }
 
+/// The controller's journaled custody isolation fact (`isolated`, `shared_user`; `kordlet_controller::release`), or
+/// `None` before the controller first checked it.
+pub fn custody_isolation(journal: &kordlet_journal::Journal) -> Option<String> {
+    journal
+        .readers()
+        .setting(kordlet_controller::release::CUSTODY_KEY)
+        .ok()
+        .flatten()
+        .and_then(|v| v.get("isolation").and_then(Value::as_str).map(str::to_string))
+}
+
+/// Sets `scope`'s learning mode as the owner (`kit::Cmd::SetMode`), with the controller's own custody fact; answers
+/// `{scope, mode, previous}`, or the domain's refusal. What `POST /api/v2/learning/mode` runs once the caller is
+/// known to be the owner.
+pub async fn set_mode(controller: &kordlet_controller::Handle, scope: &str, mode: &str) -> Result<Value, ApiError> {
+    let cmd = Cmd::SetMode {
+        scope: scope.to_string(),
+        mode: mode.to_string(),
+        custody: custody_isolation(controller.journal()),
+        by: "owner".into(),
+    };
+    match controller
+        .submit(Submission::new(Command::Kit(cmd), Actor::new("owner")))
+        .await?
+    {
+        Reply::Kit(KitReply::ModeSet { scope, mode, previous }) => {
+            Ok(serde_json::json!({"scope": scope, "mode": mode, "previous": previous}))
+        }
+        _ => Err(ApiError::Internal),
+    }
+}
+
+/// Every scope with a mode set or power evidence reported: its mode, who set it and when, and the evidence with the
+/// power at the observed volume against the target.
+pub fn modes_answer(controller: &kordlet_controller::Handle) -> Value {
+    use kordlet_domain::command::kit::{MODE_KIND, POWER_KIND, POWER_TARGET, learning_mode, power_at_volume};
+    let live = controller.live();
+    let docs = |kind: &'static str| -> std::collections::BTreeMap<String, Value> {
+        live.docs_of(&EntityKind::new(kind))
+            .into_iter()
+            .map(|d| (d.id, d.doc))
+            .collect()
+    };
+    let (modes, power) = (docs(MODE_KIND), docs(POWER_KIND));
+    let scopes: std::collections::BTreeSet<&String> = modes.keys().chain(power.keys()).collect();
+    let rows: Vec<Value> = scopes
+        .into_iter()
+        .map(|scope| {
+            let set = modes.get(scope).map(|d| {
+                serde_json::json!({"previous": d.get("previous"), "by": d.get("by"), "at_us": d.get("at_us"),
+                    "custody": d.get("custody")})
+            });
+            let evidence = power.get(scope).map(|d| {
+                let points: Vec<(u64, f64)> = d
+                    .get("points")
+                    .cloned()
+                    .and_then(|p| serde_json::from_value(p).ok())
+                    .unwrap_or_default();
+                let volume = d.get("volume").and_then(Value::as_f64).unwrap_or(0.0);
+                let at_volume = power_at_volume(&points, volume);
+                serde_json::json!({"points": points, "volume": volume, "at_volume": at_volume,
+                    "passes": at_volume >= POWER_TARGET, "at_us": d.get("at_us")})
+            });
+            serde_json::json!({"scope": scope, "mode": learning_mode(&*live, scope), "set": set, "power": evidence})
+        })
+        .collect();
+    serde_json::json!({"custody": custody_isolation(controller.journal()), "power_target": POWER_TARGET,
+        "scopes": rows})
+}
+
+async fn get_modes(State(state): State<AppState>, caller: Identity) -> Result<Response, ApiError> {
+    require_owner(&caller)?;
+    Ok(json_reply(StatusCode::OK, &modes_answer(&state.controller)))
+}
+
+/// The body of `POST /api/v2/learning/mode`.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModeBody {
+    scope: String,
+    mode: String,
+}
+
+async fn post_mode(
+    State(state): State<AppState>,
+    caller: Identity,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<ModeBody>,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    super::approvals::require_mutation_headers(&state, &headers)?;
+    let answer = set_mode(&state.controller, &body.scope, &body.mode).await?;
+    Ok(json_reply(StatusCode::OK, &answer))
+}
+
 /// Registration point: the routes this module serves.
 pub fn routes() -> axum::Router<crate::state::AppState> {
     Router::new()
         .route("/api/v2/learning/scopes", get(get_scopes))
+        .route("/api/v2/learning/modes", get(get_modes))
+        .route("/api/v2/learning/mode", post(post_mode))
         .route("/api/v2/learning/{which}", get(get_list))
         .route("/api/v2/learning/{id}/undo", post(post_undo))
 }

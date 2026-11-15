@@ -637,6 +637,11 @@ pub struct Observer {
     canary_queued: BTreeMap<String, Value>,
 }
 
+/// A scope's last power test reported to the controller (`{points, volume, passes, at_us}`).
+pub const POWER_REPORTED_FACT: &str = "loop:power_reported:";
+/// How often an unchanged verdict of the power test is reported again when its numbers moved.
+pub const POWER_REPORT_EVERY_US: i64 = 3_600 * 1_000_000;
+
 /// The runs the role queued for the canary while it still holds them, with the outcome each was queued with.
 pub const QUEUED_FACT: &str = "loop:canary_queued";
 
@@ -1457,8 +1462,11 @@ impl Observer {
         if queued_any || retired_queued {
             save_queued(&self.store, &self.canary_queued);
         }
-        // Only scopes whose cases changed are observed again, and every scope once an hour as rates move.
+        // Only scopes whose cases changed are observed again, and every scope once an hour as rates move; a scope
+        // whose mode the owner just changed is observed now, so the new mode (the improver in `shadow` or `auto`)
+        // starts in this pass, not an hour later.
         let mut scopes = touched_scopes;
+        scopes.extend(self.folded.modes_dirty.iter().cloned());
         let all_due = self
             .observed_all_us
             .is_none_or(|t| now_us.saturating_sub(t) >= OBSERVE_ALL_US);
@@ -1472,6 +1480,7 @@ impl Observer {
         if all_due {
             self.replay_routes(now_us)?;
         }
+        self.report_power(now_us);
         self.drive_kits(now_us)?;
         for scope in std::mem::take(&mut self.folded.modes_dirty) {
             if let Some(mode) = self.folded.modes.get(&scope) {
@@ -1532,6 +1541,56 @@ impl Observer {
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    /// Reports each observed scope's power test to the controller (`kit::Cmd::RecordPower`, over the channel): the
+    /// owner's `auto` is decided on it there, since the controller may not read `eval.db`. Reported when it changed
+    /// (the volume to a tenth of a case), and at most hourly unless whether it passes changed. A report the channel
+    /// does not take is tried again on the next pass.
+    fn report_power(&mut self, now_us: i64) {
+        let Some(kits) = self.kits.as_mut() else {
+            return;
+        };
+        let Ok(scopes) = self.store.case_scopes() else {
+            return;
+        };
+        for scope in scopes {
+            let Some(evidence) = crate::modes::PowerEvidence::from_store(&self.store, &scope) else {
+                continue;
+            };
+            let mut points = evidence.points.clone();
+            points.truncate(kordlet_domain::command::kit::POWER_POINTS_MAX);
+            let volume = (evidence.volume.max(0.0) * 10.0).round() / 10.0;
+            let passes = evidence.passes();
+            let key = format!("{POWER_REPORTED_FACT}{scope}");
+            let last: Value = self
+                .store
+                .meta(&key)
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or(Value::Null);
+            if last.get("points") == Some(&json!(points)) && last.get("volume") == Some(&json!(volume)) {
+                continue;
+            }
+            let recent = last
+                .get("at_us")
+                .and_then(Value::as_i64)
+                .is_some_and(|t| now_us.saturating_sub(t) < POWER_REPORT_EVERY_US);
+            if recent && last.get("passes").and_then(Value::as_bool) == Some(passes) {
+                continue;
+            }
+            let cmd = kordlet_domain::command::kit::Cmd::RecordPower {
+                scope: scope.clone(),
+                points: points.clone(),
+                volume,
+                by: "eval".into(),
+            };
+            if kits.submit(cmd).is_ok() {
+                let fact = json!({"points": points, "volume": volume, "passes": passes, "at_us": now_us});
+                if let Err(e) = self.store.record_fact(&key, &fact.to_string()) {
+                    eprintln!("kordlet eval: the power report of {scope} could not be kept: {e}");
+                }
+            }
+        }
     }
 
     /// Holds a retired live card for the canary of its scope, when a channel can count it there.
@@ -2220,13 +2279,18 @@ mod tests {
     /// A store on an isolated host whose scope `auto` is served: the power curve reaches the target at its volume.
     fn auto_store(dir: &Path, scope: &str) -> EvalStore {
         let store = EvalStore::open(dir, Custody::Isolated, IsolationLevel::OsUser).unwrap();
+        serve_auto(&store, scope);
+        store
+    }
+
+    /// Power evidence that passes, planted in `store` (an observation of the scope measures it again).
+    fn serve_auto(store: &EvalStore, scope: &str) {
         store.record_power_curve(scope, &[(1, 1.0)]).unwrap();
         let observed = Observed {
             replay_per_window: 10.0,
             ..Observed::default()
         };
         store.record_observed(scope, &observed).unwrap();
-        store
     }
 
     fn mode_row(seq: i64, scope: &str, mode: &str) -> JournalRow {
@@ -2291,6 +2355,8 @@ mod tests {
         let mut o = Observer::new(store, Custody::Isolated).with_kit_channel(Box::new(fake(now)));
         let mut rows = Rows(vec![mode_row(1, scope, "auto")]);
         o.pass(&mut rows, now).unwrap();
+        // The pass observed the scope it just set to `auto` and measured its (empty) volume: the evidence again.
+        serve_auto(o.store(), scope);
         assert_eq!(o.learning_mode(scope), Mode::Auto);
         assert_eq!(
             kits.lock().unwrap().pointer(scope).champion,
@@ -2385,6 +2451,7 @@ mod tests {
         }));
         let mut rows = Rows(vec![mode_row(1, scope, "auto")]);
         o.pass(&mut rows, now).unwrap();
+        serve_auto(o.store(), scope);
         let pass = crate::gate::GateDecision::Pass {
             reasons: vec!["G2a".into()],
         };
@@ -2810,6 +2877,76 @@ mod tests {
         o.pass(&mut rows(), now + 3).unwrap();
         assert!(o.finished.is_empty(), "{:?}", o.finished);
         assert_eq!(held(o.store()), 1);
+    }
+
+    // The role reports each observed scope's power test to the controller, which decides the owner's `auto` on it:
+    // once per change, read by the same rule and against the same target as the eval plane's own.
+    #[test]
+    fn the_role_reports_its_power_test_to_the_controller_once_per_change() {
+        use kordlet_domain::command::kit::{POWER_TARGET, power_at_volume, power_evidence};
+        assert_eq!(POWER_TARGET, crate::gate::POWER_TARGET);
+        for (points, volume) in [
+            (vec![(12, 0.3), (60, 0.85)], 59.9),
+            (vec![(12, 0.3), (60, 0.85)], 60.0),
+            (vec![(12, 0.3)], 0.0),
+            (vec![(12, 0.3), (24, f64::NAN)], 30.0),
+        ] {
+            let ours = crate::modes::PowerEvidence {
+                points: points.clone(),
+                volume,
+            };
+            assert_eq!(
+                power_at_volume(&points, volume),
+                ours.at_volume(),
+                "{points:?} at {volume}"
+            );
+        }
+        let now = 1_800_000_000_000_000;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let kits = Arc::new(std::sync::Mutex::new(crate::rollback::journal::Kits::new()));
+        let mut o = Observer::new(store, Custody::SharedUser).with_kit_channel(Box::new(FakeKits {
+            kits: kits.clone(),
+            now,
+            down: false,
+            cas: None,
+            refuse: false,
+        }));
+        let secs = |us: i64| us as f64 / 1e6;
+        let closed = now - 2 * DAY_US;
+        let mut rows = Rows(vec![
+            fields(
+                1,
+                "run",
+                "r1",
+                serde_json::json!({"project": "demo", "idea": "x", "status": "completed",
+                    "created_at": secs(closed - 3_600_000_000), "completed_at": secs(closed)}),
+                None,
+            ),
+            fields(
+                2,
+                "step",
+                "r1-s",
+                serde_json::json!({"run_id": "r1", "stage": "implement", "status": "succeeded",
+                    "result": {"ok": true, "data": {"git": {"base_commit": "c".repeat(40), "head": "d".repeat(40),
+                        "changed_files": ["src/a.rs", "tests/a_test.rs"]}}}}),
+                None,
+            ),
+        ]);
+        o.pass(&mut rows, now).unwrap();
+        let reported = |kits: &Arc<std::sync::Mutex<crate::rollback::journal::Kits>>| {
+            power_evidence(&kits.lock().unwrap().view, "project:demo")
+        };
+        let stored = crate::modes::PowerEvidence::from_store(o.store(), "project:demo").expect("measured");
+        let (points, _) = reported(&kits).expect("reported to the controller");
+        assert_eq!(points, stored.points);
+        let events = kits.lock().unwrap().journaled.len();
+        o.pass(&mut rows, now + OBSERVE_ALL_US).unwrap();
+        assert_eq!(
+            kits.lock().unwrap().journaled.len(),
+            events,
+            "unchanged: not reported again"
+        );
     }
 
     #[test]

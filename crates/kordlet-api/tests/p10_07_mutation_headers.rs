@@ -51,6 +51,7 @@ async fn owner_decisions_and_undo_from_a_browser_carry_the_exact_origin_and_a_ke
         ("/api/v2/approvals/ap-x/passkey/begin", json!({})),
         ("/api/v2/approvals/ap-x/passkey/complete", json!({})),
         ("/api/v2/learning/scope@1/undo", json!({})),
+        ("/api/v2/learning/mode", json!({"scope": "project:demo", "mode": "off"})),
     ] {
         let (status, _) = send_with(
             &router,
