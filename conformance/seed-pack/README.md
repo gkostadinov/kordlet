@@ -13,4 +13,9 @@ Each `tasks/<id>.toml` describes one task:
   when the kit it runs with carries the guardrail the loop is expected to learn (`[G-run-tests]`), so a kit change
   has a measurable effect.
 
+`improver.toml` is the scripted improver's session: the weakness it reads, a proposal the kit validator must refuse
+(a script), and the guardrail it then proposes. The demo replays every card through the eval cache, runs the
+improver on a fake account's surplus, gates the candidate, promotes it through the canary, trips a monitor on
+regressed live cards and rolls it back, then checks the eval report (time to the decision, the power curve).
+
 Nothing here is real project data.

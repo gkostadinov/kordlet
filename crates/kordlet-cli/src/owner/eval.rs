@@ -1,5 +1,7 @@
 //! `kordlet eval report`: what the eval plane decided, per scope: proposals, decisions, the median time from a
-//! proposal to its decision, and the stored power curve. Read from the eval directory on this host.
+//! proposal to its decision, the stored power curve with the cases at which it reaches the power target, and the
+//! cases the gate needs before it decides (with the days until the gate window holds them). Read from the eval
+//! directory on this host.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -29,6 +31,12 @@ pub fn render(rows: &[ScopeReport]) -> String {
                 .map(|(n, p)| format!("{n} cases: {:.0}%", p * 100.0))
                 .collect();
             out.push_str(&format!("  power: {}\n", points.join(", ")));
+            let d = kordlet_api::v2::learning::decision_report(r);
+            let target = kordlet_eval::gate::POWER_TARGET * 100.0;
+            out.push_str(&match d.cases_for_power {
+                Some(n) => format!("  {target:.0}% power at {n} cases\n"),
+                None => format!("  no stored point reaches {target:.0}% power\n"),
+            });
         }
         if let Some(o) = &r.observed {
             out.push_str(&format!(
@@ -104,6 +112,10 @@ mod tests {
         let text = render(&rows);
         assert!(text.contains("project:demo: 3 proposed, 2 decided, 1 passed; median 90 min to a decision"));
         assert!(text.contains("power: 20 cases: 50%"));
+        assert!(text.contains("no stored point reaches 80% power"), "{text}");
+        let mut reaching = rows[0].clone();
+        reaching.power_curve = vec![(20, 0.5), (60, 0.9)];
+        assert!(render(&[reaching]).contains("80% power at 60 cases"));
         assert_eq!(render(&[]), "No proposals yet.");
         let observed = vec![ScopeReport {
             scope: "project:demo".into(),

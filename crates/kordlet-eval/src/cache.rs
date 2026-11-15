@@ -5,12 +5,14 @@
 //! session is answered from the cache at no cost. Each replicate has its own key (a replicate is a separate sample,
 //! never the same one counted twice), and only a session that ran to the end is cached: an infrastructure failure is
 //! tried again next time. The cache lives in the eval directory as one JSON file per entry, named by the key's
-//! digest, written atomically.
+//! digest, written atomically. [`CachedSessions`] puts the replay runner's sessions through it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+
+use crate::replay::runner::{CheckOutcome, ReplayCase, ReplayDeps, SessionOutcome, SessionSpec, VerifyInput};
 
 /// Everything that decides a session's result.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -109,6 +111,107 @@ impl EvalCache {
     }
 }
 
+/// The key of a replay session: the provider and account class the caller runs on, the session's model, the brief
+/// as the prompt, and as the context tree the base commit with the memory cut-off (both decide what the session
+/// sees); the replicate is read from the session's label.
+pub fn session_key(spec: &SessionSpec, provider: &str, account_class: &str) -> CacheKey {
+    let sha = |s: &str| kordlet_types::hash::sha256_hex(s.as_bytes());
+    let replicate = spec
+        .label
+        .split('/')
+        .rev()
+        .find_map(|part| part.strip_prefix('r').and_then(|n| n.parse().ok()))
+        .unwrap_or(0);
+    CacheKey {
+        provider: provider.to_string(),
+        account_class: account_class.to_string(),
+        model_version: spec.model.clone(),
+        prompt_sha256: sha(&spec.brief),
+        context_tree_sha256: sha(&format!("{}\n{}", spec.base_commit, spec.memory_as_of_us)),
+        kit_hash: spec.kit_hash.clone(),
+        replicate,
+    }
+}
+
+/// Replay sessions through the cache: a session that would repeat a cached one is answered from the cache and costs
+/// nothing ([`CachedSessions::spent_usd`] counts only sessions that ran). Its record keeps the measured cost and
+/// time of the session that ran, so the gate compares like with like. The oracle always runs through `inner`: a
+/// verdict is never cached. Only a session that ran to the end without a violation is cached.
+pub struct CachedSessions<'a> {
+    pub inner: &'a mut dyn ReplayDeps,
+    pub cache: &'a mut EvalCache,
+    pub provider: String,
+    pub account_class: String,
+    /// Dollars the sessions that ran spent.
+    pub spent_usd: f64,
+}
+
+impl<'a> CachedSessions<'a> {
+    pub fn new(
+        inner: &'a mut dyn ReplayDeps,
+        cache: &'a mut EvalCache,
+        provider: &str,
+        account_class: &str,
+    ) -> CachedSessions<'a> {
+        CachedSessions {
+            inner,
+            cache,
+            provider: provider.to_string(),
+            account_class: account_class.to_string(),
+            spent_usd: 0.0,
+        }
+    }
+}
+
+impl ReplayDeps for CachedSessions<'_> {
+    fn run_session(&mut self, spec: &SessionSpec) -> Result<SessionOutcome, String> {
+        let key = session_key(spec, &self.provider, &self.account_class);
+        let inner = &mut *self.inner;
+        // A session that ran is answered as it ran (its own label, so the runner's ledger checks it); one that failed
+        // or broke a rule is not a sample to repeat, so it is passed through and not cached.
+        let mut ran: Option<SessionOutcome> = None;
+        let answer = self.cache.get_or_run(&key, || {
+            let outcome = inner.run_session(spec).map_err(|e| (e, 0.0))?;
+            let cost = outcome.cost_usd;
+            let keep = outcome.failed.is_none() && outcome.violations.is_empty();
+            let output = serde_json::json!({"patch": outcome.patch, "wall_s": outcome.wall_s});
+            ran = Some(outcome);
+            if keep {
+                Ok(Cached { output, cost_usd: cost })
+            } else {
+                Err(("not cached".into(), cost))
+            }
+        });
+        match (answer, ran) {
+            (Ok((_, spent)) | Err((_, spent)), Some(outcome)) => {
+                self.spent_usd += spent;
+                Ok(outcome)
+            }
+            (Ok((output, _)), None) => {
+                // A hit: nothing ran and nothing was spent; the record keeps what the cached session measured.
+                let measured = self.cache.entries.get(&key.digest()).map_or(0.0, |c| c.cost_usd);
+                Ok(SessionOutcome {
+                    label: spec.label.clone(),
+                    patch: output
+                        .get("patch")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    cost_usd: measured,
+                    wall_s: output.get("wall_s").and_then(Value::as_f64).unwrap_or(0.0),
+                    violations: Vec::new(),
+                    failed: None,
+                })
+            }
+            (Err((why, _)), None) => Err(why),
+        }
+    }
+
+    fn verify(&mut self, case: &ReplayCase, input: &VerifyInput) -> Result<BTreeMap<String, CheckOutcome>, String> {
+        self.inner.verify(case, input)
+    }
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -183,5 +286,70 @@ mod tests {
             })
         };
         assert_eq!(cache.get_or_run(&key("k3"), again).unwrap().1, 0.4, "tried again");
+    }
+
+    /// Sessions that cost 0.25 each; the brief `fail` fails, `violate` breaks a rule.
+    struct Paid {
+        ran: usize,
+    }
+
+    impl ReplayDeps for Paid {
+        fn run_session(&mut self, spec: &SessionSpec) -> Result<SessionOutcome, String> {
+            self.ran += 1;
+            Ok(SessionOutcome {
+                label: spec.label.clone(),
+                patch: format!("patch for {}", spec.brief),
+                cost_usd: 0.25,
+                wall_s: 30.0,
+                violations: if spec.brief == "violate" {
+                    vec!["egress".into()]
+                } else {
+                    Vec::new()
+                },
+                failed: (spec.brief == "fail").then(|| "provider error".to_string()),
+            })
+        }
+        fn verify(&mut self, _: &ReplayCase, _: &VerifyInput) -> Result<BTreeMap<String, CheckOutcome>, String> {
+            Ok([("c".to_string(), CheckOutcome::Pass)].into())
+        }
+    }
+
+    fn spec(brief: &str, replicate: u32) -> SessionSpec {
+        SessionSpec {
+            label: crate::replay::runner::label("case-1", &"k".repeat(64), replicate, "session"),
+            case_id: "case-1".into(),
+            kit_hash: "k".repeat(64),
+            model: "m-1".into(),
+            base_commit: "c".repeat(40),
+            brief: brief.into(),
+            memory_as_of_us: 0,
+            layer: kordlet_proc::sandbox::profile::SandboxLayer::KordletOs,
+            workspace: "/nonexistent/ws".into(),
+            profile: kordlet_proc::sandbox::profile::SandboxProfile::read_only("/nonexistent/ws"),
+            egress_hosts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_cached_replay_session_costs_nothing_and_keeps_its_measured_cost_on_the_record() {
+        let mut inner = Paid { ran: 0 };
+        let mut cache = EvalCache::in_memory();
+        let mut sessions = CachedSessions::new(&mut inner, &mut cache, "fake", "subscription");
+        let first = sessions.run_session(&spec("add a total", 0)).unwrap();
+        let again = sessions.run_session(&spec("add a total", 0)).unwrap();
+        assert_eq!(first, again, "the same session, answered from the cache");
+        assert_eq!(again.cost_usd, 0.25, "the record keeps the measured cost");
+        assert!((sessions.spent_usd - 0.25).abs() < 1e-9, "the hit spent nothing");
+        // Another replicate is another sample; a failed or violating session is passed through and never cached.
+        sessions.run_session(&spec("add a total", 1)).unwrap();
+        for brief in ["fail", "violate", "fail"] {
+            let out = sessions.run_session(&spec(brief, 0)).unwrap();
+            assert!(out.failed.is_some() || !out.violations.is_empty());
+        }
+        assert!((sessions.spent_usd - 5.0 * 0.25).abs() < 1e-9);
+        drop(sessions);
+        assert_eq!(inner.ran, 5);
+        assert_eq!((cache.hits, cache.misses), (1, 5));
+        assert_eq!(session_key(&spec("x", 3), "fake", "subscription").replicate, 3);
     }
 }

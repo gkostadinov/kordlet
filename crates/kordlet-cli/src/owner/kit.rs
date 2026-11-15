@@ -69,8 +69,12 @@ pub fn render_log(body: &Value) -> String {
         .iter()
         .map(|c| {
             let s = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default();
+            let cause = c
+                .get("cause")
+                .and_then(Value::as_str)
+                .map_or_else(String::new, |w| format!(": {w}"));
             format!(
-                "{}  {}  {} -> {}  {}{}",
+                "{}  {}  {} -> {}  {}{cause}{}",
                 s("at"),
                 s("scope"),
                 short(&c["previous"]),
@@ -241,6 +245,13 @@ mod tests {
         assert!(text.contains("aaaaaaaaaaaa -> bbbbbbbbbbbb  promoted  [undo: kordlet kit rollback project:demo@2]"));
         assert!(text.lines().nth(1).unwrap().contains("(none) -> aaaaaaaaaaaa"));
         assert_eq!(render_log(&json!({"items": []})), "No kit changes yet.");
+        let rolled = json!({"items": [{"id": "global@3", "scope": "global", "variant": null, "previous": "b".repeat(64),
+            "reason": "rolled_back", "at": "2026-11-14T10:00:00Z", "current": true,
+            "cause": "Rolled back kit bbbbbbbbbbbb in its canary: first-pass test failures rose after 9 cards."}]});
+        assert!(
+            render_log(&rolled).contains("rolled_back: Rolled back kit bbbbbbbbbbbb in its canary"),
+            "the log says why in plain words"
+        );
         assert_eq!(quote("project:demo@2"), "project%3Ademo%402");
         let root = command();
         for sub in ["log", "rollback", "diff"] {

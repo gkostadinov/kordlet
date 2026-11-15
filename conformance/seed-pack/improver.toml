@@ -1,0 +1,7 @@
+# The scripted improver of the loop demo: what the fake model reads, the proposal the kit validator must refuse, and
+# the guardrail it proposes for the seed pack's mined weakness. Synthetic; nothing here is real project data.
+weakness = "failure:code.tests_failed"
+hypothesis = "Running the task's check before finishing removes careless patches."
+guardrail = "- [G-run-tests] Run the task's check before finishing.\n"
+refused_path = "scripts/fix.sh"
+refused_content = "make\n"

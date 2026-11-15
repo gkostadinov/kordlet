@@ -10,8 +10,10 @@
 //!   `<scope>@<microseconds>` of that move; an older move is refused). A mutation: it carries an `Idempotency-Key`,
 //!   and the exact `Origin` from a browser (`super::approvals::require_mutation_headers`);
 //! - `GET /api/v2/learning/scopes`: the eval plane's isolation level and, per scope, what it decided and its power
-//!   curve, read from `eval.db` read-only (`KORDLET_EVAL_DIR`). Where the eval directory belongs to its own OS
-//!   user, the controller cannot read it and the answer says so: this view never weakens that isolation.
+//!   curve, read from `eval.db` read-only (`KORDLET_EVAL_DIR`), and per scope what `kordlet eval report` shows
+//!   (`decisions`: time to a decision, the stored power curve, the cases that reach the power target and the cases
+//!   the gate needs). Where the eval directory belongs to its own OS user, the controller cannot read it and the
+//!   answer says so: this view never weakens that isolation.
 
 use axum::Router;
 use axum::extract::{Path, State};
@@ -20,7 +22,7 @@ use axum::routing::{get, post};
 use http::{HeaderMap, StatusCode};
 use kordlet_domain::command::kit::{Cmd, KIND, Reply as KitReply};
 use kordlet_domain::{Actor, Command, Reply, Submission};
-use kordlet_types::api::learning::{LearningChange, LearningList, UndoAnswer};
+use kordlet_types::api::learning::{DecisionReport, LearningChange, LearningList, UndoAnswer, cases_for_power};
 use kordlet_types::{EntityKind, TsUs, rfc3339};
 use serde_json::Value;
 
@@ -166,9 +168,21 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     Vec::new()
 }
 
-/// Registration point: the routes this module serves.
+/// One scope's decisions as the report shows them: the median time from a proposal to its decision, the stored
+/// power curve, the cases at which it reaches the power target, and what the gate needs before it decides.
+pub fn decision_report(r: &kordlet_eval::store::ScopeReport) -> DecisionReport {
+    DecisionReport {
+        scope: r.scope.clone(),
+        time_to_decision_s: r.median_decision_s,
+        power_curve: r.power_curve.clone(),
+        cases_for_power: cases_for_power(&r.power_curve, kordlet_eval::gate::POWER_TARGET),
+        min_cases: r.observed.as_ref().map(|o| o.min_cases),
+        est_days_to_decision: r.observed.as_ref().and_then(|o| o.est_days_to_decision),
+    }
+}
+
 /// What the scopes view answers for an eval directory: `available` false with the reason when there is none or it
-/// cannot be read.
+/// cannot be read. `decisions` holds each scope's [`DecisionReport`].
 pub fn scopes_answer(dir: Option<&std::path::Path>) -> Value {
     let unavailable = |why: &str| serde_json::json!({"available": false, "reason": why});
     let Some(dir) = dir else {
@@ -188,6 +202,7 @@ pub fn scopes_answer(dir: Option<&std::path::Path>) -> Value {
             "available": true,
             "isolation": store.meta("isolation"),
             "custody": store.meta("custody"),
+            "decisions": rows.iter().map(decision_report).collect::<Vec<_>>(),
             "scopes": rows,
         }),
         Err(_) => unavailable("The eval records could not be read."),
@@ -203,6 +218,7 @@ async fn get_scopes(State(state): State<AppState>, caller: Identity) -> Result<R
     Ok(json_reply(StatusCode::OK, &answer))
 }
 
+/// Registration point: the routes this module serves.
 pub fn routes() -> axum::Router<crate::state::AppState> {
     Router::new()
         .route("/api/v2/learning/scopes", get(get_scopes))
@@ -235,6 +251,52 @@ mod tests {
         assert_eq!(answer["available"], true);
         assert_eq!(answer["isolation"], "sandbox_only");
         assert_eq!(answer["custody"], "shared_user");
+    }
+
+    #[test]
+    fn the_scopes_view_reports_time_to_decision_the_power_curve_and_the_cases_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = kordlet_eval::store::EvalStore::open(
+                dir.path(),
+                kordlet_eval::modes::Custody::SharedUser,
+                kordlet_eval::isolation::IsolationLevel::SandboxOnly,
+            )
+            .unwrap();
+            store
+                .record_power_curve("global", &[(20, 0.3), (40, 0.6), (80, 0.85)])
+                .unwrap();
+            store
+                .record_proposal("prop-1", "global", &"a".repeat(64), None, 0)
+                .unwrap();
+            store
+                .record_decision("dec-1", "prop-1", "pass", &[], 90 * 60 * 1_000_000)
+                .unwrap();
+            store
+                .record_observed(
+                    "global",
+                    &kordlet_eval::store::Observed {
+                        mode: "observe".into(),
+                        min_cases: 20,
+                        est_days_to_decision: Some(12.0),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let answer = scopes_answer(Some(dir.path()));
+        let d: Vec<DecisionReport> = serde_json::from_value(answer["decisions"].clone()).unwrap();
+        assert_eq!(
+            d,
+            [DecisionReport {
+                scope: "global".into(),
+                time_to_decision_s: Some(5400.0),
+                power_curve: vec![(20, 0.3), (40, 0.6), (80, 0.85)],
+                cases_for_power: Some(80),
+                min_cases: Some(20),
+                est_days_to_decision: Some(12.0),
+            }]
+        );
     }
 
     const DAY: i64 = 86_400 * 1_000_000;
