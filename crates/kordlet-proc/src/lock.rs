@@ -114,8 +114,10 @@ impl StateLock {
         }
         let file = open(&path)?;
         loop {
-            let left = deadline.saturating_sub(crate::clock::continuous_us());
-            match try_both(dir, &file, Duration::from_micros(left)) {
+            // A lock that looks held is always settled for the full window, even past a shorter wait: a zero wait
+            // must not read a forked child's copy of a just-released lock as another holder. A wait overshoots by at
+            // most FORK_SETTLE.
+            match try_both(dir, &file, FORK_SETTLE) {
                 Ok(Some(v1)) => {
                     if stop() {
                         return Err(LockBusy::Stopped);
@@ -238,16 +240,19 @@ mod tests {
         assert!(!still_at(&file, &path), "another inode at the path");
     }
 
-    // A settle never runs past a caller's shorter wait.
+    // A short or zero wait still settles a lock that looks held, and overshoots by at most the settle window.
     #[test]
-    fn a_short_wait_is_not_stretched_by_the_settle() {
+    fn a_short_wait_overshoots_by_at_most_the_settle() {
         let dir = tempfile::tempdir().unwrap();
         let _owner = StateLock::acquire(dir.path()).unwrap();
-        let started = crate::clock::continuous_us();
-        let err = StateLock::acquire_wait(dir.path(), Duration::from_millis(20), &|| false).unwrap_err();
-        assert_eq!(err, LockBusy::Held);
-        let elapsed = crate::clock::continuous_us() - started;
-        assert!(elapsed < 200_000, "waited {elapsed} us for a 20 ms wait");
+        for wait in [Duration::ZERO, Duration::from_millis(20)] {
+            let started = crate::clock::continuous_us();
+            let err = StateLock::acquire_wait(dir.path(), wait, &|| false).unwrap_err();
+            assert_eq!(err, LockBusy::Held);
+            let elapsed = crate::clock::continuous_us() - started;
+            assert!(elapsed >= FORK_SETTLE.as_micros() as u64, "settled only {elapsed} us for {wait:?}");
+            assert!(elapsed < 1_000_000, "waited {elapsed} us for {wait:?}");
+        }
     }
 
     #[test]
