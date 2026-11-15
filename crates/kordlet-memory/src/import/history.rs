@@ -104,7 +104,8 @@ fn path_ok(s: &str) -> bool {
     let b = s.as_bytes();
     let windows = (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
         || s.starts_with("\\\\");
-    (1..=4096).contains(&s.chars().count()) && !s.chars().any(char::is_control) && (s.starts_with('/') || windows)
+    // v1 rejects only code points below 32 (`ord(c) < 32`), so C1 characters and DEL are accepted as there.
+    (1..=4096).contains(&s.chars().count()) && !s.chars().any(|c| u32::from(c) < 32) && (s.starts_with('/') || windows)
 }
 
 /// An RFC 3339 time with an offset, in microseconds.
@@ -171,7 +172,7 @@ pub fn parse_row(v: &Value) -> Result<HistoryRow, RowError> {
     };
     let title: String = title
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if u32::from(c) < 32 || c == '\u{7f}' { ' ' } else { c })
         .take(MAX_TITLE)
         .collect();
     let title = match title.trim() {
@@ -377,29 +378,96 @@ pub fn v1_database(source: &Path) -> Result<PathBuf, String> {
 pub struct V1History {
     /// One row per imported session, in [`ROW_KEYS`] only.
     pub rows: Vec<Value>,
-    /// Imports whose run or follow-up locator is missing or incomplete.
+    /// Imports that are malformed (a missing column, a run whose data is not JSON) or whose run or follow-up locator
+    /// is missing or incomplete, skipped as v1 skips them.
     pub skipped: usize,
 }
 
-/// Reads v1's session-history rows (read-only): each `session_history_imports` row with the metadata of its run's
-/// origin and its follow-up locator. Nothing else of the run is read: not its summary, messages or transcript.
+/// A private temporary directory (0700), removed with everything in it when dropped.
+struct PrivateCopy(PathBuf);
+
+impl PrivateCopy {
+    fn new() -> Result<PrivateCopy, String> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kordlet-v1-history-{}-{nanos}-{n}", std::process::id()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        // `create`, not `create_all`: a directory already there is someone else's and is never reused.
+        builder
+            .create(&dir)
+            .map_err(|e| format!("cannot create a private copy directory: {e}"))?;
+        Ok(PrivateCopy(dir))
+    }
+}
+
+impl Drop for PrivateCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Copies the database and whichever of its `-wal` and `-shm` files exist into `into`; answers the copy's path.
+/// Nothing is created, opened for writing or locked beside the source.
+fn copy_database(db: &Path, into: &Path) -> Result<PathBuf, String> {
+    let copy = into.join("controller.sqlite3");
+    std::fs::copy(db, &copy).map_err(|e| format!("cannot copy {}: {e}", db.display()))?;
+    for suffix in ["-wal", "-shm"] {
+        let mut side = db.as_os_str().to_owned();
+        side.push(suffix);
+        let side = PathBuf::from(side);
+        if side.is_file() {
+            let mut dest = copy.as_os_str().to_owned();
+            dest.push(suffix);
+            std::fs::copy(&side, PathBuf::from(dest)).map_err(|e| format!("cannot copy {}: {e}", side.display()))?;
+        }
+    }
+    Ok(copy)
+}
+
+/// Reads v1's session-history rows: each `session_history_imports` row with the metadata of its run's origin and
+/// its follow-up locator. Nothing else of the run is read: not its summary, messages or transcript.
+///
+/// v1's directory is never touched: SQLite may create `-wal` and `-shm` files even for a read-only open of a WAL
+/// database, so the database (with its `-wal` and `-shm`, when they exist) is copied into a private temporary
+/// directory and the copy is read, then removed.
 pub fn read_v1(source: &Path) -> Result<V1History, String> {
     let path = v1_database(source)?;
+    let private = PrivateCopy::new()?;
+    let copy = copy_database(&path, &private.0)?;
     let conn = kordlet_journal::db::open(
-        &path,
+        &copy,
         kordlet_journal::db::Mode::ReadOnly,
         kordlet_journal::db::Pragmas::default(),
     )
     .map_err(|e| e.to_string())?;
-    read_v1_conn(&conn)
+    let read = read_v1_conn(&conn);
+    drop(conn);
+    read
+}
+
+/// A column as text, or `None` when it is NULL, another type, or not UTF-8.
+fn text_at(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<String>> {
+    Ok(r.get_ref(i)?.as_str().ok().map(str::to_string))
 }
 
 fn read_v1_conn(conn: &Connection) -> Result<V1History, String> {
+    // `json_valid` guards every `json_extract`: a run whose data is not JSON skips its row instead of failing the
+    // whole query.
     let mut stmt = conn
         .prepare(
             "SELECT h.session_key, h.project, h.card_id, h.run_id, h.updated_at,
-                    json_extract(r.data, '$.origin'), json_extract(r.data, '$.idea'),
-                    json_extract(r.data, '$.created_at'), s.data
+                    CASE WHEN json_valid(r.data) THEN json_extract(r.data, '$.origin') END,
+                    CASE WHEN json_valid(r.data) THEN json_extract(r.data, '$.idea') END,
+                    CASE WHEN json_valid(r.data) THEN json_extract(r.data, '$.created_at') END,
+                    s.data, r.data IS NOT NULL AND NOT json_valid(r.data)
              FROM session_history_imports h
              LEFT JOIN runs r ON r.id = h.run_id
              LEFT JOIN settings s ON s.key = 'history_context:' || h.run_id
@@ -408,22 +476,28 @@ fn read_v1_conn(conn: &Connection) -> Result<V1History, String> {
         .map_err(|e| format!("not a v1 controller database with session history: {e}"))?;
     let rows = stmt
         .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, Option<String>>(8)?,
-            ))
+            let mut cols = Vec::with_capacity(9);
+            for i in 0..9 {
+                cols.push(text_at(r, i)?);
+            }
+            Ok((cols, r.get::<_, Option<bool>>(9)?.unwrap_or(false)))
         })
         .map_err(|e| e.to_string())?;
     let mut out = V1History::default();
     for row in rows {
-        let (key, project, card, run, updated, origin, idea, created, context) = row.map_err(|e| e.to_string())?;
+        let (mut cols, bad_run) = row.map_err(|e| e.to_string())?;
+        let mut take = |i: usize| cols[i].take();
+        let (Some(key), Some(project), Some(card), Some(run), Some(updated)) =
+            (take(0), take(1), take(2), take(3), take(4))
+        else {
+            out.skipped += 1;
+            continue;
+        };
+        let (origin, idea, created, context) = (take(5), take(6), take(7), take(8));
+        if bad_run {
+            out.skipped += 1;
+            continue;
+        }
         let origin: Value = origin
             .and_then(|o| serde_json::from_str(&o).ok())
             .unwrap_or(Value::Null);
@@ -509,8 +583,8 @@ mod tests {
              CREATE TABLE settings(key TEXT PRIMARY KEY, data TEXT NOT NULL);
              CREATE TABLE transcript(job_id TEXT NOT NULL, entry_id TEXT NOT NULL, run_id TEXT NOT NULL,
                  seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(job_id, entry_id));
-             CREATE TABLE session_history_imports(session_key TEXT PRIMARY KEY, project TEXT NOT NULL,
-                 card_id TEXT NOT NULL, run_id TEXT NOT NULL, updated_at TEXT NOT NULL, source_identity TEXT);",
+             CREATE TABLE session_history_imports(session_key TEXT PRIMARY KEY, project TEXT,
+                 card_id TEXT, run_id TEXT, updated_at TEXT, source_identity TEXT);",
         )
         .unwrap();
         for (n, project) in [(1u8, "demo"), (2, "web")] {
@@ -726,6 +800,117 @@ mod tests {
         assert!(
             file_holds(mem_dir.path(), "Fix the demo login"),
             "the metadata is there"
+        );
+    }
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn reading_a_cleanly_closed_wal_database_leaves_v1_s_directory_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = v1_fixture(dir.path());
+        let state = db.parent().unwrap();
+        let mode: String = {
+            let conn = kordlet_journal::db::open(
+                &db,
+                kordlet_journal::db::Mode::ReadOnly,
+                kordlet_journal::db::Pragmas::default(),
+            )
+            .unwrap();
+            conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(mode, "wal", "the fixture is a WAL database");
+        // That probe was itself a read-only open; put the directory back to a clean close.
+        for side in ["controller.sqlite3-wal", "controller.sqlite3-shm"] {
+            let _ = std::fs::remove_file(state.join(side));
+        }
+        let before = listing(state);
+        assert_eq!(before, vec!["controller.sqlite3".to_string()]);
+        let modified = std::fs::metadata(&db).unwrap().modified().unwrap();
+        let read = read_v1(state).unwrap();
+        assert_eq!(read.rows.len(), 2);
+        assert_eq!(
+            listing(state),
+            before,
+            "no -wal, -shm or anything else beside v1's database"
+        );
+        assert_eq!(std::fs::metadata(&db).unwrap().modified().unwrap(), modified);
+    }
+
+    #[test]
+    fn a_malformed_v1_row_is_skipped_and_the_good_ones_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = v1_fixture(dir.path());
+        {
+            let conn = kordlet_journal::db::open(
+                &db,
+                kordlet_journal::db::Mode::ReadWrite,
+                kordlet_journal::db::Pragmas::default(),
+            )
+            .unwrap();
+            conn.execute("INSERT INTO runs VALUES ('run-bad', 'completed', '{not json')", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO settings VALUES ('history_context:run-bad', ?1)",
+                [json!({"session_key": key(7), "project_path": "/Users/example/src/demo"}).to_string()],
+            )
+            .unwrap();
+            let bad = [
+                (key(4), Some("card-4"), Some("run-1"), Some("2026-10-05T08:00:00Z")),
+                (key(5), Some("card-5"), None, Some("2026-10-05T08:00:00Z")),
+                (key(6), Some("card-6"), Some("run-2"), None),
+                (key(7), Some("card-7"), Some("run-bad"), Some("2026-10-05T08:00:00Z")),
+            ];
+            for (n, (k, card, run, updated)) in bad.into_iter().enumerate() {
+                let card = if n == 0 { None } else { card };
+                conn.execute(
+                    "INSERT INTO session_history_imports VALUES (?1, 'demo', ?2, ?3, ?4, NULL)",
+                    params![k, card, run, updated],
+                )
+                .unwrap();
+            }
+            // A card id of the wrong type (a blob: TEXT affinity would turn a number into text).
+            conn.execute(
+                "INSERT INTO session_history_imports VALUES (?1, 'demo', X'2A', 'run-1', '2026-10-05T08:00:00Z', NULL)",
+                [key(8)],
+            )
+            .unwrap();
+        }
+        let read = read_v1(&db).unwrap();
+        // The two good rows import; the run-less one, NULL card, NULL run, NULL update, non-JSON run and blob card
+        // are skipped.
+        assert_eq!((read.rows.len(), read.skipped), (2, 6));
+        let (_m, conn) = memory();
+        assert_eq!(import_rows(&conn, &read.rows).unwrap().added, 2);
+    }
+
+    #[test]
+    fn a_project_directory_refuses_only_code_points_below_32_as_v1_does() {
+        let with_path = |p: &str| {
+            let mut r = row(1, "2026-10-02T10:00:00Z");
+            r["project_path"] = json!(p);
+            parse_row(&r)
+        };
+        assert!(
+            with_path("/Users/example/caf\u{85}e").is_ok(),
+            "a C1 character is accepted"
+        );
+        assert!(with_path("/Users/example/x\u{7f}").is_ok(), "DEL is accepted");
+        assert!(with_path("/Users/example/a\u{1f}b").is_err());
+        assert!(with_path("/Users/example/a\nb").is_err());
+        let mut r = row(1, "2026-10-02T10:00:00Z");
+        r["title"] = json!("a\u{7f}b\u{85}c");
+        assert_eq!(
+            parse_row(&r).unwrap().title,
+            "a b\u{85}c",
+            "the title strips what v1 strips"
         );
     }
 
