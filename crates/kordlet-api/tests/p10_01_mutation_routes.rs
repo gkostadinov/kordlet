@@ -1,7 +1,8 @@
 //! Every mutation route of `/api/v2` carries the v2 mutation headers (`docs/v2/api.md`). The routes are found in this
 //! crate's source, not listed by hand, so a route added later is covered without anyone remembering it: from a
 //! browser each refuses a request without the exact `Origin` or without an `Idempotency-Key`, and from a bearer client
-//! each refuses an invalid key.
+//! each refuses an invalid key. The one exception is v1's push subscription (`server::KEYLESS`), which needs the
+//! exact `Origin` but no key.
 
 mod p1_15_support;
 
@@ -176,11 +177,31 @@ async fn every_v2_mutation_route_refuses_a_missing_origin_or_key() {
             "{method} {route}: a browser's request without Origin: {answer}"
         );
         let (status, answer) = send(&router, &method, &path, &[("cookie", &cookie), ("origin", ORIGIN)]).await;
-        assert_eq!(
-            (status, answer["error"]["code"].as_str()),
-            (StatusCode::BAD_REQUEST, Some("idempotency_key_required")),
-            "{method} {route}: a browser's request without a key: {answer}"
-        );
+        if kordlet_api::server::KEYLESS.iter().any(|k| route.starts_with(k)) {
+            // v1's page subscribes without a key, from the exact origin only.
+            assert_ne!(
+                answer["error"]["code"], "idempotency_key_required",
+                "{method} {route}: keyless"
+            );
+            let (status, _) = send(
+                &router,
+                &method,
+                &path,
+                &[("cookie", &cookie), ("origin", "https://evil.example.com")],
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{method} {route}: keyless, another origin"
+            );
+        } else {
+            assert_eq!(
+                (status, answer["error"]["code"].as_str()),
+                (StatusCode::BAD_REQUEST, Some("idempotency_key_required")),
+                "{method} {route}: a browser's request without a key: {answer}"
+            );
+        }
         let (status, answer) = send(
             &router,
             &method,

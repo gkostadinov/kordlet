@@ -58,19 +58,47 @@ async fn check_origin(State(state): State<AppState>, request: Request, next: Nex
 /// Every mutation of `/api/v2/` (any method but GET, HEAD and OPTIONS), whichever module serves it, carries the v2
 /// mutation headers (`docs/v2/api.md`): from a browser the exact configured `Origin` and an `Idempotency-Key`, from a
 /// bearer client valid ones if it sends them (`v2::approvals::require_mutation_headers`). Checked here, before any
-/// route, so a new route cannot forget it.
+/// route, so a new route cannot forget it. The routes in [`KEYLESS`] take a browser's mutation without a key (still
+/// only with the exact `Origin`, and a key it sends must be valid).
 async fn check_v2_mutation(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let safe = matches!(
         *request.method(),
         http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
     );
-    if !safe
-        && request.uri().path().starts_with("/api/v2/")
-        && let Err(e) = crate::v2::approvals::require_mutation_headers(&state, request.headers())
-    {
-        return e.into_response();
+    let path = request.uri().path();
+    if !safe && path.starts_with("/api/v2/") {
+        let checked = if keyless(path) {
+            keyless_headers(&state, request.headers())
+        } else {
+            crate::v2::approvals::require_mutation_headers(&state, request.headers())
+        };
+        if let Err(e) = checked {
+            return e.into_response();
+        }
     }
     next.run(request).await
+}
+
+/// The v2 mutations a v1 page makes: the push subscription of v1's "Enable notifications" control
+/// (`swarmhub/static/hub/notifications.js`), which sends no `Idempotency-Key` and is in v1's frozen release tree.
+/// A subscription is the same for the same endpoint, so a retry repeats nothing.
+pub const KEYLESS: &[&str] = &["/api/v2/push/subscribe"];
+
+fn keyless(path: &str) -> bool {
+    KEYLESS
+        .iter()
+        .any(|p| path == *p || path.strip_prefix(p).is_some_and(|rest| rest.starts_with('/')))
+}
+
+/// A keyless mutation's headers: from a browser the exact `Origin`; from anyone, a valid key if one is sent.
+fn keyless_headers(state: &AppState, headers: &http::HeaderMap) -> Result<(), crate::errors::V2Error> {
+    if headers.contains_key(kordlet_types::api::common::IDEMPOTENCY_HEADER) {
+        return crate::v2::approvals::require_mutation_headers(state, headers);
+    }
+    if !headers.contains_key(http::header::AUTHORIZATION) || headers.contains_key(http::header::ORIGIN) {
+        state.auth.require_exact_origin(headers)?;
+    }
+    Ok(())
 }
 
 /// The whole application: this crate's routes, the routers the binary passes in, the origin check, the v2 mutation
