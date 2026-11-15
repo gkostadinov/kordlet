@@ -485,18 +485,33 @@ impl HttpModel {
 
     /// The request body of a turn.
     pub fn body(&self, system: &str, messages: &[Message], tools: Tools<'_>) -> Value {
-        let (model, max) = (self.provider.model.as_str(), self.provider.max_tokens);
-        match (self.provider.wire, tools) {
-            (Wire::Anthropic, Tools::Loop(t)) => anthropic::request(model, system, messages, t, max),
-            (Wire::Anthropic, Tools::Named(t)) => anthropic::request_with(model, system, messages, t, max),
-            (Wire::OpenAi, Tools::Loop(t)) => openai::request(model, system, messages, t, max),
-            (Wire::OpenAi, Tools::Named(t)) => openai::request_with(model, system, messages, t, max),
-        }
+        turn_body(&self.provider, system, messages, tools)
     }
 
     /// The HTTP request of a turn: the body, the credential in the wire's header, the bounds. `Err` when the
     /// credential file is refused or the body is too large; no request is built then.
     pub fn request(&self, body: &Value) -> Result<Request, String> {
+        match &self.provider.key_file {
+            Some(path) => {
+                key_file_placed(path)?;
+                let secret = kordlet_secrets::file::read_file(&self.grant, path).map_err(|_| {
+                    "the provider's key_file is refused: it must be a private regular file holding one line".to_string()
+                })?;
+                let key = secret
+                    .expose_str()
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .ok_or_else(|| "the provider's key_file holds no key".to_string())?;
+                self.request_with_key(body, Some(key))
+            }
+            None => self.request_with_key(body, None),
+        }
+    }
+
+    /// The HTTP request of a turn with `key` in the wire's credential header (none without one): the credential
+    /// broker builds its requests this way with the key a session's lease holds (`crate::broker`). The key is
+    /// borrowed for as long as the request is built.
+    pub fn request_with_key(&self, body: &Value, key: Option<&str>) -> Result<Request, String> {
         let bytes = serde_json::to_vec(body).map_err(|_| "the request cannot be written".to_string())?;
         if bytes.len() > MAX_REQUEST_BYTES {
             return Err("the request is larger than a turn may send".into());
@@ -511,16 +526,7 @@ impl HttpModel {
             .body(bytes)
             .timeout(self.provider.timeout)
             .max_body(MAX_RESPONSE_BYTES);
-        if let Some(path) = &self.provider.key_file {
-            key_file_placed(path)?;
-            let secret = kordlet_secrets::file::read_file(&self.grant, path).map_err(|_| {
-                "the provider's key_file is refused: it must be a private regular file holding one line".to_string()
-            })?;
-            let key = secret
-                .expose_str()
-                .map(str::trim)
-                .filter(|k| !k.is_empty())
-                .ok_or_else(|| "the provider's key_file holds no key".to_string())?;
+        if let Some(key) = key {
             request = match self.provider.wire {
                 Wire::Anthropic => request
                     .secret_header("x-api-key", key)
@@ -552,6 +558,14 @@ impl HttpModel {
             .map_err(|_| "the provider's answer is not JSON".to_string())
     }
 
+    /// Sends a built request and answers the provider's JSON. Blocking.
+    pub fn send_blocking(&self, request: Request) -> Result<Value, String> {
+        match &self.exec {
+            Exec::Handle(handle) => handle.block_on(self.send(request)),
+            Exec::Own(runtime) => runtime.block_on(self.send(request)),
+        }
+    }
+
     /// One turn: the model's turn and the usage the provider reported (`None` when it reported none). Blocking.
     pub fn turn(
         &self,
@@ -560,15 +574,79 @@ impl HttpModel {
         tools: Tools<'_>,
     ) -> Result<(ModelTurn, Option<Usage>), String> {
         let request = self.request(&self.body(system, messages, tools))?;
-        let response = match &self.exec {
-            Exec::Handle(handle) => handle.block_on(self.send(request)),
-            Exec::Own(runtime) => runtime.block_on(self.send(request)),
-        }?;
-        let turn = match self.provider.wire {
-            Wire::Anthropic => anthropic::parse(&response),
-            Wire::OpenAi => openai::parse(&response),
-        }?;
+        let response = self.send_blocking(request)?;
+        let turn = parse_turn(self.provider.wire, &response)?;
         Ok((turn, usage_of(self.provider.wire, &response)))
+    }
+}
+
+/// The request body of a turn of `provider`, without any credential.
+pub fn turn_body(provider: &ApiProvider, system: &str, messages: &[Message], tools: Tools<'_>) -> Value {
+    let (model, max) = (provider.model.as_str(), provider.max_tokens);
+    match (provider.wire, tools) {
+        (Wire::Anthropic, Tools::Loop(t)) => anthropic::request(model, system, messages, t, max),
+        (Wire::Anthropic, Tools::Named(t)) => anthropic::request_with(model, system, messages, t, max),
+        (Wire::OpenAi, Tools::Loop(t)) => openai::request(model, system, messages, t, max),
+        (Wire::OpenAi, Tools::Named(t)) => openai::request_with(model, system, messages, t, max),
+    }
+}
+
+/// The model's turn in a provider's answer, in the wire's format.
+pub fn parse_turn(wire: Wire, response: &Value) -> Result<ModelTurn, String> {
+    match wire {
+        Wire::Anthropic => anthropic::parse(response),
+        Wire::OpenAi => openai::parse(response),
+    }
+}
+
+/// A session's model reached through the credential broker (`crate::broker`): each turn goes over the session's own
+/// local socket, and the broker attaches the key its lease holds, checks the model and the spend cap, sends the turn
+/// to the provider and records what it used. The session holds no key, no key file and no address of the provider:
+/// its settings name the model and the wire only.
+#[derive(Debug, Clone)]
+pub struct BrokeredModel {
+    pub session: String,
+    pub wire: Wire,
+    pub model: String,
+    pub max_tokens: u32,
+    /// The broker's socket for this session.
+    pub endpoint: kordlet_net::ipc::Endpoint,
+    /// The longest one turn may take, the provider's time included.
+    pub timeout: Duration,
+}
+
+impl BrokeredModel {
+    /// One turn through the broker: the model's turn and the usage the provider reported. A refusal of the broker
+    /// (no lease, another model, the spend cap) or of the provider is the turn's error.
+    pub fn turn(
+        &self,
+        system: &str,
+        messages: &[Message],
+        tools: Tools<'_>,
+    ) -> Result<(ModelTurn, Option<Usage>), String> {
+        let settings = ApiProvider {
+            id: String::new(),
+            wire: self.wire,
+            url: String::new(),
+            model: self.model.clone(),
+            key_file: None,
+            allow_http: None,
+            timeout: self.timeout,
+            max_tokens: self.max_tokens,
+            cost_basis: CostBasis::Metered,
+            account: None,
+        };
+        let body = turn_body(&settings, system, messages, tools);
+        let request = serde_json::json!({"session": self.session, "body": body});
+        let answer = kordlet_net::ipc::call_within(&self.endpoint, &request, self.timeout + Duration::from_secs(5))
+            .map_err(|_| "the credential broker could not be reached".to_string())?;
+        if answer.get("ok") != Some(&Value::Bool(true)) {
+            let why = answer.get("error").and_then(Value::as_str).unwrap_or("refused");
+            return Err(format!("the credential broker refused the turn: {why}"));
+        }
+        let response = answer.get("response").cloned().unwrap_or(Value::Null);
+        let turn = parse_turn(self.wire, &response)?;
+        Ok((turn, usage_of(self.wire, &response)))
     }
 }
 

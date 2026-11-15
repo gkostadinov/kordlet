@@ -562,9 +562,15 @@ type Stream = std::fs::File;
 
 /// Calls a local server: one request, one response. Each direction waits at most `IO_TIMEOUT`.
 pub fn call(endpoint: &Endpoint, req: &Value) -> Result<Value, IpcError> {
+    call_within(endpoint, req, IO_TIMEOUT)
+}
+
+/// [`call`] for a server whose answer takes longer than `IO_TIMEOUT` (a model turn the server carries to a provider):
+/// the request is sent within `IO_TIMEOUT`, and the response waited for at most `wait`.
+pub fn call_within(endpoint: &Endpoint, req: &Value, wait: Duration) -> Result<Value, IpcError> {
     let stream = connect(endpoint)?;
     bounded(&stream, IO_TIMEOUT, |s| write_frame(s, req))?;
-    match bounded(&stream, IO_TIMEOUT, |s| read_frame(s)) {
+    match bounded(&stream, wait, |s| read_frame(s)) {
         Err(IpcError::Io(e))
             if matches!(
                 e.kind(),
