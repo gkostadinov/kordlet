@@ -120,13 +120,20 @@ impl OpenKey {
         OpenKey::from_secret(&store.read(grant, slot)?)
     }
 
-    /// A new key, written to the custody store's `slot`.
+    /// A new key, written to the custody store's `slot`: made once, read with [`OpenKey::from_store`] afterwards. A
+    /// slot that holds a key already (or cannot be read) is refused, so a key the controller seals to is never
+    /// replaced by accident.
     pub fn create_in(
         store: &dyn SecretStore,
         grant: &kordlet_net::LiveGrant,
         slot: &Slot,
         entropy: &mut dyn Entropy,
     ) -> Result<OpenKey, SecretError> {
+        match store.read(grant, slot) {
+            Err(SecretError::NotFound) => {}
+            Ok(_) => return Err(SecretError::Exists),
+            Err(e) => return Err(e),
+        }
         let key = OpenKey::generate(entropy);
         store.write(grant, slot, &key.to_secret())?;
         Ok(key)
@@ -134,7 +141,8 @@ impl OpenKey {
 
     /// The public key to seal to.
     pub fn seal_key(&self) -> SealKey {
-        SealKey(MontgomeryPoint::mul_base_clamped(*self.secret).to_bytes())
+        let scalar = Zeroizing::new(*self.secret);
+        SealKey(MontgomeryPoint::mul_base_clamped(*scalar).to_bytes())
     }
 
     /// Opens a seal made for this key with the same associated data. The plaintext is zeroed when dropped.
@@ -147,7 +155,7 @@ impl OpenKey {
         }
         let mut ephemeral = [0u8; 32];
         ephemeral.copy_from_slice(&bytes[1..33]);
-        let shared = Zeroizing::new(MontgomeryPoint(ephemeral).mul_clamped(*self.secret).to_bytes());
+        let shared = x25519(&self.secret, ephemeral);
         let key = derive(&shared, &ephemeral, &self.seal_key().0).ok_or(SealError::DoesNotOpen)?;
         let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| SealError::DoesNotOpen)?;
         cipher
@@ -169,6 +177,13 @@ impl fmt::Debug for OpenKey {
             .field("seal_key", &self.seal_key().to_hex())
             .finish_non_exhaustive()
     }
+}
+
+/// X25519 of `point` with the private key `secret`. curve25519-dalek takes the scalar by value; the copy handed to it
+/// is a zeroed one of ours, and the shared secret is zeroed when dropped.
+fn x25519(secret: &Zeroizing<[u8; 32]>, point: [u8; 32]) -> Zeroizing<[u8; 32]> {
+    let scalar = Zeroizing::new(**secret);
+    Zeroizing::new(MontgomeryPoint(point).mul_clamped(*scalar).to_bytes())
 }
 
 /// The AES-256-GCM key of one seal: HKDF-SHA256 over the shared secret, salted with both public keys. `None` for a
@@ -198,7 +213,7 @@ fn nonce_of(bytes: &[u8]) -> [u8; NONCE] {
 pub fn seal(to: &SealKey, plaintext: &[u8], aad: &[u8], entropy: &mut dyn Entropy) -> Result<String, SealError> {
     let ephemeral = OpenKey::generate(entropy);
     let ephemeral_public = ephemeral.seal_key().0;
-    let shared = Zeroizing::new(MontgomeryPoint(to.0).mul_clamped(*ephemeral.secret).to_bytes());
+    let shared = x25519(&ephemeral.secret, to.0);
     let key = derive(&shared, &ephemeral_public, &to.0).ok_or(SealError::BadKey)?;
     let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| SealError::BadKey)?;
     let mut nonce = [0u8; NONCE];
@@ -387,8 +402,8 @@ mod tests {
         );
     }
 
-    // A recipient key that is a low-order point gives an all-zero shared secret: nothing is sealed to it, and a seal
-    // whose ephemeral key is one does not open.
+    // A low-order point gives an all-zero shared secret whatever the private key, so anyone can derive the seal's key
+    // and make a tag that verifies: the zero check is what refuses it. Nothing is sealed to such a key either.
     #[test]
     fn a_low_order_key_is_refused() {
         assert_eq!(
@@ -396,14 +411,37 @@ mod tests {
             SealError::BadKey
         );
         let key = OpenKey::generate(&mut Counter(1));
-        let mut forged = vec![VERSION];
-        forged.extend_from_slice(&[0u8; 32]);
-        forged.extend_from_slice(&[0u8; NONCE + TAG + 4]);
+        let zero = [0u8; 32];
         assert_eq!(
-            key.open(&base64::engine::general_purpose::STANDARD.encode(forged), b"")
-                .unwrap_err(),
-            SealError::DoesNotOpen
+            *x25519(&key.secret, zero),
+            zero,
+            "the point 0 gives a shared secret of zeros"
         );
+        // What an attacker derives without any private key: HKDF over the zero secret, salted with public values.
+        let mut salt = [0u8; 64];
+        salt[32..].copy_from_slice(&key.seal_key().0);
+        let mut forged_key = [0u8; 32];
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), &zero)
+            .expand(INFO, &mut forged_key)
+            .unwrap();
+        let nonce = [7u8; NONCE];
+        let body = Aes256Gcm::new_from_slice(&forged_key)
+            .unwrap()
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: b"forged",
+                    aad: b"aad",
+                },
+            )
+            .unwrap();
+        let mut forged = vec![VERSION];
+        forged.extend_from_slice(&zero);
+        forged.extend_from_slice(&nonce);
+        forged.extend_from_slice(&body);
+        let forged = base64::engine::general_purpose::STANDARD.encode(forged);
+        assert_eq!(key.open(&forged, b"aad").unwrap_err(), SealError::DoesNotOpen);
+        assert!(derive(&zero, &zero, &key.seal_key().0).is_none(), "the check itself");
     }
 
     // The custody process's key is made once in its custody store and read back from it: the same key, so what the
@@ -421,6 +459,15 @@ mod tests {
         assert_eq!(open_lease(&read, &lease, NOW).unwrap().expose(), b"terms");
         let missing: Slot = "fx/other".parse().unwrap();
         assert!(OpenKey::from_store(&store, &grant, &missing).is_err());
+        assert_eq!(
+            OpenKey::create_in(&store, &grant, &slot, &mut Counter(9)).err(),
+            Some(SecretError::Exists),
+            "made once: the key is never replaced"
+        );
+        assert_eq!(
+            OpenKey::from_store(&store, &grant, &slot).unwrap().seal_key(),
+            made.seal_key()
+        );
     }
 
     // The X25519 of RFC 7748 section 6.1: the shared secret this module derives from is the standard one.

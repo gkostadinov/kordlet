@@ -483,7 +483,16 @@ pub fn lease_terms(lease: &KeyLease) -> Option<kordlet_secrets::Secret> {
         expires_at_us: lease.expires_at_us,
         key: std::str::from_utf8(lease.key.expose()).ok()?,
     };
-    serde_json::to_vec(&terms).ok().map(kordlet_secrets::Secret::from_bytes)
+    // JSON writes a byte as at most six: the buffer is sized for the worst case, so it is never reallocated (which
+    // would leave a copy of the key behind), and the key is written into it once.
+    let strings = lease.session_id.len()
+        + lease.provider.len()
+        + lease.slot.len()
+        + lease.models.iter().map(|m| m.len() + 3).sum::<usize>()
+        + lease.key.expose().len();
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(strings * 6 + 512));
+    serde_json::to_writer(&mut *out, &terms).ok()?;
+    Some(kordlet_secrets::Secret::from_bytes(std::mem::take(&mut *out)))
 }
 
 /// The lease an opened plaintext carries, or why it is not one. The key moves into the lease without a copy.
@@ -563,7 +572,6 @@ impl TurnService {
 
     /// Answers one turn request `{"session", "body"}`: `{"ok": true, "response": <the provider's JSON>}`, or
     /// `{"ok": false, "error": <why>}`. A request for another session than the one this socket serves is refused.
-
     pub fn handle(&self, req: &serde_json::Value) -> serde_json::Value {
         match self.turn(req) {
             Ok(response) => serde_json::json!({"ok": true, "response": response}),

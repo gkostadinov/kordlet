@@ -72,6 +72,12 @@ owner's approval. Under this topology:
   When the fact turns `shared_user`, every scope in `shadow` or `auto` is put back to `observe`, journaled with the
   reason. It does not return by itself when isolation comes back: the owner sets the mode again. The Learning view
   and `GET /api/v2/learning/modes` show each scope's mode, the mode it effectively runs in, and why.
+- The custody process serves only the controller process, so no other process of that user can open or relay a
+  session. That is a gate on its socket, not a boundary between them, so nothing running as that user may execute
+  agent-influenced code. The eval role's improver uses in-process, read-only typed tools only, and candidate replays
+  run on workers. A worker's session sends its model turns to the controller over its worker channel, bound to the
+  attempt's lease token. The controller hands each turn to the custody process, which attaches the key, so no key
+  reaches a worker. Each lease frame opens once, also across restarts, and runs at most twelve hours.
 
 ## Residual risks
 

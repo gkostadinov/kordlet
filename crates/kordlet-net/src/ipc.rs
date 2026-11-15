@@ -497,9 +497,13 @@ fn bounded<T>(
         // The socket's own timeouts bound the step, set for this step: a caller that waits longer than `IO_TIMEOUT`
         // for an answer (`call_within`) is not cut off by the timeout the connection started with.
         // macOS refuses to set a timeout (EINVAL) once the peer has closed; the timeout already set (`IO_TIMEOUT` at
-        // connect, or the listener's) still bounds the step, which then sees the close.
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
+        // connect, or the listener's) still bounds the step, which then sees the close. Any other error stops it.
+        let closed = |r: io::Result<()>| match r {
+            Err(e) if e.kind() != io::ErrorKind::InvalidInput => Err(IpcError::Io(e)),
+            _ => Ok(()),
+        };
+        closed(stream.set_read_timeout(Some(timeout)))?;
+        closed(stream.set_write_timeout(Some(timeout)))?;
         step(&mut &*stream)
     }
 }

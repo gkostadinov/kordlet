@@ -175,6 +175,9 @@ pub enum SecretError {
     /// Nothing is stored in the slot.
     #[error("Secret not found")]
     NotFound,
+    /// A secret is stored in the slot already, and the caller makes one only once.
+    #[error("A secret is already stored in the slot")]
+    Exists,
     /// The file is a symlink, sits under a symlink, or is not a regular file.
     #[error("Secret must be a regular file")]
     NotRegularFile,

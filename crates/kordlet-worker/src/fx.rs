@@ -219,29 +219,119 @@ pub type ProviderModels = Box<dyn Fn(&str) -> Option<ProviderRoute> + Send + Syn
 /// How often the control service ends sessions whose lease has expired.
 pub const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The longest a key lease may run: a frame expiring later is refused, which also bounds how long `fx` keeps a spent
+/// frame.
+pub const MAX_LEASE_US: i64 = 12 * 3_600 * 1_000_000;
+
+/// The most spent frames `fx` keeps at once; past it every open is refused until frames expire.
+pub const MAX_SPENT: usize = 65_536;
+
+/// How long `fx` keeps the usage of a session that ended on its own for the controller's `end`, and how many.
+pub const REAPED_KEEP_US: i64 = 24 * 3_600 * 1_000_000;
+pub const MAX_REAPED: usize = 4_096;
+
+/// The lease frames `fx` has opened, each kept until it expires in `fx`'s private store (a 0700 directory, the file
+/// 0600, written atomically), so a frame opens once even across a restart of `fx` or of the controller. A frame is
+/// named by the SHA-256 of its attempt, slot and expiry (the seal's associated data). A store that cannot be read is
+/// refused rather than started empty, and a spend that cannot be written opens nothing.
+pub struct SpentFrames {
+    path: PathBuf,
+    spent: std::collections::BTreeMap<String, i64>,
+}
+
+impl SpentFrames {
+    /// The store in `dir` (made private), with what an earlier run spent.
+    pub fn open(dir: &Path) -> std::io::Result<SpentFrames> {
+        kordlet_proc::private_dir(dir)?;
+        let path = dir.join("spent-leases.json");
+        let spent = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "the spent-lease store is corrupt")
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) => return Err(e),
+        };
+        Ok(SpentFrames { path, spent })
+    }
+
+    /// The name of `frame` in the store.
+    pub fn id_of(frame: &kordlet_types::link::KeyLease) -> String {
+        use sha2::Digest as _;
+        hex::encode(sha2::Sha256::digest(kordlet_secrets::seal::lease_aad(
+            &frame.attempt,
+            &frame.slot,
+            frame.expires_at_us,
+        )))
+    }
+
+    /// Whether `id` was spent and has not expired at `now_us`.
+    pub fn is_spent(&self, id: &str, now_us: i64) -> bool {
+        self.spent.get(id).is_some_and(|expires| *expires > now_us)
+    }
+
+    /// Spends `id` (expiring at `expires_at_us`) at `now_us`: `Ok(false)` when it was spent already, an error when the
+    /// store is full or cannot be written (then nothing is spent).
+    pub fn spend(&mut self, id: &str, expires_at_us: i64, now_us: i64) -> Result<bool, String> {
+        self.spent.retain(|_, expires| *expires > now_us);
+        if self.spent.contains_key(id) {
+            return Ok(false);
+        }
+        if self.spent.len() >= MAX_SPENT {
+            return Err("fx holds as many spent leases as it keeps; retry once some expire".into());
+        }
+        self.spent.insert(id.to_string(), expires_at_us);
+        let written = serde_json::to_vec(&self.spent)
+            .map_err(|_| "the spent-lease store cannot be written".to_string())
+            .and_then(|bytes| {
+                kordlet_proc::atomic_write(&self.path, &bytes, true)
+                    .map_err(|_| "the spent-lease store cannot be written".to_string())
+            });
+        if let Err(e) = written {
+            self.spent.remove(id);
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    /// Frames kept now.
+    pub fn len(&self) -> usize {
+        self.spent.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.spent.is_empty()
+    }
+}
+
 /// The `fx` control service the controller opens, carries and ends broker sessions through (P5-04): served to the
 /// controller process itself only, by user and exact process ([`serve_control`]). Requests:
 ///
 /// - `{"op": "open", "lease": <KeyLease frame>}` unseals the frame and opens its session: `{"ok": true, "session"}`.
-///   An expired frame, a frame opened before (even if its session has ended), a seal that does not open, a lease whose
-///   slot or expiry is not the frame's, a provider `fx` does not send to or whose key is of another slot, and a lease
-///   the broker refuses open nothing.
+///   An expired frame, one running longer than [`MAX_LEASE_US`], a frame opened before (even if its session has ended,
+///   and across restarts: [`SpentFrames`]), a seal that does not open, a lease whose slot or expiry is not the
+///   frame's, a provider `fx` does not send to or whose key is of another slot, and a lease the broker refuses open
+///   nothing.
 /// - `{"op": "turn", "session", "attempt": {"step_id", "attempt"}, "body"}` carries one turn of the session opened for
 ///   that attempt: the broker's answer (`{"ok": true, "response"}` or `{"ok": false, "error"}`) with the session's
 ///   `usage` so far.
 /// - `{"op": "end", "session"}` ends it: `{"ok": true, "usage": {"requests", "input_tokens", "output_tokens",
-///   "cost_usd"}}`. A session that ended on its own (its lease expired) is answered from what the sweep kept.
+///   "cost_usd"}}`. A session that ended on its own (its lease expired) is answered from what the sweep kept, for
+///   [`REAPED_KEEP_US`].
 ///
 /// Every refusal is `{"ok": false, "error"}`; no answer or error carries the key.
+///
+/// The controller and the eval role run as `fx`'s OS user, so the exact-process rule is a gate on this socket, not a
+/// boundary between them: nothing running as that user may execute agent-influenced code. The eval role's improver
+/// uses in-process, read-only typed tools only (`kordlet_eval::improver::may_call`), and candidate replays run on
+/// workers, whose model turns this service carries without the worker ever holding a key.
 pub struct FxControl {
     host: std::sync::Mutex<BrokerHost>,
     unseal: Box<dyn Unseal>,
     models: ProviderModels,
     controller: std::sync::Mutex<kordlet_proc::tree::ProcIdentity>,
-    /// SHA-256 of each opened frame's attempt, slot and expiry, kept until the frame expires.
-    used: std::sync::Mutex<std::collections::BTreeMap<[u8; 32], i64>>,
-    /// The usage of sessions that ended on their own, until the controller ends them.
-    reaped: std::sync::Mutex<std::collections::BTreeMap<String, kordlet_exec::broker::SessionUsage>>,
+    spent: std::sync::Mutex<SpentFrames>,
+    /// The usage of sessions that ended on their own, with when, until the controller ends them.
+    reaped: std::sync::Mutex<std::collections::BTreeMap<String, (kordlet_exec::broker::SessionUsage, i64)>>,
 }
 
 fn usage_json(usage: &kordlet_exec::broker::SessionUsage) -> serde_json::Value {
@@ -249,19 +339,20 @@ fn usage_json(usage: &kordlet_exec::broker::SessionUsage) -> serde_json::Value {
 }
 
 impl FxControl {
-    /// The control service of `host` for the controller process `controller`.
+    /// The control service of `host` for the controller process `controller`, keeping spent frames in `spent`.
     pub fn new(
         host: BrokerHost,
         unseal: Box<dyn Unseal>,
         models: ProviderModels,
         controller: kordlet_proc::tree::ProcIdentity,
+        spent: SpentFrames,
     ) -> FxControl {
         FxControl {
             host: std::sync::Mutex::new(host),
             unseal,
             models,
             controller: std::sync::Mutex::new(controller),
-            used: Default::default(),
+            spent: std::sync::Mutex::new(spent),
             reaped: Default::default(),
         }
     }
@@ -277,10 +368,20 @@ impl FxControl {
         *self.controller.lock().unwrap_or_else(|p| p.into_inner()) = controller;
     }
 
-    /// Ends the sessions whose lease has expired at `now_us`, keeping their usage for the controller's `end`.
+    /// Ends the sessions whose lease has expired at `now_us`, keeping their usage for the controller's `end` for
+    /// [`REAPED_KEEP_US`] (at most [`MAX_REAPED`], the oldest dropped first).
     pub fn sweep(&self, now_us: i64) {
         let done = self.host.lock().unwrap_or_else(|p| p.into_inner()).reap(now_us);
-        self.reaped.lock().unwrap_or_else(|p| p.into_inner()).extend(done);
+        let mut reaped = self.reaped.lock().unwrap_or_else(|p| p.into_inner());
+        reaped.extend(done.into_iter().map(|(id, usage)| (id, (usage, now_us))));
+        reaped.retain(|_, (_, at)| now_us - *at < REAPED_KEEP_US);
+        while reaped.len() > MAX_REAPED {
+            let oldest = reaped.iter().min_by_key(|(_, (_, at))| *at).map(|(id, _)| id.clone());
+            match oldest {
+                Some(id) => reaped.remove(&id),
+                None => break,
+            };
+        }
     }
 
     /// Answers one control request from `peer` (the socket's rule admitted only the controller process).
@@ -304,7 +405,6 @@ impl FxControl {
     }
 
     fn open(&self, req: &serde_json::Value) -> Result<serde_json::Value, String> {
-        use sha2::Digest as _;
         let frame: kordlet_types::link::KeyLease = req
             .get("lease")
             .cloned()
@@ -314,24 +414,24 @@ impl FxControl {
         if frame.expires_at_us <= now {
             return Err("the key lease has expired".into());
         }
-        let id: [u8; 32] = sha2::Sha256::digest(kordlet_secrets::seal::lease_aad(
-            &frame.attempt,
-            &frame.slot,
-            frame.expires_at_us,
-        ))
-        .into();
-        let mut used = self.used.lock().unwrap_or_else(|p| p.into_inner());
-        used.retain(|_, expires| *expires > now);
-        if used.contains_key(&id) {
+        if frame.expires_at_us > now.saturating_add(MAX_LEASE_US) {
+            return Err("the key lease runs longer than fx lends a key".into());
+        }
+        let id = SpentFrames::id_of(&frame);
+        let mut spent = self.spent.lock().unwrap_or_else(|p| p.into_inner());
+        if spent.is_spent(&id, now) {
             return Err("the key lease was used already".into());
         }
         let lease = self
             .unseal
             .unseal(&frame)
             .map_err(|_| "the key lease does not open".to_string())?;
-        // The frame is spent once it opened, whatever follows: a second open never leases its key again.
-        used.insert(id, frame.expires_at_us);
-        drop(used);
+        // The frame is spent once it opened, whatever follows, and durably before its key is lent: a second open, also
+        // after a restart, never leases its key again.
+        if !spent.spend(&id, frame.expires_at_us, now)? {
+            return Err("the key lease was used already".into());
+        }
+        drop(spent);
         if lease.slot != frame.slot || lease.expires_at_us != frame.expires_at_us {
             return Err("the lease's slot or expiry is not its frame's".into());
         }
@@ -381,7 +481,7 @@ impl FxControl {
         if let Some(usage) = self.host.lock().unwrap_or_else(|p| p.into_inner()).end(session) {
             return Ok(usage_json(&usage));
         }
-        let usage = self
+        let (usage, _) = self
             .reaped
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -392,13 +492,10 @@ impl FxControl {
 }
 
 /// [`Unseal`] with `fx`'s static X25519 key from the custody store (`kordlet_secrets::seal`): a frame opens only with
-/// that key, only for its own attempt, slot and expiry, only before it expires, and only once. A frame already opened
-/// is refused until it expires (a replay would otherwise lease the same key again with a fresh budget after its
-/// session ended); `fx` keeps that memory while it runs, and a restart ends every session it held.
+/// that key, only for its own attempt, slot and expiry, and only before it expires. That a frame opens once is
+/// [`FxControl`]'s, kept durably in [`SpentFrames`].
 pub struct SealedLeases {
     key: kordlet_secrets::seal::OpenKey,
-    /// SHA-256 of each opened frame's attempt, slot and expiry (its associated data), with its expiry.
-    opened: std::sync::Mutex<std::collections::BTreeMap<[u8; 32], i64>>,
     now_us: Box<dyn Fn() -> i64 + Send + Sync>,
 }
 
@@ -410,29 +507,14 @@ impl SealedLeases {
 
     /// [`SealedLeases::new`] with the clock `now_us` (microseconds since the epoch).
     pub fn with_clock(key: kordlet_secrets::seal::OpenKey, now_us: Box<dyn Fn() -> i64 + Send + Sync>) -> SealedLeases {
-        SealedLeases {
-            key,
-            opened: Default::default(),
-            now_us,
-        }
+        SealedLeases { key, now_us }
     }
 }
 
 impl Unseal for SealedLeases {
     fn unseal(&self, frame: &kordlet_types::link::KeyLease) -> Result<kordlet_exec::broker::KeyLease, String> {
-        use sha2::Digest as _;
-        let now = (self.now_us)();
-        let aad = kordlet_secrets::seal::lease_aad(&frame.attempt, &frame.slot, frame.expires_at_us);
-        let digest: [u8; 32] = sha2::Sha256::digest(&aad).into();
-        let mut opened = self.opened.lock().unwrap_or_else(|p| p.into_inner());
-        opened.retain(|_, expires| *expires > now);
-        if opened.contains_key(&digest) {
-            return Err("the key lease was opened already".into());
-        }
-        let terms = kordlet_secrets::seal::open_lease(&self.key, frame, now).map_err(|e| e.to_string())?;
-        let lease = kordlet_exec::broker::lease_from_terms(&terms)?;
-        opened.insert(digest, frame.expires_at_us);
-        Ok(lease)
+        let terms = kordlet_secrets::seal::open_lease(&self.key, frame, (self.now_us)()).map_err(|e| e.to_string())?;
+        kordlet_exec::broker::lease_from_terms(&terms)
     }
 }
 
@@ -554,10 +636,11 @@ mod tests {
     }
 
     /// A child process speaking the local IPC frame (a big-endian length, then JSON) to the socket given first, with
-    /// the request given second; it prints the answer, or `refused` when the server closed without one. It stands in
+    /// the request given second. It prints the answer; `closed` when it connected and the server closed the connection
+    /// without answering (a refused peer); `error: <errno name>` when it could not connect or send at all. It stands in
     /// for any other process of the same user (an agent, or a session process).
     const CLIENT: &str = r#"
-import json, socket, struct, sys
+import errno, json, socket, struct, sys
 def exact(s, n):
     data = b""
     while len(data) < n:
@@ -566,23 +649,26 @@ def exact(s, n):
             return None
         data += chunk
     return data
+s = socket.socket(socket.AF_UNIX)
 try:
-    s = socket.socket(socket.AF_UNIX)
     s.connect(sys.argv[1])
+except OSError as e:
+    print("error: " + errno.errorcode.get(e.errno, str(e.errno)))
+    sys.exit(0)
+try:
     body = sys.argv[2].encode()
     s.sendall(struct.pack(">I", len(body)) + body)
     head = exact(s, 4)
     out = exact(s, struct.unpack(">I", head)[0]) if head else None
-    print(out.decode() if out else "refused")
-except OSError:
-    print("refused")
+    print(out.decode() if out else "closed")
+except (ConnectionResetError, BrokenPipeError):
+    print("closed")
+except OSError as e:
+    print("error: " + errno.errorcode.get(e.errno, str(e.errno)))
 "#;
 
-    /// What another process of this user gets when it sends `req` to `endpoint`: `None` when it was refused.
-    fn from_another_process(
-        endpoint: &kordlet_net::ipc::Endpoint,
-        req: &serde_json::Value,
-    ) -> Option<serde_json::Value> {
+    /// What another process of this user gets when it sends `req` to `endpoint`, as the client prints it.
+    fn from_another_process(endpoint: &kordlet_net::ipc::Endpoint, req: &serde_json::Value) -> String {
         let kordlet_net::ipc::Endpoint::Unix(path) = endpoint else {
             unreachable!()
         };
@@ -590,8 +676,12 @@ except OSError:
             .args(["-I", "-c", CLIENT, &path.display().to_string(), &req.to_string()])
             .output()
             .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (text != "refused").then(|| serde_json::from_str(&text).unwrap())
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A short private directory for sockets: a Unix socket path is limited to about a hundred bytes.
+    fn short_dir() -> tempfile::TempDir {
+        tempfile::Builder::new().prefix("kfx").tempdir_in("/tmp").unwrap()
     }
 
     fn me() -> kordlet_proc::tree::ProcIdentity {
@@ -696,6 +786,7 @@ except OSError:
         endpoint: kordlet_net::ipc::Endpoint,
         stopper: kordlet_net::ipc::Stopper,
         control: std::sync::Arc<FxControl>,
+        stats: std::sync::Arc<kordlet_net::ipc::IpcStats>,
     }
 
     impl Control {
@@ -727,17 +818,19 @@ except OSError:
                 slot: format!("metered/{id}"),
             })
         });
-        let control = std::sync::Arc::new(FxControl::new(BrokerHost::new(), unseal, models, me()));
+        let spent = SpentFrames::open(&dir.join("spent")).unwrap();
+        let control = std::sync::Arc::new(FxControl::new(BrokerHost::new(), unseal, models, me(), spent));
         kordlet_proc::private_dir(&dir.join("control")).unwrap();
         let endpoint = kordlet_net::ipc::Endpoint::in_dir(&dir.join("control"), "fx");
         let listener = kordlet_net::ipc::bind(&endpoint).unwrap();
-        let stopper = listener.stopper();
+        let (stopper, stats) = (listener.stopper(), listener.stats());
         let served = control.clone();
         std::thread::spawn(move || serve_control(listener, served));
         Control {
             endpoint,
             stopper,
             control,
+            stats,
         }
     }
 
@@ -772,6 +865,7 @@ except OSError:
         other_slot["slot"] = serde_json::json!("custody/other");
         for (lease, why) in [
             (frame_of("sess-b/p", 2, -1), "expired"),
+            (frame_of("sess-b/p", 8, 13 * 3_600), "runs longer"),
             (other_slot, "does not open"),
             (frame_of("sess-b/q", 3, 60), "does not send to"),
             (frame_of("sess-b/p2", 4, 60), "another slot"),
@@ -805,17 +899,39 @@ except OSError:
     #[cfg(unix)]
     #[test]
     fn only_the_controller_process_is_served() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = short_dir();
         let (server, _) = provider(dir.path());
+        // The positive control: the same client is answered by a server that admits its user.
+        let echo = kordlet_net::ipc::Endpoint::in_dir(&dir.path().join("echo"), "e");
+        let listener = kordlet_net::ipc::bind(&echo).unwrap();
+        let echo_stopper = listener.stopper();
+        std::thread::spawn(move || {
+            kordlet_net::ipc::serve(
+                listener,
+                kordlet_net::ipc::PeerRule::same_user(),
+                |_: &kordlet_proc::PeerCred, v: serde_json::Value| v,
+            )
+        });
+        assert_eq!(
+            from_another_process(&echo, &serde_json::json!({"echo": 1})),
+            r#"{"echo":1}"#
+        );
+        echo_stopper.stop();
         let ctl = control(dir.path(), server.url());
         assert_eq!(ctl.open(frame_of("sess-a/p", 1, 60))["ok"], true);
-        for req in [
+        let requests = [
             serde_json::json!({"op": "end", "session": "sess-a"}),
             serde_json::json!({"op": "turn", "session": "sess-a", "attempt": attempt(1), "body": body()}),
             serde_json::json!({"op": "open", "lease": frame_of("sess-z/p", 2, 60)}),
-        ] {
-            assert_eq!(from_another_process(&ctl.endpoint, &req), None, "{req}");
+        ];
+        for req in &requests {
+            assert_eq!(from_another_process(&ctl.endpoint, req), "closed", "{req}");
         }
+        assert_eq!(
+            ctl.stats.refused.load(std::sync::atomic::Ordering::SeqCst),
+            requests.len() as u64,
+            "each was refused by the peer rule, before its request was read"
+        );
         assert_eq!(
             ctl.control.host.lock().unwrap().active(),
             1,
@@ -868,6 +984,43 @@ except OSError:
         assert_eq!(ended["usage"]["requests"], 1, "{ended}");
     }
 
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    /// Standard base64 with padding, for a test that changes a byte inside a seal.
+    fn b64_encode(bytes: &[u8]) -> String {
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+            for i in 0..4 {
+                out.push(if i <= chunk.len() {
+                    B64[(n >> (18 - 6 * i) & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+        }
+        out
+    }
+
+    fn b64_decode(text: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in text.as_bytes().chunks(4) {
+            let digits: Vec<u32> = chunk
+                .iter()
+                .filter(|c| **c != b'=')
+                .map(|c| B64.iter().position(|d| d == c).unwrap() as u32)
+                .collect();
+            let n = digits.iter().enumerate().fold(0u32, |n, (i, d)| n | d << (18 - 6 * i));
+            for i in 0..digits.len().saturating_sub(1) {
+                out.push((n >> (16 - 8 * i)) as u8);
+            }
+        }
+        out
+    }
+
     /// The controller's frame of `lease` for attempt `n` of `job-1`, sealed to `to`.
     fn sealed(
         lease: &kordlet_exec::broker::KeyLease,
@@ -877,11 +1030,11 @@ except OSError:
         kordlet_exec::broker::seal_for_fx(lease, to, attempt(n), &mut kordlet_secrets::sign::OsEntropy).unwrap()
     }
 
-    // A frame the controller sealed to fx's key opens with that key into the same lease, and only once. A changed
-    // seal, another key, a frame moved to another attempt or slot (its associated data), and a frame at or past its
-    // expiry do not open, and none of them uses up the frame.
+    // A frame the controller sealed to fx's key opens with that key into the same lease. A changed byte of its
+    // ciphertext, another key, a frame moved to another attempt or slot (its associated data), and a frame at or past
+    // its expiry do not open. That it opens once is fx's (`SpentFrames`).
     #[test]
-    fn a_sealed_lease_opens_once_for_its_own_frame_with_fxs_key_only() {
+    fn a_sealed_lease_opens_for_its_own_frame_with_fxs_key_only() {
         const NOW: i64 = 1_700_000_000_000_000;
         let key = kordlet_secrets::seal::OpenKey::generate(&mut kordlet_secrets::sign::OsEntropy);
         let to = key.seal_key();
@@ -892,12 +1045,19 @@ except OSError:
         };
         let frame = sealed(&at(NOW + 60_000_000), &to, 1);
         assert!(!frame.sealed.contains(CANARY) && !serde_json::to_string(&frame).unwrap().contains(CANARY));
-        let mut tampered = frame.clone();
-        // A character inside the tag, changed to another.
-        let i = tampered.sealed.len() - 3;
-        let flip = if &tampered.sealed[i..i + 1] == "A" { "B" } else { "A" };
-        tampered.sealed.replace_range(i..i + 1, flip);
-        assert_ne!(tampered.sealed, frame.sealed);
+        // One byte of the ciphertext, changed: the seal decoded, flipped, encoded again.
+        let mut raw = b64_decode(&frame.sealed);
+        assert_eq!(
+            b64_encode(&raw),
+            frame.sealed,
+            "the codec round-trips, so only the flipped byte differs"
+        );
+        let last = raw.len() - 20;
+        raw[last] ^= 0x01;
+        let tampered = kordlet_types::link::KeyLease {
+            sealed: b64_encode(&raw),
+            ..frame.clone()
+        };
         let mut moved_attempt = frame.clone();
         moved_attempt.attempt.attempt = 2;
         let mut moved_slot = frame.clone();
@@ -931,9 +1091,6 @@ except OSError:
         assert_eq!(opened.expires_at_us, frame.expires_at_us);
         assert_eq!(opened.key.expose(), CANARY.as_bytes());
         assert_eq!(opened.price, lease("sess-a").price);
-        let replay = leases.unseal(&frame).unwrap_err();
-        assert!(replay.contains("opened already"), "{replay}");
-        assert!(!replay.contains(CANARY));
     }
 
     // The controller opens a session with a sealed frame, relays a turn and ends it; a replay of the same frame opens
@@ -966,5 +1123,67 @@ except OSError:
         );
         let again = ctl2.open(frame);
         assert!(again["error"].as_str().unwrap().contains("used already"), "{again}");
+    }
+
+    // A frame spent before fx restarts stays spent after it: the new control service reads the spent frames from fx's
+    // private store and refuses the frame, while a new frame opens. Spent frames are pruned once they expire.
+    #[test]
+    fn a_frame_spent_before_a_restart_stays_spent_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, _) = provider(dir.path());
+        let frame = frame_of("sess-a/p", 1, 60);
+        {
+            let ctl = control(dir.path(), server.url());
+            assert_eq!(ctl.open(frame.clone())["ok"], true);
+            assert_eq!(
+                ctl.call(&serde_json::json!({"op": "end", "session": "sess-a"}))["ok"],
+                true
+            );
+        }
+        let restarted = control(&dir.path().join("again"), server.url());
+        assert_eq!(
+            restarted.open(frame.clone())["ok"],
+            true,
+            "another store knows nothing of it"
+        );
+        drop(restarted);
+        let path = dir.path().join("control");
+        std::fs::remove_dir_all(&path).unwrap();
+        let restarted = control(dir.path(), server.url());
+        let refused = restarted.open(frame);
+        assert!(refused["error"].as_str().unwrap().contains("used already"), "{refused}");
+        assert_eq!(restarted.open(frame_of("sess-b/p", 2, 60))["ok"], true);
+        let mut store = SpentFrames::open(&dir.path().join("spent")).unwrap();
+        assert_eq!(store.len(), 2);
+        let later = kordlet_proc::clock::wall_us().0 + 120_000_000;
+        assert_eq!(store.spend("fresh", later + 1, later), Ok(true));
+        assert_eq!(store.len(), 1, "the expired frames went");
+        assert_eq!(store.spend("fresh", later + 1, later), Ok(false));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&dir.path().join("spent")), 0o700);
+            assert_eq!(mode(&dir.path().join("spent").join("spent-leases.json")), 0o600);
+        }
+        std::fs::write(dir.path().join("spent").join("spent-leases.json"), b"not json").unwrap();
+        assert!(
+            SpentFrames::open(&dir.path().join("spent")).is_err(),
+            "a corrupt store is not started empty"
+        );
+    }
+
+    // The usage of a session that ended on its own is kept for the controller's `end` for a day, then dropped.
+    #[test]
+    fn a_swept_sessions_usage_is_kept_for_a_while_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, _) = provider(dir.path());
+        let ctl = control(dir.path(), server.url());
+        assert_eq!(ctl.open(frame_of("sess-a/p", 1, 60))["ok"], true);
+        let later = kordlet_proc::clock::wall_us().0 + 120_000_000;
+        ctl.control.sweep(later);
+        ctl.control.sweep(later + REAPED_KEEP_US);
+        let gone = ctl.call(&serde_json::json!({"op": "end", "session": "sess-a"}));
+        assert!(gone["error"].as_str().unwrap().contains("not open"), "{gone}");
     }
 }
