@@ -372,16 +372,7 @@ pub fn replay_turn(exe: &Path, argv: &[String], stdin: &str, session: &str, out:
         eprintln!("fake CLI: the run violates its scripted assertions");
         return 97;
     }
-    for (name, content) in &turn.write_files {
-        if name.starts_with('/') || name.split(['/', '\\']).any(|p| p == "..") {
-            continue;
-        }
-        let target = cwd.join(name);
-        if let Some(parent) = target.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(target, content);
-    }
+    write_turn_files(turn, &cwd);
     for line in &turn.stderr {
         eprintln!("{line}");
     }
@@ -395,6 +386,20 @@ pub fn replay_turn(exe: &Path, argv: &[String], stdin: &str, session: &str, out:
         let _ = out.flush();
     }
     turn.exit_code
+}
+
+/// Writes a turn's files into the working directory; a path that is absolute or climbs out of it is skipped.
+fn write_turn_files(turn: &ProviderScript, cwd: &Path) {
+    for (name, content) in &turn.write_files {
+        if name.starts_with('/') || name.split(['/', '\\']).any(|p| p == "..") {
+            continue;
+        }
+        let target = cwd.join(name);
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(target, content);
+    }
 }
 
 /// The text of a stream-json user message.
@@ -463,6 +468,7 @@ pub fn stream(exe: &Path, argv: &[String], session: &str, input: &mut dyn BufRea
                 if !inv.violations.is_empty() {
                     return 97;
                 }
+                write_turn_files(turn, &cwd);
                 for l in &turn.stderr {
                     eprintln!("{l}");
                 }

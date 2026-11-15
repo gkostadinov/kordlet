@@ -18,7 +18,15 @@ file records (it runs `conformance/fixtures/golden/golden.py --check`).
 ## Changes for the orchestrator (D-n), all in the files of P0-05
 
 The fake provider CLIs and the scenario format are P0-05's. Each change is additive: a scenario that does not use it
-behaves as before.
+behaves as before. All four are applied (`conformance/SCHEMA.md`), and every entry that named one now has scenarios
+or a hand-off below; no `BLOCKED` entry is left.
+
+The worker-side checks the F-1 scenarios cannot reach, because v1's controller never issues such a lease, are P2-10's
+unit tests: the refusal of a context-only lease with another stage, no allowed worker, an expired deadline, a wrong
+checksum, a checkout, project commands or extra context; the removal of the answer directory; the cancellation of
+the process at a tool event; that `context_only_enabled` is read before any binary or help probe; and the refusal of
+an opted-out context-only command. P2-01 unit-tests that the interactive lane leaves the main job's runtime and
+dependency state alone, and the refusal of an invalid resume or of user arguments beside the worker's session name.
 
 **D-1, per-scenario CLI help and feature lists (slice F-1).** v1 offers context-only answers on a worker only when the
 CLI's help lists the isolation flags and, for Codex, `features list` names the integrations it must disable
