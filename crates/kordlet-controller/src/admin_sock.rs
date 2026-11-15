@@ -31,7 +31,8 @@
 //! `kordlet_kit::store::ADMIT_MAX_FILES` text files and `ADMIT_MAX_BYTES` in all, hashing to `variant`, admitted for
 //! the scope's layer by `KitStore::admit` (the kit validator; the frozen bounds clamp; recovery ladders and the
 //! routing table only within the builtin's), then journaled as held (`kit_variant:<variant>`, actor `eval`). It is
-//! idempotent by hash: `new` is false when the variant was held before.
+//! idempotent by hash: `new` is false when the variant was held before. The eval plane's storage is bounded: at most
+//! [`EVAL_VARIANTS_PER_SCOPE`] variants per scope and [`EVAL_VARIANT_BYTES`] in all.
 //!
 //! A command is read strictly (`kit::Cmd::from_json`), must be one the eval plane may issue
 //! (`kit::Cmd::eval_may_issue`: a promotion with its canary, a canary phase move, a rollback to no champion or to a
@@ -165,9 +166,20 @@ pub fn handle_eval_request(handle: &Handle, rt: &tokio::runtime::Handle, req: &V
     }
 }
 
+/// The most distinct variants the eval plane may put for one scope ([`kit_put`]).
+pub const EVAL_VARIANTS_PER_SCOPE: usize = 50;
+/// The most bytes of variant content the eval plane may put, all scopes together.
+pub const EVAL_VARIANT_BYTES: u64 = 64 * 1024 * 1024;
+
 /// `kit-put`: stores a variant's files in the controller's content store, admitted as `KitStore::admit` admits them
 /// for the scope's layer, and journals that the controller holds it (`kit::Cmd::RecordVariant`) as `eval`. The
-/// files must hash to the `variant` named. Putting a variant again stores and journals nothing new.
+/// files must hash to the `variant` named. Putting a variant again stores and journals nothing new. A new variant is
+/// refused once its scope holds [`EVAL_VARIANTS_PER_SCOPE`] recorded variants or the recorded variants hold
+/// [`EVAL_VARIANT_BYTES`] in all.
+///
+/// The blobs are written before the journal records the variant (the record must never claim content the store
+/// does not hold), so a writer that times out after the blobs leaves unrecorded blobs behind; putting the same
+/// variant again records them. Collecting unrecorded blobs is a pass over the content store that is not built yet.
 fn kit_put(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Value {
     use kordlet_domain::command::kit::{Cmd, Reply as KitReply, scope_layer};
     use kordlet_kit::format::{KitFile, KitTree, Layer};
@@ -206,6 +218,29 @@ fn kit_put(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Value {
     }
     if kordlet_kit::hash::tree_hash(&tree) != variant {
         return error("the files do not hash to the variant named");
+    }
+    let held = handle.live().docs_of(&kordlet_types::EntityKind::new(
+        kordlet_domain::command::kit::VARIANT_KIND,
+    ));
+    if !held.iter().any(|d| d.id == variant) {
+        let in_scope = held
+            .iter()
+            .filter(|d| d.doc.get("scope").and_then(Value::as_str) == Some(scope))
+            .count();
+        if in_scope >= EVAL_VARIANTS_PER_SCOPE {
+            return error(format!(
+                "the scope holds {EVAL_VARIANTS_PER_SCOPE} variants already, the most the eval plane may put"
+            ));
+        }
+        let total: u64 = held
+            .iter()
+            .filter_map(|d| d.doc.get("bytes").and_then(Value::as_u64))
+            .sum();
+        if total + bytes as u64 > EVAL_VARIANT_BYTES {
+            return error(format!(
+                "the variants hold {total} bytes; this one would pass the eval plane's {EVAL_VARIANT_BYTES}"
+            ));
+        }
     }
     let policy = match kordlet_kit::validate::Policy::from_env() {
         Ok(p) => p,

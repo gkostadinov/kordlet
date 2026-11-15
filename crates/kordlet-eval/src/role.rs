@@ -50,7 +50,8 @@
 //! `loop:gate:<scope>` ([`record_gate_decision`]); nothing records one until replays are wired, so no new canary
 //! starts yet. A passing decision in an `auto` scope is offered once: the candidate's files go to the controller's
 //! content store first ([`crate::kit_channel::KitChannel::put_kit`]), then [`crate::canary::drive`] proposes the
-//! promotion; a decision in a scope that is not `auto` is dropped, never kept for later. With a
+//! promotion; a decision in a scope that is not `auto`, older than a day, gated against a champion that has since
+//! moved, or for a kit the scope rolled back before is dropped, never kept for later. With a
 //! verifier
 //! lane ([`Observer::with_oracle_lane`], built by the binary from the `[[oracle]]` sources of the configuration) the
 //! loop measures each pending replay case's oracle against its accepted commit, with no candidate session, and moves
@@ -678,34 +679,65 @@ fn save_finished(store: &EvalStore, scope: &str, cards: Option<&[crate::canary::
 /// Where a scope's rollout is kept in `eval.db` (`crate::canary`).
 const ROLLOUT_FACT: &str = "loop:rollout:";
 
-/// A scope's last gate decision (`{"candidate", "verdict", "reasons", "quarantine", "at_us"}`, and `offered_us` with
-/// `outcome` once a canary pass offered it), written by [`record_gate_decision`].
+/// A scope's last gate decision (`{"candidate", "verdict", "reasons", "quarantine", "champion", "at_us"}`, and
+/// `offered_us` with `outcome` once a canary pass offered it), written by [`record_gate_decision`].
 pub const GATE_FACT: &str = "loop:gate:";
+/// The candidates of a scope whose gate decision a canary pass offered, newest last: never armed again.
+pub const GATE_OFFERED_FACT: &str = "loop:gate_offered:";
+/// How many offered candidates a scope remembers.
+const GATE_OFFERED_KEPT: usize = 500;
+/// The oldest a gate decision may be when a canary pass offers it.
+pub const GATE_MAX_AGE_US: i64 = 24 * 3_600 * 1_000_000;
 
-/// Records the gate's decision on `candidate` for `scope`; the next canary pass offers it once ([`Observer::pass`]).
-/// A newer decision replaces one not offered yet.
+/// A gate decision waiting for the canary pass.
+#[derive(Debug, Clone, PartialEq)]
+struct PendingGate {
+    candidate: String,
+    decision: crate::gate::GateDecision,
+    /// The champion the candidate was gated against (`None`: the less specific layers).
+    champion: Option<String>,
+    at_us: i64,
+}
+
+fn offered_candidates(store: &EvalStore, scope: &str) -> Vec<String> {
+    store
+        .meta(&format!("{GATE_OFFERED_FACT}{scope}"))
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Records the gate's decision on `candidate` for `scope`, gated against `champion` (the scope's champion when the
+/// replays ran; `None` for the less specific layers). The next canary pass offers it once ([`Observer::pass`]),
+/// and only while that champion is still the scope's and the decision is at most [`GATE_MAX_AGE_US`] old. A newer
+/// decision replaces one not offered yet. Answers `false`, recording nothing, for a candidate a canary pass was
+/// offered before: a decision is never armed twice.
 pub fn record_gate_decision(
     store: &EvalStore,
     scope: &str,
     candidate: &str,
     decision: &crate::gate::GateDecision,
+    champion: Option<&str>,
     now_us: i64,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     use crate::gate::GateDecision;
+    if offered_candidates(store, scope).iter().any(|c| c == candidate) {
+        return Ok(false);
+    }
     let (verdict, reasons, quarantine) = match decision {
         GateDecision::Pass { reasons } => ("pass", reasons, false),
         GateDecision::Fail { reasons, quarantine } => ("fail", reasons, *quarantine),
         GateDecision::Inconclusive { reasons } => ("inconclusive", reasons, false),
     };
     let fact = json!({"candidate": candidate, "verdict": verdict, "reasons": reasons, "quarantine": quarantine,
-        "at_us": now_us});
+        "champion": champion, "at_us": now_us});
     store
         .record_fact(&format!("{GATE_FACT}{scope}"), &fact.to_string())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 /// A scope's gate decision that no canary pass offered yet.
-fn pending_gate(store: &EvalStore, scope: &str) -> Option<(String, crate::gate::GateDecision)> {
+fn pending_gate(store: &EvalStore, scope: &str) -> Option<PendingGate> {
     use crate::gate::GateDecision;
     let fact: Value = serde_json::from_str(&store.meta(&format!("{GATE_FACT}{scope}"))?).ok()?;
     if fact.get("offered_us").is_some() {
@@ -725,21 +757,58 @@ fn pending_gate(store: &EvalStore, scope: &str) -> Option<(String, crate::gate::
         },
         _ => GateDecision::Inconclusive { reasons },
     };
-    Some((candidate, decision))
+    Some(PendingGate {
+        candidate,
+        decision,
+        champion: fact.get("champion").and_then(Value::as_str).map(str::to_string),
+        at_us: fact.get("at_us")?.as_i64()?,
+    })
 }
 
-/// Marks a scope's gate decision offered, with what came of it.
+/// Marks a scope's gate decision offered, with what came of it, and remembers its candidate as offered.
 fn gate_offered(store: &EvalStore, scope: &str, outcome: &str, now_us: i64) -> Result<(), String> {
     let key = format!("{GATE_FACT}{scope}");
     let mut fact: Value = store
         .meta(&key)
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_else(|| json!({}));
+    let candidate = fact.get("candidate").and_then(Value::as_str).map(str::to_string);
     if let Some(o) = fact.as_object_mut() {
         o.insert("offered_us".into(), json!(now_us));
         o.insert("outcome".into(), json!(outcome));
     }
-    store.record_fact(&key, &fact.to_string()).map_err(|e| e.to_string())
+    store.record_fact(&key, &fact.to_string()).map_err(|e| e.to_string())?;
+    if let Some(candidate) = candidate {
+        let mut offered = offered_candidates(store, scope);
+        if !offered.contains(&candidate) {
+            offered.push(candidate);
+        }
+        if offered.len() > GATE_OFFERED_KEPT {
+            offered.drain(..offered.len() - GATE_OFFERED_KEPT);
+        }
+        store
+            .record_fact(&format!("{GATE_OFFERED_FACT}{scope}"), &json!(offered).to_string())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Whether the scope's kit document shows `candidate` rolled back before: a pointer move away from it for that
+/// reason, or a rollout of it that ended rolled back.
+fn rolled_back_before(doc: Option<&Value>, candidate: &str) -> bool {
+    let entries = |list: &str| {
+        doc.and_then(|d| d.get(list))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    entries("history").iter().any(|h| {
+        h.get("reason").and_then(Value::as_str) == Some("rolled_back")
+            && h.get("previous").and_then(Value::as_str) == Some(candidate)
+    }) || entries("canary_history").iter().any(|c| {
+        c.get("phase").and_then(Value::as_str) == Some("rolled_back")
+            && c.get("candidate").and_then(Value::as_str) == Some(candidate)
+    })
 }
 
 /// The most finished cards held per scope for the canary while its channel is down; the oldest go first.
@@ -1331,7 +1400,8 @@ impl Observer {
     /// document cannot be read is not driven this pass; its cards wait. A gate decision not offered yet
     /// ([`GATE_FACT`]) is offered once: in `auto`, a passing one's candidate is put into the controller's content
     /// store first and then proposed for promotion, with this pass's finished cards as the champion's baseline; in any
-    /// other mode it is dropped. Candidate replays are not wired, so nothing records a decision yet. What each pass
+    /// other mode, or when it is stale (`Observer::offer_refused`), it is dropped. Candidate replays are not wired, so
+    /// nothing records a decision yet. What each pass
     /// did is the loop fact `loop:kits:<scope>`.
     fn drive_kits(&mut self, now_us: i64) -> Result<(), String> {
         let Some(mut kits) = self.kits.take() else {
@@ -1376,13 +1446,13 @@ impl Observer {
             let pending = pending_gate(&self.store, &scope);
             let refused = pending
                 .as_ref()
-                .and_then(|(candidate, decision)| self.offer_refused(kits.as_mut(), &scope, mode, candidate, decision));
+                .and_then(|g| self.offer_refused(kits.as_mut(), &scope, mode, g, now_us));
             let gated = pending
                 .as_ref()
                 .filter(|_| refused.is_none())
-                .map(|(candidate, decision)| crate::canary::Gated {
-                    candidate,
-                    decision,
+                .map(|g| crate::canary::Gated {
+                    candidate: &g.candidate,
+                    decision: &g.decision,
                     history: &history,
                 });
             let note = match crate::canary::drive(
@@ -1414,7 +1484,7 @@ impl Observer {
                     let text = actions
                         .iter()
                         .filter_map(Value::as_str)
-                        .find(|t| t.contains("promoted"))?;
+                        .find(|t| t.starts_with("promoted kit ") || t.contains(" not promoted: "))?;
                     Some(text.to_string())
                 });
                 if let Err(e) = gate_offered(&self.store, &scope, said.as_deref().unwrap_or("offered"), now_us) {
@@ -1429,23 +1499,39 @@ impl Observer {
         outcome
     }
 
-    /// Why a pending gate decision is not offered to the canary: its scope is not in `auto`, or it passed and the
-    /// controller could not be given the candidate's content. `None`: offer it.
+    /// Why a pending gate decision is not offered to the canary: its scope is not in `auto`; it is older than
+    /// [`GATE_MAX_AGE_US`]; the scope's champion is no longer the one it was gated against; its candidate was rolled
+    /// back in the scope before; or it passed and the controller could not be given the candidate's content. `None`:
+    /// offer it.
     fn offer_refused(
         &self,
         kits: &mut dyn crate::kit_channel::KitChannel,
         scope: &str,
         mode: Mode,
-        candidate: &str,
-        decision: &crate::gate::GateDecision,
+        gate: &PendingGate,
+        now_us: i64,
     ) -> Option<String> {
+        let candidate = gate.candidate.as_str();
+        let dropped = |why: String| Some(format!("the gate decision on kit {candidate} is dropped: {why}"));
         if mode != Mode::Auto {
-            return Some(format!(
-                "the gate decision on kit {candidate} is dropped: the scope is in {}, not auto",
-                mode.as_str()
-            ));
+            return dropped(format!("the scope is in {}, not auto", mode.as_str()));
         }
-        if !matches!(decision, crate::gate::GateDecision::Pass { .. }) {
+        if now_us.saturating_sub(gate.at_us) > GATE_MAX_AGE_US {
+            return dropped("it is more than a day old".into());
+        }
+        let doc = kits.doc(scope);
+        let champion = doc
+            .as_ref()
+            .and_then(|d| d.get("champion"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if champion != gate.champion {
+            return dropped("the scope's champion moved since it was gated".into());
+        }
+        if rolled_back_before(doc.as_ref(), candidate) {
+            return dropped("the scope rolled that kit back before".into());
+        }
+        if !matches!(gate.decision, crate::gate::GateDecision::Pass { .. }) {
             return None;
         }
         let tree = crate::improver::layer_tree(&self.store, candidate);
@@ -1919,11 +2005,24 @@ mod tests {
             let stored = kordlet_kit::store::KitStore::new(cas)
                 .admit(tree, layer, &kordlet_kit::validate::Policy::default())
                 .map_err(|e| e.to_string())?;
-            if stored == variant {
-                Ok(())
-            } else {
-                Err("the files do not hash to the variant".into())
+            if stored != variant {
+                return Err("the files do not hash to the variant".into());
             }
+            // As the controller does: the domain records that it holds the variant.
+            self.kits
+                .lock()
+                .unwrap()
+                .submit(
+                    kordlet_domain::command::kit::Cmd::RecordVariant {
+                        scope: scope.into(),
+                        variant: variant.into(),
+                        files: tree.len() as u64,
+                        bytes: tree.iter().map(|(_, f)| f.bytes().len() as u64).sum(),
+                        by: "eval".into(),
+                    },
+                    self.now,
+                )
+                .map_err(|e| format!("{e:?}"))
         }
     }
 
@@ -2010,7 +2109,7 @@ mod tests {
         let pass = crate::gate::GateDecision::Pass {
             reasons: vec!["G2a".into()],
         };
-        record_gate_decision(o.store(), scope, &candidate, &pass, now + 1).unwrap();
+        assert!(record_gate_decision(o.store(), scope, &candidate, &pass, None, now + 1).unwrap());
         o.pass(&mut rows, now + 2).unwrap();
         assert!(
             kordlet_kit::store::KitStore::new(cas.clone())
@@ -2027,7 +2126,11 @@ mod tests {
         assert_eq!(last.actor, "eval");
         let gate: Value = serde_json::from_str(&o.store().meta(&format!("{GATE_FACT}{scope}")).unwrap()).unwrap();
         assert_eq!(gate["offered_us"], now + 2);
-        assert!(gate["outcome"].as_str().unwrap().starts_with("promoted"), "{gate}");
+        assert!(gate["outcome"].as_str().unwrap().starts_with("promoted kit "), "{gate}");
+        assert!(
+            !record_gate_decision(o.store(), scope, &candidate, &pass, None, now + 3).unwrap(),
+            "an offered candidate is never armed again"
+        );
         // Offered once: the next pass journals nothing new.
         let journaled = kits.lock().unwrap().journaled.len();
         o.pass(&mut rows, now + 3).unwrap();
@@ -2035,11 +2138,17 @@ mod tests {
 
         // A candidate whose files the eval store does not hold is not promoted, and its decision is spent.
         let other = "e".repeat(64);
-        record_gate_decision(o.store(), scope, &other, &pass, now + 4).unwrap();
+        record_gate_decision(o.store(), scope, &other, &pass, Some(&candidate), now + 4).unwrap();
         o.pass(&mut rows, now + 5).unwrap();
         assert_eq!(kits.lock().unwrap().journaled.len(), journaled);
         let gate: Value = serde_json::from_str(&o.store().meta(&format!("{GATE_FACT}{scope}")).unwrap()).unwrap();
-        assert!(gate["outcome"].as_str().unwrap().contains("does not hold"), "{gate}");
+        assert_eq!(
+            gate["outcome"],
+            format!(
+                "kit {other} not promoted: the controller does not hold its content: the eval store does not hold its files"
+            ),
+            "{gate}"
+        );
 
         // In a scope that is not `auto` (custody refuses it on a shared host), a passing decision is dropped.
         let tmp2 = tempfile::tempdir().unwrap();
@@ -2052,7 +2161,7 @@ mod tests {
             down: false,
             cas: Some(cas.clone()),
         }));
-        record_gate_decision(o.store(), scope, &held, &pass, now).unwrap();
+        record_gate_decision(o.store(), scope, &held, &pass, None, now).unwrap();
         o.pass(&mut Rows(vec![mode_row(1, scope, "auto")]), now + 1).unwrap();
         assert!(kits2.lock().unwrap().journaled.is_empty());
         assert!(
@@ -2061,6 +2170,84 @@ mod tests {
         );
         let gate: Value = serde_json::from_str(&o.store().meta(&format!("{GATE_FACT}{scope}")).unwrap()).unwrap();
         assert!(gate["outcome"].as_str().unwrap().contains("not auto"), "{gate}");
+    }
+
+    // A gate decision is offered only while it still describes the scope: one older than a day, one gated against a
+    // champion that has moved since, and one for a kit the scope rolled back before are dropped and promote nothing.
+    #[test]
+    fn a_stale_gate_decision_or_a_rolled_back_kit_is_never_offered() {
+        use kordlet_domain::command::kit::Cmd;
+        let now = 1_800_000_000_000_000;
+        let scope = "project:demo";
+        let tmp = tempfile::tempdir().unwrap();
+        let store = auto_store(&tmp.path().join("eval"), scope);
+        let cas = kordlet_journal::Cas::open(&tmp.path().join("cas")).unwrap();
+        let kits = Arc::new(std::sync::Mutex::new(crate::rollback::journal::Kits::new()));
+        let mut o = Observer::new(store, Custody::Isolated).with_kit_channel(Box::new(FakeKits {
+            kits: kits.clone(),
+            now,
+            down: false,
+            cas: Some(cas.clone()),
+        }));
+        let mut rows = Rows(vec![mode_row(1, scope, "auto")]);
+        o.pass(&mut rows, now).unwrap();
+        let pass = crate::gate::GateDecision::Pass {
+            reasons: vec!["G2a".into()],
+        };
+        let outcome = |o: &Observer| -> String {
+            let gate: Value = serde_json::from_str(&o.store().meta(&format!("{GATE_FACT}{scope}")).unwrap()).unwrap();
+            gate["outcome"].as_str().unwrap().to_string()
+        };
+
+        let old = stored_candidate(o.store(), "Old.");
+        record_gate_decision(o.store(), scope, &old, &pass, None, now - GATE_MAX_AGE_US - 1).unwrap();
+        o.pass(&mut rows, now + 1).unwrap();
+        assert!(
+            outcome(&o).ends_with("is dropped: it is more than a day old"),
+            "{}",
+            outcome(&o)
+        );
+
+        let moved = stored_candidate(o.store(), "Moved.");
+        record_gate_decision(o.store(), scope, &moved, &pass, Some(&"f".repeat(64)), now + 2).unwrap();
+        o.pass(&mut rows, now + 3).unwrap();
+        assert!(
+            outcome(&o).ends_with("the scope's champion moved since it was gated"),
+            "{}",
+            outcome(&o)
+        );
+        assert!(kits.lock().unwrap().journaled.is_empty(), "nothing promoted");
+
+        // A kit the scope rolled back: promoted by hand earlier, then rolled back to the less specific layers.
+        let back = stored_candidate(o.store(), "Rolled back.");
+        let mut k = kits.lock().unwrap();
+        for (variant, reason) in [(Some(back.clone()), "owner"), (None, "rolled_back")] {
+            k.submit(
+                Cmd::SetChampion {
+                    scope: scope.into(),
+                    variant,
+                    reason: reason.into(),
+                    cause: Some("first-pass failures rose".into()),
+                    by: "owner".into(),
+                    expect_latest_us: None,
+                },
+                now + 4,
+            )
+            .unwrap();
+        }
+        drop(k);
+        record_gate_decision(o.store(), scope, &back, &pass, None, now + 5).unwrap();
+        o.pass(&mut rows, now + 6).unwrap();
+        assert!(
+            outcome(&o).ends_with("the scope rolled that kit back before"),
+            "{}",
+            outcome(&o)
+        );
+        assert_eq!(kits.lock().unwrap().pointer(scope).champion, None);
+        assert!(
+            kordlet_kit::store::KitStore::new(cas).get(&back).unwrap().is_none(),
+            "nothing put for a dropped decision"
+        );
     }
 
     #[test]
@@ -2086,7 +2273,20 @@ mod tests {
                 DAY,
             )
             .unwrap();
-        // An earlier pass in `auto` promoted `b` and opened its canary.
+        // An earlier pass in `auto` put `b` into the controller's store, promoted it and opened its canary.
+        kits.lock()
+            .unwrap()
+            .submit(
+                Cmd::RecordVariant {
+                    scope: scope.into(),
+                    variant: b.clone(),
+                    files: 2,
+                    bytes: 100,
+                    by: "eval".into(),
+                },
+                DAY,
+            )
+            .unwrap();
         let decision = crate::gate::GateDecision::Pass {
             reasons: vec!["G2a".into()],
         };

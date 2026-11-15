@@ -169,39 +169,66 @@ async fn the_eval_channel_puts_a_variants_content_before_it_promotes_it() {
     let put_of =
         |(hash, files): (String, Value)| json!({"op": "kit-put", "scope": scope, "variant": hash, "files": files});
     let big = "x".repeat(kordlet_kit::store::ADMIT_MAX_BYTES + 1);
+    let with = |extra: &[(&str, &str)]| put_of(variant_with("L3", "Check the tests.", extra));
+    // Each refusal with the words of its reason.
     let refused = [
-        // Too large.
-        put_of(variant_with("L3", "Check the tests.", &[("review/big.md", &big)])),
-        // Not a valid kit, or not of the scope's layer.
-        put_of(variant_with(
-            "L3",
-            "Check the tests.",
-            &[("kit.toml", "not a manifest")],
-        )),
-        put_of(variant("L2", "Check the tests.")),
+        (with(&[("review/big.md", &big)]), "larger than"),
+        (with(&[("kit.toml", "not a manifest")]), "validate"),
+        (with(&[("../outside.md", "x")]), "validate"),
+        (put_of(variant("L2", "Check the tests.")), "layer"),
         // A ladder past the builtin's bounds: a looser budget class.
-        put_of(variant_with(
-            "L3",
-            "Check the tests.",
-            &[(
+        (
+            with(&[(
                 "recovery.toml",
                 "[[ladder]]\ncode = \"code.tests_failed\"\nremedies = [\"repair_turn\"]\nbudget = \"quick\"\n",
-            )],
-        )),
-        // Files that do not hash to the variant named, an unknown scope, a key the op does not take.
-        json!({"op": "kit-put", "scope": scope, "variant": "c".repeat(64), "files": files}),
-        json!({"op": "kit-put", "scope": "nowhere", "variant": variant_hash, "files": files}),
-        json!({"op": "kit-put", "scope": scope, "variant": variant_hash, "files": files, "by": "owner"}),
-        json!({"op": "kit-put", "scope": scope, "variant": variant_hash}),
+            )]),
+            "recovery.toml",
+        ),
+        // A routing table that names a provider the builtin does not rank, or changes a subagent's model.
+        (
+            with(&[(
+                "routing.toml",
+                "[[role]]\nrole = \"lead\"\nproviders = [\"elsewhere\"]\n",
+            )]),
+            "routing.toml",
+        ),
+        (
+            with(&[("routing.toml", "[[model]]\nrole = \"implementer\"\nmodel = \"opus\"\n")]),
+            "routing.toml",
+        ),
+        (
+            json!({"op": "kit-put", "scope": scope, "variant": "c".repeat(64), "files": files}),
+            "do not hash to the variant",
+        ),
+        (
+            json!({"op": "kit-put", "scope": "nowhere", "variant": variant_hash, "files": files}),
+            "unknown kit scope",
+        ),
+        (
+            json!({"op": "kit-put", "scope": scope, "variant": variant_hash, "files": files, "by": "owner"}),
+            "does not take \"by\"",
+        ),
+        (
+            json!({"op": "kit-put", "scope": scope, "variant": variant_hash}),
+            "needs a scope, a variant and its files",
+        ),
+        (
+            json!({"op": "kit-put", "scope": scope, "variant": variant_hash, "files": {"review/rubric.md": 1}}),
+            "is text",
+        ),
         // A variant is recorded only with its content.
-        json!({"op": "kit-command", "command": {"op": "record_variant", "scope": scope,
-            "variant": "d".repeat(64), "files": 1, "bytes": 1, "by": "eval"}}),
+        (
+            json!({"op": "kit-command", "command": {"op": "record_variant", "scope": scope,
+                "variant": "d".repeat(64), "files": 1, "bytes": 1, "by": "eval"}}),
+            "only with its content",
+        ),
     ];
     let seq = h.live().last_seq();
-    for bad in refused {
+    for (bad, why) in refused {
         let answer = eval_call(dir.clone(), bad.clone()).await;
         assert_eq!(answer["ok"], false, "{answer}");
-        assert!(answer["error"].as_str().is_some_and(|e| !e.is_empty()));
+        let error = answer["error"].as_str().unwrap_or_default();
+        assert!(error.contains(why), "{why:?} not in {error:?}");
     }
     assert_eq!(h.live().last_seq(), seq, "nothing refused was journaled");
 
@@ -209,6 +236,42 @@ async fn the_eval_channel_puts_a_variants_content_before_it_promotes_it() {
     assert_eq!(promoted, json!({"ok": true}), "{promoted}");
     let doc = eval_call(dir.clone(), json!({"op": "kit-doc", "scope": scope})).await;
     assert_eq!(doc["doc"]["champion"], json!(variant_hash));
+    h.shutdown().await;
+}
+
+/// The eval plane's kit storage is bounded per scope: past the cap a new variant is refused, while a variant it holds
+/// can still be put again and another scope still takes its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_eval_channel_stores_a_bounded_number_of_variants_per_scope() {
+    let data = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let clock = ManualClock::at(T0);
+    let journal = open_journal(data.path(), clock.clone());
+    let mut cfg = config();
+    cfg.run_dir = Some(run.path().to_path_buf());
+    let h = start(journal, clock, cfg, Extensions::default());
+    let dir = run.path().to_path_buf();
+    let put = |scope: &str, layer: &str, n: usize| {
+        let (hash, files) = variant(layer, &format!("Check the tests, round {n}."));
+        json!({"op": "kit-put", "scope": scope, "variant": hash, "files": files})
+    };
+    for n in 0..admin_sock::EVAL_VARIANTS_PER_SCOPE {
+        let answer = eval_call(dir.clone(), put("project:demo", "L3", n)).await;
+        assert_eq!(answer["new"], true, "{n}: {answer}");
+    }
+    let seq = h.live().last_seq();
+    let full = eval_call(
+        dir.clone(),
+        put("project:demo", "L3", admin_sock::EVAL_VARIANTS_PER_SCOPE),
+    )
+    .await;
+    assert_eq!(full["ok"], false);
+    assert!(full["error"].as_str().unwrap().contains("variants already"), "{full}");
+    assert_eq!(h.live().last_seq(), seq);
+    let again = eval_call(dir.clone(), put("project:demo", "L3", 0)).await;
+    assert_eq!((again["ok"].clone(), again["new"].clone()), (json!(true), json!(false)));
+    let other = eval_call(dir.clone(), put("project:other", "L3", 0)).await;
+    assert_eq!(other["ok"], true, "{other}");
     h.shutdown().await;
 }
 
