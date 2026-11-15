@@ -34,7 +34,7 @@ pub const AVAILABILITY: [&str; 6] = ["authentication", "quota", "model", "networ
 /// `RoleRouting`: a routed step's outcome is recorded last (`routing_policy::outcome_event`).
 pub fn on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Vec<NewEvent> {
     let mut events = try_on_failure(ctx, run, step).unwrap_or_default();
-    events.extend(crate::routing_policy::outcome_event(ctx, step));
+    crate::routing_policy::append_outcome(ctx, step, &mut events);
     events
 }
 

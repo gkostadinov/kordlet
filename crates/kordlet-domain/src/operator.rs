@@ -105,6 +105,12 @@ pub fn retry_rows(
     reason: &str,
     preserve_harness: bool,
 ) -> Result<(), Rejection> {
+    // `RoleRouting`: the attempt being retried (failed, or fenced when its lease expired) records its outcome first.
+    out.extend(crate::routing_policy::outcome_event_doc(
+        ctx,
+        job.id(),
+        &Value::Object(job.cur.clone()),
+    ));
     let blocked = on_top(ctx, out, |ctx| {
         work_block_reason(ctx.view, ctx.config, &run.cur, ctx.now)
     });

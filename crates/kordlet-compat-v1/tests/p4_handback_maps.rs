@@ -278,3 +278,62 @@ fn a_worker_without_any_recorded_contact_reaches_v1_with_the_handback_time_as_la
     let original = data_of(&v1.conn(), "SELECT data FROM workers WHERE id = ?1", "worker-2");
     assert_eq!(seen("worker-2"), original["last_seen"]);
 }
+
+#[test]
+fn a_handback_with_role_routing_keeps_the_reviewer_independent_of_a_routed_implementation() {
+    let (_v1, _dir, j, epoch) = flagged();
+    // An Auto card assigned to codex whose implementation was routed to claude, handed back before its review.
+    let card = EntityDoc {
+        kind: kordlet_domain::entities::card::KIND,
+        id: "card-routed".into(),
+        rev: 1,
+        status: None,
+        doc: json!({"id": "card-routed", "project": "demo", "title": "Route me", "description": "Route me",
+            "lane": "implement", "assignee": {"harness": "codex"}, "autopilot": true, "run_id": "run-routed",
+            "revision": 0, "route_draw": 0.5, "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00"}),
+    };
+    let run = kordlet_domain::entities::run::Run::from_v1(&json!({"id": "run-routed", "project": "demo",
+        "idea": "Route me", "source": "kanban:card-routed", "status": "implementing", "summary": "", "cycle": 0,
+        "execution_mode": "lane", "card_id": "card-routed", "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "2026-01-01T00:00:00+00:00"}))
+    .unwrap()
+    .to_doc("run-routed", 1);
+    let step = kordlet_domain::entities::step::Step::from_v1(&json!({"id": "job-routed", "run_id": "run-routed",
+        "project": "demo", "stage": "implement", "title": "Feature", "prompt": "p", "harness": "claude",
+        "status": "succeeded", "depends_on": [], "attempt": 1, "max_attempts": 1, "cycle": 0,
+        "created_at": "2026-01-01T00:00:00+00:00", "role_route": {"role": "lead", "v1_harness": "codex",
+        "harness": "claude"}}))
+    .unwrap()
+    .to_doc("job-routed", 1);
+    j.writer()
+        .submit(move |tx| {
+            tx.put_entity(&card)?;
+            tx.put_entity(&run)?;
+            tx.put_entity(&step)
+        })
+        .wait()
+        .unwrap();
+    let before = j.readers().head().unwrap().unwrap().seq;
+    let mut flags = flags();
+    flags.set(Flag::RoleRouting, true);
+    let report = handback::handback(&j, &HandbackOpts { flags, ..opts() }).unwrap();
+    assert_eq!(report.released_epoch, Some(epoch));
+    let written = j.readers().events_after(before, 100).unwrap();
+    let aligned: Vec<&str> = written
+        .iter()
+        .filter(|e| e.stream == "card:card-routed")
+        .map(|e| e.actor.as_str())
+        .collect();
+    assert_eq!(
+        aligned,
+        [ACTOR],
+        "one change, journaled by the handback before the release"
+    );
+    assert_eq!(written.last().unwrap().kind, "system.authority_released");
+    // v1 reviews against the card's assignee (`board.py` `_review`): it is now the implementer's harness, so v1's
+    // review takes codex, not the implementer's claude.
+    let conn = db::open(&report.mirror.path, Mode::ReadOnly, pragmas()).unwrap();
+    let card = data_of(&conn, "SELECT data FROM board_cards WHERE id = ?1", "card-routed");
+    assert_eq!(card["assignee"], json!({"harness": "claude"}));
+}

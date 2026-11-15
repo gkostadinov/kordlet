@@ -1,6 +1,7 @@
 //! The mirror maps of `ActiveTimeBudget` (P4-02), `LinkV2` (P4-09), `QuotaDispatch` (P5-02), `PlanDedupe` (P4-12) and
-//! `WorkflowTemplates` (P8-04), and the exact `MemoryBriefs` (P6-02) and `RoleRouting` (P5-07): the flagged state is
-//! built in a view, the map's handback events are applied, and v1's own controller code carries on from the rows (`p4_mirror_maps_v1.py`).
+//! `WorkflowTemplates` (P8-04), the exact `MemoryBriefs` (P6-02), and the steps `RoleRouting` (P5-07) routes: the
+//! flagged state is built in a view, the map's handback events are applied, and v1's own controller code carries on
+//! from the rows (`p4_mirror_maps_v1.py`).
 
 use std::io::Write as _;
 use std::path::Path;
@@ -356,7 +357,8 @@ fn a_job_carrying_a_memory_brief_is_one_v1_claims_like_any_other() {
 
 #[test]
 fn a_job_routed_by_role_routing_is_one_v1_claims_like_any_other() {
-    // `RoleRouting` is exact: a routed step carries a harness v1 allows and a `role_route` record v1 never reads.
+    // A step `RoleRouting` routed carries a harness v1 allows and a `role_route` record v1 never reads (the card's
+    // assignee is what the handback maps, `mirror_map::routing`).
     let mut view = MemView::new();
     view.put(&worker("w1", 1));
     view.put(&run("run-1", "implementing", "2026-01-01T00:00:00+00:00"));

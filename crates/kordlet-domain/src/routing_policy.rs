@@ -254,9 +254,18 @@ pub fn route(
 }
 
 // ---- Dispatch (flag `RoleRouting`) -------------------------------------------------------------------------------
+//
+// The routed roles (brain, lead, reviewer) never perform a tier 2+ operation themselves: those go through approvals
+// and effects (`command::approval`, `effect`), which are not routed, and publication and deploy steps are not role
+// steps. So a dispatch decision has no tier to read; the tier guard of [`route`] stays for callers that route an
+// operation that has one.
 
 /// The step key that holds a routed step's decision and the outcomes of its attempts.
 pub const STEP_KEY: &str = "role_route";
+
+/// The card key that holds a card's one exploration draw, taken by its first routed step and reused by every later
+/// step of every run of the card, so exploration touches at most the table's share of Auto cards.
+pub const CARD_DRAW_KEY: &str = "route_draw";
 
 /// The role a v1 stage plays: the planner is the card's brain, an implementation its lead, a review its reviewer.
 /// Other stages (tests, merges, deploys, answers, brainstorm rounds) are not routed.
@@ -266,6 +275,15 @@ pub fn role_of(stage: &str) -> Option<&'static str> {
         "implement" => Some("lead"),
         "review" => Some("reviewer"),
         _ => None,
+    }
+}
+
+/// The project keys that pin a stage's harness: the owner configured them, so the route keeps v1's pick.
+pub fn project_pins(stage: &str) -> &'static [&'static str] {
+    match stage {
+        "plan" => &["planner_harness", "brain_harness"],
+        "review" => &["review_harness"],
+        _ => &[],
     }
 }
 
@@ -289,16 +307,6 @@ fn truthy_at(doc: &Value, key: &str) -> bool {
     doc.get(key).is_some_and(crate::entities::run::truthy)
 }
 
-/// A card's or run's tier: an integer or `T<n>`; anything else counts as tier 3, so it is never explored.
-fn tier_of(doc: &Value) -> Option<i64> {
-    match doc.get("tier")? {
-        Value::Null => None,
-        Value::Number(n) => Some(n.as_i64().unwrap_or(3)),
-        Value::String(t) => Some(t.strip_prefix('T').and_then(|n| n.parse().ok()).unwrap_or(3)),
-        _ => Some(3),
-    }
-}
-
 /// A uniform draw in `[0, 1)` from the domain's entropy.
 fn uniform(entropy: &mut dyn kordlet_types::Entropy) -> f64 {
     let mut buf = [0u8; 8];
@@ -319,49 +327,36 @@ fn candidate(harness: &str) -> RouteCandidate {
     }
 }
 
-/// The harnesses a role step of `run` may take: the project's allowed harnesses that an enabled worker enrolled for
-/// the project offers (all of them when none does, so the claim's own fallback decides as in v1), and for a reviewer
-/// not one an implementation of the current cycle ran on, when another remains (reviewer independence, 4.3).
+/// The harnesses a role step of `run` may take: each allowed harness that a worker eligible for the step now offers,
+/// by the claim's own test (`sched::eligible::eligible_docs`: online, enrolled, the step's requirements, the
+/// project's stage worker pins; capacity is not counted, as in v1's harness fallback); for a reviewer not one an
+/// implementation of the current cycle ran on, when another remains (reviewer independence, 4.3).
 fn eligible(
     ctx: &crate::engine::Ctx<'_>,
     run: &serde_json::Map<String, Value>,
-    role: &str,
+    stage: &str,
     allowed: &[String],
+    requirements: &serde_json::Map<String, Value>,
 ) -> Vec<String> {
     use crate::entities::run::V1Entity;
-    let project = run.get("project").cloned().unwrap_or(Value::Null);
-    let mut offered: Vec<String> = Vec::new();
-    for worker in ctx.view.workers().iter().map(V1Entity::to_v1) {
-        let enrolled = worker
-            .get("projects")
-            .and_then(Value::as_array)
-            .is_some_and(|p| p.contains(&project));
-        if worker.get("enabled") == Some(&Value::Bool(false)) || !enrolled {
-            continue;
-        }
-        let harnesses = worker.get("harnesses").and_then(Value::as_array);
-        offered.extend(
-            harnesses
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_string),
-        );
-    }
+    let run_doc = Value::Object(run.clone());
+    let workers: Vec<Value> = ctx.view.workers().iter().map(V1Entity::to_v1).collect();
     let mut harnesses: Vec<String> = Vec::new();
     for h in allowed {
-        if offered.contains(h) && !harnesses.contains(h) {
+        if harnesses.contains(h) {
+            continue;
+        }
+        let probe = serde_json::json!({"id": "route-probe", "run_id": run.get("id"), "project": run.get("project"),
+            "stage": stage, "harness": h, "status": "queued", "attempt": 0, "depends_on": [], "failed_workers": [],
+            "requirements": requirements});
+        let served =
+            crate::sched::eligible::eligible_docs(ctx.view, ctx.config, ctx.now, &probe, &run_doc, &workers, &[])
+                .is_ok_and(|w| !w.is_empty());
+        if served {
             harnesses.push(h.clone());
         }
     }
-    if harnesses.is_empty() {
-        for h in allowed {
-            if !harnesses.contains(h) {
-                harnesses.push(h.clone());
-            }
-        }
-    }
-    if role == "reviewer" {
+    if stage == "review" {
         let run_id = run.get("id").and_then(Value::as_str).unwrap_or_default();
         let cycle = run.get("cycle").and_then(Value::as_i64).unwrap_or(0);
         let leads: Vec<String> = ctx
@@ -379,31 +374,34 @@ fn eligible(
     harnesses
 }
 
-/// The draw an earlier routed step of the run recorded, so every role step of one card explores together or not at
-/// all: exploration then touches at most the table's share of Auto cards, not that share of each of their steps.
-fn recorded_draw(ctx: &crate::engine::Ctx<'_>, run_id: &str) -> Option<f64> {
-    ctx.view
-        .steps_of_run(run_id)
-        .iter()
-        .filter_map(|s| s.to_v1().get(STEP_KEY)?.get("draw")?.as_f64())
-        .find(|u| (0.0..1.0).contains(u))
+/// What [`route_step`] decided for a new role step.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Routed {
+    /// The harness the step takes.
+    pub harness: String,
+    /// The record to store on the step under [`STEP_KEY`].
+    pub record: Value,
+    /// The card's first exploration draw, to write with the step ([`CARD_DRAW_KEY`]); `None` when the card already
+    /// has one or takes no draw.
+    pub card_event: Option<kordlet_types::NewEvent>,
 }
 
-/// `RoleRouting`: the harness a new role step of `run` takes and the record to store under [`STEP_KEY`], or `None`
-/// to leave the step exactly as v1 queues it (the flag off, a stage that is not a role, a run that is not a lane run
-/// of a card, no candidate).
+/// `RoleRouting`: the harness a new role step of `run` takes, or `None` to leave the step exactly as v1 queues it (the
+/// flag off, a stage that is not a role, a run that is not a lane run of a card, no live eligible worker offering an
+/// allowed harness). With the flag off nothing is read and nothing is drawn.
 ///
 /// An Auto card's step takes the route [`route`] decides among the eligible harnesses, by the card's kit table
-/// ([`for_run`]). A card whose owner chose its agent (`assignment_explicit`) or pinned a machine keeps `v1_harness`:
-/// the decision is recorded with that one candidate and never explored. The draw comes from the domain's entropy,
-/// once per run.
+/// ([`for_run`]). A pin keeps `v1_harness` as the decision's one candidate, never explored: the owner chose the card's
+/// agent (`assignment_explicit`), pinned it to a machine, or configured the stage's harness on the project
+/// ([`project_pins`]). The draw comes from the domain's entropy, once per card ([`CARD_DRAW_KEY`]).
 pub fn route_step(
     ctx: &mut crate::engine::Ctx<'_>,
     run: &serde_json::Map<String, Value>,
     stage: &str,
     v1_harness: Option<&str>,
     allowed: &[String],
-) -> Option<(String, Value)> {
+    requirements: &serde_json::Map<String, Value>,
+) -> Option<Routed> {
     if !ctx.flags.on(kordlet_types::Flag::RoleRouting) {
         return None;
     }
@@ -413,22 +411,47 @@ pub fn route_step(
     }
     let card_id = run.get("card_id").and_then(Value::as_str).filter(|c| !c.is_empty())?;
     let card = ctx.view.card(card_id)?.to_v1();
-    let pinned =
-        truthy_at(&card, "assignment_explicit") || card.get("assignee").is_some_and(|a| truthy_at(a, "worker_id"));
-    let run_doc = Value::Object(run.clone());
-    let tier = tier_of(&card).or_else(|| tier_of(&run_doc)).unwrap_or(0);
-    let mut routed = serde_json::json!({"tier": tier});
-    if pinned {
+    let project = run.get("project").and_then(Value::as_str).unwrap_or_default();
+    let policy_doc = crate::config::effective_projects(ctx.view, ctx.config)
+        .remove(project)
+        .unwrap_or(Value::Null);
+    let pin = if truthy_at(&card, "assignment_explicit") {
+        Some("card".to_string())
+    } else if card.get("assignee").is_some_and(|a| truthy_at(a, "worker_id")) {
+        Some("card_worker".to_string())
+    } else {
+        project_pins(stage)
+            .iter()
+            .find(|k| policy_doc.get(**k).is_some_and(Value::is_string))
+            .map(|k| format!("project:{k}"))
+    };
+    let mut routed = serde_json::json!({});
+    if pin.is_some() {
         let provider = provider_of(v1_harness.filter(|h| !h.is_empty())?);
         routed["assignee"] = serde_json::json!({"pinned": true, "provider": provider});
     }
-    let candidates: Vec<RouteCandidate> = eligible(ctx, run, role, allowed).iter().map(|h| candidate(h)).collect();
+    let candidates: Vec<RouteCandidate> = eligible(ctx, run, stage, allowed, requirements)
+        .iter()
+        .map(|h| candidate(h))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
     let (policy, _) = for_run(ctx, run);
-    let run_id = run.get("id").and_then(Value::as_str).unwrap_or_default();
-    let draw = match (pinned, recorded_draw(ctx, run_id)) {
-        (true, _) => None,
-        (false, Some(u)) => Some(u),
-        (false, None) => Some(uniform(&mut *ctx.entropy)),
+    let stored = card
+        .get(CARD_DRAW_KEY)
+        .and_then(Value::as_f64)
+        .filter(|u| (0.0..1.0).contains(u));
+    let (draw, card_event) = match (&pin, stored) {
+        (Some(_), _) => (None, None),
+        (None, Some(u)) => (Some(u), None),
+        (None, None) => {
+            let u = uniform(&mut *ctx.entropy);
+            let mut set = serde_json::Map::new();
+            set.insert(CARD_DRAW_KEY.into(), Value::from(u));
+            let event = crate::view::fields_set(crate::entities::card::KIND, card_id, set, Vec::new());
+            (Some(u), Some(event))
+        }
     };
     let decision = route(role, &routed, &candidates, &policy, draw.unwrap_or(1.0))?;
     let share = exploration_share(role, &routed, decision.candidates.len(), &policy);
@@ -438,20 +461,41 @@ pub fn route_step(
         "role": role,
         "decision": decision,
         "explored": draw.is_some_and(|u| u < share),
-        "pinned": pinned,
+        "pinned": pin.is_some(),
+        "pin": pin,
         "draw": draw,
         "v1_harness": v1_harness,
         "harness": harness,
     });
-    Some((harness, record))
+    Some(Routed {
+        harness,
+        record,
+        card_event,
+    })
+}
+
+/// The failure category of a finished step's result (`result.data.failure.category`), if any.
+fn category_of(doc: &Value) -> Value {
+    doc.get("result")
+        .and_then(|r| r.get("data"))
+        .and_then(|d| d.get("failure"))
+        .and_then(|f| f.get("category"))
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 /// `RoleRouting`: the outcome of a routed step's finished attempt, appended to its record under [`STEP_KEY`] as
-/// `outcomes: [{attempt, status, harness, route, findings, category}]`, so the eval's off-policy estimate can join
-/// each logged decision to what its chosen route earned. `route` is the candidate the attempt ran on (`null` when the
-/// claim's availability fallback moved it off every candidate); `findings` marks a review that asked for changes,
-/// which is never a failure of the route (`ARCHITECTURE.md` 7.5). `None` with the flag off, for a step without a
-/// record, an unfinished step, or an attempt already recorded. The event sets only [`STEP_KEY`].
+/// `outcomes: [{attempt, status, outcome, harness, route, findings, category}]`, so the eval's off-policy estimate can
+/// join each logged decision to what its chosen route earned.
+///
+/// - `outcome`: `succeeded`; `findings` (a review that asked for changes, never a failure of the route,
+///   `ARCHITECTURE.md` 7.5); `lost` (the lease expired: the attempt's result is unknown); `blocked`; `failed`.
+/// - `category`: the result's failure category as recorded (`lease`, `quota`, `model`, ...), `null` without one.
+/// - `route`: the candidate the attempt ran on, `null` when the claim's availability fallback moved it off every
+///   candidate.
+///
+/// `None` with the flag off, for a step without a record, an unfinished step, or an attempt already recorded. The event
+/// sets only [`STEP_KEY`].
 pub fn outcome_event(
     ctx: &crate::engine::Ctx<'_>,
     step: &crate::entities::step::Step,
@@ -459,10 +503,13 @@ pub fn outcome_event(
     if !ctx.flags.on(kordlet_types::Flag::RoleRouting) {
         return None;
     }
-    let doc = step.to_v1();
+    outcome_of(step.id(), &step.to_v1())
+}
+
+fn outcome_of(id: &str, doc: &Value) -> Option<kordlet_types::NewEvent> {
     let mut record = doc.get(STEP_KEY)?.as_object()?.clone();
     let status = doc.get("status").and_then(Value::as_str)?;
-    if !matches!(status, "succeeded" | "failed") {
+    if !matches!(status, "succeeded" | "failed" | "blocked") {
         return None;
     }
     let attempt = doc.get("attempt").cloned().unwrap_or(Value::Null);
@@ -482,32 +529,81 @@ pub fn outcome_event(
         .and_then(|c| c.iter().find(|c| c.get("executor") == Some(&harness)))
         .and_then(|c| c.get("id").cloned())
         .unwrap_or(Value::Null);
-    let result = doc.get("result").cloned().unwrap_or(Value::Null);
-    let verdict = result
-        .get("summary")
+    let verdict = doc
+        .get("result")
+        .and_then(|r| r.get("summary"))
         .and_then(Value::as_str)
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .and_then(|v| v.get("approved").and_then(Value::as_bool));
-    let findings = step.stage() == "review" && verdict == Some(false);
-    let category = result
-        .get("data")
-        .and_then(|d| d.get("failure"))
-        .and_then(|f| f.get("category"))
-        .cloned()
-        .unwrap_or(Value::Null);
+    let findings = doc.get("stage").and_then(Value::as_str) == Some("review") && verdict == Some(false);
+    let category = category_of(doc);
+    let lost = category.as_str() == Some("lease") || doc.get("lease_fenced") == Some(&Value::Bool(true));
+    let outcome = match status {
+        "succeeded" if findings => "findings",
+        "succeeded" => "succeeded",
+        _ if lost => "lost",
+        "blocked" => "blocked",
+        _ => "failed",
+    };
     outcomes.push(serde_json::json!({
-        "attempt": attempt, "status": status, "harness": harness, "route": route, "findings": findings,
-        "category": category,
+        "attempt": attempt, "status": status, "outcome": outcome, "harness": harness, "route": route,
+        "findings": findings, "category": category,
     }));
     record.insert("outcomes".into(), Value::Array(outcomes));
     let mut set = serde_json::Map::new();
     set.insert(STEP_KEY.into(), Value::Object(record));
     Some(crate::view::fields_set(
         crate::entities::step::KIND,
-        step.id(),
+        id,
         set,
         Vec::new(),
     ))
+}
+
+/// `RoleRouting`: appends [`outcome_event`] to `events` unless they already record this step's outcome (a retry
+/// inside them did, `operator::retry_rows`).
+pub fn append_outcome(
+    ctx: &crate::engine::Ctx<'_>,
+    step: &crate::entities::step::Step,
+    events: &mut Vec<kordlet_types::NewEvent>,
+) {
+    let recorded = events.iter().any(|e| match &e.event {
+        kordlet_types::Event::Fields(f) => {
+            f.kind == crate::entities::step::KIND && f.id == step.id() && f.set.contains_key(STEP_KEY)
+        }
+        _ => false,
+    });
+    if !recorded {
+        events.extend(outcome_event(ctx, step));
+    }
+}
+
+/// `RoleRouting`: [`outcome_event`] for a step held as a document that is being changed (`operator::retry_rows`, which
+/// requeues a failed or lease-fenced attempt), before it changes.
+pub fn outcome_event_doc(ctx: &crate::engine::Ctx<'_>, id: &str, doc: &Value) -> Option<kordlet_types::NewEvent> {
+    if !ctx.flags.on(kordlet_types::Flag::RoleRouting) {
+        return None;
+    }
+    outcome_of(id, doc)
+}
+
+/// `RoleRouting`, on every tick: the outcome of each routed attempt that ended without a completion (a lease that
+/// expired, a dispatch that was blocked) and was left failed or blocked rather than retried, so a lost attempt is
+/// recorded even when recovery stopped, waited or failed over (`expiry` and `claim` are frozen; this is the
+/// non-frozen point after them). Nothing with the flag off.
+pub fn lost_outcomes(ctx: &mut crate::engine::Ctx<'_>) -> Vec<kordlet_types::NewEvent> {
+    if !ctx.flags.on(kordlet_types::Flag::RoleRouting) {
+        return Vec::new();
+    }
+    let mut events = Vec::new();
+    for status in ["blocked", "failed"] {
+        for doc in ctx.view.query("step_status", &[kordlet_types::IndexArg::from(status)]) {
+            if doc.doc.get(STEP_KEY).is_some() {
+                events.extend(outcome_of(&doc.id, &doc.doc));
+            }
+        }
+    }
+    events
 }
 
 /// The subagent definitions a session installs: one per role, with the model the table assigns.
@@ -763,8 +859,8 @@ mod tests {
 
     // ---- Dispatch (`RoleRouting`) ----
 
-    /// Entropy whose every 8-byte draw is `u`.
-    struct Draw(f64);
+    /// Entropy whose every 8-byte draw is `u`; it counts the bytes it gave.
+    struct Draw(f64, usize);
 
     impl kordlet_types::Entropy for Draw {
         fn fill(&mut self, buf: &mut [u8]) {
@@ -772,6 +868,7 @@ mod tests {
             for (i, b) in buf.iter_mut().enumerate() {
                 *b = bytes[i % 8];
             }
+            self.1 += buf.len();
         }
     }
 
@@ -787,43 +884,82 @@ mod tests {
         card
     }
 
-    /// `route_step` for a `stage` of run `run-1` of `card`, with `steps` already queued, `pointers` moved and every
-    /// draw `u`.
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch(
-        flags: &kordlet_types::Flags,
-        kit: &RoutingKit,
-        pointers: &[kordlet_types::NewEvent],
-        card: &Value,
-        steps: &[Value],
-        stage: &str,
-        v1: Option<&str>,
-        u: f64,
-    ) -> Option<(String, Value)> {
-        let mut view = crate::view::MemView::new();
-        view.apply_events(pointers);
-        view.put(&crate::entities::card::Card::from_v1(card).unwrap());
-        for s in steps {
-            view.put(&crate::entities::step::Step::from_v1(s).unwrap());
-        }
-        let config = crate::config::Config::from_v1(&json!({"projects": {"demo": {"managed": true}}}));
-        let mut entropy = Draw(u);
-        let mut ctx = crate::engine::Ctx {
-            view: &view,
-            now: kordlet_types::TsUs(1_700_000_010_000_000),
-            config: &config,
-            flags,
-            prompts: kit,
-            entropy: &mut entropy,
-        };
-        let run = json!({"id": "run-1", "project": "demo", "created_at": START, "execution_mode": "lane",
-            "card_id": card["id"], "cycle": 0});
-        let allowed = ["codex".to_string(), "claude".to_string()];
-        route_step(&mut ctx, run.as_object().unwrap(), stage, v1, &allowed)
+    const NOW_US: i64 = 1_700_000_010_000_000;
+
+    /// One worker that offers both harnesses for `demo` and was seen now.
+    fn live_worker() -> Value {
+        json!({"id": "w1", "machine": "mac", "harnesses": ["codex", "claude"], "projects": ["demo"], "capacity": 1,
+            "capabilities": ["gpu"]})
     }
 
-    fn builtin_kit() -> RoutingKit {
-        RoutingKit(Vec::new())
+    /// A dispatch case: the flags, the kit and its pointer moves, the project policy, the workers (seen now unless
+    /// `stale`), the card, the run's steps, and every draw `u`.
+    struct Case {
+        flags: kordlet_types::Flags,
+        kit: RoutingKit,
+        pointers: Vec<kordlet_types::NewEvent>,
+        policy: Value,
+        workers: Vec<Value>,
+        stale: bool,
+        card: Value,
+        steps: Vec<Value>,
+        u: f64,
+        mode: &'static str,
+    }
+
+    impl Case {
+        fn new() -> Case {
+            Case {
+                flags: role_routing(),
+                kit: RoutingKit(Vec::new()),
+                pointers: Vec::new(),
+                policy: json!({"authorization": "fixture"}),
+                workers: vec![live_worker()],
+                stale: false,
+                card: lane_card(json!({})),
+                steps: Vec::new(),
+                u: 0.5,
+                mode: "lane",
+            }
+        }
+
+        /// `route_step` for `stage` with `v1` and `requirements`, and the bytes of entropy it drew.
+        fn route(&self, stage: &str, v1: Option<&str>, requirements: Value) -> (Option<Routed>, usize) {
+            let mut view = crate::view::MemView::new();
+            view.apply_events(&self.pointers);
+            view.put(&crate::entities::card::Card::from_v1(&self.card).unwrap());
+            for s in &self.steps {
+                view.put(&crate::entities::step::Step::from_v1(s).unwrap());
+            }
+            for w in &self.workers {
+                view.put(&crate::entities::worker::Worker::from_v1(w).unwrap());
+                let seen = if self.stale { NOW_US - 3_600_000_000 } else { NOW_US };
+                view.seen
+                    .insert(w["id"].as_str().unwrap().to_string(), kordlet_types::TsUs(seen));
+            }
+            let config = crate::config::Config::from_v1(&json!({"projects": {"demo": self.policy}}));
+            let mut entropy = Draw(self.u, 0);
+            let routed = {
+                let mut ctx = crate::engine::Ctx {
+                    view: &view,
+                    now: kordlet_types::TsUs(NOW_US),
+                    config: &config,
+                    flags: &self.flags,
+                    prompts: &self.kit,
+                    entropy: &mut entropy,
+                };
+                let run = json!({"id": "run-1", "project": "demo", "created_at": START, "execution_mode": self.mode,
+                    "card_id": self.card["id"], "cycle": 0});
+                let allowed = ["codex".to_string(), "claude".to_string()];
+                let requirements = requirements.as_object().cloned().unwrap_or_default();
+                route_step(&mut ctx, run.as_object().unwrap(), stage, v1, &allowed, &requirements)
+            };
+            (routed, entropy.1)
+        }
+
+        fn routed(&self, stage: &str, v1: Option<&str>) -> Routed {
+            self.route(stage, v1, json!({})).0.expect("routed")
+        }
     }
 
     fn decision_of(record: &Value) -> RouteDecision {
@@ -838,19 +974,27 @@ mod tests {
         d.candidates.iter().map(|c| c.id.as_str()).collect()
     }
 
+    fn card_draw(routed: &Routed) -> Option<Value> {
+        let kordlet_types::Event::Fields(f) = &routed.card_event.as_ref()?.event else {
+            return None;
+        };
+        assert_eq!((f.kind.as_str(), f.id.as_str()), ("card", "card-1"));
+        f.set.get(CARD_DRAW_KEY).cloned()
+    }
+
     // P5-07 at dispatch: an Auto card's role steps take the table's route (the brain and the lead Claude Code first,
     // the reviewer a provider no implementation of the cycle ran on), and each step records the decision under one
-    // key: candidates, propensities summing to 1, the chosen route, the policy version, the draw and whether it
-    // explored. Without the flag, for a stage that is not a role, or for a run that is not a card's, nothing is routed.
+    // key. Without the flag nothing is read or drawn; a stage that is not a role, or a run that is not a card's, is
+    // not routed.
     #[test]
     fn dispatch_routes_an_auto_cards_role_steps_and_records_the_decision() {
-        let (flags, kit, card) = (role_routing(), builtin_kit(), lane_card(json!({})));
-        let (harness, record) = dispatch(&flags, &kit, &[], &card, &[], "implement", Some("codex"), 0.5).unwrap();
+        let case = Case::new();
+        let routed = case.routed("implement", Some("codex"));
         assert_eq!(
-            harness, "claude",
+            routed.harness, "claude",
             "the lead prefers Claude Code over the planner's pick"
         );
-        let d = decision_of(&record);
+        let (record, d) = (&routed.record, decision_of(&routed.record));
         assert!(d.validate().is_ok());
         assert_eq!(ids(&d), ["claude", "codex"]);
         assert!(close(&d.propensities, &[0.975, 0.025]));
@@ -871,100 +1015,199 @@ mod tests {
                 &json!("codex")
             )
         );
-        let (harness, record) = dispatch(&flags, &kit, &[], &card, &[], "plan", Some("codex"), 0.5).unwrap();
-        assert_eq!((harness.as_str(), &record["role"]), ("claude", &json!("brain")));
-        // The reviewer leaves out the harness the cycle's implementation ran on.
-        let lead = json!({"id": "job-1", "run_id": "run-1", "stage": "implement", "cycle": 0, "harness": "claude",
-            "status": "succeeded", STEP_KEY: {"draw": 0.5}});
-        let (harness, record) = dispatch(&flags, &kit, &[], &card, &[lead], "review", Some("codex"), 0.5).unwrap();
-        let d = decision_of(&record);
         assert_eq!(
-            (harness.as_str(), ids(&d), &d.propensities),
+            card_draw(&routed),
+            Some(json!(0.5)),
+            "the card's first draw is stored on the card"
+        );
+        let routed = case.routed("plan", Some("codex"));
+        assert_eq!(
+            (routed.harness.as_str(), &routed.record["role"]),
+            ("claude", &json!("brain"))
+        );
+        // The reviewer leaves out the harness the cycle's implementation ran on.
+        let mut review = Case::new();
+        review.steps = vec![
+            json!({"id": "job-1", "run_id": "run-1", "stage": "implement", "cycle": 0,
+            "harness": "claude", "status": "succeeded"}),
+        ];
+        let routed = review.routed("review", Some("codex"));
+        let d = decision_of(&routed.record);
+        assert_eq!(
+            (routed.harness.as_str(), ids(&d), &d.propensities),
             ("codex", vec!["codex"], &vec![1.0])
         );
-        for (stage, flags) in [("implement", kordlet_types::Flags::none()), ("test", flags.clone())] {
-            assert_eq!(dispatch(&flags, &kit, &[], &card, &[], stage, Some("codex"), 0.5), None);
-        }
-        let mut view = crate::view::MemView::new();
-        view.put(&crate::entities::card::Card::from_v1(&card).unwrap());
-        let config = crate::config::Config::default();
-        let mut entropy = Draw(0.5);
-        let mut ctx = crate::engine::Ctx {
-            view: &view,
-            now: kordlet_types::TsUs(1_700_000_010_000_000),
-            config: &config,
-            flags: &flags,
-            prompts: &kit,
-            entropy: &mut entropy,
-        };
-        let plain = json!({"id": "run-2", "project": "demo", "created_at": START, "card_id": "card-1"});
-        let allowed = ["codex".to_string(), "claude".to_string()];
+        let mut off = Case::new();
+        off.flags = kordlet_types::Flags::none();
         assert_eq!(
-            route_step(
-                &mut ctx,
-                plain.as_object().unwrap(),
-                "implement",
-                Some("codex"),
-                &allowed
-            ),
-            None,
-            "a run that is not a card's lane run is not routed"
+            off.route("implement", Some("codex"), json!({})),
+            (None, 0),
+            "nothing drawn"
+        );
+        assert_eq!(case.route("test", Some("codex"), json!({})), (None, 0));
+        let mut plain = Case::new();
+        plain.mode = "pipeline";
+        assert_eq!(
+            plain.route("implement", Some("codex"), json!({})),
+            (None, 0),
+            "not a card's lane run"
         );
     }
 
-    // A card whose owner chose its agent, or pinned it to a machine, keeps the harness v1 gives each step, whatever
-    // the draw: the decision records that one candidate with propensity 1, no draw, never explored.
+    // A pin keeps the harness v1 gives the step whatever the draw: a card whose owner chose its agent or pinned a
+    // machine, and a stage whose harness the project configures (the owner's decision). The decision records that one
+    // candidate with propensity 1, no draw, never explored, and nothing is stored on the card.
     #[test]
-    fn dispatch_never_reroutes_or_explores_a_pinned_card() {
-        let (flags, kit) = (role_routing(), builtin_kit());
-        let chosen = lane_card(json!({"assignment_explicit": true}));
-        let machine = lane_card(json!({"assignee": {"harness": "codex", "worker_id": "worker"}}));
-        for card in [&chosen, &machine] {
+    fn dispatch_never_reroutes_or_explores_a_pin() {
+        let cases: Vec<(Value, Value, &str, &str, &str)> = vec![
+            (
+                json!({"assignment_explicit": true}),
+                json!({}),
+                "implement",
+                "codex",
+                "card",
+            ),
+            (
+                json!({"assignee": {"harness": "codex", "worker_id": "w1"}}),
+                json!({}),
+                "plan",
+                "codex",
+                "card_worker",
+            ),
+            (
+                json!({}),
+                json!({"review_harness": "claude"}),
+                "review",
+                "claude",
+                "project:review_harness",
+            ),
+            (
+                json!({}),
+                json!({"planner_harness": "codex"}),
+                "plan",
+                "codex",
+                "project:planner_harness",
+            ),
+            (
+                json!({}),
+                json!({"brain_harness": "codex"}),
+                "plan",
+                "codex",
+                "project:brain_harness",
+            ),
+        ];
+        for (card, policy, stage, v1, pin) in cases {
             for u in [0.0, 0.001, 0.02, 0.049, 0.5, 0.99] {
-                for (stage, v1) in [("plan", "codex"), ("implement", "codex"), ("review", "claude")] {
-                    let (harness, record) = dispatch(&flags, &kit, &[], card, &[], stage, Some(v1), u).unwrap();
-                    let d = decision_of(&record);
-                    assert_eq!((harness.as_str(), ids(&d), &d.propensities), (v1, vec![v1], &vec![1.0]));
-                    assert_eq!(
-                        (&record["pinned"], &record["explored"], &record["draw"]),
-                        (&json!(true), &json!(false), &Value::Null)
-                    );
+                let mut case = Case::new();
+                case.card = lane_card(card.clone());
+                case.policy["authorization"] = json!("fixture");
+                for (k, v) in policy.as_object().unwrap() {
+                    case.policy[k] = v.clone();
                 }
+                case.u = u;
+                let (routed, drawn) = case.route(stage, Some(v1), json!({}));
+                let routed = routed.unwrap();
+                let d = decision_of(&routed.record);
+                assert_eq!(
+                    (routed.harness.as_str(), ids(&d), &d.propensities),
+                    (v1, vec![v1], &vec![1.0])
+                );
+                assert_eq!(
+                    (
+                        &routed.record["pin"],
+                        &routed.record["explored"],
+                        &routed.record["draw"]
+                    ),
+                    (&json!(pin), &json!(false), &Value::Null)
+                );
+                assert_eq!((routed.card_event, drawn), (None, 0), "{pin}");
             }
         }
-        assert_eq!(dispatch(&flags, &kit, &[], &chosen, &[], "implement", None, 0.5), None);
+        // A project review pin does not pin the lead.
+        let mut lead = Case::new();
+        lead.policy["review_harness"] = json!("codex");
+        assert_eq!(lead.routed("implement", Some("codex")).harness, "claude");
+        let mut chosen = Case::new();
+        chosen.card = lane_card(json!({"assignment_explicit": true}));
+        assert_eq!(chosen.route("implement", None, json!({})).0, None);
     }
 
-    // Exploration takes a draw below the table's share (5%) and picks uniformly; a card of tier 2 or more is never
-    // explored. Every role step of a run reuses the run's first draw, so a card explores together or not at all.
+    // A route only takes a harness a worker eligible for the step offers now, by the claim's own test: online, its
+    // machine and capabilities as the step requires, the project's stage worker pin. With none, v1's pick stands.
     #[test]
-    fn dispatch_explores_only_below_the_share_never_on_tier_2_and_once_per_run() {
-        let (flags, kit) = (role_routing(), builtin_kit());
-        let auto = lane_card(json!({}));
-        let (harness, record) = dispatch(&flags, &kit, &[], &auto, &[], "implement", Some("codex"), 0.04).unwrap();
-        assert_eq!((harness.as_str(), &record["explored"]), ("codex", &json!(true)));
-        let d = decision_of(&record);
+    fn dispatch_offers_only_what_a_live_eligible_worker_offers() {
+        let mut codex_only = Case::new();
+        codex_only.workers = vec![
+            json!({"id": "w2", "machine": "linux", "harnesses": ["codex"], "projects": ["demo"],
+            "capacity": 1}),
+        ];
+        let routed = codex_only.routed("implement", Some("claude"));
+        assert_eq!(
+            (routed.harness.as_str(), ids(&decision_of(&routed.record))),
+            ("codex", vec!["codex"])
+        );
+        let mut stale = Case::new();
+        stale.stale = true;
+        assert_eq!(stale.route("implement", Some("codex"), json!({})).0, None, "offline");
+        let case = Case::new();
+        for requirements in [
+            json!({"machines": ["linux"]}),
+            json!({"worker_id": "w9"}),
+            json!({"capabilities": ["tpu"]}),
+        ] {
+            assert_eq!(
+                case.route("implement", Some("codex"), requirements.clone()).0,
+                None,
+                "{requirements}"
+            );
+        }
+        let fits = case.route(
+            "implement",
+            Some("codex"),
+            json!({"machines": ["mac"], "capabilities": ["gpu"]}),
+        );
+        assert_eq!(fits.0.map(|r| r.harness), Some("claude".to_string()));
+        let mut stage_pin = Case::new();
+        stage_pin.policy["stage_workers"] = json!({"implement": "w9"});
+        assert_eq!(
+            stage_pin.route("implement", Some("codex"), json!({})).0,
+            None,
+            "stage pinned elsewhere"
+        );
+        let mut other_project = Case::new();
+        other_project.workers[0]["projects"] = json!(["elsewhere"]);
+        assert_eq!(
+            other_project.route("implement", Some("codex"), json!({})).0,
+            None,
+            "not enrolled"
+        );
+    }
+
+    // Exploration takes a draw below the table's share (5%) and picks uniformly. The draw is the card's: taken once,
+    // stored on the card, and reused by every later step of every run of the card, so at most the share of Auto cards
+    // explores.
+    #[test]
+    fn dispatch_explores_only_below_the_share_and_once_per_card() {
+        let mut low = Case::new();
+        low.u = 0.04;
+        let routed = low.routed("implement", Some("codex"));
+        assert_eq!(
+            (routed.harness.as_str(), &routed.record["explored"]),
+            ("codex", &json!(true))
+        );
+        let d = decision_of(&routed.record);
         assert_eq!(d.chosen, 1);
         assert!((d.propensities.iter().sum::<f64>() - 1.0).abs() < 1e-12);
-        for tier in [json!(2), json!("T2"), json!("T3"), json!("unknown")] {
-            let card = lane_card(json!({ "tier": tier }));
-            let (harness, record) = dispatch(&flags, &kit, &[], &card, &[], "implement", Some("codex"), 0.04).unwrap();
-            assert_eq!(
-                (harness.as_str(), &record["explored"]),
-                ("claude", &json!(false)),
-                "{tier}"
-            );
-            assert_eq!(decision_of(&record).propensities, vec![1.0, 0.0]);
-        }
-        let earlier = json!({"id": "job-0", "run_id": "run-1", "stage": "plan", "cycle": 0, "harness": "claude",
-            "status": "succeeded", STEP_KEY: {"draw": 0.9}});
-        let (harness, record) =
-            dispatch(&flags, &kit, &[], &auto, &[earlier], "implement", Some("codex"), 0.04).unwrap();
+        let mut stored = Case::new();
+        stored.u = 0.04;
+        stored.card = lane_card(json!({ CARD_DRAW_KEY: 0.9 }));
+        let (routed, drawn) = stored.route("implement", Some("codex"), json!({}));
+        let routed = routed.unwrap();
         assert_eq!(
-            (harness.as_str(), &record["draw"]),
-            ("claude", &json!(0.9)),
-            "the run's draw"
+            (routed.harness.as_str(), &routed.record["draw"]),
+            ("claude", &json!(0.9))
         );
+        assert_eq!((routed.card_event, drawn), (None, 0), "the card's draw, nothing new");
     }
 
     // P7-01 at dispatch: a card's kit routing table, narrowed to the builtin's, decides its route and names itself in
@@ -972,79 +1215,50 @@ mod tests {
     #[test]
     fn dispatch_routes_by_the_cards_kit_table_narrowed() {
         let codex_first = "c".repeat(64);
-        let kit = RoutingKit(vec![(
+        let mut case = Case::new();
+        case.kit = RoutingKit(vec![(
             codex_first.clone(),
             Some(
                 "version = \"v2\"\nexploration_pct = 9.0\n[[role]]\nrole = \"lead\"\nproviders = [\"local-model\", \
                  \"codex\"]\n",
             ),
         )]);
-        let pointers = [champion("project:demo", &codex_first, EARLY)];
-        let flags = role_routing();
-        let (harness, record) = dispatch(
-            &flags,
-            &kit,
-            &pointers,
-            &lane_card(json!({})),
-            &[],
-            "implement",
-            Some("claude"),
-            0.5,
-        )
-        .unwrap();
-        let d = decision_of(&record);
-        assert_eq!((harness.as_str(), ids(&d)), ("codex", vec!["codex", "claude"]));
+        case.pointers = vec![champion("project:demo", &codex_first, EARLY)];
+        let routed = case.routed("implement", Some("claude"));
+        let d = decision_of(&routed.record);
+        assert_eq!((routed.harness.as_str(), ids(&d)), ("codex", vec!["codex", "claude"]));
         assert_eq!(d.policy_version, "v2@kit-c");
         assert!(
             close(&d.propensities, &[0.975, 0.025]),
             "the share stays at the builtin's cap"
         );
-        let pinned = lane_card(json!({"assignment_explicit": true}));
-        let (harness, _) = dispatch(&flags, &kit, &pointers, &pinned, &[], "implement", Some("claude"), 0.5).unwrap();
-        assert_eq!(harness, "claude");
+        case.card = lane_card(json!({"assignment_explicit": true}));
+        assert_eq!(case.routed("implement", Some("claude")).harness, "claude");
     }
 
-    // The outcome of each finished attempt of a routed step is appended to its record once, with the route it ran
-    // on, so the eval can join decisions to outcomes; a review that asked for changes is marked as findings. Without
-    // the flag or a record nothing is written.
-    #[test]
-    fn an_outcome_is_recorded_once_per_attempt_with_its_route() {
-        let (flags, kit) = (role_routing(), builtin_kit());
-        let (_, record) = dispatch(
-            &flags,
-            &kit,
-            &[],
-            &lane_card(json!({})),
-            &[],
-            "review",
-            Some("codex"),
-            0.5,
-        )
-        .unwrap();
-        let step = |status: &str, attempt: i64, harness: &str, summary: &str| {
-            crate::entities::step::Step::from_v1(&json!({"id": "job-r", "run_id": "run-1", "stage": "review",
-                "status": status, "attempt": attempt, "harness": harness, STEP_KEY: record.clone(),
-                "result": {"ok": status == "succeeded", "summary": summary}}))
-            .unwrap()
-        };
-        let view = crate::view::MemView::new();
-        let config = crate::config::Config::default();
-        let mut entropy = Draw(0.5);
-        let ctx = crate::engine::Ctx {
-            view: &view,
-            now: kordlet_types::TsUs(1_700_000_010_000_000),
-            config: &config,
-            flags: &flags,
-            prompts: &kit,
-            entropy: &mut entropy,
-        };
-        let rejected = step(
-            "succeeded",
-            1,
-            "codex",
-            "{\"approved\": false, \"summary\": \"[P1] crash\"}",
-        );
-        let event = outcome_event(&ctx, &rejected).expect("an outcome");
+    fn ctx_with<'a>(
+        view: &'a crate::view::MemView,
+        config: &'a crate::config::Config,
+        flags: &'a kordlet_types::Flags,
+        kit: &'a RoutingKit,
+        entropy: &'a mut Draw,
+    ) -> crate::engine::Ctx<'a> {
+        crate::engine::Ctx {
+            view,
+            now: kordlet_types::TsUs(NOW_US),
+            config,
+            flags,
+            prompts: kit,
+            entropy,
+        }
+    }
+
+    fn routed_step(record: &Value, status: &str, attempt: i64, harness: &str, result: Value) -> Value {
+        json!({"id": "job-r", "run_id": "run-1", "project": "demo", "stage": "review", "status": status,
+            "attempt": attempt, "harness": harness, STEP_KEY: record, "result": result})
+    }
+
+    fn outcomes_of(event: &kordlet_types::NewEvent) -> Value {
         let kordlet_types::Event::Fields(fields) = &event.event else {
             panic!("a field change");
         };
@@ -1053,29 +1267,129 @@ mod tests {
             [STEP_KEY],
             "only the record changes"
         );
-        let outcomes = &fields.set[STEP_KEY]["outcomes"];
-        assert_eq!(
-            outcomes,
-            &json!([{"attempt": 1, "status": "succeeded", "harness": "codex", "route": "codex", "findings": true,
-                "category": null}])
+        fields.set[STEP_KEY]["outcomes"].clone()
+    }
+
+    // The outcome of each finished attempt of a routed step is appended to its record once, with the route it ran
+    // on, its outcome and its real failure category: a review asking for changes is findings, an expired lease is
+    // lost. Without the flag or a record nothing is written.
+    #[test]
+    fn an_outcome_is_recorded_once_per_attempt_with_its_route_and_category() {
+        let mut review = Case::new();
+        review.steps = vec![
+            json!({"id": "job-1", "run_id": "run-1", "stage": "implement", "cycle": 0,
+            "harness": "claude", "status": "succeeded"}),
+        ];
+        let record = review.routed("review", Some("codex")).record;
+        let (view, config, flags, kit) = (
+            crate::view::MemView::new(),
+            crate::config::Config::default(),
+            role_routing(),
+            RoutingKit(Vec::new()),
         );
-        let mut recorded = rejected.to_v1();
-        recorded[STEP_KEY] = fields.set[STEP_KEY].clone();
-        let recorded = crate::entities::step::Step::from_v1(&recorded).unwrap();
-        assert_eq!(outcome_event(&ctx, &recorded), None, "once per attempt");
-        let moved = step("failed", 2, "omp", "lost");
-        let kordlet_types::Event::Fields(fields) = outcome_event(&ctx, &moved).unwrap().event else {
-            panic!("a field change");
-        };
+        let mut entropy = Draw(0.5, 0);
+        let ctx = ctx_with(&view, &config, &flags, &kit, &mut entropy);
+        let step = |doc: Value| crate::entities::step::Step::from_v1(&doc).unwrap();
+        let rejected = routed_step(
+            &record,
+            "succeeded",
+            1,
+            "codex",
+            json!({"ok": true, "summary": "{\"approved\": false, \"summary\": \"[P1] crash\"}"}),
+        );
+        let event = outcome_event(&ctx, &step(rejected.clone())).expect("an outcome");
         assert_eq!(
-            fields.set[STEP_KEY]["outcomes"][0]["route"],
-            Value::Null,
+            outcomes_of(&event),
+            json!([{"attempt": 1, "status": "succeeded", "outcome": "findings", "harness": "codex", "route": "codex",
+                "findings": true, "category": null}])
+        );
+        let mut recorded = rejected.clone();
+        let kordlet_types::Event::Fields(fields) = &event.event else {
+            unreachable!()
+        };
+        recorded[STEP_KEY] = fields.set[STEP_KEY].clone();
+        assert_eq!(outcome_event(&ctx, &step(recorded)), None, "once per attempt");
+        let lost = routed_step(
+            &record,
+            "blocked",
+            2,
+            "codex",
+            json!({"ok": false, "summary": "lease", "data": {"failure": {"category": "lease", "reason": "lease_expired"}}}),
+        );
+        let o = outcomes_of(&outcome_event(&ctx, &step(lost)).unwrap());
+        assert_eq!((&o[0]["outcome"], &o[0]["category"]), (&json!("lost"), &json!("lease")));
+        let quota = routed_step(
+            &record,
+            "failed",
+            3,
+            "omp",
+            json!({"ok": false, "summary": "q", "data": {"failure": {"category": "quota"}}}),
+        );
+        let o = outcomes_of(&outcome_event(&ctx, &step(quota)).unwrap());
+        assert_eq!(
+            (&o[0]["outcome"], &o[0]["category"], &o[0]["route"]),
+            (&json!("failed"), &json!("quota"), &Value::Null),
             "off every candidate"
         );
-        assert_eq!(outcome_event(&ctx, &step("running", 1, "codex", "")), None);
+        assert_eq!(
+            outcome_event(&ctx, &step(routed_step(&record, "running", 4, "codex", json!({})))),
+            None
+        );
         let off = kordlet_types::Flags::none();
         let ctx = crate::engine::Ctx { flags: &off, ..ctx };
-        assert_eq!(outcome_event(&ctx, &rejected), None);
+        assert_eq!(outcome_event(&ctx, &step(rejected)), None);
+    }
+
+    // A routed attempt that ended without a completion and was not retried (an expired lease that recovery stopped or
+    // failed over, a blocked dispatch) records its outcome on the next tick; one already recorded, or a step without
+    // a record, writes nothing. A retry records the outcome of the attempt it requeues.
+    #[test]
+    fn a_lost_attempt_records_its_outcome_on_the_tick_and_on_retry() {
+        let record = Case::new().routed("implement", Some("codex")).record;
+        let lease = json!({"ok": false, "summary": "Worker lease expired.",
+            "data": {"failure": {"category": "lease", "reason": "lease_expired"}}});
+        let mut fenced = routed_step(&record, "blocked", 1, "claude", lease.clone());
+        fenced["stage"] = json!("implement");
+        fenced["lease_fenced"] = json!(true);
+        let mut done = fenced.clone();
+        done["id"] = json!("job-done");
+        done[STEP_KEY]["outcomes"] = json!([{"attempt": 1}]);
+        let plain = json!({"id": "job-v1", "run_id": "run-1", "stage": "implement", "status": "failed", "attempt": 1});
+        let mut view = crate::view::MemView::new();
+        for s in [&fenced, &done, &plain] {
+            view.put(&crate::entities::step::Step::from_v1(s).unwrap());
+        }
+        let config = crate::config::Config::from_v1(&json!({"projects": {"demo": {"authorization": "fixture"}}}));
+        let (flags, kit) = (role_routing(), RoutingKit(Vec::new()));
+        let mut entropy = Draw(0.5, 0);
+        let mut ctx = ctx_with(&view, &config, &flags, &kit, &mut entropy);
+        let events = lost_outcomes(&mut ctx);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].stream, "step:job-r");
+        assert_eq!(outcomes_of(&events[0])[0]["outcome"], "lost");
+        // The tick runs the sweep.
+        let tick = crate::engine::Submission::new(
+            crate::engine::Command::System(crate::command::system::Cmd::Tick),
+            crate::engine::Actor::new("system"),
+        );
+        let decision = crate::engine::decide(&mut ctx, tick).unwrap();
+        assert!(decision.events.iter().any(|e| e.stream == "step:job-r"));
+        // A retry of the fenced attempt records it before requeueing.
+        let run = crate::entities::run::Run::from_v1(&json!({"id": "run-1", "project": "demo", "status": "running",
+            "created_at": START}))
+        .unwrap();
+        let step = crate::entities::step::Step::from_v1(&fenced).unwrap();
+        let retried = crate::operator::retry_step(&mut ctx, &run, &step, "lease_expired");
+        assert_eq!(outcomes_of(&retried[0])[0]["outcome"], "lost");
+        let off = kordlet_types::Flags::none();
+        let mut ctx = crate::engine::Ctx { flags: &off, ..ctx };
+        assert!(lost_outcomes(&mut ctx).is_empty());
+        let retried = crate::operator::retry_step(&mut ctx, &run, &step, "lease_expired");
+        assert!(
+            retried
+                .iter()
+                .all(|e| e.stream != "step:job-r" || !format!("{e:?}").contains(STEP_KEY))
+        );
     }
 
     proptest! {

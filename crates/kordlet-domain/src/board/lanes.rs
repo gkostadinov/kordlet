@@ -142,11 +142,20 @@ fn implement(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Do
             .unwrap_or_default();
         let run = work.run(run_id).ok_or(Rejection::NotFound)?;
         // `RoleRouting`: an Auto card's implementation takes the lead's route instead of the planner's pick.
-        let (harness, role_route) =
-            match work.seam(|c| routing_policy::route_step(c, &run, "implement", harness.as_deref(), &allowed)) {
-                Some((routed, record)) => (Some(routed), Some(record)),
-                None => (harness, None),
-            };
+        let requirements = task
+            .get("requirements")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let routed = work
+            .seam(|c| routing_policy::route_step(c, &run, "implement", harness.as_deref(), &allowed, &requirements));
+        let (harness, role_route) = match routed {
+            Some(routed) => {
+                work.push(routed.card_event);
+                (Some(routed.harness), Some(routed.record))
+            }
+            None => (harness, None),
+        };
         let mut job = queue(
             seams,
             work,
@@ -159,11 +168,7 @@ fn implement(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Do
                 role_route,
                 depends_on,
                 job_id: Some(job_id.clone()),
-                requirements: task
-                    .get("requirements")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default(),
+                requirements,
                 ..StepOptions::default()
             },
         )?;
@@ -285,11 +290,12 @@ fn review(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) 
     }
     // `RoleRouting`: an Auto card's review that will run takes the reviewer's route (a carried approval runs nothing).
     let mut opts = opts;
-    if let Some((routed, record)) =
-        work.seam(|c| routing_policy::route_step(c, &run, "review", opts.harness.as_deref(), &allowed))
-    {
-        opts.harness = Some(routed);
-        opts.role_route = Some(record);
+    let routed =
+        work.seam(|c| routing_policy::route_step(c, &run, "review", opts.harness.as_deref(), &allowed, &Map::new()));
+    if let Some(routed) = routed {
+        work.push(routed.card_event);
+        opts.harness = Some(routed.harness);
+        opts.role_route = Some(routed.record);
     }
     let mut job = queue(seams, work, &run, "review", &prompt, opts)?;
     assign(work, &mut job, card, true);
@@ -1510,6 +1516,47 @@ mod tests {
                 (&json!(true), &json!(false), &json!([1.0]))
             );
         }
+    }
+
+    // The exploration draw is the card's: its first routed step stores it on the card, and the steps of a later run
+    // of the same card (a replan) reuse it, so a card explores at most once however many runs it has.
+    #[test]
+    fn role_routing_draws_once_per_card_across_its_runs() {
+        let mut w = World::new();
+        w.flags = kordlet_types::Flags::from_iter([kordlet_types::Flag::RoleRouting]);
+        let id = id_of(
+            &w.create(json!({"description": "Route me", "autopilot": false, "lane": "plan"}))
+                .unwrap(),
+        );
+        let draw_of = |w: &World, run: &str| {
+            w.steps(run)
+                .iter()
+                .find(|s| s["stage"] == "implement")
+                .map(|s| s[routing_policy::STEP_KEY]["draw"].clone())
+                .unwrap()
+        };
+        w.plan("codex");
+        w.mv(&id, "implement").unwrap();
+        let first = run_of(&w, &id);
+        let stored = w
+            .doc(&crate::entities::card::KIND, &id)
+            .get(routing_policy::CARD_DRAW_KEY)
+            .cloned()
+            .expect("the card's draw");
+        assert_eq!(draw_of(&w, &first), stored);
+        let job = w.claim().unwrap();
+        w.finish(&job, true, "Finished", json!({}));
+        w.mv(&id, "plan").unwrap();
+        let second = run_of(&w, &id);
+        assert_ne!(first, second, "a new run");
+        w.plan("codex");
+        w.mv(&id, "implement").unwrap();
+        assert_eq!(draw_of(&w, &second), stored, "the later run reuses the card's draw");
+        assert_eq!(
+            w.doc(&crate::entities::card::KIND, &id)
+                .get(routing_policy::CARD_DRAW_KEY),
+            Some(&stored)
+        );
     }
 
     // With `RoleRouting` off (parity mode) every step is queued as v1 queues it: the planner's pick, v1's review rule,

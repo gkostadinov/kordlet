@@ -1060,12 +1060,15 @@ pub fn submit(
     let vars = plan_brief_vars(&p, &idea_text)?;
     // `RoleRouting`: an Auto card's planner takes the brain's route; an external plan runs no planner session.
     let routed = if external.is_null() {
-        crate::routing_policy::route_step(ctx, &run.cur, "plan", Some(&brain), &allowed)
+        crate::routing_policy::route_step(ctx, &run.cur, "plan", Some(&brain), &allowed, &Map::new())
     } else {
         None
     };
     let (planner_harness, role_route) = match routed {
-        Some((harness, record)) => (harness, Some(record)),
+        Some(routed) => {
+            out.extend(routed.card_event);
+            (routed.harness, Some(routed.record))
+        }
         None => (brain.clone(), None),
     };
     let (rendered, kit_executor) =
@@ -1306,7 +1309,7 @@ fn retry_advice_of(
 /// `RoleRouting`: a routed step's outcome is recorded last (`routing_policy::outcome_event`).
 pub fn advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Vec<NewEvent> {
     let mut events = try_advance(ctx, run, step).unwrap_or_default();
-    events.extend(crate::routing_policy::outcome_event(ctx, step));
+    crate::routing_policy::append_outcome(ctx, step, &mut events);
     events
 }
 
@@ -3504,6 +3507,12 @@ mod tests {
         let card = json!({"id": "card-1", "project": "demo", "title": "Route me", "lane": "backlog",
             "assignee": {"harness": "codex"}, "assignment_explicit": explicit, "autopilot": true});
         world.view.put(&crate::entities::card::Card::from_v1(&card).unwrap());
+        let worker = json!({"id": "alpha", "machine": "mac", "harnesses": ["codex", "claude"], "projects": ["demo"],
+            "capacity": 1});
+        world
+            .view
+            .put(&crate::entities::worker::Worker::from_v1(&worker).unwrap());
+        world.view.seen.insert("alpha".to_string(), world.now);
         let lane = json!({"card_id": "card-1", "assignee": {"harness": "codex"}, "autopilot": true});
         let body = json!({"project": "demo", "idea": "Route me", "idempotency_key": "lane-1",
             "brain_harness": "codex", "source": "kanban:card-1"});
@@ -3545,7 +3554,7 @@ mod tests {
         assert_eq!(fields.id, planner.id());
         assert_eq!(
             fields.set[crate::routing_policy::STEP_KEY]["outcomes"],
-            json!([{"attempt": 1, "status": "succeeded", "harness": "claude", "route": "claude", "findings": false,
+            json!([{"attempt": 1, "status": "succeeded", "outcome": "succeeded", "harness": "claude", "route": "claude", "findings": false,
                 "category": null}])
         );
 

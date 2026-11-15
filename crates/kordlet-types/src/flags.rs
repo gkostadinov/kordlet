@@ -117,9 +117,9 @@ impl Flag {
             // and `memory.db` with its retrievals stays beside the journal: no row v1 reads differs.
             Flag::MemoryBriefs => Exact,
             Flag::PlanDedupe => Degrade,
-            // A routed step carries a harness v1 allows and would itself pick (its fallback moves Auto steps between
-            // the same harnesses), plus a `role_route` record v1 never reads: v1 claims and runs it as any other.
-            Flag::RoleRouting => Exact,
+            // v1 picks a card's reviewer against the card's assigned harness, not the one a routed implementation ran
+            // on: the handback aligns the assignee with that implementation (`mirror_map::routing`).
+            Flag::RoleRouting => Degrade,
             Flag::WorkflowTemplates => Park,
         }
     }
@@ -310,7 +310,7 @@ mod tests {
             ("stall_watchdog", "exact"),
             ("time_ledger", "exact"),
             ("plan_dedupe", "degrade"),
-            ("role_routing", "exact"),
+            ("role_routing", "degrade"),
         ];
         let actual: Vec<(&str, &str)> = Flag::ALL.iter().map(|f| (f.as_str(), f.handback().as_str())).collect();
         assert_eq!(actual, expected);

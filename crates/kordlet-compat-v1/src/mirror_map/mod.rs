@@ -7,6 +7,7 @@ pub mod landing;
 pub mod lead;
 pub mod link;
 pub mod quota;
+pub mod routing;
 pub mod templates;
 pub mod waits;
 
@@ -22,6 +23,7 @@ pub fn maps() -> Vec<Box<dyn crate::mirror::MirrorMap>> {
         lead::map(),
         dedupe::map(),
         templates::map(),
+        routing::map(),
     ]
 }
 
@@ -37,6 +39,7 @@ pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     all.extend(lead::projection());
     all.extend(dedupe::projection());
     all.extend(templates::projection());
+    all.extend(routing::projection());
     all
 }
 
@@ -52,5 +55,6 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     all.extend(lead::async_projection());
     all.extend(dedupe::async_projection());
     all.extend(templates::async_projection());
+    all.extend(routing::async_projection());
     all
 }
