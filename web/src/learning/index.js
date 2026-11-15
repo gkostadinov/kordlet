@@ -1,6 +1,7 @@
 // Learning (BUILD_PLAN P10-04): what the self-improvement loop did, in four lists — learned (held past the canary
 // window), trying (still inside it), every change, and what was reverted — each change with an undo while it is
-// the scope's current state (`/api/v2/learning/*`).
+// the scope's current state (`/api/v2/learning/*`). Above them, per scope, what the eval role observes (P7-08): its
+// cases, the volume the gate needs, the time to a first decision, and why it only observes.
 
 import { el, region, toast } from "../shell/index.js";
 
@@ -32,6 +33,99 @@ export function reasonText(reason) {
   return { promoted: "Promoted by the gate", rolled_back: "Rolled back by a monitor", owner: "Changed by you" }[reason] ?? reason;
 }
 
+/** How many of something, with the plural only when it is not one. @param {number} n @param {string} one */
+const count = (n, one) => `${n} ${n === 1 ? one : `${one}s`}`;
+
+/** A wait in days, in rough words: "about 3 weeks". @param {number} days */
+export function durationText(days) {
+  if (days < 1.5) return "about a day";
+  if (days < 14) return `about ${Math.round(days)} days`;
+  if (days < 60) return `about ${Math.round(days / 7)} weeks`;
+  return `about ${Math.round(days / 30)} months`;
+}
+
+/** When the gate could make its first decision, in words. @param {any} o what the eval role observed */
+export function decisionText(o) {
+  const d = o?.est_days_to_decision;
+  if (d === 0) return "enough cases for a first decision now";
+  if (typeof d === "number" && Number.isFinite(d) && d > 0) return `${durationText(d)} to the first decision`;
+  return "not enough cases yet for a first decision at this pace";
+}
+
+/** The cases of a scope in one line: how many, how they are split, and when a first decision could come. @param {any} o */
+export function casesText(o) {
+  const n = Number(o?.cases ?? 0);
+  if (!n) return `No cases yet · ${decisionText(o)}`;
+  const split = `${o.dev ?? 0} to learn from, ${o.gate ?? 0} held back for checking, ${o.sealed ?? 0} sealed`;
+  return `${count(n, "case")} (${split}) · ${decisionText(o)}`;
+}
+
+/** What state the cases are in, and how many came from v1. @param {any} o */
+export function stateText(o) {
+  return [
+    o?.admitted ? `${o.admitted} ready to replay` : "",
+    o?.pending ? `${o.pending} waiting for a check` : "",
+    o?.regression_only ? `${o.regression_only} for regression checks only` : "",
+    o?.refused ? `${o.refused} not usable` : "",
+    o?.v1_builtin ? `${o.v1_builtin} from v1 history (a baseline only)` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+/** The volume the power test reads, against what the gate needs. @param {any} o */
+export function volumeText(o) {
+  const rate = Number(o?.replay_per_window ?? 0);
+  const per = rate > 0 && rate < 1 ? "Less than 1 replay case" : count(Math.round(rate), "replay case");
+  return `${per} every 4 weeks; the gate needs ${o?.min_cases ?? "?"}.`;
+}
+
+/** Why a mode the owner asked for is not running, from the role's note ("shadow: refused, ..."). @param {string | null | undefined} requested */
+export function refusalText(requested) {
+  if (!requested) return "";
+  const [mode, ...rest] = String(requested).split(":");
+  const why = rest.join(":").trim();
+  if (/custody isolation/.test(why)) {
+    return `You asked for ${mode}. It is refused: the cases held back for checking are not kept apart from sessions on this machine.`;
+  }
+  if (/not served/.test(why)) return `You asked for ${mode}. This release does not run it yet.`;
+  return `You asked for ${mode}. It is not running: ${why || "no reason recorded"}.`;
+}
+
+/** What the scope runs in, in words. @param {any} o */
+export function modeText(o) {
+  if (o?.mode === "off") return "Off for this scope.";
+  if (o?.mode === "observe") return "Only observing: Kordlet collects cases and changes nothing.";
+  return o?.mode ? `Running in ${o.mode}.` : "";
+}
+
+/**
+ * The page-wide notice when learning can only observe: this host does not keep the checking cases apart from
+ * sessions, so shadow and auto are refused everywhere.
+ * @param {any} answer the scopes answer
+ */
+export function custodyNotice(answer) {
+  if (!answer?.custody || answer.custody === "isolated") return "";
+  return (
+    "Learning only observes here. The cases held back for checking are not kept apart from sessions on this machine " +
+    "(no custody isolation), so shadow and auto are refused."
+  );
+}
+
+/** Every line said under a scope about what the eval role observed. @param {any} o */
+export function observedLines(o) {
+  if (!o) return ["Nothing observed yet."];
+  return [
+    casesText(o),
+    stateText(o),
+    o.cases ? volumeText(o) : "",
+    modeText(o),
+    refusalText(o.requested),
+    o.weaknesses ? `${count(o.weaknesses, "weak spot")} found in the cases to learn from.` : "",
+    o.skipped_model_steps ? `${count(o.skipped_model_steps, "step")} skipped: no model is set up for learning.` : "",
+  ].filter(Boolean);
+}
+
 /** @param {import("../../app.js").App} app */
 export function register(app) {
   const host = region(app, "learning");
@@ -49,7 +143,9 @@ export function register(app) {
         return;
       }
       const rows = answer.scopes ?? [];
+      const notice = custodyNotice(answer);
       scopes.replaceChildren(
+        ...(notice ? [el("p", { class: "learning-notice", role: "note", text: notice })] : []),
         el("p", { class: "isolation", text: isolationText(answer.isolation) }),
         rows.length
           ? el(
@@ -60,6 +156,11 @@ export function register(app) {
                   el("strong", { text: String(r.scope) }),
                   el("span", { text: ` ${r.proposed} proposed, ${r.decided} decided, ${r.passed} passed` }),
                   el("p", { class: "muted", text: `Power: ${powerText(r.power_curve)}` }),
+                  el(
+                    "ul",
+                    { class: "scope-observed", "aria-label": "What learning sees in this scope" },
+                    observedLines(r.observed).map((line) => el("li", { text: line })),
+                  ),
                 ]),
               ),
             )

@@ -165,6 +165,58 @@ test("the phone inbox lists each stop once and says what approving takes here", 
   assert.deepEqual(inboxItems(null, null, true, "https://k.example"), []);
 });
 
+import { needsUnlock, preferenceItems } from "../src/screens/inbox/model.ts";
+
+test("a rule the owner said waits in the inbox with its quote and a Confirm that only a tap on an unlocked phone sends", () => {
+  const preferences = {
+    items: [
+      { id: "PR-0123456789ab", scope: "global", quote: "Never push to main without a review.", source: "message:m-41", status: "unconfirmed", at_us: 5 },
+      { id: "PR-confirmed", scope: "global", quote: "Old rule", source: "message:m-1", status: "confirmed", at_us: 1 },
+      { id: "PR-2", scope: "project:demo", quote: "Use pnpm here.", source: "message:m-42", status: "unconfirmed", at_us: 6 },
+    ],
+  };
+  const approvals = { approvals: [{ id: "a2", tier: "T2", kind: "deploy.run", targets: ["env:staging"], subject: "Deploy" }] };
+  const unlocked = inboxItems(null, approvals, true, "https://k.example", preferences);
+  assert.deepEqual(unlocked.map((i) => i.id), ["approval-a2", "preference-PR-0123456789ab", "preference-PR-2"], "approvals first; confirmed rules are gone");
+  const [, rule, project] = unlocked;
+  assert.equal(rule.title, "“Never push to main without a review.”", "the quote is the title, in the owner's words");
+  assert.equal(rule.why, "You said this. From one of your messages. Applies everywhere. Confirm to keep it as your rule.");
+  assert.match(project.why, /Applies to project demo/);
+  assert.doesNotMatch(rule.title + rule.why, /PR-|message:/, "no raw ids or locators as words");
+  assert.equal(buttonLabel(rule), "Confirm");
+  assert.equal(needsUnlock(rule), false);
+  const locked = preferenceItems(preferences, false);
+  assert.equal(buttonLabel(locked[0]), "Unlock to confirm");
+  assert.equal(needsUnlock(locked[0]), true, "a locked phone cannot confirm");
+  assert.deepEqual(preferenceItems(null, true), []);
+  assert.deepEqual(preferenceItems({ items: [{ id: "PR-x", quote: " " }] }, true), [], "an empty quote is not offered");
+});
+
+test("confirming a rule again is the same request; the same rule offered again later is a new one", () => {
+  const offer = (at_us) =>
+    preferenceItems({ items: [{ id: "PR-1", scope: "global", quote: "Ask first.", source: "message:m", status: "unconfirmed", at_us }] }, true)[0];
+  assert.equal(actionKey(offer(5)), actionKey(offer(5)));
+  assert.notEqual(actionKey(offer(5)), actionKey(offer(9)));
+  assert.match(actionKey(offer(5)), /^[A-Za-z0-9._:-]{8,128}$/);
+});
+
+test("the phone's confirm is a keyed POST to the preference", async () => {
+  const calls = [];
+  const live = createLive(
+    { url: "https://k.example", token: "t" },
+    async (url, init) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ status: "confirmed", fact_id: "F-1" }), { status: 200 });
+    },
+  );
+  const [item] = preferenceItems({ items: [{ id: "PR-1", scope: "global", quote: "Ask first.", source: "message:m", status: "unconfirmed", at_us: 5 }] }, true);
+  await live.api.confirmPreference(item.action.preferenceId, actionKey(item));
+  assert.equal(calls[0].url, "https://k.example/api/v2/memory/preferences/PR-1/confirm");
+  assert.equal(calls[0].init.method, "POST");
+  assert.equal(calls[0].init.headers["idempotency-key"], actionKey(item));
+  live.stop?.();
+});
+
 import { palette, schemeOf } from "../src/theme/index.ts";
 import { tokens } from "../src/theme/tokens.ts";
 

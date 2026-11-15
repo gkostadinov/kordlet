@@ -108,6 +108,10 @@ export function createClient(options = {}) {
     getRun: (id) => call("GET", `/api/v2/runs/${encodeURIComponent(id)}`),
     /** @param {string} cardId @param {SteerRequest} body @param {string} [key] @returns {Promise<SteerView>} */
     steer: (cardId, body, key) => call("POST", `/api/v2/cards/${encodeURIComponent(cardId)}/steers`, { body, key }),
+    /** The owner's preferences waiting for a confirm (owner only). @returns {Promise<unknown>} */
+    preferences: () => call("GET", "/api/v2/memory/preferences"),
+    /** Confirms preference `id`: only ever from the owner's tap. @param {string} id @param {string} [key] @returns {Promise<unknown>} */
+    confirmPreference: (id, key) => call("POST", `/api/v2/memory/preferences/${encodeURIComponent(id)}/confirm`, { body: {}, key }),
     call,
   };
 }

@@ -1,8 +1,11 @@
 // The needs-you inbox on the phone (BUILD_PLAN P10-05): every place the work waits for the owner, from the stops and
 // the approvals, each with one action. The same rules as the web inbox: a run with an owner stop is listed once, by
-// its stop; an approval says what approving it takes on this device (`../approvals/policy.ts`).
+// its stop; an approval says what approving it takes on this device (`../approvals/policy.ts`). A rule the owner said,
+// waiting for their OK (`GET /api/v2/memory/preferences`), is listed with its quote and a Confirm button: nothing
+// confirms it but that tap, on an unlocked device.
 
 import { approveAction, type ApproveAction } from "../approvals/policy.ts";
+import { pendingPreferences, preferenceWords } from "../../../../web/core/preferences.js";
 
 /** One inbox item. */
 export interface InboxItem {
@@ -11,23 +14,48 @@ export interface InboxItem {
   why: string;
   /**
    * What tells this time the work waits apart from an earlier one at the same place: the stop's own id (a new stop
-   * each time), the blocked step with its attempt and the time the run blocked, or the approval's id.
+   * each time), the blocked step with its attempt and the time the run blocked, the approval's id, or the
+   * preference's id with the time it was offered.
    */
   occurrence: string;
   /** What the primary button does. */
   action:
     | { kind: "stop"; stopId: string; actionId: string; label: string }
     | { kind: "retry"; runId: string; jobId: string }
-    | { kind: "approve"; approvalId: string; tier: string; how: ApproveAction };
+    | { kind: "approve"; approvalId: string; tier: string; how: ApproveAction }
+    | { kind: "confirm"; preferenceId: string; unlocked: boolean };
 }
 
 const str = (v: unknown, fallback = ""): string => (typeof v === "string" ? v : fallback);
 
 /**
- * The inbox from the `/api/v2/stops` and `/api/v2/approvals` answers, for a device that is `unlocked` or not, on the
- * controller at `base`.
+ * The owner's preferences waiting for a confirm, as inbox items, from the `/api/v2/memory/preferences` answer. The
+ * quote is the title, in the owner's own words; where it came from is the why.
  */
-export function inboxItems(stops: unknown, approvals: unknown, unlocked: boolean, base: string): InboxItem[] {
+export function preferenceItems(preferences: unknown, unlocked: boolean): InboxItem[] {
+  return pendingPreferences(preferences).map((p) => {
+    const w = preferenceWords(p);
+    return {
+      id: `preference-${p.id}`,
+      title: `“${w.quote}”`,
+      why: `You said this. ${w.source}. ${w.scope}. Confirm to keep it as your rule.`,
+      occurrence: `${p.id}|${p.at_us ?? ""}`,
+      action: { kind: "confirm", preferenceId: p.id, unlocked },
+    };
+  });
+}
+
+/**
+ * The inbox from the `/api/v2/stops`, `/api/v2/approvals` and `/api/v2/memory/preferences` answers, for a device that
+ * is `unlocked` or not, on the controller at `base`.
+ */
+export function inboxItems(
+  stops: unknown,
+  approvals: unknown,
+  unlocked: boolean,
+  base: string,
+  preferences: unknown = null,
+): InboxItem[] {
   const out: InboxItem[] = [];
   const s = (stops ?? {}) as { owner_stops?: unknown[]; stops?: unknown[] };
   const owner = Array.isArray(s.owner_stops) ? (s.owner_stops as Record<string, any>[]) : [];
@@ -65,6 +93,7 @@ export function inboxItems(stops: unknown, approvals: unknown, unlocked: boolean
       action: { kind: "approve", approvalId: id, tier: str(ap.tier), how: approveAction(str(ap.tier), unlocked, base, id) },
     });
   }
+  out.push(...preferenceItems(preferences, unlocked));
   return out;
 }
 
@@ -103,5 +132,13 @@ export function buttonLabel(item: InboxItem): string {
         sheet: "Approve with a passkey",
         human: "Do it yourself",
       }[item.action.how.kind];
+    case "confirm":
+      return item.action.unlocked ? "Confirm" : "Unlock to confirm";
   }
+}
+
+/** Whether an item's button cannot be tapped on this device as it is. */
+export function needsUnlock(item: InboxItem): boolean {
+  const a = item.action;
+  return (a.kind === "approve" && a.how.kind === "unlock") || (a.kind === "confirm" && !a.unlocked);
 }

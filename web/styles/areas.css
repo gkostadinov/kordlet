@@ -36,3 +36,13 @@
 .pill { padding: 0 var(--space-2); border-radius: var(--radius-pill); background: var(--queued-bg); font-size: var(--font-size-sm); }
 .pill.ok { background: var(--success-bg); color: var(--success); }
 .pill.warn { background: var(--attention-bg); color: var(--attention); }
+.preferences { display: grid; gap: var(--space-3); list-style: none; padding: 0; max-width: 900px; }
+.preference { background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--attention);
+  border-radius: var(--radius-sm); padding: var(--space-3); display: grid; gap: var(--space-2); }
+.preference[data-confirmed] { border-left-color: var(--accent); }
+.preference p { margin: 0; }
+.preference-quote { margin: 0; font-size: var(--font-size-md, 1rem); white-space: pre-wrap; overflow-wrap: anywhere; }
+.preference .actions { display: flex; gap: var(--space-2); }
+.preference-status.error { color: var(--failed); }
+.learning-notice { border-left: 3px solid var(--attention); padding-left: var(--space-3); }
+.scope-observed { margin: var(--space-1) 0 0; padding-left: var(--space-4); }

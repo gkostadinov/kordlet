@@ -3,7 +3,8 @@ import { RefreshControl, Text, View } from "react-native";
 import { Button, colors, Empty, Loading, Note, s, Screen } from "../../components/ui";
 import { useSession } from "../../lib/session";
 import { useLive } from "../../stream/useLive";
-import { actionKey, buttonLabel, inboxItems, type InboxItem } from "../../screens/inbox/model";
+import { actionKey, buttonLabel, inboxItems, needsUnlock, type InboxItem } from "../../screens/inbox/model";
+import { confirmFailure, PREFERENCES_TITLE } from "../../../../web/core/preferences.js";
 import { approveAction, declineAllowed } from "../../screens/approvals/policy";
 import { openApprovalSheet } from "../../screens/approvals/sheet";
 import { enablePush } from "../../push/notifications";
@@ -15,6 +16,7 @@ export default function Inbox() {
   const { live, error: liveError, changes } = useLive();
   const [items, setItems] = useState<InboxItem[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [prefError, setPrefError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [push, setPush] = useState<string | null>(null);
@@ -36,12 +38,25 @@ export default function Inbox() {
     setLoading(true);
     try {
       // Both must answer: an inbox that could not be read is never shown as empty.
-      const [stops, approvals] = await Promise.all([
+      // The rules waiting for the owner's OK are read too; a controller without memory simply has none, and any
+      // other failure is said, so a missing list never reads as "nothing waiting".
+      const [stops, approvals, preferences] = await Promise.all([
         live.api.call("GET", "/api/v2/stops"),
         live.api.call("GET", "/api/v2/approvals"),
+        live.api.preferences().then(
+          (answer: unknown) => ({ answer, failed: null as string | null }),
+          (e: unknown) => ({
+            answer: null,
+            failed:
+              (e as { code?: unknown })?.code === "memory_unavailable"
+                ? null
+                : `Could not read the rules waiting for your OK: ${e instanceof Error ? e.message : String(e)}`,
+          }),
+        ),
       ]);
       if (!mounted.current || mine !== generation.current) return;
-      setItems(inboxItems(stops, approvals, !locked, connection.url));
+      setItems(inboxItems(stops, approvals, !locked, connection.url, preferences.answer));
+      setPrefError(preferences.failed);
       setError(null);
     } catch (e) {
       if (!mounted.current || mine !== generation.current) return;
@@ -71,6 +86,14 @@ export default function Inbox() {
             body: { action: a.actionId },
             key,
           });
+        } else if (a.kind === "confirm") {
+          // Only this tap confirms, and only on an unlocked device, checked now rather than at the last read.
+          if (locked) throw new Error("Unlock this device first.");
+          try {
+            await live.api.confirmPreference(a.preferenceId, key);
+          } catch (e) {
+            throw new Error(confirmFailure(e).text);
+          }
         } else if (a.kind === "retry") {
           await live.api.call("POST", `/api/v1/runs/${encodeURIComponent(a.runId)}/retry`, {
             body: { job_id: a.jobId, idempotency_key: key },
@@ -135,32 +158,38 @@ export default function Inbox() {
       {push && <Note>{push}</Note>}
       {liveError && <Note tone="error">{liveError}</Note>}
       {error && <Note tone="error">{error}</Note>}
+      {prefError && <Note tone="error">{prefError}</Note>}
       {!items ? (
         liveError || error ? null : <Loading />
       ) : items.length ? (
-        items.map((item) => (
-          <View key={item.id} style={[s.card, { gap: 8 }]}>
-            <Text style={s.cardTitle}>{item.title}</Text>
-            {!!item.why && <Text style={s.bodyMuted}>{item.why}</Text>}
-            <View style={{ flexDirection: "row", gap: 8 }}>
-              <Button
-                title={buttonLabel(item)}
-                busy={busy === item.id}
-                disabled={busy !== null || (item.action.kind === "approve" && item.action.how.kind === "unlock")}
-                onPress={() => void act(item)}
-              />
-              {item.action.kind === "approve" && (
+        items.map((item, i) => (
+          <View key={item.id} style={{ gap: 8 }}>
+            {item.action.kind === "confirm" && items[i - 1]?.action.kind !== "confirm" && (
+              <Text style={s.sectionHeading}>{PREFERENCES_TITLE}</Text>
+            )}
+            <View style={[s.card, { gap: 8 }]}>
+              <Text style={s.cardTitle}>{item.title}</Text>
+              {!!item.why && <Text style={s.bodyMuted}>{item.why}</Text>}
+              <View style={{ flexDirection: "row", gap: 8 }}>
                 <Button
-                  title="Decline"
-                  variant="secondary"
-                  disabled={!declineAllowed(!locked) || busy !== null}
-                  onPress={() => void act(item, true)}
+                  title={buttonLabel(item)}
+                  busy={busy === item.id}
+                  disabled={busy !== null || needsUnlock(item)}
+                  onPress={() => void act(item)}
                 />
-              )}
+                {item.action.kind === "approve" && (
+                  <Button
+                    title="Decline"
+                    variant="secondary"
+                    disabled={!declineAllowed(!locked) || busy !== null}
+                    onPress={() => void act(item, true)}
+                  />
+                )}
+              </View>
             </View>
           </View>
         ))
-      ) : (
+      ) : prefError ? null : (
         <Empty title="Nothing needs you" text="Kordlet will tell you when something does." icon="check" />
       )}
     </Screen>
