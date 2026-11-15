@@ -1,6 +1,6 @@
 //! The mirror maps of `ActiveTimeBudget` (P4-02), `LinkV2` (P4-09), `QuotaDispatch` (P5-02), `PlanDedupe` (P4-12) and
-//! `WorkflowTemplates` (P8-04), and the exact `MemoryBriefs` (P6-02): the flagged state is built in a view, the map's
-//! handback events are applied, and v1's own controller code carries on from the rows (`p4_mirror_maps_v1.py`).
+//! `WorkflowTemplates` (P8-04), and the exact `MemoryBriefs` (P6-02) and `RoleRouting` (P5-07): the flagged state is
+//! built in a view, the map's handback events are applied, and v1's own controller code carries on from the rows (`p4_mirror_maps_v1.py`).
 
 use std::io::Write as _;
 use std::path::Path;
@@ -352,4 +352,27 @@ fn a_job_carrying_a_memory_brief_is_one_v1_claims_like_any_other() {
     assert!(r[0] == json!("job-1") || r[1] == json!("job-1"), "{r:?}");
     assert_eq!(r[2]["status"], "running");
     assert_eq!(r[2]["attempt"], json!(1));
+}
+
+#[test]
+fn a_job_routed_by_role_routing_is_one_v1_claims_like_any_other() {
+    // `RoleRouting` is exact: a routed step carries a harness v1 allows and a `role_route` record v1 never reads.
+    let mut view = MemView::new();
+    view.put(&worker("w1", 1));
+    view.put(&run("run-1", "implementing", "2026-01-01T00:00:00+00:00"));
+    let record = json!({"role": "lead", "pinned": false, "explored": false, "draw": 0.5, "v1_harness": "codex",
+        "harness": "claude", "decision": {"candidates": [
+            {"id": "claude", "executor": "claude", "provider": "claude-code", "model": "unknown", "account": "unknown",
+             "node": "unknown"},
+            {"id": "codex", "executor": "codex", "provider": "codex", "model": "unknown", "account": "unknown",
+             "node": "unknown"}],
+        "propensities": [0.975, 0.025], "chosen": 0, "policy_version": "builtin-1"}});
+    view.put(&job("job-1", "run-1", "queued", json!({ "role_route": record })));
+    let ops = json!([{"op": "claim", "worker": "w1"}, {"op": "claim", "worker": "w1"}, {"op": "job", "job": "job-1"}]);
+    let r = v1(projects(), &rows(&view, None), NOW, ops);
+    assert!(r[0] == json!("job-1") || r[1] == json!("job-1"), "{r:?}");
+    assert_eq!(
+        (r[2]["status"].as_str(), r[2]["harness"].as_str()),
+        (Some("running"), Some("claude"))
+    );
 }

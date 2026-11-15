@@ -724,6 +724,9 @@ pub struct StepOptions {
     /// The executor whose kit layers rendered the prompt (`prompts::render_step_marked`), stored on the step as
     /// `kit_executor` so its claim records that kit; `None` (the builtin kit, or fixed text) stores nothing.
     pub kit_executor: Option<String>,
+    /// `RoleRouting`: the routing decision that chose `harness` (`routing_policy::route_step`), stored on the step
+    /// under `routing_policy::STEP_KEY`; `None` stores nothing.
+    pub role_route: Option<Value>,
 }
 
 /// v1 `_job` (`controller.py:181-214`): the new queued step and its events (`job.queued`, and the run's frozen
@@ -832,6 +835,9 @@ pub fn job(
         doc.insert("evidence_only".into(), Value::Bool(true));
     }
     crate::prompts::mark(&mut doc, opts.kit_executor);
+    if let Some(record) = opts.role_route {
+        doc.insert(crate::routing_policy::STEP_KEY.into(), record);
+    }
     if stage == "merge" {
         let named = if py::truthy(run.get("publication_title")) {
             run.get("publication_title").clone()
@@ -1052,12 +1058,23 @@ pub fn submit(
     let idea_text = run.str("idea").to_string();
     put_message(ctx, &mut out, &run_id, "user", &idea_text);
     let vars = plan_brief_vars(&p, &idea_text)?;
+    // `RoleRouting`: an Auto card's planner takes the brain's route; an external plan runs no planner session.
+    let routed = if external.is_null() {
+        crate::routing_policy::route_step(ctx, &run.cur, "plan", Some(&brain), &allowed)
+    } else {
+        None
+    };
+    let (planner_harness, role_route) = match routed {
+        Some((harness, record)) => (harness, Some(record)),
+        None => (brain.clone(), None),
+    };
     let (rendered, kit_executor) =
-        crate::prompts::render_step_marked(ctx, &run.cur, &brain, &PromptVars::PlanBrief(vars));
+        crate::prompts::render_step_marked(ctx, &run.cur, &planner_harness, &PromptVars::PlanBrief(vars));
     let prompt = rendered.text;
     let planner_opts = StepOptions {
-        harness: Some(brain.clone()),
+        harness: Some(planner_harness),
         kit_executor,
+        role_route,
         ..StepOptions::default()
     };
     let mut planner = on_top_mut(ctx, &mut out, |ctx, out| {
@@ -1285,8 +1302,12 @@ fn retry_advice_of(
 }
 
 /// v1 `_advance` (`controller.py:1477-1540`). The view must already hold the step's completion.
+///
+/// `RoleRouting`: a routed step's outcome is recorded last (`routing_policy::outcome_event`).
 pub fn advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Vec<NewEvent> {
-    try_advance(ctx, run, step).unwrap_or_default()
+    let mut events = try_advance(ctx, run, step).unwrap_or_default();
+    events.extend(crate::routing_policy::outcome_event(ctx, step));
+    events
 }
 
 /// [`advance`], with the error v1 raises (and that rolls back the worker's completion).
@@ -3475,5 +3496,89 @@ mod tests {
             let run = world.run(&id).to_v1();
             assert_eq!(run["source"].as_str().map(str::len), Some(kept));
         }
+    }
+
+    /// Submits a lane run for card `card-1` (Auto unless `explicit`) with `flags`, and answers its id.
+    fn submit_lane(world: &mut World, flags: kordlet_types::Flags, explicit: bool) -> String {
+        world.flags = flags;
+        let card = json!({"id": "card-1", "project": "demo", "title": "Route me", "lane": "backlog",
+            "assignee": {"harness": "codex"}, "assignment_explicit": explicit, "autopilot": true});
+        world.view.put(&crate::entities::card::Card::from_v1(&card).unwrap());
+        let lane = json!({"card_id": "card-1", "assignee": {"harness": "codex"}, "autopilot": true});
+        let body = json!({"project": "demo", "idea": "Route me", "idempotency_key": "lane-1",
+            "brain_harness": "codex", "source": "kanban:card-1"});
+        let decision = world
+            .decide(Command::Run(RunCmd::Submit {
+                body: body.as_object().cloned().unwrap(),
+                terminal_permissions: None,
+                lane_context: Some(lane),
+            }))
+            .unwrap();
+        match decision.reply {
+            Reply::V1(run) => run["id"].as_str().unwrap().to_string(),
+            other => panic!("unexpected reply {other:?}"),
+        }
+    }
+
+    // P5-07: with `RoleRouting` on, an Auto card's planner takes the brain's route (Claude Code first, though the card
+    // asked for Codex) and records its decision; a card whose owner chose Codex keeps it; with the flag off the
+    // planner is v1's. The routed planner's outcome is recorded by `advance`, after everything else it decides.
+    #[test]
+    fn role_routing_routes_an_auto_cards_planner_and_advance_records_its_outcome() {
+        let on = kordlet_types::Flags::from_iter([kordlet_types::Flag::RoleRouting]);
+        let mut world = World::new();
+        let run_id = submit_lane(&mut world, on.clone(), false);
+        let planner = world.step_of(&run_id, "plan");
+        assert_eq!(planner.harness.as_deref(), Some("claude"));
+        let record = planner.to_v1()[crate::routing_policy::STEP_KEY].clone();
+        assert_eq!((&record["role"], &record["pinned"]), (&json!("brain"), &json!(false)));
+        let decision: kordlet_types::RouteDecision = serde_json::from_value(record["decision"].clone()).unwrap();
+        assert!(decision.validate().is_ok());
+        let plan = json!({"summary": "S", "tasks": [{"id": "a", "title": "A", "prompt": "P", "harness": "codex"}]});
+        let done = world.record(planner.id(), json!({"ok": true, "summary": plan.to_string()}));
+        let run = world.run(&run_id);
+        let events = advance(&mut world.ctx(), &run, &done);
+        let last = events.last().expect("events");
+        let kordlet_types::Event::Fields(fields) = &last.event else {
+            panic!("the outcome is a field change");
+        };
+        assert_eq!(fields.id, planner.id());
+        assert_eq!(
+            fields.set[crate::routing_policy::STEP_KEY]["outcomes"],
+            json!([{"attempt": 1, "status": "succeeded", "harness": "claude", "route": "claude", "findings": false,
+                "category": null}])
+        );
+
+        let mut chosen = World::new();
+        let run_id = submit_lane(&mut chosen, on, true);
+        let planner = chosen.step_of(&run_id, "plan");
+        assert_eq!(planner.harness.as_deref(), Some("codex"));
+        assert_eq!(planner.to_v1()[crate::routing_policy::STEP_KEY]["pinned"], json!(true));
+
+        let mut off = World::new();
+        let run_id = submit_lane(&mut off, kordlet_types::Flags::none(), false);
+        let planner = off.step_of(&run_id, "plan");
+        assert_eq!(planner.harness.as_deref(), Some("codex"));
+        assert!(planner.to_v1().get(crate::routing_policy::STEP_KEY).is_none());
+    }
+
+    // A run that is not a card's lane run is never routed: with the flag on, every document it writes is
+    // byte-identical to parity mode's, and the entropy it draws is the same.
+    #[test]
+    fn role_routing_leaves_a_run_without_a_card_byte_identical() {
+        let docs = |flags: kordlet_types::Flags| {
+            let mut world = World::new();
+            world.flags = flags;
+            world.submit(json!({"brain_harness": "claude"})).unwrap();
+            let mut all: Vec<Value> = Vec::new();
+            for kind in [run::KIND, step::KIND] {
+                all.extend(world.view.docs_of(&kind).map(|d| d.doc.clone()));
+            }
+            (all, world.entropy.0)
+        };
+        assert_eq!(
+            docs(kordlet_types::Flags::from_iter([kordlet_types::Flag::RoleRouting])),
+            docs(kordlet_types::Flags::none())
+        );
     }
 }

@@ -706,11 +706,14 @@ pub(crate) mod fixtures {
             }
             let id = opts.job_id.unwrap_or_else(|| new_id("job", ctx.now, ctx.entropy));
             let cycle = opts.cycle.or_else(|| run.cycle.get().copied()).unwrap_or(0);
-            let doc = json!({"id": id, "run_id": run.id(), "project": run.project(), "stage": stage,
+            let mut doc = json!({"id": id, "run_id": run.id(), "project": run.project(), "stage": stage,
                 "title": opts.title.unwrap_or_else(|| capitalize(stage)), "prompt": prompt, "harness": opts.harness,
                 "status": "queued", "depends_on": opts.depends_on, "result": {}, "attempt": 0, "max_attempts": 1,
                 "worker_id": null, "lease_token": null, "lease_until": null, "created_at": now_text(ctx.now),
                 "cycle": cycle, "requirements": opts.requirements});
+            if let Some(record) = opts.role_route {
+                doc[crate::routing_policy::STEP_KEY] = record;
+            }
             let step = Step::from_v1(&doc).map_err(|_| Rejection::NotFound)?;
             let mut events = frozen;
             events.push(fields_set(crate::entities::step::KIND, &id, obj(doc), Vec::new()));

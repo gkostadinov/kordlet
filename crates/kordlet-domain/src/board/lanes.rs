@@ -17,6 +17,7 @@ use crate::entities::run::{BlockCause, Run, RunStatus, truthy};
 use crate::entities::step::Step;
 use crate::pipeline::StepOptions;
 use crate::reply::Reply;
+use crate::routing_policy;
 use crate::view::{Overlay, View};
 use kordlet_types::TsUs;
 
@@ -115,7 +116,8 @@ fn allowed_of(work: &Work<'_, '_>, card: &Doc) -> Result<Vec<String>, Rejection>
 fn implement(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -> Result<(), Rejection> {
     let run = work.run(run_id).ok_or(Rejection::NotFound)?;
     let plan = run.get("plan").and_then(Value::as_object).cloned().unwrap_or_default();
-    let tasks = seams.validate_plan(&plan, &allowed_of(work, card)?)?;
+    let allowed = allowed_of(work, card)?;
+    let tasks = seams.validate_plan(&plan, &allowed)?;
     let ids: Vec<(String, String)> = tasks
         .iter()
         .map(|task| {
@@ -139,6 +141,12 @@ fn implement(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Do
             .map(|deps| deps.iter().filter_map(|d| d.as_str().and_then(mapped)).collect())
             .unwrap_or_default();
         let run = work.run(run_id).ok_or(Rejection::NotFound)?;
+        // `RoleRouting`: an Auto card's implementation takes the lead's route instead of the planner's pick.
+        let (harness, role_route) =
+            match work.seam(|c| routing_policy::route_step(c, &run, "implement", harness.as_deref(), &allowed)) {
+                Some((routed, record)) => (Some(routed), Some(record)),
+                None => (harness, None),
+            };
         let mut job = queue(
             seams,
             work,
@@ -148,6 +156,7 @@ fn implement(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Do
             StepOptions {
                 title: text(task, "title").map(str::to_string),
                 harness,
+                role_route,
                 depends_on,
                 job_id: Some(job_id.clone()),
                 requirements: task
@@ -273,6 +282,14 @@ fn review(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) 
         let fresh = work.run(run_id).ok_or(Rejection::NotFound)?;
         advance(seams, work, &fresh, &job, true)?;
         return Ok(());
+    }
+    // `RoleRouting`: an Auto card's review that will run takes the reviewer's route (a carried approval runs nothing).
+    let mut opts = opts;
+    if let Some((routed, record)) =
+        work.seam(|c| routing_policy::route_step(c, &run, "review", opts.harness.as_deref(), &allowed))
+    {
+        opts.harness = Some(routed);
+        opts.role_route = Some(record);
     }
     let mut job = queue(seams, work, &run, "review", &prompt, opts)?;
     assign(work, &mut job, card, true);
@@ -1403,6 +1420,114 @@ mod tests {
         let prompt = review["prompt"].as_str().unwrap();
         assert!(prompt.starts_with("Independently review the exact tested card snapshot"));
         assert!(prompt.ends_with("\nTask:\nReview elsewhere"));
+    }
+
+    /// An Auto card from its planner to its review, with `flags`: the stage, harness and routing record of each step.
+    fn auto_card_steps(flags: kordlet_types::Flags, assignee: Value) -> Vec<(String, String, Value)> {
+        let mut w = World::new();
+        w.flags = flags;
+        let mut body = json!({"description": "Route me", "autopilot": false, "lane": "plan"});
+        if !assignee.is_null() {
+            body["assignee"] = assignee;
+            body["assignment_explicit"] = json!(true);
+        }
+        let id = id_of(&w.create(body).unwrap());
+        w.plan("codex");
+        w.mv(&id, "implement").unwrap();
+        let job = w.claim().unwrap();
+        w.finish(&job, true, "Finished", json!({}));
+        w.mv(&id, "test").unwrap();
+        let tests = w.claim().unwrap();
+        w.finish(&tests, true, "Finished", json!({}));
+        w.mv(&id, "review").unwrap();
+        let run = run_of(&w, &id);
+        w.steps(&run)
+            .iter()
+            .map(|s| {
+                (
+                    text(s, "stage").unwrap_or_default().to_string(),
+                    text(s, "harness").unwrap_or_default().to_string(),
+                    s.get(routing_policy::STEP_KEY).cloned().unwrap_or(Value::Null),
+                )
+            })
+            .collect()
+    }
+
+    // P5-07 with `RoleRouting` on: an Auto card's implementation takes Claude Code (the planner picked Codex), and its
+    // review the other provider; each records its decision, and they share the run's one draw. A card whose owner
+    // chose Codex keeps Codex everywhere v1 gives it, and its review keeps v1's independent pick. (This fixture's
+    // submit queues the planner itself; the routed planner is `pipeline`'s test.)
+    #[test]
+    fn role_routing_routes_an_auto_cards_steps_and_keeps_a_chosen_agent() {
+        let on = kordlet_types::Flags::from_iter([kordlet_types::Flag::RoleRouting]);
+        let steps = auto_card_steps(on.clone(), Value::Null);
+        let harnesses: Vec<(&str, &str)> = steps.iter().map(|(s, h, _)| (s.as_str(), h.as_str())).collect();
+        assert_eq!(
+            harnesses,
+            [
+                ("plan", "codex"),
+                ("implement", "claude"),
+                ("test", ""),
+                ("review", "codex")
+            ]
+        );
+        let draws: Vec<&Value> = steps
+            .iter()
+            .filter(|(_, _, r)| !r.is_null())
+            .map(|(_, _, r)| &r["draw"])
+            .collect();
+        assert_eq!(draws.len(), 2);
+        assert!(draws.iter().all(|d| *d == draws[0] && d.is_f64()), "{draws:?}");
+        for (stage, harness, record) in steps.iter().filter(|(_, _, r)| !r.is_null()) {
+            let d: kordlet_types::RouteDecision = serde_json::from_value(record["decision"].clone()).unwrap();
+            assert!(d.validate().is_ok(), "{stage}");
+            assert_eq!(&d.candidates[d.chosen].id, harness, "{stage}");
+            assert_eq!(record["pinned"], json!(false));
+        }
+        assert_eq!(
+            steps[3].2["decision"]["candidates"].as_array().map(Vec::len),
+            Some(1),
+            "independent"
+        );
+        let chosen = auto_card_steps(on, json!({"harness": "codex"}));
+        let harnesses: Vec<(&str, &str)> = chosen.iter().map(|(s, h, _)| (s.as_str(), h.as_str())).collect();
+        assert_eq!(
+            harnesses,
+            [
+                ("plan", "codex"),
+                ("implement", "codex"),
+                ("test", ""),
+                ("review", "claude")
+            ]
+        );
+        for (_, _, record) in chosen.iter().filter(|(_, _, r)| !r.is_null()) {
+            assert_eq!(
+                (
+                    &record["pinned"],
+                    &record["explored"],
+                    &record["decision"]["propensities"]
+                ),
+                (&json!(true), &json!(false), &json!([1.0]))
+            );
+        }
+    }
+
+    // With `RoleRouting` off (parity mode) every step is queued as v1 queues it: the planner's pick, v1's review rule,
+    // and no routing record anywhere.
+    #[test]
+    fn role_routing_off_queues_every_step_as_v1() {
+        let steps = auto_card_steps(kordlet_types::Flags::none(), Value::Null);
+        let harnesses: Vec<(&str, &str)> = steps.iter().map(|(s, h, _)| (s.as_str(), h.as_str())).collect();
+        assert_eq!(
+            harnesses,
+            [
+                ("plan", "codex"),
+                ("implement", "codex"),
+                ("test", ""),
+                ("review", "claude")
+            ]
+        );
+        assert!(steps.iter().all(|(_, _, r)| r.is_null()));
     }
 
     fn step_of(w: &World, run: &str, stage: &str) -> Step {

@@ -30,8 +30,12 @@ pub const MERGE_INTERRUPTIONS: usize = 3;
 pub const AVAILABILITY: [&str; 6] = ["authentication", "quota", "model", "network", "sandbox", "runtime"];
 
 /// v1 `_failure` (`controller.py:2033-2123`). The view must already hold the step's failure.
+///
+/// `RoleRouting`: a routed step's outcome is recorded last (`routing_policy::outcome_event`).
 pub fn on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Vec<NewEvent> {
-    try_on_failure(ctx, run, step).unwrap_or_default()
+    let mut events = try_on_failure(ctx, run, step).unwrap_or_default();
+    events.extend(crate::routing_policy::outcome_event(ctx, step));
+    events
 }
 
 /// [`on_failure`], with the error v1 raises (and that rolls back the worker's completion).

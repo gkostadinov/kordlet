@@ -45,6 +45,7 @@ pub enum Flag {
     StallWatchdog,
     TimeLedger,
     PlanDedupe,
+    RoleRouting,
 }
 
 /// How a flag's state is carried back to v1 at handback.
@@ -68,7 +69,7 @@ impl HandbackClass {
 
 impl Flag {
     /// Every flag, in declaration order.
-    pub const ALL: [Flag; 25] = [
+    pub const ALL: [Flag; 26] = [
         Flag::WaitsStops,
         Flag::RecoveryLadders,
         Flag::ActiveTimeBudget,
@@ -94,6 +95,7 @@ impl Flag {
         Flag::StallWatchdog,
         Flag::TimeLedger,
         Flag::PlanDedupe,
+        Flag::RoleRouting,
     ];
 
     /// The handback class of this flag.
@@ -115,6 +117,9 @@ impl Flag {
             // and `memory.db` with its retrievals stays beside the journal: no row v1 reads differs.
             Flag::MemoryBriefs => Exact,
             Flag::PlanDedupe => Degrade,
+            // A routed step carries a harness v1 allows and would itself pick (its fallback moves Auto steps between
+            // the same harnesses), plus a `role_route` record v1 never reads: v1 claims and runs it as any other.
+            Flag::RoleRouting => Exact,
             Flag::WorkflowTemplates => Park,
         }
     }
@@ -157,6 +162,7 @@ impl Flag {
             Flag::StallWatchdog => "stall_watchdog",
             Flag::TimeLedger => "time_ledger",
             Flag::PlanDedupe => "plan_dedupe",
+            Flag::RoleRouting => "role_routing",
         }
     }
 }
@@ -304,6 +310,7 @@ mod tests {
             ("stall_watchdog", "exact"),
             ("time_ledger", "exact"),
             ("plan_dedupe", "degrade"),
+            ("role_routing", "exact"),
         ];
         let actual: Vec<(&str, &str)> = Flag::ALL.iter().map(|f| (f.as_str(), f.handback().as_str())).collect();
         assert_eq!(actual, expected);
