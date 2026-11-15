@@ -630,18 +630,58 @@ pub fn parse_turn(wire: Wire, response: &Value) -> Result<ModelTurn, String> {
     }
 }
 
-/// A session's model reached through the credential broker (`crate::broker`): each turn goes over the session's own
-/// local socket, and the broker attaches the key its lease holds, checks the model and the spend cap, sends the turn
-/// to the provider and records what it used. The session holds no key, no key file and no address of the provider:
-/// its settings name the model and the wire only.
+/// How a brokered session's turn reaches the credential broker (`crate::broker`): the turn's body without any
+/// credential goes out, and the broker's answer comes back (`{"ok": true, "response", "usage"?}` or `{"ok": false,
+/// "error"}`), waiting at most `wait`. [`LocalSession`] reaches a session's own broker socket; [`FxTurns`] is the
+/// controller's side, `fx`'s control socket on the controller's host; a worker relays its sessions' turns through
+/// the controller over its worker channel (`kordlet_worker::replay_session`). No relay ever holds a key.
+pub trait TurnRelay: Send + Sync + std::fmt::Debug {
+    fn turn(&self, body: &Value, wait: Duration) -> Result<Value, String>;
+}
+
+/// A session's own broker socket (`crate::broker::serve_session`), on the broker's host.
+#[derive(Debug, Clone)]
+pub struct LocalSession {
+    pub endpoint: kordlet_net::ipc::Endpoint,
+    pub session: String,
+}
+
+impl TurnRelay for LocalSession {
+    fn turn(&self, body: &Value, wait: Duration) -> Result<Value, String> {
+        let request = serde_json::json!({"session": self.session, "body": body});
+        kordlet_net::ipc::call_within(&self.endpoint, &request, wait)
+            .map_err(|_| "the credential broker could not be reached".to_string())
+    }
+}
+
+/// `fx`'s control socket on the controller's host: the turn of the session opened for `attempt`
+/// (`kordlet_worker::fx::FxControl`, served to the controller process only).
+#[derive(Debug, Clone)]
+pub struct FxTurns {
+    pub endpoint: kordlet_net::ipc::Endpoint,
+    pub session: String,
+    pub attempt: kordlet_types::link::AttemptRef,
+}
+
+impl TurnRelay for FxTurns {
+    fn turn(&self, body: &Value, wait: Duration) -> Result<Value, String> {
+        let request = serde_json::json!({"op": "turn", "session": self.session, "attempt": self.attempt,
+            "body": body});
+        kordlet_net::ipc::call_within(&self.endpoint, &request, wait)
+            .map_err(|_| "the credential broker could not be reached".to_string())
+    }
+}
+
+/// A session's model reached through the credential broker (`crate::broker`): each turn goes through `relay`, and
+/// the broker attaches the key its lease holds, checks the model and the spend cap, sends the turn to the provider and
+/// records what it used. The session holds no key, no key file and no address of the provider: its settings name the
+/// model and the wire only.
 #[derive(Debug, Clone)]
 pub struct BrokeredModel {
-    pub session: String,
     pub wire: Wire,
     pub model: String,
     pub max_tokens: u32,
-    /// The broker's socket for this session.
-    pub endpoint: kordlet_net::ipc::Endpoint,
+    pub relay: std::sync::Arc<dyn TurnRelay>,
     /// The longest one turn may take, the provider's time included.
     pub timeout: Duration,
 }
@@ -655,6 +695,17 @@ impl BrokeredModel {
         messages: &[Message],
         tools: Tools<'_>,
     ) -> Result<(ModelTurn, Option<Usage>), String> {
+        self.turn_with_answer(system, messages, tools)
+            .map(|(turn, usage, _)| (turn, usage))
+    }
+
+    /// [`BrokeredModel::turn`], with the broker's whole answer (the session's usage so far, when the relay says).
+    pub fn turn_with_answer(
+        &self,
+        system: &str,
+        messages: &[Message],
+        tools: Tools<'_>,
+    ) -> Result<(ModelTurn, Option<Usage>, Value), String> {
         let settings = ApiProvider {
             id: String::new(),
             wire: self.wire,
@@ -668,16 +719,15 @@ impl BrokeredModel {
             account: None,
         };
         let body = turn_body(&settings, system, messages, tools);
-        let request = serde_json::json!({"session": self.session, "body": body});
-        let answer = kordlet_net::ipc::call_within(&self.endpoint, &request, self.timeout + Duration::from_secs(5))
-            .map_err(|_| "the credential broker could not be reached".to_string())?;
+        let answer = self.relay.turn(&body, self.timeout + Duration::from_secs(5))?;
         if answer.get("ok") != Some(&Value::Bool(true)) {
             let why = answer.get("error").and_then(Value::as_str).unwrap_or("refused");
             return Err(format!("the credential broker refused the turn: {why}"));
         }
         let response = answer.get("response").cloned().unwrap_or(Value::Null);
         let turn = parse_turn(self.wire, &response)?;
-        Ok((turn, usage_of(self.wire, &response)))
+        let usage = usage_of(self.wire, &response);
+        Ok((turn, usage, answer))
     }
 }
 

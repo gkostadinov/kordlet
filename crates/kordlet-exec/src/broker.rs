@@ -44,12 +44,7 @@ impl std::fmt::Debug for SecretKey {
 
 impl Drop for SecretKey {
     fn drop(&mut self) {
-        for b in self.0.iter_mut() {
-            *b = 0;
-        }
-        // Keeps the stores above from being dropped as dead (the `zeroize` crate's guarantee arrives with it as a
-        // dependency of this crate).
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        zeroize::Zeroize::zeroize(&mut self.0);
     }
 }
 
@@ -293,10 +288,25 @@ impl Broker {
         })
     }
 
+    /// What a session used so far, a turn in flight counted at its reservation; `None` for a session without a lease.
+    pub fn usage(&self, session: &str) -> Option<SessionUsage> {
+        self.sessions.get(session).map(|s| {
+            let mut usage = s.usage.clone();
+            usage.cost_usd += s.reserved_usd;
+            usage
+        })
+    }
+
     /// Sessions holding a key now.
     pub fn active(&self) -> usize {
         self.sessions.len()
     }
+}
+
+/// A session's usage as the broker answers it to a relay: `{"requests", "input_tokens", "output_tokens", "cost_usd"}`.
+pub fn usage_json(usage: &SessionUsage) -> serde_json::Value {
+    serde_json::json!({"requests": usage.requests, "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens, "cost_usd": usage.cost_usd})
 }
 
 /// Tokens a provider may count beyond a body's bytes (the tool-use preamble a provider adds to the prompt): with them,
@@ -543,8 +553,17 @@ impl TurnService {
         })
     }
 
+    /// What the session used so far.
+    pub fn usage(&self) -> Option<SessionUsage> {
+        self.broker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .usage(&self.session)
+    }
+
     /// Answers one turn request `{"session", "body"}`: `{"ok": true, "response": <the provider's JSON>}`, or
     /// `{"ok": false, "error": <why>}`. A request for another session than the one this socket serves is refused.
+
     pub fn handle(&self, req: &serde_json::Value) -> serde_json::Value {
         match self.turn(req) {
             Ok(response) => serde_json::json!({"ok": true, "response": response}),
@@ -948,11 +967,13 @@ mod tests {
 
     fn session(s: &Served, id: &str, model: &str) -> crate::apiloop::transport::BrokeredModel {
         crate::apiloop::transport::BrokeredModel {
-            session: id.into(),
             wire: crate::apiloop::transport::Wire::OpenAi,
             model: model.into(),
             max_tokens: 100,
-            endpoint: s.endpoint.clone(),
+            relay: std::sync::Arc::new(crate::apiloop::transport::LocalSession {
+                endpoint: s.endpoint.clone(),
+                session: id.into(),
+            }),
             timeout: std::time::Duration::from_secs(20),
         }
     }

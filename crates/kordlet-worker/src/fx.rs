@@ -227,7 +227,8 @@ pub const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 ///   slot or expiry is not the frame's, a provider `fx` does not send to or whose key is of another slot, and a lease
 ///   the broker refuses open nothing.
 /// - `{"op": "turn", "session", "attempt": {"step_id", "attempt"}, "body"}` carries one turn of the session opened for
-///   that attempt: the broker's answer (`{"ok": true, "response"}` or `{"ok": false, "error"}`).
+///   that attempt: the broker's answer (`{"ok": true, "response"}` or `{"ok": false, "error"}`) with the session's
+///   `usage` so far.
 /// - `{"op": "end", "session"}` ends it: `{"ok": true, "usage": {"requests", "input_tokens", "output_tokens",
 ///   "cost_usd"}}`. A session that ended on its own (its lease expired) is answered from what the sweep kept.
 ///
@@ -244,8 +245,7 @@ pub struct FxControl {
 }
 
 fn usage_json(usage: &kordlet_exec::broker::SessionUsage) -> serde_json::Value {
-    serde_json::json!({"ok": true, "usage": {"requests": usage.requests, "input_tokens": usage.input_tokens,
-        "output_tokens": usage.output_tokens, "cost_usd": usage.cost_usd}})
+    serde_json::json!({"ok": true, "usage": kordlet_exec::broker::usage_json(usage)})
 }
 
 impl FxControl {
@@ -366,7 +366,11 @@ impl FxControl {
             .service(session, &attempt)
             .ok_or("no session is open for this attempt")?;
         let body = req.get("body").cloned().unwrap_or(serde_json::Value::Null);
-        Ok(service.handle(&serde_json::json!({"session": session, "body": body})))
+        let mut answer = service.handle(&serde_json::json!({"session": session, "body": body}));
+        if let Some(usage) = service.usage() {
+            answer["usage"] = kordlet_exec::broker::usage_json(&usage);
+        }
+        Ok(answer)
     }
 
     fn end(&self, req: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -754,6 +758,7 @@ except OSError:
         assert_eq!(opened, serde_json::json!({"ok": true, "session": "sess-a"}));
         let answered = ctl.turn("sess-a", 1);
         assert_eq!(answered["ok"], true, "{answered}");
+        assert_eq!(answered["usage"]["requests"], 1, "the session's usage so far");
         assert!(answered["response"]["choices"].is_array());
         assert!(!answered.to_string().contains(CANARY));
         for (session, n) in [("sess-a", 2), ("sess-b", 1)] {
