@@ -133,6 +133,95 @@ pub fn decide(proposal: &Proposal, overlaps: &[Overlap]) -> (Verdict, Value) {
     (verdict, explain)
 }
 
+/// The lane of a card created held as a likely duplicate. It is not one of v1's lanes: the board tick never starts it
+/// (autopilot is off), the owner starts it anyway by moving it to Plan or discards it by deleting it, and the v1
+/// mirror shows it as a backlog card without autopilot (`kordlet_compat_v1::mirror_map::dedupe`).
+pub const HELD_LANE: &str = "held";
+
+/// The card and run field that holds the explain record.
+pub const RECORD: &str = "dedupe";
+
+/// What the planner is asked with `PlanDedupe` on, appended to the planner brief's task-shape paragraph (empty with the
+/// flag off, so the brief is v1's byte for byte).
+pub const PLAN_NOTE: &str = "Before planning, search the destination branch at its current head (recent commits, and the \
+files and symbols the request names) and the open tasks for the same feature; plan only what is not there yet, and \
+say in the summary what you searched and what you found. ";
+
+/// What the main brain is asked with `PlanDedupe` on, after the round's instructions.
+pub const BRAINSTORM_NOTE: &str = "\nBefore proposing a task, search the destination branch at its current head (recent \
+commits, and the files and symbols the task would touch) for the same feature; do not propose work that is already \
+there, and say in the summary what you searched and what you found.";
+
+/// The note for a prompt: `note` with the flag on, nothing with it off.
+pub fn note(on: bool, note: &'static str) -> &'static str {
+    if on { note } else { "" }
+}
+
+/// What the controller searched for a proposal, for its explain record: the cards it compared it with.
+pub fn searched_cards(project: &str, target_branch: &str) -> String {
+    let target = if target_branch.is_empty() {
+        "any target"
+    } else {
+        target_branch
+    };
+    format!(
+        "open and recently landed (within {RECENT_DAYS} days) cards of {project} on {target}, by normalised title and touch set"
+    )
+}
+
+/// The proposal of one card to be created, as its fields will be: the title, the project, the target branch and the
+/// head its plan was made at.
+pub fn card_proposal(card: &serde_json::Map<String, Value>, checked_head: &str, mut searched: Vec<String>) -> Proposal {
+    let project = s_map(card, "project").to_string();
+    let target_branch = s_map(card, "target_branch").to_string();
+    searched.push(searched_cards(&project, &target_branch));
+    Proposal {
+        project,
+        target_branch,
+        title: s_map(card, "title").to_string(),
+        touch_set: card
+            .get("touch_set")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        checked_head: checked_head.to_string(),
+        searched,
+    }
+}
+
+fn s_map<'v>(m: &'v serde_json::Map<String, Value>, key: &str) -> &'v str {
+    m.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// Checks a card about to be created and writes the outcome onto it: the explain record under [`RECORD`] either way,
+/// and for a likely duplicate the [`HELD_LANE`] with autopilot off, the autopilot asked for kept in the record.
+/// Answers the verdict. The card itself is never dropped.
+pub fn hold_if_duplicate(
+    view: &dyn View,
+    card: &mut serde_json::Map<String, Value>,
+    checked_head: &str,
+    searched: Vec<String>,
+    now: kordlet_types::TsUs,
+) -> Verdict {
+    let proposal = card_proposal(card, checked_head, searched);
+    let own = s_map(card, "id").to_string();
+    let overlaps: Vec<Overlap> = check(view, &proposal, now)
+        .into_iter()
+        .filter(|o| o.card_id != own)
+        .collect();
+    let (verdict, mut explain) = decide(&proposal, &overlaps);
+    if verdict == Verdict::Hold {
+        explain["autopilot_requested"] = card.get("autopilot").cloned().unwrap_or(Value::Null);
+        card.insert("lane".into(), json!(HELD_LANE));
+        card.insert("autopilot".into(), json!(false));
+    }
+    card.insert(RECORD.into(), explain);
+    verdict
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

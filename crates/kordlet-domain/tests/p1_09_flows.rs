@@ -2012,6 +2012,34 @@ mod brainstorm {
     }
 }
 
+mod plan_dedupe {
+    use super::*;
+
+    #[test]
+    fn with_plan_dedupe_the_main_brain_is_asked_to_search_the_destination_and_without_it_the_round_is_v1s() {
+        for on in [false, true] {
+            let mut world = World::new();
+            world.flags.set(kordlet_types::Flag::PlanDedupe, on);
+            let draft = world.create(json!({}));
+            let job = draft["active_job_id"].as_str().expect("a round").to_string();
+            let prompt = world
+                .view
+                .step(&job)
+                .expect("step")
+                .prompt
+                .get()
+                .cloned()
+                .unwrap_or_default();
+            assert_eq!(prompt.contains(kordlet_domain::dedupe::BRAINSTORM_NOTE), on);
+            assert_eq!(
+                prompt.contains("search the destination branch"),
+                on,
+                "parity: v1's round"
+            );
+        }
+    }
+}
+
 mod answers {
     use super::*;
 

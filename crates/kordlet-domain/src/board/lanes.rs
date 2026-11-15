@@ -465,7 +465,7 @@ pub(crate) fn move_card_with(
         Some(Value::String(s)) if LANES.contains(&s.as_str()) => s.clone(),
         _ => return bad("Unknown board lane"),
     };
-    let before = public_pure_on(ctx.view, ctx.config, ctx.now, board_card::raw_in(ctx.view, card_id)?)?;
+    let mut before = public_pure_on(ctx.view, ctx.config, ctx.now, board_card::raw_in(ctx.view, card_id)?)?;
     if truthy_at(&before, "deleted_at") {
         return Err(Rejection::Conflict(
             "This task is in Trash. Restore it first.".to_string(),
@@ -499,6 +499,20 @@ pub(crate) fn move_card_with(
         return Err(Rejection::Conflict(reason.to_string()));
     }
     let mut work = Work::new(ctx);
+    if text(&before, "lane") == Some(crate::dedupe::HELD_LANE) {
+        // `PlanDedupe`: the owner starts a card held as a likely duplicate anyway; it gets back the autopilot it was
+        // created with, and its record says the owner started it.
+        let mut raw = work.raw(card_id)?;
+        let mut record = raw.get(crate::dedupe::RECORD).cloned().unwrap_or_else(|| json!({}));
+        let requested = record.get("autopilot_requested").cloned().unwrap_or(Value::Null);
+        raw.insert("autopilot".to_string(), requested);
+        if let Some(map) = record.as_object_mut() {
+            map.insert("started_anyway_at".to_string(), json!(now_text(work.now())));
+        }
+        raw.insert(crate::dedupe::RECORD.to_string(), record);
+        work.put_card(raw);
+        before = public_of(&work, card_id)?;
+    }
     match lane.as_str() {
         "plan" => to_plan(seams, &mut work, card_id, before)?,
         "backlog" => {

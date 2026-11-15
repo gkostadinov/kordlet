@@ -1088,7 +1088,12 @@ pub fn submit(
     let run_id = run.id().to_string();
     let idea_text = run.str("idea").to_string();
     put_message(ctx, &mut out, &run_id, "user", &idea_text);
-    let vars = plan_brief_vars(&p, &idea_text)?;
+    let mut vars = plan_brief_vars(&p, &idea_text)?;
+    // `PlanDedupe`: the planner searches the destination for the same feature first (empty with the flag off).
+    vars.task_shape.push_str(crate::dedupe::note(
+        ctx.flags.on(kordlet_types::Flag::PlanDedupe),
+        crate::dedupe::PLAN_NOTE,
+    ));
     // `RoleRouting`: an Auto card's planner takes the brain's route; an external plan runs no planner session.
     let routed = if external.is_null() {
         crate::routing_policy::route_step(ctx, &run.cur, "plan", Some(&brain), &allowed, &Map::new())
@@ -1410,6 +1415,11 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
             run_row.set("status", json!("running"));
             run_row.set("summary", json!(py::clip(&summary, SUMMARY_LIMIT)));
             run_row.set("updated_at", json!(v1_now(ctx.now)));
+            if ctx.flags.on(kordlet_types::Flag::PlanDedupe) {
+                let git = obj_at(&Value::Object(result.clone()), &["data", "git"]);
+                let record = plan_dedupe(ctx.view, &run_row.cur, text(g(&git, "head")), &summary, ctx.now);
+                run_row.set(crate::dedupe::RECORD, record);
+            }
             run_row.put(&mut out);
             // Task ids are unique (validated), so this is v1's `{t["id"]: uid("job") for t in tasks}`.
             let mut mapped: Vec<(String, String)> = Vec::new();
@@ -1529,6 +1539,36 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
         _ => {}
     }
     Ok(out)
+}
+
+/// `PlanDedupe`: the explain record of an accepted plan, compared as one proposal (the run's request, or its card's
+/// title) with the open and recently landed cards on its target, its own card left out. The plan step records it
+/// and goes on: a card is held only when it is created (`dedupe::hold_if_duplicate`), and a plan runs because the
+/// owner or the board started that card.
+fn plan_dedupe(view: &dyn View, run: &Map<String, Value>, head: &str, said: &str, now: TsUs) -> Value {
+    let own = text(g(run, "card_id"));
+    let title = own
+        .is_empty()
+        .then(|| py::splitlines(text(g(run, "idea"))).first().map(|l| l.to_string()))
+        .flatten()
+        .or_else(|| {
+            crate::board::card::raw_in(view, own)
+                .ok()
+                .and_then(|c| c.get("title").and_then(Value::as_str).map(str::to_string))
+        })
+        .unwrap_or_default();
+    let mut card = Map::new();
+    card.insert("id".into(), json!(own));
+    card.insert("project".into(), g(run, "project").clone());
+    card.insert("target_branch".into(), g(run, "target_branch").clone());
+    card.insert("title".into(), json!(title));
+    let searched = vec![format!("planner: {}", py::clip(said, 500))];
+    let proposal = crate::dedupe::card_proposal(&card, head, searched);
+    let overlaps: Vec<crate::dedupe::Overlap> = crate::dedupe::check(view, &proposal, now)
+        .into_iter()
+        .filter(|o| o.card_id != own)
+        .collect();
+    crate::dedupe::decide(&proposal, &overlaps).1
 }
 
 /// v1's queueing of the review after a successful test (`controller.py:1515-1524`): the project's review harness (the
@@ -4137,5 +4177,30 @@ mod tests {
             "data": {"failure": {"category": "quota", "transient": true}}});
         assert!(!world.finish(review.id(), unavailable).is_empty());
         assert_eq!(world.view.step(review.id()).unwrap().status(), Some(StepStatus::Queued));
+    }
+
+    #[test]
+    fn plan_dedupe_asks_the_planner_to_search_and_records_the_plans_check_without_holding_it() {
+        let planned = |on: bool| {
+            let mut world = World::new();
+            world.flags.set(kordlet_types::Flag::PlanDedupe, on);
+            let card = json!({"id": "card-old", "project": "demo", "title": "Add CSV export", "lane": "review"});
+            world.view.put(&crate::entities::card::Card::from_v1(&card).unwrap());
+            let run_id = world.submit(json!({})).unwrap()["id"].as_str().unwrap().to_string();
+            let prompt = world.step_of(&run_id, "plan").prompt.get().cloned().unwrap_or_default();
+            world.plan(&run_id, one_task());
+            (world.run(&run_id).to_v1(), prompt, stages(&world, &run_id))
+        };
+        let (run, prompt, steps) = planned(false);
+        assert!(run.get(crate::dedupe::RECORD).is_none());
+        assert!(!prompt.contains("search the destination branch"), "parity: v1's brief");
+        assert_eq!(steps, ["plan", "implement"]);
+        let (run, prompt, steps) = planned(true);
+        assert!(prompt.contains(crate::dedupe::PLAN_NOTE));
+        let record = &run[crate::dedupe::RECORD];
+        assert_eq!(record["kind"], "plan.dedupe");
+        assert_eq!(record["checked_head"], A40);
+        assert_eq!(record["overlaps"][0]["card_id"], "card-old");
+        assert_eq!(steps, ["plan", "implement"], "a started plan goes on");
     }
 }

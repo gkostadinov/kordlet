@@ -812,6 +812,12 @@ pub fn commit_brainstorm(
         .unwrap_or_else(|| project.get("ci_autofix").cloned().unwrap_or(json!(true)));
     let assignee = assignee(ctx.view, ctx.config, &project_id, Some(&json!({"harness": harness})))?;
     let now = now_text(ctx.now);
+    // `PlanDedupe`: every card is checked against the open and recently landed cards on its target before it is
+    // created, at the head the main brain's read-only checkout read, with what the brain said it searched.
+    let dedupe = ctx
+        .flags
+        .on(kordlet_types::Flag::PlanDedupe)
+        .then(|| brainstorm_search(ctx.view, draft));
     let mut work = Work::new(ctx);
     let mut cards: Vec<Value> = Vec::new();
     for (task, (_, card_id)) in tasks.iter().zip(&ids) {
@@ -835,7 +841,7 @@ pub fn commit_brainstorm(
                     .collect()
             })
             .unwrap_or_default();
-        let card = doc_of(json!({
+        let mut card = doc_of(json!({
             "id": card_id, "project": project_id, "title": task.get("title").cloned().unwrap_or(Value::Null),
             "description": description, "lane": "backlog", "assignee": assignee,
             "assignment_explicit": false, "target_branch": target, "completion_action": action,
@@ -848,6 +854,9 @@ pub fn commit_brainstorm(
                 "revision": draft.get("revision").cloned().unwrap_or(Value::Null)},
             "approved_plan_task": Value::Object(task.clone()), "depends_on_cards": depends_on,
         }));
+        if let Some((head, searched)) = &dedupe {
+            crate::dedupe::hold_if_duplicate(work.ctx.view, &mut card, head, searched.clone(), work.ctx.now);
+        }
         work.put_card(card.clone());
         cards.push(Value::Object(card));
         work.d.events.push(event(
@@ -858,6 +867,28 @@ pub fn commit_brainstorm(
     }
     work.d.reply = Reply::V1(json!({"cards": cards}));
     Ok(work.finish())
+}
+
+/// `PlanDedupe`: the head a brainstorm's plan was made at (its run's base commit, which the read-only rounds never
+/// move) and what the main brain said it searched (its last reply, clipped).
+fn brainstorm_search(view: &dyn View, draft: &Map<String, Value>) -> (String, Vec<String>) {
+    let head = text(draft, "brain_run_id")
+        .and_then(|id| view.run(id))
+        .and_then(|run| run.base_commit.get().cloned())
+        .unwrap_or_default();
+    let said = draft
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|m| {
+            m.iter()
+                .rev()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+        })
+        .and_then(|m| m.get("text").and_then(Value::as_str))
+        .map(|t| format!("main brain: {}", clip(t, 500)))
+        .into_iter()
+        .collect();
+    (head, said)
 }
 
 /// v1 `BoardManager.card` (`board.py:382-384`): one card as the API shows it.
@@ -2981,6 +3012,64 @@ mod tests {
         assert!(stored["run_id"].is_null());
         assert_eq!(w.view.docs_of(&card_entity::KIND).count(), 2);
         assert_eq!(w.fake.called("submit"), 0);
+    }
+
+    #[test]
+    fn plan_dedupe_holds_a_card_that_repeats_an_open_one_records_every_check_and_the_owner_starts_it_anyway() {
+        let existing = |w: &mut World| {
+            let card = json!({"id": "card-old", "project": "demo", "title": "First", "lane": "implement",
+                "target_branch": "main", "description": "x"});
+            w.view.put(&card_entity::Card::from_v1(&card).unwrap());
+        };
+        // Flag off: v1's cards, no record.
+        let mut off = World::new();
+        off.set_policy("default_branch", json!("main"));
+        existing(&mut off);
+        let cards = approve(
+            &mut off,
+            &draft(json!({"autopilot": true})),
+            &crate::command::run::ActionContext::owner(),
+        )
+        .unwrap();
+        assert_eq!(
+            (cards[0]["lane"].clone(), cards[0].get(crate::dedupe::RECORD)),
+            (json!("backlog"), None)
+        );
+
+        let mut w = World::new();
+        w.flags.set(kordlet_types::Flag::PlanDedupe, true);
+        w.set_policy("default_branch", json!("main"));
+        existing(&mut w);
+        let said = json!([{"role": "assistant", "text": "Searched git log on main and rg First"}]);
+        let cards = approve(
+            &mut w,
+            &draft(json!({"autopilot": true, "messages": said})),
+            &crate::command::run::ActionContext::owner(),
+        )
+        .unwrap();
+        let (held, fresh) = (&cards[0], &cards[1]);
+        assert_eq!(held["lane"], crate::dedupe::HELD_LANE);
+        assert_eq!(held["autopilot"], false, "the board tick never starts it");
+        let record = &held[crate::dedupe::RECORD];
+        assert_eq!(record["verdict"], "hold");
+        assert_eq!(record["overlaps"][0]["card_id"], "card-old");
+        assert_eq!(record["owner_actions"], json!(["start_anyway", "discard"]));
+        assert_eq!(record["autopilot_requested"], true);
+        assert!(record["searched"][0].as_str().unwrap().contains("rg First"));
+        assert_eq!(fresh["lane"], "backlog");
+        assert_eq!(fresh["autopilot"], true);
+        assert_eq!(
+            fresh[crate::dedupe::RECORD]["verdict"],
+            "start",
+            "the record is written either way"
+        );
+        // Start anyway: the owner moves it to Plan; it gets its autopilot back.
+        let id = held["id"].as_str().unwrap().to_string();
+        let moved = w.mv(&id, "plan").unwrap();
+        assert_eq!(moved["lane"], "plan");
+        let stored = obj(w.view.entity(card_entity::KIND, &id).unwrap());
+        assert_eq!(stored["autopilot"], true);
+        assert!(stored[crate::dedupe::RECORD]["started_anyway_at"].is_string());
     }
 
     #[test]

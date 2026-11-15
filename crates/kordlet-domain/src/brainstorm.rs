@@ -1602,7 +1602,14 @@ fn queue_round(
     let vars = PromptVars::BrainstormRound(BrainstormRoundVars {
         idea,
         conversation,
-        instructions: ROUND_INSTRUCTIONS.to_string(),
+        // `PlanDedupe`: the brain searches the destination for the same feature first (empty with the flag off).
+        instructions: format!(
+            "{ROUND_INSTRUCTIONS}{}",
+            crate::dedupe::note(
+                ctx.flags.on(kordlet_types::Flag::PlanDedupe),
+                crate::dedupe::BRAINSTORM_NOTE
+            )
+        ),
     });
     // From the kit the run's card runs on, on the brain's executor (P7-01, P7-07); the claim records it.
     let (prompt, kit_executor) = match run.to_v1().as_object() {
