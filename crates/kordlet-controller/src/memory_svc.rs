@@ -11,8 +11,11 @@
 //! (`kordlet_memory::credit::outcome_of`): helpful on success, harmful on failure, neutral on a block or a
 //! cancellation, each retrieval once.
 //!
-//! With the flag off, or when `memory.db` does not open, the service does not run, [`attach_brief`] changes nothing
-//! and every prompt is exactly what it was.
+//! When a card completes, the service hands it to the consolidator (P6-03, `crate::consolidator`), which runs in the
+//! background lane on its own connection and never holds up or fails the card.
+//!
+//! With the flag off, or when `memory.db` does not open, the service does not run, [`attach_brief`] changes nothing,
+//! nothing is consolidated and every prompt is exactly what it was.
 
 use std::sync::{Arc, Mutex};
 
@@ -174,6 +177,39 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     Vec::new()
 }
 
+/// Starts the consolidator (P6-03) beside the briefs on its own connection to `memory.db`; answers where finished
+/// cards go, or `None` when it does not run. The controller holds no model transport in this build, so the
+/// consolidator runs its deterministic steps only and says why.
+fn consolidation(
+    deps: &crate::ServiceDeps,
+    path: &std::path::Path,
+) -> Option<tokio::sync::mpsc::UnboundedSender<String>> {
+    if !crate::consolidator::enabled(&deps.config.flags) {
+        return None;
+    }
+    let memory = match kordlet_memory::schema::open(path) {
+        Ok(conn) => Memory::new(conn),
+        Err(e) => {
+            tracing::warn!(target: "kordlet::memory", error = %e, "memory consolidation is off: memory.db does not open");
+            return None;
+        }
+    };
+    let model = crate::consolidator::model_for(&kordlet_exec::registry::Registry::builtin(), &|_| None);
+    if let Err(why) = &model {
+        tracing::info!(target: "kordlet::memory", reason = %why, "memory consolidation runs its deterministic steps only");
+    }
+    let source = Arc::new(crate::consolidator::LiveSource(deps.handle.live()));
+    let consolidator = Arc::new(crate::consolidator::Consolidator::new(
+        memory,
+        model,
+        source,
+        deps.clock.clone(),
+    ));
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(crate::consolidator::run(consolidator, rx));
+    Some(tx)
+}
+
 /// Registration point: starts this module's service, or returns `None` when it has nothing to run.
 pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
     if !deps.config.flags.on(Flag::MemoryBriefs) {
@@ -194,6 +230,7 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
     let briefs = Arc::new(Briefs::new(memory, settings, deps.clock.clone()));
     let handle = deps.handle.clone();
     let state = briefs.clone();
+    let cards = consolidation(deps, &path);
     let task = tokio::spawn(async move {
         let mut after = handle.live().last_seq();
         loop {
@@ -202,6 +239,9 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
                 match item {
                     StreamItem::Event(e) => {
                         after = e.seq;
+                        if let (Some(tx), Some(card)) = (&cards, crate::consolidator::card_of(&e.kind, &e.payload)) {
+                            let _ = tx.send(card);
+                        }
                         if credit::outcome_of(&e.kind).is_some() {
                             let briefs = briefs.clone();
                             let _ = tokio::task::spawn_blocking(move || briefs.credit(&e.kind, &e.payload)).await;

@@ -1,9 +1,12 @@
-//! Consolidate modules.
+//! Consolidate modules (P6-03): extract, check, reconcile and decay, and [`run`], which drives them for one card.
 
 pub mod check;
 pub mod decay;
 pub mod extract;
 pub mod reconcile;
+pub mod run;
+
+pub use run::{CardInput, Model, Report, consolidate};
 
 /// Registration point: collects the projections of every module in this directory.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
@@ -12,6 +15,7 @@ pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     all.extend(check::projection());
     all.extend(reconcile::projection());
     all.extend(decay::projection());
+    all.extend(run::projection());
     all
 }
 
@@ -22,5 +26,6 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     all.extend(check::async_projection());
     all.extend(reconcile::async_projection());
     all.extend(decay::async_projection());
+    all.extend(run::async_projection());
     all
 }

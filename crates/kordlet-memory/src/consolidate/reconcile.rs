@@ -1,10 +1,17 @@
 //! Reconciliation (P6-03): what a checked candidate does to memory: add a new fact, update (supersede) the current
-//! one, or nothing. A candidate that contradicts an owner-stated fact becomes a dispute, never an update. The deltas
-//! carry only the candidate's statement and its quoted span, never more of the source.
+//! one, or nothing. A candidate that contradicts an owner-stated or verified fact becomes a dispute, never an update.
+//! The deltas carry only the candidate's statement and its quoted span, never more of the source.
+//!
+//! [`apply`] writes the deltas through the fact store's own rules (evidence verified again, an owner-stated fact
+//! never superseded by a model) as `model_inferred` facts; [`apply_procedures`] applies procedure changes only as
+//! deltas through [`crate::procedures::update`], never by rewriting a procedure's steps.
 
-use super::check::Checked;
+use super::check::{Checked, CheckedProcedure};
+use crate::acl::Principal;
+use crate::asof::AsOf;
 use crate::evidence::EvidenceLink;
-use crate::facts::{Fact, Trust};
+use crate::facts::{Fact, FactCandidate, Memory, Trust};
+use crate::procedures::{self, Delta};
 
 /// One change to memory.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,12 +44,15 @@ pub fn reconcile(checked: Checked, current: &[Fact]) -> MemoryDelta {
     if let Some(f) = same.iter().find(|f| f.statement == checked.candidate.statement) {
         return MemoryDelta::NoOp { fact: f.id.clone() };
     }
-    // An owner-stated fact anywhere among the current ones wins: the candidate disputes it, never supersedes a sibling.
-    if let Some(f) = same.iter().find(|f| f.trust == Trust::OwnerStated) {
-        return MemoryDelta::Dispute {
-            with: f.id.clone(),
-            checked,
-        };
+    // An owner-stated fact anywhere among the current ones wins, then a verified one: the candidate disputes it,
+    // never supersedes a sibling.
+    for trust in [Trust::OwnerStated, Trust::Verified] {
+        if let Some(f) = same.iter().find(|f| f.trust == trust) {
+            return MemoryDelta::Dispute {
+                with: f.id.clone(),
+                checked,
+            };
+        }
     }
     // Otherwise the newest current fact is the one updated.
     match same.iter().max_by(|a, b| (a.system.0, &a.id).cmp(&(b.system.0, &b.id))) {
@@ -52,6 +62,133 @@ pub fn reconcile(checked: Checked, current: &[Fact]) -> MemoryDelta {
             checked,
         },
     }
+}
+
+/// The deltas of `checked` against the facts current at `now_us`, each candidate seeing the ones decided before it
+/// as if they were stored.
+pub fn deltas(mem: &Memory, checked: Vec<Checked>, now_us: i64) -> Vec<MemoryDelta> {
+    let mut out = Vec::new();
+    for c in checked {
+        let current = mem
+            .query(&Principal::Owner, &c.candidate.scope, None, AsOf::now(now_us))
+            .unwrap_or_default();
+        let repeat = out.iter().any(|d: &MemoryDelta| match d {
+            MemoryDelta::Add { checked }
+            | MemoryDelta::Update { checked, .. }
+            | MemoryDelta::Dispute { checked, .. } => {
+                checked.candidate.scope == c.candidate.scope
+                    && checked.candidate.subject == c.candidate.subject
+                    && checked.candidate.statement == c.candidate.statement
+            }
+            MemoryDelta::NoOp { .. } => false,
+        });
+        if !repeat {
+            out.push(reconcile(c, &current));
+        }
+    }
+    out
+}
+
+/// What [`apply`] did.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Applied {
+    pub added: Vec<String>,
+    pub updated: Vec<String>,
+    /// The new facts now in dispute with an existing one.
+    pub disputed: Vec<String>,
+    pub unchanged: usize,
+    /// Why a delta was refused by the store.
+    pub refused: Vec<String>,
+}
+
+fn fact_of(c: &Checked) -> FactCandidate {
+    FactCandidate {
+        scope: c.candidate.scope.clone(),
+        subject: c.candidate.subject.clone(),
+        statement: c.candidate.statement.clone(),
+        trust: Trust::ModelInferred,
+        sensitivity: "normal".into(),
+        world_from: None,
+    }
+}
+
+/// Writes `deltas` as model-inferred facts through the store's rules.
+pub fn apply(mem: &Memory, deltas: &[MemoryDelta], resolve: &dyn Fn(&str) -> Option<Vec<u8>>, now_us: i64) -> Applied {
+    let mut done = Applied::default();
+    for d in deltas {
+        let result = match d {
+            MemoryDelta::NoOp { .. } => {
+                done.unchanged += 1;
+                continue;
+            }
+            MemoryDelta::Add { checked } => mem
+                .assert(
+                    &fact_of(checked),
+                    std::slice::from_ref(&checked.evidence),
+                    resolve,
+                    now_us,
+                )
+                .map(|id| done.added.push(id)),
+            MemoryDelta::Update { supersedes, checked } => mem
+                .supersede(
+                    supersedes,
+                    &fact_of(checked),
+                    std::slice::from_ref(&checked.evidence),
+                    resolve,
+                    now_us,
+                )
+                .map(|id| done.updated.push(id)),
+            MemoryDelta::Dispute { with, checked } => mem
+                .assert(
+                    &fact_of(checked),
+                    std::slice::from_ref(&checked.evidence),
+                    resolve,
+                    now_us,
+                )
+                .and_then(|id| mem.dispute(&id, with).map(|()| done.disputed.push(id))),
+        };
+        if let Err(e) = result {
+            done.refused.push(e.to_string());
+        }
+    }
+    done
+}
+
+/// Applies checked procedure changes as deltas, for `writer`: an existing procedure gets the delta, a new one is
+/// written only from additions. Answers the ids changed and the refusals.
+pub fn apply_procedures(
+    mem: &Memory,
+    writer: &Principal,
+    checked: &[CheckedProcedure],
+    resolve: &dyn Fn(&str) -> Option<Vec<u8>>,
+    now_us: i64,
+) -> (Vec<String>, Vec<String>) {
+    let (mut changed, mut refused) = (Vec::new(), Vec::new());
+    for c in checked {
+        let p = &c.candidate;
+        let id = procedures::id_of(&p.scope, &p.title);
+        let evidence = std::slice::from_ref(&c.evidence);
+        let exists = procedures::get(mem, &Principal::Owner, &id).ok().flatten().is_some();
+        let result = if exists {
+            let delta = Delta {
+                add: p.add.clone(),
+                remove: p.remove.clone(),
+            };
+            procedures::update(mem, writer, &id, &delta, evidence, resolve, now_us).map(|_| id)
+        } else if p.remove.is_empty() {
+            procedures::put(mem, &p.scope, &p.title, &p.add, evidence, resolve, now_us)
+        } else {
+            Err(crate::facts::Rejected::Store(format!(
+                "no procedure {:?} to remove steps from; a delta never rewrites",
+                p.title
+            )))
+        };
+        match result {
+            Ok(id) => changed.push(id),
+            Err(e) => refused.push(e.to_string()),
+        }
+    }
+    (changed, refused)
 }
 
 /// Registration point: the projections this module contributes.
@@ -78,10 +215,11 @@ mod tests {
                 statement: statement.into(),
                 quote: "q".into(),
                 locator: "l".into(),
+                sha256: None,
             },
             evidence: EvidenceLink {
                 locator: "l".into(),
-                sha256: "h".into(),
+                sha256: kordlet_types::hash::sha256_hex(b"x"),
             },
         }
     }
@@ -122,9 +260,38 @@ mod tests {
             fact("F-1", "small commits", Trust::OwnerStated),
         ];
         assert!(matches!(reconcile(checked("big commits"), &both), MemoryDelta::Dispute { with, .. } if with == "F-1"));
+        let verified = [fact("F-4", "signed commits", Trust::Verified)];
+        assert!(
+            matches!(reconcile(checked("unsigned commits"), &verified), MemoryDelta::Dispute { with, .. } if with == "F-4")
+        );
         let inferred = [fact("F-2", "big commits", Trust::ModelInferred)];
         assert!(
             matches!(reconcile(checked("medium commits"), &inferred), MemoryDelta::Update { supersedes, .. } if supersedes == "F-2")
         );
+    }
+
+    #[test]
+    fn contradictions_become_disputes_in_the_store_and_never_overwrite_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Memory::new(crate::schema::open(&dir.path().join("memory.db")).unwrap());
+        let resolve = |_: &str| Some(b"x".to_vec());
+        let owner = mem
+            .assert(
+                &FactCandidate {
+                    trust: Trust::OwnerStated,
+                    ..fact_of(&checked("small commits"))
+                },
+                &[checked("x").evidence],
+                &resolve,
+                1,
+            )
+            .unwrap();
+        let d = deltas(&mem, vec![checked("big commits"), checked("big commits")], 2);
+        assert_eq!(d.len(), 1, "a repeated candidate is one delta");
+        let done = apply(&mem, &d, &resolve, 2);
+        assert_eq!(done.disputed.len(), 1, "{done:?}");
+        assert_eq!(mem.disputes(10).len(), 1);
+        let kept = mem.get(&owner).unwrap();
+        assert_eq!((kept.statement.as_str(), kept.system.1), ("small commits", None));
     }
 }

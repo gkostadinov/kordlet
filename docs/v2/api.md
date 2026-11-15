@@ -49,6 +49,7 @@ optimistically.
 | `GET /api/v2/landing/<target>` | A target's landing train (`owner/repo#branch`, URL-encoded). |
 | `GET /api/v2/accounts` | Accounts and their quota windows. |
 | `GET /api/v2/memory/search?q=`, `/facts/<id>`, `/disputes`, `/notes` | Memory. |
+| `GET /api/v2/memory/preferences`, `POST /api/v2/memory/preferences/<id>/confirm` | Rules the owner set in their own messages, found by consolidation, waiting as unconfirmed preferences with the verbatim quote. The confirm (owner only) makes one an owner-stated fact and answers `{status, fact_id}`; an expired one answers `preference_expired`. |
 | `POST /api/v2/memory/import/knowledge`, `GET /api/v2/memory/export/knowledge?scope=` | Notes in and out: `{dir_name, notes: [{name, text, modified_us}], scope?}` imports each line as an owner-stated fact (a hand-edited exported line comes back as a candidate only); the export answers `{files: [{name, text}]}`. `kordlet import knowledge <dir>` and `kordlet export knowledge <dir>` use them. |
 | `GET /api/v2/learning/<list>`, `POST /api/v2/learning/<id>/undo` | What the self-improvement loop changed, and undo. |
 | `GET /api/v2/campaigns`, `/campaigns/<id>/brief` | Campaigns and their briefs. |

@@ -8,6 +8,7 @@ pub mod approvals_svc;
 pub mod bus;
 pub mod clock_driver;
 pub mod concierge;
+pub mod consolidator;
 pub mod disk_guard;
 pub mod github;
 pub mod hub_intake;
@@ -62,6 +63,7 @@ pub fn projections() -> Vec<Box<dyn kordlet_journal::Projection>> {
     all.extend(probe_svc::projection());
     all.extend(accounts_svc::projection());
     all.extend(concierge::projection());
+    all.extend(consolidator::projection());
     all.extend(approvals_svc::projection());
     all.extend(resources_svc::projection());
     all.extend(link_svc::projection());
@@ -99,6 +101,7 @@ pub fn async_projections() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     all.extend(probe_svc::async_projection());
     all.extend(accounts_svc::async_projection());
     all.extend(concierge::async_projection());
+    all.extend(consolidator::async_projection());
     all.extend(approvals_svc::async_projection());
     all.extend(resources_svc::async_projection());
     all.extend(link_svc::async_projection());

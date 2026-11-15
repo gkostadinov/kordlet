@@ -198,6 +198,107 @@ pub fn list(mem: &Memory, principal: &Principal, scope: &Scope) -> Result<Vec<Pr
     Ok(ids.iter().filter_map(|id| get_any(mem, id)).collect())
 }
 
+/// The table of kit proposals, created on first use. A proposal is a record for the kit pipeline to pick up; nothing
+/// in memory applies it, so a procedure never promotes itself into a kit.
+pub const PROPOSALS_DDL: &str = "
+CREATE TABLE IF NOT EXISTS kit_proposals(
+  id TEXT PRIMARY KEY, procedure_id TEXT NOT NULL, scope TEXT NOT NULL, title TEXT NOT NULL, steps TEXT NOT NULL,
+  at_us INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'proposed');
+";
+
+/// How long a procedure stays unchanged before it is stable enough to propose: 14 days.
+pub const STABLE_US: i64 = 14 * 24 * 3600 * 1_000_000;
+
+/// A kit proposal made from a stable procedure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KitProposal {
+    pub id: String,
+    pub procedure_id: String,
+    pub scope: Scope,
+    pub title: String,
+    pub steps: Vec<String>,
+    pub at_us: i64,
+    /// `proposed` until the kit pipeline decides; memory never changes it.
+    pub status: String,
+}
+
+/// Records a kit proposal for every procedure with evidence unchanged for [`STABLE_US`] at `now_us`, once per
+/// version of its steps; answers the proposals recorded now.
+pub fn propose_stable(mem: &Memory, now_us: i64) -> Result<Vec<String>, Rejected> {
+    let conn = mem.conn();
+    conn.execute_batch(PROPOSALS_DDL)
+        .map_err(|e| Rejected::Store(e.to_string()))?;
+    let ids: Vec<String> = conn
+        .prepare(
+            "SELECT p.id FROM procedures p WHERE p.updated_us + ?1 <= ?2
+             AND EXISTS (SELECT 1 FROM procedure_evidence e WHERE e.procedure_id = p.id) ORDER BY p.id",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map(rusqlite::params![STABLE_US, now_us], |r| r.get(0))
+                .map(|rows| rows.flatten().collect())
+        })
+        .map_err(|e| Rejected::Store(e.to_string()))?;
+    let mut made = Vec::new();
+    for pid in ids {
+        let Some(p) = get_any(mem, &pid) else { continue };
+        let steps = serde_json::to_string(&p.steps).map_err(|e| Rejected::Store(e.to_string()))?;
+        let digest = kordlet_types::hash::sha256_hex(format!("{pid}\n{steps}").as_bytes());
+        let id = format!("KP-{}", &digest[..12]);
+        let n = conn
+            .execute(
+                "INSERT OR IGNORE INTO kit_proposals(id, procedure_id, scope, title, steps, at_us)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![id, pid, p.scope.key(), p.title, steps, now_us],
+            )
+            .map_err(|e| Rejected::Store(e.to_string()))?;
+        if n > 0 {
+            made.push(id);
+        }
+    }
+    Ok(made)
+}
+
+/// The kit proposals, newest first, at most `limit`.
+pub fn proposals(mem: &Memory, limit: usize) -> Vec<KitProposal> {
+    if mem.conn().execute_batch(PROPOSALS_DDL).is_err() {
+        return Vec::new();
+    }
+    let sql = format!(
+        "SELECT id, procedure_id, scope, title, steps, at_us, status FROM kit_proposals ORDER BY at_us DESC, id LIMIT {}",
+        limit.min(1000)
+    );
+    let Ok(mut stmt) = mem.conn().prepare(&sql) else {
+        return Vec::new();
+    };
+    stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, String>(6)?,
+        ))
+    })
+    .map(|rows| {
+        rows.flatten()
+            .filter_map(|(id, procedure_id, scope, title, steps, at_us, status)| {
+                Some(KitProposal {
+                    id,
+                    procedure_id,
+                    scope: Scope::parse(&scope)?,
+                    title,
+                    steps: serde_json::from_str(&steps).ok()?,
+                    at_us,
+                    status,
+                })
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -263,6 +364,29 @@ mod tests {
         };
         assert!(update(&mem, &Principal::Owner, &id, &rewrite, &ev, &right, NOW + 2).is_err());
         assert_eq!(get_any(&mem, &id).unwrap().steps, steps(&["Tag", "Publish"]));
+    }
+
+    #[test]
+    fn a_stable_procedure_becomes_a_kit_proposal_once_and_never_promotes_itself() {
+        let (_dir, mem) = memory();
+        let demo = Scope::Project("demo".into());
+        let (ev, bytes) = evidence("release: tag, build");
+        let right = |_: &str| Some(bytes.clone());
+        let id = put(&mem, &demo, "Release", &steps(&["Tag", "Build"]), &ev, &right, NOW).unwrap();
+        assert!(propose_stable(&mem, NOW + 1).unwrap().is_empty(), "not stable yet");
+        let made = propose_stable(&mem, NOW + STABLE_US).unwrap();
+        assert_eq!(made.len(), 1);
+        assert!(
+            propose_stable(&mem, NOW + STABLE_US + 1).unwrap().is_empty(),
+            "once per version"
+        );
+        let p = &proposals(&mem, 10)[0];
+        assert_eq!((p.procedure_id.as_str(), p.status.as_str()), (id.as_str(), "proposed"));
+        assert_eq!(
+            get_any(&mem, &id).unwrap().steps,
+            steps(&["Tag", "Build"]),
+            "the procedure is unchanged"
+        );
     }
 
     #[test]

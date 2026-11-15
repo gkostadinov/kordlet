@@ -1,7 +1,8 @@
 //! The owner's memory API (`BUILD_PLAN` P6-05): `GET /api/v2/memory/search`, `/memory/facts/<id>`,
 //! `/memory/disputes` and `/memory/notes`, `POST /api/v2/memory/import/knowledge` (notes the owner's machine read
-//! from a directory) and `GET /api/v2/memory/export/knowledge` (the notes memory generates), over the controller's
-//! `memory.db`. Owner only; a session reads memory
+//! from a directory) and `GET /api/v2/memory/export/knowledge` (the notes memory generates), and the owner's
+//! preferences (P6-03: `GET /api/v2/memory/preferences`, `POST /api/v2/memory/preferences/<id>/confirm`), over the
+//! controller's `memory.db`. Owner only; a session reads memory
 //! through the MCP tools of its participant token, under its own scope (`crate::mcp::tools_v2`).
 //!
 //! A controller that opened no memory store answers `memory_unavailable`.
@@ -257,6 +258,59 @@ async fn get_export_knowledge(
     Ok(json_reply(StatusCode::OK, &json!({"files": files})))
 }
 
+/// An owner preference waiting for a confirm, as the API shows it: the verbatim quote and where it came from.
+pub fn preference_json(p: &kordlet_memory::continuity::StoredPreference) -> Value {
+    json!({"id": p.id, "scope": p.scope.key(), "quote": p.quote, "source": p.source, "status": p.status,
+        "fact_id": p.fact_id, "at_us": p.at_us})
+}
+
+async fn get_preferences(
+    State(state): State<AppState>,
+    caller: Identity,
+    Query(q): Query<ListQuery>,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    if q.scope.is_some() {
+        return Err(ApiError::BadRequest("preferences take no scope".into()).into());
+    }
+    let limit = limit(q.limit, MAX_LIMIT)?;
+    let items = store(&state)?
+        .with(move |m| kordlet_memory::continuity::pending(m, limit))
+        .await?;
+    let items: Vec<Value> = items.iter().map(preference_json).collect();
+    Ok(json_reply(StatusCode::OK, &json!({"items": items})))
+}
+
+/// The one-tap confirm (P6-03): the owner's preference becomes an owner-stated fact with its verbatim quote.
+async fn post_confirm_preference(
+    State(state): State<AppState>,
+    caller: Identity,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    super::approvals::require_mutation_headers(&state, &headers)?;
+    if id.len() > 64 || !id.starts_with("PR-") || id.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-') {
+        return Err(ApiError::NotFound.into());
+    }
+    let now = state.auth.now().0;
+    let fact = store(&state)?
+        .with(move |m| kordlet_memory::continuity::confirm(m, &Principal::Owner, &id, now))
+        .await?;
+    match fact {
+        Ok(fact) => Ok(json_reply(
+            StatusCode::OK,
+            &json!({"status": "confirmed", "fact_id": fact}),
+        )),
+        Err(kordlet_memory::facts::Rejected::Unknown) => Err(ApiError::NotFound.into()),
+        Err(kordlet_memory::facts::Rejected::NotCurrent) => Err(V2Error::coded(
+            ApiError::Conflict("This preference expired; it can no longer be confirmed".into()),
+            "preference_expired",
+        )),
+        Err(_) => Err(ApiError::Internal.into()),
+    }
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -276,4 +330,6 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
         .route("/api/v2/memory/notes", get(get_notes))
         .route("/api/v2/memory/import/knowledge", post(post_import_knowledge))
         .route("/api/v2/memory/export/knowledge", get(get_export_knowledge))
+        .route("/api/v2/memory/preferences", get(get_preferences))
+        .route("/api/v2/memory/preferences/{id}/confirm", post(post_confirm_preference))
 }
