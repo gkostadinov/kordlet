@@ -1801,8 +1801,8 @@ mod dispatch_tests {
         };
         w.put_run(child("run-2", "run-1", "integration", T0 - 5 * MIN));
         w.put_run(child("run-3", "run-2", "integration", T0 - 2 * MIN));
-        w.put_run(child("run-4", "run-1", "snapshot", T0 - 1 * MIN));
-        w.put_run(child("run-5", "run-5", "integration", T0 - 1 * MIN));
+        w.put_run(child("run-4", "run-1", "snapshot", T0 - MIN));
+        w.put_run(child("run-5", "run-5", "integration", T0 - MIN));
         let of = |w: &World, id: &str| card_of_run(&w.view, w.view.run(id).unwrap().to_v1().as_object().unwrap());
         let root = Some((card.clone(), TsUs(T0 - 60 * MIN)));
         assert_eq!(of(&w, "run-1"), root);
