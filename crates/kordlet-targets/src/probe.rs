@@ -81,6 +81,36 @@ impl Probe for HealthProbe {
     }
 }
 
+/// The health probe as a node runs it for the controller (a `probe` frame on the worker link): one bounded request
+/// to the expectation's health address through `get` (`crate::deploy::NetHealth` reaches only that address, follows
+/// no redirect), read as the controller's [`HealthProbe`] reads it. A 403 is reported with its status and a refused
+/// or failed connection as unreachable, so the verdict is `health_unverified`, never "the old revision serves".
+/// `None` for an expectation that is not a health address.
+pub fn observe_health(get: &dyn crate::deploy::HealthGet, expect: &Expect) -> Option<Observation> {
+    let Expect::Health { url, .. } = expect else {
+        return None;
+    };
+    Some(match get.get(url) {
+        Ok(reply) => Observation::Health {
+            status: reply.status,
+            revision: if (200..300).contains(&reply.status) {
+                revision_of(&reply.body)
+            } else {
+                None
+            },
+        },
+        Err(crate::deploy::ProbeError::Refused) => Observation::Unreachable {
+            detail: "the connection was refused".into(),
+        },
+        Err(crate::deploy::ProbeError::Timeout) => Observation::Unreachable {
+            detail: "the health address did not answer in time".into(),
+        },
+        Err(crate::deploy::ProbeError::Failed) => Observation::Unreachable {
+            detail: "the health address could not be asked".into(),
+        },
+    })
+}
+
 /// The remote-ref probe.
 pub struct RefProbe {
     /// A directory `git` runs in (any; `ls-remote` needs no repository when the remote is a URL).
@@ -140,6 +170,54 @@ mod tests {
             Some("def456")
         );
         assert_eq!(revision_of(b"<html>Forbidden</html>"), None);
+    }
+
+    // A node's health probe reads the answer as the controller's does: the revision on a 2xx, the status of a 403
+    // with no revision, and a refused connection as unreachable.
+    #[test]
+    fn a_nodes_health_probe_reports_a_403_and_a_refusal_as_such() {
+        use crate::deploy::{HealthGet, HealthReply, ProbeError};
+        struct Answer(Result<HealthReply, ProbeError>);
+        impl HealthGet for Answer {
+            fn get(&self, _: &str) -> Result<HealthReply, ProbeError> {
+                self.0.clone()
+            }
+        }
+        let expect = Expect::Health {
+            url: "https://staging.example.com/health".into(),
+            revision: "b".repeat(40),
+            previous: None,
+        };
+        let reply = |status: u16, body: &str| {
+            Answer(Ok(HealthReply {
+                status,
+                body: body.as_bytes().to_vec(),
+            }))
+        };
+        assert_eq!(
+            observe_health(&reply(200, r#"{"revision": "abc"}"#), &expect),
+            Some(Observation::Health {
+                status: 200,
+                revision: Some("abc".into())
+            })
+        );
+        assert_eq!(
+            observe_health(&reply(403, r#"{"revision": "abc"}"#), &expect),
+            Some(Observation::Health {
+                status: 403,
+                revision: None
+            })
+        );
+        assert!(matches!(
+            observe_health(&Answer(Err(ProbeError::Refused)), &expect),
+            Some(Observation::Unreachable { detail }) if detail.contains("refused")
+        ));
+        let other = Expect::Pr {
+            repo: "acme/demo".into(),
+            number: 1,
+            merge_commit: "c".repeat(40),
+        };
+        assert_eq!(observe_health(&reply(200, "{}"), &other), None);
     }
 
     #[test]

@@ -20,6 +20,8 @@
 //!   relays it to the custody process on its host (`Services::model_turns`), which attaches the key, enforces the
 //!   lease's model allowlist and spend cap, and calls the provider; the answer is the broker's (`{ok, response,
 //!   usage}` or `{ok: false, error}`). No key reaches the worker, and the worker needs no egress to the provider.
+//! * A `probe_result` frame answers a `probe` the probe service sent this worker (`kordlet_controller::probe_svc`):
+//!   it is taken from that worker only, once, and submitted as `effect.observe`; its acknowledgement says whether.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -54,6 +56,13 @@ fn hub(state: &AppState) -> Result<Arc<LinkHub>, ApiError> {
         .service_state("link")
         .and_then(|s| s.downcast::<LinkHub>().ok())
         .ok_or(ApiError::NotFound)
+}
+
+fn probes(state: &AppState) -> Option<Arc<kordlet_controller::probe_svc::Probes>> {
+    state
+        .controller
+        .service_state("probe")
+        .and_then(|s| s.downcast::<kordlet_controller::probe_svc::Probes>().ok())
 }
 
 fn require_worker(caller: &Identity, id: &str) -> Result<(), ApiError> {
@@ -225,6 +234,19 @@ async fn apply_frames(state: &AppState, id: &str, frames: &[Value]) -> Result<Va
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        // A probe's answer is no v1 request: the probe service takes it, from the node it asked only, once.
+        if f.get("kind").and_then(Value::as_str) == Some("probe_result") {
+            let body = f.get("body").cloned().unwrap_or(Value::Null);
+            let answered = match probes(state) {
+                Some(probes) => kordlet_controller::probe_svc::answer(&state.controller, &probes, id, &body).await,
+                None => Err("No probe is waiting for an answer".into()),
+            };
+            acks.push(match answered {
+                Ok(()) => json!({"sequence": sequence, "ok": true}),
+                Err(e) => json!({"sequence": sequence, "ok": false, "error": e}),
+            });
+            continue;
+        }
         let frame = Frame::parse(f).ok_or_else(|| ApiError::BadRequest("Unknown frame kind".into()))?;
         let cmd = Cmd::Frame {
             worker_id: id.to_string(),

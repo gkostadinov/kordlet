@@ -519,6 +519,8 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
                     runner
                 })
                 .collect(),
+            // A `probe` frame is answered with the same bounded health request the deploy stage uses.
+            health: Some(Arc::new(NetHealth::new(grant.clone(), runtime.handle().clone()))),
         }),
     };
     let reason = run_loop::run(&cfg, deps);

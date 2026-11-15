@@ -279,6 +279,9 @@ pub struct LinkDeps {
     /// A runner for every slot beyond the first: while the worker speaks link v2 it runs up to `runners.len() + 1`
     /// jobs at once (at most [`MAX_CAPACITY`]) and registers with that capacity.
     pub runners: Vec<Box<dyn JobRunner + Send>>,
+    /// The health request a `probe` frame is answered with (`kordlet_targets::deploy::NetHealth`: the probed address
+    /// only, no redirect). Without one the worker refuses probes.
+    pub health: Option<Arc<dyn kordlet_targets::deploy::HealthGet>>,
 }
 
 /// A job the worker holds over link v2: from its claim until the controller acknowledged its completion.
@@ -303,6 +306,56 @@ pub(crate) struct Linked {
     v1_register: Value,
     /// The registration with capacity 1 went through; the idle loop tries again until it does.
     registered_v1: AtomicBool,
+    /// This node's identifier, which an environment's `health_from` names (`node:<id>`).
+    node: String,
+    /// The worker's local project enrollment: a probe is made only of a health address enrolled here.
+    projects: BTreeMap<String, Value>,
+    health: Option<Arc<dyn kordlet_targets::deploy::HealthGet>>,
+    /// Probe answers waiting to be spooled as `probe_result` frames.
+    probes: Arc<Mutex<Vec<Value>>>,
+}
+
+/// Whether this node may probe `url` for the controller: some locally enrolled environment (a project's own settings
+/// or one of its named environments) has that health address and runs its probe here (`node:<node>`, or `worker`,
+/// v1's deploying worker). Never an address enrolled nowhere, and never one whose probe runs from the controller.
+pub fn probe_enrolled(projects: &BTreeMap<String, Value>, url: &str, node: &str) -> bool {
+    let here = format!("node:{node}");
+    projects.values().any(|project| {
+        let named = project
+            .get("environments")
+            .and_then(Value::as_object)
+            .map(|e| e.values().collect::<Vec<_>>())
+            .unwrap_or_default();
+        std::iter::once(project).chain(named).any(|env| {
+            let from = env.get("health_from").and_then(Value::as_str).unwrap_or("worker");
+            env.get("health_url").and_then(Value::as_str) == Some(url) && (from == here || from == "worker")
+        })
+    })
+}
+
+/// The answer to a `probe` frame (`{probe_id, effect_id, from, expect}`): `Err` with the refusal when the probe names
+/// another node, an address this node does not enroll, or no health address; otherwise the expectation to observe.
+pub fn probe_request(
+    projects: &BTreeMap<String, Value>,
+    node: &str,
+    data: &Value,
+) -> Result<kordlet_types::events::effect::Expect, String> {
+    use kordlet_types::events::effect::Expect;
+    if data.get("from").and_then(Value::as_str) != Some(format!("node:{node}").as_str()) {
+        return Err("the probe names another node".into());
+    }
+    let expect: Expect = data
+        .get("expect")
+        .cloned()
+        .and_then(|e| serde_json::from_value(e).ok())
+        .ok_or("the probe expects nothing readable")?;
+    let Expect::Health { url, .. } = &expect else {
+        return Err("a node probes health addresses only".into());
+    };
+    if !probe_enrolled(projects, url, node) {
+        return Err("this node does not enroll that health address for its own probe".into());
+    }
+    Ok(expect)
 }
 
 impl Linked {
@@ -388,8 +441,67 @@ impl Linked {
         }
     }
 
-    /// A frame down that concerns a held job: `cancel` and `steer`.
+    /// A `probe` frame: the controller asks this node to read an effect's health address back. A probe this node may
+    /// not make is answered with its refusal at once; one it may make runs on a thread of its own (a request is
+    /// bounded by the health timeout), and its observation is spooled as a `probe_result` frame.
+    fn probe(&self, frame: &DownFrame) {
+        let text = |k: &str| {
+            frame
+                .data
+                .get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let (probe_id, effect_id) = (text("probe_id"), text("effect_id"));
+        let answer = |mut body: Value| {
+            body["probe_id"] = json!(probe_id);
+            body["effect_id"] = json!(effect_id);
+            body
+        };
+        let request = probe_request(&self.projects, &self.node, &frame.data).and_then(|expect| {
+            self.health
+                .clone()
+                .map(|h| (expect, h))
+                .ok_or("this worker has no health probe".into())
+        });
+        match request {
+            Err(why) => self
+                .probes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(answer(json!({"refused": why}))),
+            Ok((expect, health)) => {
+                let probes = self.probes.clone();
+                let body = answer(json!({}));
+                std::thread::spawn(move || {
+                    let mut body = body;
+                    match kordlet_targets::probe::observe_health(health.as_ref(), &expect) {
+                        Some(o) => body["observation"] = serde_json::to_value(o).unwrap_or(Value::Null),
+                        None => body["refused"] = json!("a node probes health addresses only"),
+                    }
+                    probes.lock().unwrap_or_else(|p| p.into_inner()).push(body);
+                });
+            }
+        }
+    }
+
+    /// Spools the probe answers made since the last call.
+    fn spool_probes(&self) {
+        let answers: Vec<Value> = std::mem::take(&mut *self.probes.lock().unwrap_or_else(|p| p.into_inner()));
+        for body in answers {
+            if let Err(e) = self.client.send("probe_result", body) {
+                tracing::warn!(error = %e, "a probe answer could not be spooled");
+            }
+        }
+    }
+
+    /// A frame down that concerns a held job: `cancel` and `steer`; a `probe` goes to [`Linked::probe`].
     fn apply_down(&self, frame: &DownFrame) {
+        if frame.kind == "probe" {
+            self.probe(frame);
+            return;
+        }
         let job = frame
             .data
             .get("job_id")
@@ -833,6 +945,10 @@ pub fn run(cfg: &WorkerConfig, deps: Deps) -> ExitReason {
                     v1_client: sup.client.clone(),
                     v1_register,
                     registered_v1: AtomicBool::new(false),
+                    node: cfg.id.clone(),
+                    projects: cfg.projects.clone(),
+                    health: l.health,
+                    probes: Arc::new(Mutex::new(Vec::new())),
                 });
                 let mut runners = l.runners;
                 runners.push(runner);
@@ -1112,6 +1228,9 @@ fn keep_leases(sup: &Supervisor, linked: &Linked, done: &AtomicBool) {
 
 /// Sends the spooled frames (over the frames route, or the v1 routes after a fallback) and applies the answers.
 fn deliver(sup: &Supervisor, linked: &Linked) {
+    if !linked.fell_back() {
+        linked.spool_probes();
+    }
     if linked.fell_back() {
         let (acked, _) = linked.client.flush_v1(&sup.client);
         linked.absorb(acked);
@@ -1546,10 +1665,117 @@ pub(crate) mod tests {
             runners: (1..slots)
                 .map(|_| Box::new(gate.clone()) as Box<dyn JobRunner + Send>)
                 .collect(),
+            health: None,
         });
         let stop = d.stop.clone();
         let cfg = config(dir);
         (stop, std::thread::spawn(move || run(&cfg, d)))
+    }
+
+    /// A fake node's health addresses: each answers as set; every address asked is recorded.
+    struct Health {
+        answers: BTreeMap<String, Result<kordlet_targets::deploy::HealthReply, kordlet_targets::deploy::ProbeError>>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl kordlet_targets::deploy::HealthGet for Health {
+        fn get(&self, url: &str) -> Result<kordlet_targets::deploy::HealthReply, kordlet_targets::deploy::ProbeError> {
+            self.asked.lock().unwrap().push(url.to_string());
+            self.answers
+                .get(url)
+                .cloned()
+                .unwrap_or(Err(kordlet_targets::deploy::ProbeError::Failed))
+        }
+    }
+
+    // A `probe` frame is answered from this node: a 403 with its status and a refused connection as unreachable,
+    // each as a `probe_result` frame. A probe naming another node, an address this node does not enroll, or one
+    // whose probe runs from the controller is refused without a request.
+    #[test]
+    fn a_probe_frame_is_answered_from_this_node_and_a_403_or_a_refusal_is_reported_as_such() {
+        use kordlet_targets::deploy::{HealthReply, ProbeError};
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeController::new();
+        let net = Arc::new(crate::link::fake::FakeLink::new());
+        let (edge, refused, ctl, stranger) = (
+            "https://edge.example.com/health",
+            "https://refused.example.com/health",
+            "https://ctl.example.com/health",
+            "https://stranger.example.com/health",
+        );
+        let health = Arc::new(Health {
+            answers: [
+                (
+                    edge.to_string(),
+                    Ok(HealthReply {
+                        status: 403,
+                        body: b"Forbidden".to_vec(),
+                    }),
+                ),
+                (refused.to_string(), Err(ProbeError::Refused)),
+            ]
+            .into_iter()
+            .collect(),
+            asked: Mutex::new(Vec::new()),
+        });
+        let probe = |id: &str, url: &str, from: &str| {
+            json!({"probe_id": id, "effect_id": format!("effect-{id}"), "from": from,
+                "expect": {"kind": "health", "url": url, "revision": "b".repeat(40), "previous": null}})
+        };
+        net.queue("probe", probe("p1", edge, "node:worker-1"));
+        net.queue("probe", probe("p2", refused, "node:worker-1"));
+        net.queue("probe", probe("p3", stranger, "node:worker-1"));
+        net.queue("probe", probe("p4", edge, "node:worker-2"));
+        net.queue("probe", probe("p5", ctl, "node:worker-1"));
+        let clock = ManualClock::at_secs(1_000_000);
+        let gate = Gate::default();
+        let mut d = deps(&fake, &clock, Box::new(gate.clone()), false);
+        let spool = crate::spool::Spool::open(&dir.path().join("spool"), 1).unwrap();
+        d.link = Some(LinkDeps {
+            client: LinkClient::new("worker-1", net.clone(), spool),
+            runners: Vec::new(),
+            health: Some(health.clone()),
+        });
+        let stop = d.stop.clone();
+        let mut cfg = config(dir.path());
+        cfg.projects.insert(
+            "demo".into(),
+            json!({"root": "/src/demo", "health_url": edge, "health_from": "node:worker-1", "environments": {
+                "prod": {"health_url": refused, "health_from": "node:worker-1"},
+                "ctl": {"health_url": ctl, "health_from": "controller"}}}),
+        );
+        let worker = std::thread::spawn(move || run(&cfg, d));
+        let results = || -> Vec<Value> {
+            net.bodies("/frames")
+                .iter()
+                .flat_map(|b| b["frames"].as_array().unwrap().clone())
+                .filter(|f| f["kind"] == "probe_result")
+                .map(|f| f["body"].clone())
+                .collect()
+        };
+        assert!(wait_until(10, || results().len() == 5), "{:?}", results());
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
+        let by = |id: &str| results().into_iter().find(|r| r["probe_id"] == id).unwrap();
+        assert_eq!(
+            by("p1")["observation"],
+            json!({"kind": "health", "status": 403, "revision": null})
+        );
+        assert_eq!(by("p1")["effect_id"], "effect-p1");
+        assert_eq!(by("p2")["observation"]["kind"], "unreachable");
+        assert!(by("p3")["refused"].as_str().unwrap().contains("does not enroll"));
+        assert!(by("p4")["refused"].as_str().unwrap().contains("another node"));
+        assert!(
+            by("p5")["refused"].as_str().unwrap().contains("does not enroll"),
+            "the controller's own probe"
+        );
+        let mut asked = health.asked.lock().unwrap().clone();
+        asked.sort();
+        assert_eq!(
+            asked,
+            [edge, refused],
+            "only the enrolled addresses of this node were asked"
+        );
     }
 
     fn held_in_beats(net: &crate::link::fake::FakeLink) -> usize {

@@ -120,6 +120,15 @@ impl LinkHub {
         });
     }
 
+    /// Whether a worker is on the link now: it beat within [`BEAT_FRESH`]. A worker that never beat (a v1 worker)
+    /// is not.
+    pub fn linked(&self, worker: &str, at: Instant) -> bool {
+        let all = self.workers.lock().unwrap_or_else(|p| p.into_inner());
+        all.get(worker)
+            .and_then(|w| w.last_beat)
+            .is_some_and(|b| at.saturating_duration_since(b) <= BEAT_FRESH)
+    }
+
     /// Offers work to a worker; answers the offer's id.
     pub fn offer(&self, worker: &str, at: Instant) -> String {
         let n = self.offers_made.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
