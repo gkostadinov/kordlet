@@ -1,0 +1,206 @@
+name = "a-context-only-answer-beside-a-running-step-leaves-that-step-alone"
+area = "live"
+description = """
+A worker that opted in to context-only answers, with an isolation-capable Codex CLI, is running a long implementation
+turn when the owner asks a question about the task. The worker's interactive lane answers it at once, context-only,
+while the implementation turn still runs: the answer streams into its own transcript and session, never into the
+running step's. A steering message queued on the running step afterwards still resumes that step's own Codex thread,
+and the step finishes with its own result. That the answer leaves the worker's runtime and dependency state alone, and
+that a failed answer carries no runtime receipt, are unit checks of P2-01 (`interactive.rs`)."""
+guarantees = [7, 9]
+covers = ["tests/test_live_worker.py::test_concurrent_context_only_answer_leaves_main_job_state_alone"]
+
+[fixture.controller]
+evidence_answer_workers = ["worker-1"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["codex"]
+planner_harness = "codex"
+review_harness = "codex"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "import pathlib, sys\nsys.exit(0 if pathlib.Path('alpha.txt').exists() else 1)\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex"]
+projects = ["demo"]
+extra = { evidence_answers = true, interactive_lane = true }
+
+[provider_help.codex]
+lines = [
+  "      --ignore-user-config     Do not load the user's config.toml",
+  "      --ignore-rules           Do not load AGENTS.md rules",
+  "      --ephemeral              Do not persist the session",
+  "      --strict-config          Fail on unknown configuration",
+  "      --disable <FEATURE>      Disable a feature",
+]
+features = [
+  "shell_tool", "unified_exec", "apps", "plugins", "hooks", "multi_agent", "browser_use", "computer_use",
+  "in_app_browser", "image_generation", "memories", "workspace_dependencies", "code_mode_host", "code_mode", "goals",
+  "request_permissions_tool", "tool_suggest", "enable_mcp_apps",
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "answer"
+when_stdin = ["Answer this human follow-up using ONLY the controller-recorded evidence", "Why was CSV chosen?"]
+times = 1
+expect_argv = ["--ignore-user-config", "--ephemeral", "--sandbox", "read-only", "-"]
+forbid_argv = ["resume", "dangerously"]
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "item.completed", "item": {"id": "item_a", "type": "agent_message", "text": "Answer streaming: the plan names CSV."}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "implement"
+when_argv = ["resume"]
+when_stdin = ["after your previous turn"]
+times = 1
+expect_argv = ["exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "resume", "-"]
+forbid_argv = ["--ignore-user-config", "--ephemeral"]
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "item.completed", "item": {"id": "item_9", "type": "agent_message", "text": "README updated"}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "item.completed", "item": {"id": "item_9", "type": "agent_message", "text": "{\"approved\": true, \"summary\": \"Looks right\"}"}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "implement"
+when_stdin = ["Create alpha.txt"]
+times = 1
+delay_ms = 15000
+expect_argv = ["exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "-"]
+forbid_argv = ["resume", "--ignore-user-config", "--ephemeral"]
+write_files = { "alpha.txt" = "alpha" }
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "Writing the alpha file."}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/[id=worker-1]/0/evidence_harnesses", equals = ["codex"] }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Create alpha.txt", idempotency_key = "live", base_commit = "${head.demo}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "a", title = "Write alpha", prompt = "Create alpha.txt", harness = "codex" }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { impl = "/jobs/[stage=implement]/0/id" }
+
+[[step]]
+wait = { get = "/api/v1/jobs/${impl}/transcript", timeout = "60s", until = [{ pointer = "/job/steerable", equals = true }, { pointer = "/entries/*/text", contains = "Writing the alpha file." }] }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Why was CSV chosen?", kind = "question" }
+save = { answer = "/job/id" }
+expect = [{ pointer = "/job/evidence_only", equals = true }]
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "10s", until = [{ pointer = "/jobs/[id=${answer}]/0/status", one_of = ["succeeded", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { asession = "/jobs/[stage=answer]/0/session_id", isession = "/jobs/[stage=implement]/0/session_id" }
+expect = [
+  { pointer = "/jobs/[id=${answer}]/0/status", equals = "succeeded" },
+  { pointer = "/jobs/[id=${impl}]/0/status", equals = "running" },
+  { pointer = "/jobs/[id=${answer}]/0/session_id", exists = true },
+  { pointer = "/jobs/[id=${impl}]/0/session_id", exists = true },
+]
+
+[[step]]
+path = "/api/v1/jobs/${answer}/transcript"
+method = "GET"
+expect = [{ pointer = "/entries/*/text", contains = "Answer streaming: the plan names CSV." }]
+
+[[step]]
+path = "/api/v1/jobs/${impl}/steer"
+body = { text = "Also update the README", mode = "queue" }
+save = { steer = "/steer/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+id = "done"
+
+[[step]]
+path = "/api/v1/jobs/${impl}/transcript"
+method = "GET"
+id = "feed"
+
+[[expect]]
+step = "done"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${impl}]/0/result/summary"
+equals = "README updated"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${impl}]/0/result/data/steering_turns"
+equals = 1
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${impl}]/0/session_id"
+equals = "${isession}"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${impl}]/0/session_id"
+not_equals = "${asession}"
+
+[[expect]]
+get = "fake:codex"
+pointer = "/[turn=1]/0/argv"
+contains = "${isession}"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=steer-${steer}]/0/status"
+equals = "applied"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/*/text"
+not_contains = "Answer streaming: the plan names CSV."
+
+[[expect]]
+get = "fake:codex"
+pointer = "/*/violations"
+equals = [[], [], [], []]

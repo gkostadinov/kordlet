@@ -1,0 +1,173 @@
+name = "a-codex-context-only-answer-that-runs-a-tool-or-writes-a-file-is-rejected"
+area = "evidence"
+description = """
+A process worker answers questions context-only through an isolation-capable Codex CLI. When the Codex turn reports a
+tool event (a command execution), the step fails as an isolation breach and no answer is accepted. When the turn
+writes a file into its empty directory, the step fails as readonly_modified and no answer is accepted either. A third
+question, whose turn does neither, is answered by the same worker, so the two refusals come from what the turns did.
+That the process is cancelled at the tool event and the directory is removed are unit checks of P2-10."""
+guarantees = [9]
+covers = [
+  "tests/test_worker_evidence.py::test_unexpected_codex_tool_event_is_rejected_and_cancellation_requested",
+  "tests/test_worker_evidence.py::test_directory_modification_rejects_answer_and_is_cleaned",
+]
+
+[fixture.controller]
+evidence_answer_workers = ["worker-1"]
+
+[fixture.projects.demo]
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex"]
+projects = []
+extra = { evidence_answers = true }
+
+[provider_help.codex]
+lines = [
+  "      --ignore-user-config     Do not load the user's config.toml",
+  "      --ignore-rules           Do not load AGENTS.md rules",
+  "      --ephemeral              Do not persist the session",
+  "      --strict-config          Fail on unknown configuration",
+  "      --disable <FEATURE>      Disable a feature",
+]
+features = [
+  "shell_tool", "unified_exec", "apps", "plugins", "hooks", "multi_agent", "browser_use", "computer_use",
+  "in_app_browser", "image_generation", "memories", "workspace_dependencies", "code_mode_host", "code_mode", "goals",
+  "request_permissions_tool", "tool_suggest", "enable_mcp_apps",
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "answer"
+when_stdin = ["Which file holds the exporter?"]
+times = 1
+expect_argv = ["--ignore-user-config", "--sandbox", "read-only", "-"]
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "item.started", "item": {"id": "item_0", "type": "command_execution", "command": "ls -la", "status": "in_progress"}}',
+  '{"type": "item.completed", "item": {"id": "item_1", "type": "agent_message", "text": "LEAKED-TOOL-ANSWER"}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "answer"
+when_stdin = ["Who reviewed the exporter?"]
+times = 1
+expect_argv = ["--ignore-user-config", "--sandbox", "read-only", "-"]
+write_files = { "bad.txt" = "unexpected write" }
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "LEAKED-WRITE-ANSWER"}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "answer"
+when_stdin = ["Why was CSV chosen?"]
+times = 1
+expect_argv = ["--ignore-user-config", "--sandbox", "read-only", "-"]
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "The recorded plan names CSV for its filters."}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/[id=worker-1]/0/evidence_harnesses", equals = ["codex"] }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export", idempotency_key = "csv", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "code", title = "Code", prompt = "Implement CSV export", harness = "codex" }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Which file holds the exporter?", kind = "question" }
+save = { tool = "/job/id" }
+expect = [{ pointer = "/job/evidence_only", equals = true }]
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "60s", until = [{ pointer = "/jobs/[id=${tool}]/0/status", one_of = ["succeeded", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Who reviewed the exporter?", kind = "question" }
+save = { write = "/job/id" }
+expect = [{ pointer = "/job/evidence_only", equals = true }]
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "60s", until = [{ pointer = "/jobs/[id=${write}]/0/status", one_of = ["succeeded", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Why was CSV chosen?", kind = "question" }
+save = { good = "/job/id" }
+expect = [{ pointer = "/job/evidence_only", equals = true }]
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "60s", until = [{ pointer = "/jobs/[id=${good}]/0/status", one_of = ["succeeded", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+id = "done"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${tool}]/0/status"
+equals = "failed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${tool}]/0/result/ok"
+equals = false
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${tool}]/0/result/data/failure/source"
+equals = "isolation"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${write}]/0/status"
+equals = "failed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${write}]/0/result/error"
+equals = "readonly_modified"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${good}]/0/status"
+equals = "succeeded"
+
+[[expect]]
+step = "done"
+pointer = "/messages/*/text"
+contains = "The recorded plan names CSV for its filters."
+
+[[expect]]
+step = "done"
+pointer = "/messages/*/text"
+not_contains = "LEAKED-WRITE-ANSWER"
+
+[[expect]]
+step = "done"
+pointer = "/messages/*/text"
+not_contains = "LEAKED-TOOL-ANSWER"
+
+[[expect]]
+get = "fake:codex"
+pointer = "/*/violations"
+equals = [[], [], []]

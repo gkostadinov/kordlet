@@ -1,0 +1,145 @@
+name = "a-codex-context-only-answer-runs-isolated-in-an-empty-directory"
+area = "evidence"
+description = """
+A process worker that opted in to context-only answers, whose Codex CLI lists every isolation flag in `exec --help`
+and every integration in `features list`, registers Codex as a context-only harness. A question about a task of a
+project the worker is not enrolled for is answered by that worker: Codex runs once, in a fresh directory under the
+worker's evidence-answer folder rather than a checkout, with the inherited configuration ignored, every execution
+integration disabled, a read-only sandbox, no MCP servers, no web search, no bundled skills and the prompt on standard
+input. The step's result carries only the answer receipt (no Git, no commands, no artifacts), the reply is an
+agent_evidence answer, and the project's own implementation step is never offered to the worker. That the directory is
+removed afterwards, and the lease checks the worker makes before any model call, are unit checks of P2-10."""
+guarantees = [9]
+covers = [
+  "tests/test_worker_evidence.py::test_context_only_worker_uses_empty_ephemeral_directory_without_git_or_commands",
+  "tests/test_worker_evidence.py::test_codex_context_command_ignores_inherited_configuration_and_disables_execution_integrations",
+  "tests/test_worker_evidence.py::test_cleaned_project_still_rejects_every_normal_execution_stage",
+]
+
+[fixture.controller]
+evidence_answer_workers = ["worker-1"]
+
+[fixture.projects.demo]
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex"]
+projects = []
+extra = { evidence_answers = true }
+
+[provider_help.codex]
+lines = [
+  "      --ignore-user-config     Do not load the user's config.toml",
+  "      --ignore-rules           Do not load AGENTS.md rules",
+  "      --ephemeral              Do not persist the session",
+  "      --strict-config          Fail on unknown configuration",
+  "      --disable <FEATURE>      Disable a feature",
+]
+features = [
+  "shell_tool", "unified_exec", "apps", "plugins", "hooks", "multi_agent", "browser_use", "computer_use",
+  "in_app_browser", "image_generation", "memories", "workspace_dependencies", "code_mode_host", "code_mode", "goals",
+  "request_permissions_tool", "tool_suggest", "enable_mcp_apps",
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "answer"
+when_stdin = ["Answer this human follow-up using ONLY the controller-recorded evidence", "Why was CSV chosen?"]
+times = 1
+expect_argv = [
+  "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only", "-c", "approval_policy=\"never\"", "-C",
+  "--ignore-user-config", "--ignore-rules", "--ephemeral", "--strict-config", "--disable",
+  "shell_tool", "unified_exec", "apps", "plugins", "hooks", "multi_agent", "browser_use", "computer_use",
+  "in_app_browser", "image_generation", "memories", "workspace_dependencies", "code_mode_host", "code_mode", "goals",
+  "request_permissions_tool", "tool_suggest", "enable_mcp_apps",
+  "mcp_servers={}", "web_search=\"disabled\"", "skills.bundled.enabled=false", "skills.include_instructions=false", "-",
+]
+forbid_argv = ["dangerously", "bypass", "workspace-write", "resume"]
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "The recorded plan names CSV for its filters."}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/[id=worker-1]", len = 1 }] }
+
+[[step]]
+path = "/api/v1/snapshot"
+method = "GET"
+expect = [
+  { pointer = "/workers/[id=worker-1]/0/evidence_answers", equals = true },
+  { pointer = "/workers/[id=worker-1]/0/evidence_harnesses", equals = ["codex"] },
+  { pointer = "/workers/[id=worker-1]/0/projects", equals = [] },
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export", idempotency_key = "csv", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "code", title = "Code", prompt = "Implement CSV export", harness = "codex" }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Why was CSV chosen?", kind = "question" }
+save = { answer = "/job/id", sha = "/job/evidence_context_sha256" }
+expect = [{ pointer = "/job/stage", equals = "answer" }, { pointer = "/job/evidence_only", equals = true }]
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "60s", until = [{ pointer = "/jobs/[id=${answer}]/0/status", one_of = ["succeeded", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+id = "done"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${answer}]/0/status"
+equals = "succeeded"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${answer}]/0/result/data"
+equals = { answer = { source = "agent_evidence", checkout = false, tool_policy = "context_only", context_sha256 = "${sha}" } }
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${answer}]/0/result/artifacts"
+exists = false
+
+[[expect]]
+step = "done"
+pointer = "/messages/-1/source"
+equals = "agent_evidence"
+
+[[expect]]
+step = "done"
+pointer = "/messages/-1/text"
+contains = "The recorded plan names CSV for its filters."
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/status"
+equals = "queued"
+
+[[expect]]
+get = "fake:codex"
+pointer = ""
+len = 1
+
+[[expect]]
+get = "fake:codex"
+pointer = "/0/cwd"
+contains = "/.evidence-answers/answer-"
+
+[[expect]]
+get = "fake:codex"
+pointer = "/0/violations"
+equals = []

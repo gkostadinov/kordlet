@@ -90,7 +90,7 @@ scenarios = ["a-failed-turn-rejects-the-queued-steer-instead-of-resuming"]
 
 [[test]]
 test = "tests/test_live_worker.py::test_resume_argv_validation_and_session_name_scope"
-dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): the session name flag is passed only when the CLI's help lists `-n, --name`, and the fake's help does not. To check: a resumed session names itself and validates its resume arguments (provider script `expect_argv`)."
+scenarios = ["a-claude-session-is-named-once-and-never-on-resume-or-in-a-context-only-answer"]
 
 [[test]]
 test = "tests/test_live_worker.py::test_buffer_coalesces_by_id_and_drops_reasoning_first_when_full"
@@ -142,7 +142,7 @@ dropped = "HAND-OFF P2-01: Rust test of `run_loop.rs` and `interactive.rs`. It c
 
 [[test]]
 test = "tests/test_live_worker.py::test_concurrent_context_only_answer_leaves_main_job_state_alone"
-dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): the worker's interactive lane takes the context-only answer only when its CLI is isolation-capable. To check: an answer taken while a main job runs leaves that job's session, steering and transcript state alone."
+scenarios = ["a-context-only-answer-beside-a-running-step-leaves-that-step-alone"]
 
 [[test]]
 test = "tests/test_live_end_to_end.py::test_transcript_streams_and_queued_steering_resumes_the_session"

@@ -6,43 +6,43 @@ area = "evidence"
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_context_only_worker_uses_empty_ephemeral_directory_without_git_or_commands"
-dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: the step runs in an empty, ephemeral directory with no Git and no commands, and its result carries only the answer, the context digest and the context-only tool policy. The controller side is in area evidence."
+scenarios = ["a-codex-context-only-answer-runs-isolated-in-an-empty-directory"]
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_local_opt_in_lease_scope_checksum_and_no_extra_context_are_mandatory"
-dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: a lease with another stage, no allowed worker, an expired deadline, a wrong checksum, a checkout, project commands or extra context is refused before any model call. The controller side is in area evidence."
+scenarios = ["only-a-cli-that-lists-every-isolation-flag-is-offered-context-only-answers"]
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_cleaned_project_still_rejects_every_normal_execution_stage"
-dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: a worker whose project was removed still refuses every normal execution stage. The controller side is in area evidence."
+scenarios = ["a-codex-context-only-answer-runs-isolated-in-an-empty-directory"]
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_directory_modification_rejects_answer_and_is_cleaned"
-dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: a model that writes into the empty directory is rejected as `readonly_modified` and the directory is removed. The controller side is in area evidence."
+scenarios = ["a-codex-context-only-answer-that-runs-a-tool-or-writes-a-file-is-rejected"]
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_opt_in_advertises_only_harnesses_supporting_verified_isolation"
-dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: the registration lists only the harnesses whose isolation was verified. The controller side is in area evidence."
+scenarios = ["only-a-cli-that-lists-every-isolation-flag-is-offered-context-only-answers"]
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_codex_context_command_ignores_inherited_configuration_and_disables_execution_integrations"
-dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check, with the provider script's `expect_argv`: the Codex arguments ignore inherited configuration, disable every execution integration, use a read-only sandbox, no MCP servers and no web search, and read the prompt from standard input. The controller side is in area evidence."
+scenarios = ["a-codex-context-only-answer-runs-isolated-in-an-empty-directory"]
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_claude_context_command_preserves_auth_but_disables_tools_and_customizations"
-dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check, with `expect_argv` and `forbid_argv`: the Claude arguments disable tools, MCP, Chrome, slash commands and session persistence, keep authentication, use plan mode and never name a bypass or danger flag. The controller side is in area evidence."
+scenarios = ["a-claude-context-only-answer-runs-without-tools-and-a-tool-inventory-is-rejected"]
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_missing_cli_controls_or_extra_args_fail_closed_without_model"
-dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: a CLI whose help lacks the controls, or an enrollment with extra arguments, is never offered context-only work and no model is called (the negative case is only meaningful beside a positive one). The controller side is in area evidence."
+scenarios = ["only-a-cli-that-lists-every-isolation-flag-is-offered-context-only-answers", "a-codex-cli-missing-an-integration-feature-is-not-offered-context-only-answers"]
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_unexpected_codex_tool_event_is_rejected_and_cancellation_requested"
-dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: a Codex tool event in a context-only turn fails the step with an isolation failure and cancels the process. The controller side is in area evidence."
+scenarios = ["a-codex-context-only-answer-that-runs-a-tool-or-writes-a-file-is-rejected"]
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_claude_nonempty_tool_inventory_is_rejected"
-dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: a Claude init event that lists a tool fails the step. The controller side is in area evidence."
+scenarios = ["a-claude-context-only-answer-runs-without-tools-and-a-tool-inventory-is-rejected"]
 
 [[test]]
 test = "tests/test_worker_evidence.py::test_unenrolled_historical_source_can_only_lease_hashed_context_answer"
@@ -70,27 +70,27 @@ scenarios = ["a-disabled-node-is-not-offered-an-answer-until-it-is-enabled", "a-
 
 [[test]]
 test = "tests/test_context_capability.py::test_false_withholds_capability_before_binary_or_help_probe"
-dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: `context_only_enabled = false` withholds the capability, against a positive control that the default advertises it. That no binary or help probe runs first is a unit assertion for the Rust worker (P2-10)."
+scenarios = ["a-context-only-opt-out-withholds-only-that-harness-and-only-true-keeps-it"]
 
 [[test]]
 test = "tests/test_context_capability.py::test_invalid_flag_values_fail_closed_without_probing"
-dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: any value other than the boolean true fails closed, again against a positive control."
+scenarios = ["a-context-only-opt-out-withholds-only-that-harness-and-only-true-keeps-it"]
 
 [[test]]
 test = "tests/test_context_capability.py::test_default_and_true_still_require_existing_isolation_probe"
-dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: the default and `true` still need the isolation probe to pass: a CLI whose help lists everything advertises, one that lacks a flag does not."
+scenarios = ["only-a-cli-that-lists-every-isolation-flag-is-offered-context-only-answers", "a-codex-cli-missing-an-integration-feature-is-not-offered-context-only-answers", "a-context-only-opt-out-withholds-only-that-harness-and-only-true-keeps-it"]
 
 [[test]]
 test = "tests/test_context_capability.py::test_opt_out_does_not_change_other_harness_capability"
-dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: opting out of one harness leaves the other's capability in the registration."
+scenarios = ["a-context-only-opt-out-withholds-only-that-harness-and-only-true-keeps-it"]
 
 [[test]]
 test = "tests/test_context_capability.py::test_normal_coding_stages_keep_identical_commands"
-dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check, with `expect_argv` on a plan, an implementation and a review turn: the opt-out changes none of their commands."
+scenarios = ["a-context-only-opt-out-leaves-the-coding-stage-commands-unchanged"]
 
 [[test]]
 test = "tests/test_context_capability.py::test_disabled_context_command_is_rejected_without_relaxing_isolation"
-dropped = "BLOCKED D-1 (slice F-1, see FOLLOW_UPS.md): a process worker advertises context-only answers only when the fake CLI's help lists the isolation flags, and that help is fixed. To check: a disabled context-only command is refused rather than run with weaker isolation."
+scenarios = ["a-context-only-opt-out-withholds-only-that-harness-and-only-true-keeps-it"]
 
 [[test]]
 test = "tests/test_review_evidence.py::test_new_receipts_survive_old_verbose_results_and_metadata_is_canonical"

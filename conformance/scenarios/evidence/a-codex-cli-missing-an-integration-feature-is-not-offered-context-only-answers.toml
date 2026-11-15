@@ -1,0 +1,116 @@
+name = "a-codex-cli-missing-an-integration-feature-is-not-offered-context-only-answers"
+area = "evidence"
+description = """
+The Codex CLI lists every isolation flag in `exec --help`, but `features list` lacks two of the integrations a
+context-only answer must disable; the Claude Code CLI lists every isolation flag. A worker that opted in to
+context-only answers and enrolls both harnesses registers both for normal work but only Claude for context-only
+answers, so a question that asks for Codex is answered through Claude and Codex is never started."""
+guarantees = [9]
+covers = [
+  "tests/test_worker_evidence.py::test_missing_cli_controls_or_extra_args_fail_closed_without_model",
+  "tests/test_context_capability.py::test_default_and_true_still_require_existing_isolation_probe",
+]
+
+[fixture.controller]
+evidence_answer_workers = ["worker-1"]
+
+[fixture.projects.demo]
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex", "claude"]
+projects = []
+extra = { evidence_answers = true }
+
+[provider_help.codex]
+lines = [
+  "      --ignore-user-config     Do not load the user's config.toml",
+  "      --ignore-rules           Do not load AGENTS.md rules",
+  "      --ephemeral              Do not persist the session",
+  "      --strict-config          Fail on unknown configuration",
+  "      --disable <FEATURE>      Disable a feature",
+]
+features = [
+  "unified_exec", "apps", "plugins", "hooks", "multi_agent", "browser_use", "computer_use", "in_app_browser",
+  "image_generation", "memories", "workspace_dependencies", "code_mode_host", "code_mode", "goals",
+  "request_permissions_tool", "tool_suggest",
+]
+
+[provider_help.claude]
+lines = [
+  "  --strict-mcp-config         Only use MCP servers from --mcp-config",
+  "  --mcp-config <configs...>   Load MCP servers",
+  "  --safe-mode                 Disable customizations",
+  "  --restricted                Restricted mode",
+  "  --no-chrome                 Disable Chrome integration",
+  "  --disable-slash-commands    Disable slash commands",
+  "  --no-session-persistence    Do not save the session",
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "answer"
+when_stdin = ["Why was CSV chosen?"]
+times = 1
+expect_argv = ["--tools", "", "--permission-mode", "plan", "--no-session-persistence"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": [], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "The recorded plan names CSV for its filters.", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/[id=worker-1]", len = 1 }] }
+
+[[step]]
+path = "/api/v1/snapshot"
+method = "GET"
+expect = [
+  { pointer = "/workers/[id=worker-1]/0/harnesses", len = 2 },
+  { pointer = "/workers/[id=worker-1]/0/evidence_harnesses", equals = ["claude"] },
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export", idempotency_key = "csv", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "code", title = "Code", prompt = "Implement CSV export", harness = "codex" }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Why was CSV chosen?", kind = "question" }
+save = { answer = "/job/id" }
+expect = [{ pointer = "/job/evidence_only", equals = true }]
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "60s", until = [{ pointer = "/jobs/[id=${answer}]/0/status", one_of = ["succeeded", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+id = "done"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${answer}]/0/status"
+equals = "succeeded"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${answer}]/0/harness"
+equals = "claude"
+
+[[expect]]
+get = "fake:claude"
+pointer = "/*/violations"
+equals = [[]]
+
+[[expect]]
+get = "fake:codex"
+pointer = ""
+len = 0

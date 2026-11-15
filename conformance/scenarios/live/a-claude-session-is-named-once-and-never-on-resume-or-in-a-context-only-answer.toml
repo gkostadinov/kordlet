@@ -1,0 +1,157 @@
+name = "a-claude-session-is-named-once-and-never-on-resume-or-in-a-context-only-answer"
+area = "live"
+description = """
+The Claude Code CLI's help lists the session name flag (`-n, --name`) and every isolation flag. A fresh implementation
+turn names its session after the task, as one printable label of at most 80 characters that ends with the stage (a long
+title is cut). A queued steering message resumes that session by its id with the same managed flags and no name, so
+the resumed turn keeps the session's name. A context-only answer about the finished task is never named and never
+resumes a session. That an invalid resume id, a resume of a stage that cannot be steered, and user arguments beside the
+worker's label are refused before any process starts are unit checks of P2-01."""
+guarantees = [7, 9]
+covers = ["tests/test_live_worker.py::test_resume_argv_validation_and_session_name_scope"]
+
+[fixture.controller]
+evidence_answer_workers = ["worker-1"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "import pathlib, sys\nsys.exit(0 if pathlib.Path('alpha.txt').exists() else 1)\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { evidence_answers = true }
+
+[provider_help.claude]
+lines = [
+  "  -n, --name <name>           Name the session",
+  "  --strict-mcp-config         Only use MCP servers from --mcp-config",
+  "  --mcp-config <configs...>   Load MCP servers",
+  "  --safe-mode                 Disable customizations",
+  "  --restricted                Restricted mode",
+  "  --no-chrome                 Disable Chrome integration",
+  "  --disable-slash-commands    Disable slash commands",
+  "  --no-session-persistence    Do not save the session",
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "answer"
+when_stdin = ["Answer this human follow-up using ONLY the controller-recorded evidence", "Who wrote alpha?"]
+times = 1
+expect_argv = ["--tools", "", "--permission-mode", "plan", "--no-session-persistence"]
+forbid_argv = ["Kordlet", "--resume"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": [], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "The implementation step wrote alpha.", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_argv = ["--resume"]
+when_stdin = ["after your previous turn"]
+times = 1
+expect_argv = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions", "--resume"]
+forbid_argv = ["Kordlet"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Guidance applied", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Looks right\"}", "usage": {}, "structured_output": {"approved": true, "summary": "Looks right"}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["Create alpha.txt"]
+times = 1
+delay_ms = 12000
+expect_argv = [
+  "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions", "-n",
+  "Kordlet Write alpha and keep the fixture readable for every later re · implement",
+]
+forbid_argv = ["--resume", "dangerously"]
+write_files = { "alpha.txt" = "alpha" }
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_1", "role": "assistant", "content": [{"type": "text", "text": "Writing the alpha file."}]}}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Implemented alpha", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/[id=worker-1]/0/evidence_harnesses", equals = ["claude"] }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Create alpha.txt", idempotency_key = "live", base_commit = "${head.demo}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "a", title = "Write alpha and keep the fixture readable for every later reviewer of this small change", prompt = "Create alpha.txt", harness = "claude" }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { impl = "/jobs/[stage=implement]/0/id" }
+
+[[step]]
+wait = { get = "/api/v1/jobs/${impl}/transcript", timeout = "60s", until = [{ pointer = "/job/steerable", equals = true }] }
+
+[[step]]
+path = "/api/v1/jobs/${impl}/steer"
+body = { text = "Also add a trailing newline", mode = "queue" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { isession = "/jobs/[stage=implement]/0/session_id" }
+expect = [
+  { pointer = "/status", equals = "completed" },
+  { pointer = "/jobs/[stage=implement]/0/result/summary", equals = "Guidance applied" },
+  { pointer = "/jobs/[stage=implement]/0/result/data/steering_turns", equals = 1 },
+]
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Who wrote alpha?", kind = "question" }
+save = { answer = "/job/id" }
+expect = [{ pointer = "/job/evidence_only", equals = true }]
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "60s", until = [{ pointer = "/jobs/[id=${answer}]/0/status", one_of = ["succeeded", "failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[id=${answer}]/0/status"
+equals = "succeeded"
+
+[[expect]]
+get = "fake:claude"
+pointer = "/[turn=1]/0/argv"
+contains = "${isession}"
+
+[[expect]]
+get = "fake:claude"
+pointer = "/*/violations"
+equals = [[], [], [], []]

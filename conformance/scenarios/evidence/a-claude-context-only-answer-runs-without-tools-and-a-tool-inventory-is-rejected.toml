@@ -1,0 +1,147 @@
+name = "a-claude-context-only-answer-runs-without-tools-and-a-tool-inventory-is-rejected"
+area = "evidence"
+description = """
+A process worker that opted in to context-only answers, whose Claude Code CLI lists every isolation flag in its help,
+registers Claude as a context-only harness. Its answer runs in plan mode with an empty tool list, an empty strict MCP
+configuration, safe and restricted mode, no Chrome, no slash commands and no session persistence; its login is kept
+(no bare mode), and no bypass or danger flag, no allowed-tools list and no resume is passed. A later answer whose
+Claude session starts with a non-empty tool inventory fails as an isolation breach, and its text never becomes the
+reply."""
+guarantees = [9]
+covers = [
+  "tests/test_worker_evidence.py::test_claude_context_command_preserves_auth_but_disables_tools_and_customizations",
+  "tests/test_worker_evidence.py::test_claude_nonempty_tool_inventory_is_rejected",
+]
+
+[fixture.controller]
+evidence_answer_workers = ["worker-1"]
+
+[fixture.projects.demo]
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "claude"
+test_commands = [["python3", "-m", "unittest"]]
+max_attempts = 1
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = []
+extra = { evidence_answers = true }
+
+[provider_help.claude]
+lines = [
+  "  --strict-mcp-config         Only use MCP servers from --mcp-config",
+  "  --mcp-config <configs...>   Load MCP servers",
+  "  --safe-mode                 Disable customizations",
+  "  --restricted                Restricted mode",
+  "  --no-chrome                 Disable Chrome integration",
+  "  --disable-slash-commands    Disable slash commands",
+  "  --no-session-persistence    Do not save the session",
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "answer"
+when_stdin = ["Answer this human follow-up using ONLY the controller-recorded evidence", "Why was CSV chosen?"]
+times = 1
+expect_argv = [
+  "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan", "--tools", "",
+  "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--safe-mode", "--restricted", "--no-chrome",
+  "--disable-slash-commands", "--no-session-persistence",
+]
+forbid_argv = ["bypass", "danger", "--bare", "--allowedTools", "--resume", "--json-schema"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": [], "session_id": "${session_id}"}',
+  '{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_1", "role": "assistant", "content": [{"type": "text", "text": "The recorded plan names CSV for its filters."}]}}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "The recorded plan names CSV for its filters.", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "answer"
+when_stdin = ["Which file holds the exporter?"]
+times = 1
+expect_argv = ["--tools", "", "--permission-mode", "plan"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Bash"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "LEAKED-TOOL-ANSWER", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/[id=worker-1]", len = 1 }] }
+
+[[step]]
+path = "/api/v1/snapshot"
+method = "GET"
+expect = [{ pointer = "/workers/[id=worker-1]/0/evidence_harnesses", equals = ["claude"] }]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add CSV export", idempotency_key = "csv", base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "code", title = "Code", prompt = "Implement CSV export", harness = "claude" }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Why was CSV chosen?", kind = "question" }
+save = { good = "/job/id" }
+expect = [{ pointer = "/job/evidence_only", equals = true }]
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "60s", until = [{ pointer = "/jobs/[id=${good}]/0/status", one_of = ["succeeded", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}/messages"
+body = { text = "Which file holds the exporter?", kind = "question" }
+save = { tool = "/job/id" }
+expect = [{ pointer = "/job/evidence_only", equals = true }]
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "60s", until = [{ pointer = "/jobs/[id=${tool}]/0/status", one_of = ["succeeded", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+id = "done"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${good}]/0/status"
+equals = "succeeded"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${good}]/0/harness"
+equals = "claude"
+
+[[expect]]
+step = "done"
+pointer = "/messages/*/text"
+contains = "The recorded plan names CSV for its filters."
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${tool}]/0/status"
+equals = "failed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[id=${tool}]/0/result/data/failure/source"
+equals = "isolation"
+
+[[expect]]
+step = "done"
+pointer = "/messages/*/text"
+not_contains = "LEAKED-TOOL-ANSWER"
+
+[[expect]]
+get = "fake:claude"
+pointer = "/*/violations"
+equals = [[], []]
+
+[[expect]]
+get = "fake:codex"
+pointer = ""
+len = 0
