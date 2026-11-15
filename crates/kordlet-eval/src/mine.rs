@@ -51,6 +51,67 @@ pub fn mine(signals: &[Signal]) -> Vec<Weakness> {
     out
 }
 
+/// Failure codes that are the machine's fault, not the kit's: never a weakness (a disk-full day mines nothing).
+pub const INFRASTRUCTURE: &[&str] = &[
+    "lease_expired",
+    "worker_lost",
+    "worker_offline",
+    "disk_full",
+    "network",
+    "provider_unavailable",
+    "rate_limited",
+    "cancelled",
+];
+
+/// Failure codes that point at Kordlet's own code: a source card, not a kit proposal.
+pub const CODE_DEFECTS: &[&str] = &["unclassified", "internal", "panic", "controller_error"];
+
+fn matches_any(code: &str, list: &[&str]) -> bool {
+    list.iter()
+        .any(|w| code == *w || code.starts_with(&format!("{w}.")) || code.contains(w))
+}
+
+/// The signals of one finished card: failed steps by failure code, review findings, repair rounds and owner
+/// touches, each costed in minutes (one when the record has no duration). Infrastructure failures are left out.
+pub fn signals(card: &crate::corpus::oracle::CardRecord) -> Vec<Signal> {
+    let mut out = Vec::new();
+    for s in &card.steps {
+        let cost = s.minutes.unwrap_or(1.0).max(1.0);
+        if let Some(code) = &s.failure {
+            if matches_any(code, INFRASTRUCTURE) {
+                continue;
+            }
+            out.push(Signal {
+                key: format!("failure:{}.{code}", s.stage),
+                cost,
+                kit_addressable: !matches_any(code, CODE_DEFECTS),
+            });
+        }
+        if s.findings {
+            out.push(Signal {
+                key: format!("findings:{}", s.stage),
+                cost,
+                kit_addressable: true,
+            });
+        }
+        if s.stage == "implement" && s.cycle > 0 {
+            out.push(Signal {
+                key: "repair_round:implement".into(),
+                cost,
+                kit_addressable: true,
+            });
+        }
+    }
+    for touch in &card.owner_touches {
+        out.push(Signal {
+            key: format!("owner_touch:{touch}"),
+            cost: 5.0,
+            kit_addressable: true,
+        });
+    }
+    out
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -89,6 +150,59 @@ mod tests {
         assert!(
             w.iter()
                 .any(|x| x.key == "failure:code.controller_panic" && x.source_card)
+        );
+    }
+
+    #[test]
+    fn card_signals_skip_infrastructure_and_mark_code_defects() {
+        use crate::corpus::oracle::{CardRecord, Field, StepRecord};
+        let step = |id: &str, stage: &str, failure: Option<&str>, cycle: u64, findings: bool| StepRecord {
+            id: id.into(),
+            stage: stage.into(),
+            status: if failure.is_some() { "failed" } else { "succeeded" }.into(),
+            findings,
+            approved: false,
+            failure: failure.map(str::to_string),
+            cycle,
+            started_us: None,
+            minutes: Some(12.0),
+        };
+        let card = CardRecord {
+            card_id: "c".into(),
+            run_id: "c".into(),
+            project: Field::Known("demo".into()),
+            executor: Field::Unknown,
+            status: "completed".into(),
+            task: String::new(),
+            created_us: Field::Unknown,
+            closed_us: 1,
+            base: Field::Unknown,
+            accepted: Field::Unknown,
+            changed_files: Vec::new(),
+            accepted_diff: Vec::new(),
+            checks: Vec::new(),
+            steps: vec![
+                step("1", "implement", Some("tests_failed"), 0, false),
+                step("2", "implement", Some("lease_expired"), 0, false),
+                step("3", "test", Some("unclassified"), 0, false),
+                step("4", "review", None, 0, true),
+                step("5", "implement", None, 1, false),
+            ],
+            kit: "v1-builtin".into(),
+            imported: true,
+            owner_touches: vec!["retry".into()],
+        };
+        let keys: Vec<(String, bool)> = signals(&card).into_iter().map(|s| (s.key, s.kit_addressable)).collect();
+        assert_eq!(
+            keys,
+            [
+                ("failure:implement.tests_failed".to_string(), true),
+                ("failure:test.unclassified".to_string(), false),
+                ("findings:review".to_string(), true),
+                ("repair_round:implement".to_string(), true),
+                ("owner_touch:retry".to_string(), true),
+            ],
+            "the expired lease is infrastructure and mines nothing"
         );
     }
 }

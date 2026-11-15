@@ -30,6 +30,21 @@ pub fn render(rows: &[ScopeReport]) -> String {
                 .collect();
             out.push_str(&format!("  power: {}\n", points.join(", ")));
         }
+        if let Some(o) = &r.observed {
+            out.push_str(&format!(
+                "  {}: {} cases ({} dev, {} gate, {} sealed)\n",
+                o.mode, o.cases, o.dev, o.gate, o.sealed
+            ));
+            let when = match o.est_days_to_decision {
+                Some(d) if d <= 0.0 => "enough for a decision now".to_string(),
+                Some(d) => format!("about {d:.0} days to a decision"),
+                None => "more than the window holds".to_string(),
+            };
+            out.push_str(&format!(
+                "  {:.1} replay cases per 28 days; the gate needs {}, {when}\n",
+                o.replay_per_window, o.min_cases
+            ));
+        }
     }
     out
 }
@@ -84,10 +99,33 @@ mod tests {
             passed: 1,
             median_decision_s: Some(5400.0),
             power_curve: vec![(20, 0.5)],
+            observed: None,
         }];
         let text = render(&rows);
         assert!(text.contains("project:demo: 3 proposed, 2 decided, 1 passed; median 90 min to a decision"));
         assert!(text.contains("power: 20 cases: 50%"));
         assert_eq!(render(&[]), "No proposals yet.");
+        let observed = vec![ScopeReport {
+            scope: "project:demo".into(),
+            proposed: 0,
+            decided: 0,
+            passed: 0,
+            median_decision_s: None,
+            power_curve: Vec::new(),
+            observed: Some(kordlet_eval::store::Observed {
+                mode: "observe".into(),
+                cases: 12,
+                dev: 9,
+                gate: 2,
+                sealed: 1,
+                replay_per_window: 4.0,
+                min_cases: 12,
+                est_days_to_decision: None,
+                ..Default::default()
+            }),
+        }];
+        let text = render(&observed);
+        assert!(text.contains("observe: 12 cases (9 dev, 2 gate, 1 sealed)"), "{text}");
+        assert!(text.contains("4.0 replay cases per 28 days; the gate needs 12, more than the window holds"));
     }
 }
