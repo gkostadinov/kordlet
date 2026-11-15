@@ -66,9 +66,13 @@ pub const INFRASTRUCTURE: &[&str] = &[
 /// Failure codes that point at Kordlet's own code: a source card, not a kit proposal.
 pub const CODE_DEFECTS: &[&str] = &["unclassified", "internal", "panic", "controller_error"];
 
+/// Whether a failure code is one of `list` or in one of its families: the whole code (`disk_full`), a family prefix
+/// (`network.dns` for `network`), or a class-qualified code (`infra.disk_full`). Never a substring:
+/// `network_policy_denied` is not `network`, and `tests_cancelled_early` is not `cancelled`.
 fn matches_any(code: &str, list: &[&str]) -> bool {
+    let leaf = code.rsplit('.').next().unwrap_or(code);
     list.iter()
-        .any(|w| code == *w || code.starts_with(&format!("{w}.")) || code.contains(w))
+        .any(|w| code == *w || leaf == *w || code.starts_with(&format!("{w}.")))
 }
 
 /// The signals of one finished card: failed steps by failure code, review findings, repair rounds and owner
@@ -151,6 +155,30 @@ mod tests {
             w.iter()
                 .any(|x| x.key == "failure:code.controller_panic" && x.source_card)
         );
+    }
+
+    #[test]
+    fn failure_codes_match_whole_codes_and_families_never_substrings() {
+        for code in [
+            "disk_full",
+            "infra.disk_full",
+            "network",
+            "network.dns",
+            "lease_expired",
+        ] {
+            assert!(matches_any(code, INFRASTRUCTURE), "{code}");
+        }
+        for code in [
+            "network_policy_denied",
+            "tests_cancelled_early",
+            "disk_fullness",
+            "env.networking",
+        ] {
+            assert!(!matches_any(code, INFRASTRUCTURE), "{code}");
+        }
+        assert!(matches_any("code.panic", CODE_DEFECTS));
+        assert!(!matches_any("controller_panic_test_failed", CODE_DEFECTS));
+        assert!(!matches_any("internal_link_broken", CODE_DEFECTS));
     }
 
     #[test]

@@ -17,6 +17,11 @@
 //! records, per scope, what it observed: case volume per gate window (the power test's input) and the time to the
 //! gate's first decision at that volume.
 //!
+//! Memory stays bounded: a recorded card outside the gate window, quiet for ten minutes and not awaiting an oracle
+//! retry is retired (its dev signals added once to the mined totals, its folds dropped, later events for it ignored).
+//! The role persists where a restart resumes (just before the first event of any card it still holds) and the modes
+//! the journal set, and observes again only the scopes whose cases changed, plus every scope once an hour.
+//!
 //! Every scope runs in `observe` here: the role never proposes, never gates, never touches a kit and never writes
 //! to the journal. A scope set to `off` is skipped. A scope the journal set to `shadow` or `auto` is refused on a
 //! host without custody isolation (and stays `observe`, recorded as refused); on an isolated host it is recorded as
@@ -276,12 +281,48 @@ struct Folded {
     imported: BTreeSet<String>,
     touches: BTreeMap<String, Vec<String>>,
     last_ts: BTreeMap<String, i64>,
+    /// Per run, the first journal sequence folded for it: where a restart must resume to rebuild it.
+    first_seq: BTreeMap<String, i64>,
+    /// Per run, the journal time of its latest run or step event.
+    quiet_since: BTreeMap<String, i64>,
     modes: BTreeMap<String, Mode>,
+    modes_dirty: BTreeSet<String>,
     dirty: BTreeSet<String>,
 }
 
 impl Folded {
-    fn fold(&mut self, view: &crate::views::EventView, ts_us: i64, cause: Option<&str>) {
+    fn touch(&mut self, run: &str, seq: i64, ts_us: i64) {
+        self.first_seq.entry(run.to_string()).or_insert(seq);
+        self.quiet_since.insert(run.to_string(), ts_us);
+        self.dirty.insert(run.to_string());
+    }
+
+    /// Forgets everything folded for a run.
+    fn drop_run(&mut self, run: &str) {
+        self.runs.remove(run);
+        for step in self.steps_of.remove(run).unwrap_or_default() {
+            self.steps.remove(&step);
+        }
+        self.imported.remove(run);
+        self.touches.remove(run);
+        self.last_ts.remove(run);
+        self.first_seq.remove(run);
+        self.quiet_since.remove(run);
+        self.dirty.remove(run);
+    }
+
+    /// The sequence a restart resumes after: just before the first event of any run still held (only runs whose
+    /// run document was seen; a step of a run never seen holds nothing).
+    fn resume_after(&self, cursor: i64) -> i64 {
+        self.runs
+            .keys()
+            .filter_map(|r| self.first_seq.get(r))
+            .map(|s| s - 1)
+            .min()
+            .map_or(cursor, |s| s.min(cursor))
+    }
+
+    fn fold(&mut self, view: &crate::views::EventView, seq: i64, ts_us: i64, cause: Option<&str>) {
         let p = &view.payload;
         if let Some(entity) = view.kind.strip_suffix(kordlet_types::events::fields::SUFFIX) {
             let Some(id) = p.get("id").and_then(Value::as_str) else {
@@ -308,14 +349,14 @@ impl Folded {
                     }
                     apply(self.runs.entry(id.to_string()).or_default());
                     self.last_ts.insert(id.to_string(), ts_us);
-                    self.dirty.insert(id.to_string());
+                    self.touch(id, seq, ts_us);
                 }
                 "step" => {
                     let doc = self.steps.entry(id.to_string()).or_default();
                     apply(doc);
                     if let Some(run) = doc.get("run_id").and_then(Value::as_str).map(str::to_string) {
                         self.steps_of.entry(run.clone()).or_default().insert(id.to_string());
-                        self.dirty.insert(run);
+                        self.touch(&run, seq, ts_us);
                     }
                 }
                 _ => {}
@@ -327,7 +368,7 @@ impl Folded {
                 if let Some(run) = p.get("run_id").and_then(Value::as_str) {
                     let touch = view.kind.trim_start_matches("run.").trim_end_matches("_requested");
                     self.touches.entry(run.to_string()).or_default().push(touch.to_string());
-                    self.dirty.insert(run.to_string());
+                    self.touch(run, seq, ts_us);
                 }
             }
             "eval.mode_set" => {
@@ -335,6 +376,7 @@ impl Folded {
                 let mode = p.get("mode").and_then(Value::as_str).and_then(Mode::parse);
                 if let (Some(scope), Some(mode)) = (scope, mode) {
                     self.modes.insert(scope.to_string(), mode);
+                    self.modes_dirty.insert(scope.to_string());
                 }
             }
             _ => {}
@@ -394,22 +436,62 @@ pub struct Observer {
     lane: Option<Box<dyn OracleLane + Send>>,
     /// Failed oracle runs per card, and the last reason: unscored, retried up to [`MAX_ORACLE_ATTEMPTS`] times.
     unscored: BTreeMap<String, (u32, String)>,
+    /// When every scope was last observed (rates move with time even when no case changed).
+    observed_all_us: Option<i64>,
 }
 
 /// Oracle runs of one card that may fail before the role stops retrying it (it stays pending, unscored).
 pub const MAX_ORACLE_ATTEMPTS: u32 = 3;
+/// How long a finished card must be quiet in the journal before the role retires it from memory.
+pub const QUIET_US: i64 = 10 * 60 * 1_000_000;
+/// How often every scope is observed again although none of its cases changed.
+pub const OBSERVE_ALL_US: i64 = 3_600 * 1_000_000;
 
 impl Observer {
+    /// An observer that resumes where the last one left off: from just before the first event of any card it
+    /// still held (`loop:resume_seq`), with the modes the journal set (`loop:mode:<scope>`).
     pub fn new(store: EvalStore, custody: Custody) -> Observer {
+        let cursor = store
+            .meta("loop:resume_seq")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0);
+        let mut folded = Folded::default();
+        for (key, value) in store.facts("loop:mode:") {
+            if let (Some(scope), Some(mode)) = (key.strip_prefix("loop:mode:"), Mode::parse(&value)) {
+                folded.modes.insert(scope.to_string(), mode);
+            }
+        }
         Observer {
             store,
             custody,
-            folded: Folded::default(),
+            folded,
             cards: BTreeMap::new(),
-            cursor: 0,
+            cursor,
             lane: None,
             unscored: BTreeMap::new(),
+            observed_all_us: None,
         }
+    }
+
+    /// Whether a recorded card is final, so the role can forget it: not in the gate window (whose cards age into
+    /// dev), quiet in the journal for [`QUIET_US`], and not awaiting a retry of its oracle run.
+    fn is_final(&self, run: &str, card: &CardRecord, split: Split, now_us: i64) -> bool {
+        if split == Split::Gate {
+            return false;
+        }
+        let quiet = self
+            .folded
+            .quiet_since
+            .get(run)
+            .is_none_or(|t| now_us.saturating_sub(*t) >= QUIET_US);
+        let awaiting_lane = self.lane.is_some()
+            && card.checks.is_empty()
+            && self.unscored.get(run).is_none_or(|(n, _)| *n < MAX_ORACLE_ATTEMPTS)
+            && build_cases(card)
+                .iter()
+                .any(|c| matches!(assess(c, card), CaseState::Pending(_)) && bundle(c, card).is_some());
+        quiet && !awaiting_lane
     }
 
     /// The observer with a verifier lane: each pending replay case's oracle is measured against its accepted
@@ -490,7 +572,7 @@ impl Observer {
                 self.cursor = row.seq;
                 let view = crate::views::events(&[(row.seq, row.kind, row.stream, row.payload)]);
                 if let Some(v) = view.first() {
-                    self.folded.fold(v, row.ts_us, row.cause.as_deref());
+                    self.folded.fold(v, row.seq, row.ts_us, row.cause.as_deref());
                 }
             }
             report.events += n;
@@ -499,7 +581,16 @@ impl Observer {
                 break;
             }
         }
-        let dirty = std::mem::take(&mut self.folded.dirty);
+        // A retired card is final: later events for it are dropped, never folded into a partial record.
+        let mut dirty = BTreeSet::new();
+        for run in std::mem::take(&mut self.folded.dirty) {
+            if self.store.is_retired(&run) {
+                self.folded.drop_run(&run);
+                self.cards.remove(&run);
+            } else {
+                dirty.insert(run);
+            }
+        }
         let mut touched_scopes = BTreeSet::new();
         // A card whose oracle run failed is retried on later passes, up to the attempt cap.
         let retry: Vec<String> = self
@@ -550,17 +641,51 @@ impl Observer {
                 self.cards.insert(run, (card, split));
             }
         }
-        let scopes: BTreeSet<String> = self
+        // Final cards leave memory: a dev card's signals go into the mined totals once, and the card is retired.
+        let finals: Vec<String> = self
             .cards
-            .values()
-            .map(|(c, _)| scope_of(c))
-            .chain(touched_scopes)
+            .iter()
+            .filter(|(run, (c, s))| self.is_final(run, c, *s, now_us))
+            .map(|(run, _)| run.clone())
             .collect();
+        for run in finals {
+            if let Some((card, split)) = self.cards.remove(&run) {
+                let scope = scope_of(&card);
+                if split == Split::Dev {
+                    self.store
+                        .add_signals(&scope, &crate::mine::signals(&card))
+                        .map_err(|e| e.to_string())?;
+                }
+                self.store.retire(&run, now_us).map_err(|e| e.to_string())?;
+                self.folded.drop_run(&run);
+                self.unscored.remove(&run);
+                touched_scopes.insert(scope);
+            }
+        }
+        // Only scopes whose cases changed are observed again, and every scope once an hour as rates move.
+        let mut scopes = touched_scopes;
+        if self
+            .observed_all_us
+            .is_none_or(|t| now_us.saturating_sub(t) >= OBSERVE_ALL_US)
+        {
+            scopes.extend(self.store.case_scopes().map_err(|e| e.to_string())?);
+            self.observed_all_us = Some(now_us);
+        }
         for scope in scopes {
             self.observe_scope(&scope, now_us)?;
         }
+        for scope in std::mem::take(&mut self.folded.modes_dirty) {
+            if let Some(mode) = self.folded.modes.get(&scope) {
+                self.store
+                    .record_fact(&format!("loop:mode:{scope}"), mode.as_str())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         self.store
             .record_fact("loop:journal_seq", &self.cursor.to_string())
+            .map_err(|e| e.to_string())?;
+        self.store
+            .record_fact("loop:resume_seq", &self.folded.resume_after(self.cursor).to_string())
             .map_err(|e| e.to_string())?;
         Ok(report)
     }
@@ -598,6 +723,8 @@ impl Observer {
             };
             self.store.record_case(&row, now_us).map_err(|e| e.to_string())?;
             if matches!(state, "refused" | "flaky") {
+                // No usable oracle: none is kept anywhere.
+                self.store.forget_oracle(&case.id).map_err(|e| e.to_string())?;
                 continue;
             }
             if let Some(b) = bundle(case, card) {
@@ -615,7 +742,11 @@ impl Observer {
 
     fn observe_scope(&self, scope: &str, now_us: i64) -> Result<(), String> {
         let (mode, requested) = self.effective_mode(scope);
-        let cases = self.store.cases(scope).map_err(|e| e.to_string())?;
+        // Counting needs every split; the documents of gate and sealed cases are stubs.
+        let cases = self
+            .store
+            .cases(scope, crate::store::ALL_SPLITS)
+            .map_err(|e| e.to_string())?;
         let mut o = Observed {
             mode: mode.as_str().into(),
             requested,
@@ -662,23 +793,35 @@ impl Observer {
         } else {
             Some((o.min_cases - in_gate) as f64 * GATE_DAYS as f64 / o.replay_per_window)
         };
-        // The miner reads the dev split only: what it finds is what the improver may see.
+        // The miner reads the dev split only: what it finds is what the improver may see. Retired dev cards are in
+        // the mined totals; the dev cards still in memory are mined here and added.
         let signals: Vec<crate::mine::Signal> = self
             .cards
             .values()
             .filter(|(c, s)| *s == Split::Dev && scope_of(c) == scope)
             .flat_map(|(c, _)| crate::mine::signals(c))
             .collect();
-        let weaknesses: Vec<WeaknessRow> = crate::mine::mine(&signals)
+        let mut by: BTreeMap<String, WeaknessRow> = BTreeMap::new();
+        let rows = self.store.mined(scope).map_err(|e| e.to_string())?;
+        let live = crate::mine::mine(&signals)
             .into_iter()
-            .map(|w| WeaknessRow {
-                key: w.key,
-                count: w.count as u64,
-                cost: w.cost,
-                score: w.score,
-                source_card: w.source_card,
-            })
-            .collect();
+            .map(|w| (w.key, w.count as u64, w.cost, w.source_card));
+        for (key, count, cost, source_card) in rows.into_iter().chain(live) {
+            let e = by.entry(key.clone()).or_insert(WeaknessRow {
+                key,
+                count: 0,
+                cost: 0.0,
+                score: 0.0,
+                source_card: false,
+            });
+            e.count += count;
+            e.cost += cost;
+            // Frequency times cost per occurrence, as the miner ranks.
+            e.score = e.cost;
+            e.source_card |= source_card;
+        }
+        let mut weaknesses: Vec<WeaknessRow> = by.into_values().collect();
+        weaknesses.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
         o.weaknesses = weaknesses.len() as u64;
         // Describing a weakness in plain words is a model step: with no model configured it is skipped, not failed.
         o.skipped_model_steps = o.weaknesses;
@@ -998,7 +1141,10 @@ mod tests {
         );
         assert_eq!(o.effective_mode("project:quiet").0, Mode::Off);
         assert!(
-            o.store().cases("project:quiet").unwrap().is_empty(),
+            o.store()
+                .cases("project:quiet", crate::store::ALL_SPLITS)
+                .unwrap()
+                .is_empty(),
             "an off scope is skipped"
         );
         assert!(!tmp.path().join("gate").exists() && !tmp.path().join("sealed").exists());
@@ -1123,7 +1269,7 @@ mod tests {
             fields(2, "step", "s1", step, None),
         ]);
         let replay_state = |o: &Observer| {
-            let c = o.store().cases("project:demo").unwrap();
+            let c = o.store().cases("project:demo", crate::store::ALL_SPLITS).unwrap();
             let c = c.iter().find(|c| c.kind == "replay.implement").unwrap();
             (c.state.clone(), c.reason.clone())
         };
@@ -1154,5 +1300,103 @@ mod tests {
         // Measured once: a later pass does not run the oracle again.
         o.pass(&mut rows, now + 2).unwrap();
         assert_eq!(replay_state(&o).0, "admitted");
+    }
+
+    /// A journal source that remembers the sequence of its first read.
+    struct Recording {
+        rows: Vec<JournalRow>,
+        first_after: Option<i64>,
+    }
+
+    impl JournalSource for Recording {
+        fn after(&mut self, seq: i64, limit: usize) -> Result<Vec<JournalRow>, String> {
+            self.first_after.get_or_insert(seq);
+            Ok(self.rows.iter().filter(|r| r.seq > seq).take(limit).cloned().collect())
+        }
+    }
+
+    #[test]
+    fn a_restart_resumes_from_the_persisted_cursor_and_final_cards_leave_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = 1_794_700_800_000_000_i64;
+        let old = 1_700_000_000.0;
+        let done = |idea: &str| {
+            serde_json::json!({"project": "demo", "idea": idea, "status": "failed",
+                "created_at": old, "completed_at": old + 60.0})
+        };
+        let failed_step = |run: &str| {
+            serde_json::json!({"run_id": run, "stage": "implement", "status": "failed", "cycle": 0,
+                "started_at": old + 1.0, "completed_at": old + 30.0, "result": {"ok": false, "error": "tests_failed"}})
+        };
+        let open = |dir: &Path| {
+            Observer::new(
+                EvalStore::open(dir, Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap(),
+                Custody::SharedUser,
+            )
+        };
+        let mut src = Recording {
+            rows: vec![
+                fields(1, "run", "r1", done("one"), None),
+                fields(2, "step", "s1", failed_step("r1"), None),
+                fields(
+                    3,
+                    "run",
+                    "r2",
+                    serde_json::json!({"project": "demo", "idea": "two", "status": "running"}),
+                    None,
+                ),
+            ],
+            first_after: None,
+        };
+        let mut o = open(tmp.path());
+        o.pass(&mut src, now).unwrap();
+        // The finished card is recorded and retired: nothing of it stays in memory; the running one stays.
+        assert!(o.store().is_retired("r1"));
+        assert!(o.cards.is_empty());
+        assert_eq!(o.folded.runs.keys().collect::<Vec<_>>(), ["r2"]);
+        assert!(o.folded.steps.is_empty());
+        let weak = o.store().weaknesses("project:demo").unwrap();
+        assert_eq!(
+            weak[0].key, "failure:implement.tests_failed",
+            "a retired card is still mined"
+        );
+        let observed_at = |o: &Observer| -> i64 {
+            let text = o.store().meta("observed:project:demo").unwrap();
+            serde_json::from_str::<Value>(&text).unwrap()["at_us"].as_i64().unwrap()
+        };
+        assert_eq!(observed_at(&o), now);
+        // A later event for the retired card is dropped, not folded into a partial record.
+        src.rows
+            .push(fields(4, "run", "r1", serde_json::json!({"idea": "edited"}), None));
+        o.pass(&mut src, now + 1).unwrap();
+        assert!(!o.folded.runs.contains_key("r1"));
+        let cases = o.store().cases("project:demo", crate::store::ALL_SPLITS).unwrap();
+        assert!(cases.iter().all(|c| c.split != "dev" || c.doc["task"] == "one"));
+        assert_eq!(observed_at(&o), now, "no case changed: the scope is not observed again");
+        o.pass(&mut src, now + OBSERVE_ALL_US).unwrap();
+        assert_eq!(observed_at(&o), now + OBSERVE_ALL_US, "every scope once an hour");
+        drop(o);
+        // A restart resumes just before the first event of the card still held, not from the start.
+        let mut again = Recording {
+            rows: src.rows.clone(),
+            first_after: None,
+        };
+        let mut o = open(tmp.path());
+        o.pass(&mut again, now + OBSERVE_ALL_US + 1).unwrap();
+        assert_eq!(again.first_after, Some(2), "resumed after r1's events, at r2's");
+        assert_eq!(o.folded.runs.keys().collect::<Vec<_>>(), ["r2"]);
+        // The run finishes after the restart and is recorded with what was folded before it.
+        again.rows.push(fields(5, "step", "s2", failed_step("r2"), None));
+        again.rows.push(fields(
+            6,
+            "run",
+            "r2",
+            serde_json::json!({"status": "failed", "completed_at": old + 60.0}),
+            None,
+        ));
+        o.pass(&mut again, now + OBSERVE_ALL_US + 2).unwrap();
+        let cases = o.store().cases("project:demo", crate::store::ALL_SPLITS).unwrap();
+        assert!(cases.iter().any(|c| c.card == "r2"), "{cases:?}");
+        assert!(o.store().is_retired("r2"));
     }
 }

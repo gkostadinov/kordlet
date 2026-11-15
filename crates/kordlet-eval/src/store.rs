@@ -40,7 +40,18 @@ CREATE TABLE IF NOT EXISTS oracles(case_id TEXT PRIMARY KEY, bundle TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS weaknesses(scope TEXT NOT NULL, key TEXT NOT NULL, count INTEGER NOT NULL,
   cost REAL NOT NULL, score REAL NOT NULL, source_card INTEGER NOT NULL, at_us INTEGER NOT NULL,
   PRIMARY KEY(scope, key));
+CREATE TABLE IF NOT EXISTS retired(run TEXT PRIMARY KEY, at_us INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS mined(scope TEXT NOT NULL, key TEXT NOT NULL, count INTEGER NOT NULL, cost REAL NOT NULL,
+  source_card INTEGER NOT NULL, PRIMARY KEY(scope, key));
 ";
+
+/// Every split, for a reader that counts cases of all of them (never to show their documents).
+pub const ALL_SPLITS: &[&str] = &["dev", "gate", "sealed"];
+
+/// The document a gate or sealed case keeps in `eval.db`: no task text, origin or labels, only what counting needs.
+fn hidden_doc(row: &CaseRow) -> serde_json::Value {
+    serde_json::json!({"id": row.id, "scope": row.scope, "kind": row.kind, "split": row.split, "state": row.state})
+}
 
 /// One corpus case as the store keeps it.
 #[derive(Debug, Clone, PartialEq)]
@@ -332,8 +343,19 @@ impl EvalStore {
         rows.collect::<Result<_, _>>().map_err(db)
     }
 
-    /// Records (or updates) a case. The first time it was observed is kept.
+    /// Records (or updates) a case. The first time it was observed is kept. A gate or sealed case keeps only a
+    /// stub document (no task text). When the case changes split its stored oracle is removed from where it was, so
+    /// the caller stores it again where the new split allows: a dev oracle never stays in `eval.db` for a gate case,
+    /// and a gate file never stays behind for a dev case.
     pub fn record_case(&self, row: &CaseRow, now_us: i64) -> Result<(), StoreError> {
+        if self.split_of(&row.id).is_some_and(|s| s != row.split) {
+            self.forget_oracle(&row.id)?;
+        }
+        let doc = if row.split == "dev" {
+            row.doc.clone()
+        } else {
+            hidden_doc(row)
+        };
         self.conn
             .execute(
                 "INSERT INTO cases(id, scope, card, kind, split, state, reason, kit, closed_us, observed_us, doc)
@@ -352,15 +374,35 @@ impl EvalStore {
                     row.kit,
                     row.closed_us,
                     now_us,
-                    row.doc.to_string()
+                    doc.to_string()
                 ],
             )
             .map(|_| ())
             .map_err(|e| StoreError::Db(e.to_string()))
     }
 
-    /// The cases of a scope.
-    pub fn cases(&self, scope: &str) -> Result<Vec<CaseRow>, StoreError> {
+    /// Removes a case's stored oracle wherever it is: the dev table and both hidden directories (also ones left
+    /// from an earlier isolated time).
+    pub fn forget_oracle(&self, case_id: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM oracles WHERE case_id = ?1", [case_id])
+            .map_err(|e| StoreError::Db(e.to_string()))?;
+        if !case_id.is_empty() && case_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            for d in [GATE_DIR, SEALED_DIR] {
+                let path = self.dir.join(d).join(format!("{case_id}.json"));
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The cases of a scope in the given splits. Every reader names the splits it may see; a gate or sealed case's
+    /// document is a stub.
+    pub fn cases(&self, scope: &str, splits: &[&str]) -> Result<Vec<CaseRow>, StoreError> {
         let db = |e: rusqlite::Error| StoreError::Db(e.to_string());
         let mut stmt = self
             .conn
@@ -386,7 +428,88 @@ impl EvalStore {
                 })
             })
             .map_err(db)?;
+        let all: Vec<CaseRow> = rows.collect::<Result<_, _>>().map_err(db)?;
+        Ok(all
+            .into_iter()
+            .filter(|c| splits.contains(&c.split.as_str()))
+            .map(|mut c| {
+                if c.split != "dev" {
+                    c.doc = hidden_doc(&c);
+                }
+                c
+            })
+            .collect())
+    }
+
+    /// Marks a run's card final: the role keeps nothing of it in memory and ignores later events for it.
+    pub fn retire(&self, run: &str, now_us: i64) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT INTO retired(run, at_us) VALUES (?1, ?2) ON CONFLICT(run) DO NOTHING",
+                params![run, now_us],
+            )
+            .map(|_| ())
+            .map_err(|e| StoreError::Db(e.to_string()))
+    }
+
+    /// Whether a run's card is final.
+    pub fn is_retired(&self, run: &str) -> bool {
+        self.conn
+            .query_row("SELECT 1 FROM retired WHERE run = ?1", [run], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// Adds one retired dev card's signals to the mined totals of its scope (once per card): with the signals of
+    /// the dev cards still in memory they give what [`crate::mine::mine`] gives over all dev cards.
+    pub fn add_signals(&self, scope: &str, signals: &[crate::mine::Signal]) -> Result<(), StoreError> {
+        let db = |e: rusqlite::Error| StoreError::Db(e.to_string());
+        for s in signals {
+            self.conn
+                .execute(
+                    "INSERT INTO mined(scope, key, count, cost, source_card) VALUES (?1, ?2, 1, ?3, ?4)
+                     ON CONFLICT(scope, key) DO UPDATE SET count = count + 1, cost = cost + excluded.cost,
+                       source_card = MAX(source_card, excluded.source_card)",
+                    params![scope, s.key, s.cost.max(0.0), !s.kit_addressable],
+                )
+                .map_err(db)?;
+        }
+        Ok(())
+    }
+
+    /// The mined totals of a scope's retired dev cards, as one signal-equivalent per key: (key, count, cost,
+    /// whether any was not kit-addressable).
+    pub fn mined(&self, scope: &str) -> Result<Vec<(String, u64, f64, bool)>, StoreError> {
+        let db = |e: rusqlite::Error| StoreError::Db(e.to_string());
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, count, cost, source_card FROM mined WHERE scope = ?1 ORDER BY key")
+            .map_err(db)?;
+        let rows = stmt
+            .query_map([scope], |r| {
+                let count: i64 = r.get(1)?;
+                Ok((r.get(0)?, u64::try_from(count).unwrap_or(0), r.get(2)?, r.get(3)?))
+            })
+            .map_err(db)?;
         rows.collect::<Result<_, _>>().map_err(db)
+    }
+
+    /// The loop facts whose names start with `prefix` (which starts with `loop:`).
+    pub fn facts(&self, prefix: &str) -> Vec<(String, String)> {
+        if !prefix.starts_with("loop:") {
+            return Vec::new();
+        }
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT key, value FROM meta WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key")
+        else {
+            return Vec::new();
+        };
+        stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
     }
 
     /// Every scope with a case.
@@ -424,11 +547,16 @@ impl EvalStore {
             .map_err(|e| StoreError::Db(e.to_string()))
     }
 
-    /// The stored oracle bundle of a dev case.
+    /// The stored oracle bundle of a case that is dev now; nothing for any other split.
     pub fn dev_oracle(&self, case_id: &str) -> Option<serde_json::Value> {
         let text: Option<String> = self
             .conn
-            .query_row("SELECT bundle FROM oracles WHERE case_id = ?1", [case_id], |r| r.get(0))
+            .query_row(
+                "SELECT o.bundle FROM oracles o JOIN cases c ON c.id = o.case_id
+                 WHERE o.case_id = ?1 AND c.split = 'dev'",
+                [case_id],
+                |r| r.get(0),
+            )
             .optional()
             .ok()
             .flatten();
@@ -581,5 +709,92 @@ mod tests {
         assert_eq!((r[0].proposed, r[0].decided, r[0].passed), (2, 1, 0));
         assert_eq!(r[0].median_decision_s, Some(2.0));
         assert_eq!(r[0].power_curve, [(20, 0.4), (40, 0.8)]);
+    }
+
+    #[test]
+    fn a_case_that_changes_split_takes_its_oracle_along_and_hidden_cases_keep_no_task_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = EvalStore::open(tmp.path(), Custody::Isolated, IsolationLevel::OsUser).unwrap();
+        let (gate, _) = s.hidden().expect("an isolated host has hidden directories");
+        let row = |split: &str| CaseRow {
+            id: "case-1".into(),
+            scope: "project:demo".into(),
+            card: "card-1".into(),
+            kind: "replay.implement".into(),
+            split: split.into(),
+            state: "admitted".into(),
+            reason: None,
+            kit: "k".into(),
+            closed_us: 1,
+            doc: serde_json::json!({"id": "case-1", "task": "the owner's private task text"}),
+        };
+        let bundle = serde_json::json!({"checks": ["t_secret"]});
+        let in_table = |s: &EvalStore| -> i64 {
+            s.conn
+                .query_row("SELECT COUNT(*) FROM oracles", [], |r| r.get(0))
+                .unwrap()
+        };
+        s.record_case(&row("dev"), 1).unwrap();
+        s.record_dev_oracle("case-1", &bundle).unwrap();
+        assert_eq!(s.dev_oracle("case-1"), Some(bundle.clone()));
+        assert_eq!(
+            s.cases("project:demo", &["dev"]).unwrap()[0].doc["task"],
+            "the owner's private task text"
+        );
+        // Dev to gate: the dev oracle leaves eval.db, the case's document loses its task text.
+        s.record_case(&row("gate"), 2).unwrap();
+        assert_eq!(s.dev_oracle("case-1"), None);
+        assert_eq!(in_table(&s), 0);
+        assert!(
+            s.cases("project:demo", &["dev"]).unwrap().is_empty(),
+            "a dev reader sees no gate case"
+        );
+        let hidden = s.cases("project:demo", ALL_SPLITS).unwrap();
+        assert!(hidden[0].doc.get("task").is_none(), "{}", hidden[0].doc);
+        let stored: String = s
+            .conn
+            .query_row("SELECT doc FROM cases WHERE id = 'case-1'", [], |r| r.get(0))
+            .unwrap();
+        assert!(!stored.contains("private task"), "the stored document is a stub too");
+        assert!(s.hide_oracle("gate", "case-1", &bundle).unwrap());
+        assert!(gate.join("case-1.json").exists());
+        // Gate to dev: the hidden file does not stay behind; the caller stores the dev oracle again.
+        s.record_case(&row("dev"), 3).unwrap();
+        assert!(!gate.join("case-1.json").exists());
+        assert_eq!(s.dev_oracle("case-1"), None);
+        // An oracle row left for a case that is not dev is never answered.
+        s.record_dev_oracle("case-1", &bundle).unwrap();
+        s.conn
+            .execute("UPDATE cases SET split = 'sealed' WHERE id = 'case-1'", [])
+            .unwrap();
+        assert_eq!(s.dev_oracle("case-1"), None);
+    }
+
+    #[test]
+    fn retired_dev_cards_add_their_signals_to_the_mined_totals_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let sig = |key: &str, cost: f64, kit| crate::mine::Signal {
+            key: key.into(),
+            cost,
+            kit_addressable: kit,
+        };
+        s.add_signals("global", &[sig("a", 2.0, true), sig("b", 1.0, false)])
+            .unwrap();
+        s.add_signals("global", &[sig("a", 3.0, true)]).unwrap();
+        assert_eq!(
+            s.mined("global").unwrap(),
+            [("a".to_string(), 2, 5.0, false), ("b".to_string(), 1, 1.0, true)]
+        );
+        assert!(!s.is_retired("r1"));
+        s.retire("r1", 5).unwrap();
+        s.retire("r1", 6).unwrap();
+        assert!(s.is_retired("r1"));
+        s.record_fact("loop:mode:project:demo", "shadow").unwrap();
+        assert_eq!(
+            s.facts("loop:mode:"),
+            [("loop:mode:project:demo".to_string(), "shadow".to_string())]
+        );
+        assert!(s.facts("observed:").is_empty(), "only loop facts are listed");
     }
 }

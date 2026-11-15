@@ -271,7 +271,7 @@ fn the_role_observes_a_synthetic_journal_and_stops_cleanly() {
 
     let store = EvalStore::open_read_only(&edir).unwrap();
     assert!(store.meta("loop:stopped_us").is_some(), "the stop is recorded");
-    let cases = store.cases("project:demo").unwrap();
+    let cases = store.cases("project:demo", kordlet_eval::store::ALL_SPLITS).unwrap();
     // Imported: run_a (recovery, review), run_b (recovery, review), run_c (review). Native: one replay case each.
     let findings = cases
         .iter()
@@ -369,7 +369,10 @@ fn an_isolated_host_hides_gate_oracles_and_a_restart_changes_nothing() {
     let first = run(IsolationLevel::OsUser);
     assert_eq!((first.cards, first.cases), (1, 1));
     let store = EvalStore::open_read_only(&edir).unwrap();
-    let case = store.cases("project:demo").unwrap().remove(0);
+    let case = store
+        .cases("project:demo", kordlet_eval::store::ALL_SPLITS)
+        .unwrap()
+        .remove(0);
     let hidden = edir.join("gate").join(format!("{}.json", case.id));
     let text = std::fs::read_to_string(&hidden).expect("the gate oracle is in the hidden directory");
     assert!(text.contains("t_gate_hidden"));
@@ -378,6 +381,9 @@ fn an_isolated_host_hides_gate_oracles_and_a_restart_changes_nothing() {
     // A restart re-reads the journal and records the same cases.
     run(IsolationLevel::OsUser);
     let store = EvalStore::open_read_only(&edir).unwrap();
-    assert_eq!(store.cases("project:demo").unwrap(), vec![case]);
+    assert_eq!(
+        store.cases("project:demo", kordlet_eval::store::ALL_SPLITS).unwrap(),
+        vec![case]
+    );
     drop(j);
 }
