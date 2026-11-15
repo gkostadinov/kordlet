@@ -15,7 +15,7 @@ use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use kordlet_compat_v1::flip::{self, FlipOpts, Hooks, RunningJob};
@@ -90,7 +90,8 @@ struct Real {
     grant: LiveGrant,
     runtime: tokio::runtime::Runtime,
     exec: BTreeMap<String, Vec<String>>,
-    started: Instant,
+    /// Wall time (ms) and the continuous clock (us) when this process started: [`flip::Hooks::now_ms`] counts from both.
+    started: (u64, u64),
     pragmas: Pragmas,
     /// The data directory's lock, held until the Rust controller is started on it.
     lock: Option<kordlet_proc::StateLock>,
@@ -178,9 +179,11 @@ impl Hooks for Real {
         )
     }
     fn now_ms(&mut self) -> u64 {
-        // Wall time, so a resumed run measures the swap budget from the same start as the run that stopped v1.
-        let _ = self.started;
-        (kordlet_proc::clock::wall_us().0 / 1000).max(0) as u64
+        // The wall time this process started at, so a resumed run measures the swap budget from the same start as the
+        // run that stopped v1, advanced by a clock that never steps back and counts while the machine sleeps: a wall
+        // clock stepped back during the flip neither stalls nor shortens the flip's elapsed time.
+        let (wall_ms, continuous_us) = self.started;
+        wall_ms + kordlet_proc::continuous_us().saturating_sub(continuous_us) / 1000
     }
     fn sleep(&mut self, d: Duration) {
         std::thread::sleep(d);
@@ -279,7 +282,10 @@ fn run_flip(matches: &ArgMatches) -> Result<Value, Failure> {
             .build()
             .map_err(|e| Failure(e.to_string()))?,
         exec: read_exec_hooks(matches.get_one::<String>("exec-hooks").map(|p| cwd.join(p)).as_deref())?,
-        started: Instant::now(),
+        started: (
+            (kordlet_proc::clock::wall_us().0 / 1000).max(0) as u64,
+            kordlet_proc::continuous_us(),
+        ),
         pragmas: Pragmas::default(),
         lock: Some(lock),
     };

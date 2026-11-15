@@ -418,6 +418,15 @@ pub fn usage_of(wire: Wire, response: &Value) -> Option<Usage> {
     })
 }
 
+/// Why a sent turn failed, and whether the provider may have charged for it: true once the request may have reached
+/// the provider (a timeout, a status other than success, an answer that cannot be read), false when it was refused
+/// before any connection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SendFailure {
+    pub message: String,
+    pub maybe_charged: bool,
+}
+
 /// The tools a turn offers.
 #[derive(Debug, Clone, Copy)]
 pub enum Tools<'a> {
@@ -542,24 +551,46 @@ impl HttpModel {
         Ok(request)
     }
 
-    async fn send(&self, request: Request) -> Result<Value, String> {
+    async fn send(&self, request: Request) -> Result<Value, SendFailure> {
+        // Whether the provider may have charged for the turn: once the request may have reached it, yes; a refusal
+        // before any connection (the policy, an address that cannot be reached) is not charged.
+        let failed = |message: String, maybe_charged: bool| SendFailure { message, maybe_charged };
         let response = self.client.send(&self.grant, request).await.map_err(|e| match e {
-            NetError::Redirect { status } => format!("the provider answered with a redirect ({status}), not followed"),
-            NetError::Timeout => "the provider did not answer in time".to_string(),
-            NetError::BodyTooLarge { .. } => "the provider's answer is larger than a turn may read".to_string(),
-            NetError::Policy(_) => "the network policy refused the provider's address".to_string(),
-            _ => "the provider could not be reached".to_string(),
+            NetError::Redirect { status } => failed(
+                format!("the provider answered with a redirect ({status}), not followed"),
+                true,
+            ),
+            NetError::Timeout => failed("the provider did not answer in time".into(), true),
+            NetError::BodyTooLarge { .. } => {
+                failed("the provider's answer is larger than a turn may read".into(), true)
+            }
+            NetError::Policy(_) => failed("the network policy refused the provider's address".into(), false),
+            NetError::Connect
+            | NetError::InvalidUrl
+            | NetError::InvalidHeader
+            | NetError::Setup
+            | NetError::Unsupported => failed("the provider could not be reached".into(), false),
+            _ => failed("the provider could not be reached".into(), true),
         })?;
         if !response.is_success() {
-            return Err(format!("the provider answered {}", response.status.as_u16()));
+            return Err(failed(
+                format!("the provider answered {}", response.status.as_u16()),
+                true,
+            ));
         }
         response
             .json::<Value>()
-            .map_err(|_| "the provider's answer is not JSON".to_string())
+            .map_err(|_| failed("the provider's answer is not JSON".into(), true))
     }
 
     /// Sends a built request and answers the provider's JSON. Blocking.
     pub fn send_blocking(&self, request: Request) -> Result<Value, String> {
+        self.send_charged(request).map_err(|f| f.message)
+    }
+
+    /// [`HttpModel::send_blocking`], saying of a failure whether the provider may have charged for the turn (the
+    /// credential broker counts such a turn at its reserved worst case). Blocking.
+    pub fn send_charged(&self, request: Request) -> Result<Value, SendFailure> {
         match &self.exec {
             Exec::Handle(handle) => handle.block_on(self.send(request)),
             Exec::Own(runtime) => runtime.block_on(self.send(request)),

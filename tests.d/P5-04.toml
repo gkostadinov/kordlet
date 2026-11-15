@@ -2,4 +2,5 @@
 package = "P5-04"
 
 [added]
-kordlet-exec = 4
+kordlet-exec = 8
+kordlet-net = 1

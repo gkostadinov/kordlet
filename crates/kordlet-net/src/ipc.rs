@@ -463,7 +463,10 @@ fn bounded<T>(
     }
     #[cfg(not(windows))]
     {
-        let _ = timeout;
+        // The socket's own timeouts bound the step, set for this step: a caller that waits longer than `IO_TIMEOUT`
+        // for an answer (`call_within`) is not cut off by the timeout the connection started with.
+        stream.set_read_timeout(Some(timeout)).map_err(IpcError::Io)?;
+        stream.set_write_timeout(Some(timeout)).map_err(IpcError::Io)?;
         step(&mut &*stream)
     }
 }
@@ -849,6 +852,35 @@ mod tests {
             "a silent client pinned the server"
         );
         assert_eq!(call(&ep, &json!("still serving")).unwrap(), json!("still serving"));
+        stopper.stop();
+        server.join().unwrap();
+    }
+
+    // `call_within` waits for the answer exactly as long as it is told, on every platform: a wait shorter than the
+    // handler's time gives up at the wait, not at the connection's `IO_TIMEOUT`, and a longer one gets the answer.
+    #[test]
+    fn a_call_waits_for_its_answer_as_long_as_it_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep = endpoint(dir.path(), "within");
+        let listener = bind(&ep).unwrap();
+        let stopper = listener.stopper();
+        let server = std::thread::spawn(move || {
+            serve(listener, PeerRule::same_user(), |_: &PeerCred, v: Value| {
+                std::thread::sleep(Duration::from_millis(1500));
+                v
+            })
+        });
+        let started = std::time::Instant::now();
+        assert!(call_within(&ep, &json!("short"), Duration::from_millis(300)).is_err());
+        assert!(
+            started.elapsed() < Duration::from_millis(1400),
+            "the wait was not applied: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            call_within(&ep, &json!("long"), Duration::from_secs(8)).unwrap(),
+            json!("long")
+        );
         stopper.stop();
         server.join().unwrap();
     }

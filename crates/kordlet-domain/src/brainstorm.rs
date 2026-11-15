@@ -1249,7 +1249,7 @@ pub fn public(host: &dyn Host, view: &dyn View, config: &Config, now: TsUs, draf
                 "brainstorm_retry_reason",
             ],
         );
-        let max_attempts = job.get("max_attempts").and_then(Value::as_i64).unwrap_or(1).min(3);
+        let max_attempts = crate::failure_routing::capped_attempts(job, 3);
         active["max_attempts"] = json!(max_attempts);
         result.insert("active_job".into(), active);
     }
@@ -2392,8 +2392,8 @@ fn retry_infrastructure(host: &dyn Host, ctx: &mut Ctx<'_>, run: &Run, step: &St
     if project.get("recovery").and_then(|r| r.get("enabled")) == Some(&json!(false)) {
         return None;
     }
-    let attempts_left = job.get("attempt").and_then(Value::as_i64).unwrap_or(0)
-        < job.get("max_attempts").and_then(Value::as_i64).unwrap_or(1).min(3);
+    let attempts_left =
+        job.get("attempt").and_then(Value::as_i64).unwrap_or(0) < crate::failure_routing::capped_attempts(&job, 3);
     let deadline = job
         .get("brainstorm_wait_deadline")
         .and_then(Value::as_f64)
@@ -2473,7 +2473,7 @@ fn retry_infrastructure(host: &dyn Host, ctx: &mut Ctx<'_>, run: &Run, step: &St
         &[],
     );
     let attempt = after.as_ref().map_or(0, Step::attempt);
-    let limit = job.get("max_attempts").and_then(Value::as_i64).unwrap_or(1).min(3);
+    let limit = crate::failure_routing::capped_attempts(&job, 3);
     events.extend(v1(
         "brainstorm.retry_queued",
         json!({"draft_id": s(draft, "id"), "job_id": step.id(), "harness": s(draft, "brain_harness"), "attempt": attempt,

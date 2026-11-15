@@ -55,6 +55,33 @@ pub const TRANSPORT: [&str; 6] = [
 /// and v1's lease plus the swap budget.
 pub const CARRIED_WINDOW_S: i64 = 300;
 
+/// The fields that say a step holds a publication: its lease context, a publication pending or being polled, one
+/// observed, or a verification of one.
+const PUBLICATION_FIELDS: [&str; 5] = [
+    "publication_lease_context",
+    "publication_pending",
+    "publication_polling",
+    "observed_publication",
+    "publication_verification_only",
+];
+
+/// Whether a step's outcome may be outside already: a merge, a deploy, an environment step or a step holding a
+/// publication. Such a step is never requeued after a flip: v1 reconciles its outcome before anything runs it again.
+pub fn may_have_published(job: &Row) -> bool {
+    matches!(job.str("stage"), "merge" | "deploy")
+        || job.truthy("environment")
+        || PUBLICATION_FIELDS.iter().any(|k| job.truthy(k))
+}
+
+/// The attempt limit `cap` puts on a step (`min(max_attempts, cap)`, as a brainstorm's retries are counted), with the
+/// attempt a requeue after a flip added kept on top of it: the requeued attempt never ran to an outcome of its own, so
+/// it does not use up one of the capped attempts.
+pub fn capped_attempts(job: &Value, cap: i64) -> i64 {
+    let max = job.get("max_attempts").and_then(Value::as_i64).unwrap_or(1);
+    let requeued = i64::from(job.get(REQUEUED_AFTER_FLIP).is_some_and(|r| !r.is_null()));
+    (max - requeued).min(cap) + requeued
+}
+
 /// The flip's record of the jobs it carried across (`kordlet_compat_v1::flip`, journaled with
 /// `system.authority_acquired`): the epoch it took, when, until when a carried job's transport failure is the swap's,
 /// and each carried job id with the attempt it carried (`attempts`).
@@ -79,8 +106,10 @@ pub fn carried_event(epoch: i64, acquired: TsUs, until: TsUs, jobs: &[(String, i
 /// `max_attempts` rises by one. Its number is not reused: the next claim takes the next number, as v1's would, since a
 /// v1 worker names the attempt's worktree branch by it and a reused number collides with the branch the carried
 /// attempt left. The history entry keeps the number it was carried with. A run whose work is blocked blocks the step
-/// and the run, as v1's `_retry` does. `None` for every other failure (another attempt, another reason, past the
-/// window), which is routed as v1 routes it.
+/// and the run, as v1's `_retry` does, while the step has attempts left; without any, v1 fails it. `None` for every
+/// other failure (another attempt, another reason, past the window), for a step without attempts left in a blocked
+/// run, and for a step whose outcome may be outside already ([`may_have_published`]): each is routed as v1 routes it,
+/// and a merge or a deploy blocks for reconciliation.
 ///
 /// No flag guards it: only a flip writes the record, v1 never sees one, and without a flip nothing changes. The
 /// handback has no counterpart: after it v1 runs, and v1 fails such a step as it does after its own crash.
@@ -93,7 +122,7 @@ pub fn requeue_after_flip(ctx: &mut Ctx<'_>, run: &mut Row, job: &mut Row) -> Op
         .and_then(Value::as_i64)
         == Some(attempt);
     let until = record.get("until_us").and_then(Value::as_i64).unwrap_or(0);
-    if !carried || job.truthy(REQUEUED_AFTER_FLIP) || ctx.now.0 > until {
+    if !carried || job.truthy(REQUEUED_AFTER_FLIP) || ctx.now.0 > until || may_have_published(job) {
         return None;
     }
     let failure = obj_at(&job.value(), &["result", "data", "failure"]);
@@ -103,6 +132,9 @@ pub fn requeue_after_flip(ctx: &mut Ctx<'_>, run: &mut Row, job: &mut Row) -> Op
     }
     let mut out = Vec::new();
     if let Some(blocked) = work_block_reason(ctx.view, ctx.config, &run.cur, ctx.now) {
+        if attempt >= int_or(&job.cur, "max_attempts", 0) {
+            return None;
+        }
         job.set("status", json!("blocked"));
         job.put(&mut out);
         if job.str("stage") != "answer" {
@@ -190,7 +222,8 @@ pub fn on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Vec<NewEvent> {
     events
 }
 
-/// [`on_failure`], with the error v1 raises (and that rolls back the worker's completion).
+/// v1's routing of [`on_failure`], with the error v1 raises (and that rolls back the worker's completion). The requeue
+/// after a flip is [`on_failure`]'s, before this.
 pub fn try_on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewEvent>, Rejection> {
     let mut out = Vec::new();
     let mut run_row = Row::of_run(run);
@@ -201,9 +234,6 @@ pub fn try_on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<N
     let category = text(g(&failure, "category")).to_string();
     let summary = py::str(g(&result, "summary"));
     let attempts_left = int_or(&job.cur, "attempt", 0) < int_or(&job.cur, "max_attempts", 0);
-    if let Some(events) = requeue_after_flip(ctx, &mut run_row, &mut job) {
-        return Ok(events);
-    }
     if job.truthy("environment") {
         return Ok(crate::environments::failed(ctx, run, step, false));
     }
@@ -634,19 +664,91 @@ mod tests {
         }
     }
 
-    // A run whose work is blocked is not requeued into: the step and the run block, as v1's `_retry` does.
+    // A run whose work is blocked is not requeued into: a step with attempts left and the run block, as v1's `_retry`
+    // does.
     #[test]
     fn a_carried_step_of_a_blocked_run_blocks_instead_of_requeueing() {
         let mut world = World::new();
         let (run_id, test) = at_test(&mut world);
         let job = claim(&mut world);
         carried(&mut world, &test, 1, 10, CARRIED_WINDOW_S);
+        let mut doc = world.view.step(&test).unwrap().to_v1();
+        doc["max_attempts"] = json!(2);
+        world.view.put(&Step::from_v1(&doc).unwrap());
         let mut run = world.run(&run_id).to_v1();
         run["task_deleted"] = json!(true);
         world.view.put(&Run::from_v1(&run).unwrap());
         complete(&mut world, &job, transport_failure());
         assert_eq!(world.view.step(&test).unwrap().to_v1()["status"], json!("blocked"));
         assert_eq!(world.run(&run_id).status(), Some(RunStatus::Blocked));
+    }
+
+    // A carried step whose outcome may be outside already (a merge, a deploy, an environment step, a step holding a
+    // publication) is never requeued: v1 reconciles it. Nor is a step of a blocked run without attempts left, which
+    // v1 fails. The same step with none of that is requeued, so each case is the requeue's own refusal.
+    #[test]
+    fn a_publishing_step_and_a_blocked_step_without_attempts_left_are_not_requeued() {
+        let mut world = World::new();
+        let (run_id, test) = at_test(&mut world);
+        let job = claim(&mut world);
+        carried(&mut world, &test, 1, 10, CARRIED_WINDOW_S);
+        let mut failed = world.view.step(&test).unwrap().to_v1();
+        failed["status"] = json!("failed");
+        failed["result"] = transport_failure();
+        let requeues = |world: &mut World, patch: Value, blocked: bool| {
+            let mut doc = failed.clone();
+            doc.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+            let mut run = world.run(&run_id).to_v1();
+            run["task_deleted"] = json!(blocked);
+            let (run, step) = (Run::from_v1(&run).unwrap(), Step::from_v1(&doc).unwrap());
+            requeue_after_flip(&mut world.ctx(), &mut Row::of_run(&run), &mut Row::of_step(&step)).is_some()
+        };
+        assert_eq!(job["attempt"], json!(1));
+        assert!(requeues(&mut world, json!({}), false), "the control case");
+        assert!(
+            requeues(&mut world, json!({"max_attempts": 2}), true),
+            "blocked, one attempt left"
+        );
+        for (patch, blocked, what) in [
+            (json!({"stage": "merge"}), false, "a merge"),
+            (json!({"stage": "deploy"}), false, "a deploy"),
+            (json!({"environment": "staging"}), false, "an environment step"),
+            (
+                json!({"publication_lease_context": {"lease": "l"}}),
+                false,
+                "a publication's lease",
+            ),
+            (
+                json!({"observed_publication": {"sha": A40}}),
+                false,
+                "an observed publication",
+            ),
+            (json!({"max_attempts": 1}), true, "blocked without attempts left"),
+        ] {
+            assert!(!requeues(&mut world, patch, blocked), "{what}");
+        }
+    }
+
+    // A brainstorm's retries are capped at three attempts; the attempt a requeue after a flip added stays on top of
+    // the cap, and a step never requeued keeps v1's cap.
+    #[test]
+    fn the_requeued_attempt_stays_on_top_of_a_capped_attempt_limit() {
+        let requeued = json!({"attempt": 1});
+        for (max, flipped, limit) in [
+            (3, false, 3),
+            (5, false, 3),
+            (1, false, 1),
+            (4, true, 4),
+            (2, true, 2),
+            (6, true, 4),
+        ] {
+            let mut job = json!({"max_attempts": max});
+            if flipped {
+                job[REQUEUED_AFTER_FLIP] = requeued.clone();
+            }
+            assert_eq!(capped_attempts(&job, 3), limit, "{job}");
+        }
+        assert_eq!(capped_attempts(&json!({}), 3), 1);
     }
 
     fn run_to_review(world: &mut World) -> (String, Step) {
